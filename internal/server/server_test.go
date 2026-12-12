@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
+	"github.com/sasasin/sinference/internal/lifecycle"
 )
 
 func TestParserThinkAndToolCall(t *testing.T) {
@@ -116,6 +118,81 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	resp, err = http.Get(ts.URL + "/metrics")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("/metrics failed")
+	}
+	resp.Body.Close()
+
+	// 6. GET /v1/elastic
+	resp, err = http.Get(ts.URL + "/v1/elastic")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("/v1/elastic failed: %v %v", resp, err)
+	}
+	var el elastic.Status
+	_ = json.NewDecoder(resp.Body).Decode(&el)
+	resp.Body.Close()
+	if !el.Loaded || el.VRAMSegs == 0 {
+		t.Fatalf("unexpected /v1/elastic status: %+v", el)
+	}
+}
+
+func TestElasticEndpointsSafeWhenUnloaded(t *testing.T) {
+	mgr, err := lifecycle.NewManager(lifecycle.Config{
+		LazyLoad: true,
+		Elastic: elastic.Config{
+			VRAMKeepMiB:       1280,
+			SysRAMKeepMiB:     4096,
+			PressureUnloadSec: 30,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	ts := httptest.NewServer(NewWithManager(mgr))
+	defer ts.Close()
+
+	// GET /v1/elastic when unloaded must return 200 with loaded:false and configured thresholds
+	resp, err := http.Get(ts.URL + "/v1/elastic")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /v1/elastic failed: %v %v", resp, err)
+	}
+	var st elastic.Status
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode /v1/elastic: %v", err)
+	}
+	resp.Body.Close()
+	if st.Loaded || !st.Enabled || st.VRAMKeepMiB != 1280 || st.VRAMLowMiB != 1088 || st.VRAMHighMiB != 2304 {
+		t.Fatalf("unexpected unloaded /v1/elastic: %+v", st)
+	}
+
+	// POST /v1/vram {"reserve_mib": 3072} -> effective_vram_keep_mib = max(1280, 3072) = 3072
+	resp, err = http.Post(ts.URL+"/v1/vram", "application/json", strings.NewReader(`{"reserve_mib": 3072}`))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("POST /v1/vram failed: %v %v", resp, err)
+	}
+	var st2 elastic.Status
+	_ = json.NewDecoder(resp.Body).Decode(&st2)
+	resp.Body.Close()
+	if st2.ManualReserveMiB != 3072 || st2.EffectiveVRAMKeep != 3072 {
+		t.Fatalf("unexpected /v1/vram response: %+v", st2)
+	}
+
+	// Clearing manual reserve -> effective_vram_keep_mib returns to 1280
+	resp, err = http.Post(ts.URL+"/v1/vram", "application/json", strings.NewReader(`{"reserve_mib": 0}`))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("POST /v1/vram clear failed: %v %v", resp, err)
+	}
+	var st3 elastic.Status
+	_ = json.NewDecoder(resp.Body).Decode(&st3)
+	resp.Body.Close()
+	if st3.ManualReserveMiB != 0 || st3.EffectiveVRAMKeep != 1280 {
+		t.Fatalf("unexpected /v1/vram clear response: %+v", st3)
+	}
+
+	// Negative reserve_mib rejected with 400
+	resp, err = http.Post(ts.URL+"/v1/vram", "application/json", strings.NewReader(`{"reserve_mib": -1}`))
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative reserve_mib, got %v %v", resp, err)
 	}
 	resp.Body.Close()
 }

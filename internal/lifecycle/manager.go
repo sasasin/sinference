@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/vision"
 )
@@ -19,12 +20,13 @@ const (
 	StateUnloading State = "unloading"
 )
 
-// Config configures the unified Engine + Vision lifecycle manager (lazy-load, idle-unload, parallel startup).
+// Config configures the unified Engine + Vision lifecycle manager (lazy-load, idle-unload, parallel startup, elastic memory).
 type Config struct {
 	EngineOpts    engine.Options
 	MMProjPath    string // optional Vision encoder mmproj path
 	LazyLoad      bool
-	IdleUnloadSec int // 0 = disabled
+	IdleUnloadSec int            // 0 = disabled
+	Elastic       elastic.Config // Phase 6 declarative 3-tier elastic memory settings
 }
 
 // Status reports current lifecycle telemetry for /health and /v1/elastic.
@@ -45,10 +47,14 @@ type Status struct {
 	UnloadCount       int64   `json:"unload_count"`
 }
 
-// Manager coordinates gated parallel Engine + Vision loading, lazy-load, /v1/load, /v1/unload, and idle-unload.
+// Manager coordinates gated parallel Engine + Vision loading, lazy-load, /v1/load, /v1/unload, idle-unload,
+// and idle-only Phase 6 Elastic Memory arbitration.
+// Lock order: opMu (RLock during inference, Lock during idle elastic/unload) -> mu (short state transitions).
 type Manager struct {
 	cfg Config
 
+	loadMu      sync.Mutex
+	opMu        sync.RWMutex
 	mu          sync.Mutex
 	state       State
 	eng         *engine.Engine
@@ -58,17 +64,121 @@ type Manager struct {
 	unloadCount int64
 	inFlight    atomic.Int64
 
+	elasticCtrl *elastic.Controller
+
 	stopCh chan struct{}
 	stopWG sync.WaitGroup
 }
 
+type managerElasticBackend struct {
+	m *Manager
+}
+
+func (b *managerElasticBackend) Snapshot() elastic.Snapshot {
+	b.m.mu.Lock()
+	eng := b.m.eng
+	loaded := b.m.state == StateReady && eng != nil
+	b.m.mu.Unlock()
+
+	if !loaded {
+		vTot, _, vFree, _ := engine.ReadSysfsVRAM()
+		return elastic.Snapshot{
+			Loaded:         false,
+			VRAMTotalBytes: vTot,
+			VRAMFreeBytes:  vFree,
+			RAMAvailBytes:  engine.ReadMemAvailableBytes(),
+		}
+	}
+	es := eng.ElasticSnapshot()
+	return elastic.Snapshot{
+		Loaded:              true,
+		VRAMTotalBytes:      es.VRAMTotalBytes,
+		VRAMFreeBytes:       es.VRAMFreeBytes,
+		VRAMMappedBytes:     es.VRAMMappedBytes,
+		VRAMFloorSegBytes:   es.VRAMFloorSegBytes,
+		VRAMMaxSegBytes:     es.VRAMMaxSegBytes,
+		VRAMSegs:            es.VRAMSegs,
+		VRAMMaxSegs:         es.VRAMMaxSegs,
+		OwnRegionBytes:      es.OwnRegionBytes,
+		OwnRegionShed:       es.OwnRegionShed,
+		AtVRAMFloor:         es.AtVRAMFloor,
+		RAMAvailBytes:       es.RAMAvailBytes,
+		RAMMappedBytes:      es.RAMMappedBytes,
+		RAMMaxSegBytes:      es.RAMMaxSegBytes,
+		RAMLoadedSegs:       es.RAMLoadedSegs,
+		RAMTotalSegs:        es.RAMTotalSegs,
+		SpillBytes:          es.SpillBytes,
+		SpillSegs:           es.SpillSegs,
+		SpillExperts:        es.SpillExperts,
+		AtRAMFloor:          es.AtRAMFloor,
+		VRAMExperts:         es.VRAMExperts,
+		RAMExperts:          es.RAMExperts,
+		SSDExperts:          es.SSDExperts,
+		CanGrowVRAM:         es.CanGrowVRAM,
+		CanGrowRAM:          es.CanGrowRAM,
+		Phase2RAMReady:      es.Phase2RAMReady,
+		SpillCompactions:    es.SpillCompactions,
+		SpillReclaimedBytes: es.SpillReclaimedBytes,
+	}
+}
+
+func (b *managerElasticBackend) ShrinkVRAM(segs int, sysRAMKeepMiB uint64) (int, error) {
+	eng := b.m.EngineSnapshot()
+	if eng == nil {
+		return 0, nil
+	}
+	shrunk, _, _, err := eng.ShrinkVRAMSegments(segs, sysRAMKeepMiB)
+	return shrunk, err
+}
+
+func (b *managerElasticBackend) ShedOwnRegion() uint64 {
+	eng := b.m.EngineSnapshot()
+	if eng == nil {
+		return 0
+	}
+	return eng.ShedPrefillWorkspace()
+}
+
+func (b *managerElasticBackend) GrowVRAMOne() (int, error) {
+	eng := b.m.EngineSnapshot()
+	if eng == nil {
+		return 0, nil
+	}
+	restored, _, _, err := eng.GrowVRAMOneSegment()
+	return restored, err
+}
+
+func (b *managerElasticBackend) ShrinkRAM(segs int) int {
+	eng := b.m.EngineSnapshot()
+	if eng == nil {
+		return 0
+	}
+	shrunk, _ := eng.ShrinkRAMSegments(segs)
+	return shrunk
+}
+
+func (b *managerElasticBackend) GrowRAMOne() (int, error) {
+	eng := b.m.EngineSnapshot()
+	if eng == nil {
+		return 0, nil
+	}
+	return eng.GrowRAMOneSegment()
+}
+
+func (b *managerElasticBackend) UnloadForPressure(_ string) error {
+	// Caller holds b.m.opMu.Lock(), guaranteeing inFlight == 0.
+	return b.m.unloadWithOpMuHeld()
+}
+
 func NewManager(cfg Config) (*Manager, error) {
+	cfg.Elastic = cfg.Elastic.Normalized()
 	m := &Manager{
 		cfg:        cfg,
 		state:      StateUnloaded,
 		lastActive: time.Now(),
 		stopCh:     make(chan struct{}),
 	}
+	m.elasticCtrl = elastic.NewController(cfg.Elastic, &managerElasticBackend{m: m})
 
 	if !cfg.LazyLoad {
 		if err := m.Load(); err != nil {
@@ -76,10 +186,9 @@ func NewManager(cfg Config) (*Manager, error) {
 		}
 	}
 
-	if cfg.IdleUnloadSec > 0 {
-		m.stopWG.Add(1)
-		go m.idleWatchdog()
-	}
+	// Always run the lightweight 500ms idle watchdog when idle-unload OR elastic OR manual /v1/vram may be used.
+	m.stopWG.Add(1)
+	go m.idleWatchdog()
 	return m, nil
 }
 
@@ -91,21 +200,35 @@ func (m *Manager) Close() {
 
 func (m *Manager) idleWatchdog() {
 	defer m.stopWG.Done()
-	tick := time.NewTicker(500 * time.Millisecond)
+	tick := time.NewTicker(m.cfg.Elastic.TickInterval)
 	defer tick.Stop()
 	for {
 		select {
 		case <-m.stopCh:
 			return
-		case <-tick.C:
+		case now := <-tick.C:
+			// Principle #1: NEVER shrink/grow/unload during inference!
+			// TryLock returns false immediately whenever any request holds opMu.RLock().
+			if !m.opMu.TryLock() {
+				continue
+			}
+			// 1. Standard idle-unload timeout check
 			m.mu.Lock()
-			shouldUnload := m.state == StateReady &&
+			shouldIdleUnload := m.cfg.IdleUnloadSec > 0 &&
+				m.state == StateReady &&
 				m.inFlight.Load() == 0 &&
 				time.Since(m.lastActive) >= time.Duration(m.cfg.IdleUnloadSec)*time.Second
 			m.mu.Unlock()
-			if shouldUnload {
-				_ = m.Unload()
+			if shouldIdleUnload {
+				_ = m.unloadWithOpMuHeld()
+				m.opMu.Unlock()
+				continue
 			}
+			// 2. Phase 6 Elastic hysteresis tick (idle-only!)
+			if m.elasticCtrl != nil {
+				_ = m.elasticCtrl.Step(now)
+			}
+			m.opMu.Unlock()
 		}
 	}
 }
@@ -114,6 +237,9 @@ func (m *Manager) idleWatchdog() {
 // Both initialize concurrently; Engine waits on visionGate right before sizing Tier 1 Expert Cache.
 // If either fails, the other is cleanly unloaded and the gate closed to prevent deadlock.
 func (m *Manager) Load() error {
+	m.loadMu.Lock()
+	defer m.loadMu.Unlock()
+
 	m.mu.Lock()
 	if m.state == StateReady {
 		m.mu.Unlock()
@@ -172,6 +298,14 @@ func (m *Manager) Load() error {
 // Unload cleanly stops Phase 2 background RAM expansion and frees 100% of Engine + Vision VRAM & SysRAM.
 // Blocks/refuses if requests are currently in flight.
 func (m *Manager) Unload() error {
+	if !m.opMu.TryLock() {
+		return fmt.Errorf("cannot unload while requests are in flight or elastic maintenance is active")
+	}
+	defer m.opMu.Unlock()
+	return m.unloadWithOpMuHeld()
+}
+
+func (m *Manager) unloadWithOpMuHeld() error {
 	m.mu.Lock()
 	if m.state == StateUnloaded {
 		m.mu.Unlock()
@@ -203,19 +337,25 @@ func (m *Manager) Unload() error {
 }
 
 // Acquire ensures the Engine (and Vision if configured) is loaded and increments the in-flight reference count.
-// Caller MUST call Release() when done.
+// Holds opMu.RLock() until Release() so Elastic Memory NEVER shrinks/grows/unloads during active inference.
+// If Phase 4 extreme-pressure unload ran at the request boundary, Acquire transparently reloads via Load().
 func (m *Manager) Acquire() (*engine.Engine, *vision.Encoder, error) {
-	if err := m.Load(); err != nil {
-		return nil, nil, err
+	for {
+		if err := m.Load(); err != nil {
+			return nil, nil, err
+		}
+		m.opMu.RLock()
+		m.mu.Lock()
+		if m.state == StateReady && m.eng != nil {
+			m.inFlight.Add(1)
+			m.lastActive = time.Now()
+			eng, vis := m.eng, m.vis
+			m.mu.Unlock()
+			return eng, vis, nil
+		}
+		m.mu.Unlock()
+		m.opMu.RUnlock()
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.state != StateReady || m.eng == nil {
-		return nil, nil, fmt.Errorf("engine not ready (state=%s)", m.state)
-	}
-	m.inFlight.Add(1)
-	m.lastActive = time.Now()
-	return m.eng, m.vis, nil
 }
 
 func (m *Manager) Release() {
@@ -223,6 +363,32 @@ func (m *Manager) Release() {
 	m.lastActive = time.Now()
 	m.mu.Unlock()
 	m.inFlight.Add(-1)
+	m.opMu.RUnlock()
+}
+
+// ElasticStatus returns live Elastic Memory telemetry (safe even when unloaded).
+func (m *Manager) ElasticStatus() elastic.Status {
+	return m.elasticCtrl.Status(time.Now())
+}
+
+// SetManualVRAMReserve sets the manual reserve override from POST /v1/vram {"reserve_mib": X},
+// applying an immediate shrink if currently idle (never interrupting in-flight inference).
+func (m *Manager) SetManualVRAMReserve(reserveMiB uint64) elastic.Status {
+	m.elasticCtrl.SetManualReserve(reserveMiB)
+	if m.opMu.TryLock() {
+		_ = m.elasticCtrl.ApplyManualReserveNow(time.Now())
+		m.opMu.Unlock()
+	}
+	return m.elasticCtrl.Status(time.Now())
+}
+
+// StepElasticNow runs a single idle elastic tick immediately (useful for deterministic testing).
+func (m *Manager) StepElasticNow(now time.Time) elastic.Action {
+	if !m.opMu.TryLock() {
+		return elastic.ActionNone
+	}
+	defer m.opMu.Unlock()
+	return m.elasticCtrl.Step(now)
 }
 
 func (m *Manager) Status() Status {

@@ -125,7 +125,9 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		desiredT = prefill.DefaultChunkTokens
 	}
 
-	if e.pf != nil && e.pf.ws != nil && e.pf.ws.MaxTokens() >= desiredT {
+	totalExps := e.Cfg.BlockCount * e.Cfg.ExpertCount
+	needRing := e.Metrics.VRAMExpertCount < totalExps
+	if e.pf != nil && e.pf.ws != nil && e.pf.ws.MaxTokens() >= desiredT && (!needRing || e.pf.ring != nil) {
 		return e.pf, nil
 	}
 	ps := e.pf
@@ -196,9 +198,9 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		availVRAM = budgets[1].Budget - budgets[1].Usage
 	}
 	// Allocate compact 64-slot ReBAR double-buffered streaming ring (192 MiB -> 32+32 half-ring) to maximize chunk own_region!
-	if ps.ring == nil && e.Metrics.RAMExpertCount > 0 {
+	if ps.ring == nil && e.Metrics.VRAMExpertCount < totalExps {
 		ringSlots := 64 // 192 MiB (32+32 double buffer, overlaps 12t PCIe 22 GB/s with 16-way GPU compute!)
-		if availVRAM < (1024 << 20) {
+		if e.ownRegionShed || availVRAM < (1024<<20) {
 			ringSlots = 32 // 96 MiB minimal ring
 		}
 		ring, err := prefill.NewReBARExpertRing(e.vkCtx, ringSlots)
@@ -215,6 +217,11 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	}
 
 	targetT := desiredT
+	// While own_region is shed under VRAM pressure (Spec 7.2), cap Prefill workspace to minimal 256-token chunk
+	// until Tier 1 VRAM Expert Cache has fully recovered!
+	if e.ownRegionShed && targetT > 256 {
+		targetT = 256
+	}
 	safeBudget := uint64(512 << 20)
 	if availVRAM > (640 << 20) {
 		safeBudget = availVRAM - (384 << 20)

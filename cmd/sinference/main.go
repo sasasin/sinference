@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
+	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/lifecycle"
 	"github.com/sasasin/sinference/internal/server"
@@ -44,7 +46,23 @@ func main() {
 	cpuWorkers := flag.Int("cpu-workers", 0, "physical-core AVX2 miss workers (0 = auto)")
 	lazyLoad := flag.Bool("lazy-load", false, "start HTTP server immediately and load model on first request or POST /v1/load")
 	idleUnload := flag.Int("idle-unload", 0, "automatically unload model after N idle seconds (0 = disabled)")
+	elasticVRAMKeep := flag.Uint64("elastic-vram-keep-mib", 0, "declarative target free VRAM headroom in MiB (0 = disabled; typical 1280)")
+	elasticSysRAMKeep := flag.Uint64("elastic-sysram-keep-mib", 0, "declarative target MemAvailable SysRAM headroom in MiB (0 = disabled; typical 4096)")
+	elasticPressureUnload := flag.Int("elastic-pressure-unload-s", 30, "early idle-unload after N seconds of extreme pressure at floor (0 = disabled)")
 	flag.Parse()
+
+	explicitFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+	if err := validateElasticFlags(explicitFlags, *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload); err != nil {
+		log.Fatalf("flag error: %v", err)
+	}
+
+	effKeepVRAM := *keepVRAM
+	if *elasticVRAMKeep > 0 {
+		effKeepVRAM = *elasticVRAMKeep
+	}
 
 	adaptCfg := engine.DefaultAdaptConfig()
 	if *adaptSwaps <= 0 {
@@ -53,29 +71,37 @@ func main() {
 		adaptCfg.MaxSwaps = *adaptSwaps
 	}
 
-	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, vram-keep=%d MiB, vision=%v, mtp=%v, spec=%v, adapt=%v)",
-		*addr, *lazyLoad, *idleUnload, *keepVRAM, *mmproj != "", *mtp != "", !*disableSpec, adaptCfg.Enabled)
+	elasticCfg := elastic.Config{
+		VRAMKeepMiB:       *elasticVRAMKeep,
+		SysRAMKeepMiB:     *elasticSysRAMKeep,
+		PressureUnloadSec: *elasticPressureUnload,
+	}
+
+	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, vram-keep=%d MiB, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, vision=%v, mtp=%v, spec=%v, adapt=%v)",
+		*addr, *lazyLoad, *idleUnload, effKeepVRAM, *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload, *mmproj != "", *mtp != "", !*disableSpec, adaptCfg.Enabled)
 
 	mgr, err := lifecycle.NewManager(lifecycle.Config{
 		EngineOpts: engine.Options{
-			Shard1Path:         *shard1,
-			Shard2Path:         *shard2,
-			Shard3Path:         *shard3,
-			ProfilePath:        *profile,
-			ESPPath:            *esp,
-			MTPPath:            *mtp,
-			DraftVocabPath:     *draftVocab,
-			KeepVRAMMiB:        *keepVRAM,
-			MaxVRAMSegments:    *maxVRAMSegs,
-			CopyRAMExperts:     *copyRAM,
-			KVResidentCells:    *kvCells,
-			CPUWorkers:         *cpuWorkers,
-			DisableSpeculative: *disableSpec,
-			Adapt:              adaptCfg,
+			Shard1Path:           *shard1,
+			Shard2Path:           *shard2,
+			Shard3Path:           *shard3,
+			ProfilePath:          *profile,
+			ESPPath:              *esp,
+			MTPPath:              *mtp,
+			DraftVocabPath:       *draftVocab,
+			KeepVRAMMiB:          effKeepVRAM,
+			ElasticSysRAMKeepMiB: *elasticSysRAMKeep,
+			MaxVRAMSegments:      *maxVRAMSegs,
+			CopyRAMExperts:       *copyRAM,
+			KVResidentCells:      *kvCells,
+			CPUWorkers:           *cpuWorkers,
+			DisableSpeculative:   *disableSpec,
+			Adapt:                adaptCfg,
 		},
 		MMProjPath:    *mmproj,
 		LazyLoad:      *lazyLoad,
 		IdleUnloadSec: *idleUnload,
+		Elastic:       elasticCfg,
 	})
 	if err != nil {
 		log.Fatalf("lifecycle init failed: %v", err)
@@ -108,4 +134,35 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("server error: %v", err)
 	}
+}
+
+// validateElasticFlags enforces Section 7.1 #3: declarative elastic flags are strictly mutually exclusive
+// with static memory budget flags (rejecting mixed usage with a clear error).
+func validateElasticFlags(explicit map[string]bool, elasticVRAMKeep, elasticSysRAMKeep uint64, pressureUnloadSec int) error {
+	if pressureUnloadSec < 0 {
+		return fmt.Errorf("--elastic-pressure-unload-s must be >= 0 (got %d)", pressureUnloadSec)
+	}
+	elasticActive := elasticVRAMKeep > 0 || elasticSysRAMKeep > 0 || explicit["elastic-vram-keep-mib"] || explicit["elastic-sysram-keep-mib"]
+	if !elasticActive {
+		return nil
+	}
+	staticFlags := []string{
+		"vram-keep-mib",
+		"vram-reserve-mib",
+		"max-vram-segs",
+		"resident-budget-gib",
+		"ram-experts-gb",
+		"ssd-experts",
+		"kv-grow",
+	}
+	var conflicts []string
+	for _, sf := range staticFlags {
+		if explicit[sf] {
+			conflicts = append(conflicts, "--"+sf)
+		}
+	}
+	if len(conflicts) > 0 {
+		return fmt.Errorf("elastic memory flags (--elastic-vram-keep-mib / --elastic-sysram-keep-mib) cannot be combined with static memory budget flags: %s", strings.Join(conflicts, ", "))
+	}
+	return nil
 }

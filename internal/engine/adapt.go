@@ -207,19 +207,24 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, b *pendingAdaptBatch) {
 		hot := &e.expertLocs[it.hotFlat]
 		cold := &e.expertLocs[it.coldFlat]
 		// Only commit if tiers haven't changed externally (e.g. Elastic shrink)
-		if hot.Tier != TierRAM || cold.Tier != TierVRAM {
+		if hot.Tier == TierVRAM || cold.Tier != TierVRAM {
 			continue
 		}
-		// Demote cold VRAM expert back to its host pointer (zero-copy mmap or RAM seg already holds cold if backed;
-		// wait: complement RAM pool doesn't duplicate VRAM, so demoted cold falls back to shard2 zero-copy mmap!).
-		cold.Tier = TierRAM
+		// If hot came from an unpinned D2H SpillSegment, decrement that spill segment's live count!
+		if hot.Tier == TierSpill {
+			if sp, ok := e.spillSegs[hot.SegIdx]; ok && sp.LiveCount > 0 {
+				sp.LiveCount--
+			}
+		}
+		// Demote cold VRAM expert back to Shard 2 mmap fallback (TierSSD)
+		cold.Tier = TierSSD
 		cold.SegIdx = -1
 		cold.BDAGate, cold.BDAUp, cold.BDADown = 0, 0, 0
 		cold.PtrGate = it.ptrGate
 		cold.PtrUp = it.ptrUp
 		cold.PtrDown = it.ptrDown
 
-		// Promote hot RAM expert to the newly uploaded VRAM slot!
+		// Promote hot expert to the newly uploaded VRAM slot!
 		hot.Tier = TierVRAM
 		hot.SegIdx = it.vramSeg
 		hot.Offset = it.vramOff
@@ -282,7 +287,7 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 	for flat, sc := range ac.scores {
 		loc := &e.expertLocs[flat]
 		blob := align64(loc.GateSize) + align64(loc.UpSize) + align64(loc.DownSize)
-		if loc.Tier == TierRAM && sc > 0.5 && loc.PtrGate != nil {
+		if loc.Tier != TierVRAM && sc > 0.5 && loc.PtrGate != nil {
 			hotRAM = append(hotRAM, cand{flat: flat, score: sc, blob: blob})
 		} else if loc.Tier == TierVRAM {
 			coldVRAM = append(coldVRAM, cand{flat: flat, score: sc, blob: blob})

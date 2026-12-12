@@ -34,8 +34,10 @@ type Options struct {
 	ESPPath            string
 	MTPPath            string          // optional mtp-q2_0.gguf for speculative decoding
 	DraftVocabPath     string          // optional draft_vocab_ja_en_code.bin (58,625 vocab IDs)
-	KeepVRAMMiB        uint64          // VRAM headroom reserved for desktop/OS (default 2048 MiB)
-	MaxVRAMSegments    int             // if > 0, caps Tier 1 VRAM 512 MiB expert segments (useful for fixed-slot Gate A/B testing)
+	KeepVRAMMiB         uint64          // VRAM headroom reserved for desktop/OS (default 2048 MiB)
+	ElasticSysRAMKeepMiB uint64         // optional initial SysRAM headroom for Phase 2 RAM load (0 = load all complement RAM)
+	ElasticVRAMFloorMiB uint64          // optional minimum VRAM expert floor in MiB (0 = default 1024 MiB = 2 segs)
+	MaxVRAMSegments     int             // if > 0, caps Tier 1 VRAM 512 MiB expert segments (useful for fixed-slot Gate A/B testing)
 	CopyRAMExperts     bool            // if true, copies complement experts into 512 MiB off-heap mmap segments; if false, uses Shard 2 mmap zero-copy
 	KVResidentCells    int             // VRAM resident KV cells per QSA layer (default 32768)
 	CPUWorkers         int             // physical-core AVX2 workers (0 = auto 11 on 3900XT)
@@ -251,6 +253,21 @@ type Engine struct {
 	vramSegs   []*VRAMSegment
 	ramSegs    []*RAMSegment
 	expertLocs []ExpertLoc // [48 * 512]
+
+	// Phase 6 Elastic Memory state (D2H unpinned spill pool, reusable 16 MiB bounce buffer, O_DIRECT reload metadata)
+	shard2Path          string
+	expertMeta          []expertFileMeta // [48 * 512] static file offsets & profile rank
+	vramMaxSegs         int              // full-capacity upper bound for VRAM grow (even if started under pressure)
+	vramFloorBytes      uint64           // unrounded floor bytes; floor_seg_bytes = ceilSeg(vramFloorBytes)
+	ownRegionShed       bool             // true after Stage-2 own_region shed until VRAM expert cache fully recovers
+	spillSegs           map[int]*SpillSegment
+	nextSpillID         int
+	elasticBounceBuf    *vk.Buffer
+	elasticBounceMem    []byte
+	elasticPool         *vk.CommandPool
+	elasticCB           *vk.CommandBuffer
+	spillCompactions    int64
+	spillReclaimedBytes int64
 
 	// Phase 2 background RAM expansion coordination (cleanly cancelled on Close)
 	locMu        sync.RWMutex
@@ -586,7 +603,12 @@ func (e *Engine) Close() {
 		s.Free()
 	}
 	e.ramSegs = nil
+	for _, sp := range e.spillSegs {
+		sp.Free()
+	}
+	e.spillSegs = nil
 	if e.vkCtx != nil {
+		e.closeElasticBounce()
 		e.closePrefill()
 		for _, s := range e.vramSegs {
 			e.vkCtx.DestroyBuffer(s.Buf)

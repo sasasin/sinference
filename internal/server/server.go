@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/lifecycle"
 )
@@ -52,6 +53,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /load", s.handleLoad)
 	s.mux.HandleFunc("POST /v1/unload", s.handleUnload)
 	s.mux.HandleFunc("POST /unload", s.handleUnload)
+	s.mux.HandleFunc("GET /v1/elastic", s.handleElastic)
+	s.mux.HandleFunc("POST /v1/vram", s.handleVRAMReserve)
 	s.mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
 	s.mux.HandleFunc("POST /v1/responses", s.handleResponses)
 	s.mux.HandleFunc("POST /v1/messages", s.handleAnthropicMessages)
@@ -107,6 +110,74 @@ func (s *Server) handleUnload(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.mgr.Status())
+}
+
+func (s *Server) handleElastic(w http.ResponseWriter, _ *http.Request) {
+	if s.mgr != nil {
+		writeJSON(w, http.StatusOK, s.mgr.ElasticStatus())
+		return
+	}
+	if s.eng != nil {
+		es := s.eng.ElasticSnapshot()
+		writeJSON(w, http.StatusOK, elastic.Status{
+			Enabled:             false,
+			Loaded:              true,
+			VRAMTotalMiB:        es.VRAMTotalBytes >> 20,
+			VRAMFreeMiB:         es.VRAMFreeBytes >> 20,
+			VRAMMappedBytes:     es.VRAMMappedBytes,
+			VRAMFloorSegBytes:   es.VRAMFloorSegBytes,
+			VRAMMaxSegBytes:     es.VRAMMaxSegBytes,
+			VRAMSegs:            es.VRAMSegs,
+			VRAMMaxSegs:         es.VRAMMaxSegs,
+			OwnRegionBytes:      es.OwnRegionBytes,
+			OwnRegionShed:       es.OwnRegionShed,
+			AtVRAMFloor:         es.AtVRAMFloor,
+			RAMAvailMiB:         es.RAMAvailBytes >> 20,
+			RAMMappedBytes:      es.RAMMappedBytes,
+			RAMLoadedSegs:       es.RAMLoadedSegs,
+			RAMTotalSegs:        es.RAMTotalSegs,
+			SpillBytes:          es.SpillBytes,
+			SpillSegs:           es.SpillSegs,
+			SpillExperts:        es.SpillExperts,
+			AtRAMFloor:          es.AtRAMFloor,
+			VRAMExperts:         es.VRAMExperts,
+			RAMExperts:          es.RAMExperts,
+			SSDExperts:          es.SSDExperts,
+			SpillCompactions:    es.SpillCompactions,
+			SpillReclaimedBytes: es.SpillReclaimedBytes,
+		})
+		return
+	}
+	vTot, _, vFree, _ := engine.ReadSysfsVRAM()
+	writeJSON(w, http.StatusOK, elastic.Status{
+		Enabled:      false,
+		Loaded:       false,
+		VRAMTotalMiB: vTot >> 20,
+		VRAMFreeMiB:  vFree >> 20,
+		RAMAvailMiB:  engine.ReadMemAvailableBytes() >> 20,
+	})
+}
+
+type vramReserveRequest struct {
+	ReserveMiB *int64 `json:"reserve_mib"`
+}
+
+func (s *Server) handleVRAMReserve(w http.ResponseWriter, r *http.Request) {
+	if s.mgr == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "lifecycle manager not configured"})
+		return
+	}
+	var req vramReserveRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid JSON: %v", err)})
+		return
+	}
+	if req.ReserveMiB == nil || *req.ReserveMiB < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reserve_mib must be a non-negative integer"})
+		return
+	}
+	st := s.mgr.SetManualVRAMReserve(uint64(*req.ReserveMiB))
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

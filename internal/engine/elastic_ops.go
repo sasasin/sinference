@@ -1,0 +1,1234 @@
+package engine
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"unsafe"
+
+	"github.com/sasasin/sinference/internal/iouring"
+	"github.com/sasasin/sinference/internal/prefill"
+	"github.com/sasasin/sinference/internal/spirv"
+	"github.com/sasasin/sinference/internal/vk"
+)
+
+const elasticBounceBytes = 16 * 1024 * 1024 // Single reusable 16 MiB pinned host bounce buffer (Phase 0 Lock #3)
+
+type expertFileMeta struct {
+	layer, expert int
+	flat          int
+	rank          int
+	fileOrder     uint64
+	gFileOff      uint64
+	uFileOff      uint64
+	dFileOff      uint64
+	gSz, uSz, dSz uint64
+	aG, aU, aD    uint64
+	blobSz        uint64
+	homeRAMSeg    int
+	homeRAMOff    uint64
+}
+
+// ElasticStats reports live Tier 1/2/3 & own_region telemetry for GET /v1/elastic and the hysteresis controller.
+type ElasticStats struct {
+	VRAMTotalBytes      uint64 `json:"vram_total_bytes"`
+	VRAMFreeBytes       uint64 `json:"vram_free_bytes"`
+	VRAMMappedBytes     uint64 `json:"vram_mapped_bytes"`
+	VRAMFloorSegBytes   uint64 `json:"vram_floor_seg_bytes"`
+	VRAMMaxSegBytes     uint64 `json:"vram_max_seg_bytes"`
+	VRAMSegs            int    `json:"vram_segs"`
+	VRAMMaxSegs         int    `json:"vram_max_segs"`
+	OwnRegionBytes      uint64 `json:"own_region_bytes"`
+	OwnRegionShed       bool   `json:"own_region_shed"`
+	AtVRAMFloor         bool   `json:"at_vram_floor"`
+	RAMAvailBytes       uint64 `json:"ram_avail_bytes"`
+	RAMMappedBytes      uint64 `json:"ram_mapped_bytes"`
+	RAMMaxSegBytes      uint64 `json:"ram_max_seg_bytes"`
+	RAMLoadedSegs       int    `json:"ram_loaded_segs"`
+	RAMTotalSegs        int    `json:"ram_total_segs"`
+	SpillBytes          uint64 `json:"spill_bytes"`
+	SpillSegs           int    `json:"spill_segs"`
+	SpillExperts        int    `json:"spill_experts"`
+	AtRAMFloor          bool   `json:"at_ram_floor"`
+	VRAMExperts         int    `json:"vram_experts"`
+	RAMExperts          int    `json:"ram_experts"`
+	SSDExperts          int    `json:"ssd_experts"`
+	CanGrowVRAM         bool   `json:"can_grow_vram"`
+	CanGrowRAM          bool   `json:"can_grow_ram"`
+	Phase2RAMReady      bool   `json:"phase2_ram_ready"`
+	SpillCompactions    int64  `json:"spill_compactions"`
+	SpillReclaimedBytes int64  `json:"spill_reclaimed_bytes"`
+}
+
+// ReadMemAvailableBytes reads Linux /proc/meminfo MemAvailable in bytes.
+func ReadMemAvailableBytes() uint64 {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "MemAvailable:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+					return kb * 1024
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// ReadSysfsVRAM queries Linux AMDGPU sysfs mem_info_vram_{total,used} across DRM cards,
+// selecting the discrete GPU with the largest VRAM capacity. Safe even when Vulkan is unloaded.
+func ReadSysfsVRAM() (totalBytes, usedBytes, freeBytes uint64, ok bool) {
+	matches, err := filepath.Glob("/sys/class/drm/card*/device/mem_info_vram_total")
+	if err != nil || len(matches) == 0 {
+		return 0, 0, 0, false
+	}
+	for _, totPath := range matches {
+		bTot, err := os.ReadFile(totPath)
+		if err != nil {
+			continue
+		}
+		tot, err := strconv.ParseUint(strings.TrimSpace(string(bTot)), 10, 64)
+		if err != nil || tot == 0 {
+			continue
+		}
+		usedPath := strings.TrimSuffix(totPath, "total") + "used"
+		bUsed, err := os.ReadFile(usedPath)
+		if err != nil {
+			continue
+		}
+		used, err := strconv.ParseUint(strings.TrimSpace(string(bUsed)), 10, 64)
+		if err != nil {
+			continue
+		}
+		if tot > totalBytes {
+			totalBytes = tot
+			usedBytes = used
+			if tot > used {
+				freeBytes = tot - used
+			} else {
+				freeBytes = 0
+			}
+			ok = true
+		}
+	}
+	return totalBytes, usedBytes, freeBytes, ok
+}
+
+func ceilSegmentBytes(bytes uint64) uint64 {
+	if bytes == 0 {
+		return 0
+	}
+	return ((bytes + SegmentBytes - 1) / SegmentBytes) * SegmentBytes
+}
+
+// QueryVRAMFreeBytes returns live total & free VRAM bytes using both VK_EXT_memory_budget and sysfs,
+// taking the conservative minimum of free VRAM when both are available.
+func (e *Engine) QueryVRAMFreeBytes() (totalBytes, freeBytes uint64) {
+	sysTot, _, sysFree, hasSys := ReadSysfsVRAM()
+	var vkTot, vkFree uint64
+	var hasVK bool
+	if e != nil && e.vkCtx != nil {
+		if budgets, err := e.vkCtx.QueryMemoryBudget(); err == nil && len(budgets) > 1 {
+			vkTot = budgets[1].Size
+			if budgets[1].Budget > budgets[1].Usage {
+				vkFree = budgets[1].Budget - budgets[1].Usage
+			}
+			hasVK = true
+		}
+	}
+	if hasSys && hasVK {
+		totalBytes = sysTot
+		if vkTot > totalBytes {
+			totalBytes = vkTot
+		}
+		freeBytes = sysFree
+		if vkFree < freeBytes {
+			freeBytes = vkFree
+		}
+		return totalBytes, freeBytes
+	}
+	if hasVK {
+		return vkTot, vkFree
+	}
+	if hasSys {
+		return sysTot, sysFree
+	}
+	return 0, 0
+}
+
+func (e *Engine) ensureElasticBounce() error {
+	if e.elasticBounceBuf != nil {
+		return nil
+	}
+	pool, err := e.vkCtx.CreateCommandPool()
+	if err != nil {
+		return err
+	}
+	cb, err := e.vkCtx.AllocCommandBuffer(pool)
+	if err != nil {
+		e.vkCtx.DestroyCommandPool(pool)
+		return err
+	}
+	buf, err := e.vkCtx.CreateBuffer(
+		elasticBounceBytes,
+		vk.BufUsageStorage|vk.BufUsageTransferSrc|vk.BufUsageTransferDst|vk.BufUsageBDA,
+		vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached,
+		0,
+	)
+	if err != nil {
+		e.vkCtx.DestroyCommandPool(pool)
+		return err
+	}
+	ptr, err := e.vkCtx.MapBuffer(buf)
+	if err != nil {
+		e.vkCtx.DestroyBuffer(buf)
+		e.vkCtx.DestroyCommandPool(pool)
+		return err
+	}
+	e.elasticPool = pool
+	e.elasticCB = cb
+	e.elasticBounceBuf = buf
+	e.elasticBounceMem = unsafe.Slice((*byte)(ptr), elasticBounceBytes)
+	return nil
+}
+
+func (e *Engine) closeElasticBounce() {
+	if e == nil || e.vkCtx == nil {
+		return
+	}
+	if e.elasticBounceBuf != nil {
+		e.vkCtx.DestroyBuffer(e.elasticBounceBuf)
+		e.elasticBounceBuf = nil
+		e.elasticBounceMem = nil
+	}
+	if e.elasticPool != nil {
+		e.vkCtx.DestroyCommandPool(e.elasticPool)
+		e.elasticPool = nil
+		e.elasticCB = nil
+	}
+}
+
+func (e *Engine) elasticQueueIdx() uint32 {
+	if e.vkCtx.Info.QueueCount > 3 {
+		return 3 // Q3: Adaptive Swap / D2H spill queue
+	}
+	return 0
+}
+
+// copyVRAMToHostLocked copies len(dst) bytes from pure DEVICE_LOCAL VRAM srcBDA into unpinned host slice dst
+// via the single reusable 16 MiB pinned bounce buffer + CopyVec4Shader (28.5 GB/s D2H, 0 ms KFD eviction).
+func (e *Engine) copyVRAMToHostLocked(srcBDA uint64, dst []byte) error {
+	if len(dst) == 0 {
+		return nil
+	}
+	if err := e.ensureElasticBounce(); err != nil {
+		return err
+	}
+	qIdx := e.elasticQueueIdx()
+	for off := 0; off < len(dst); off += elasticBounceBytes {
+		end := off + elasticBounceBytes
+		if end > len(dst) {
+			end = len(dst)
+		}
+		n := end - off
+		aligned := (n + 15) &^ 15
+		pc := spirv.CopyVec4PushConst{
+			SrcAddr: srcBDA + uint64(off),
+			DstAddr: e.elasticBounceBuf.BDA,
+			Count:   uint32(aligned / 16),
+			Stride:  512 * 256,
+		}
+		if err := e.vkCtx.BeginCmd(e.elasticCB, vk.CmdUsageOneTime); err != nil {
+			return err
+		}
+		e.vkCtx.CmdBindDispatch(e.elasticCB, e.pipeCopyVec4, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 512, 1, 1)
+		if err := e.vkCtx.EndCmd(e.elasticCB); err != nil {
+			return err
+		}
+		if err := e.vkCtx.SubmitAndWait(qIdx, e.elasticCB); err != nil {
+			return err
+		}
+		copy(dst[off:end], e.elasticBounceMem[:n])
+	}
+	return nil
+}
+
+// copyHostToVRAMLocked copies len(src) bytes from host slice src to DEVICE_LOCAL VRAM dstBDA
+// via the single reusable 16 MiB pinned bounce buffer + CopyVec4Shader (28.3 GB/s H2D).
+func (e *Engine) copyHostToVRAMLocked(dstBDA uint64, src []byte) error {
+	if len(src) == 0 {
+		return nil
+	}
+	if err := e.ensureElasticBounce(); err != nil {
+		return err
+	}
+	qIdx := e.elasticQueueIdx()
+	for off := 0; off < len(src); off += elasticBounceBytes {
+		end := off + elasticBounceBytes
+		if end > len(src) {
+			end = len(src)
+		}
+		n := end - off
+		copy(e.elasticBounceMem[:n], src[off:end])
+		aligned := (n + 15) &^ 15
+		for i := n; i < aligned; i++ {
+			e.elasticBounceMem[i] = 0
+		}
+		pc := spirv.CopyVec4PushConst{
+			SrcAddr: e.elasticBounceBuf.BDA,
+			DstAddr: dstBDA + uint64(off),
+			Count:   uint32(aligned / 16),
+			Stride:  512 * 256,
+		}
+		if err := e.vkCtx.BeginCmd(e.elasticCB, vk.CmdUsageOneTime); err != nil {
+			return err
+		}
+		e.vkCtx.CmdBindDispatch(e.elasticCB, e.pipeCopyVec4, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 512, 1, 1)
+		if err := e.vkCtx.EndCmd(e.elasticCB); err != nil {
+			return err
+		}
+		if err := e.vkCtx.SubmitAndWait(qIdx, e.elasticCB); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Engine) prepareElasticOpLocked() {
+	if e.adapt != nil {
+		e.adapt.FlushPending(e)
+	}
+	if e.vkCtx != nil {
+		_ = e.vkCtx.DeviceWaitIdle()
+	}
+}
+
+func (e *Engine) stopPhase2RAMLocked() {
+	if !e.Metrics.Phase2RAMReady.Load() {
+		e.phase2Cancel.Store(true)
+		e.phase2WG.Wait()
+		e.Metrics.Phase2RAMReady.Store(true)
+	}
+}
+
+func (e *Engine) ownRegionBytesLocked() uint64 {
+	if e.pf == nil {
+		return 0
+	}
+	var sum uint64
+	if e.pf.ws != nil {
+		sum += e.pf.ws.TotalVRAMBytes
+	}
+	if e.pf.ring != nil {
+		sum += uint64(e.pf.ring.NumSlots()) * prefill.RingSlotBytes
+	}
+	return sum
+}
+
+func (e *Engine) refreshTierMetricsLocked() (vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs int) {
+	e.locMu.RLock()
+	for i := range e.expertLocs {
+		switch e.expertLocs[i].Tier {
+		case TierVRAM:
+			vramCnt++
+		case TierRAM:
+			ramCnt++
+		case TierSpill:
+			spillCnt++
+		default:
+			ssdCnt++
+		}
+	}
+	e.locMu.RUnlock()
+	for _, s := range e.ramSegs {
+		if s != nil && s.Mem != nil {
+			ramLoadedSegs++
+		}
+	}
+	e.Metrics.VRAMExpertCount = vramCnt
+	e.Metrics.RAMExpertCount = ramCnt + spillCnt
+	e.Metrics.VRAMExpertSegs = len(e.vramSegs)
+	e.Metrics.RAMExpertSegs = ramLoadedSegs
+	return vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs
+}
+
+// ElasticSnapshot captures live VRAM/SysRAM/Spill/own_region telemetry safely without modifying state.
+func (e *Engine) ElasticSnapshot() ElasticStats {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.elasticSnapshotLocked()
+}
+
+func (e *Engine) elasticSnapshotLocked() ElasticStats {
+	vTot, vFree := e.QueryVRAMFreeBytes()
+	ramAvail := ReadMemAvailableBytes()
+
+	vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs := e.refreshTierMetricsLocked()
+
+	vramMapped := uint64(len(e.vramSegs)) * SegmentBytes
+	vramFloorSeg := ceilSegmentBytes(e.vramFloorBytes)
+	vramMaxSeg := uint64(e.vramMaxSegs) * SegmentBytes
+	ownBytes := e.ownRegionBytesLocked()
+	// Spec 7.4 invariant: at_vram_floor MUST compare mapped_bytes <= floor_seg_bytes (segment-rounded!) && own_region_bytes == 0.
+	atVRAMFloor := vramMapped <= vramFloorSeg && ownBytes == 0
+
+	var spillBytes uint64
+	for _, sp := range e.spillSegs {
+		if sp != nil && sp.Mem != nil {
+			spillBytes += sp.Cap
+		}
+	}
+	ramMapped := uint64(ramLoadedSegs) * SegmentBytes
+	atRAMFloor := ramMapped == 0 && spillBytes == 0
+
+	canGrowVRAM := len(e.vramSegs) < e.vramMaxSegs && (spillCnt+ramCnt+ssdCnt) > 0
+	canGrowRAM := e.Metrics.Phase2RAMReady.Load() && ramLoadedSegs < len(e.ramSegs) && ssdCnt > 0
+
+	return ElasticStats{
+		VRAMTotalBytes:      vTot,
+		VRAMFreeBytes:       vFree,
+		VRAMMappedBytes:     vramMapped,
+		VRAMFloorSegBytes:   vramFloorSeg,
+		VRAMMaxSegBytes:     vramMaxSeg,
+		VRAMSegs:            len(e.vramSegs),
+		VRAMMaxSegs:         e.vramMaxSegs,
+		OwnRegionBytes:      ownBytes,
+		OwnRegionShed:       e.ownRegionShed,
+		AtVRAMFloor:         atVRAMFloor,
+		RAMAvailBytes:       ramAvail,
+		RAMMappedBytes:      ramMapped,
+		RAMMaxSegBytes:      uint64(len(e.ramSegs)) * SegmentBytes,
+		RAMLoadedSegs:       ramLoadedSegs,
+		RAMTotalSegs:        len(e.ramSegs),
+		SpillBytes:          spillBytes,
+		SpillSegs:           len(e.spillSegs),
+		SpillExperts:        spillCnt,
+		AtRAMFloor:          atRAMFloor,
+		VRAMExperts:         vramCnt,
+		RAMExperts:          ramCnt,
+		SSDExperts:          ssdCnt,
+		CanGrowVRAM:         canGrowVRAM,
+		CanGrowRAM:          canGrowRAM,
+		Phase2RAMReady:      e.Metrics.Phase2RAMReady.Load(),
+		SpillCompactions:    e.spillCompactions,
+		SpillReclaimedBytes: e.spillReclaimedBytes,
+	}
+}
+
+// SetVRAMFloorMiB adjusts the minimum VRAM expert cache floor (useful for testing/configuration).
+func (e *Engine) SetVRAMFloorMiB(floorMiB uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	fb := floorMiB * (1 << 20)
+	if maxB := uint64(e.vramMaxSegs) * SegmentBytes; fb > maxB {
+		fb = maxB
+	}
+	e.vramFloorBytes = fb
+}
+
+// ShedPrefillWorkspace performs Stage-2 VRAM liberation (Spec 7.2): releases Prefill own_region Workspace + ReBAR ring
+// while keeping compiled SPIR-V pipelines intact, and caps Prefill own_region until Tier 1 VRAM Expert Cache fully recovers.
+func (e *Engine) ShedPrefillWorkspace() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.shedPrefillWorkspaceLocked()
+}
+
+func (e *Engine) shedPrefillWorkspaceLocked() uint64 {
+	e.prepareElasticOpLocked()
+	freed := e.ownRegionBytesLocked()
+	if e.pf != nil {
+		if e.pf.ws != nil {
+			e.pf.ws.Close()
+			e.pf.ws = nil
+		}
+		if e.pf.ring != nil {
+			e.pf.ring.Close()
+			e.pf.ring = nil
+		}
+	}
+	e.ownRegionShed = true
+	return freed
+}
+
+// ShrinkVRAMSegments frees up to count tail 512 MiB VRAM segments down to floor_seg_bytes (Spec 7.2 & 7.3).
+// Live experts in each evicted VRAM segment are D2H-spilled via the reusable 16 MiB bounce buffer into an unpinned
+// 4 KiB anon mmap SpillSegment (demoting coldest regular RAM segments to SSD first if SysRAM is tight).
+func (e *Engine) ShrinkVRAMSegments(count int, sysRAMKeepMiB uint64) (shrunkSegs, spilledExperts, ssdDropped int, err error) {
+	if count <= 0 {
+		return 0, 0, 0, nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.prepareElasticOpLocked()
+
+	floorSegs := int(ceilSegmentBytes(e.vramFloorBytes) / SegmentBytes)
+	for shrunkSegs < count && len(e.vramSegs) > floorSegs {
+		sp, sd, errOne := e.shrinkTailVRAMSegmentLocked(sysRAMKeepMiB)
+		if errOne != nil {
+			return shrunkSegs, spilledExperts, ssdDropped, errOne
+		}
+		shrunkSegs++
+		spilledExperts += sp
+		ssdDropped += sd
+	}
+	e.refreshTierMetricsLocked()
+	return shrunkSegs, spilledExperts, ssdDropped, nil
+}
+
+func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssdDropped int, err error) {
+	tailIdx := len(e.vramSegs) - 1
+	if tailIdx < 0 {
+		return 0, 0, nil
+	}
+	tailSeg := e.vramSegs[tailIdx]
+
+	// Single source of truth: scan expertLocs for all live experts currently residing in tailIdx (~0.08 ms).
+	type tailItem struct {
+		flat   int
+		vOff   uint64
+		aG, aU uint64
+		gSz    uint64
+		uSz    uint64
+		dSz    uint64
+		blobSz uint64
+	}
+	var items []tailItem
+	var liveBytes uint64
+	e.locMu.RLock()
+	for flat := range e.expertLocs {
+		loc := &e.expertLocs[flat]
+		if loc.Tier == TierVRAM && loc.SegIdx == tailIdx {
+			aG := align64(loc.GateSize)
+			aU := align64(loc.UpSize)
+			aD := align64(loc.DownSize)
+			blob := aG + aU + aD
+			items = append(items, tailItem{
+				flat: flat, vOff: loc.Offset,
+				aG: aG, aU: aU,
+				gSz: loc.GateSize, uSz: loc.UpSize, dSz: loc.DownSize,
+				blobSz: blob,
+			})
+			liveBytes += blob
+		}
+	}
+	e.locMu.RUnlock()
+
+	sort.Slice(items, func(i, j int) bool { return items[i].vOff < items[j].vOff })
+
+	// Decide whether we can D2H spill into an unpinned 4 KiB RAM segment while honoring sysRAMKeepMiB.
+	// Temperature hierarchy (Spec 7.3): VRAM > Spill RAM > Regular RAM > SSD.
+	canSpill := false
+	needBytes := (liveBytes + 4095) &^ 4095
+	if len(items) > 0 && needBytes > 0 {
+		sysKeepBytes := sysRAMKeepMiB * (1 << 20)
+		// If SysRAM would drop below keep, demote coldest regular RAM segments to SSD first!
+		if sysKeepBytes > 0 {
+			for ReadMemAvailableBytes() < sysKeepBytes+needBytes {
+				if freed, _ := e.shrinkColdestRegularRAMLocked(); freed == 0 {
+					break
+				}
+			}
+			if ReadMemAvailableBytes() >= sysKeepBytes+needBytes {
+				canSpill = true
+			}
+		} else {
+			// No explicit sysram keep: allow spill as long as at least 1 GiB safety headroom remains.
+			if ReadMemAvailableBytes() >= needBytes+(1<<30) {
+				canSpill = true
+			}
+		}
+	}
+
+	if canSpill {
+		e.nextSpillID++
+		spID := e.nextSpillID
+		spSeg, errAlloc := AllocUnpinnedSpillSegment(spID, needBytes)
+		if errAlloc != nil {
+			canSpill = false
+		} else {
+			// Check if tail segment is tightly packed (fast contiguous 16 MiB D2H burst -> ~43 ms/seg!)
+			contiguous := liveBytes == tailSeg.Used && tailSeg.Used <= spSeg.Cap
+			var d2hErr error
+			if contiguous {
+				d2hErr = e.copyVRAMToHostLocked(tailSeg.Buf.BDA, spSeg.Mem[:tailSeg.Used])
+			} else {
+				cur := uint64(0)
+				for _, it := range items {
+					if d2hErr = e.copyVRAMToHostLocked(tailSeg.Buf.BDA+it.vOff, spSeg.Mem[cur:cur+it.blobSz]); d2hErr != nil {
+						break
+					}
+					cur += it.blobSz
+				}
+			}
+			if d2hErr != nil {
+				spSeg.Free()
+				canSpill = false
+			} else {
+				e.locMu.Lock()
+				cur := uint64(0)
+				for _, it := range items {
+					off := cur
+					if contiguous {
+						off = it.vOff
+					}
+					loc := &e.expertLocs[it.flat]
+					loc.Tier = TierSpill
+					loc.SegIdx = spID
+					loc.Offset = off
+					loc.BDAGate, loc.BDAUp, loc.BDADown = 0, 0, 0
+					loc.PtrGate = unsafe.Pointer(&spSeg.Mem[off])
+					loc.PtrUp = unsafe.Pointer(&spSeg.Mem[off+it.aG])
+					loc.PtrDown = unsafe.Pointer(&spSeg.Mem[off+it.aG+it.aU])
+					cur += it.blobSz
+				}
+				e.locMu.Unlock()
+				spSeg.Used = liveBytes
+				spSeg.LiveCount = len(items)
+				spSeg.TotalCount = len(items)
+				if e.spillSegs == nil {
+					e.spillSegs = make(map[int]*SpillSegment)
+				}
+				e.spillSegs[spID] = spSeg
+				spilled = len(items)
+			}
+		}
+	}
+
+	if !canSpill && len(items) > 0 {
+		// SysRAM truly cannot hold the spill: drop cleanly to Tier 3 SSD (Shard 2 mmap fallback)
+		e.locMu.Lock()
+		for _, it := range items {
+			l := it.flat / e.Cfg.ExpertCount
+			eid := uint64(it.flat % e.Cfg.ExpertCount)
+			pG, pU, pD := e.shard2ExpertPtrs(l, eid)
+			loc := &e.expertLocs[it.flat]
+			loc.Tier = TierSSD
+			loc.SegIdx = -1
+			loc.Offset = 0
+			loc.BDAGate, loc.BDAUp, loc.BDADown = 0, 0, 0
+			loc.PtrGate, loc.PtrUp, loc.PtrDown = pG, pU, pD
+		}
+		e.locMu.Unlock()
+		ssdDropped = len(items)
+	}
+
+	// Phase 0 Lock #2: destroy discrete 512 MiB BDA VkBuffer immediately (~0.10 ms, 0 MiB leak!)
+	e.vkCtx.DestroyBuffer(tailSeg.Buf)
+	e.vramSegs = e.vramSegs[:tailIdx]
+	return spilled, ssdDropped, nil
+}
+
+// GrowVRAMOneSegment allocates 1 discrete 512 MiB VRAM segment (0.09 ms), restores hottest off-VRAM experts
+// (priority: TierSpill -> TierRAM -> TierSSD), frees emptied spill segments, runs <50% survival auto-compaction,
+// and re-arms own_region capacity once Tier 1 VRAM Expert Cache has fully recovered (Spec 7.2 & 7.3).
+func (e *Engine) GrowVRAMOneSegment() (restored int, compactedSegs int, reclaimedBytes uint64, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.prepareElasticOpLocked()
+
+	if len(e.vramSegs) >= e.vramMaxSegs {
+		e.ownRegionShed = false
+		return 0, 0, 0, nil
+	}
+
+	// Gather candidates in strict temperature priority: TierSpill > TierRAM > TierSSD, then hotness rank.
+	type growCand struct {
+		flat     int
+		tier     ExpertTier
+		spillID  int
+		rank     int
+		adaptSc  float32
+		blobSz   uint64
+		aG, aU   uint64
+		gSz      uint64
+		uSz      uint64
+		dSz      uint64
+		ptrG     unsafe.Pointer
+		ptrU     unsafe.Pointer
+		ptrD     unsafe.Pointer
+	}
+	cands := make([]growCand, 0, 1024)
+	e.locMu.RLock()
+	for flat := range e.expertLocs {
+		loc := &e.expertLocs[flat]
+		if loc.Tier == TierVRAM {
+			continue
+		}
+		aG := align64(loc.GateSize)
+		aU := align64(loc.UpSize)
+		aD := align64(loc.DownSize)
+		var sc float32
+		if e.adapt != nil && flat < len(e.adapt.scores) {
+			sc = e.adapt.scores[flat]
+		}
+		rk := flat
+		if flat < len(e.expertMeta) {
+			rk = e.expertMeta[flat].rank
+		}
+		cands = append(cands, growCand{
+			flat: flat, tier: loc.Tier, spillID: loc.SegIdx, rank: rk, adaptSc: sc,
+			blobSz: aG + aU + aD, aG: aG, aU: aU,
+			gSz: loc.GateSize, uSz: loc.UpSize, dSz: loc.DownSize,
+			ptrG: loc.PtrGate, ptrU: loc.PtrUp, ptrD: loc.PtrDown,
+		})
+	}
+	e.locMu.RUnlock()
+
+	if len(cands) == 0 {
+		e.ownRegionShed = false
+		return 0, 0, 0, nil
+	}
+
+	sort.Slice(cands, func(i, j int) bool {
+		// Higher tier first: TierSpill(2) > TierRAM(1) > TierSSD(0)
+		if cands[i].tier != cands[j].tier {
+			return cands[i].tier > cands[j].tier
+		}
+		if cands[i].adaptSc != cands[j].adaptSc {
+			return cands[i].adaptSc > cands[j].adaptSc
+		}
+		return cands[i].rank < cands[j].rank
+	})
+
+	// Select prefix that fits in one 512 MiB VRAM segment
+	var chosen []growCand
+	var used uint64
+	for _, c := range cands {
+		if used+c.blobSz > SegmentBytes {
+			continue
+		}
+		chosen = append(chosen, c)
+		used += c.blobSz
+		if SegmentBytes-used < (512 << 10) { // < 512 KiB left: segment is full
+			break
+		}
+	}
+	if len(chosen) == 0 {
+		return 0, 0, 0, nil
+	}
+
+	// Allocate 1 discrete 512 MiB BDA VkBuffer (0.09 ms per Phase 0 Lock #2)
+	b, err := e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	if err != nil {
+		b, err = e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			return 0, 0, 0, fmt.Errorf("alloc VRAM grow segment: %w", err)
+		}
+	}
+	if err := e.ensureElasticBounce(); err != nil {
+		e.vkCtx.DestroyBuffer(b)
+		return 0, 0, 0, err
+	}
+
+	// Pack & H2D upload in <=16 MiB batches using the single reusable bounce buffer (zero 512 MiB host alloc!)
+	needDirectSSD := false
+	for _, c := range chosen {
+		if c.tier == TierSSD {
+			needDirectSSD = true
+			break
+		}
+	}
+	var directFile *os.File
+	var directFD int
+	var directBounce []byte
+	if needDirectSSD && e.shard2Path != "" {
+		if f, _, errOpen := iouring.OpenDirect(e.shard2Path); errOpen == nil {
+			directFile = f
+			directFD = int(f.Fd())
+			if mb, errM := syscall.Mmap(-1, 0, 2<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS); errM == nil {
+				directBounce = mb
+			}
+		}
+	}
+	if directFile != nil {
+		defer directFile.Close()
+	}
+	if directBounce != nil {
+		defer syscall.Munmap(directBounce)
+	}
+
+	type placedItem struct {
+		cand growCand
+		off  uint64
+	}
+	placed := make([]placedItem, 0, len(chosen))
+	segOff := uint64(0)
+	batchStart := uint64(0)
+	batchLen := uint64(0)
+	qIdx := e.elasticQueueIdx()
+
+	flushH2D := func() error {
+		if batchLen == 0 {
+			return nil
+		}
+		aligned := (batchLen + 15) &^ 15
+		for i := batchLen; i < aligned; i++ {
+			e.elasticBounceMem[i] = 0
+		}
+		pc := spirv.CopyVec4PushConst{
+			SrcAddr: e.elasticBounceBuf.BDA,
+			DstAddr: b.BDA + batchStart,
+			Count:   uint32(aligned / 16),
+			Stride:  512 * 256,
+		}
+		if err := e.vkCtx.BeginCmd(e.elasticCB, vk.CmdUsageOneTime); err != nil {
+			return err
+		}
+		e.vkCtx.CmdBindDispatch(e.elasticCB, e.pipeCopyVec4, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 512, 1, 1)
+		if err := e.vkCtx.EndCmd(e.elasticCB); err != nil {
+			return err
+		}
+		if err := e.vkCtx.SubmitAndWait(qIdx, e.elasticCB); err != nil {
+			return err
+		}
+		batchStart = segOff
+		batchLen = 0
+		return nil
+	}
+
+	for _, c := range chosen {
+		if batchLen+c.blobSz > elasticBounceBytes {
+			if err := flushH2D(); err != nil {
+				e.vkCtx.DestroyBuffer(b)
+				return 0, 0, 0, err
+			}
+		}
+		dst := e.elasticBounceMem[batchLen : batchLen+c.blobSz]
+		if c.tier == TierSSD && directBounce != nil && c.flat < len(e.expertMeta) {
+			meta := &e.expertMeta[c.flat]
+			if err := directReadInto(directFD, meta.gFileOff, dst[0:c.gSz], directBounce); err != nil {
+				e.vkCtx.DestroyBuffer(b)
+				return 0, 0, 0, err
+			}
+			if err := directReadInto(directFD, meta.uFileOff, dst[c.aG:c.aG+c.uSz], directBounce); err != nil {
+				e.vkCtx.DestroyBuffer(b)
+				return 0, 0, 0, err
+			}
+			if err := directReadInto(directFD, meta.dFileOff, dst[c.aG+c.aU:c.aG+c.aU+c.dSz], directBounce); err != nil {
+				e.vkCtx.DestroyBuffer(b)
+				return 0, 0, 0, err
+			}
+		} else {
+			copy(dst[0:c.gSz], unsafe.Slice((*byte)(c.ptrG), c.gSz))
+			copy(dst[c.aG:c.aG+c.uSz], unsafe.Slice((*byte)(c.ptrU), c.uSz))
+			copy(dst[c.aG+c.aU:c.aG+c.aU+c.dSz], unsafe.Slice((*byte)(c.ptrD), c.dSz))
+		}
+		placed = append(placed, placedItem{cand: c, off: segOff})
+		segOff += c.blobSz
+		batchLen += c.blobSz
+	}
+	if err := flushH2D(); err != nil {
+		e.vkCtx.DestroyBuffer(b)
+		return 0, 0, 0, err
+	}
+
+	newSegIdx := len(e.vramSegs)
+	e.vramSegs = append(e.vramSegs, &VRAMSegment{Buf: b, Used: segOff})
+
+	// Publish promoted experts atomically and decrement spill segment live counts
+	e.locMu.Lock()
+	for _, p := range placed {
+		loc := &e.expertLocs[p.cand.flat]
+		if loc.Tier == TierSpill {
+			if sp, ok := e.spillSegs[loc.SegIdx]; ok && sp.LiveCount > 0 {
+				sp.LiveCount--
+			}
+		}
+		loc.Tier = TierVRAM
+		loc.SegIdx = newSegIdx
+		loc.Offset = p.off
+		loc.BDAGate = b.BDA + p.off
+		loc.BDAUp = b.BDA + p.off + p.cand.aG
+		loc.BDADown = b.BDA + p.off + p.cand.aG + p.cand.aU
+	}
+	e.locMu.Unlock()
+
+	// Free emptied spill segments immediately and run <50% survival auto-compaction (Spec 7.3)
+	reclaimedEmpty := e.freeEmptySpillLocked()
+	compSegs, reclaimedComp, _ := e.compactSpillLocked()
+	reclaimedBytes = reclaimedEmpty + reclaimedComp
+
+	vramCnt, _, _, _, _ := e.refreshTierMetricsLocked()
+	// Re-arm Prefill own_region capacity ONLY after Tier 1 VRAM Expert Cache has fully recovered (Spec 7.2)
+	if len(e.vramSegs) >= e.vramMaxSegs || vramCnt >= e.Cfg.BlockCount*e.Cfg.ExpertCount {
+		e.ownRegionShed = false
+	}
+	return len(placed), compSegs, reclaimedBytes, nil
+}
+
+func (e *Engine) freeEmptySpillLocked() uint64 {
+	var freed uint64
+	for id, sp := range e.spillSegs {
+		if sp == nil {
+			delete(e.spillSegs, id)
+			continue
+		}
+		if sp.LiveCount <= 0 {
+			freed += sp.Cap
+			sp.Free()
+			delete(e.spillSegs, id)
+		}
+	}
+	return freed
+}
+
+// CompactSpillSegments compacts fragmented unpinned spill segments whose live survival rate is < 50%
+// into one minimal unpinned 4 KiB anon mmap segment and munmaps the fragmented segments (Spec 7.3).
+func (e *Engine) CompactSpillSegments() (compactedSegs int, reclaimedBytes uint64, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.prepareElasticOpLocked()
+	freedEmpty := e.freeEmptySpillLocked()
+	c, rec, err := e.compactSpillLocked()
+	e.refreshTierMetricsLocked()
+	return c, freedEmpty + rec, err
+}
+
+func (e *Engine) compactSpillLocked() (compactedSegs int, reclaimedBytes uint64, err error) {
+	if len(e.spillSegs) == 0 {
+		return 0, 0, nil
+	}
+	// Recompute exact live count per spill segment from expertLocs (100% immune to any AdaptiveCache drift)
+	livePerSeg := make(map[int]int, len(e.spillSegs))
+	e.locMu.RLock()
+	for flat := range e.expertLocs {
+		loc := &e.expertLocs[flat]
+		if loc.Tier == TierSpill {
+			livePerSeg[loc.SegIdx]++
+		}
+	}
+	e.locMu.RUnlock()
+
+	fragIDs := make(map[int]bool)
+	var oldCap uint64
+	for id, sp := range e.spillSegs {
+		if sp == nil {
+			continue
+		}
+		sp.LiveCount = livePerSeg[id]
+		if sp.LiveCount == 0 {
+			oldCap += sp.Cap
+			sp.Free()
+			delete(e.spillSegs, id)
+			compactedSegs++
+			continue
+		}
+		// Trigger auto-compaction when survival rate < 50% (Spec 7.3)
+		if sp.TotalCount > 0 && sp.LiveCount*2 < sp.TotalCount {
+			fragIDs[id] = true
+			oldCap += sp.Cap
+		}
+	}
+	if len(fragIDs) == 0 {
+		if oldCap > 0 {
+			e.spillReclaimedBytes += int64(oldCap)
+		}
+		return compactedSegs, oldCap, nil
+	}
+
+	type survItem struct {
+		flat   int
+		aG, aU uint64
+		gSz    uint64
+		uSz    uint64
+		dSz    uint64
+		blobSz uint64
+		ptrG   unsafe.Pointer
+		ptrU   unsafe.Pointer
+		ptrD   unsafe.Pointer
+	}
+	var survivors []survItem
+	var compactBytes uint64
+	e.locMu.RLock()
+	for flat := range e.expertLocs {
+		loc := &e.expertLocs[flat]
+		if loc.Tier == TierSpill && fragIDs[loc.SegIdx] {
+			aG := align64(loc.GateSize)
+			aU := align64(loc.UpSize)
+			aD := align64(loc.DownSize)
+			blob := aG + aU + aD
+			survivors = append(survivors, survItem{
+				flat: flat, aG: aG, aU: aU,
+				gSz: loc.GateSize, uSz: loc.UpSize, dSz: loc.DownSize,
+				blobSz: blob,
+				ptrG: loc.PtrGate, ptrU: loc.PtrUp, ptrD: loc.PtrDown,
+			})
+			compactBytes += blob
+		}
+	}
+	e.locMu.RUnlock()
+
+	if len(survivors) == 0 {
+		for id := range fragIDs {
+			if sp := e.spillSegs[id]; sp != nil {
+				sp.Free()
+				delete(e.spillSegs, id)
+				compactedSegs++
+			}
+		}
+		e.spillCompactions++
+		e.spillReclaimedBytes += int64(oldCap)
+		return compactedSegs, oldCap, nil
+	}
+
+	e.nextSpillID++
+	newID := e.nextSpillID
+	newSeg, err := AllocUnpinnedSpillSegment(newID, compactBytes)
+	if err != nil {
+		return compactedSegs, 0, err
+	}
+
+	// Copy survivors into minimal compact unpinned 4 KiB segment
+	cur := uint64(0)
+	offs := make([]uint64, len(survivors))
+	for i, s := range survivors {
+		copy(newSeg.Mem[cur:cur+s.gSz], unsafe.Slice((*byte)(s.ptrG), s.gSz))
+		copy(newSeg.Mem[cur+s.aG:cur+s.aG+s.uSz], unsafe.Slice((*byte)(s.ptrU), s.uSz))
+		copy(newSeg.Mem[cur+s.aG+s.aU:cur+s.aG+s.aU+s.dSz], unsafe.Slice((*byte)(s.ptrD), s.dSz))
+		offs[i] = cur
+		cur += s.blobSz
+	}
+	newSeg.Used = cur
+	newSeg.LiveCount = len(survivors)
+	newSeg.TotalCount = len(survivors)
+
+	// Atomically repoint surviving experts before munmapping fragmented segments!
+	e.locMu.Lock()
+	for i, s := range survivors {
+		off := offs[i]
+		loc := &e.expertLocs[s.flat]
+		loc.Tier = TierSpill
+		loc.SegIdx = newID
+		loc.Offset = off
+		loc.PtrGate = unsafe.Pointer(&newSeg.Mem[off])
+		loc.PtrUp = unsafe.Pointer(&newSeg.Mem[off+s.aG])
+		loc.PtrDown = unsafe.Pointer(&newSeg.Mem[off+s.aG+s.aU])
+	}
+	e.locMu.Unlock()
+
+	e.spillSegs[newID] = newSeg
+	for id := range fragIDs {
+		if sp := e.spillSegs[id]; sp != nil {
+			sp.Free()
+			delete(e.spillSegs, id)
+			compactedSegs++
+		}
+	}
+	var reclaimed uint64
+	if oldCap > newSeg.Cap {
+		reclaimed = oldCap - newSeg.Cap
+	}
+	e.spillCompactions++
+	e.spillReclaimedBytes += int64(reclaimed)
+	return compactedSegs, reclaimed, nil
+}
+
+// ShrinkRAMSegments demotes up to count coldest SysRAM segments to Tier 3 SSD via munmap (instant RSS release).
+// Demotes coldest regular Tier 2 RAM segments first; only demotes SpillSegments if regular RAM is already empty.
+func (e *Engine) ShrinkRAMSegments(count int) (shrunk int, freedBytes uint64) {
+	if count <= 0 {
+		return 0, 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.prepareElasticOpLocked()
+	e.stopPhase2RAMLocked()
+
+	for shrunk < count {
+		fb, ok := e.shrinkColdestRegularRAMLocked()
+		if ok {
+			shrunk++
+			freedBytes += fb
+			continue
+		}
+		// Regular RAM exhausted: demote coldest spill segment so SysRAM can reach at_ram_floor under extreme pressure
+		fbSpill, okSpill := e.shrinkColdestSpillLocked()
+		if okSpill {
+			shrunk++
+			freedBytes += fbSpill
+			continue
+		}
+		break
+	}
+	e.refreshTierMetricsLocked()
+	return shrunk, freedBytes
+}
+
+func (e *Engine) shrinkColdestRegularRAMLocked() (uint64, bool) {
+	e.stopPhase2RAMLocked()
+	for i := len(e.ramSegs) - 1; i >= 0; i-- {
+		seg := e.ramSegs[i]
+		if seg == nil || seg.Mem == nil {
+			continue
+		}
+		e.locMu.Lock()
+		for flat := range e.expertLocs {
+			loc := &e.expertLocs[flat]
+			if loc.Tier == TierRAM && loc.SegIdx == i {
+				l := flat / e.Cfg.ExpertCount
+				eid := uint64(flat % e.Cfg.ExpertCount)
+				pG, pU, pD := e.shard2ExpertPtrs(l, eid)
+				loc.Tier = TierSSD
+				loc.SegIdx = -1
+				loc.Offset = 0
+				loc.PtrGate, loc.PtrUp, loc.PtrDown = pG, pU, pD
+			}
+		}
+		e.locMu.Unlock()
+		seg.Free()
+		return SegmentBytes, true
+	}
+	return 0, false
+}
+
+func (e *Engine) shrinkColdestSpillLocked() (uint64, bool) {
+	if len(e.spillSegs) == 0 {
+		return 0, false
+	}
+	// Pick lowest-ID (oldest / coldest tail) spill segment
+	coldID := -1
+	for id := range e.spillSegs {
+		if coldID < 0 || id < coldID {
+			coldID = id
+		}
+	}
+	sp := e.spillSegs[coldID]
+	if sp == nil {
+		delete(e.spillSegs, coldID)
+		return 0, false
+	}
+	e.locMu.Lock()
+	for flat := range e.expertLocs {
+		loc := &e.expertLocs[flat]
+		if loc.Tier == TierSpill && loc.SegIdx == coldID {
+			l := flat / e.Cfg.ExpertCount
+			eid := uint64(flat % e.Cfg.ExpertCount)
+			pG, pU, pD := e.shard2ExpertPtrs(l, eid)
+			loc.Tier = TierSSD
+			loc.SegIdx = -1
+			loc.Offset = 0
+			loc.PtrGate, loc.PtrUp, loc.PtrDown = pG, pU, pD
+		}
+	}
+	e.locMu.Unlock()
+	capBytes := sp.Cap
+	sp.Free()
+	delete(e.spillSegs, coldID)
+	return capBytes, true
+}
+
+// GrowRAMOneSegment reloads the hottest unloaded Tier 2 SysRAM segment via 4-thread parallel O_DIRECT FASTLOAD
+// (zero OS page cache pollution, ~370-390 ms/seg per Spec 7.3).
+func (e *Engine) GrowRAMOneSegment() (loadedExperts int, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.Metrics.Phase2RAMReady.Load() {
+		return 0, nil
+	}
+	e.prepareElasticOpLocked()
+
+	targetIdx := -1
+	for i, seg := range e.ramSegs {
+		if seg != nil && seg.Mem == nil && len(seg.Plan) > 0 {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return 0, nil
+	}
+	if e.shard2Path == "" {
+		return 0, fmt.Errorf("grow_ram: shard2Path unavailable")
+	}
+
+	segMeta := e.ramSegs[targetIdx]
+	newSeg, err := AllocRAMSegment(0) // lazy fault behind O_DIRECT writes
+	if err != nil {
+		return 0, err
+	}
+	directFile, _, err := iouring.OpenDirect(e.shard2Path)
+	if err != nil {
+		newSeg.Free()
+		return 0, err
+	}
+	defer directFile.Close()
+	directFD := int(directFile.Fd())
+
+	plan := segMeta.Plan
+	const numReaders = 4
+	var nextIdx atomic.Int64
+	var readErr atomic.Value
+	var wg sync.WaitGroup
+	for w := 0; w < numReaders; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bounce, errM := syscall.Mmap(-1, 0, 2<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+			if errM != nil {
+				readErr.Store(errM)
+				return
+			}
+			defer syscall.Munmap(bounce)
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(plan) {
+					return
+				}
+				ent := plan[idx]
+				dst := newSeg.Mem[ent.segOff : ent.segOff+ent.blobSz]
+				if errR := directReadInto(directFD, ent.gFileOff, dst[0:ent.gSz], bounce); errR != nil {
+					readErr.Store(errR)
+					return
+				}
+				if errR := directReadInto(directFD, ent.uFileOff, dst[ent.aG:ent.aG+ent.uSz], bounce); errR != nil {
+					readErr.Store(errR)
+					return
+				}
+				if errR := directReadInto(directFD, ent.dFileOff, dst[ent.aG+ent.aU:ent.aG+ent.aU+ent.dSz], bounce); errR != nil {
+					readErr.Store(errR)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if v := readErr.Load(); v != nil {
+		newSeg.Free()
+		return 0, v.(error)
+	}
+
+	segMeta.Mem = newSeg.Mem
+	e.locMu.Lock()
+	for _, ent := range plan {
+		loc := &e.expertLocs[ent.flat]
+		if loc.Tier == TierSSD {
+			dst := segMeta.Mem[ent.segOff : ent.segOff+ent.blobSz]
+			loc.Tier = TierRAM
+			loc.SegIdx = targetIdx
+			loc.Offset = ent.segOff
+			loc.PtrGate = unsafe.Pointer(&dst[0])
+			loc.PtrUp = unsafe.Pointer(&dst[ent.aG])
+			loc.PtrDown = unsafe.Pointer(&dst[ent.aG+ent.aU])
+			loadedExperts++
+		}
+	}
+	e.locMu.Unlock()
+
+	e.refreshTierMetricsLocked()
+	return loadedExperts, nil
+}
