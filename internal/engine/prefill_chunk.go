@@ -574,6 +574,9 @@ func (e *Engine) cmdPrefillHCRead(cb *vk.CommandBuffer, ps *prefillState, T int,
 		espAddr = e.espDirs[espLayer]
 		espSc = e.espScales[espLayer]
 		flags |= 32
+		if e.espModeAdd {
+			flags |= 128
+		}
 	}
 	prevAddr := ws.PrevOut.BDA
 	if prevIsQ16 {
@@ -1787,6 +1790,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				espAddr = e.espDirs[cfg.BlockCount-1]
 				espSc = e.espScales[cfg.BlockCount-1]
 				fl |= 32
+				if e.espModeAdd {
+					fl |= 128
+				}
 			}
 			pcFl := spirv.PrefillHCWriteNormPushConst{
 				RFullAddr: ws.RFull.BDA, PrevOutAddr: ws.PrevOut.BDA, PrevInjAddr: ws.PrevInj.BDA,

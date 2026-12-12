@@ -368,9 +368,13 @@ func (e *Engine) forwardBatchCore(
 	oldTokLen := len(st.Tokens)
 	st.Tokens = append(st.Tokens, tokens...)
 
-	// Update dynamic ESP flag in ReBAR (zero CB re-recording!)
+	// Update dynamic ESP flag in ReBAR (zero CB re-recording!: 0=off, 1=project, 2=add)
 	if espOn && e.espLoaded {
-		e.hESPFlag[0] = 1
+		if e.espModeAdd {
+			e.hESPFlag[0] = 2
+		} else {
+			e.hESPFlag[0] = 1
+		}
 	} else {
 		e.hESPFlag[0] = 0
 	}

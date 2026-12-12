@@ -101,6 +101,86 @@ func directReadInto(fd int, fileOff uint64, dst []byte, bounce []byte) error {
 	return nil
 }
 
+// ioUringDirectBatchReader submits up to 64 aligned O_DIRECT read blobs per io_uring_enter syscall (Spec §4.2 #1),
+// using a single caller-owned 4 KiB-aligned off-heap bounce arena (zero Go GC heap pressure).
+type ioUringBlobJob struct {
+	fileOff uint64
+	dst     []byte
+}
+
+func readBlobsDirectIOUring(ring *iouring.Ring, fd int, jobs []ioUringBlobJob, arena []byte) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	if ring == nil {
+		for _, j := range jobs {
+			if err := directReadInto(fd, j.fileOff, j.dst, arena); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	const maxBlobsPerBatch = 64
+	type inflight struct {
+		dst    []byte
+		subOff int
+		arOff  int
+	}
+	reqs := make([]iouring.ReadReq, 0, maxBlobsPerBatch)
+	inflights := make([]inflight, 0, maxBlobsPerBatch)
+
+	flush := func() error {
+		if len(reqs) == 0 {
+			return nil
+		}
+		if err := ring.ReadBatch(reqs); err != nil {
+			return err
+		}
+		for _, inf := range inflights {
+			copy(inf.dst, arena[inf.arOff+inf.subOff:inf.arOff+inf.subOff+len(inf.dst)])
+		}
+		reqs = reqs[:0]
+		inflights = inflights[:0]
+		return nil
+	}
+
+	arUsed := 0
+	for _, j := range jobs {
+		alignedOff := j.fileOff &^ 4095
+		subOff := int(j.fileOff - alignedOff)
+		need := subOff + len(j.dst)
+		alignedLen := (need + 4095) &^ 4095
+		if alignedLen > len(arena) {
+			if err := flush(); err != nil {
+				return err
+			}
+			arUsed = 0
+			if err := directReadInto(fd, j.fileOff, j.dst, arena); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(reqs) >= maxBlobsPerBatch || arUsed+alignedLen > len(arena) {
+			if err := flush(); err != nil {
+				return err
+			}
+			arUsed = 0
+		}
+		reqs = append(reqs, iouring.ReadReq{
+			FD:     fd,
+			Offset: alignedOff,
+			Buf:    arena[arUsed : arUsed+alignedLen],
+		})
+		inflights = append(inflights, inflight{
+			dst:    j.dst,
+			subOff: subOff,
+			arOff:  arUsed,
+		})
+		arUsed += alignedLen
+	}
+	return flush()
+}
+
 // expertPlanEntry represents one expert's file offsets and assigned destination (Tier 1 VRAM or Tier 2 RAM).
 type expertPlanEntry struct {
 	layer, expert int
@@ -336,8 +416,9 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 				return entries[i].fileOrder < entries[j].fileOrder
 			})
 
-			// 4 parallel O_DIRECT reader workers filling segHost.Mem
+			// 4 parallel io_uring 64-blob async O_DIRECT reader workers filling segHost.Mem (Spec §4.2 #1)
 			const numReaders = 4
+			const expertsPerBatch = 20 // 20 experts x 3 tensors = 60 O_DIRECT SQEs/batch (<= 64)
 			var nextIdx atomic.Int64
 			var readErr atomic.Value
 			var wg sync.WaitGroup
@@ -345,29 +426,38 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					// 4 KiB-aligned off-heap bounce buffer (2 MiB covers max tensor slice)
-					bounce, err := syscall.Mmap(-1, 0, 2<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+					ring, _ := iouring.NewRing(128) // nil -> graceful fallback to syscall.Pread
+					if ring != nil {
+						defer ring.Close()
+					}
+					// 4 KiB-aligned off-heap bounce arena (32 MiB holds ~20 experts x 3 tensors in one io_uring_enter!)
+					arena, err := syscall.Mmap(-1, 0, 32<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 					if err != nil {
 						readErr.Store(err)
 						return
 					}
-					defer syscall.Munmap(bounce)
+					defer syscall.Munmap(arena)
+					jobs := make([]ioUringBlobJob, 0, expertsPerBatch*3)
 					for {
-						idx := int(nextIdx.Add(1) - 1)
-						if idx >= len(entries) {
+						start := int(nextIdx.Add(expertsPerBatch) - expertsPerBatch)
+						if start >= len(entries) {
 							return
 						}
-						ent := entries[idx]
-						dst := segHost.Mem[ent.segOff : ent.segOff+ent.blobSz]
-						if err := directReadInto(directFD, ent.gFileOff, dst[0:ent.gSz], bounce); err != nil {
-							readErr.Store(err)
-							return
+						end := start + expertsPerBatch
+						if end > len(entries) {
+							end = len(entries)
 						}
-						if err := directReadInto(directFD, ent.uFileOff, dst[ent.aG:ent.aG+ent.uSz], bounce); err != nil {
-							readErr.Store(err)
-							return
+						jobs = jobs[:0]
+						for idx := start; idx < end; idx++ {
+							ent := entries[idx]
+							dst := segHost.Mem[ent.segOff : ent.segOff+ent.blobSz]
+							jobs = append(jobs,
+								ioUringBlobJob{fileOff: ent.gFileOff, dst: dst[0:ent.gSz]},
+								ioUringBlobJob{fileOff: ent.uFileOff, dst: dst[ent.aG : ent.aG+ent.uSz]},
+								ioUringBlobJob{fileOff: ent.dFileOff, dst: dst[ent.aG+ent.aU : ent.aG+ent.aU+ent.dSz]},
+							)
 						}
-						if err := directReadInto(directFD, ent.dFileOff, dst[ent.aG+ent.aU:ent.aG+ent.aU+ent.dSz], bounce); err != nil {
+						if err := readBlobsDirectIOUring(ring, directFD, jobs, arena); err != nil {
 							readErr.Store(err)
 							return
 						}
@@ -405,8 +495,8 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 	e.Metrics.RAMExpertCount = len(ramPlan)
 	e.Metrics.VRAMExpertSegs = len(e.vramSegs)
 
-	// Conditional DONTNEED if MemAvailable < 10 GiB (Section 4.2 #4)
-	ConditionalFadviseDontNeed(opts.Shard2Path)
+	// Conditional DONTNEED (including MTP GGUF!) if MemAvailable < 10 GiB (Section 4.2 #4)
+	ConditionalFadviseDontNeed(opts.Shard2Path, opts.MTPPath)
 
 	// --- Stage 2: Background Tier 2 Complement RAM Expansion (Non-Blocking after READY!) ---
 	if !opts.CopyRAMExperts || len(ramPlan) == 0 {
@@ -476,52 +566,74 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			e.ramSegs[i].Mem = seg.Mem
 		}
 
-		// 4 parallel O_DIRECT workers reading cold complement experts into Tier 2 HugePage segments
+		// 4 parallel io_uring 64-blob async O_DIRECT workers reading cold complement experts into Tier 2 HugePage segments
 		const numReaders = 4
+		const expertsPerBatch = 20
 		var nextIdx atomic.Int64
 		var wg sync.WaitGroup
 		for w := 0; w < numReaders; w++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				bounce, err := syscall.Mmap(-1, 0, 2<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+				ring, _ := iouring.NewRing(128)
+				if ring != nil {
+					defer ring.Close()
+				}
+				arena, err := syscall.Mmap(-1, 0, 32<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 				if err != nil {
 					return
 				}
-				defer syscall.Munmap(bounce)
+				defer syscall.Munmap(arena)
+				jobs := make([]ioUringBlobJob, 0, expertsPerBatch*3)
+				batchEnts := make([]expertPlanEntry, 0, expertsPerBatch)
 				for {
 					if e.phase2Cancel.Load() {
 						return
 					}
-					idx := int(nextIdx.Add(1) - 1)
-					if idx >= len(initPlan) {
+					start := int(nextIdx.Add(expertsPerBatch) - expertsPerBatch)
+					if start >= len(initPlan) {
 						return
 					}
-					ent := initPlan[idx]
-					seg := e.ramSegs[ent.segIdx]
-					if seg == nil || seg.Mem == nil {
-						return
+					end := start + expertsPerBatch
+					if end > len(initPlan) {
+						end = len(initPlan)
 					}
-					dst := seg.Mem[ent.segOff : ent.segOff+ent.blobSz]
-					if err := directReadInto(directFD, ent.gFileOff, dst[0:ent.gSz], bounce); err != nil {
-						return
+					jobs = jobs[:0]
+					batchEnts = batchEnts[:0]
+					for idx := start; idx < end; idx++ {
+						ent := initPlan[idx]
+						seg := e.ramSegs[ent.segIdx]
+						if seg == nil || seg.Mem == nil {
+							return
+						}
+						dst := seg.Mem[ent.segOff : ent.segOff+ent.blobSz]
+						jobs = append(jobs,
+							ioUringBlobJob{fileOff: ent.gFileOff, dst: dst[0:ent.gSz]},
+							ioUringBlobJob{fileOff: ent.uFileOff, dst: dst[ent.aG : ent.aG+ent.uSz]},
+							ioUringBlobJob{fileOff: ent.dFileOff, dst: dst[ent.aG+ent.aU : ent.aG+ent.aU+ent.dSz]},
+						)
+						batchEnts = append(batchEnts, ent)
 					}
-					if err := directReadInto(directFD, ent.uFileOff, dst[ent.aG:ent.aG+ent.uSz], bounce); err != nil {
-						return
-					}
-					if err := directReadInto(directFD, ent.dFileOff, dst[ent.aG+ent.aU:ent.aG+ent.aU+ent.dSz], bounce); err != nil {
+					if err := readBlobsDirectIOUring(ring, directFD, jobs, arena); err != nil {
 						return
 					}
 					// Atomically publish Tier 2 HugePage pointers under expertLocMu
 					e.locMu.Lock()
-					loc := &e.expertLocs[ent.flat]
-					if loc.Tier == TierSSD {
-						loc.Tier = TierRAM
-						loc.SegIdx = ent.segIdx
-						loc.Offset = ent.segOff
-						loc.PtrGate = unsafe.Pointer(&dst[0])
-						loc.PtrUp = unsafe.Pointer(&dst[ent.aG])
-						loc.PtrDown = unsafe.Pointer(&dst[ent.aG+ent.aU])
+					for _, ent := range batchEnts {
+						seg := e.ramSegs[ent.segIdx]
+						if seg == nil || seg.Mem == nil {
+							continue
+						}
+						dst := seg.Mem[ent.segOff : ent.segOff+ent.blobSz]
+						loc := &e.expertLocs[ent.flat]
+						if loc.Tier == TierSSD {
+							loc.Tier = TierRAM
+							loc.SegIdx = ent.segIdx
+							loc.Offset = ent.segOff
+							loc.PtrGate = unsafe.Pointer(&dst[0])
+							loc.PtrUp = unsafe.Pointer(&dst[ent.aG])
+							loc.PtrDown = unsafe.Pointer(&dst[ent.aG+ent.aU])
+						}
 					}
 					e.locMu.Unlock()
 				}

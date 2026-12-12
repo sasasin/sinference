@@ -208,6 +208,19 @@ func Open(path string, opts OpenOptions) (*File, error) {
 		return nil, err
 	}
 
+	// Fast-path persistent metadata cache keyed by (absPath, size, mtime, inode, ctime, SkipLargeArrays) (Spec §4.2 #6).
+	if gf, ok := tryLoadCachedHeader(path, st, f, opts); ok {
+		if opts.Mmap && gf.FileSize > 0 {
+			mm, err := syscall.Mmap(int(f.Fd()), 0, int(gf.FileSize), syscall.PROT_READ, syscall.MAP_SHARED)
+			if err != nil {
+				f.Close()
+				return nil, fmt.Errorf("gguf %s: mmap(%d): %w", path, gf.FileSize, err)
+			}
+			gf.mmap = mm
+		}
+		return gf, nil
+	}
+
 	r := &countingReader{br: bufio.NewReaderSize(f, 1<<20)}
 	magic, err := r.u32()
 	if err != nil {
@@ -328,6 +341,7 @@ func Open(path string, opts OpenOptions) (*File, error) {
 	for _, ti := range gf.Tensors {
 		ti.FileOffset = gf.DataOffset + ti.Offset
 	}
+	saveCachedHeader(gf, st, opts)
 
 	if opts.Mmap && gf.FileSize > 0 {
 		mm, err := syscall.Mmap(int(f.Fd()), 0, int(gf.FileSize), syscall.PROT_READ, syscall.MAP_SHARED)

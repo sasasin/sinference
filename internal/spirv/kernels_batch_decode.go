@@ -807,7 +807,7 @@ func HCWriteNormBatchShader() []uint32 {
 		})
 	})
 
-	kb.If(kb.FGt(espScale, kb.CF0), func() {
+	kb.If(kb.INe(kb.F32ToU32Bits(espScale), kb.C0), func() {
 		espFlag := kb.LoadU32(kb.U64ToBuf(kb.PtrBufU32, espFlagAddr), kb.C0)
 		kb.If(kb.INe(espFlag, kb.C0), func() {
 			partDot := kb.ForU32Accum(lid, D, c256, kb.CF0, func(d, acc uint32) uint32 {
@@ -816,7 +816,9 @@ func HCWriteNormBatchShader() []uint32 {
 				return kb.FMA(rv, vv, acc)
 			})
 			dot := wgSum(partDot)
-			coeff := kb.FMul(espScale, dot)
+			projCoeff := kb.FMul(espScale, dot)
+			addCoeff := kb.FSub(kb.CF0, espScale)
+			coeff := kb.Select(kb.TF32, kb.IEq(espFlag, kb.C2), addCoeff, projCoeff)
 			kb.ForU32(lid, D, c256, func(d uint32) {
 				idx := kb.IAdd(tokROff, d)
 				rv := kb.LoadF32(rBuf, idx)
