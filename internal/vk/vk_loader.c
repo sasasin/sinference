@@ -35,10 +35,28 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
         return -1;
     }
 
+    ctx->EnumerateInstanceExtensionProperties =
+        ctx->GetInstanceProcAddr(NULL, "vkEnumerateInstanceExtensionProperties");
     ctx->CreateInstance = ctx->GetInstanceProcAddr(NULL, "vkCreateInstance");
     if (!ctx->CreateInstance) {
         snprintf(errbuf, errbuf_sz, "missing vkCreateInstance");
         return -1;
+    }
+
+    const char* inst_exts[4];
+    uint32_t inst_ext_count = 0;
+    if (ctx->EnumerateInstanceExtensionProperties) {
+        uint32_t ie_count = 0;
+        if (ctx->EnumerateInstanceExtensionProperties(NULL, &ie_count, NULL) == VK_SUCCESS && ie_count > 0) {
+            VkExtensionProperties* ies = calloc(ie_count, sizeof(VkExtensionProperties));
+            if (ies && ctx->EnumerateInstanceExtensionProperties(NULL, &ie_count, ies) == VK_SUCCESS) {
+                if (has_ext(ies, ie_count, "VK_EXT_debug_utils")) {
+                    inst_exts[inst_ext_count++] = "VK_EXT_debug_utils";
+                    ctx->has_debug_utils = 1;
+                }
+            }
+            free(ies);
+        }
     }
 
     VkApplicationInfo app = {0};
@@ -52,6 +70,8 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     VkInstanceCreateInfo ici = {0};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
+    ici.enabledExtensionCount = inst_ext_count;
+    ici.ppEnabledExtensionNames = inst_exts;
 
     VkResult r = ctx->CreateInstance(&ici, NULL, &ctx->instance);
     if (r != VK_SUCCESS) {
@@ -130,6 +150,7 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     int ext_mbud = has_ext(exts, ext_count, "VK_EXT_memory_budget");
     int ext_host = has_ext(exts, ext_count, "VK_EXT_external_memory_host");
     int ext_wmel = has_ext(exts, ext_count, "VK_KHR_workgroup_memory_explicit_layout");
+    int ext_pexec = has_ext(exts, ext_count, "VK_KHR_pipeline_executable_properties");
 
     if (ext_coop) { enabled_exts[enabled_ext_count++] = "VK_KHR_cooperative_matrix"; }
     if (ext_f8)   { enabled_exts[enabled_ext_count++] = "VK_EXT_shader_float8"; }
@@ -137,6 +158,7 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     if (ext_mbud) { enabled_exts[enabled_ext_count++] = "VK_EXT_memory_budget"; ctx->has_memory_budget = 1; }
     if (ext_host) { enabled_exts[enabled_ext_count++] = "VK_EXT_external_memory_host"; ctx->has_ext_mem_host = 1; }
     if (ext_wmel) { enabled_exts[enabled_ext_count++] = "VK_KHR_workgroup_memory_explicit_layout"; }
+    if (ext_pexec) { enabled_exts[enabled_ext_count++] = "VK_KHR_pipeline_executable_properties"; }
     free(exts);
 
     /* Query supported features via pNext chain */
@@ -176,6 +198,9 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     VkPhysicalDeviceShaderBfloat16FeaturesKHR f_bf16 = {0};
     f_bf16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
 
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR f_pexec = {0};
+    f_pexec.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+
     void** tail = NULL;
     VkPhysicalDeviceFeatures2 f2 = {0};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -188,10 +213,11 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     *tail = &f_tl;    tail = &f_tl.pNext;
     *tail = &f_sg;    tail = &f_sg.pNext;
     *tail = &f_sync2; tail = &f_sync2.pNext;
-    if (ext_wmel) { *tail = &f_wmel; tail = &f_wmel.pNext; }
-    if (ext_coop) { *tail = &f_coop; tail = &f_coop.pNext; }
-    if (ext_f8)   { *tail = &f_f8;   tail = &f_f8.pNext; }
-    if (ext_bf16) { *tail = &f_bf16; tail = &f_bf16.pNext; }
+    if (ext_wmel)  { *tail = &f_wmel;  tail = &f_wmel.pNext; }
+    if (ext_coop)  { *tail = &f_coop;  tail = &f_coop.pNext; }
+    if (ext_f8)    { *tail = &f_f8;    tail = &f_f8.pNext; }
+    if (ext_bf16)  { *tail = &f_bf16;  tail = &f_bf16.pNext; }
+    if (ext_pexec) { *tail = &f_pexec; tail = &f_pexec.pNext; }
 
     ctx->GetPhysicalDeviceFeatures2(ctx->phys, &f2);
 
@@ -202,6 +228,7 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     ctx->has_bfloat16_coop_matrix = (ext_bf16 && f_bf16.shaderBFloat16CooperativeMatrix) ? 1 : 0;
     ctx->has_sparse_residency = (f2.features.sparseBinding && f2.features.sparseResidencyBuffer) ? 1 : 0;
     ctx->has_subgroup_size_control = (f_sg.subgroupSizeControl && f_sg.computeFullSubgroups) ? 1 : 0;
+    ctx->has_pipeline_exec_props = (ext_pexec && f_pexec.pipelineExecutableInfo) ? 1 : 0;
 
     /* Find best compute+transfer+sparse queue family (prefer dedicated async compute family with >=4 queues) */
     uint32_t qf_count = 0;
@@ -317,6 +344,20 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     LOAD_DEV(CreateQueryPool);
     LOAD_DEV(DestroyQueryPool);
     LOAD_DEV(GetQueryPoolResults);
+
+    if (ctx->has_debug_utils) {
+        ctx->SetDebugUtilsObjectNameEXT = ctx->GetDeviceProcAddr(ctx->device, "vkSetDebugUtilsObjectNameEXT");
+        ctx->CmdBeginDebugUtilsLabelEXT = ctx->GetDeviceProcAddr(ctx->device, "vkCmdBeginDebugUtilsLabelEXT");
+        ctx->CmdEndDebugUtilsLabelEXT   = ctx->GetDeviceProcAddr(ctx->device, "vkCmdEndDebugUtilsLabelEXT");
+        ctx->CmdInsertDebugUtilsLabelEXT = ctx->GetDeviceProcAddr(ctx->device, "vkCmdInsertDebugUtilsLabelEXT");
+    }
+    if (ctx->has_pipeline_exec_props) {
+        ctx->GetPipelineExecutablePropertiesKHR = ctx->GetDeviceProcAddr(ctx->device, "vkGetPipelineExecutablePropertiesKHR");
+        ctx->GetPipelineExecutableStatisticsKHR = ctx->GetDeviceProcAddr(ctx->device, "vkGetPipelineExecutableStatisticsKHR");
+        if (!ctx->GetPipelineExecutablePropertiesKHR || !ctx->GetPipelineExecutableStatisticsKHR) {
+            ctx->has_pipeline_exec_props = 0;
+        }
+    }
 
     for (uint32_t i = 0; i < ctx->queue_count; i++) {
         ctx->GetDeviceQueue(ctx->device, ctx->queue_family, i, &ctx->queues[i]);
@@ -569,6 +610,9 @@ VkResult sinf_vk_create_compute_pipeline(sinf_vk_ctx* ctx, const uint32_t* spirv
 
     VkComputePipelineCreateInfo cpci = {0};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    if (ctx->capture_pipe_stats && ctx->has_pipeline_exec_props) {
+        cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+    }
     cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpci.stage.module = *out_mod;
@@ -827,4 +871,117 @@ VkResult sinf_vk_queue_wait_idle(sinf_vk_ctx* ctx, uint32_t queue_idx) {
 
 VkResult sinf_vk_device_wait_idle(sinf_vk_ctx* ctx) {
     return ctx->DeviceWaitIdle(ctx->device);
+}
+
+void sinf_vk_set_capture_pipe_stats(sinf_vk_ctx* ctx, uint32_t enable) {
+    if (ctx) ctx->capture_pipe_stats = enable ? 1 : 0;
+}
+
+VkResult sinf_vk_set_pipeline_name(sinf_vk_ctx* ctx, VkPipeline pipe, const char* name) {
+    if (!ctx || !ctx->has_debug_utils || !ctx->SetDebugUtilsObjectNameEXT || !pipe || !name) {
+        return VK_SUCCESS;
+    }
+    VkDebugUtilsObjectNameInfoEXT info = {0};
+    info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
+    info.objectType = VK_OBJECT_TYPE_PIPELINE;
+    info.objectHandle = (uint64_t)pipe;
+    info.pObjectName = name;
+    return ctx->SetDebugUtilsObjectNameEXT(ctx->device, &info);
+}
+
+void sinf_vk_cmd_begin_label(sinf_vk_ctx* ctx, VkCommandBuffer cb, const char* name, float r, float g, float b) {
+    if (!ctx || !ctx->has_debug_utils || !ctx->CmdBeginDebugUtilsLabelEXT || !cb || !name) return;
+    VkDebugUtilsLabelEXT lbl = {0};
+    lbl.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+    lbl.pLabelName = name;
+    lbl.color[0] = r;
+    lbl.color[1] = g;
+    lbl.color[2] = b;
+    lbl.color[3] = 1.0f;
+    ctx->CmdBeginDebugUtilsLabelEXT(cb, &lbl);
+}
+
+void sinf_vk_cmd_end_label(sinf_vk_ctx* ctx, VkCommandBuffer cb) {
+    if (!ctx || !ctx->has_debug_utils || !ctx->CmdEndDebugUtilsLabelEXT || !cb) return;
+    ctx->CmdEndDebugUtilsLabelEXT(cb);
+}
+
+VkResult sinf_vk_get_pipeline_stats(sinf_vk_ctx* ctx, VkPipeline pipe, uint32_t* out_subgroup_size, sinf_pipe_stat* out_stats, uint32_t* inout_count) {
+    if (!ctx || !ctx->has_pipeline_exec_props || !pipe || !inout_count) {
+        if (inout_count) *inout_count = 0;
+        return -1;
+    }
+    VkPipelineInfoKHR pinfo = {0};
+    pinfo.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+    pinfo.pipeline = pipe;
+    uint32_t exec_count = 0;
+    VkResult r = ctx->GetPipelineExecutablePropertiesKHR(ctx->device, &pinfo, &exec_count, NULL);
+    if (r != VK_SUCCESS || exec_count == 0) {
+        *inout_count = 0;
+        return r != VK_SUCCESS ? r : -1;
+    }
+    VkPipelineExecutablePropertiesKHR* execs = calloc(exec_count, sizeof(VkPipelineExecutablePropertiesKHR));
+    if (!execs) return -1;
+    for (uint32_t i = 0; i < exec_count; i++) {
+        execs[i].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+    }
+    r = ctx->GetPipelineExecutablePropertiesKHR(ctx->device, &pinfo, &exec_count, execs);
+    if (r == VK_SUCCESS && out_subgroup_size) {
+        *out_subgroup_size = execs[0].subgroupSize;
+    }
+    free(execs);
+    if (r != VK_SUCCESS) {
+        *inout_count = 0;
+        return r;
+    }
+
+    VkPipelineExecutableInfoKHR einfo = {0};
+    einfo.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+    einfo.pipeline = pipe;
+    einfo.executableIndex = 0;
+    uint32_t stat_count = 0;
+    r = ctx->GetPipelineExecutableStatisticsKHR(ctx->device, &einfo, &stat_count, NULL);
+    if (r != VK_SUCCESS) {
+        *inout_count = 0;
+        return r;
+    }
+    if (stat_count == 0) {
+        *inout_count = 0;
+        return VK_SUCCESS;
+    }
+    VkPipelineExecutableStatisticKHR* raw = calloc(stat_count, sizeof(VkPipelineExecutableStatisticKHR));
+    if (!raw) return -1;
+    for (uint32_t i = 0; i < stat_count; i++) {
+        raw[i].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+    }
+    r = ctx->GetPipelineExecutableStatisticsKHR(ctx->device, &einfo, &stat_count, raw);
+    if (r != VK_SUCCESS) {
+        free(raw);
+        *inout_count = 0;
+        return r;
+    }
+    uint32_t cap = *inout_count;
+    uint32_t n = stat_count < cap ? stat_count : cap;
+    for (uint32_t i = 0; i < n; i++) {
+        memset(&out_stats[i], 0, sizeof(sinf_pipe_stat));
+        strncpy(out_stats[i].name, raw[i].name, sizeof(out_stats[i].name) - 1);
+        out_stats[i].format = raw[i].format;
+        switch (raw[i].format) {
+        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+            out_stats[i].u64 = raw[i].value.b32;
+            break;
+        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+            out_stats[i].i64 = raw[i].value.i64;
+            break;
+        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+            out_stats[i].u64 = raw[i].value.u64;
+            break;
+        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
+            out_stats[i].f64 = raw[i].value.f64;
+            break;
+        }
+    }
+    free(raw);
+    *inout_count = n;
+    return VK_SUCCESS;
 }

@@ -15,11 +15,12 @@ func TestInitAndLimits(t *testing.T) {
 	t.Logf("QueueFamily=%d QueueCount=%d TimestampPeriod=%.2f ns MaxPushConst=%d MaxSharedMem=%d MinHostAlign=0x%x",
 		ctx.Info.QueueFamily, ctx.Info.QueueCount, ctx.Info.TimestampPeriodNS,
 		ctx.Info.MaxPushConstantsSize, ctx.Info.MaxComputeSharedMemorySize, ctx.Info.MinImportedHostPointerAlign)
-	t.Logf("Features: CoopMat=%v FP8=%v FP8Coop=%v BF16=%v BF16Coop=%v MemBudget=%v ExtHost=%v SparseRes=%v SubgroupCtrl=%v",
+	t.Logf("Features: CoopMat=%v FP8=%v FP8Coop=%v BF16=%v BF16Coop=%v MemBudget=%v ExtHost=%v SparseRes=%v SubgroupCtrl=%v DebugUtils=%v PipeExecProps=%v",
 		ctx.Info.HasCoopMatrix, ctx.Info.HasFloat8, ctx.Info.HasFloat8CoopMatrix,
 		ctx.Info.HasBFloat16, ctx.Info.HasBFloat16CoopMatrix,
 		ctx.Info.HasMemoryBudget, ctx.Info.HasExtMemHost,
-		ctx.Info.HasSparseResidency, ctx.Info.HasSubgroupSizeControl)
+		ctx.Info.HasSparseResidency, ctx.Info.HasSubgroupSizeControl,
+		ctx.Info.HasDebugUtils, ctx.Info.HasPipelineExecProps)
 
 	if ctx.Info.TimestampPeriodNS <= 0 {
 		t.Fatalf("unexpected TimestampPeriodNS: %v", ctx.Info.TimestampPeriodNS)

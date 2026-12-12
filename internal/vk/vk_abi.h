@@ -120,6 +120,25 @@ typedef uint32_t VkStructureType;
 #define VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR 1000506001
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR 1000506002
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT 1000567000
+#define VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT 1000128000
+#define VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT 1000128002
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR 1000269000
+#define VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR 1000269001
+#define VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR 1000269002
+#define VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR 1000269003
+#define VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR 1000269004
+
+/* Object types */
+#define VK_OBJECT_TYPE_PIPELINE 19
+
+/* Pipeline create flags */
+#define VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR 0x00000040U
+
+/* Pipeline executable statistic formats */
+#define VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR  0
+#define VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR   1
+#define VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR  2
+#define VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR 3
 
 /* Queue flags */
 #define VK_QUEUE_GRAPHICS_BIT       0x00000001U
@@ -881,6 +900,65 @@ typedef struct VkQueryPoolCreateInfo {
     uint32_t        queryCount;
     VkFlags         pipelineStatistics;
 } VkQueryPoolCreateInfo;
+
+typedef struct VkDebugUtilsLabelEXT {
+    VkStructureType sType;
+    const void*     pNext;
+    const char*     pLabelName;
+    float           color[4];
+} VkDebugUtilsLabelEXT;
+
+typedef struct VkDebugUtilsObjectNameInfoEXT {
+    VkStructureType sType;
+    const void*     pNext;
+    uint32_t        objectType;
+    uint64_t        objectHandle;
+    const char*     pObjectName;
+} VkDebugUtilsObjectNameInfoEXT;
+
+typedef struct VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        pipelineExecutableInfo;
+} VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR;
+
+typedef struct VkPipelineInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    VkPipeline      pipeline;
+} VkPipelineInfoKHR;
+
+typedef struct VkPipelineExecutablePropertiesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkFlags         stages;
+    char            name[256];
+    char            description[256];
+    uint32_t        subgroupSize;
+} VkPipelineExecutablePropertiesKHR;
+
+typedef struct VkPipelineExecutableInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    VkPipeline      pipeline;
+    uint32_t        executableIndex;
+} VkPipelineExecutableInfoKHR;
+
+typedef union VkPipelineExecutableStatisticValueKHR {
+    VkBool32 b32;
+    int64_t  i64;
+    uint64_t u64;
+    double   f64;
+} VkPipelineExecutableStatisticValueKHR;
+
+typedef struct VkPipelineExecutableStatisticKHR {
+    VkStructureType                       sType;
+    void*                                 pNext;
+    char                                  name[256];
+    char                                  description[256];
+    uint32_t                              format;
+    VkPipelineExecutableStatisticValueKHR value;
+} VkPipelineExecutableStatisticKHR;
 
 #ifdef __cplusplus
 }

@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"math"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,8 +43,9 @@ type Options struct {
 	KVResidentCells    int             // VRAM resident KV cells per QSA layer (default 32768)
 	CPUWorkers         int             // physical-core AVX2 workers (0 = auto 11 on 3900XT)
 	VisionGate         <-chan struct{} // optional gate waited on right before sizing Tier 1 VRAM expert segments
-	Adapt              AdaptConfig     // dynamic VRAM expert cache with ADAPT_LAG=2 (default enabled unless AdaptSwaps==0)
-	DisableSpeculative bool            // if true, forces T=1 non-speculative decode (useful for Gate A A/B verification)
+	Adapt                AdaptConfig     // dynamic VRAM expert cache with ADAPT_LAG=2 (default enabled unless AdaptSwaps==0)
+	DisableSpeculative   bool            // if true, forces T=1 non-speculative decode (useful for Gate A A/B verification)
+	CapturePipelineStats bool            // if true (or SINFERENCE_PIPE_STATS=1), captures RADV compiler stats for all pipelines
 }
 
 type gpuTensor struct {
@@ -241,6 +243,8 @@ type Engine struct {
 	disableMegakernel  bool
 	ProfileDecode      *DecodeProfile
 	ProfilePrefill     *PrefillProfile
+	GPUProf            *GPUProfiler
+	namedPipes         []*vk.ComputePipeline
 	shard2ExpRaw       []struct {
 		gRaw, uRaw, dRaw []byte
 		gSz, uSz, dSz    uint64
@@ -407,6 +411,9 @@ func Load(opts Options) (*Engine, error) {
 		s2.Close()
 		s3.Close()
 		return nil, fmt.Errorf("vk init: %w", err)
+	}
+	if opts.CapturePipelineStats || os.Getenv("SINFERENCE_PIPE_STATS") == "1" {
+		vkCtx.SetCapturePipelineStats(true)
 	}
 
 	pleInfo := s3.TensorMap["per_layer_token_embd.weight"]
@@ -716,6 +723,7 @@ func (e *Engine) compilePipelines() error {
 		if err != nil {
 			return fmt.Errorf("MatVec(%s): %w", tt, err)
 		}
+		e.registerPipeline(p, "MatVec_"+tt.String())
 		e.matVecPipes[tt] = p
 	}
 	// Phase 4 optimized batched T=1..4 MatVec pipelines (Q8_0 Row-SoA, 600 GB/s Q6_K LDS, coalesced BF16 & F32)
@@ -725,21 +733,27 @@ func (e *Engine) compilePipelines() error {
 		if m[gguf.TypeQ8_0], err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_BatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
 			return fmt.Errorf("MatVecQ8_0_SoA(T=%d): %w", bt, err)
 		}
+		e.registerPipeline(m[gguf.TypeQ8_0], fmt.Sprintf("MatVecQ8_SoA_T%d", bt))
 		if m[gguf.TypeQ6_K], err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ6_K_BatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
 			return fmt.Errorf("MatVecQ6_K_Batch(T=%d): %w", bt, err)
 		}
+		e.registerPipeline(m[gguf.TypeQ6_K], fmt.Sprintf("MatVecQ6K_T%d", bt))
 		if m[gguf.TypeBF16], err = e.vkCtx.CreateComputePipeline(spirv.MatVecBF16_BatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
 			return fmt.Errorf("MatVecBF16_Batch(T=%d): %w", bt, err)
 		}
+		e.registerPipeline(m[gguf.TypeBF16], fmt.Sprintf("MatVecBF16_T%d", bt))
 		if m[gguf.TypeF32], err = e.vkCtx.CreateComputePipeline(spirv.MatVecF32_BatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
 			return fmt.Errorf("MatVecF32_Batch(T=%d): %w", bt, err)
 		}
+		e.registerPipeline(m[gguf.TypeF32], fmt.Sprintf("MatVecF32_T%d", bt))
 		if e.matVecBF16SmallPipes[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.MatVecBF16_SmallRowsBatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
 			return fmt.Errorf("MatVecBF16_SmallRows(T=%d): %w", bt, err)
 		}
+		e.registerPipeline(e.matVecBF16SmallPipes[bt-1], fmt.Sprintf("MatVecBF16_Small_T%d", bt))
 		if e.matVecQ8SmallPipes[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_SmallRowsBatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
 			return fmt.Errorf("MatVecQ8_0_SmallRows(T=%d): %w", bt, err)
 		}
+		e.registerPipeline(e.matVecQ8SmallPipes[bt-1], fmt.Sprintf("MatVecQ8_Small_T%d", bt))
 		e.matVecBatchPipes[bt-1] = m
 	}
 	e.batchGateUpPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
@@ -749,11 +763,13 @@ func (e *Engine) compilePipelines() error {
 		if err != nil {
 			return fmt.Errorf("BatchGateUp(%s): %w", gt, err)
 		}
+		e.registerPipeline(p, "BatchGateUp_"+gt.String())
 		e.batchGateUpPipes[gt] = p
 		pu, err := e.vkCtx.CreateComputePipeline(spirv.BatchUniqueExpertGateUpSwiGLUShader(gt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
 		if err != nil {
 			return fmt.Errorf("BatchUniqueGateUp(%s): %w", gt, err)
 		}
+		e.registerPipeline(pu, "UniqGateUp_"+gt.String())
 		e.uniqGateUpPipes[gt] = pu
 	}
 	e.batchDownPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
@@ -763,103 +779,134 @@ func (e *Engine) compilePipelines() error {
 		if err != nil {
 			return fmt.Errorf("BatchDown(%s): %w", dt, err)
 		}
+		e.registerPipeline(p, "BatchDown_"+dt.String())
 		e.batchDownPipes[dt] = p
 		pu, err := e.vkCtx.CreateComputePipeline(spirv.BatchUniqueExpertDownShader(dt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
 		if err != nil {
 			return fmt.Errorf("BatchUniqueDown(%s): %w", dt, err)
 		}
+		e.registerPipeline(pu, "UniqDown_"+dt.String())
 		e.uniqDownPipes[dt] = pu
 	}
 	var errPipe error
 	if e.pipeReduceDown, errPipe = e.vkCtx.CreateComputePipeline(spirv.ReduceExpertDownShader(), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32); errPipe != nil {
 		return fmt.Errorf("ReduceExpertDown: %w", errPipe)
 	}
+	e.registerPipeline(e.pipeReduceDown, "ReduceExpertDown")
 	if e.pipePLEApply, errPipe = e.vkCtx.CreateComputePipeline(spirv.PLEApplyBatchShader(), uint32(unsafe.Sizeof(spirv.PLEBatchPushConst{})), 32); errPipe != nil {
 		return fmt.Errorf("PLEApplyBatch: %w", errPipe)
 	}
+	e.registerPipeline(e.pipePLEApply, "PLEApplyBatch")
 	if e.pipePLECommit, errPipe = e.vkCtx.CreateComputePipeline(spirv.PLECommitShader(), uint32(unsafe.Sizeof(spirv.PLEBatchPushConst{})), 32); errPipe != nil {
 		return fmt.Errorf("PLECommit: %w", errPipe)
 	}
+	e.registerPipeline(e.pipePLECommit, "PLECommit")
 	if e.pipeMTPRouter, errPipe = e.vkCtx.CreateComputePipeline(spirv.MTPRouterTop10Shader(), uint32(unsafe.Sizeof(spirv.MTPRouterTop10PushConst{})), 32); errPipe != nil {
 		return fmt.Errorf("MTPRouterTop10: %w", errPipe)
 	}
+	e.registerPipeline(e.pipeMTPRouter, "MTPRouterTop10")
 	if e.pipeArgmaxTop1, errPipe = e.vkCtx.CreateComputePipeline(spirv.ArgmaxTop1ProbShader(), uint32(unsafe.Sizeof(spirv.ArgmaxTop1ProbPushConst{})), 32); errPipe != nil {
 		return fmt.Errorf("ArgmaxTop1Prob: %w", errPipe)
 	}
+	e.registerPipeline(e.pipeArgmaxTop1, "ArgmaxTop1Prob")
 	if e.pipeQ8Coop, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_CoopFP16Shader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
 		return fmt.Errorf("MatVecQ8_0_SoA_CoopFP16: %w", errPipe)
 	}
+	e.registerPipeline(e.pipeQ8Coop, "MatVecQ8_SoA_CoopFP16")
 	if e.pipeQ6Coop, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ6_K_CoopFP16Shader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
 		return fmt.Errorf("MatVecQ6_K_CoopFP16: %w", errPipe)
 	}
+	e.registerPipeline(e.pipeQ6Coop, "MatVecQ6K_CoopFP16")
 
 	var err error
 	if e.pipeHCNorm, err = e.vkCtx.CreateComputePipeline(spirv.HCWriteNormShader(), uint32(unsafe.Sizeof(spirv.HCWriteNormPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeHCNorm, "HCWriteNorm")
 	if e.pipeHCNormBatch, err = e.vkCtx.CreateComputePipeline(spirv.HCWriteNormBatchShader(), uint32(unsafe.Sizeof(spirv.HCWriteNormBatchPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeHCNormBatch, "HCWriteNormBatch")
 	if e.pipeSiLUDiv4, err = e.vkCtx.CreateComputePipeline(spirv.SiLUDiv4Shader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeSiLUDiv4, "SiLUDiv4")
 	if e.pipeHCMixUp, err = e.vkCtx.CreateComputePipeline(spirv.HCMixUpShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeHCMixUp, "HCMixUp")
 	if e.pipeHCMixUpBatch, err = e.vkCtx.CreateComputePipeline(spirv.HCMixUpBatchShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeHCMixUpBatch, "HCMixUpBatch")
 	if e.pipeSwiGLU, err = e.vkCtx.CreateComputePipeline(spirv.SwiGLUShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeSwiGLU, "SwiGLU")
 	if e.pipeVecAdd, err = e.vkCtx.CreateComputePipeline(spirv.VecAddScaledShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeVecAdd, "VecAddScaled")
 	if e.pipeGDNConv, err = e.vkCtx.CreateComputePipeline(spirv.GDNConvShader(), uint32(unsafe.Sizeof(spirv.GDNConvPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeGDNConv, "GDNConv")
 	if e.pipeGDNConvBatch, err = e.vkCtx.CreateComputePipeline(spirv.GDNConvBatchShader(), uint32(unsafe.Sizeof(spirv.GDNConvBatchPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeGDNConvBatch, "GDNConvBatch")
 	if e.pipeGDNConvCom, err = e.vkCtx.CreateComputePipeline(spirv.GDNConvCommitShader(), uint32(unsafe.Sizeof(spirv.GDNConvBatchPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeGDNConvCom, "GDNConvCommit")
 	if e.pipeGDNL2, err = e.vkCtx.CreateComputePipeline(spirv.GDNL2NormShader(), 16, 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeGDNL2, "GDNL2Norm")
 	if e.pipeGDNL2Batch, err = e.vkCtx.CreateComputePipeline(spirv.GDNL2NormBatchShader(), 16, 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeGDNL2Batch, "GDNL2NormBatch")
 	if e.pipeGDNRec, err = e.vkCtx.CreateComputePipeline(spirv.GDNRecurrenceShader(), uint32(unsafe.Sizeof(spirv.GDNRecurrencePushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeGDNRec, "GDNRecurrence")
 	if e.pipeGDNRecBatch, err = e.vkCtx.CreateComputePipeline(spirv.GDNRecurrenceBatchShader(), uint32(unsafe.Sizeof(spirv.GDNRecurrenceBatchPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeGDNRecBatch, "GDNRecurrenceBatch")
 	if e.pipeGDNStateCom, err = e.vkCtx.CreateComputePipeline(spirv.GDNStateCommitShader(), 24, 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeGDNStateCom, "GDNStateCommit")
 	if e.pipeQSANorm, err = e.vkCtx.CreateComputePipeline(spirv.QSANormRoPEKVShader(), uint32(unsafe.Sizeof(spirv.QSANormRoPEKVPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeQSANorm, "QSANormRoPEKV")
 	if e.pipeQSANormBatch, err = e.vkCtx.CreateComputePipeline(spirv.QSANormRoPEKVBatchShader(), uint32(unsafe.Sizeof(spirv.QSANormRoPEKVBatchPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeQSANormBatch, "QSANormRoPEKVBatch")
 	if e.pipeQSAAttn, err = e.vkCtx.CreateComputePipeline(spirv.QSAAttentionShader(), uint32(unsafe.Sizeof(spirv.QSAAttentionPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeQSAAttn, "QSAAttention")
 	if e.pipeQSAAttnBatch, err = e.vkCtx.CreateComputePipeline(spirv.QSAAttentionBatchShader(), uint32(unsafe.Sizeof(spirv.QSAAttentionBatchPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeQSAAttnBatch, "QSAAttentionBatch")
 	if e.pipeZeroBuf, err = e.vkCtx.CreateComputePipeline(spirv.ZeroBufShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeZeroBuf, "ZeroBuf")
 	if e.pipeCopyVec4, err = e.vkCtx.CreateComputePipeline(spirv.CopyVec4Shader(256), uint32(unsafe.Sizeof(spirv.CopyVec4PushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeCopyVec4, "CopyVec4")
 	if e.pipeMTPFuseR, err = e.vkCtx.CreateComputePipeline(spirv.MTPFuseRShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
 		return err
 	}
+	e.registerPipeline(e.pipeMTPFuseR, "MTPFuseR")
 	return nil
 }
 

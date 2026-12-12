@@ -30,11 +30,15 @@ typedef struct sinf_vk_ctx {
     uint32_t has_ext_mem_host;
     uint32_t has_sparse_residency;
     uint32_t has_subgroup_size_control;
+    uint32_t has_debug_utils;
+    uint32_t has_pipeline_exec_props;
+    uint32_t capture_pipe_stats;
 
     /* Function pointers */
     void* (*GetInstanceProcAddr)(VkInstance, const char*);
     void* (*GetDeviceProcAddr)(VkDevice, const char*);
 
+    VkResult (*EnumerateInstanceExtensionProperties)(const char*, uint32_t*, VkExtensionProperties*);
     VkResult (*CreateInstance)(const VkInstanceCreateInfo*, const void*, VkInstance*);
     void     (*DestroyInstance)(VkInstance, const void*);
     VkResult (*EnumeratePhysicalDevices)(VkInstance, uint32_t*, VkPhysicalDevice*);
@@ -104,6 +108,14 @@ typedef struct sinf_vk_ctx {
     void     (*DestroyQueryPool)(VkDevice, VkQueryPool, const void*);
     VkResult (*GetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize, VkFlags);
 
+    /* Optional profiling/debug extensions */
+    VkResult (*SetDebugUtilsObjectNameEXT)(VkDevice, const VkDebugUtilsObjectNameInfoEXT*);
+    void     (*CmdBeginDebugUtilsLabelEXT)(VkCommandBuffer, const VkDebugUtilsLabelEXT*);
+    void     (*CmdEndDebugUtilsLabelEXT)(VkCommandBuffer);
+    void     (*CmdInsertDebugUtilsLabelEXT)(VkCommandBuffer, const VkDebugUtilsLabelEXT*);
+    VkResult (*GetPipelineExecutablePropertiesKHR)(VkDevice, const VkPipelineInfoKHR*, uint32_t*, VkPipelineExecutablePropertiesKHR*);
+    VkResult (*GetPipelineExecutableStatisticsKHR)(VkDevice, const VkPipelineExecutableInfoKHR*, uint32_t*, VkPipelineExecutableStatisticKHR*);
+
     /* Reusable per-queue timeline semaphores for zero-allocation SubmitAndWait / SubmitPairAndWait */
     VkSemaphore fast_sem[4];
     uint64_t    fast_val[4];
@@ -159,6 +171,20 @@ void     sinf_vk_destroy_query_pool(sinf_vk_ctx* ctx, VkQueryPool qp);
 VkResult sinf_vk_get_timestamps(sinf_vk_ctx* ctx, VkQueryPool qp, uint32_t first, uint32_t count, uint64_t* out_vals);
 VkResult sinf_vk_queue_wait_idle(sinf_vk_ctx* ctx, uint32_t queue_idx);
 VkResult sinf_vk_device_wait_idle(sinf_vk_ctx* ctx);
+
+typedef struct sinf_pipe_stat {
+    char     name[256];
+    uint32_t format; /* 0=bool, 1=i64, 2=u64, 3=f64 */
+    int64_t  i64;
+    uint64_t u64;
+    double   f64;
+} sinf_pipe_stat;
+
+void     sinf_vk_set_capture_pipe_stats(sinf_vk_ctx* ctx, uint32_t enable);
+VkResult sinf_vk_set_pipeline_name(sinf_vk_ctx* ctx, VkPipeline pipe, const char* name);
+void     sinf_vk_cmd_begin_label(sinf_vk_ctx* ctx, VkCommandBuffer cb, const char* name, float r, float g, float b);
+void     sinf_vk_cmd_end_label(sinf_vk_ctx* ctx, VkCommandBuffer cb);
+VkResult sinf_vk_get_pipeline_stats(sinf_vk_ctx* ctx, VkPipeline pipe, uint32_t* out_subgroup_size, sinf_pipe_stat* out_stats, uint32_t* inout_count);
 
 #ifdef __cplusplus
 }

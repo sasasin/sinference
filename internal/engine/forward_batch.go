@@ -403,7 +403,7 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 	var megaInFlightSig uint64 // Layer l already chain-submitted on e.semGPU (0 = not yet submitted)
 	var megaChainWait uint64   // Previous layer sigVal to chain-wait on (eliminates GDN->QSA bubble too!)
 	cpuMissOut := make([]float32, T*cfg.D)
-	usePreRec := (st == e.activeSession && T <= 4 && ((T == 1) == commit))
+	usePreRec := (st == e.activeSession && T <= 4 && ((T == 1) == commit) && e.GPUProf == nil)
 	useMega := (e.mega != nil && !e.disableMegakernel && st == e.activeSession && T <= 4)
 
 	for l := 0; l < cfg.BlockCount; l++ {
@@ -439,6 +439,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 			if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 				return nil, err
 			}
+			if e.GPUProf != nil {
+				e.GPUProf.BeginCB(e.cbA, "Decode/PLE", l)
+			}
 			if pendingCPUMiss {
 				pcAdd := spirv.ElemPushConst{AAddr: e.scCPUMiss.BDA, BAddr: e.scPrevOut.BDA, Count: uint32(T * cfg.D), Scale: 1.0}
 				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeVecAdd, unsafe.Pointer(&pcAdd), uint32(unsafe.Sizeof(pcAdd)), uint32((T*cfg.D+127)/128), 1, 1)
@@ -467,11 +470,17 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 				e.vkCtx.CmdBarrierCompute(e.cbA)
 				e.vkCtx.CmdBindDispatch(e.cbA, e.pipePLECommit, unsafe.Pointer(&pcPLE), uint32(unsafe.Sizeof(pcPLE)), uint32(cfg.HCD/128), 1, 1)
 			}
+			if e.GPUProf != nil {
+				e.GPUProf.EndCB(e.cbA)
+			}
 			if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 				return nil, err
 			}
 			if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 				return nil, err
+			}
+			if e.GPUProf != nil {
+				_ = e.GPUProf.Flush()
 			}
 			hasPrev = 0
 			if prof != nil {
@@ -506,9 +515,18 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 						if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 							return nil, err
 						}
+						if e.GPUProf != nil {
+							e.GPUProf.BeginCB(e.cbA, "Decode/GDN_PartA", l)
+						}
 						e.cmdMegaGDNPartA(e.cbA, st, l, T, commit, wm == 1)
 						e.vkCtx.CmdBarrierCompute(e.cbA)
+						if e.GPUProf != nil {
+							e.GPUProf.SetScope("Decode/GDN_MoE", l)
+						}
 						e.cmdGPURouterAndIndirectMoE(e.cbA, l, T)
+						if e.GPUProf != nil {
+							e.GPUProf.EndCB(e.cbA)
+						}
 						if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 							return nil, err
 						}
@@ -545,8 +563,16 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 					// Zero-bubble handoff to QSA Layer l+1: QSA will record e.cbA (already idle!) and chain-wait on sigVal!
 					megaChainWait = sigVal
 				} else {
+					var tWait time.Time
+					if e.GPUProf != nil {
+						tWait = time.Now()
+					}
 					if err := e.vkCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
 						return nil, err
+					}
+					if e.GPUProf != nil {
+						e.GPUProf.RecordCPU("Decode/GDN", "WaitGPU_AfterDoorbell", float64(time.Since(tWait).Microseconds()))
+						_ = e.GPUProf.Flush()
 					}
 				}
 				if prof != nil {
@@ -569,13 +595,22 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 				if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 					return nil, err
 				}
+				if e.GPUProf != nil {
+					e.GPUProf.BeginCB(e.cbA, "Decode/GDN_PartA", l)
+				}
 				e.recordGDNLayerPartA(e.cbA, st, l, T, commit, pendingCPUMiss)
 				pendingCPUMiss = false
+				if e.GPUProf != nil {
+					e.GPUProf.EndCB(e.cbA)
+				}
 				if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 					return nil, err
 				}
 				if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 					return nil, err
+				}
+				if e.GPUProf != nil {
+					_ = e.GPUProf.Flush()
 				}
 			}
 			if prof != nil {
@@ -601,6 +636,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 
 			if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 				return nil, err
+			}
+			if e.GPUProf != nil {
+				e.GPUProf.BeginCB(e.cbA, "Decode/QSA_Part1", l)
 			}
 			if useMega {
 				e.cmdMegaQSAHC(e.cbA, e.mega.qsaLayerIdx[l], T, pendingCPUMiss)
@@ -628,6 +666,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 			e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(T), 1)
 
 			if shortCtx {
+				if e.GPUProf != nil {
+					e.GPUProf.SetScope("Decode/QSA_Attn", l)
+				}
 				// Fuse QSA Part 2 directly into the SAME command buffer (saves 12 kernel SubmitAndWaits/step!)
 				e.vkCtx.CmdBarrierCompute(e.cbA)
 				pcAttn := spirv.QSAAttentionBatchPushConst{
@@ -643,6 +684,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 				e.vkCtx.CmdBarrierCompute(e.cbA)
 
 				if useMega {
+					if e.GPUProf != nil {
+						e.GPUProf.SetScope("Decode/QSA_MoE", l)
+					}
 					e.cmdMegaQSAFFNPrep(e.cbA, e.mega.qsaLayerIdx[l], T)
 					e.vkCtx.CmdBarrierCompute(e.cbA)
 					e.cmdGPURouterAndIndirectMoE(e.cbA, l, T)
@@ -659,6 +703,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 				}
 			}
 
+			if e.GPUProf != nil {
+				e.GPUProf.EndCB(e.cbA)
+			}
 			if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 				return nil, err
 			}
@@ -693,8 +740,16 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 					megaInFlightSig = nextSig
 				}
 				// Wait for QSA Layer l completion before reading e.hIdxKRaw & releasing e.cbA (overlapped with GDN l+1!)
+				var tWait time.Time
+				if e.GPUProf != nil {
+					tWait = time.Now()
+				}
 				if err := e.vkCtx.WaitTimeline(e.semGPU, qsaSigVal, math.MaxUint64); err != nil {
 					return nil, err
+				}
+				if e.GPUProf != nil {
+					e.GPUProf.RecordCPU("Decode/QSA", "WaitGPU_AfterDoorbell", float64(time.Since(tWait).Microseconds()))
+					_ = e.GPUProf.Flush()
 				}
 			} else {
 				if megaChainWait != 0 {
@@ -708,8 +763,16 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 					if err := e.vkCtx.WaitTimeline(e.semGPU, qsaSigVal, math.MaxUint64); err != nil {
 						return nil, err
 					}
-				} else if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
-					return nil, err
+					if e.GPUProf != nil {
+						_ = e.GPUProf.Flush()
+					}
+				} else {
+					if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
+						return nil, err
+					}
+					if e.GPUProf != nil {
+						_ = e.GPUProf.Flush()
+					}
 				}
 			}
 			if prof != nil {
@@ -828,6 +891,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 				if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 					return nil, err
 				}
+				if e.GPUProf != nil {
+					e.GPUProf.BeginCB(e.cbA, "Decode/QSA_Part2", l)
+				}
 				pcAttn := spirv.QSAAttentionBatchPushConst{
 					QFullAddr: e.scQFull.BDA,
 					KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
@@ -856,6 +922,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 					e.vkCtx.CmdBindDispatch(e.cbA, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint32(unsafe.Sizeof(pcShSwi)), uint32((T*cfg.SharedFFNDim+63)/64), 1, 1)
 				}
 
+				if e.GPUProf != nil {
+					e.GPUProf.EndCB(e.cbA)
+				}
 				if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 					return nil, err
 				}
@@ -883,6 +952,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 					if err := e.vkCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
 						return nil, err
 					}
+					if e.GPUProf != nil {
+						_ = e.GPUProf.Flush()
+					}
 					if prof != nil {
 						prof.QSAPart2MS += float64(time.Since(t0).Microseconds()) / 1000.0
 					}
@@ -891,6 +963,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 				}
 				if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 					return nil, err
+				}
+				if e.GPUProf != nil {
+					_ = e.GPUProf.Flush()
 				}
 			}
 			if prof != nil {
@@ -1063,6 +1138,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 		if err := e.vkCtx.BeginCmd(e.cbB, vk.CmdUsageOneTime); err != nil {
 			return nil, err
 		}
+		if e.GPUProf != nil {
+			e.GPUProf.BeginCB(e.cbB, "Decode/MoE_NonMega", l)
+		}
 		e.cmdMatVecBatch(e.cbB, gl.ffnDownShexp, e.scShHid.BDA, e.scPrevOut.BDA, T, 1.0, 0)
 		if useUniq {
 			if numUnique > 0 {
@@ -1116,6 +1194,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 		if chainNext {
 			e.vkCtx.CmdBarrierCompute(e.cbB)
 		}
+		if e.GPUProf != nil {
+			e.GPUProf.EndCB(e.cbB)
+		}
 		if err := e.vkCtx.EndCmd(e.cbB); err != nil {
 			return nil, err
 		}
@@ -1131,6 +1212,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 			if err := e.vkCtx.SubmitAndWait(0, e.cbB); err != nil {
 				return nil, err
 			}
+			if e.GPUProf != nil {
+				_ = e.GPUProf.Flush()
+			}
 		} else {
 			// OVERLAP: Submit GPU Hits asynchronously while 11 spin-wait AVX2 cores execute all CPU misses!
 			e.semSeq++
@@ -1139,7 +1223,7 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 				return nil, err
 			}
 			var tCPU time.Time
-			if prof != nil {
+			if prof != nil || e.GPUProf != nil {
 				tCPU = time.Now()
 			}
 			e.cpuPool.RunExpertsBatch(misses, e.hX[:T*cfg.D], cpuMissOut, T, cfg.D, cfg.ExpertFFNDim)
@@ -1147,9 +1231,17 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 			if prof != nil {
 				prof.CPUMissMS += float64(time.Since(tCPU).Microseconds()) / 1000.0
 			}
+			if e.GPUProf != nil {
+				e.GPUProf.RecordCPU("Decode/MoE", "CPUMiss_AVX2", float64(time.Since(tCPU).Microseconds()))
+				tCPU = time.Now()
+			}
 			pendingCPUMiss = true
 			if err := e.vkCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
 				return nil, err
+			}
+			if e.GPUProf != nil {
+				e.GPUProf.RecordCPU("Decode/MoE", "WaitGPU_AfterCPUMiss", float64(time.Since(tCPU).Microseconds()))
+				_ = e.GPUProf.Flush()
 			}
 		}
 		if prof != nil {
@@ -1204,6 +1296,9 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 	if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 		return nil, err
 	}
+	if e.GPUProf != nil {
+		e.GPUProf.BeginCB(e.cbA, "Decode/LMHead", -1)
+	}
 	if useMega {
 		e.cmdMegaQSAHC(e.cbA, 12, T, pendingCPUMiss)
 	} else {
@@ -1213,11 +1308,17 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 		e.cmdCopyF32(e.cbA, e.scR.BDA, e.scRHost.BDA, T*cfg.HCD)
 	}
 	e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.BDA, e.scLogits.BDA, T, 1.0, 0)
+	if e.GPUProf != nil {
+		e.GPUProf.EndCB(e.cbA)
+	}
 	if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 		return nil, err
 	}
 	if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 		return nil, err
+	}
+	if e.GPUProf != nil {
+		_ = e.GPUProf.Flush()
 	}
 	if prof != nil {
 		prof.LMHeadMS += float64(time.Since(t0).Microseconds()) / 1000.0

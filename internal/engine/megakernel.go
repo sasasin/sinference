@@ -64,22 +64,26 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 		e.closeMegakernel()
 		return fmt.Errorf("GDNConvL2Batch: %w", err)
 	}
+	e.registerPipeline(ms.pipeConvL2, "Mega_GDNConvL2")
 	for bt := 1; bt <= 4; bt++ {
 		if ms.pipeQSAHC[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.MegaQSAHCShader(bt, false), pcSz, 32); err != nil {
 			e.mega = ms
 			e.closeMegakernel()
 			return fmt.Errorf("MegaHCRead(T=%d): %w", bt, err)
 		}
+		e.registerPipeline(ms.pipeQSAHC[bt-1], fmt.Sprintf("Mega_HCRead_T%d", bt))
 		if ms.pipeQSAFFN[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.MegaQSAHCShader(bt, true), pcSz, 32); err != nil {
 			e.mega = ms
 			e.closeMegakernel()
 			return fmt.Errorf("MegaFFNPrep(T=%d): %w", bt, err)
 		}
+		e.registerPipeline(ms.pipeQSAFFN[bt-1], fmt.Sprintf("Mega_FFNPrep_T%d", bt))
 		if ms.pipeGPURoute[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.GPURouterPlanShader(bt), rtrPcSz, 32); err != nil {
 			e.mega = ms
 			e.closeMegakernel()
 			return fmt.Errorf("GPURouterPlan(T=%d): %w", bt, err)
 		}
+		e.registerPipeline(ms.pipeGPURoute[bt-1], fmt.Sprintf("Mega_GPURouter_T%d", bt))
 	}
 
 	zeros := make([]byte, 64)
@@ -512,7 +516,14 @@ func (e *Engine) waitDoorbellAndRunCPUMisses(l int, T int, cpuMissOut []float32,
 	ms := e.mega
 	ms.doorbellSeq++
 	wantSeq := ms.doorbellSeq
+	var tSpin time.Time
+	if e.GPUProf != nil {
+		tSpin = time.Now()
+	}
 	for atomic.LoadUint32(&ms.hRouteOut.ReadySeq) < wantSeq {
+	}
+	if e.GPUProf != nil {
+		e.GPUProf.RecordCPU("Decode/Doorbell", "DoorbellSpinWait", float64(time.Since(tSpin).Microseconds()))
 	}
 
 	missCnt := int(ms.hRouteOut.MissCount)
@@ -532,7 +543,7 @@ func (e *Engine) waitDoorbellAndRunCPUMisses(l int, T int, cpuMissOut []float32,
 	}
 
 	var tCPU time.Time
-	if prof != nil {
+	if prof != nil || e.GPUProf != nil {
 		tCPU = time.Now()
 	}
 	var missBuf [MaxBatchT * 10]cpuexec.MissExpert
@@ -557,6 +568,9 @@ func (e *Engine) waitDoorbellAndRunCPUMisses(l int, T int, cpuMissOut []float32,
 	copy(e.hCPUMiss[:T*e.Cfg.D], cpuMissOut)
 	if prof != nil {
 		prof.CPUMissMS += float64(time.Since(tCPU).Microseconds()) / 1000.0
+	}
+	if e.GPUProf != nil {
+		e.GPUProf.RecordCPU("Decode/MoE", "CPUMiss_AVX2", float64(time.Since(tCPU).Microseconds()))
 	}
 	return true
 }

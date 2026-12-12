@@ -133,6 +133,8 @@ type DeviceInfo struct {
 	HasExtMemHost                bool
 	HasSparseResidency           bool
 	HasSubgroupSizeControl       bool
+	HasDebugUtils                bool
+	HasPipelineExecProps         bool
 	MemoryTypes                  []MemoryTypeInfo
 	MemoryHeaps                  []MemoryHeapInfo
 }
@@ -168,9 +170,18 @@ type CoopMatrixProps struct {
 	Scope                  uint32
 }
 
+// DispatchHook receives zero-overhead callbacks when attached to Context for GPU profiling.
+type DispatchHook interface {
+	BeforeDispatch(cb *CommandBuffer, pipe *ComputePipeline, gx, gy, gz uint32)
+	AfterDispatch(cb *CommandBuffer, pipe *ComputePipeline, gx, gy, gz uint32)
+	OnBarrier(cb *CommandBuffer)
+	OnCopyBuffer(cb *CommandBuffer, size uint64)
+}
+
 type Context struct {
 	c    *C.sinf_vk_ctx
 	Info DeviceInfo
+	Hook DispatchHook
 }
 
 func NewContext() (*Context, error) {
@@ -205,6 +216,8 @@ func NewContext() (*Context, error) {
 		HasExtMemHost:               c.has_ext_mem_host != 0,
 		HasSparseResidency:          c.has_sparse_residency != 0,
 		HasSubgroupSizeControl:      c.has_subgroup_size_control != 0,
+		HasDebugUtils:               c.has_debug_utils != 0,
+		HasPipelineExecProps:        c.has_pipeline_exec_props != 0,
 	}
 	for i := uint32(0); i < uint32(c.mem_props.memoryTypeCount); i++ {
 		mt := c.mem_props.memoryTypes[i]
@@ -488,6 +501,92 @@ type ComputePipeline struct {
 	Module uint64
 	Layout uint64
 	Handle uint64
+	Name   string
+}
+
+type PipelineStat struct {
+	Name   string
+	Format uint32 // 0=bool, 1=i64, 2=u64, 3=f64
+	I64    int64
+	U64    uint64
+	F64    float64
+}
+
+func (s PipelineStat) ValueFloat() float64 {
+	switch s.Format {
+	case 1:
+		return float64(s.I64)
+	case 2, 0:
+		return float64(s.U64)
+	case 3:
+		return s.F64
+	default:
+		return 0
+	}
+}
+
+func (ctx *Context) SetCapturePipelineStats(enable bool) {
+	var v C.uint32_t
+	if enable {
+		v = 1
+	}
+	C.sinf_vk_set_capture_pipe_stats(ctx.c, v)
+}
+
+func (ctx *Context) SetPipelineName(p *ComputePipeline, name string) {
+	if p == nil || p.Handle == 0 || name == "" {
+		return
+	}
+	p.Name = name
+	if !ctx.Info.HasDebugUtils {
+		return
+	}
+	cs := C.CString(name)
+	defer C.free(unsafe.Pointer(cs))
+	C.sinf_vk_set_pipeline_name(ctx.c, C.VkPipeline(p.Handle), cs)
+}
+
+func (ctx *Context) GetPipelineStats(p *ComputePipeline) ([]PipelineStat, uint32, error) {
+	if p == nil || p.Handle == 0 {
+		return nil, 0, fmt.Errorf("nil pipeline")
+	}
+	if !ctx.Info.HasPipelineExecProps {
+		return nil, 0, fmt.Errorf("VK_KHR_pipeline_executable_properties not supported")
+	}
+	var raw [64]C.sinf_pipe_stat
+	count := C.uint32_t(len(raw))
+	var sgSize C.uint32_t
+	r := C.sinf_vk_get_pipeline_stats(ctx.c, C.VkPipeline(p.Handle), &sgSize, &raw[0], &count)
+	if r != C.VK_SUCCESS {
+		return nil, 0, fmt.Errorf("vkGetPipelineExecutableStatisticsKHR failed: %d", int32(r))
+	}
+	out := make([]PipelineStat, int(count))
+	for i := 0; i < int(count); i++ {
+		out[i] = PipelineStat{
+			Name:   C.GoString(&raw[i].name[0]),
+			Format: uint32(raw[i].format),
+			I64:    int64(raw[i].i64),
+			U64:    uint64(raw[i].u64),
+			F64:    float64(raw[i].f64),
+		}
+	}
+	return out, uint32(sgSize), nil
+}
+
+func (ctx *Context) CmdBeginLabel(cb *CommandBuffer, name string, r, g, b float32) {
+	if !ctx.Info.HasDebugUtils || cb == nil || name == "" {
+		return
+	}
+	cs := C.CString(name)
+	defer C.free(unsafe.Pointer(cs))
+	C.sinf_vk_cmd_begin_label(ctx.c, cb.Handle, cs, C.float(r), C.float(g), C.float(b))
+}
+
+func (ctx *Context) CmdEndLabel(cb *CommandBuffer) {
+	if !ctx.Info.HasDebugUtils || cb == nil {
+		return
+	}
+	C.sinf_vk_cmd_end_label(ctx.c, cb.Handle)
 }
 
 func (ctx *Context) CreateComputePipeline(spirv []uint32, pushConstSize uint32, reqSubgroupSize uint32) (*ComputePipeline, error) {
@@ -570,17 +669,29 @@ func (ctx *Context) EndCmd(cb *CommandBuffer) error {
 }
 
 func (ctx *Context) CmdBindDispatch(cb *CommandBuffer, pipe *ComputePipeline, pushData unsafe.Pointer, pushSize uint32, gx, gy, gz uint32) {
+	if ctx.Hook != nil {
+		ctx.Hook.BeforeDispatch(cb, pipe, gx, gy, gz)
+	}
 	C.sinf_vk_cmd_bind_dispatch(ctx.c, cb.Handle, C.VkPipeline(pipe.Handle), C.VkPipelineLayout(pipe.Layout),
 		pushData, C.uint32_t(pushSize), C.uint32_t(gx), C.uint32_t(gy), C.uint32_t(gz))
+	if ctx.Hook != nil {
+		ctx.Hook.AfterDispatch(cb, pipe, gx, gy, gz)
+	}
 }
 
 func (ctx *Context) CmdBarrierCompute(cb *CommandBuffer) {
 	C.sinf_vk_cmd_barrier_compute(ctx.c, cb.Handle)
+	if ctx.Hook != nil {
+		ctx.Hook.OnBarrier(cb)
+	}
 }
 
 func (ctx *Context) CmdCopyBuffer(cb *CommandBuffer, src *Buffer, srcOff uint64, dst *Buffer, dstOff uint64, size uint64) {
 	C.sinf_vk_cmd_copy_buffer(ctx.c, cb.Handle, C.VkBuffer(src.Handle), C.VkDeviceSize(srcOff),
 		C.VkBuffer(dst.Handle), C.VkDeviceSize(dstOff), C.VkDeviceSize(size))
+	if ctx.Hook != nil {
+		ctx.Hook.OnCopyBuffer(cb, size)
+	}
 }
 
 type QueryPool struct {
