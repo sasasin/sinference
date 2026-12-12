@@ -99,10 +99,12 @@ type gpuLayer struct {
 	attnOutput gpuTensor
 	attnQNorm  uint64
 	attnKNorm  uint64
-	idxQProj   gpuTensor
-	idxKProj   gpuTensor
-	idxQNorm   []float32
-	idxKNorm   []float32
+	idxQProj    gpuTensor
+	idxKProj    gpuTensor
+	idxQNorm    []float32
+	idxKNorm    []float32
+	idxQNormGPU uint64
+	idxKNormGPU uint64
 
 	// MoE
 	ffnGateInp         gpuTensor
@@ -1374,6 +1376,12 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, espPath string) e
 				return err
 			}
 			if gl.idxKNorm, err = decodeHostF32(p + "indexer.k_norm.weight"); err != nil {
+				return err
+			}
+			if gl.idxQNormGPU, err = allocInSlab(unsafe.Slice((*byte)(unsafe.Pointer(&gl.idxQNorm[0])), len(gl.idxQNorm)*4)); err != nil {
+				return err
+			}
+			if gl.idxKNormGPU, err = allocInSlab(unsafe.Slice((*byte)(unsafe.Pointer(&gl.idxKNorm[0])), len(gl.idxKNorm)*4)); err != nil {
 				return err
 			}
 		} else {

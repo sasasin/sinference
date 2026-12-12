@@ -119,9 +119,9 @@ func QSATopKSelectShader() []uint32 {
 	}
 	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
-	smemHist, ptrHist := kb.DeclareWorkgroupU32(2048) // 8 KB LDS
-	smemChosen, ptrChosen := kb.DeclareWorkgroupU32(512) // 2 KB LDS
-	smemCtrl, ptrCtrl := kb.DeclareWorkgroupU32(8) // [0]=threshBkt, [1]=strictCount, [2]=writeCount, [3]=eqLimit
+	smemHist, ptrHist := kb.DeclareWorkgroupU32(2048)    // 8 KB LDS
+	smemChosen, ptrChosen := kb.DeclareWorkgroupU32(512) // 2 KB LDS (also stages 256 chunk sums before Pass 2!)
+	smemCtrl, ptrCtrl := kb.DeclareWorkgroupU32(16)      // [0]=threshBkt, [1]=strictCount, [2]=writeCount, [3]=eqLimit, [8..15]=8 wave sums!
 	smemMaxRed, ptrMaxRed := kb.DeclareWorkgroupF32(8)
 	kb.BeginMain(localX)
 
@@ -216,27 +216,75 @@ func QSATopKSelectShader() []uint32 {
 			})
 			kb.WorkgroupBarrier()
 
-			// Thread 0 scans descending from bucket 2047 down to 0 to locate threshold bucket!
+			// Parallel 256-thread hierarchical scan of 2048 descending buckets (48 steps vs 2048 serial steps = 42x faster!)
+			// 1. Each of 256 threads sums its 8 descending buckets: [2047 - lid*8 .. 2047 - lid*8 - 7]
+			revBase := kb.Shl(lid, kb.C3) // lid * 8
+			cSum := kb.C0
+			for k := uint32(0); k < 8; k++ {
+				bkt := kb.ISub(c2047, kb.IAdd(revBase, kb.M.ConstantU32(kb.TU32, k)))
+				cSum = kb.IAdd(cSum, kb.LoadSharedU32(smemHist, ptrHist, bkt))
+			}
+			kb.StoreSharedU32(smemChosen, ptrChosen, lid, cSum) // reuse smemChosen[0..255] before Pass 2!
+			wSum := kb.SubgroupUAdd(cSum)
+			kb.If(kb.IEq(lane, kb.C0), func() {
+				kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.IAdd(kb.C8, subID), wSum)
+			})
+			kb.WorkgroupBarrier()
+
+			// 2. Thread 0 pinpoints exact threshBkt in ONLY 8 (waves) + 32 (chunks) + 8 (buckets) = 48 iterations!
 			kb.If(kb.IEq(lid, kb.C0), func() {
 				kb.M.Op(OpStore, vAcc, kb.C0)
 				kb.M.Op(OpStore, vFound, kb.C0)
-
-				kb.ForU32(kb.C0, c2048, kb.C1, func(rev uint32) {
-					bkt := kb.ISub(c2047, rev)
+				// Find target wave w in 0..7
+				kb.ForU32(kb.C0, kb.C8, kb.C1, func(w uint32) {
 					found := kb.M.NewID()
 					kb.M.Op(OpLoad, kb.TU32, found, vFound)
 					kb.If(kb.IEq(found, kb.C0), func() {
-						cnt := kb.LoadSharedU32(smemHist, ptrHist, bkt)
+						ws := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.IAdd(kb.C8, w))
 						cur := kb.M.NewID()
 						kb.M.Op(OpLoad, kb.TU32, cur, vAcc)
-						nxt := kb.IAdd(cur, cnt)
-						kb.If(kb.UGe(nxt, topKB), func() {
-							kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C0, bkt)         // threshBkt
-							kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C1, cur)         // strictCount (> threshBkt)
-							kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C3, kb.ISub(topKB, cur)) // eqLimit (== threshBkt)
-							kb.M.Op(OpStore, vFound, kb.C1)
+						nxt := kb.IAdd(cur, ws)
+						kb.IfElse(kb.UGe(nxt, topKB), func() {
+							// Target wave found! Scan its 32 chunks in smemChosen[w*32 .. w*32+31]
+							wBase := kb.Shl(w, kb.C5)
+							kb.ForU32(kb.C0, kb.C32, kb.C1, func(ci uint32) {
+								f2 := kb.M.NewID()
+								kb.M.Op(OpLoad, kb.TU32, f2, vFound)
+								kb.If(kb.IEq(f2, kb.C0), func() {
+									chIdx := kb.IAdd(wBase, ci)
+									cs := kb.LoadSharedU32(smemChosen, ptrChosen, chIdx)
+									cCur := kb.M.NewID()
+									kb.M.Op(OpLoad, kb.TU32, cCur, vAcc)
+									cNxt := kb.IAdd(cCur, cs)
+									kb.IfElse(kb.UGe(cNxt, topKB), func() {
+										// Target 8-bucket chunk found! Scan its 8 buckets!
+										chRevBase := kb.Shl(chIdx, kb.C3)
+										kb.ForU32(kb.C0, kb.C8, kb.C1, func(k uint32) {
+											f3 := kb.M.NewID()
+											kb.M.Op(OpLoad, kb.TU32, f3, vFound)
+											kb.If(kb.IEq(f3, kb.C0), func() {
+												bkt := kb.ISub(c2047, kb.IAdd(chRevBase, k))
+												cnt := kb.LoadSharedU32(smemHist, ptrHist, bkt)
+												bCur := kb.M.NewID()
+												kb.M.Op(OpLoad, kb.TU32, bCur, vAcc)
+												bNxt := kb.IAdd(bCur, cnt)
+												kb.If(kb.UGe(bNxt, topKB), func() {
+													kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C0, bkt)
+													kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C1, bCur)
+													kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C3, kb.ISub(topKB, bCur))
+													kb.M.Op(OpStore, vFound, kb.C1)
+												})
+												kb.M.Op(OpStore, vAcc, bNxt)
+											})
+										})
+									}, func() {
+										kb.M.Op(OpStore, vAcc, cNxt)
+									})
+								})
+							})
+						}, func() {
+							kb.M.Op(OpStore, vAcc, nxt)
 						})
-						kb.M.Op(OpStore, vAcc, nxt)
 					})
 				})
 			})
@@ -285,16 +333,15 @@ func QSATopKSelectShader() []uint32 {
 			})
 			kb.WorkgroupBarrier()
 
-			// Parallel Bitonic Sort of smemChosen[0..511] ascending (9 stages, 256 threads compare-swap 1 pair/step!)
+			// Parallel Bitonic Sort of smemChosen[0..511] ascending (bitshifts + SubgroupBarrier for intra-wave steps sub<=5!)
 			for stage := uint32(1); stage <= 9; stage++ {
 				kSize := uint32(1) << stage
 				for sub := stage; sub >= 1; sub-- {
 					jDist := uint32(1) << (sub - 1)
 					cJ := kb.M.ConstantU32(kb.TU32, jDist)
 					cK := kb.M.ConstantU32(kb.TU32, kSize)
-					// Map lid in 0..255 -> pair (lo, hi) with hi = lo + jDist
-					// lo = (lid / jDist) * (2*jDist) + (lid % jDist)
-					lo := kb.IAdd(kb.IMul(kb.UDiv(lid, cJ), kb.Shl(cJ, kb.C1)), kb.UMod(lid, cJ))
+					// lo = ((lid >> (sub-1)) << sub) | (lid & (jDist-1)) — zero integer division!
+					lo := kb.BitOr(kb.Shl(kb.Shr(lid, kb.M.ConstantU32(kb.TU32, sub-1)), kb.M.ConstantU32(kb.TU32, sub)), kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, jDist-1)))
 					hi := kb.IAdd(lo, cJ)
 					asc := kb.IEq(kb.BitAnd(lo, cK), kb.C0)
 					vLo := kb.LoadSharedU32(smemChosen, ptrChosen, lo)
@@ -302,7 +349,11 @@ func QSATopKSelectShader() []uint32 {
 					swap := kb.Select(kb.TBool, asc, kb.UGt(vLo, vHi), kb.ULt(vLo, vHi))
 					kb.StoreSharedU32(smemChosen, ptrChosen, lo, kb.Select(kb.TU32, swap, vHi, vLo))
 					kb.StoreSharedU32(smemChosen, ptrChosen, hi, kb.Select(kb.TU32, swap, vLo, vHi))
-					kb.WorkgroupBarrier()
+					if sub <= 5 && !(sub == 1 && stage >= 5) {
+						kb.SubgroupBarrier()
+					} else {
+						kb.WorkgroupBarrier()
+					}
 				}
 			}
 

@@ -40,8 +40,10 @@ const (
 	// QSASelStride matches engine.QSASelStride (>= 2048 + 16).
 	QSASelStride = 2064
 
-	// QSAScoreBatch is the fixed token batch for GPU QSA Block Scorer + Top-K (512 tokens -> fewer barriers, compact VRAM).
+	// QSAScoreBatch is the fallback token batch for GPU QSA Block Scorer + Top-K at >32K context.
 	QSAScoreBatch = 512
+	// QSAScoreBatchFast is used when nBlocks <= 8192 (<= 32K context): 1024 * 8192 * 4 = 32 MiB VRAM (2x fewer scorer/topk batches!).
+	QSAScoreBatchFast = 1024
 )
 
 // ChunkSpan describes one balanced chunk [Start, End) of a prompt prefill.
@@ -109,10 +111,19 @@ type ReBARExpertRing struct {
 // NewReBARExpertRing allocates a single ReBAR WC VRAM buffer holding numSlots x RingSlotBytes.
 // Falls back to smaller slot count if VRAM is tight.
 func NewReBARExpertRing(vkCtx *vk.Context, numSlots int) (*ReBARExpertRing, error) {
+	return NewReBARExpertRingSized(vkCtx, numSlots, RingSlotBytes)
+}
+
+// NewReBARExpertRingSized allocates a single ReBAR WC VRAM buffer holding numSlots x slotBytes.
+func NewReBARExpertRingSized(vkCtx *vk.Context, numSlots int, slotBytes uint64) (*ReBARExpertRing, error) {
 	if numSlots <= 0 {
 		numSlots = RingSlots
 	}
-	totalBytes := uint64(numSlots) * RingSlotBytes
+	if slotBytes == 0 {
+		slotBytes = RingSlotBytes
+	}
+	slotBytes = (slotBytes + 4095) &^ 4095
+	totalBytes := uint64(numSlots) * slotBytes
 	b, err := vkCtx.CreateBuffer(totalBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
 	if err != nil {
 		return nil, fmt.Errorf("alloc ReBAR ring (%d MiB): %w", totalBytes>>20, err)
@@ -128,7 +139,7 @@ func NewReBARExpertRing(vkCtx *vk.Context, numSlots int) (*ReBARExpertRing, erro
 		basePtr:  ptr,
 		baseBDA:  b.BDA,
 		numSlots: numSlots,
-		slotSize: RingSlotBytes,
+		slotSize: slotBytes,
 	}, nil
 }
 
@@ -142,7 +153,8 @@ func (r *ReBARExpertRing) Close() {
 	}
 }
 
-func (r *ReBARExpertRing) NumSlots() int { return r.numSlots }
+func (r *ReBARExpertRing) NumSlots() int     { return r.numSlots }
+func (r *ReBARExpertRing) SlotBytes() uint64 { return r.slotSize }
 
 func align64(n uint64) uint64 { return (n + 63) &^ 63 }
 
@@ -291,7 +303,7 @@ func EstimateWorkspaceBytes(maxT int) uint64 {
 			2560*4 + 2560*2 + // X + XFP16 (XCACHE)
 			320*4 + 2560*4 + 4*4 + // Lo, PrevOut, PrevInj
 			2560*2 + 80*4 + // DmQ16
-			12288*4 + 10240*4 + 6144*4 + // Buf12K, Buf10K, Buf6K (aliased for HC/GDN/QSA/FusedMoE!)
+			12800*4 + 10240*4 + 6144*4 + // Buf12K (exact 10*T FP16 rows for 1-flush MoE!), Buf10K, Buf6K (aliased for HC/GDN/QSA/FusedMoE!)
 			48*4 + 48*4 + 4 + // Alpha, Beta, ShDot
 			10*4*6, // ReBAR MoEBucketIdx/Wt + MoERedTokOff/Row/Wt
 	)
@@ -375,7 +387,7 @@ func NewWorkspace(vkCtx *vk.Context, maxT int) (*Workspace, error) {
 	if w.PrevInj, err = allocDev(T * 4 * 4); err != nil { w.Close(); return nil, err }
 	if w.DmQ16, err = allocDev(T * 2560 * 2); err != nil { w.Close(); return nil, err }
 	if w.DmQ16Scale, err = allocDev(T * 80 * 4); err != nil { w.Close(); return nil, err }
-	if w.Buf12K, err = allocDev(T * 12288 * 4); err != nil { w.Close(); return nil, err }
+	if w.Buf12K, err = allocDev(T * 12800 * 4); err != nil { w.Close(); return nil, err }
 	if w.Buf10K, err = allocDev(T * 10240 * 4); err != nil { w.Close(); return nil, err }
 	if w.Buf6K, err = allocDev(T * 6144 * 4); err != nil { w.Close(); return nil, err }
 	if w.Alpha, err = allocDev(T * 48 * 4); err != nil { w.Close(); return nil, err }
@@ -443,18 +455,23 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 		w.vkCtx.DestroyBuffer(pk)
 		return err
 	}
-	sc, err := w.vkCtx.CreateBuffer(align64(uint64(QSAScoreBatch*capB*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	// QSAScores & QSAGroupMax capacity tracks qsaScoreBatch so VRAM stays <= 32-64 MiB even at 128K!
+	scoreBatch := QSAScoreBatchFast
+	if capB > 8192 {
+		scoreBatch = QSAScoreBatch
+	}
+	sc, err := w.vkCtx.CreateBuffer(align64(uint64(scoreBatch*capB*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
 	if err != nil {
-		sc, err = w.vkCtx.CreateBuffer(align64(uint64(QSAScoreBatch*capB*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		sc, err = w.vkCtx.CreateBuffer(align64(uint64(scoreBatch*capB*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
 		if err != nil {
 			w.vkCtx.DestroyBuffer(pk)
 			return err
 		}
 	}
 	nGrp := (capB + 7) / 8
-	gm, err := w.vkCtx.CreateBuffer(align64(uint64(QSAScoreBatch*nGrp*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	gm, err := w.vkCtx.CreateBuffer(align64(uint64(scoreBatch*nGrp*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
 	if err != nil {
-		gm, err = w.vkCtx.CreateBuffer(align64(uint64(QSAScoreBatch*nGrp*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		gm, err = w.vkCtx.CreateBuffer(align64(uint64(scoreBatch*nGrp*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
 		if err != nil {
 			w.vkCtx.DestroyBuffer(pk)
 			w.vkCtx.DestroyBuffer(sc)
@@ -467,6 +484,14 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 	w.QSAGroupMax = gm
 	w.qsaCapBlocks = capB
 	return nil
+}
+
+// QSAScoreBatchTokens returns the active token batch size allocated in QSAScores/QSAGroupMax.
+func (w *Workspace) QSAScoreBatchTokens() int {
+	if w.qsaCapBlocks <= 8192 {
+		return QSAScoreBatchFast
+	}
+	return QSAScoreBatch
 }
 
 func (w *Workspace) MaxTokens() int { return w.maxT }
