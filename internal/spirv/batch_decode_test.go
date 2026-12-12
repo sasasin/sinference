@@ -169,7 +169,7 @@ func TestBatchDecodeShadersR9700(t *testing.T) {
 		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
 		ctx.CmdBindDispatch(cb, pRec, unsafe.Pointer(&pcBat), uint32(unsafe.Sizeof(pcBat)), 48, 1, 1)
 		ctx.CmdBarrierCompute(cb)
-		ctx.CmdBindDispatch(cb, pCom, unsafe.Pointer(&pcCom), 24, 48, 1, 1)
+		ctx.CmdBindDispatch(cb, pCom, unsafe.Pointer(&pcCom), 24, 48, 4, 1)
 		_ = ctx.EndCmd(cb)
 		if err := ctx.SubmitAndWait(0, cb); err != nil {
 			t.Fatal(err)

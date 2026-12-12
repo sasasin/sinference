@@ -210,10 +210,12 @@ func TestPhase8DecodeProfile(t *testing.T) {
 		if n < 1 {
 			n = 1
 		}
-		t.Logf("[CLEAN] %-24s | %3d tok in %6.1f ms -> %6.2f tok/s | hit=%5.1f%% | %.2f tok/win | ms/win: GDN=%.2f QSA1=%.2f Idx=%.2f QSA2=%.2f MoE=%.2f(CPU=%.2f) LM=%.2f",
+		t.Logf("[CLEAN] %-24s | %3d tok in %6.1f ms -> %6.2f tok/s | hit=%5.1f%% | %.2f tok/win | ms/win: GDN=%.2f QSA1=%.2f MoE=%.2f(CPU=%.2f) LM=%.2f Copy=%.2f Ver=%.2f Com=%.2f Adp=%.2f MTP=%.2f Pop=%.2f DH=%.2f",
 			label, toks, res.DecodeMS, tps, hitRate, tpw,
-			prof.GDNPartAMS/n, prof.QSAPart1MS/n, prof.QSAIdxMS/n, prof.QSAPart2MS/n,
-			prof.MoEWallMS/n, prof.CPUMissMS/n, prof.LMHeadMS/n)
+			prof.GDNPartAMS/n, prof.QSAPart1MS/n,
+			prof.MoEWallMS/n, prof.CPUMissMS/n, prof.LMHeadMS/n,
+			prof.LogitsCopyMS/n, prof.VerifyMS/n, prof.CommitMS/n, prof.AdaptSwapMS/n,
+			prof.MTPDraftMS/n, prof.MTPPopKVMS/n, prof.DraftHostMS/n)
 	}
 
 	// 1. Clean baselines (including 2nd warm pass to see AdaptiveCache impact!)
@@ -221,7 +223,8 @@ func TestPhase8DecodeProfile(t *testing.T) {
 	runClean("Prose MTP+Suffix (p1)", pProse, 96, false)
 	runClean("Prose MTP+Suffix (p2)", pProse, 96, false)
 	runClean("JSON Edit T=1", pEdit, 96, true)
-	runClean("JSON Edit WideSuffix", pEdit, 96, false)
+	runClean("JSON WideSuffix (p1)", pEdit, 96, false)
+	runClean("JSON WideSuffix (p2)", pEdit, 96, false)
 
 	// 2. Instrumented 10ns GPU dispatch profiling
 	gp, err := NewGPUProfiler(eng.vkCtx, 32768)

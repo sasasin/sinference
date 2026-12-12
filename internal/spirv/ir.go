@@ -901,6 +901,56 @@ func (kb *KernelBuilder) LoadSharedVec2U32(smemVar, ptrElemT, tV2, idx uint32) u
 	return v
 }
 
+// DeclareWorkgroupU64 declares a workgroup-shared uint64 array of length n and returns (varID, ptrElemType).
+func (kb *KernelBuilder) DeclareWorkgroupU64(n uint32) (uint32, uint32) {
+	cLen := kb.M.ConstantU32(kb.TU32, n)
+	tArr := kb.M.TypeArray(kb.TU64, cLen)
+	tPtrArr := kb.M.TypePointer(StorageWorkgroup, tArr)
+	tPtrElem := kb.M.TypePointer(StorageWorkgroup, kb.TU64)
+	v := kb.M.GlobalVar(tPtrArr, StorageWorkgroup)
+	kb.IfaceVars = append(kb.IfaceVars, v)
+	return v, tPtrElem
+}
+
+func (kb *KernelBuilder) StoreSharedU64(smemVar, ptrElemT, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	kb.M.Op(OpStore, p, val)
+}
+
+func (kb *KernelBuilder) LoadSharedU64(smemVar, ptrElemT, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU64, v, p)
+	return v
+}
+
+// DeclareWorkgroupVec4F32 declares a workgroup-shared vec4<float32> array (128-bit ds_read_b128 / ds_write_b128!).
+func (kb *KernelBuilder) DeclareWorkgroupVec4F32(n uint32) (uint32, uint32) {
+	cLen := kb.M.ConstantU32(kb.TU32, n)
+	tArr := kb.M.TypeArray(kb.TVec4F32, cLen)
+	tPtrArr := kb.M.TypePointer(StorageWorkgroup, tArr)
+	tPtrElem := kb.M.TypePointer(StorageWorkgroup, kb.TVec4F32)
+	v := kb.M.GlobalVar(tPtrArr, StorageWorkgroup)
+	kb.IfaceVars = append(kb.IfaceVars, v)
+	return v, tPtrElem
+}
+
+func (kb *KernelBuilder) StoreSharedVec4F32(smemVar, ptrElemT, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	kb.M.Op(OpStore, p, val)
+}
+
+func (kb *KernelBuilder) LoadSharedVec4F32(smemVar, ptrElemT, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TVec4F32, v, p)
+	return v
+}
+
 func (kb *KernelBuilder) AtomicAddSharedU32(smemVar, ptrElemT, idx, val uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)

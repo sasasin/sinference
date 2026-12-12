@@ -181,28 +181,28 @@ func TestGPURouterPlanAndDoorbell(t *testing.T) {
 		return b, p
 	}
 
-	routerBuf, routerPtr := allocHost(4 * 512 * 4)
+	routerBuf, routerPtr := allocHost(16 * 512 * 4)
 	defer ctx.DestroyBuffer(routerBuf)
-	shDotBuf, shDotPtr := allocHost(16)
+	shDotBuf, shDotPtr := allocHost(16 * 4)
 	defer ctx.DestroyBuffer(shDotBuf)
 	expTabBuf, expTabPtr := allocHost(512 * uint64(unsafe.Sizeof(spirv.ExpertTableEntry{})))
 	defer ctx.DestroyBuffer(expTabBuf)
-	planBuf, planPtr := allocHost(64 * 64)
+	planBuf, planPtr := allocHost(160 * 64)
 	defer ctx.DestroyBuffer(planBuf)
-	redBuf, _ := allocHost(64 * 8)
+	redBuf, _ := allocHost(160 * 8)
 	defer ctx.DestroyBuffer(redBuf)
-	rangeBuf, rangePtr := allocHost(4 * 16)
+	rangeBuf, rangePtr := allocHost(16 * 16)
 	defer ctx.DestroyBuffer(rangeBuf)
 	hdrBuf, hdrPtr := allocHost(16)
 	defer ctx.DestroyBuffer(hdrBuf)
 	outBuf, outPtr := allocHost(uint64(unsafe.Sizeof(spirv.MegaRouteOut{})))
 	defer ctx.DestroyBuffer(outBuf)
 
-	hRouter := unsafe.Slice((*float32)(routerPtr), 4*512)
-	hShDot := unsafe.Slice((*float32)(shDotPtr), 4)
+	hRouter := unsafe.Slice((*float32)(routerPtr), 16*512)
+	hShDot := unsafe.Slice((*float32)(shDotPtr), 16)
 	hExpTab := unsafe.Slice((*spirv.ExpertTableEntry)(expTabPtr), 512)
-	hUniq := unsafe.Slice((*spirv.UniqueExpertPlanEntry)(planPtr), 40)
-	hRange := unsafe.Slice((*spirv.BatchTokenRange)(rangePtr), 4)
+	hUniq := unsafe.Slice((*spirv.UniqueExpertPlanEntry)(planPtr), 160)
+	hRange := unsafe.Slice((*spirv.BatchTokenRange)(rangePtr), 16)
 	hHdr := (*spirv.MegaMoEHeader)(hdrPtr)
 	hOut := (*spirv.MegaRouteOut)(outPtr)
 	hOut.ReadySeq = 0
@@ -224,10 +224,14 @@ func TestGPURouterPlanAndDoorbell(t *testing.T) {
 	var seq uint32
 	var tlSeq uint64
 
-	for _, bt := range []int{1, 4} {
-		pipe, err := ctx.CreateComputePipeline(spirv.GPURouterPlanShader(bt), pcSz, 32)
+	for _, tc := range []struct {
+		compileT int
+		bt       int
+	}{{1, 1}, {4, 4}, {0, 16}} {
+		bt := tc.bt
+		pipe, err := ctx.CreateComputePipeline(spirv.GPURouterPlanShader(tc.compileT), pcSz, 32)
 		if err != nil {
-			t.Fatalf("compile GPURouterPlanShader(T=%d): %v", bt, err)
+			t.Fatalf("compile GPURouterPlanShader(compileT=%d, T=%d): %v", tc.compileT, bt, err)
 		}
 		defer ctx.DestroyComputePipeline(pipe)
 
@@ -320,8 +324,20 @@ func TestGPURouterPlanAndDoorbell(t *testing.T) {
 				if int(hOut.MissCount) != wantMiss || int(hOut.TotalHits) != wantHits || hHdr.TotalHits != uint32(wantHits) {
 					t.Fatalf("T=%d counts: got miss=%d hits=%d hdr=%+v want miss=%d hits=%d", bt, hOut.MissCount, hOut.TotalHits, *hHdr, wantMiss, wantHits)
 				}
-				if bt == 4 && hOut.NumUnique >= hOut.TotalHits {
-					t.Fatalf("T=4 deduplication did not merge shared experts: numUnique=%d totalHits=%d u0=%+v", hOut.NumUnique, hOut.TotalHits, hUniq[0])
+				if bt >= 4 {
+					if hOut.NumUnique >= hOut.TotalHits {
+						t.Fatalf("T=%d deduplication did not merge shared experts: numUnique=%d totalHits=%d u0=%+v", bt, hOut.NumUnique, hOut.TotalHits, hUniq[0])
+					}
+					sumCnt := uint32(0)
+					for u := uint32(0); u < hOut.NumUnique; u++ {
+						if hUniq[u].Count < 1 || hUniq[u].Count > 4 {
+							t.Fatalf("T=%d uniq[%d] invalid count=%d", bt, u, hUniq[u].Count)
+						}
+						sumCnt += hUniq[u].Count
+					}
+					if sumCnt != hOut.TotalHits {
+						t.Fatalf("T=%d sum(uniq.Count)=%d != TotalHits=%d", bt, sumCnt, hOut.TotalHits)
+					}
 				}
 				t.Logf("GPURouterPlan(T=%d) BIT-EXACT PASS: hits=%d misses=%d numUnique=%d (deduped shared experts!) doorbellSeq=%d",
 					bt, hOut.TotalHits, hOut.MissCount, hOut.NumUnique, seq)

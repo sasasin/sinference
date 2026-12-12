@@ -37,8 +37,8 @@ func MatVecQ8_0_SoA_BatchV2Shader(batchT int) []uint32 {
 	if batchT < 1 {
 		batchT = 1
 	}
-	if batchT > 4 {
-		batchT = 4
+	if batchT > 8 {
+		batchT = 8
 	}
 	const localX = 128 // 4 Wave32 subgroups x 2 rows/wave = 8 rows/WG
 	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeF32, PCTypeU32}
@@ -111,6 +111,18 @@ func MatVecQ8_0_SoA_BatchV2Shader(batchT int) []uint32 {
 			kb.StoreSharedF32(smemX, ptrSX, kb.IAdd(sxStoreBase, kb.C2), kb.Extract(kb.TF32, xv, 2))
 			kb.StoreSharedF32(smemX, ptrSX, kb.IAdd(sxStoreBase, kb.C3), kb.Extract(kb.TF32, xv, 3))
 		})
+		if batchT > 4 {
+			subID2 := kb.IAdd(subID, kb.C4)
+			kb.If(kb.LogAnd(kb.ULt(subID2, cBatchT), bOk), func() {
+				xOff2 := kb.IMul(subID2, colsV4)
+				sxBase2 := kb.IAdd(kb.IMul(subID2, c128), lane4)
+				xv := kb.LoadVec4F32(xV4Buf, kb.IAdd(xOff2, qIdx))
+				kb.StoreSharedF32(smemX, ptrSX, sxBase2, kb.Extract(kb.TF32, xv, 0))
+				kb.StoreSharedF32(smemX, ptrSX, kb.IAdd(sxBase2, kb.C1), kb.Extract(kb.TF32, xv, 1))
+				kb.StoreSharedF32(smemX, ptrSX, kb.IAdd(sxBase2, kb.C2), kb.Extract(kb.TF32, xv, 2))
+				kb.StoreSharedF32(smemX, ptrSX, kb.IAdd(sxBase2, kb.C3), kb.Extract(kb.TF32, xv, 3))
+			})
+		}
 
 		// 2. Issue BOTH rows' full 128B cache-line loads in parallel BEFORE barrier (hides GDDR6 latency behind barrier!)
 		d0 := kb.Select(kb.TF32, kb.LogAnd(rOk0, bOk), kb.UnpackFP16Low(kb.LoadU16AsU32(scBuf0, bSafe)), kb.CF0)

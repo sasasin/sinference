@@ -103,3 +103,43 @@ func VerifyWindow(
 		EndThinking:   curThinking,
 	}
 }
+
+// VerifyWindowTopIDs verifies a greedy speculative window directly from GPU-computed argmax token IDs
+// (topIDs[0..K]) without copying or scanning multi-megabyte FP32 logits on the CPU.
+func VerifyWindowTopIDs(topIDs []int32, drafts []int32, inThinking bool) VerifyResult {
+	K := len(drafts)
+	curThinking := inThinking
+	emitted := make([]int32, 0, K+1)
+	for i := 0; i < K; i++ {
+		targetTok := topIDs[i]
+		emitted = append(emitted, targetTok)
+		if targetTok == tokenizer.TokenThinkStart {
+			curThinking = true
+		} else if targetTok == tokenizer.TokenThinkEnd {
+			curThinking = false
+		}
+		if targetTok != drafts[i] {
+			return VerifyResult{
+				EmittedTokens: emitted,
+				CommitCount:   i + 1,
+				LastRIndex:    i,
+				NextBaseTok:   targetTok,
+				EndThinking:   curThinking,
+			}
+		}
+	}
+	bonusTok := topIDs[K]
+	emitted = append(emitted, bonusTok)
+	if bonusTok == tokenizer.TokenThinkStart {
+		curThinking = true
+	} else if bonusTok == tokenizer.TokenThinkEnd {
+		curThinking = false
+	}
+	return VerifyResult{
+		EmittedTokens: emitted,
+		CommitCount:   K + 1,
+		LastRIndex:    K,
+		NextBaseTok:   bonusTok,
+		EndThinking:   curThinking,
+	}
+}
