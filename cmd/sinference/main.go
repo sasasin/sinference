@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/lifecycle"
@@ -42,6 +43,8 @@ func main() {
 	cvecMode := flag.String("cvec-mode", "project", "control vector application mode: project or add")
 	mmproj := flag.String("mmproj", defaultMMProj, "optional path to Vision mmproj GGUF (empty to disable)")
 	mtp := flag.String("mtp", defaultMTP, "optional path to MTP Q2_0 drafter GGUF (empty to disable)")
+	mtpSpec := flag.Int("mtp-spec", 0, "optional MTP speculative draft depth (0 = default 3)")
+	mtpCum := flag.Float64("mtp-cum", 0.0, "optional MTP cumulative probability cutoff (0 = default 0.2)")
 	draftVocab := flag.String("draft-vocab", defaultDraftVocab, "optional path to 58,625-word narrowed draft vocab binary")
 	adaptSwaps := flag.Int("adapt-swaps", 4, "max adaptive VRAM/RAM expert swaps per window (0 = disable adaptive cache)")
 	adaptDecay := flag.Float64("adapt-decay", 0.99, "adaptive cache exponential decay per window")
@@ -56,6 +59,7 @@ func main() {
 	kvQuant := flag.String("kv-quant", "int8", "KV cache quantization mode: int8 (default), k8v4 (-22.3% mem), q4_0 (-44.6% mem)")
 	optIn := flag.Int("optin", 1, "Prefill quality/speed mode: 1 = fast INT8/Q16 OPTIN (default), 0 = strict deterministic FP32/FP16 Prefill")
 	cpuWorkers := flag.Int("cpu-workers", 0, "physical-core AVX2 miss workers (0 = auto)")
+	auxCPUs := flag.String("aux-cpus", "auto", "auxiliary logical CPU set for background threads (auto, off, or list like 12-23)")
 	lazyLoad := flag.Bool("lazy-load", false, "start HTTP server immediately and load model on first request or POST /v1/load")
 	idleUnload := flag.Int("idle-unload", 0, "automatically unload model after N idle seconds (0 = disabled)")
 	elasticVRAMKeep := flag.Uint64("elastic-vram-keep-mib", 0, "declarative target free VRAM headroom in MiB (0 = disabled; typical 1280)")
@@ -78,6 +82,9 @@ func main() {
 
 	cvecFirst, cvecLast, err := parseLayerRange(*cvecRange)
 	if err != nil {
+		log.Fatalf("flag error: %v", err)
+	}
+	if _, err := cpuexec.ParseAuxCPUs(*auxCPUs, *cpuWorkers); err != nil {
 		log.Fatalf("flag error: %v", err)
 	}
 
@@ -113,6 +120,8 @@ func main() {
 			CVecDir:              *cvecDir,
 			CVecMode:             *cvecMode,
 			MTPPath:              *mtp,
+			MTPSpec:              *mtpSpec,
+			MTPCum:               *mtpCum,
 			DraftVocabPath:       *draftVocab,
 			KeepVRAMMiB:          effKeepVRAM,
 			ElasticSysRAMKeepMiB: *elasticSysRAMKeep,
@@ -123,6 +132,7 @@ func main() {
 			KVQuant:              *kvQuant,
 			DeterministicPrefill: *optIn == 0,
 			CPUWorkers:           *cpuWorkers,
+			AuxCPUs:              *auxCPUs,
 			DisableSpeculative:   *disableSpec,
 			Adapt:                adaptCfg,
 		},

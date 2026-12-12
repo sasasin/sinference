@@ -64,6 +64,9 @@ type Options struct {
 	DeterministicPrefill bool            // OPTIN=0: strict deterministic FP32/FP16 Prefill (default false = OPTIN=1 fast)
 	CheckpointInterval   int             // off-heap prefix checkpoint interval in tokens (0 = default 16384; <0 = disable)
 	CPUWorkers           int             // physical-core AVX2 workers (0 = auto 11 on 3900XT)
+	AuxCPUs              string          // auxiliary CPU set for background threads ("auto", "off", or list like "12-23")
+	MTPSpec              int             // optional MTP draft depth override (0 = default 3)
+	MTPCum               float64         // optional MTP cumulative probability cutoff override (0 = default 0.2)
 	VisionGate         <-chan struct{} // optional gate waited on right before sizing Tier 1 VRAM expert segments
 	Adapt                AdaptConfig     // dynamic VRAM expert cache with ADAPT_LAG=2 (default enabled unless AdaptSwaps==0)
 	DisableSpeculative   bool            // if true, forces T=1 non-speculative decode (useful for Gate A A/B verification)
@@ -160,8 +163,9 @@ type Metrics struct {
 	SpecWindows         atomic.Int64
 	SpecDraftTokens     atomic.Int64
 	SpecAcceptedTokens  atomic.Int64
-	SuffixHits          atomic.Int64
-	AdaptSwaps          atomic.Int64
+	SuffixHits           atomic.Int64
+	AdaptSwaps           atomic.Int64
+	PrefillTailCoalesced atomic.Int64
 }
 
 // SessionState holds per-conversation GPU/CPU recurrent & KV state.
@@ -231,8 +235,10 @@ type Engine struct {
 	semGPU           *vk.TimelineSemaphore
 	semSeq           uint64
 
-	cpuPool   *cpuexec.Pool
-	pleReader *iouring.PLEReader
+	cpuPool      *cpuexec.Pool
+	auxCPUs      []int
+	pinHostCore0 bool
+	pleReader    *iouring.PLEReader
 
 	shard1 *gguf.File
 	shard2 *gguf.File
@@ -655,11 +661,20 @@ func Load(opts Options) (*Engine, error) {
 		cpIntv = DefaultCheckpointInterval
 	}
 
+	pool := cpuexec.NewPool(opts.CPUWorkers)
+	auxCPUs, errAux := cpuexec.ParseAuxCPUs(opts.AuxCPUs, pool.Workers())
+	if errAux != nil {
+		pool.Close()
+		return nil, errAux
+	}
+
 	e := &Engine{
 		Cfg:                cfg,
 		Tokenizer:          tok,
 		vkCtx:              vkCtx,
-		cpuPool:            cpuexec.NewPool(opts.CPUWorkers),
+		cpuPool:            pool,
+		auxCPUs:            auxCPUs,
+		pinHostCore0:       len(auxCPUs) > 0,
 		pleReader:          pleReader,
 		shard1:             s1,
 		shard2:             s2,
@@ -677,6 +692,8 @@ func Load(opts Options) (*Engine, error) {
 		optInFast:          optInFast,
 		checkpointIntv:     cpIntv,
 		disableSpeculative: opts.DisableSpeculative,
+		mtpSpecOverride:    opts.MTPSpec,
+		mtpCumOverride:     float32(opts.MTPCum),
 	}
 	gIdx, qIdx := 0, 0
 	for l := 0; l < cfg.BlockCount; l++ {
@@ -2568,6 +2585,10 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		e.cpuPool.SetActive(true)
 		defer e.cpuPool.SetActive(false)
 	}
+	if e.pinHostCore0 {
+		restoreCore0 := cpuexec.PinCurrentThreadToCore(0)
+		defer restoreCore0()
+	}
 
 	if len(req.PromptTokens) == 0 {
 		return nil, fmt.Errorf("empty prompt tokens")
@@ -2645,13 +2666,62 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	toPrefill := req.PromptTokens[common:]
 	lastR := make([]float32, e.Cfg.HCD)
 	if len(toPrefill) >= prefill.MinPrefillTokens {
-		// Phase 5 Chunked CoopMatrix Prefill (INT8 Dense + FP8 MoE + Q16 + In-Register ESP + GPU QSA + GDN Scan)
-		var err error
-		logits, err = e.PrefillChunk(st, toPrefill, true, req.ESPOn)
+		// Phase 5 Chunked CoopMatrix Prefill + Phase 19 Prefill Tail Coalescing (Spec §5.3 #5):
+		// If len(toPrefill) exceeds maxChunk by a tiny remainder (1..MaxBatchT), run full aligned chunks
+		// in PrefillChunk (avoiding an extra full-model PCIe expert pass!) and coalesce the trailing
+		// remainder into ONE low-latency ForwardBatch window!
+		ps, err := e.ensurePrefillReady(len(toPrefill))
 		if err != nil {
-			return nil, fmt.Errorf("PrefillChunk(%d tokens): %w", len(toPrefill), err)
+			return nil, fmt.Errorf("ensurePrefillReady(%d tokens): %w", len(toPrefill), err)
 		}
-		copy(lastR, st.LastR[:e.Cfg.HCD])
+		maxChunk := ps.ws.MaxTokens()
+		if st.residentCells >= 512 && maxChunk > st.residentCells-4 {
+			maxChunk = ((st.residentCells - 4) / 4) * 4
+			if maxChunk < 256 {
+				maxChunk = 256
+			}
+		}
+		tailRem := 0
+		if maxChunk >= 256 && len(toPrefill) > maxChunk {
+			if r := len(toPrefill) % maxChunk; r >= 1 && r <= MaxBatchT {
+				tailRem = r
+			}
+		}
+		if tailRem > 0 {
+			mainPart := toPrefill[:len(toPrefill)-tailRem]
+			tailPart := toPrefill[len(toPrefill)-tailRem:]
+			if _, err = e.PrefillChunk(st, mainPart, false, req.ESPOn); err != nil {
+				return nil, fmt.Errorf("PrefillChunk(%d tokens): %w", len(mainPart), err)
+			}
+			var prevLastR []float32
+			if e.mtp != nil && !e.disableSpeculative && len(st.LastR) >= e.Cfg.HCD {
+				prevLastR = make([]float32, e.Cfg.HCD)
+				copy(prevLastR, st.LastR[:e.Cfg.HCD])
+			}
+			tailBasePos := common + len(mainPart)
+			tailLogits, err := e.ForwardBatch(st, tailPart, true, req.ESPOn, true)
+			if err != nil {
+				return nil, fmt.Errorf("prefill tail coalesce (%d tokens): %w", len(tailPart), err)
+			}
+			if e.mtp != nil && !e.disableSpeculative {
+				if len(prevLastR) == e.Cfg.HCD && tailBasePos > 0 {
+					_ = e.mtp.PopulateKV(tailPart[0], prevLastR, tailBasePos-1)
+				}
+				if len(tailPart) > 1 {
+					_ = e.mtp.PopulateKVBatch(tailPart[1:], st.LastR[:(len(tailPart)-1)*e.Cfg.HCD], tailBasePos)
+				}
+			}
+			lastIdx := len(tailPart) - 1
+			logits = tailLogits[lastIdx*e.Cfg.VocabSize : (lastIdx+1)*e.Cfg.VocabSize]
+			copy(lastR, st.LastR[lastIdx*e.Cfg.HCD:(lastIdx+1)*e.Cfg.HCD])
+			e.Metrics.PrefillTailCoalesced.Add(1)
+		} else {
+			logits, err = e.PrefillChunk(st, toPrefill, true, req.ESPOn)
+			if err != nil {
+				return nil, fmt.Errorf("PrefillChunk(%d tokens): %w", len(toPrefill), err)
+			}
+			copy(lastR, st.LastR[:e.Cfg.HCD])
+		}
 	} else {
 		prevChunkR := make([]float32, e.Cfg.HCD)
 		hasPrevChunkR := false

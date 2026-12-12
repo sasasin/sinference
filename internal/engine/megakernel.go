@@ -42,10 +42,12 @@ type megaState struct {
 
 	qsaLayerIdx []int // layer -> 0..11 for QSA (-1 for GDN)
 
-	// Pre-recorded SIMULTANEOUS_USE full-layer command buffers for all 36 GDN layers (T=1..5, withMiss=0..1):
-	// Each CB runs COMPLETE Part A -> GPURouterPlan (rings Doorbell!) -> SharedDown + Indirect GateUp/Down/Reduce
+	// Pre-recorded SIMULTANEOUS_USE full-layer command buffers for all 36 GDN layers (T=1..MaxBatchT, withMiss=0..1):
+	// T=1..5 are recorded at startup; T=6..16 Wide Suffix CBs are lazily recorded ONCE on first hit (Spec §6.2 #5: 0 startup cost!).
+	// Each CB runs COMPLETE Part A -> GPURouterPlan (ROUTE_V4=2 miss-only X copy + Doorbell!) -> SharedDown + Indirect MoE
 	// in ONE single vkQueueSubmit2 with ZERO dynamic recording and ZERO PartA->MoE GPU bubble!
-	preRecFullGDN [5][2][36]*vk.CommandBuffer
+	preRecFullGDN  [MaxBatchT][2][36]*vk.CommandBuffer
+	preRecRecorded [MaxBatchT]bool
 }
 
 func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) error {
@@ -343,38 +345,53 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 	e.mega = ms
 	e.syncAllExpertTable()
 
-	// Pre-record COMPLETE Full-Layer SIMULTANEOUS_USE command buffers for all 36 GDN layers (T=1..5, withMiss=0..1):
-	//   Part A (Fused HC + Parallel QKV/Gate/AB + GDNConvL2 + GDNRec + ssmOut + Fused FFNPrep)
-	//   -> GPURouterPlan (rings CPU Doorbell!)
-	//   -> SharedDown + Indirect GateUp/Down/Reduce!
+	// Pre-record T=1..5 at startup; T=6..16 Wide Suffix CBs are lazily recorded on first hit via ensurePreRecGDN (0 startup cost!).
 	for bt := 1; bt <= 5; bt++ {
-		commit := (bt == 1)
-		for wm := 0; wm < 2; wm++ {
-			for l := 0; l < e.Cfg.BlockCount; l++ {
-				gIdx := e.gdnLayerIdx[l]
-				if gIdx < 0 {
-					continue
-				}
-				cb, err := e.vkCtx.AllocCommandBuffer(e.cmdPool)
-				if err != nil {
-					e.closeMegakernel()
-					return err
-				}
-				if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
-					e.closeMegakernel()
-					return err
-				}
-				e.cmdMegaGDNPartA(cb, sess, l, bt, commit, wm == 1)
-				e.vkCtx.CmdBarrierCompute(cb)
-				e.cmdGPURouterAndIndirectMoE(cb, l, bt)
-				if err := e.vkCtx.EndCmd(cb); err != nil {
-					e.closeMegakernel()
-					return err
-				}
-				ms.preRecFullGDN[bt-1][wm][gIdx] = cb
-			}
+		if err := e.recordPreRecGDNForT(sess, bt); err != nil {
+			e.closeMegakernel()
+			return err
 		}
 	}
+	return nil
+}
+
+// ensurePreRecGDN lazily pre-records SIMULTANEOUS_USE GDN command buffers for Wide Suffix T=6..16 on first hit (Spec §6.2 #5).
+func (e *Engine) ensurePreRecGDN(sess *SessionState, bt int) error {
+	if e.mega == nil || bt < 1 || bt > MaxBatchT {
+		return fmt.Errorf("invalid pre-record batch T=%d", bt)
+	}
+	if e.mega.preRecRecorded[bt-1] {
+		return nil
+	}
+	return e.recordPreRecGDNForT(sess, bt)
+}
+
+func (e *Engine) recordPreRecGDNForT(sess *SessionState, bt int) error {
+	ms := e.mega
+	commit := (bt == 1)
+	for wm := 0; wm < 2; wm++ {
+		for l := 0; l < e.Cfg.BlockCount; l++ {
+			if e.layers[l].isQSA {
+				continue
+			}
+			gIdx := e.gdnLayerIdx[l]
+			cb, err := e.vkCtx.AllocCommandBuffer(e.cmdPool)
+			if err != nil {
+				return err
+			}
+			if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
+				return err
+			}
+			e.cmdMegaGDNPartA(cb, sess, l, bt, commit, wm == 1)
+			e.vkCtx.CmdBarrierCompute(cb)
+			e.cmdGPURouterAndIndirectMoE(cb, l, bt)
+			if err := e.vkCtx.EndCmd(cb); err != nil {
+				return err
+			}
+			ms.preRecFullGDN[bt-1][wm][gIdx] = cb
+		}
+	}
+	ms.preRecRecorded[bt-1] = true
 	return nil
 }
 
@@ -534,12 +551,13 @@ func (e *Engine) cmdFusedHCRead(cb *vk.CommandBuffer, T int, normBDA uint64, dow
 	e.vkCtx.CmdBarrierCompute(cb)
 }
 
-// cmdFusedFFNPrep runs HC_FFN Read (with XHost write) + concurrent LDS-tiled Router+ShDot (128 WGs) || SharedGateUpSwiGLU (160 WGs)!
+// cmdFusedFFNPrep runs HC_FFN Read (ROUTE_V4=2: skips unconditional XHost write; GPURouterPlan copies only miss tokens!)
+// + concurrent LDS-tiled Router+ShDot (128 WGs) || SharedGateUpSwiGLU (160 WGs)!
 func (e *Engine) cmdFusedFFNPrep(cb *vk.CommandBuffer, l int, T int) {
 	ms := e.mega
 	cfg := &e.Cfg
 	gl := &e.layers[l]
-	e.cmdFusedHCRead(cb, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, 1, false, false, true, -1)
+	e.cmdFusedHCRead(cb, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, 1, false, false, false, -1)
 
 	// Concurrent: 1..2-pass LDS-tiled Router+ShDot (T=1..8 in 1 pass!) || pure-FP32 LDS-tiled SharedGateUpSwiGLU!
 	for t0 := 0; t0 < T; t0 += 8 {
@@ -667,6 +685,8 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 		MoEHeaderAddr: ms.moeHdrBuf.BDA,
 		RouteOutAddr:  ms.routeOutBuf.BDA,
 		BatchT:        uint32(T),
+		XAddr:         e.scX.BDA,
+		XHostAddr:     e.scXHost.BDA,
 	}
 	rtrPipe := ms.pipeGPURouteDyn
 	if T <= 5 {

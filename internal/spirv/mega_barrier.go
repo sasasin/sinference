@@ -14,7 +14,8 @@ const (
 	MemSemMakeAvailable uint32 = 0x2000
 	MemSemMakeVisible   uint32 = 0x4000
 
-	MemAccessNonPrivatePointer uint32 = 0x20
+	MemAccessMakePointerAvailable uint32 = 0x8
+	MemAccessNonPrivatePointer    uint32 = 0x20
 )
 
 // IfElse emits a structured if (cond) { thenBody() } else { elseBody() }.
@@ -66,6 +67,14 @@ func (kb *KernelBuilder) StoreVec4F32NP(bufV4, idx, val uint32) {
 	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNonPrivatePointer, 16)
 }
 
+// StoreVec4F32MakeAvail stores a vec4<f32> with Aligned(16) | MakePointerAvailable(scope) | NonPrivatePointer
+// so RDNA4 writes bypass GL2 straight to PCIe-coherent host memory before a subsequent atomic doorbell!
+func (kb *KernelBuilder) StoreVec4F32MakeAvail(bufV4, idx, val, scopeID uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec4F32, p, bufV4, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessMakePointerAvailable|MemAccessNonPrivatePointer, 16, scopeID)
+}
+
 // LoadU32NP loads a uint32 with Aligned(4) | NonPrivatePointer.
 func (kb *KernelBuilder) LoadU32NP(bufU32, idx uint32) uint32 {
 	p := kb.M.NewID()
@@ -80,6 +89,20 @@ func (kb *KernelBuilder) StoreU32NP(bufU32, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrU32, p, bufU32, kb.C0, idx)
 	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNonPrivatePointer, 4)
+}
+
+// StoreU32MakeAvail stores a uint32 with Aligned(4) | MakePointerAvailable(scope) | NonPrivatePointer.
+func (kb *KernelBuilder) StoreU32MakeAvail(bufU32, idx, val, scopeID uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrU32, p, bufU32, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessMakePointerAvailable|MemAccessNonPrivatePointer, 4, scopeID)
+}
+
+// StoreF32MakeAvail stores a float32 with Aligned(4) | MakePointerAvailable(scope) | NonPrivatePointer.
+func (kb *KernelBuilder) StoreF32MakeAvail(bufF32, idx, val, scopeID uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrF32, p, bufF32, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessMakePointerAvailable|MemAccessNonPrivatePointer, 4, scopeID)
 }
 
 // LoadU64NP loads a uint64 with Aligned(8) | NonPrivatePointer.

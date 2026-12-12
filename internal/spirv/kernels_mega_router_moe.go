@@ -50,6 +50,8 @@ type GPURouterPushConst struct {
 	RouteOutAddr  uint64 // MegaRouteOut in HOST_COHERENT SysRAM (doorbell!)
 	BatchT        uint32 // 1..16
 	Pad           uint32
+	XAddr         uint64 // [T, 2560] F32 in VRAM (ROUTE_V4=2 miss-only host copy source)
+	XHostAddr     uint64 // [T, 2560] F32 in HOST_COHERENT SysRAM (0 = skip copy)
 }
 
 // GPURouterPlanShader runs on 1 workgroup (128 threads = 4 Wave32s):
@@ -83,9 +85,9 @@ func GPURouterPlanShader(batchT int) []uint32 {
 
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68, 72, 80}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
 
@@ -101,6 +103,7 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	smemBDAU, ptrSBDAU := kb.DeclareWorkgroupU64(maxSlots)
 	smemBDAD, ptrSBDAD := kb.DeclareWorkgroupU64(maxSlots)
 	smemShSc, ptrSShSc := kb.DeclareWorkgroupF32(uint32(maxT))
+	smemHasMiss, ptrSHasMiss := kb.DeclareWorkgroupU32(uint32(maxT))
 
 	var smemSlot, ptrSSlot uint32
 	var smemUCnt, ptrSUCnt uint32
@@ -154,6 +157,7 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	cNegInf := kb.M.ConstantF32(kb.TF32, -3.4e38)
 	cNone := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
 	cZero64 := kb.M.ConstantU64(kb.TU64, 0)
+	cScopeDev := kb.M.ConstantU32(kb.TU32, ScopeDevice)
 
 	var dynT uint32
 	if batchT > 0 {
@@ -222,7 +226,7 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	// Eliminates 40..160 serial dependent VRAM loads on Thread 0 (~15 us -> ~1 us!).
 	kb.ForU32(lid, totalSlots, cLocalX, func(i uint32) {
 		eid := kb.LoadSharedU32(smemTopID, ptrSTopID, i)
-		kb.StoreU32NP(outU32, kb.IAdd(kb.C4, i), eid)
+		kb.StoreU32MakeAvail(outU32, kb.IAdd(kb.C4, i), eid, cScopeDev)
 
 		eBase := kb.Shl(eid, kb.C2)
 		bdaG := kb.LoadU64(expTabU64, eBase)
@@ -247,6 +251,8 @@ func GPURouterPlanShader(batchT int) []uint32 {
 		kb.ForU32DontUnroll(kb.C0, dynT, kb.C1, func(t uint32) {
 			startHit := kb.M.NewID()
 			kb.M.Op(OpLoad, kb.TU32, startHit, vTotHits)
+			startMiss := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, startMiss, vMissCnt)
 			tBase10 := kb.IMul(t, c10)
 
 			kb.ForU32DontUnroll(kb.C0, c10, kb.C1, func(k uint32) {
@@ -293,6 +299,9 @@ func GPURouterPlanShader(batchT int) []uint32 {
 
 			endHit := kb.M.NewID()
 			kb.M.Op(OpLoad, kb.TU32, endHit, vTotHits)
+			endMiss := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, endMiss, vMissCnt)
+			kb.StoreSharedU32(smemHasMiss, ptrSHasMiss, t, kb.Select(kb.TU32, kb.UGt(endMiss, startMiss), kb.C1, kb.C0))
 			sg := kb.LoadSharedF32(smemShSc, ptrSShSc, t)
 			rg32 := kb.Shl(t, kb.C2)
 			kb.StoreU32(rangeU32, rg32, startHit)
@@ -312,9 +321,9 @@ func GPURouterPlanShader(batchT int) []uint32 {
 		kb.StoreU32(hdrU32, kb.C1, numUniq)
 		kb.StoreU32(hdrU32, kb.C2, dynT)
 
-		kb.StoreU32NP(outU32, kb.C1, missCnt)
-		kb.StoreU32NP(outU32, kb.C2, totHits)
-		kb.StoreU32NP(outU32, kb.C3, numUniq)
+		kb.StoreU32MakeAvail(outU32, kb.C1, missCnt, cScopeDev)
+		kb.StoreU32MakeAvail(outU32, kb.C2, totHits, cScopeDev)
+		kb.StoreU32MakeAvail(outU32, kb.C3, numUniq, cScopeDev)
 	})
 
 	kb.WorkgroupBarrier()
@@ -370,22 +379,50 @@ func GPURouterPlanShader(batchT int) []uint32 {
 		}, func() {
 			eid := kb.LoadSharedU32(smemTopID, ptrSTopID, i)
 			mBase := kb.IAdd(c164, kb.Shl(slot, kb.C2))
-			kb.StoreU32NP(outU32, mBase, eid)
-			kb.StoreU32NP(outU32, kb.IAdd(mBase, kb.C1), t)
-			kb.StoreF32NP(outF32, kb.IAdd(mBase, kb.C2), wt)
-			kb.StoreU32NP(outU32, kb.IAdd(mBase, kb.C3), kb.C0)
+			kb.StoreU32MakeAvail(outU32, mBase, eid, cScopeDev)
+			kb.StoreU32MakeAvail(outU32, kb.IAdd(mBase, kb.C1), t, cScopeDev)
+			kb.StoreF32MakeAvail(outF32, kb.IAdd(mBase, kb.C2), wt, cScopeDev)
+			kb.StoreU32MakeAvail(outU32, kb.IAdd(mBase, kb.C3), kb.C0, cScopeDev)
 		})
 	})
 
+	// Step 2.6 (ROUTE_V4=2, Spec §6.2 #4): Copy X[t] -> XHost[t] ONLY for tokens with >= 1 CPU miss!
+	// Uses MakePointerAvailable(ScopeDevice) so RDNA4 flushes every PCIe write past GL2 BEFORE Thread 0 rings Doorbell!
+	xAddr := kb.LoadPC(10, kb.TU64)
+	xHostAddr := kb.LoadPC(11, kb.TU64)
+	kb.If(kb.INeU64(xHostAddr, cZero64), func() {
+		xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, xAddr)
+		xhV4 := kb.U64ToBuf(kb.PtrBufVec4F32, xHostAddr)
+		c640 := kb.M.ConstantU32(kb.TU32, 640) // D/4 = 2560/4
+		kb.ForU32(kb.C0, dynT, kb.C1, func(t uint32) {
+			kb.If(kb.INe(kb.LoadSharedU32(smemHasMiss, ptrSHasMiss, t), kb.C0), func() {
+				rowBase := kb.IMul(t, c640)
+				kb.ForU32(lid, c640, cLocalX, func(v uint32) {
+					idx := kb.IAdd(rowBase, v)
+					kb.StoreVec4F32MakeAvail(xhV4, idx, kb.LoadVec4F32(xV4, idx), cScopeDev)
+				})
+			})
+		})
+	})
+
+	// Step 3: ALL threads wait for their device/PCIe stores to complete, synchronize across workgroup,
+	// then Thread 0 executes a non-posted PCIe fence atomic (OpAtomicOr 0 on XHost when misses > 0)
+	// guaranteeing all posted PCIe writes to XHost + RouteOut have retired to coherent SysRAM BEFORE Doorbell!
+	cSemRelMake := kb.M.ConstantU32(kb.TU32, MemSemRelease|MemSemUniformMemory|MemSemMakeAvailable)
+	cSemAcqRel := kb.M.ConstantU32(kb.TU32, MemSemAcquireRelease|MemSemUniformMemory)
+	kb.M.Op(OpMemoryBarrier, cScopeDev, cSemRelMake)
 	kb.WorkgroupBarrier()
 
-	// Step 3: Thread 0 flushes all device/host writes and rings Doorbell!
 	kb.If(kb.IEq(lid, kb.C0), func() {
-		cScopeDev := kb.M.ConstantU32(kb.TU32, ScopeDevice)
-		cSemRelMake := kb.M.ConstantU32(kb.TU32, MemSemRelease|MemSemUniformMemory|MemSemMakeAvailable)
-		cSemAcqRel := kb.M.ConstantU32(kb.TU32, MemSemAcquireRelease|MemSemUniformMemory)
-		kb.M.Op(OpMemoryBarrier, cScopeDev, cSemRelMake)
-
+		missCnt := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, missCnt, vMissCnt)
+		kb.If(kb.LogAnd(kb.INe(missCnt, kb.C0), kb.INeU64(xHostAddr, cZero64)), func() {
+			xhU32 := kb.U64ToBuf(kb.PtrBufU32, xHostAddr)
+			pFence := kb.M.NewID()
+			kb.M.Op(OpAccessChain, kb.PtrU32, pFence, xhU32, kb.C0, kb.C0)
+			fenceDummy := kb.M.NewID()
+			kb.M.Op(OpAtomicOr, kb.TU32, fenceDummy, pFence, cScopeDev, cSemAcqRel, kb.C0)
+		})
 		pSeq := kb.M.NewID()
 		kb.M.Op(OpAccessChain, kb.PtrU32, pSeq, outU32, kb.C0, kb.C0)
 		dummy := kb.M.NewID()
