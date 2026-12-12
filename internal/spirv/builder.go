@@ -138,6 +138,7 @@ type Module struct {
 	nextID       uint32
 	caps         []uint32
 	exts         []uint32
+	extImports   []uint32
 	memModel     []uint32
 	entryPoints  []uint32
 	execModes    []uint32
@@ -301,7 +302,7 @@ func (m *Module) Op(op uint16, words ...uint32) {
 }
 
 func (m *Module) Build() []uint32 {
-	out := make([]uint32, 0, 5+len(m.caps)+len(m.exts)+len(m.memModel)+
+	out := make([]uint32, 0, 5+len(m.caps)+len(m.exts)+len(m.extImports)+len(m.memModel)+
 		len(m.entryPoints)+len(m.execModes)+len(m.decorations)+
 		len(m.typesConsts)+len(m.globals)+len(m.functions))
 	out = append(out,
@@ -313,6 +314,7 @@ func (m *Module) Build() []uint32 {
 	)
 	out = append(out, m.caps...)
 	out = append(out, m.exts...)
+	out = append(out, m.extImports...)
 	out = append(out, m.memModel...)
 	out = append(out, m.entryPoints...)
 	out = append(out, m.execModes...)
