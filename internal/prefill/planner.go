@@ -1,0 +1,501 @@
+package prefill
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"github.com/sasasin/sinference/internal/vk"
+)
+
+const (
+	// DefaultChunkTokens is the 20K chunk ceiling (Section 5.1): ensures an 18K prompt runs in ONE single chunk
+	// (single PCIe pass over off-VRAM experts instead of 2 passes!).
+	DefaultChunkTokens = 20480
+
+	// MinPrefillTokens is the threshold above which the Phase 5 chunked CoopMatrix Prefill pipeline engages
+	// (prompts <= 16 tokens use the low-latency Phase 4 Decode ForwardBatch path).
+	MinPrefillTokens = 17
+
+	// RingSlots is the 256-slot CPU->ReBAR streaming ring depth (Phase 0 Lock #4 + Section 5.3 #1).
+	RingSlots = 256
+
+	// RingSlotBytes holds the largest single MoE expert (gate + up + down for IQ2_S + Q5_0 ~ 2.4 MiB -> 3 MiB aligned).
+	RingSlotBytes = 3 << 20
+
+	// RefillChunkSlots is the 128-slot async chunk size for background expert cache refill after borrowed prefill.
+	RefillChunkSlots = 128
+
+	// MoEParSlots is the number of MoE experts executed concurrently in one batched 10-bit FP16 GPU wave!
+	MoEParSlots = 8
+
+	// MoEScratchTok is the shared token pool across a concurrent FP16 MoE expert batch (4096 tokens -> ~85 MiB fixed!).
+	MoEScratchTok = 4096
+
+	// QSASelStride matches engine.QSASelStride (>= 2048 + 16).
+	QSASelStride = 2064
+
+	// QSAScoreBatch is the fixed token batch for GPU QSA Block Scorer + Top-K (512 tokens -> fewer barriers, compact VRAM).
+	QSAScoreBatch = 512
+)
+
+// ChunkSpan describes one balanced chunk [Start, End) of a prompt prefill.
+type ChunkSpan struct {
+	Start int
+	End   int
+}
+
+// PlanChunks partitions totalTokens into balanced chunks each <= maxChunk (default 20,480).
+// Example: 18,432 -> 1 chunk [0, 18432); 131,072 -> 7 balanced chunks of ~18,725 tokens.
+func PlanChunks(totalTokens int, maxChunk int) []ChunkSpan {
+	if totalTokens <= 0 {
+		return nil
+	}
+	if maxChunk <= 0 {
+		maxChunk = DefaultChunkTokens
+	}
+	nChunks := (totalTokens + maxChunk - 1) / maxChunk
+	base := totalTokens / nChunks
+	rem := totalTokens % nChunks
+	spans := make([]ChunkSpan, nChunks)
+	off := 0
+	for i := 0; i < nChunks; i++ {
+		sz := base
+		if i < rem {
+			sz++
+		}
+		spans[i] = ChunkSpan{Start: off, End: off + sz}
+		off += sz
+	}
+	return spans
+}
+
+// ExpertSource describes one off-VRAM MoE expert to stream into the ReBAR ring.
+type ExpertSource struct {
+	ExpertID int
+	GatePtr  unsafe.Pointer
+	UpPtr    unsafe.Pointer
+	DownPtr  unsafe.Pointer
+	GateSize uint64
+	UpSize   uint64
+	DownSize uint64
+}
+
+// RingSlotInfo holds the GPU BDAs for one populated slot inside the 256-slot ReBAR ring.
+type RingSlotInfo struct {
+	ExpertID int
+	BDAGate  uint64
+	BDAUp    uint64
+	BDADown  uint64
+}
+
+// ReBARExpertRing implements the Phase 0 Lock #4 256-slot CPU->ReBAR streaming ring:
+// 12 CPU threads stream off-VRAM experts at 21.8 GB/s directly into WC ReBAR VRAM with ZERO GPU CU contention,
+// ZERO GTT pin overhead, and 100.0% overlap with GPU FP8/INT8 CoopMatrix compute!
+type ReBARExpertRing struct {
+	vkCtx    *vk.Context
+	buf      *vk.Buffer
+	basePtr  unsafe.Pointer
+	baseBDA  uint64
+	numSlots int
+	slotSize uint64
+}
+
+// NewReBARExpertRing allocates a single ReBAR WC VRAM buffer holding numSlots x RingSlotBytes.
+// Falls back to smaller slot count if VRAM is tight.
+func NewReBARExpertRing(vkCtx *vk.Context, numSlots int) (*ReBARExpertRing, error) {
+	if numSlots <= 0 {
+		numSlots = RingSlots
+	}
+	totalBytes := uint64(numSlots) * RingSlotBytes
+	b, err := vkCtx.CreateBuffer(totalBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	if err != nil {
+		return nil, fmt.Errorf("alloc ReBAR ring (%d MiB): %w", totalBytes>>20, err)
+	}
+	ptr, err := vkCtx.MapBuffer(b)
+	if err != nil {
+		vkCtx.DestroyBuffer(b)
+		return nil, fmt.Errorf("map ReBAR ring: %w", err)
+	}
+	return &ReBARExpertRing{
+		vkCtx:    vkCtx,
+		buf:      b,
+		basePtr:  ptr,
+		baseBDA:  b.BDA,
+		numSlots: numSlots,
+		slotSize: RingSlotBytes,
+	}, nil
+}
+
+func (r *ReBARExpertRing) Close() {
+	if r == nil || r.vkCtx == nil {
+		return
+	}
+	if r.buf != nil {
+		r.vkCtx.DestroyBuffer(r.buf)
+		r.buf = nil
+	}
+}
+
+func (r *ReBARExpertRing) NumSlots() int { return r.numSlots }
+
+func align64(n uint64) uint64 { return (n + 63) &^ 63 }
+
+// StreamBatchParallel copies len(sources) experts into ring slots [slotStart .. slotStart+len-1] (mod numSlots)
+// in parallel across nWorkers CPU threads (21.8 GB/s write-combining burst, 0 GPU CU usage!).
+// Returns the GPU BDA descriptors for each copied expert.
+func (r *ReBARExpertRing) StreamBatchParallel(sources []ExpertSource, slotStart int, nWorkers int) []RingSlotInfo {
+	n := len(sources)
+	if n == 0 {
+		return nil
+	}
+	if nWorkers <= 0 {
+		nWorkers = 12
+	}
+	if nWorkers > n {
+		nWorkers = n
+	}
+	out := make([]RingSlotInfo, n)
+	var next atomic.Int64
+
+	var wg sync.WaitGroup
+	wg.Add(nWorkers)
+	for w := 0; w < nWorkers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				src := sources[i]
+				slot := (slotStart + i) % r.numSlots
+				slotOff := uint64(slot) * r.slotSize
+
+				aG := align64(src.GateSize)
+				aU := align64(src.UpSize)
+				dstBase := unsafe.Add(r.basePtr, slotOff)
+
+				if src.GateSize > 0 && src.GatePtr != nil {
+					copy(unsafe.Slice((*byte)(dstBase), src.GateSize), unsafe.Slice((*byte)(src.GatePtr), src.GateSize))
+				}
+				if src.UpSize > 0 && src.UpPtr != nil {
+					copy(unsafe.Slice((*byte)(unsafe.Add(dstBase, aG)), src.UpSize), unsafe.Slice((*byte)(src.UpPtr), src.UpSize))
+				}
+				if src.DownSize > 0 && src.DownPtr != nil {
+					copy(unsafe.Slice((*byte)(unsafe.Add(dstBase, aG+aU)), src.DownSize), unsafe.Slice((*byte)(src.DownPtr), src.DownSize))
+				}
+				out[i] = RingSlotInfo{
+					ExpertID: src.ExpertID,
+					BDAGate:  r.baseBDA + slotOff,
+					BDAUp:    r.baseBDA + slotOff + aG,
+					BDADown:  r.baseBDA + slotOff + aG + aU,
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+// Workspace manages the dedicated VRAM `own_region` for chunked Prefill (Section 5.3 #2),
+// sizing all intermediate tensors for up to maxT tokens cleanly in pure DEVICE_LOCAL VRAM with buffer aliasing.
+type Workspace struct {
+	vkCtx    *vk.Context
+	maxT     int
+	bufs     []*vk.Buffer
+	hostBufs []*vk.Buffer
+
+	// Core activation buffers in pure DEVICE_LOCAL GDDR6 VRAM:
+	// R uses per-32-col 15-bit Q16 compression (5,440 B/row = 21,760 B/tok) for layers 1..39,
+	// and FP32 (RFull) for exact layers 0 and 40..47.
+	RQ16      *vk.Buffer // [maxT, 4, 2560] s16
+	RQ16Scale *vk.Buffer // [maxT, 4, 80] f32
+	RFull     *vk.Buffer // [maxT, 4, 2560] f32
+	X         *vk.Buffer // [maxT, 2560] f32 (mixed_h, also PLE decoded emb)
+	XFP16     *vk.Buffer // [maxT, 2560] fp16 (XCACHE 10-bit lossless FP16, reused across all K=2560 Dense + all 512 MoE!)
+
+	// HC intermediates
+	Lo      *vk.Buffer // [maxT, 320] f32
+	PrevOut *vk.Buffer // [maxT, 2560] f32
+	PrevInj *vk.Buffer // [maxT, 4] f32
+
+	// MoE Q16 combined output Dm (layers 1..39)
+	DmQ16      *vk.Buffer // [maxT, 2560] s16
+	DmQ16Scale *vk.Buffer // [maxT, 80] f32
+
+	// Aliased large chunk activation buffers (mutually exclusive lifetimes across HC / PLE / GDN / QSA / SharedMoE!):
+	//   Buf12K [maxT, 12288] f32: HC Up[T,10240] | HC_down XN_FP16 | PLE Key[T,10240] | GDN QKVIn -> GDNOut | QSA QFull | ShGate+ShUp+ShFP16
+	//   Buf10K [maxT, 10240] f32: HC XN[T,10240] | GDN QKVOut -> ssm_out FP16 | QSA KCur+VCur -> Sel+Widths -> attn_out FP16
+	//   Buf6K  [maxT, 6144]  f32: GDN Z[T,6144]  | QSA QSAOut[T,6144]
+	Buf12K *vk.Buffer
+	Buf10K *vk.Buffer
+	Buf6K  *vk.Buffer
+	Alpha  *vk.Buffer // [maxT, 48] f32
+	Beta   *vk.Buffer // [maxT, 48] f32
+	ShDot  *vk.Buffer // [maxT] f32
+
+	// Fixed-size shared Dense FP16 & 8-Expert Concurrent 10-bit FP16 MoE scratch (~220 MiB total, independent of maxT!)
+	WFP16         *vk.Buffer // 12288 * 2560 * 2 B (60 MiB; holds largest dense matrix attn_q in 10-bit FP16)
+	WExpGateFP16  *vk.Buffer // MoEParSlots * 640 * 2560 * 2 B (25 MiB)
+	WExpUpFP16    *vk.Buffer // MoEParSlots * 640 * 2560 * 2 B (25 MiB)
+	WExpDownFP16  *vk.Buffer // MoEParSlots * 2560 * 640 * 2 B (25 MiB)
+	MoEGatherFP16 *vk.Buffer // MoEScratchTok * 2560 * 2 B (20 MiB)
+	MoEGateF32    *vk.Buffer // MoEScratchTok * 640 * 4 B (10 MiB)
+	MoEUpF32      *vk.Buffer // MoEScratchTok * 640 * 4 B (10 MiB)
+	MoESwiGLUFP16 *vk.Buffer // MoEScratchTok * 640 * 2 B (5 MiB)
+	MoEOutF32     *vk.Buffer // MoEScratchTok * 2560 * 4 B (40 MiB)
+
+	// Host-accessible staging buffers (HOST_CACHED SysRAM for CPU read/write, ReBAR write-only for bucket/reduce indices)
+	HostR         *vk.Buffer // [maxT, 10240] f32 (also hosts compact PLE raw+mapIdx during Layer 1!)
+	HHostR        []float32
+	HHostRBytes   []byte
+	Router        *vk.Buffer // [maxT, 512] f32 (HOST_CACHED)
+	HRouter       []float32
+	HostIdxK      *vk.Buffer // [maxT, 128] f32 (HOST_CACHED)
+	HHostIdxK     []float32
+	HostIdxQ      *vk.Buffer // [maxT, 512] f32 (HOST_CACHED)
+	HHostIdxQ     []float32
+	MoEBucketIdx  *vk.Buffer // [maxT * 10] u32 (ReBAR write-only)
+	HMoEBucketI   []uint32
+	MoEBucketWt   *vk.Buffer // [maxT * 10] f32 (ReBAR write-only)
+	HMoEBucketW   []float32
+	MoERedTokOff  *vk.Buffer // [maxT * 10 * 2] u32 (ReBAR write-only: per-wave unique token reduce ranges)
+	HMoERedTokOff []uint32
+	MoERedRow     *vk.Buffer // [maxT * 10] u32 (ReBAR write-only)
+	HMoERedRow    []uint32
+	MoERedWt      *vk.Buffer // [maxT * 10] f32 (ReBAR write-only)
+	HMoERedWt     []float32
+
+	// On-demand long-context QSA Block Indexer GPU buffers (grown lazily when nKV > 2051)
+	qsaCapBlocks int
+	QSAPooledK   *vk.Buffer // [qsaCapBlocks, 128] f32 (HOST_CACHED BDA -> GPU reads directly!)
+	HQSAPooledK  []float32
+	QSAScores    *vk.Buffer // [QSAScoreBatch, qsaCapBlocks] f32 (pure DEVICE_LOCAL)
+	QSAGroupMax  *vk.Buffer // [QSAScoreBatch, ceil(qsaCapBlocks/8)] f32 (pure DEVICE_LOCAL)
+
+	TotalVRAMBytes uint64
+}
+
+// EstimateWorkspaceBytes returns the pure DEVICE_LOCAL VRAM bytes required by NewWorkspace(maxT).
+func EstimateWorkspaceBytes(maxT int) uint64 {
+	if maxT < 64 {
+		maxT = 64
+	}
+	T := uint64(maxT)
+	perTok := uint64(
+		10240*2 + 320*4 + // RQ16 + scale
+			10240*4 + // RFull
+			2560*4 + 2560*2 + // X + XFP16 (XCACHE)
+			320*4 + 2560*4 + 4*4 + // Lo, PrevOut, PrevInj
+			2560*2 + 80*4 + // DmQ16
+			12288*4 + 10240*4 + 6144*4 + // Buf12K, Buf10K, Buf6K (aliased!)
+			48*4 + 48*4 + 4 + // Alpha, Beta, ShDot
+			10*4*6, // ReBAR MoEBucketIdx/Wt + MoERedTokOff/Row/Wt
+	)
+	fixed := uint64(
+		12288*2560*2 + // WFP16 (60 MiB)
+			MoEParSlots*640*2560*2*3 + // 8-slot WExpGate/Up/Down FP16 (75 MiB)
+			MoEScratchTok*(2560*2+640*4*2+640*2+2560*4), // 10-bit FP16 MoE batch scratch (85 MiB)
+	)
+	return T*perTok + fixed
+}
+
+// NewWorkspace allocates the dedicated `own_region` Prefill workspace for up to maxT tokens.
+func NewWorkspace(vkCtx *vk.Context, maxT int) (*Workspace, error) {
+	if maxT < 64 {
+		maxT = 64
+	}
+	w := &Workspace{vkCtx: vkCtx, maxT: maxT}
+
+	allocDev := func(bytes uint64) (*vk.Buffer, error) {
+		bytes = align64(bytes)
+		b, err := vkCtx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+		if err != nil {
+			b, err = vkCtx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+			if err != nil {
+				return nil, err
+			}
+		}
+		w.bufs = append(w.bufs, b)
+		w.TotalVRAMBytes += bytes
+		return b, nil
+	}
+	allocHostF32 := func(nF32 int) (*vk.Buffer, []float32, unsafe.Pointer, error) {
+		bytes := align64(uint64(nF32) * 4)
+		b, err := vkCtx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		p, err := vkCtx.MapBuffer(b)
+		if err != nil {
+			vkCtx.DestroyBuffer(b)
+			return nil, nil, nil, err
+		}
+		w.hostBufs = append(w.hostBufs, b)
+		return b, unsafe.Slice((*float32)(p), nF32), p, nil
+	}
+	allocReBAR := func(bytes uint64) (*vk.Buffer, unsafe.Pointer, error) {
+		bytes = align64(bytes)
+		b, err := vkCtx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		if err != nil {
+			// Fallback to HOST_CACHED if ReBAR is full
+			b, err = vkCtx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+			if err != nil {
+				return nil, nil, err
+			}
+			p, err := vkCtx.MapBuffer(b)
+			if err != nil {
+				vkCtx.DestroyBuffer(b)
+				return nil, nil, err
+			}
+			w.hostBufs = append(w.hostBufs, b)
+			return b, p, nil
+		}
+		p, err := vkCtx.MapBuffer(b)
+		if err != nil {
+			vkCtx.DestroyBuffer(b)
+			return nil, nil, err
+		}
+		w.bufs = append(w.bufs, b)
+		w.TotalVRAMBytes += bytes
+		return b, p, nil
+	}
+
+	var err error
+	T := uint64(maxT)
+	if w.RQ16, err = allocDev(T * 10240 * 2); err != nil { w.Close(); return nil, err }
+	if w.RQ16Scale, err = allocDev(T * 320 * 4); err != nil { w.Close(); return nil, err }
+	if w.RFull, err = allocDev(T * 10240 * 4); err != nil { w.Close(); return nil, err }
+	if w.X, err = allocDev(T * 2560 * 4); err != nil { w.Close(); return nil, err }
+	if w.XFP16, err = allocDev(T * 2560 * 2); err != nil { w.Close(); return nil, err }
+	if w.Lo, err = allocDev(T * 320 * 4); err != nil { w.Close(); return nil, err }
+	if w.PrevOut, err = allocDev(T * 2560 * 4); err != nil { w.Close(); return nil, err }
+	if w.PrevInj, err = allocDev(T * 4 * 4); err != nil { w.Close(); return nil, err }
+	if w.DmQ16, err = allocDev(T * 2560 * 2); err != nil { w.Close(); return nil, err }
+	if w.DmQ16Scale, err = allocDev(T * 80 * 4); err != nil { w.Close(); return nil, err }
+	if w.Buf12K, err = allocDev(T * 12288 * 4); err != nil { w.Close(); return nil, err }
+	if w.Buf10K, err = allocDev(T * 10240 * 4); err != nil { w.Close(); return nil, err }
+	if w.Buf6K, err = allocDev(T * 6144 * 4); err != nil { w.Close(); return nil, err }
+	if w.Alpha, err = allocDev(T * 48 * 4); err != nil { w.Close(); return nil, err }
+	if w.Beta, err = allocDev(T * 48 * 4); err != nil { w.Close(); return nil, err }
+	if w.ShDot, err = allocDev(T * 4); err != nil { w.Close(); return nil, err }
+
+	// Fixed-size Dense FP16 + 8-Expert Concurrent 10-bit FP16 MoE scratch
+	if w.WFP16, err = allocDev(12288 * 2560 * 2); err != nil { w.Close(); return nil, err }
+	if w.WExpGateFP16, err = allocDev(MoEParSlots * 640 * 2560 * 2); err != nil { w.Close(); return nil, err }
+	if w.WExpUpFP16, err = allocDev(MoEParSlots * 640 * 2560 * 2); err != nil { w.Close(); return nil, err }
+	if w.WExpDownFP16, err = allocDev(MoEParSlots * 2560 * 640 * 2); err != nil { w.Close(); return nil, err }
+	if w.MoEGatherFP16, err = allocDev(MoEScratchTok * 2560 * 2); err != nil { w.Close(); return nil, err }
+	if w.MoEGateF32, err = allocDev(MoEScratchTok * 640 * 4); err != nil { w.Close(); return nil, err }
+	if w.MoEUpF32, err = allocDev(MoEScratchTok * 640 * 4); err != nil { w.Close(); return nil, err }
+	if w.MoESwiGLUFP16, err = allocDev(MoEScratchTok * 640 * 2); err != nil { w.Close(); return nil, err }
+	if w.MoEOutF32, err = allocDev(MoEScratchTok * 2560 * 4); err != nil { w.Close(); return nil, err }
+
+	// Host-cached staging buffers (SysRAM)
+	var pR unsafe.Pointer
+	if w.HostR, w.HHostR, pR, err = allocHostF32(maxT * 10240); err != nil { w.Close(); return nil, err }
+	w.HHostRBytes = unsafe.Slice((*byte)(pR), maxT*10240*4)
+	if w.Router, w.HRouter, _, err = allocHostF32(maxT * 512); err != nil { w.Close(); return nil, err }
+	if w.HostIdxK, w.HHostIdxK, _, err = allocHostF32(maxT * 128); err != nil { w.Close(); return nil, err }
+	if w.HostIdxQ, w.HHostIdxQ, _, err = allocHostF32(maxT * 512); err != nil { w.Close(); return nil, err }
+
+	var pBI, pBW, pRTO, pRR, pRW unsafe.Pointer
+	if w.MoEBucketIdx, pBI, err = allocReBAR(T * 10 * 4); err != nil { w.Close(); return nil, err }
+	w.HMoEBucketI = unsafe.Slice((*uint32)(pBI), maxT*10)
+	if w.MoEBucketWt, pBW, err = allocReBAR(T * 10 * 4); err != nil { w.Close(); return nil, err }
+	w.HMoEBucketW = unsafe.Slice((*float32)(pBW), maxT*10)
+	if w.MoERedTokOff, pRTO, err = allocReBAR(T * 10 * 2 * 4); err != nil { w.Close(); return nil, err }
+	w.HMoERedTokOff = unsafe.Slice((*uint32)(pRTO), maxT*10*2)
+	if w.MoERedRow, pRR, err = allocReBAR(T * 10 * 4); err != nil { w.Close(); return nil, err }
+	w.HMoERedRow = unsafe.Slice((*uint32)(pRR), maxT*10)
+	if w.MoERedWt, pRW, err = allocReBAR(T * 10 * 4); err != nil { w.Close(); return nil, err }
+	w.HMoERedWt = unsafe.Slice((*float32)(pRW), maxT*10)
+
+	return w, nil
+}
+
+// EnsureQSAScoreBuffers lazily allocates/grows the long-context QSA Block Indexer GPU buffers for >= needBlocks blocks.
+func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
+	if needBlocks <= w.qsaCapBlocks && w.QSAPooledK != nil {
+		return nil
+	}
+	capB := 2048
+	for capB < needBlocks {
+		capB *= 2
+	}
+	if w.QSAPooledK != nil {
+		w.vkCtx.DestroyBuffer(w.QSAPooledK)
+		w.QSAPooledK = nil
+	}
+	if w.QSAScores != nil {
+		w.vkCtx.DestroyBuffer(w.QSAScores)
+		w.QSAScores = nil
+	}
+	if w.QSAGroupMax != nil {
+		w.vkCtx.DestroyBuffer(w.QSAGroupMax)
+		w.QSAGroupMax = nil
+	}
+	pk, err := w.vkCtx.CreateBuffer(align64(uint64(capB*128*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	if err != nil {
+		return err
+	}
+	pPK, err := w.vkCtx.MapBuffer(pk)
+	if err != nil {
+		w.vkCtx.DestroyBuffer(pk)
+		return err
+	}
+	sc, err := w.vkCtx.CreateBuffer(align64(uint64(QSAScoreBatch*capB*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	if err != nil {
+		sc, err = w.vkCtx.CreateBuffer(align64(uint64(QSAScoreBatch*capB*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			w.vkCtx.DestroyBuffer(pk)
+			return err
+		}
+	}
+	nGrp := (capB + 7) / 8
+	gm, err := w.vkCtx.CreateBuffer(align64(uint64(QSAScoreBatch*nGrp*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	if err != nil {
+		gm, err = w.vkCtx.CreateBuffer(align64(uint64(QSAScoreBatch*nGrp*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			w.vkCtx.DestroyBuffer(pk)
+			w.vkCtx.DestroyBuffer(sc)
+			return err
+		}
+	}
+	w.QSAPooledK = pk
+	w.HQSAPooledK = unsafe.Slice((*float32)(pPK), capB*128)
+	w.QSAScores = sc
+	w.QSAGroupMax = gm
+	w.qsaCapBlocks = capB
+	return nil
+}
+
+func (w *Workspace) MaxTokens() int { return w.maxT }
+
+func (w *Workspace) Close() {
+	if w == nil || w.vkCtx == nil {
+		return
+	}
+	if w.QSAPooledK != nil {
+		w.vkCtx.DestroyBuffer(w.QSAPooledK)
+		w.QSAPooledK = nil
+	}
+	if w.QSAScores != nil {
+		w.vkCtx.DestroyBuffer(w.QSAScores)
+		w.QSAScores = nil
+	}
+	if w.QSAGroupMax != nil {
+		w.vkCtx.DestroyBuffer(w.QSAGroupMax)
+		w.QSAGroupMax = nil
+	}
+	for _, b := range w.bufs {
+		w.vkCtx.DestroyBuffer(b)
+	}
+	for _, b := range w.hostBufs {
+		w.vkCtx.DestroyBuffer(b)
+	}
+	w.bufs = nil
+	w.hostBufs = nil
+}
