@@ -115,10 +115,16 @@ func ComputeYaRNInvFreq(ropeDim int, freqBase float64, origCtx, maxCtx int) ([32
 
 // applyPartialRoPEYaRNCPU applies partial NeoX RoPE(64) with precomputed YaRN invFreq and mscale.
 func applyPartialRoPEYaRNCPU(x []float32, pos int, ropeDim int, invFreq []float32, mscale float32) {
+	u := uint32(pos)
+	applyPartialMRoPEYaRNCPU(x, [3]uint32{u, u, u}, ropeDim, invFreq, mscale)
+}
+
+// applyPartialMRoPEYaRNCPU applies partial NeoX 3D Interleaved M-RoPE [11, 11, 10, 0] with YaRN invFreq and mscale.
+func applyPartialMRoPEYaRNCPU(x []float32, pos3 [3]uint32, ropeDim int, invFreq []float32, mscale float32) {
 	half := ropeDim / 2
-	p := float64(pos)
 	ms := float64(mscale)
 	for i := 0; i < half; i++ {
+		p := float64(pos3[i%3])
 		angle := p * float64(invFreq[i])
 		c := math.Cos(angle) * ms
 		s := math.Sin(angle) * ms
@@ -127,6 +133,19 @@ func applyPartialRoPEYaRNCPU(x []float32, pos int, ropeDim int, invFreq []float3
 		x[i] = float32(x0*c - x1*s)
 		x[i+half] = float32(x0*s + x1*c)
 	}
+}
+
+// ropePos3D resolves the 3D Interleaved M-RoPE position (posT, posH, posW) for logical token index logicalPos.
+func (st *SessionState) ropePos3D(logicalPos int) [3]uint32 {
+	if logicalPos >= 0 && (logicalPos+1)*3 <= len(st.activePos3D) {
+		return [3]uint32{st.activePos3D[logicalPos*3], st.activePos3D[logicalPos*3+1], st.activePos3D[logicalPos*3+2]}
+	}
+	p := int64(logicalPos) + int64(st.MRoPEDelta)
+	if p < 0 {
+		p = 0
+	}
+	u := uint32(p)
+	return [3]uint32{u, u, u}
 }
 
 // kvLayerStore manages a single QSA layer's two-tier KV cache:

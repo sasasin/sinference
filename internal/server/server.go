@@ -11,6 +11,7 @@ import (
 	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/lifecycle"
+	"github.com/sasasin/sinference/internal/vision"
 )
 
 const ModelID = "Qwen3.8-Flash-Next-UD-IQ2_XS"
@@ -19,10 +20,16 @@ const ModelID = "Qwen3.8-Flash-Next-UD-IQ2_XS"
 // lifecycle (/v1/load, /v1/unload, /load, /unload), and observability (/health, /metrics) endpoints.
 type Server struct {
 	eng     *engine.Engine
+	vis     *vision.Encoder
 	mgr     *lifecycle.Manager
 	reqSeq  atomic.Int64
 	started time.Time
 	mux     *http.ServeMux
+}
+
+// SetVision attaches a standalone Vision encoder when Server is constructed via New(eng).
+func (s *Server) SetVision(vis *vision.Encoder) {
+	s.vis = vis
 }
 
 func New(eng *engine.Engine) *Server {
@@ -53,6 +60,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /load", s.handleLoad)
 	s.mux.HandleFunc("POST /v1/unload", s.handleUnload)
 	s.mux.HandleFunc("POST /unload", s.handleUnload)
+	s.mux.HandleFunc("POST /v1/vision/load", s.handleVisionLoad)
+	s.mux.HandleFunc("POST /v1/vision/unload", s.handleVisionUnload)
 	s.mux.HandleFunc("GET /v1/elastic", s.handleElastic)
 	s.mux.HandleFunc("POST /v1/vram", s.handleVRAMReserve)
 	s.mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
@@ -60,15 +69,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/messages", s.handleAnthropicMessages)
 }
 
-func (s *Server) acquireEngine() (*engine.Engine, func(), error) {
+func (s *Server) acquireEngine() (*engine.Engine, *vision.Encoder, func(), error) {
 	if s.mgr != nil {
-		eng, _, err := s.mgr.Acquire()
+		eng, vis, err := s.mgr.Acquire()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		return eng, s.mgr.Release, nil
+		return eng, vis, s.mgr.Release, nil
 	}
-	return s.eng, func() {}, nil
+	return s.eng, s.vis, func() {}, nil
 }
 
 func (s *Server) snapshotEngine() *engine.Engine {
@@ -106,6 +115,30 @@ func (s *Server) handleUnload(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	if err := s.mgr.Unload(); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.mgr.Status())
+}
+
+func (s *Server) handleVisionLoad(w http.ResponseWriter, _ *http.Request) {
+	if s.mgr == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "lifecycle manager not configured"})
+		return
+	}
+	if err := s.mgr.LoadVision(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.mgr.Status())
+}
+
+func (s *Server) handleVisionUnload(w http.ResponseWriter, _ *http.Request) {
+	if s.mgr == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "lifecycle manager not configured"})
+		return
+	}
+	if err := s.mgr.UnloadVision(); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
@@ -340,7 +373,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": err.Error()}})
 		return
 	}
-	eng, release, err := s.acquireEngine()
+	eng, vis, release, err := s.acquireEngine()
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"message": err.Error()}})
 		return
@@ -348,8 +381,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	defer release()
 
 	msgs := make([]ChatMessage, 0, len(req.Messages))
+	var allImgs []encodedImage
 	for _, m := range req.Messages {
-		msgs = append(msgs, ChatMessage{Role: m.Role, Content: extractTextContent(m.Content)})
+		txt, imgs, err := extractMultimodalContent(m.Content, vis)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": err.Error()}})
+			return
+		}
+		msgs = append(msgs, ChatMessage{Role: m.Role, Content: txt})
+		allImgs = append(allImgs, imgs...)
 	}
 	enableThink := false
 	if req.EnableThinking != nil {
@@ -380,12 +420,18 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	promptIDs := eng.Tokenizer.Encode(RenderChatML(msgs, req.Tools, enableThink), true)
+	imgSpans, err := attachImageSpans(promptIDs, allImgs)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": err.Error()}})
+		return
+	}
 	reqID := fmt.Sprintf("chatcmpl-%d", s.reqSeq.Add(1))
 	created := time.Now().Unix()
 
 	if !req.Stream {
 		res, err := eng.Generate(engine.GenerateRequest{
 			PromptTokens: promptIDs,
+			ImageSpans:   imgSpans,
 			MaxTokens:    maxTok,
 			Sampling:     sp,
 			ESPOn:        req.ExperimentalSpeedProjection,
@@ -438,6 +484,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	inThink := enableThink
 	res, err := eng.Generate(engine.GenerateRequest{
 		PromptTokens: promptIDs,
+		ImageSpans:   imgSpans,
 		MaxTokens:    maxTok,
 		Sampling:     sp,
 		ESPOn:        req.ExperimentalSpeedProjection,
@@ -484,7 +531,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	eng, release, err := s.acquireEngine()
+	eng, vis, release, err := s.acquireEngine()
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error()})
 		return
@@ -492,6 +539,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	defer release()
 
 	var msgs []ChatMessage
+	var allImgs []encodedImage
 	if req.Instructions != "" {
 		msgs = append(msgs, ChatMessage{Role: "system", Content: req.Instructions})
 	}
@@ -505,7 +553,13 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 				if role == "" {
 					role = "user"
 				}
-				msgs = append(msgs, ChatMessage{Role: role, Content: extractTextContent(m["content"])})
+				txt, imgs, err := extractMultimodalContent(m["content"], vis)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				msgs = append(msgs, ChatMessage{Role: role, Content: txt})
+				allImgs = append(allImgs, imgs...)
 			}
 		}
 	}
@@ -518,10 +572,15 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		sp.Temperature = *req.Temperature
 	}
 	promptIDs := eng.Tokenizer.Encode(RenderChatML(msgs, nil, false), true)
+	imgSpans, err := attachImageSpans(promptIDs, allImgs)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	respID := fmt.Sprintf("resp_%d", s.reqSeq.Add(1))
 
 	res, err := eng.Generate(engine.GenerateRequest{
-		PromptTokens: promptIDs, MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP,
+		PromptTokens: promptIDs, ImageSpans: imgSpans, MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -564,7 +623,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": err.Error()}})
 		return
 	}
-	eng, release, err := s.acquireEngine()
+	eng, vis, release, err := s.acquireEngine()
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"type": "error", "error": map[string]any{"type": "overloaded_error", "message": err.Error()}})
 		return
@@ -572,11 +631,18 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	defer release()
 
 	var msgs []ChatMessage
+	var allImgs []encodedImage
 	if sys := extractTextContent(req.System); sys != "" {
 		msgs = append(msgs, ChatMessage{Role: "system", Content: sys})
 	}
 	for _, m := range req.Messages {
-		msgs = append(msgs, ChatMessage{Role: m.Role, Content: extractTextContent(m.Content)})
+		txt, imgs, err := extractMultimodalContent(m.Content, vis)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": err.Error()}})
+			return
+		}
+		msgs = append(msgs, ChatMessage{Role: m.Role, Content: txt})
+		allImgs = append(allImgs, imgs...)
 	}
 	enableThink := req.Thinking != nil && req.Thinking.Type == "enabled"
 	maxTok := req.MaxTokens
@@ -594,11 +660,16 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		sp.TopK = *req.TopK
 	}
 	promptIDs := eng.Tokenizer.Encode(RenderChatML(msgs, req.Tools, enableThink), true)
+	imgSpans, err := attachImageSpans(promptIDs, allImgs)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": err.Error()}})
+		return
+	}
 	msgID := fmt.Sprintf("msg_%d", s.reqSeq.Add(1))
 
 	if !req.Stream {
 		res, err := eng.Generate(engine.GenerateRequest{
-			PromptTokens: promptIDs, MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP,
+			PromptTokens: promptIDs, ImageSpans: imgSpans, MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP,
 		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": err.Error()}})
@@ -652,7 +723,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		"content_block": map[string]any{"type": "text", "text": ""},
 	})
 	res, err := eng.Generate(engine.GenerateRequest{
-		PromptTokens: promptIDs, MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP,
+		PromptTokens: promptIDs, ImageSpans: imgSpans, MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP,
 		OnToken: func(_ int32, text string) bool {
 			sendEvt("content_block_delta", map[string]any{
 				"type": "content_block_delta", "index": 0,

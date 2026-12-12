@@ -1322,20 +1322,21 @@ type QSANormRoPEKVBatchPushConst struct {
 	ResidentCells   uint32 // ring size for slot = (BasePos + t) % ResidentCells (fallback when PageToSlotAddr==0)
 	BasePosPtr      uint64 // optional BDA to uint32 live BasePos (for pre-recorded SIMULTANEOUS_USE MTP CB!)
 	PageToSlotAddr  uint64 // optional BDA to [maxPages] u32 logicalPage -> VRAM vPage slot (SysRAM KV Streaming!)
-	RoPEInvFreqAddr uint64 // optional BDA to [32] F32 YaRN inv_freq table (0 = unscaled freq_base=1e7)
+	RoPEInvFreqAddr uint64  // optional BDA to [32] F32 YaRN inv_freq table (0 = unscaled freq_base=1e7)
 	RoPEMScale      float32 // optional YaRN mscale (0 = 1.0)
-	KVFlags         uint32 // bit 0: paged [vPage][kvh][4][256] layout; bits 1..2: quant mode (0=INT8, 1=K8V4, 2=Q4_0)
+	KVFlags         uint32  // bit 0: paged [vPage][kvh][4][256] layout; bits 1..2: quant mode (0=INT8, 1=K8V4, 2=Q4_0)
+	Pos3DAddr       uint64  // optional BDA to [T*3] u32 3D Interleaved M-RoPE (posT, posH, posW); 0 = 1D RoPE at BasePos+t
 }
 
-// QSANormRoPEKVBatchShader applies Norm + partial NEOX RoPE (+ optional YaRN) + INT8 KV write across all T tokens in 1 dispatch!
+// QSANormRoPEKVBatchShader applies Norm + partial NEOX RoPE (+ optional YaRN / 3D M-RoPE) + INT8 KV write across all T tokens in 1 dispatch!
 // Grid = (26, T, 1), local_size_x = 256.
 func QSANormRoPEKVBatchShader() []uint32 {
 	const localX = 256
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeF32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeF32, PCTypeU32, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 88, 96, 104, 108}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 88, 96, 104, 108, 112}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	smemVal, ptrSVal := kb.DeclareWorkgroupF32(256)
 	smemRed, ptrSRed := kb.DeclareWorkgroupF32(8)
@@ -1347,6 +1348,8 @@ func QSANormRoPEKVBatchShader() []uint32 {
 	kb.M.Op(OpVariable, tPtrFnU32, vBasePos, StorageFunction)
 	vVPage := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vVPage, StorageFunction)
+	vRopePos := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vRopePos, StorageFunction)
 	vFreq := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnF32, vFreq, StorageFunction)
 
@@ -1473,7 +1476,9 @@ func QSANormRoPEKVBatchShader() []uint32 {
 		})
 		freq := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TF32, freq, vFreq)
-		theta := kb.FMul(kb.U32ToF32(pos), freq)
+		pos3DAddr := kb.LoadPC(16, kb.TU64)
+		ropePos := emitMRoPEPos(kb, vRopePos, pos3DAddr, tok, pairI, pos)
+		theta := kb.FMul(kb.U32ToF32(ropePos), freq)
 		cRaw, sRaw := emitCosSinHighPrec(kb, theta)
 		cv := kb.FMul(cRaw, mscale)
 		sv := kb.FMul(sRaw, mscale)

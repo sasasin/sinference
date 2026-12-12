@@ -315,6 +315,8 @@ type Workspace struct {
 	HMoERedRow    []uint32
 	MoERedWt      *vk.Buffer // [maxT * 10] f32 (ReBAR write-only)
 	HMoERedWt     []float32
+	Pos3D         *vk.Buffer // [maxT * 3] u32 (ReBAR write-only: 3D Interleaved M-RoPE coordinates)
+	HPos3D        []uint32
 
 	// On-demand long-context QSA Block Indexer GPU buffers (grown lazily when nKV > 2051)
 	qsaCapBlocks  int
@@ -456,6 +458,9 @@ func NewWorkspace(vkCtx *vk.Context, maxT int) (*Workspace, error) {
 	w.HMoERedRow = unsafe.Slice((*uint32)(pRR), maxT*10)
 	if w.MoERedWt, pRW, err = allocReBAR(T * 10 * 4); err != nil { w.Close(); return nil, err }
 	w.HMoERedWt = unsafe.Slice((*float32)(pRW), maxT*10)
+	var pP3 unsafe.Pointer
+	if w.Pos3D, pP3, err = allocReBAR(T * 3 * 4); err != nil { w.Close(); return nil, err }
+	w.HPos3D = unsafe.Slice((*uint32)(pP3), maxT*3)
 
 	return w, nil
 }

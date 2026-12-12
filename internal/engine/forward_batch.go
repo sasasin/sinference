@@ -395,18 +395,32 @@ func (e *Engine) forwardBatchCore(
 		t0 = time.Now()
 	}
 
-	// 1. Decode token embeddings (IQ4_XS) and replicate across 4 HC streams in ReBAR scR[0..T-1]
+	// 1. Decode token embeddings (IQ4_XS) — or inject multimodal visual embeddings at <|image_pad|> — and replicate across 4 HC streams in ReBAR scR[0..T-1]
 	embRB, _ := e.tokenEmbdInfo.RowBytes()
 	var emb [2560]float32
 	for t := 0; t < T; t++ {
-		embOff := uint64(tokens[t]) * embRB
-		if err := quant.DequantizeRow(e.tokenEmbdInfo.Type, e.tokenEmbdData[embOff:embOff+embRB], emb[:]); err != nil {
-			return nil, err
+		if imgVec := st.activeImgEmbeds[basePos+t]; imgVec != nil {
+			copy(emb[:], imgVec)
+		} else {
+			embOff := uint64(tokens[t]) * embRB
+			if err := quant.DequantizeRow(e.tokenEmbdInfo.Type, e.tokenEmbdData[embOff:embOff+embRB], emb[:]); err != nil {
+				return nil, err
+			}
 		}
 		tBase := t * cfg.HCD
 		for c := 0; c < cfg.HC; c++ {
 			copy(e.hR[tBase+c*cfg.D:tBase+(c+1)*cfg.D], emb[:])
 		}
+	}
+	var batchPos3DAddr uint64
+	if len(st.activePos3D) > 0 || st.MRoPEDelta != 0 {
+		for t := 0; t < T; t++ {
+			p3 := st.ropePos3D(basePos + t)
+			e.hPos3D[t*3+0] = p3[0]
+			e.hPos3D[t*3+1] = p3[1]
+			e.hPos3D[t*3+2] = p3[2]
+		}
+		batchPos3DAddr = e.scPos3D.BDA
 	}
 	if prof != nil {
 		prof.EmbMS += float64(time.Since(t0).Microseconds()) / 1000.0
@@ -789,6 +803,7 @@ func (e *Engine) forwardBatchCore(
 				RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
 				RoPEMScale:      e.ropeMScale,
 				KVFlags:         e.kvFlags,
+				Pos3DAddr:       batchPos3DAddr,
 			}
 			if e.kvQuant == KVQuantINT8 {
 				e.vkCtx.CmdBindDispatch(qsaCB, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(T), 1)
@@ -973,7 +988,7 @@ func (e *Engine) forwardBatchCore(
 					}
 					pooled := make([]float32, cfg.IdxKeyDim)
 					rmsNormCPU(pooled, meanK, gl.idxKNorm, cfg.RMSNormEps)
-					applyPartialRoPEYaRNCPU(pooled, b*cfg.CompressRatio, cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
+					applyPartialMRoPEYaRNCPU(pooled, st.ropePos3D(b*cfg.CompressRatio), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
 					st.idxPooled[l] = append(st.idxPooled[l], pooled)
 				}
 
@@ -993,7 +1008,7 @@ func (e *Engine) forwardBatchCore(
 						for ih := 0; ih < cfg.IdxHeads; ih++ {
 							iq := idxQCopy[ih*cfg.IdxKeyDim : (ih+1)*cfg.IdxKeyDim]
 							rmsNormCPU(iq, iq, gl.idxQNorm, cfg.RMSNormEps)
-							applyPartialRoPEYaRNCPU(iq, pos, cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
+							applyPartialMRoPEYaRNCPU(iq, st.ropePos3D(pos), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
 						}
 						nBlocks := len(st.idxPooled[l])
 						type bSc struct {

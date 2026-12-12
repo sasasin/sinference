@@ -3,6 +3,8 @@ package vision
 import (
 	"fmt"
 	"math"
+	"runtime"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -23,22 +25,24 @@ type Config struct {
 	SpatialMergeSize int // 2
 	ProjDim          int // 2560
 	LayerNormEps     float64
+	ImageMean        [3]float32
+	ImageStd         [3]float32
 }
 
 type vitBlock struct {
-	ln1W, ln1B       []float32
-	ln2W, ln2B       []float32
-	qkvW             []byte // BF16 [1152, 3456]
-	qkvB             []float32
-	outW             []byte // BF16 [1152, 1152]
-	outB             []float32
-	ffnUpW           []byte // BF16 [1152, 4304]
-	ffnUpB           []float32
-	ffnDownW         []byte // BF16 [4304, 1152]
-	ffnDownB         []float32
+	ln1W, ln1B []float32
+	ln2W, ln2B []float32
+	qkvW       []byte // BF16 [1152, 3456]
+	qkvB       []float32
+	outW       []byte // BF16 [1152, 1152]
+	outB       []float32
+	ffnUpW     []byte // BF16 [1152, 4304]
+	ffnUpB     []float32
+	ffnDownW   []byte // BF16 [4304, 1152]
+	ffnDownB   []float32
 }
 
-// Encoder holds the 27-layer ViT + qwen3vl_merger weights (with GPU VRAM resident copy for fast inference & VRAM accounting).
+// Encoder holds the 27-layer ViT + qwen3vl_merger weights with Vulkan GPU compute pipelines & independent VkContext.
 type Encoder struct {
 	Cfg           Config
 	LoadDurationS float64
@@ -47,21 +51,21 @@ type Encoder struct {
 	mmFile   *gguf.File
 	vkCtx    *vk.Context // owns its own VkContext so Vision can be loaded/unloaded completely independently!
 	vramBufs []*vk.Buffer
+	gpu      *gpuState
 
-	patchW0 []float32 // [1152 * 3 * 16 * 16]
-	patchW1 []float32
-	patchB  []float32 // [1152]
-	posEmb  []float32 // [2304 * 1152]
-	postLnW []float32
-	postLnB []float32
-	mm0W    []byte // BF16 [4608, 4608]
-	mm0B    []float32
-	mm2W    []byte // BF16 [4608, 2560]
-	mm2B    []float32
-	blocks  []vitBlock
+	patchWSum []float32 // [1152 * 3 * 16 * 16] = patchW0 + patchW1
+	patchB    []float32 // [1152]
+	posEmb    []float32 // [2304 * 1152]
+	postLnW   []float32
+	postLnB   []float32
+	mm0W      []byte // BF16 [4608, 4608]
+	mm0B      []float32
+	mm2W      []byte // BF16 [4608, 2560]
+	mm2B      []float32
+	blocks    []vitBlock
 }
 
-// Load opens mmproj GGUF and allocates its ~866 MiB weights into GPU VRAM.
+// Load opens mmproj GGUF, uploads its ~866 MiB weights into GPU VRAM, and builds the 5 Vulkan ViT compute pipelines.
 // Safe to run concurrently with Engine initialization; closes gate channel once VRAM is committed.
 func Load(mmprojPath string) (*Encoder, error) {
 	t0 := time.Now()
@@ -99,8 +103,16 @@ func Load(mmprojPath string) (*Encoder, error) {
 		SpatialMergeSize: u64("clip.vision.spatial_merge_size", 2),
 		ProjDim:          u64("clip.vision.projection_dim", 2560),
 		LayerNormEps:     f64("clip.vision.attention.layer_norm_epsilon", 1e-6),
+		ImageMean:        [3]float32{0.5, 0.5, 0.5},
+		ImageStd:         [3]float32{0.5, 0.5, 0.5},
 	}
 	cfg.HeadDim = cfg.HiddenDim / cfg.NumHeads
+	if mv, ok := gf.Metadata["clip.vision.image_mean"].([]float32); ok && len(mv) >= 3 {
+		copy(cfg.ImageMean[:], mv[:3])
+	}
+	if sv, ok := gf.Metadata["clip.vision.image_std"].([]float32); ok && len(sv) >= 3 {
+		copy(cfg.ImageStd[:], sv[:3])
+	}
 
 	enc := &Encoder{
 		Cfg:    cfg,
@@ -124,10 +136,9 @@ func Load(mmprojPath string) (*Encoder, error) {
 	enc.vramBufs = append(enc.vramBufs, vramBuf)
 	enc.VRAMBytes = alignedSz
 
-	// Copy mmproj data directly into ReBAR VRAM if host-visible
+	// Copy mmproj data directly into ReBAR VRAM (or via staging copy if non-ReBAR)
 	if ptr, err := vkCtx.MapBuffer(vramBuf); err == nil {
 		dst := unsafe.Slice((*byte)(ptr), payloadSize)
-		// Copy via ReadAt in 16 MiB chunks to avoid polluting Go heap
 		const chunk = 16 << 20
 		for off := uint64(0); off < payloadSize; off += chunk {
 			end := off + chunk
@@ -137,6 +148,49 @@ func Load(mmprojPath string) (*Encoder, error) {
 			if _, err := gf.ReadAt(dst[off:end], int64(gf.DataOffset+off)); err != nil {
 				enc.Close()
 				return nil, fmt.Errorf("vision copy to VRAM: %w", err)
+			}
+		}
+	} else {
+		// Non-ReBAR fallback: 16 MiB host staging buffer -> vkCmdCopyBuffer
+		const chunk = 16 << 20
+		stg, sErr := vkCtx.CreateBuffer(chunk, vk.BufUsageTransferSrc, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		if sErr != nil {
+			enc.Close()
+			return nil, fmt.Errorf("vision staging buf: %w", sErr)
+		}
+		defer vkCtx.DestroyBuffer(stg)
+		sPtr, sErr := vkCtx.MapBuffer(stg)
+		if sErr != nil {
+			enc.Close()
+			return nil, fmt.Errorf("vision staging map: %w", sErr)
+		}
+		sBuf := unsafe.Slice((*byte)(sPtr), chunk)
+		cp, cErr := vkCtx.CreateCommandPool()
+		if cErr != nil {
+			enc.Close()
+			return nil, fmt.Errorf("vision copy pool: %w", cErr)
+		}
+		defer vkCtx.DestroyCommandPool(cp)
+		cb, cErr := vkCtx.AllocCommandBuffer(cp)
+		if cErr != nil {
+			enc.Close()
+			return nil, fmt.Errorf("vision copy cb: %w", cErr)
+		}
+		for off := uint64(0); off < payloadSize; off += chunk {
+			sz := payloadSize - off
+			if sz > chunk {
+				sz = chunk
+			}
+			if _, err := gf.ReadAt(sBuf[:sz], int64(gf.DataOffset+off)); err != nil {
+				enc.Close()
+				return nil, fmt.Errorf("vision read chunk: %w", err)
+			}
+			_ = vkCtx.BeginCmd(cb, vk.CmdUsageOneTime)
+			vkCtx.CmdCopyBuffer(cb, stg, 0, vramBuf, off, sz)
+			_ = vkCtx.EndCmd(cb)
+			if err := vkCtx.SubmitAndWait(0, cb); err != nil {
+				enc.Close()
+				return nil, fmt.Errorf("vision copy submit: %w", err)
 			}
 		}
 	}
@@ -164,13 +218,19 @@ func Load(mmprojPath string) (*Encoder, error) {
 		return out, nil
 	}
 
-	if enc.patchW0, err = getF32("v.patch_embd.weight"); err != nil {
+	pw0, err := getF32("v.patch_embd.weight")
+	if err != nil {
 		enc.Close()
 		return nil, err
 	}
-	if enc.patchW1, err = getF32("v.patch_embd.weight.1"); err != nil {
+	pw1, err := getF32("v.patch_embd.weight.1")
+	if err != nil {
 		enc.Close()
 		return nil, err
+	}
+	enc.patchWSum = make([]float32, len(pw0))
+	for i := range pw0 {
+		enc.patchWSum[i] = pw0[i] + pw1[i]
 	}
 	if enc.patchB, err = getF32("v.patch_embd.bias"); err != nil {
 		enc.Close()
@@ -258,17 +318,26 @@ func Load(mmprojPath string) (*Encoder, error) {
 		}
 	}
 
+	if err := enc.initGPU(vramBuf); err != nil {
+		enc.Close()
+		return nil, fmt.Errorf("vision GPU init: %w", err)
+	}
+
 	enc.LoadDurationS = time.Since(t0).Seconds()
 	return enc, nil
 }
 
-// Close releases 100% of Vision VRAM and closes the GGUF file.
+// Close releases 100% of Vision VRAM (weights + GPU pipelines + scratch workspace) and closes the GGUF file.
 func (e *Encoder) Close() {
 	if e == nil {
 		return
 	}
 	if e.vkCtx != nil {
 		_ = e.vkCtx.DeviceWaitIdle()
+		if e.gpu != nil {
+			e.gpu.destroy(e.vkCtx)
+			e.gpu = nil
+		}
 		for _, b := range e.vramBufs {
 			e.vkCtx.DestroyBuffer(b)
 		}
@@ -305,9 +374,145 @@ func gelu(x float32) float32 {
 	return float32(0.5 * xf * (1.0 + math.Tanh(math.Sqrt(2.0/math.Pi)*(xf+0.044715*xf*xf*xf))))
 }
 
-// EncodeImage runs the 27-layer ViT + 2x2 qwen3vl_merger on an RGB image (CHW float32 normalized to [-1,1], w & h multiples of 32)
-// and returns [numMergedTokens][2560] visual embeddings ready for <|image_pad|> injection.
+// computePatchEmbedInto computes patch projection (patchW0+patchW1 + bias) plus Qwen3-VL bilinear 2D position embedding
+// into flat dst [nPatches * HiddenDim] using parallel CPU workers.
+func (e *Encoder) computePatchEmbedInto(rgbCHW []float32, w, h int, dst []float32) {
+	cfg := &e.Cfg
+	p := cfg.PatchSize
+	gridW := w / p
+	gridH := h / p
+	nPatches := gridW * gridH
+	D := cfg.HiddenDim
+	patchElems := 3 * p * p
+	numGrid := cfg.ImageSize / p // 48
+
+	workers := runtime.NumCPU()
+	if workers > 12 {
+		workers = 12
+	}
+	if workers > nPatches {
+		workers = nPatches
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	var wg sync.WaitGroup
+	chunk := (nPatches + workers - 1) / workers
+	for wi := 0; wi < workers; wi++ {
+		start := wi * chunk
+		if start >= nPatches {
+			break
+		}
+		end := start + chunk
+		if end > nPatches {
+			end = nPatches
+		}
+		wg.Add(1)
+		go func(s, en int) {
+			defer wg.Done()
+			flat := make([]float32, patchElems)
+			localVec := make([]float32, D)
+			for pIdx := s; pIdx < en; pIdx++ {
+				py := pIdx / gridW
+				px := pIdx % gridW
+				copy(localVec, e.patchB)
+
+				fi := 0
+				for ch := 0; ch < 3; ch++ {
+					cOff := ch * h * w
+					for dy := 0; dy < p; dy++ {
+						rowOff := cOff + (py*p+dy)*w + px*p
+						for dx := 0; dx < p; dx++ {
+							flat[fi] = rgbCHW[rowOff+dx]
+							fi++
+						}
+					}
+				}
+				for d := 0; d < D; d++ {
+					wRow := e.patchWSum[d*patchElems : (d+1)*patchElems]
+					var acc float32
+					for k := 0; k < patchElems; k++ {
+						acc += wRow[k] * flat[k]
+					}
+					localVec[d] += acc
+				}
+
+				// Qwen3-VL fast_pos_embed_interpolate: bilinear 2D interpolation over 48x48 grid
+				var hIdx, wIdx float64
+				if gridH > 1 {
+					hIdx = float64(py) * float64(numGrid-1) / float64(gridH-1)
+				}
+				if gridW > 1 {
+					wIdx = float64(px) * float64(numGrid-1) / float64(gridW-1)
+				}
+				h0 := int(math.Floor(hIdx))
+				w0 := int(math.Floor(wIdx))
+				h1 := h0 + 1
+				if h1 >= numGrid {
+					h1 = numGrid - 1
+				}
+				w1 := w0 + 1
+				if w1 >= numGrid {
+					w1 = numGrid - 1
+				}
+				dh := float32(hIdx - float64(h0))
+				dw := float32(wIdx - float64(w0))
+				w00 := (1 - dh) * (1 - dw)
+				w01 := (1 - dh) * dw
+				w10 := dh * (1 - dw)
+				w11 := dh * dw
+
+				p00 := e.posEmb[(h0*numGrid+w0)*D : (h0*numGrid+w0+1)*D]
+				p01 := e.posEmb[(h0*numGrid+w1)*D : (h0*numGrid+w1+1)*D]
+				p10 := e.posEmb[(h1*numGrid+w0)*D : (h1*numGrid+w0+1)*D]
+				p11 := e.posEmb[(h1*numGrid+w1)*D : (h1*numGrid+w1+1)*D]
+				for d := 0; d < D; d++ {
+					localVec[d] += w00*p00[d] + w01*p01[d] + w10*p10[d] + w11*p11[d]
+				}
+				// Single write-only burst copy to ReBAR WC destination (0 uncached PCIe reads!).
+				copy(dst[pIdx*D:(pIdx+1)*D], localVec)
+			}
+		}(start, end)
+	}
+	wg.Wait()
+}
+
+// EncodeImageBytes decodes PNG/JPEG image bytes, resizes to multiples of 32, and encodes to [mergedH*mergedW][2560] visual tokens on GPU.
+func (e *Encoder) EncodeImageBytes(data []byte) ([][]float32, int, int, error) {
+	align := e.Cfg.PatchSize * e.Cfg.SpatialMergeSize
+	maxPixels := e.Cfg.ImageSize * e.Cfg.ImageSize
+	rgb, w, h, mergedW, mergedH, err := DecodeImageBytes(data, align, align*align, maxPixels, e.Cfg.ImageMean, e.Cfg.ImageStd)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	embeds, err := e.EncodeImage(rgb, w, h)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return embeds, mergedW, mergedH, nil
+}
+
+// EncodeImage runs the 27-layer ViT + 2D Vision RoPE + 2x2 qwen3vl_merger on an RGB image (CHW float32 normalized to [-1,1], w & h multiples of 32)
+// using Vulkan GPU compute, and returns [numMergedTokens][2560] visual embeddings ready for <|image_pad|> injection.
 func (e *Encoder) EncodeImage(rgbCHW []float32, w, h int) ([][]float32, error) {
+	cfg := &e.Cfg
+	p := cfg.PatchSize
+	sm := cfg.SpatialMergeSize
+	if w <= 0 || h <= 0 || w%(p*sm) != 0 || h%(p*sm) != 0 {
+		return nil, fmt.Errorf("image dims %dx%d must be positive multiples of %d", w, h, p*sm)
+	}
+	if len(rgbCHW) < 3*w*h {
+		return nil, fmt.Errorf("rgbCHW len %d < %d", len(rgbCHW), 3*w*h)
+	}
+	if e.gpu != nil {
+		return e.encodeImageGPU(rgbCHW, w, h)
+	}
+	return e.EncodeImageCPU(rgbCHW, w, h)
+}
+
+// EncodeImageCPU is the exact pure-Go FP32/FP64 reference oracle for the 27-layer ViT + 2D Vision RoPE + 2x2 qwen3vl_merger.
+func (e *Encoder) EncodeImageCPU(rgbCHW []float32, w, h int) ([][]float32, error) {
 	cfg := &e.Cfg
 	p := cfg.PatchSize
 	sm := cfg.SpatialMergeSize
@@ -322,50 +527,34 @@ func (e *Encoder) EncodeImage(rgbCHW []float32, w, h int) ([][]float32, error) {
 	gridH := h / p
 	nPatches := gridW * gridH
 	D := cfg.HiddenDim
-	patchElems := 3 * p * p
 
-	// 1. Patch embedding (sum of temporal weights patchW0 + patchW1 for single still image) + 2D pos emb
+	// 1. Patch embedding + bilinear 2D pos emb
+	flatHS := make([]float32, nPatches*D)
+	e.computePatchEmbedInto(rgbCHW, w, h, flatHS)
 	hs := make([][]float32, nPatches)
-	for py := 0; py < gridH; py++ {
-		for px := 0; px < gridW; px++ {
-			pIdx := py*gridW + px
-			vec := make([]float32, D)
-			copy(vec, e.patchB)
-			// Flatten patch [3][p][p]
-			var flat [3 * 16 * 16]float32
-			fi := 0
-			for ch := 0; ch < 3; ch++ {
-				cOff := ch * h * w
-				for dy := 0; dy < p; dy++ {
-					rowOff := cOff + (py*p+dy)*w + px*p
-					for dx := 0; dx < p; dx++ {
-						flat[fi] = rgbCHW[rowOff+dx]
-						fi++
-					}
-				}
+	for i := 0; i < nPatches; i++ {
+		hs[i] = flatHS[i*D : (i+1)*D]
+	}
+
+	// Precompute 2D Vision RoPE inv_freq for head_dim/2 = 36 (18 Y + 18 X)
+	half := cfg.HeadDim / 2 // 36
+	qtr := half / 2         // 18
+	invFreq := make([]float64, qtr)
+	for k := 0; k < qtr; k++ {
+		invFreq[k] = math.Pow(10000.0, -2.0*float64(k)/float64(half))
+	}
+	apply2DRoPE := func(vec []float32, py, px int) {
+		for d := 0; d < half; d++ {
+			var angle float64
+			if d < qtr {
+				angle = float64(py) * invFreq[d]
+			} else {
+				angle = float64(px) * invFreq[d-qtr]
 			}
-			for d := 0; d < D; d++ {
-				wOff := d * patchElems
-				var acc float32
-				for k := 0; k < patchElems; k++ {
-					acc += (e.patchW0[wOff+k] + e.patchW1[wOff+k]) * flat[k]
-				}
-				vec[d] += acc
-			}
-			// Nearest/bilinear 2D position embedding from 48x48 grid
-			posY := (py * 48) / gridH
-			posX := (px * 48) / gridW
-			if posY >= 48 {
-				posY = 47
-			}
-			if posX >= 48 {
-				posX = 47
-			}
-			posOff := (posY*48 + posX) * D
-			for d := 0; d < D; d++ {
-				vec[d] += e.posEmb[posOff+d]
-			}
-			hs[pIdx] = vec
+			c, s := float32(math.Cos(angle)), float32(math.Sin(angle))
+			x0, x1 := vec[d], vec[d+half]
+			vec[d] = x0*c - x1*s
+			vec[d+half] = x0*s + x1*c
 		}
 	}
 
@@ -387,6 +576,12 @@ func (e *Encoder) EncodeImage(rgbCHW []float32, w, h int) ([][]float32, error) {
 			quant.MatVecF32(gguf.TypeBF16, blk.qkvW, 3*D, D, normBuf, qkvAll[i])
 			for j := range qkvAll[i] {
 				qkvAll[i][j] += blk.qkvB[j]
+			}
+			py, px := i/gridW, i%gridW
+			for hd := 0; hd < cfg.NumHeads; hd++ {
+				hOff := hd * cfg.HeadDim
+				apply2DRoPE(qkvAll[i][hOff:hOff+cfg.HeadDim], py, px)
+				apply2DRoPE(qkvAll[i][D+hOff:D+hOff+cfg.HeadDim], py, px)
 			}
 		}
 		// Multi-head self-attention across patches
