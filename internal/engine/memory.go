@@ -20,9 +20,10 @@ const (
 type ExpertTier uint8
 
 const (
-	TierSSD  ExpertTier = 0 // fallback mmap/file
-	TierRAM  ExpertTier = 1 // Tier 2 off-heap 512 MiB mmap complement pool
-	TierVRAM ExpertTier = 2 // Tier 1 discrete 512 MiB BDA VkBuffer segment
+	TierSSD   ExpertTier = 0 // Tier 3 fallback Shard 2 mmap / SSD demand-paging
+	TierRAM   ExpertTier = 1 // Tier 2 off-heap 512 MiB HugePage mmap complement pool
+	TierSpill ExpertTier = 2 // Tier 2b unpinned 4 KiB anon mmap D2H spill pool (hotter than regular RAM)
+	TierVRAM  ExpertTier = 3 // Tier 1 discrete 512 MiB BDA VkBuffer segment
 )
 
 // ExpertLoc tracks O(1) location of a single (layer, expert) blob across the 3 tiers.
@@ -87,9 +88,47 @@ type VRAMSegment struct {
 }
 
 // RAMSegment is one independent 512 MiB off-heap anonymous mmap segment (zero Go GC heap pressure).
+// When shrunk to Tier 3 SSD under SysRAM pressure, Mem is nil while Plan preserves its profile-ordered
+// complement experts for O_DIRECT FASTLOAD recovery on grow_ram.
 type RAMSegment struct {
 	Mem  []byte
 	Used uint64
+	Plan []expertPlanEntry
+}
+
+// SpillSegment is one unpinned 4 KiB anonymous mmap segment holding D2H-evicted hot VRAM experts
+// (Phase 0 Lock #3: NO MADV_HUGEPAGE and NO Vulkan host import -> 0 ms AMDGPU/KFD eviction stall).
+type SpillSegment struct {
+	ID         int
+	Mem        []byte
+	Cap        uint64
+	Used       uint64
+	LiveCount  int
+	TotalCount int
+}
+
+// AllocUnpinnedSpillSegment allocates an unpinned 4 KiB anonymous mmap segment of sizeBytes (rounded up to 4 KiB).
+func AllocUnpinnedSpillSegment(id int, sizeBytes uint64) (*SpillSegment, error) {
+	if sizeBytes == 0 {
+		sizeBytes = 4096
+	}
+	aligned := (sizeBytes + 4095) &^ 4095
+	b, err := syscall.Mmap(-1, 0, int(aligned), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+	if err != nil {
+		return nil, err
+	}
+	return &SpillSegment{
+		ID:  id,
+		Mem: b,
+		Cap: aligned,
+	}, nil
+}
+
+func (s *SpillSegment) Free() {
+	if s != nil && s.Mem != nil {
+		_ = syscall.Munmap(s.Mem)
+		s.Mem = nil
+	}
 }
 
 // StagingUploader uploads data to pure DEVICE_LOCAL VRAM using a reusable 64 MiB ReBAR staging buffer + BDA CopyVec4Shader (28.3 GB/s).

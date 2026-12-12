@@ -132,6 +132,9 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 	}
 	e.Metrics.VisionGateWaitSec = time.Since(tGate).Seconds()
 
+	e.shard2Path = opts.Shard2Path
+	e.spillSegs = make(map[int]*SpillSegment)
+
 	profile, err := LoadExpertProfile(opts.ProfilePath, e.Cfg.BlockCount, e.Cfg.ExpertCount)
 	if err != nil {
 		return err
@@ -142,8 +145,12 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		return err
 	}
 	availVRAM := uint64(0)
-	if len(budgets) > 1 && budgets[1].Budget > budgets[1].Usage {
-		availVRAM = budgets[1].Budget - budgets[1].Usage
+	totalVRAM := uint64(0)
+	if len(budgets) > 1 {
+		totalVRAM = budgets[1].Size
+		if budgets[1].Budget > budgets[1].Usage {
+			availVRAM = budgets[1].Budget - budgets[1].Usage
+		}
 	}
 	keepBytes := opts.KeepVRAMMiB * (1 << 20)
 	maxSegs := 0
@@ -156,12 +163,13 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 
 	// Precompute file offsets & fallback Shard 2 mmap pointers for all 48 layers
 	type layerMeta struct {
-		gType, dType          uint32
+		gType, dType                 uint32
 		gBaseOff, uBaseOff, dBaseOff uint64
-		gRaw, uRaw, dRaw      []byte
-		gSz, uSz, dSz         uint64
+		gRaw, uRaw, dRaw             []byte
+		gSz, uSz, dSz                uint64
 	}
 	lm := make([]layerMeta, e.Cfg.BlockCount)
+	var totalExpertBytes uint64
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		p := "blk." + strconv.Itoa(l) + "."
 		gTi := e.shard2.TensorMap[p+"ffn_gate_exps.weight"]
@@ -170,15 +178,46 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		gRaw, _ := e.shard2.RawBytes(gTi)
 		uRaw, _ := e.shard2.RawBytes(uTi)
 		dRaw, _ := e.shard2.RawBytes(dTi)
+		gSz := gTi.SizeBytes / uint64(e.Cfg.ExpertCount)
+		uSz := uTi.SizeBytes / uint64(e.Cfg.ExpertCount)
+		dSz := dTi.SizeBytes / uint64(e.Cfg.ExpertCount)
 		lm[l] = layerMeta{
 			gType: uint32(gTi.Type), dType: uint32(dTi.Type),
 			gBaseOff: gTi.FileOffset, uBaseOff: uTi.FileOffset, dBaseOff: dTi.FileOffset,
 			gRaw: gRaw, uRaw: uRaw, dRaw: dRaw,
-			gSz: gTi.SizeBytes / uint64(e.Cfg.ExpertCount),
-			uSz: uTi.SizeBytes / uint64(e.Cfg.ExpertCount),
-			dSz: dTi.SizeBytes / uint64(e.Cfg.ExpertCount),
+			gSz: gSz, uSz: uSz, dSz: dSz,
 		}
+		totalExpertBytes += uint64(e.Cfg.ExpertCount) * (align64(gSz) + align64(uSz) + align64(dSz))
 	}
+
+	// Compute full-capacity VRAM segment ceiling so elastic grow can expand even if started while another app held VRAM (Spec 7.2).
+	fullModelSegs := int((totalExpertBytes + SegmentBytes - 1) / SegmentBytes)
+	if opts.MaxVRAMSegments > 0 {
+		e.vramMaxSegs = opts.MaxVRAMSegments
+	} else {
+		// Upper bound by physical GPU VRAM (minus ~4 GiB fixed dense/KV/desktop minimum) and total model size.
+		physCap := fullModelSegs
+		if totalVRAM > (4<<30)+keepBytes {
+			byGPU := int((totalVRAM - (4 << 30) - keepBytes) / SegmentBytes)
+			if byGPU < physCap {
+				physCap = byGPU
+			}
+		}
+		if physCap < maxSegs {
+			physCap = maxSegs
+		}
+		e.vramMaxSegs = physCap
+	}
+	floorBytes := opts.ElasticVRAMFloorMiB * (1 << 20)
+	if floorBytes == 0 {
+		floorBytes = 1024 << 20 // default safe floor: 2 x 512 MiB segments (1024 MiB)
+	}
+	if maxCapBytes := uint64(e.vramMaxSegs) * SegmentBytes; floorBytes > maxCapBytes {
+		floorBytes = maxCapBytes
+	}
+	e.vramFloorBytes = floorBytes
+
+	e.expertMeta = make([]expertFileMeta, e.Cfg.BlockCount*e.Cfg.ExpertCount)
 
 	// Assign Tier 1 VRAM slots and Tier 2 RAM slots in profile hotness order
 	var vramPlan []expertPlanEntry
@@ -208,13 +247,21 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			gSz: m.gSz, uSz: m.uSz, dSz: m.dSz,
 			aG: aG, aU: aU, aD: aD, blobSz: blobSz,
 		}
+		e.expertMeta[flat] = expertFileMeta{
+			layer: l, expert: eid, flat: flat, rank: rank,
+			fileOrder: ent.fileOrder,
+			gFileOff:  ent.gFileOff, uFileOff: ent.uFileOff, dFileOff: ent.dFileOff,
+			gSz: ent.gSz, uSz: ent.uSz, dSz: ent.dSz,
+			aG: aG, aU: aU, aD: aD, blobSz: blobSz,
+			homeRAMSeg: -1,
+		}
 
-		// Set safe immediate Shard 2 mmap fallback pointers for every expert first
+		// Set safe immediate Shard 2 mmap fallback pointers for every expert first (TierSSD until promoted!)
 		gOff := uint64(eid) * m.gSz
 		uOff := uint64(eid) * m.uSz
 		dOff := uint64(eid) * m.dSz
 		e.expertLocs[flat] = ExpertLoc{
-			Tier:     TierRAM,
+			Tier:     TierSSD,
 			SegIdx:   -1,
 			GateType: e.shard2.TensorMap["blk."+strconv.Itoa(l)+".ffn_gate_exps.weight"].Type,
 			DownType: e.shard2.TensorMap["blk."+strconv.Itoa(l)+".ffn_down_exps.weight"].Type,
@@ -252,6 +299,8 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			ent.segIdx = curRAMSeg
 			ent.segOff = curRAMUsed
 			curRAMUsed += blobSz
+			e.expertMeta[flat].homeRAMSeg = curRAMSeg
+			e.expertMeta[flat].homeRAMOff = ent.segOff
 			ramPlan = append(ramPlan, ent)
 		}
 	}
@@ -368,11 +417,46 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 
 	numRAMSegs := curRAMSeg + 1
 	e.ramSegs = make([]*RAMSegment, numRAMSegs)
-	e.Metrics.RAMExpertSegs = numRAMSegs
+	for i := 0; i < numRAMSegs; i++ {
+		e.ramSegs[i] = &RAMSegment{}
+	}
+	for _, ent := range ramPlan {
+		s := e.ramSegs[ent.segIdx]
+		s.Plan = append(s.Plan, ent)
+		if end := ent.segOff + ent.blobSz; end > s.Used {
+			s.Used = end
+		}
+	}
+	for i := 0; i < numRAMSegs; i++ {
+		plan := e.ramSegs[i].Plan
+		sort.Slice(plan, func(a, b int) bool { return plan[a].fileOrder < plan[b].fileOrder })
+	}
 
-	// Sort ramPlan by file offset for maximum NVMe sequential O_DIRECT speed
-	sort.Slice(ramPlan, func(i, j int) bool {
-		return ramPlan[i].fileOrder < ramPlan[j].fileOrder
+	// Under Elastic SysRAM headroom, initially load only the hottest RAM segments fitting within MemAvailable - keep (Spec 7.3).
+	initLoadRAMSegs := numRAMSegs
+	if opts.ElasticSysRAMKeepMiB > 0 {
+		availBytes := ReadMemAvailableBytes()
+		keepSys := opts.ElasticSysRAMKeepMiB * (1 << 20)
+		if availBytes <= keepSys {
+			initLoadRAMSegs = 0
+		} else {
+			fit := int((availBytes - keepSys) / SegmentBytes)
+			if fit < initLoadRAMSegs {
+				initLoadRAMSegs = fit
+			}
+		}
+	}
+	e.Metrics.RAMExpertSegs = initLoadRAMSegs
+
+	// Build initial load list (only segments [0 .. initLoadRAMSegs-1]), sorted by file offset for sequential NVMe O_DIRECT speed.
+	initPlan := make([]expertPlanEntry, 0, len(ramPlan))
+	for _, ent := range ramPlan {
+		if ent.segIdx < initLoadRAMSegs {
+			initPlan = append(initPlan, ent)
+		}
+	}
+	sort.Slice(initPlan, func(i, j int) bool {
+		return initPlan[i].fileOrder < initPlan[j].fileOrder
 	})
 
 	e.phase2WG.Add(1)
@@ -380,8 +464,8 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		defer e.phase2WG.Done()
 		defer directFile.Close()
 
-		// Allocate all Tier 2 512 MiB MADV_HUGEPAGE off-heap mmap segments (lazy fault on O_DIRECT write per Section 4.2 #3!)
-		for i := 0; i < numRAMSegs; i++ {
+		// Allocate only the initially-loaded Tier 2 512 MiB MADV_HUGEPAGE off-heap mmap segments (lazy fault behind O_DIRECT!).
+		for i := 0; i < initLoadRAMSegs; i++ {
 			if e.phase2Cancel.Load() {
 				return
 			}
@@ -389,7 +473,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			if err != nil {
 				return
 			}
-			e.ramSegs[i] = seg
+			e.ramSegs[i].Mem = seg.Mem
 		}
 
 		// 4 parallel O_DIRECT workers reading cold complement experts into Tier 2 HugePage segments
@@ -410,12 +494,12 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 						return
 					}
 					idx := int(nextIdx.Add(1) - 1)
-					if idx >= len(ramPlan) {
+					if idx >= len(initPlan) {
 						return
 					}
-					ent := ramPlan[idx]
+					ent := initPlan[idx]
 					seg := e.ramSegs[ent.segIdx]
-					if seg == nil {
+					if seg == nil || seg.Mem == nil {
 						return
 					}
 					dst := seg.Mem[ent.segOff : ent.segOff+ent.blobSz]
@@ -431,7 +515,8 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 					// Atomically publish Tier 2 HugePage pointers under expertLocMu
 					e.locMu.Lock()
 					loc := &e.expertLocs[ent.flat]
-					if loc.Tier != TierVRAM {
+					if loc.Tier == TierSSD {
+						loc.Tier = TierRAM
 						loc.SegIdx = ent.segIdx
 						loc.Offset = ent.segOff
 						loc.PtrGate = unsafe.Pointer(&dst[0])
