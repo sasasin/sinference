@@ -41,6 +41,8 @@ type Options struct {
 	MaxVRAMSegments     int             // if > 0, caps Tier 1 VRAM 512 MiB expert segments (useful for fixed-slot Gate A/B testing)
 	CopyRAMExperts     bool            // if true, copies complement experts into 512 MiB off-heap mmap segments; if false, uses Shard 2 mmap zero-copy
 	KVResidentCells    int             // VRAM resident KV cells per QSA layer (default 32768)
+	MaxContextLength   int             // max context length (0 = native 262144; 1048576 enables 1M YaRN factor=4)
+	KVQuant            string          // KV quantization mode: ""/"int8" (default), "k8v4", "q4_0"
 	CPUWorkers         int             // physical-core AVX2 workers (0 = auto 11 on 3900XT)
 	VisionGate         <-chan struct{} // optional gate waited on right before sizing Tier 1 VRAM expert segments
 	Adapt                AdaptConfig     // dynamic VRAM expert cache with ADAPT_LAG=2 (default enabled unless AdaptSwaps==0)
@@ -164,16 +166,18 @@ type SessionState struct {
 	gdnStateBufs []*vk.Buffer // indexed by layer (nil for QSA)
 	gdnHistBufs  []*vk.Buffer // [3 * 10240] F32 per GDN layer
 
-	// QSA INT8 KV cache in VRAM (12 layers) + Block Indexer state on host
-	qsaKCache []*vk.Buffer // [residentCells * 2 * 256] int8
-	qsaVCache []*vk.Buffer // [residentCells * 2 * 256] int8
-	qsaKScale []*vk.Buffer // [residentCells * 2] F32
-	qsaVScale []*vk.Buffer // [residentCells * 2] F32
+	// QSA KV cache in VRAM (12 layers, paged [vPage][kvh][4][...]) + SysRAM full-context backing store + Block Indexer
+	qsaKCache []*vk.Buffer // [resPages * lay.kBytes]
+	qsaVCache []*vk.Buffer // [resPages * lay.vBytes]
+	qsaKScale []*vk.Buffer // [resPages * lay.kScBytes]
+	qsaVScale []*vk.Buffer // [resPages * lay.vScBytes]
+	kvLayers  []*kvLayerStore
 	idxKRaw   [][][]float32
 	idxPooled [][][]float32
 	idxDead   [][]float32
 
 	residentCells int
+	residentPages int
 }
 
 // Engine is the 3-tier Vulkan + AVX2 + io_uring inference engine for Qwen3.8-Flash-Next UD-IQ2_XS.
@@ -241,6 +245,39 @@ type Engine struct {
 	pipeZeroBuf      *vk.ComputePipeline
 	pipeCopyVec4     *vk.ComputePipeline
 	pipeMTPFuseR     *vk.ComputePipeline
+
+	// Phase 14: SysRAM KV Streaming + Queue 2 Async Prefetch + 1M YaRN + Hadamard Quant KV (INT8/K8V4/Q4_0)
+	pipeKVScatter    *vk.ComputePipeline
+	pipeKVGather     *vk.ComputePipeline
+	pipeQSANormQuant *vk.ComputePipeline
+	pipeQSAAttnQuant *vk.ComputePipeline
+	kvQuant          KVQuantMode
+	kvFlags          uint32
+	maxCtx           int
+	ropeInvFreq      [32]float32
+	ropeMScale       float32
+	ropeInvFreqBuf   *vk.Buffer
+	kvQueue          uint32
+	kvPool           *vk.CommandPool
+	kvCB             *vk.CommandBuffer
+	kvSem            *vk.TimelineSemaphore
+	kvSemSeq         uint64
+	kvPrefetchSig    uint64
+	kvPrefetchLayer  int
+	kvSlotMapBuf     *vk.Buffer
+	hKVSlotMap       []uint32
+	kvLogMapBuf      *vk.Buffer
+	hKVLogMap        []uint32
+	kvDecSlotBuf     [12]*vk.Buffer
+	hKVDecSlot       [12][]uint32
+	kvPfStageCapP    int // shared single-layer DEVICE_LOCAL GDDR6 prefix stage (reused across all 12 QSA layers!)
+	kvPfStageReadyP  int // number of prefix pages staged for kvPfStageLayer
+	kvPfStageLayer   int
+	kvPfStageK       *vk.Buffer
+	kvPfStageV       *vk.Buffer
+	kvPfStageKSc     *vk.Buffer
+	kvPfStageVSc     *vk.Buffer
+	qsaLayerIdx      []int // layer -> 0..11 index for QSA layers (-1 for GDN)
 
 	// Phase 4 adaptive VRAM cache + speculative drafter + Phase 5 CoopMatrix Prefill + Phase 7 Resident Megakernel
 	adapt              *AdaptiveCache
@@ -469,6 +506,7 @@ func Load(opts Options) (*Engine, error) {
 
 	cfg := oracle.Config{
 		BlockCount:      u64("qwen4exp.block_count", 48),
+		ContextLength:   u64("qwen4exp.context_length", 262144),
 		D:               u64("qwen4exp.embedding_length", 2560),
 		HC:              u64("qwen4exp.hyper_connection.count", 4),
 		HCLR:            u64("qwen4exp.hyper_connection.low_rank", 320),
@@ -505,6 +543,23 @@ func Load(opts Options) (*Engine, error) {
 	}
 	cfg.HCD = cfg.HC * cfg.D
 
+	kvQuantMode, errKVQ := ParseKVQuantMode(opts.KVQuant)
+	if errKVQ != nil {
+		return nil, errKVQ
+	}
+	maxCtx := opts.MaxContextLength
+	if maxCtx <= 0 {
+		maxCtx = cfg.ContextLength
+	}
+	if maxCtx < cfg.ContextLength {
+		maxCtx = cfg.ContextLength
+	}
+	// Align residentCells to a multiple of 4 (1 page = 4 cells)
+	resCells := (opts.KVResidentCells / 4) * 4
+	if resCells < 256 {
+		resCells = 256
+	}
+
 	e := &Engine{
 		Cfg:                cfg,
 		Tokenizer:          tok,
@@ -517,15 +572,23 @@ func Load(opts Options) (*Engine, error) {
 		layers:             make([]gpuLayer, cfg.BlockCount),
 		expertLocs:         make([]ExpertLoc, cfg.BlockCount*cfg.ExpertCount),
 		gdnLayerIdx:        make([]int, cfg.BlockCount),
-		kvResCells:         opts.KVResidentCells,
+		qsaLayerIdx:        make([]int, cfg.BlockCount),
+		kvResCells:         resCells,
+		kvQuant:            kvQuantMode,
+		kvFlags:            kvQuantMode.KVFlags(),
+		maxCtx:             maxCtx,
+		kvPrefetchLayer:    -1,
 		disableSpeculative: opts.DisableSpeculative,
 	}
-	gIdx := 0
+	gIdx, qIdx := 0, 0
 	for l := 0; l < cfg.BlockCount; l++ {
 		if l%cfg.FullAttnIntv == cfg.FullAttnIntv-1 {
 			e.gdnLayerIdx[l] = -1
+			e.qsaLayerIdx[l] = qIdx
+			qIdx++
 		} else {
 			e.gdnLayerIdx[l] = gIdx
+			e.qsaLayerIdx[l] = -1
 			gIdx++
 		}
 	}
@@ -559,6 +622,10 @@ func Load(opts Options) (*Engine, error) {
 	if err := e.compilePipelines(); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("compile pipelines: %w", err)
+	}
+	if err := e.initKVStreamingResources(); err != nil {
+		e.Close()
+		return nil, fmt.Errorf("init KV streaming resources: %w", err)
 	}
 	if err := e.allocScratch(); err != nil {
 		e.Close()
@@ -653,6 +720,7 @@ func (e *Engine) Close() {
 	}
 	e.spillSegs = nil
 	if e.vkCtx != nil {
+		e.closeKVStreamingResources()
 		e.closeMegakernel()
 		e.closeElasticBounce()
 		e.closePrefill()
@@ -1768,10 +1836,12 @@ func (e *Engine) NewSession() (*SessionState, error) {
 		qsaVCache:         make([]*vk.Buffer, e.Cfg.BlockCount),
 		qsaKScale:         make([]*vk.Buffer, e.Cfg.BlockCount),
 		qsaVScale:         make([]*vk.Buffer, e.Cfg.BlockCount),
+		kvLayers:          make([]*kvLayerStore, e.Cfg.BlockCount),
 		idxKRaw:           make([][][]float32, e.Cfg.BlockCount),
 		idxPooled:         make([][][]float32, e.Cfg.BlockCount),
 		idxDead:           make([][]float32, e.Cfg.BlockCount),
 		residentCells:     e.kvResCells,
+		residentPages:     e.kvResCells / 4,
 	}
 	for i := 0; i < MaxBatchT; i++ {
 		st.pendingPLENormed[i] = make([]float32, e.Cfg.HCD)
@@ -1794,8 +1864,16 @@ func (e *Engine) NewSession() (*SessionState, error) {
 
 	gdnStateSz := uint64(e.Cfg.SSMTimeRank * e.Cfg.SSMStateSize * e.Cfg.SSMStateSize * 4)
 	gdnHistSz := uint64(3 * e.Cfg.HCD * 4)
-	kvDataSz := uint64(st.residentCells * e.Cfg.NHeadKV * e.Cfg.HeadDim)
-	kvScaleSz := uint64(st.residentCells * e.Cfg.NHeadKV * 4)
+	lay := e.kvQuant.pageLayout()
+	resPages := uint64(st.residentPages)
+	maxPages := (e.maxCtx + 3) / 4
+	if maxPages < st.residentPages {
+		maxPages = st.residentPages
+	}
+	kvKSz := resPages * lay.kBytes
+	kvVSz := resPages * lay.vBytes
+	kvKScSz := resPages * lay.kScBytes
+	kvVScSz := resPages * lay.vScBytes
 
 	var errPLE error
 	if st.pleConvHistBuf, errPLE = allocDevOnly(uint64(9 * e.Cfg.HCD * 4)); errPLE != nil {
@@ -1810,19 +1888,23 @@ func (e *Engine) NewSession() (*SessionState, error) {
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if e.layers[l].isQSA {
 			var err error
-			if st.qsaKCache[l], err = allocDevOnly(kvDataSz); err != nil {
+			if st.qsaKCache[l], err = allocDevOnly(kvKSz); err != nil {
 				e.DestroySession(st)
 				return nil, err
 			}
-			if st.qsaVCache[l], err = allocDevOnly(kvDataSz); err != nil {
+			if st.qsaVCache[l], err = allocDevOnly(kvVSz); err != nil {
 				e.DestroySession(st)
 				return nil, err
 			}
-			if st.qsaKScale[l], err = allocDevOnly(kvScaleSz); err != nil {
+			if st.qsaKScale[l], err = allocDevOnly(kvKScSz); err != nil {
 				e.DestroySession(st)
 				return nil, err
 			}
-			if st.qsaVScale[l], err = allocDevOnly(kvScaleSz); err != nil {
+			if st.qsaVScale[l], err = allocDevOnly(kvVScSz); err != nil {
+				e.DestroySession(st)
+				return nil, err
+			}
+			if st.kvLayers[l], err = newKVLayerStore(e.vkCtx, maxPages, st.residentPages, e.kvQuant); err != nil {
 				e.DestroySession(st)
 				return nil, err
 			}
@@ -1847,6 +1929,9 @@ func (e *Engine) DestroySession(st *SessionState) {
 	if st == nil || e.vkCtx == nil {
 		return
 	}
+	_ = e.waitKVPrefetch()
+	e.kvPfStageLayer = -1
+	e.kvPfStageReadyP = 0
 	e.vkCtx.DestroyBuffer(st.pleConvHistBuf)
 	e.vkCtx.DestroyBuffer(st.plePendingBuf)
 	for l := 0; l < len(st.gdnStateBufs); l++ {
@@ -1856,6 +1941,10 @@ func (e *Engine) DestroySession(st *SessionState) {
 		e.vkCtx.DestroyBuffer(st.qsaVCache[l])
 		e.vkCtx.DestroyBuffer(st.qsaKScale[l])
 		e.vkCtx.DestroyBuffer(st.qsaVScale[l])
+		if l < len(st.kvLayers) && st.kvLayers[l] != nil {
+			st.kvLayers[l].Close(e.vkCtx)
+			st.kvLayers[l] = nil
+		}
 	}
 }
 
@@ -1872,6 +1961,9 @@ func (e *Engine) waitPendingCommit() error {
 // ResetSession zeroes all recurrent/conv/indexer state on GPU in ~0.18ms (reusing allocated pure DEVICE_LOCAL VRAM!).
 func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 	_ = e.waitPendingCommit()
+	_ = e.waitKVPrefetch()
+	e.kvPfStageLayer = -1
+	e.kvPfStageReadyP = 0
 	st.Pos = 0
 	st.Tokens = st.Tokens[:0]
 	st.ESPOn = espOn
@@ -1882,6 +1974,9 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 		if e.layers[l].isQSA {
 			st.idxKRaw[l] = st.idxKRaw[l][:0]
 			st.idxPooled[l] = st.idxPooled[l][:0]
+			if st.kvLayers[l] != nil {
+				st.kvLayers[l].Reset(e.vkCtx)
+			}
 		}
 	}
 	if e.vkCtx == nil || e.pipeZeroBuf == nil || e.cbA == nil {

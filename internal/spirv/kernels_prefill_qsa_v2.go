@@ -2,30 +2,40 @@ package spirv
 
 import "math"
 
-// QSAIdxPoolPushConst is the push constant block for QSAIdxPoolKShader and QSAIdxNormQShader (48 bytes).
+// QSAIdxPoolPushConst is the push constant block for QSAIdxPoolKShader and QSAIdxNormQShader (64 bytes).
 type QSAIdxPoolPushConst struct {
-	SrcAddr     uint64 // PoolK: RawK [T, 128] f32; NormQ: IdxQ [T, 4, 128] f32 (in-place!)
-	DstAddr     uint64 // PoolK: PooledK [totalB, 128] f32; NormQ: unused
-	NormWAddr   uint64 // [128] f32 (idxKNorm or idxQNorm)
-	BasePos     uint32 // PoolK: firstBlock*4; NormQ: basePos
-	FirstBlock  uint32 // PoolK: firstBlock index in PooledK; NormQ: unused
-	Count       uint32 // PoolK: newB (number of new 4-token blocks); NormQ: T
-	Eps         float32
-	NegTwoLnFB  float32 // -2.0 * ln(RoPEFreqBase) / RoPEDim
-	Pad0        uint32
+	SrcAddr         uint64 // PoolK: RawK [T, 128] f32; NormQ: IdxQ [T, 4, 128] f32 (in-place!)
+	DstAddr         uint64 // PoolK: PooledK [totalB, 128] f32; NormQ: unused
+	NormWAddr       uint64 // [128] f32 (idxKNorm or idxQNorm)
+	BasePos         uint32 // PoolK: firstBlock*4; NormQ: basePos
+	FirstBlock      uint32 // PoolK: firstBlock index in PooledK; NormQ: unused
+	Count           uint32 // PoolK: newB (number of new 4-token blocks); NormQ: T
+	Eps             float32
+	NegTwoLnFB      float32 // -2.0 * ln(RoPEFreqBase) / RoPEDim
+	Pad0            uint32
+	RoPEInvFreqAddr uint64  // optional BDA to [32] F32 YaRN inv_freq (0 = unscaled NegTwoLnFB)
+	RoPEMScale      float32 // optional YaRN mscale (0 = 1.0)
+	Pad1            uint32
 }
 
-// QSAIdxPoolKShader computes mean-pool(4) + RMSNorm + NeoX partial RoPE(64) on GPU for all new QSA Indexer K blocks!
+// QSAIdxPoolKShader computes mean-pool(4) + RMSNorm + NeoX partial RoPE(64) (+ optional YaRN) on GPU for all new QSA Indexer K blocks!
 // Replaces 380 ms of IndexerCPU Go loops with ~0.2 ms/layer GPU compute!
 // Grid = (newB, 1, 1), local_size_x = 128 (4 Wave32s, 1 dim/thread).
 func QSAIdxPoolKShader() []uint32 {
 	const localX = 128
-	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32, PCTypeF32, PCTypeU32}
-	pcOffs := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44}
+	pcTypes := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32, PCTypeF32, PCTypeU32,
+		PCTypeU64, PCTypeF32, PCTypeU32,
+	}
+	pcOffs := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 60}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	smemRed, ptrRed := kb.DeclareWorkgroupF32(4)
 	smemV, ptrSV := kb.DeclareWorkgroupF32(128)
 	kb.BeginMain(localX)
+
+	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
+	vFreq := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnF32, vFreq, StorageFunction)
 
 	bi := kb.WGIdX()
 	lid := kb.LocalIdx()
@@ -69,14 +79,26 @@ func QSAIdxPoolKShader() []uint32 {
 		kb.StoreSharedF32(smemV, ptrSV, lid, normed)
 		kb.WorkgroupBarrier()
 
-		// 3. Partial NeoX RoPE (ropeDim = 64 -> half = 32) at pos = basePos + bi*4!
+		// 3. Partial NeoX RoPE (ropeDim = 64 -> half = 32) (+ optional YaRN) at pos = basePos + bi*4!
+		invFreqAddr := kb.LoadPC(9, kb.TU64)
+		mscalePC := kb.LoadPC(10, kb.TF32)
+		cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
+		mscale := kb.Select(kb.TF32, kb.FGt(mscalePC, kb.CF0), mscalePC, kb.CF1)
 		dstBase := kb.IMul(kb.IAdd(firstBlk, bi), c128)
 		kb.If(kb.ULt(lid, c32), func() {
 			pos := kb.IAdd(basePos, kb.Shl(bi, kb.C2))
-			freq := kb.Exp(kb.FMul(kb.U32ToF32(lid), neg2LnFB))
+			kb.IfElse(kb.INeU64(invFreqAddr, cU64Zero), func() {
+				ifBuf := kb.U64ToBuf(kb.PtrBufF32, invFreqAddr)
+				kb.M.Op(OpStore, vFreq, kb.LoadF32(ifBuf, lid))
+			}, func() {
+				kb.M.Op(OpStore, vFreq, kb.Exp(kb.FMul(kb.U32ToF32(lid), neg2LnFB)))
+			})
+			freq := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TF32, freq, vFreq)
 			theta := kb.FMul(kb.U32ToF32(pos), freq)
-			cv := kb.Cos(theta)
-			sv := kb.Sin(theta)
+			cRaw, sRaw := emitCosSinHighPrec(kb, theta)
+			cv := kb.FMul(cRaw, mscale)
+			sv := kb.FMul(sRaw, mscale)
 			x0 := kb.LoadSharedF32(smemV, ptrSV, lid)
 			x1 := kb.LoadSharedF32(smemV, ptrSV, kb.IAdd(lid, c32))
 			kb.StoreF32(dstBuf, kb.IAdd(dstBase, lid), kb.FSub(kb.FMul(x0, cv), kb.FMul(x1, sv)))
@@ -95,10 +117,17 @@ func QSAIdxPoolKShader() []uint32 {
 // Grid = (1, T, 1) (or legacy (4, T, 1): handles both via wgX==0? No, callers dispatch (1, T, 1) for 4x fewer WGs!).
 func QSAIdxNormQShader() []uint32 {
 	const localX = 128
-	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32, PCTypeF32, PCTypeU32}
-	pcOffs := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44}
+	pcTypes := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32, PCTypeF32, PCTypeU32,
+		PCTypeU64, PCTypeF32, PCTypeU32,
+	}
+	pcOffs := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 60}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.BeginMain(localX)
+
+	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
+	vFreq := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnF32, vFreq, StorageFunction)
 
 	t := kb.WGIdY()
 	lid := kb.LocalIdx()
@@ -140,9 +169,22 @@ func QSAIdxNormQShader() []uint32 {
 		x3 := kb.FMul(kb.FMul(v3, invRMS), kb.LoadF32(normWBuf, d3))
 
 		pos := kb.IAdd(basePos, t)
-		theta := kb.FMul(kb.U32ToF32(pos), kb.Exp(kb.FMul(kb.U32ToF32(lane), neg2LnFB)))
-		cv := kb.Cos(theta)
-		sv := kb.Sin(theta)
+		invFreqAddr := kb.LoadPC(9, kb.TU64)
+		mscalePC := kb.LoadPC(10, kb.TF32)
+		cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
+		mscale := kb.Select(kb.TF32, kb.FGt(mscalePC, kb.CF0), mscalePC, kb.CF1)
+		kb.IfElse(kb.INeU64(invFreqAddr, cU64Zero), func() {
+			ifBuf := kb.U64ToBuf(kb.PtrBufF32, invFreqAddr)
+			kb.M.Op(OpStore, vFreq, kb.LoadF32(ifBuf, lane))
+		}, func() {
+			kb.M.Op(OpStore, vFreq, kb.Exp(kb.FMul(kb.U32ToF32(lane), neg2LnFB)))
+		})
+		freq := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TF32, freq, vFreq)
+		theta := kb.FMul(kb.U32ToF32(pos), freq)
+		cRaw, sRaw := emitCosSinHighPrec(kb, theta)
+		cv := kb.FMul(cRaw, mscale)
+		sv := kb.FMul(sRaw, mscale)
 
 		kb.StoreF32(qBuf, kb.IAdd(qBase, d0), kb.FSub(kb.FMul(x0, cv), kb.FMul(x1, sv)))
 		kb.StoreF32(qBuf, kb.IAdd(qBase, d1), kb.FAdd(kb.FMul(x0, sv), kb.FMul(x1, cv)))
@@ -158,10 +200,20 @@ func QSAIdxNormQShader() []uint32 {
 // Uses QSANormRoPEKVBatchPushConst.
 func PrefillQSANormRoPEKVShader() []uint32 {
 	const localX = 256
-	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76}
+	pcTypes := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeF32, PCTypeU32,
+	}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 88, 96, 104, 108}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.BeginMain(localX)
+
+	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
+	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
+	vVPage := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vVPage, StorageFunction)
+	vFreq := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnF32, vFreq, StorageFunction)
 
 	wg := kb.WGIdX()
 	tok := kb.WGIdY()
@@ -186,6 +238,22 @@ func PrefillQSANormRoPEKVShader() []uint32 {
 
 		pos := kb.IAdd(basePos, tok)
 		slot := kb.UMod(pos, resCells)
+		p2sAddr := kb.LoadPC(12, kb.TU64)
+		invFreqAddr := kb.LoadPC(13, kb.TU64)
+		mscalePC := kb.LoadPC(14, kb.TF32)
+		kvFlags := kb.LoadPC(15, kb.TU32)
+		cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
+		isPaged := kb.INe(kb.BitAnd(kvFlags, kb.C1), kb.C0)
+		mscale := kb.Select(kb.TF32, kb.FGt(mscalePC, kb.CF0), mscalePC, kb.CF1)
+
+		kb.M.Op(OpStore, vVPage, kb.Shr(slot, kb.C2))
+		kb.If(kb.INeU64(p2sAddr, cU64Zero), func() {
+			p2sBuf := kb.U64ToBuf(kb.PtrBufU32, p2sAddr)
+			kb.M.Op(OpStore, vVPage, kb.LoadU32(p2sBuf, kb.Shr(pos, kb.C2)))
+		})
+		vPage := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, vPage, vVPage)
+		subCell := kb.BitAnd(pos, kb.C3)
 
 		c24 := kb.M.ConstantU32(kb.TU32, 24)
 		c64 := kb.M.ConstantU32(kb.TU32, 64)
@@ -221,9 +289,18 @@ func PrefillQSANormRoPEKVShader() []uint32 {
 			}
 		}
 
-		theta := kb.FMul(kb.U32ToF32(pos), kb.Exp(kb.FMul(kb.U32ToF32(lane), cfLogFreqStep)))
-		cv := kb.Cos(theta)
-		sv := kb.Sin(theta)
+		kb.IfElse(kb.INeU64(invFreqAddr, cU64Zero), func() {
+			ifBuf := kb.U64ToBuf(kb.PtrBufF32, invFreqAddr)
+			kb.M.Op(OpStore, vFreq, kb.LoadF32(ifBuf, lane))
+		}, func() {
+			kb.M.Op(OpStore, vFreq, kb.Exp(kb.FMul(kb.U32ToF32(lane), cfLogFreqStep)))
+		})
+		freq := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TF32, freq, vFreq)
+		theta := kb.FMul(kb.U32ToF32(pos), freq)
+		cRaw, sRaw := emitCosSinHighPrec(kb, theta)
+		cv := kb.FMul(cRaw, mscale)
+		sv := kb.FMul(sRaw, mscale)
 
 		kb.IfElse(kb.ULt(h, c24), func() {
 			qBase := kb.IAdd(kb.IMul(tok, c12288), kb.IMul(h, c512))
@@ -249,7 +326,9 @@ func PrefillQSANormRoPEKVShader() []uint32 {
 		}, func() {
 			kvh := kb.ISub(h, c24)
 			kvBase := kb.IAdd(kb.IMul(tok, c512), kb.IMul(kvh, c256))
-			cellHead := kb.IAdd(kb.IMul(slot, kb.C2), kvh)
+			pagedCH := kb.BitOr(kb.Shl(kb.IAdd(kb.Shl(vPage, kb.C1), kvh), kb.C2), subCell)
+			flatCH := kb.IAdd(kb.IMul(slot, kb.C2), kvh)
+			cellHead := kb.Select(kb.TU32, isPaged, pagedCH, flatCH)
 			cacheU32Base := kb.IMul(cellHead, c64)
 
 			// K: RMSNorm + RoPE + S8 quant + coalesced 32-bit store
@@ -1643,8 +1722,10 @@ func QSAPrefillAttnV5Shader() []uint32 {
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32,
+		PCTypeU64, PCTypeU32, PCTypeU32,
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68, 72, 80, 84, 88, 96, 104, 112}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.M.Capability(CapCooperativeMatrixKHR)
 	kb.M.Capability(CapInt8)
@@ -1684,6 +1765,10 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	kb.M.Op(OpVariable, tPtrFnU32, vCV4Base, StorageFunction)
 	vJValid := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vJValid, StorageFunction)
+	vIsSys := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vIsSys, StorageFunction)
+	vVPageTmp := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vVPageTmp, StorageFunction)
 	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
 	var vAcc [2][8]uint32 // ONLY 16 VGPRs!
 	for g := 0; g < 2; g++ {
@@ -1705,10 +1790,10 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	subID := kb.Shr(lid, kb.C5) // 0..7
 
 	qFullBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
-	kCacheV4 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(1, kb.TU64))
-	vCacheV4 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(2, kb.TU64))
-	kScBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
-	vScBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(4, kb.TU64))
+	kCacheAddr := kb.LoadPC(1, kb.TU64)
+	vCacheAddr := kb.LoadPC(2, kb.TU64)
+	kScAddr := kb.LoadPC(3, kb.TU64)
+	vScAddr := kb.LoadPC(4, kb.TU64)
 	selBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(5, kb.TU64))
 	widthsBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(6, kb.TU64))
 	outAddr := kb.LoadPC(7, kb.TU64)
@@ -1716,6 +1801,32 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	outU32Buf := kb.U64ToBuf(kb.PtrBufU32, outAddr)
 	selStride := kb.LoadPC(8, kb.TU32)
 	outIsF16 := kb.INe(kb.LoadPC(9, kb.TU32), kb.C0)
+	p2sAddr := kb.LoadPC(10, kb.TU64)
+	kvFlags := kb.LoadPC(11, kb.TU32)
+	sysKAddr := kb.LoadPC(13, kb.TU64)
+	sysVAddr := kb.LoadPC(14, kb.TU64)
+	sysKScAddr := kb.LoadPC(15, kb.TU64)
+	sysVScAddr := kb.LoadPC(16, kb.TU64)
+	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
+	cInvalidSlot := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
+	hasP2S := kb.INeU64(p2sAddr, cU64Zero)
+	hasSys := kb.INeU64(sysKAddr, cU64Zero)
+	p2sBuf := kb.U64ToBuf(kb.PtrBufU32, p2sAddr)
+	isPaged := kb.INe(kb.BitAnd(kvFlags, kb.C1), kb.C0)
+	resolveCellHead := func(slot uint32) (uint32, uint32) {
+		logPage := kb.Shr(slot, kb.C2)
+		kb.M.Op(OpStore, vVPageTmp, logPage)
+		kb.If(hasP2S, func() {
+			kb.M.Op(OpStore, vVPageTmp, kb.LoadU32(p2sBuf, logPage))
+		})
+		vp := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, vp, vVPageTmp)
+		isSys := kb.LogAnd(hasSys, kb.IEq(vp, cInvalidSlot))
+		effPage := kb.Select(kb.TU32, isSys, logPage, vp)
+		pagedCH := kb.BitOr(kb.Shl(kb.IAdd(kb.Shl(effPage, kb.C1), kvh), kb.C2), kb.BitAnd(slot, kb.C3))
+		flatCH := kb.IAdd(kb.IMul(slot, kb.C2), kvh)
+		return kb.Select(kb.TU32, isPaged, pagedCH, flatCH), isSys
+	}
 
 	c12 := kb.M.ConstantU32(kb.TU32, 12)
 	c15 := kb.M.ConstantU32(kb.TU32, 15)
@@ -1830,16 +1941,20 @@ func QSAPrefillAttnV5Shader() []uint32 {
 		jValid0 := kb.ULt(tokJ, width)
 		siSafe0 := kb.Select(kb.TU32, jValid0, tokJ, kb.C0)
 		slot0 := kb.LoadU32(selBuf, kb.IAdd(selBase, siSafe0))
-		ch0 := kb.IAdd(kb.IMul(slot0, kb.C2), kvh)
+		ch0, isSys0 := resolveCellHead(slot0)
+		kCacheV40 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.Select(kb.TU64, isSys0, sysKAddr, kCacheAddr))
+		kScBuf0 := kb.U64ToBuf(kb.PtrBufF32, kb.Select(kb.TU64, isSys0, sysKScAddr, kScAddr))
+		vScBuf0 := kb.U64ToBuf(kb.PtrBufF32, kb.Select(kb.TU64, isSys0, sysVScAddr, vScAddr))
 		kb.If(isTokLeader, func() {
-			kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c96, tokJ), kb.Select(kb.TF32, jValid0, kb.LoadF32(kScBuf, ch0), kb.CF0))
-			kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c160, tokJ), kb.Select(kb.TF32, jValid0, kb.LoadF32(vScBuf, ch0), kb.CF0))
+			kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c96, tokJ), kb.Select(kb.TF32, jValid0, kb.LoadF32(kScBuf0, ch0), kb.CF0))
+			kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c160, tokJ), kb.Select(kb.TF32, jValid0, kb.LoadF32(vScBuf0, ch0), kb.CF0))
 		})
 		cV40 := kb.IAdd(kb.Shl(ch0, kb.C4), colPart)
 		kb.M.Op(OpStore, vCV4Base, cV40)
 		kb.M.Op(OpStore, vJValid, kb.Select(kb.TU32, jValid0, kb.C1, kb.C0))
+		kb.M.Op(OpStore, vIsSys, kb.Select(kb.TU32, isSys0, kb.C1, kb.C0))
 		for v4i := uint32(0); v4i < 4; v4i++ {
-			kv4 := kb.LoadVec4U32(kCacheV4, kb.IAdd(cV40, kb.M.ConstantU32(kb.TU32, v4i*4)))
+			kv4 := kb.LoadVec4U32(kCacheV40, kb.IAdd(cV40, kb.M.ConstantU32(kb.TU32, v4i*4)))
 			for wi := uint32(0); wi < 4; wi++ {
 				kw := kb.Extract(kb.TU32, kv4, wi)
 				kb.StoreSharedU32(smemKV, ptrSKV, kb.IAdd(smKVBase, kb.M.ConstantU32(kb.TU32, v4i*16+wi)), kb.Select(kb.TU32, jValid0, kw, kb.C0))
@@ -1854,11 +1969,14 @@ func QSAPrefillAttnV5Shader() []uint32 {
 		jvU32 := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, jvU32, vJValid)
 		jValid := kb.INe(jvU32, kb.C0)
+		isSysU32 := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, isSysU32, vIsSys)
+		vCacheV4Cur := kb.U64ToBuf(kb.PtrBufVec4U32, kb.Select(kb.TU64, kb.INe(isSysU32, kb.C0), sysVAddr, vCacheAddr))
 
 		// 1. Overlap 4x coalesced V prefetch from L3 WITH 8 Q.K WMMAs (1-term S8 Q: 2x fewer WMMAs, -40 VGPRs!)
 		var vPref [4]uint32
 		for v4i := uint32(0); v4i < 4; v4i++ {
-			vPref[v4i] = kb.LoadVec4U32(vCacheV4, kb.IAdd(cV4Base, kb.M.ConstantU32(kb.TU32, v4i*4)))
+			vPref[v4i] = kb.LoadVec4U32(vCacheV4Cur, kb.IAdd(cV4Base, kb.M.ConstantU32(kb.TU32, v4i*4)))
 		}
 		accHi := cNullCS32
 		for ks := uint32(0); ks < 8; ks++ {
@@ -1955,14 +2073,17 @@ func QSAPrefillAttnV5Shader() []uint32 {
 		kb.WorkgroupBarrier() // Barrier #2
 
 		// 3. Overlap NEXT b0+64 K prefetch (slotN ALREADY loaded during Softmax -> ZERO pointer-chase stall!) WITH P.V WMMAs!
-		chN := kb.IAdd(kb.IMul(slotN, kb.C2), kvh)
+		chN, isSysN := resolveCellHead(slotN)
+		kCacheV4N := kb.U64ToBuf(kb.PtrBufVec4U32, kb.Select(kb.TU64, isSysN, sysKAddr, kCacheAddr))
+		kScBufN := kb.U64ToBuf(kb.PtrBufF32, kb.Select(kb.TU64, isSysN, sysKScAddr, kScAddr))
+		vScBufN := kb.U64ToBuf(kb.PtrBufF32, kb.Select(kb.TU64, isSysN, sysVScAddr, vScAddr))
 		cV4N := kb.IAdd(kb.Shl(chN, kb.C4), colPart)
 		var kScN, vScN uint32
-		kScN = kb.Select(kb.TF32, kb.LogAnd(isTokLeader, jValidN), kb.LoadF32(kScBuf, kb.Select(kb.TU32, isTokLeader, chN, kb.C0)), kb.CF0)
-		vScN = kb.Select(kb.TF32, kb.LogAnd(isTokLeader, jValidN), kb.LoadF32(vScBuf, kb.Select(kb.TU32, isTokLeader, chN, kb.C0)), kb.CF0)
+		kScN = kb.Select(kb.TF32, kb.LogAnd(isTokLeader, jValidN), kb.LoadF32(kScBufN, kb.Select(kb.TU32, isTokLeader, chN, kb.C0)), kb.CF0)
+		vScN = kb.Select(kb.TF32, kb.LogAnd(isTokLeader, jValidN), kb.LoadF32(vScBufN, kb.Select(kb.TU32, isTokLeader, chN, kb.C0)), kb.CF0)
 		var kPref [4]uint32
 		for v4i := uint32(0); v4i < 4; v4i++ {
-			kPref[v4i] = kb.LoadVec4U32(kCacheV4, kb.IAdd(cV4N, kb.M.ConstantU32(kb.TU32, v4i*4)))
+			kPref[v4i] = kb.LoadVec4U32(kCacheV4N, kb.IAdd(cV4N, kb.M.ConstantU32(kb.TU32, v4i*4)))
 		}
 
 		// P.V: 8 waves x 2 tiles (32 dims/wave!) with hoisted al/pvSc0/pvSc1 (overlapped with NEXT K L3 loads!)
@@ -2031,6 +2152,7 @@ func QSAPrefillAttnV5Shader() []uint32 {
 			}
 			kb.M.Op(OpStore, vCV4Base, cV4N)
 			kb.M.Op(OpStore, vJValid, kb.Select(kb.TU32, jValidN, kb.C1, kb.C0))
+			kb.M.Op(OpStore, vIsSys, kb.Select(kb.TU32, isSysN, kb.C1, kb.C0))
 			kb.WorkgroupBarrier() // Barrier #4 (next K ready!)
 		})
 	})
@@ -2329,9 +2451,11 @@ func QSATopKSelectV2Shader() []uint32 {
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+		PCTypeU64, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
 	smemHist, ptrHist := kb.DeclareWorkgroupU32(2048)    // 8 KB LDS
 	smemChosen, ptrChosen := kb.DeclareWorkgroupU32(512) // 2 KB LDS
 	smemCtrl, ptrCtrl := kb.DeclareWorkgroupU32(16)      // [0]=threshBkt, [1]=strictCount, [2]=gtCursor, [3]=eqLimit, [4]=eqCursor, [8..15]=8 wave sums
@@ -2352,6 +2476,26 @@ func QSATopKSelectV2Shader() []uint32 {
 	resCells := kb.LoadPC(9, kb.TU32)
 	selStride := kb.LoadPC(10, kb.TU32)
 	topKB := kb.LoadPC(11, kb.TU32) // 512
+	usedBitsAddr := kb.LoadPC(12, kb.TU64)
+	chosenBlocksAddr := kb.LoadPC(13, kb.TU64)
+	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
+	hasUsedBits := kb.INeU64(usedBitsAddr, cU64Zero)
+	hasChosenBlocks := kb.INeU64(chosenBlocksAddr, cU64Zero)
+	usedBitsBuf := kb.U64ToBuf(kb.PtrBufU32, usedBitsAddr)
+	chosenBlocksBuf := kb.U64ToBuf(kb.PtrBufU32, chosenBlocksAddr)
+	useRawLogical := kb.IEq(resCells, kb.C0)
+	resSafe := kb.Select(kb.TU32, useRawLogical, kb.C1, resCells)
+	mapCell := func(p uint32) uint32 {
+		return kb.Select(kb.TU32, useRawLogical, p, kb.UMod(p, resSafe))
+	}
+	c31 := kb.M.ConstantU32(kb.TU32, 31)
+	markPageUsed := func(pg uint32) {
+		kb.If(hasUsedBits, func() {
+			wordIdx := kb.Shr(pg, kb.C5)
+			bitMask := kb.Shl(kb.C1, kb.BitAnd(pg, c31))
+			kb.AtomicOrGlobalU32(usedBitsBuf, wordIdx, bitMask)
+		})
+	}
 
 	kb.If(kb.ULt(t, T), func() {
 		scV4Buf := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(2, kb.TU64))
@@ -2372,7 +2516,11 @@ func QSATopKSelectV2Shader() []uint32 {
 		isShort := kb.ULt(nKV, kb.IAdd(c2051, kb.C1))
 		kb.If(isShort, func() {
 			kb.ForU32(lid, nKV, c256, func(p uint32) {
-				kb.StoreU32(selBuf, kb.IAdd(selBase, p), kb.UMod(p, resCells))
+				kb.StoreU32(selBuf, kb.IAdd(selBase, p), mapCell(p))
+			})
+			nPagesShort := kb.Shr(kb.IAdd(nKV, kb.C3), kb.C2)
+			kb.ForU32(lid, nPagesShort, c256, func(pg uint32) {
+				markPageUsed(pg)
 			})
 			kb.If(kb.IEq(lid, kb.C0), func() {
 				kb.StoreU32(widthsBuf, t, nKV)
@@ -2584,20 +2732,28 @@ func QSATopKSelectV2Shader() []uint32 {
 			}
 
 			// Expand 512 sorted blocks -> 2048 KV cell indices + trailing unpooled 0..3 tokens!
+			chosenBase := kb.IMul(t, c512)
 			kb.ForU32(lid, c512, c256, func(i uint32) {
 				b := kb.LoadSharedU32(smemChosen, ptrChosen, i)
+				markPageUsed(b)
+				kb.If(hasChosenBlocks, func() {
+					kb.StoreU32(chosenBlocksBuf, kb.IAdd(chosenBase, i), b)
+				})
 				baseP := kb.Shl(b, kb.C2)
 				outBase := kb.IAdd(selBase, kb.Shl(i, kb.C2))
 				for j := uint32(0); j < 4; j++ {
 					cj := kb.M.ConstantU32(kb.TU32, j)
-					kb.StoreU32(selBuf, kb.IAdd(outBase, cj), kb.UMod(kb.IAdd(baseP, cj), resCells))
+					kb.StoreU32(selBuf, kb.IAdd(outBase, cj), mapCell(kb.IAdd(baseP, cj)))
 				}
 			})
 			kb.If(kb.IEq(lid, kb.C0), func() {
 				pooledEnd := kb.Shl(nValid, kb.C2)
 				rem := kb.ISub(nKV, pooledEnd)
+				kb.If(kb.UGt(rem, kb.C0), func() {
+					markPageUsed(nValid)
+				})
 				kb.ForU32(kb.C0, rem, kb.C1, func(r uint32) {
-					kb.StoreU32(selBuf, kb.IAdd(selBase, kb.IAdd(c2048, r)), kb.UMod(kb.IAdd(pooledEnd, r), resCells))
+					kb.StoreU32(selBuf, kb.IAdd(selBase, kb.IAdd(c2048, r)), mapCell(kb.IAdd(pooledEnd, r)))
 				})
 				kb.StoreU32(widthsBuf, t, kb.IAdd(c2048, rem))
 			})

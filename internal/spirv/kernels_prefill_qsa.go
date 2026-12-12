@@ -6,18 +6,20 @@ const OpConvertFToU uint16 = 109
 
 // QSAScorerPushConst is the push constant block for QSABlockScorerShader and QSATopKSelectShader.
 type QSAScorerPushConst struct {
-	IdxQAddr      uint64 // [T, 4, 128] f32 (normed + RoPE'd)
-	PooledKAddr   uint64 // [NBlocks, 128] f32 (normed + RoPE'd)
-	ScoresAddr    uint64 // [T, NBlocks] f32
-	GroupMaxAddr  uint64 // [T, ceil(NBlocks/8)] f32 (8-block max for Top-K pruning!)
-	SelAddr       uint64 // [T, SelStride] u32
-	WidthsAddr    uint64 // [T] u32
-	BasePos       uint32
-	T             uint32
-	NBlocks       uint32
-	ResidentCells uint32
-	SelStride     uint32
-	TopKBlocks    uint32 // 512 (= 2048 tokens / 4)
+	IdxQAddr         uint64 // [T, 4, 128] f32 (normed + RoPE'd)
+	PooledKAddr      uint64 // [NBlocks, 128] f32 (normed + RoPE'd)
+	ScoresAddr       uint64 // [T, NBlocks] f32 (or packed FP16 in V2)
+	GroupMaxAddr     uint64 // [T, ceil(NBlocks/8)] f32 (8-block max for Top-K pruning!)
+	SelAddr          uint64 // [T, SelStride] u32
+	WidthsAddr       uint64 // [T] u32
+	BasePos          uint32
+	T                uint32
+	NBlocks          uint32
+	ResidentCells    uint32 // 0 = output raw logical cell IDs (SysRAM KV Streaming); >0 = modulo ResidentCells
+	SelStride        uint32
+	TopKBlocks       uint32 // 512 (= 2048 tokens / 4)
+	UsedBitsAddr     uint64 // optional BDA to [ceil(totalPages/32)] u32 atomic bitset of selected logical pages
+	ChosenBlocksAddr uint64 // optional BDA to [T, 512] u32 selected logical block IDs (for greedy sub-batch fallback)
 }
 
 // QSABlockScorerShader computes causal Block Indexer scores S[t, b] = sum_{h=0..3} max(0, IdxQ[t,h] . PooledK[b])

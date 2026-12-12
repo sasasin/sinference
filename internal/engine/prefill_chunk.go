@@ -719,7 +719,14 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 	if err != nil {
 		return nil, err
 	}
-	spans := prefill.PlanChunks(len(tokens), ps.ws.MaxTokens())
+	maxChunk := ps.ws.MaxTokens()
+	if st.residentCells >= 512 && maxChunk > st.residentCells-4 {
+		maxChunk = ((st.residentCells - 4) / 4) * 4
+		if maxChunk < 256 {
+			maxChunk = 256
+		}
+	}
+	spans := prefill.PlanChunks(len(tokens), maxChunk)
 	var lastLogits []float32
 	for ci, sp := range spans {
 		isLast := (ci == len(spans)-1)
@@ -730,6 +737,9 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 		if isLast {
 			lastLogits = lg
 		}
+	}
+	if err := e.waitKVPrefetch(); err != nil {
+		return nil, err
 	}
 	return lastLogits, nil
 }
@@ -1115,6 +1125,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 
 		// --- Mixer (GDN or QSA) + HC_FFN + Router + Shared Expert ---
 		if !gl.isQSA {
+			// Queue 2 Async KV Prefix Prefetch: overlap next QSA layer's prefix KV staging with these 3 GDN layers (Spec §5.3 #3)!
+			if l%cfg.FullAttnIntv == 0 {
+				e.prefetchNextQSALayerAsync(st, l+cfg.FullAttnIntv-1, basePos, T)
+			}
 			if prof != nil {
 				t0 = time.Now()
 			}
@@ -1338,19 +1352,66 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			e.cmdPrefillDenseS8(e.cbA, ps, gl.attnK, ws.X.BDA, x256S8BDA, x256ScBDA, kCurBDA, T, 0, 256)
 			e.cmdPrefillDenseS8(e.cbA, ps, gl.attnV, ws.X.BDA, x256S8BDA, x256ScBDA, vCurBDA, T, 0, 256)
 
-			// PrefillQSANormRoPEKV: Zero-LDS, zero-barrier 8-heads/WG Q/K RMSNorm + partial RoPE + coalesced S8 KV write!
+			// Ensure VRAM slots for newly written KV pages [pStart..pEnd] (preserving partial head page from SysRAM if basePos%4!=0!)
+			ks := st.kvLayers[l]
+			pStart, pEnd, errKVW := e.ensureKVWritePages(st, l, basePos, T)
+			if errKVW != nil {
+				return nil, errKVW
+			}
+			nWriteP := pEnd - pStart + 1
+			if err := e.ensureKVIndexMaps(nWriteP); err != nil {
+				return nil, err
+			}
+			for pi := 0; pi < nWriteP; pi++ {
+				e.hKVSlotMap[pi] = uint32(ks.pageToSlot[pStart+pi])
+			}
+			// Fast path (totalPos <= residentCells): verify prefix pages [0..pStart-1] are mapped (100% hit -> 0.00 ms!)
+			if (basePos + T) <= st.residentCells {
+				var prefMiss []int32
+				for p := 0; p < pStart; p++ {
+					if ks.pageToSlot[p] < 0 {
+						prefMiss = append(prefMiss, int32(p))
+					}
+				}
+				if len(prefMiss) > 0 {
+					var mSlots []uint32
+					for _, lp := range prefMiss {
+						vs, _ := ks.PinOrAlloc(lp)
+						mSlots = append(mSlots, uint32(vs))
+					}
+					if err := e.stageMissPagesToVRAM(st, l, prefMiss, mSlots, false); err != nil {
+						return nil, err
+					}
+				}
+			}
+
+			// PrefillQSANormRoPEKV: Zero-LDS, zero-barrier 8-heads/WG Q/K RMSNorm + YaRN RoPE + Paged KV write!
 			pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
 				QFullAddr: ws.Buf12K.BDA, KInAddr: kCurBDA, VInAddr: vCurBDA,
 				QNormWAddr: gl.attnQNorm, KNormWAddr: gl.attnKNorm,
 				KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
 				KScaleAddr: st.qsaKScale[l].BDA, VScaleAddr: st.qsaVScale[l].BDA,
 				BasePos: uint32(basePos), ResidentCells: uint32(st.residentCells),
+				PageToSlotAddr:  ks.pageToSlotBuf.BDA,
+				RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+				RoPEMScale:      e.ropeMScale,
+				KVFlags:         e.kvFlags,
 			}
-			e.vkCtx.CmdBindDispatch(e.cbA, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
+			if e.kvQuant == KVQuantINT8 {
+				e.vkCtx.CmdBindDispatch(e.cbA, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
+			} else {
+				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSANormQuant, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
+			}
 			e.vkCtx.CmdBarrierCompute(e.cbA)
+			// Direct Zero-Copy GPU Write-Through: gather newly written KV pages straight into SysRAM GTT backing store!
+			pcGath := e.kvDirectTransferPC(st, l, e.kvSlotMapBuf.BDA, 0, pStart, nWriteP)
+			e.vkCtx.CmdBindDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), uint32(nWriteP), 1, 1)
+			if pStart+nWriteP > ks.touchedPages {
+				ks.touchedPages = pStart + nWriteP
+			}
 
 			if gpuIdxAligned {
-				// Phase 10.2 ZERO-SYNC Fused GPU QSA Path: Indexer PoolK/NormQ + CoopMatrix Scorer + TopK + QSA Attn + AttnOut + FFNPrep in ONE CB!
+				// Phase 10.2 / 14 GPU QSA Path: Indexer PoolK/NormQ (YaRN) + CoopMatrix Scorer + TopK + Dual-Tier VRAM/GTT Attn in ONE ZERO-SYNC CB!
 				neg2LnFB := float32(-2.0 * math.Log(float64(cfg.RoPEFreqBase)) / float64(cfg.RoPEDim))
 				if e.GPUProf != nil {
 					e.GPUProf.SetScope("Prefill/QSA_Score", l)
@@ -1364,6 +1425,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						SrcAddr: idxKBDA, DstAddr: ws.QSAPooledKDev.BDA, NormWAddr: gl.idxKNormGPU,
 						BasePos: uint32(firstB * cfg.CompressRatio), FirstBlock: uint32(firstB), Count: uint32(newB),
 						Eps: float32(cfg.RMSNormEps), NegTwoLnFB: neg2LnFB,
+						RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
 					}
 					e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAIdxPoolK, unsafe.Pointer(&pcPK), uint32(unsafe.Sizeof(pcPK)), uint32(newB), 1, 1)
 				}
@@ -1383,6 +1445,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						SrcAddr: idxQBDA, NormWAddr: gl.idxQNormGPU,
 						BasePos: uint32(basePos), Count: uint32(T),
 						Eps: float32(cfg.RMSNormEps), NegTwoLnFB: neg2LnFB,
+						RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
 					}
 					e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAIdxNormQ, unsafe.Pointer(&pcNQ), uint32(unsafe.Sizeof(pcNQ)), 1, uint32(T), 1)
 					e.vkCtx.CmdBarrierCompute(e.cbA)
@@ -1408,7 +1471,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							BasePos:       uint32(basePos + tOff),
 							T:             uint32(bt),
 							NBlocks:       uint32(totalB),
-							ResidentCells: uint32(st.residentCells),
+							ResidentCells: 0, // raw logical cell IDs -> resolved via ks.pageToSlotBuf (VRAM hit / SysRAM GTT miss)!
 							SelStride:     prefill.QSASelStride,
 							TopKBlocks:    uint32(cfg.IdxTopK / cfg.CompressRatio),
 						}
@@ -1428,12 +1491,14 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					pcSel := spirv.QSAScorerPushConst{
 						SelAddr: selBDA, WidthsAddr: widthsBDA,
 						BasePos: uint32(basePos), T: uint32(T),
-						ResidentCells: uint32(st.residentCells), SelStride: prefill.QSASelStride,
+						ResidentCells: 0, SelStride: prefill.QSASelStride,
 						TopKBlocks: uint32(cfg.IdxTopK / cfg.CompressRatio),
 					}
 					e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSel), uint32(unsafe.Sizeof(pcSel)), uint32(T), 1, 1)
 					e.vkCtx.CmdBarrierCompute(e.cbA)
 				}
+
+				// ZERO-SYNC 1-CB Fused QSA Attn (VRAM hit + seamless SysRAM GTT cold miss) + AttnOut + FFNPrep!
 				if e.GPUProf != nil {
 					e.GPUProf.SetScope("Prefill/QSA_Attn", l)
 				}
@@ -1474,6 +1539,11 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					}
 					if bPos == 0 && tokLen > 0 {
 						rmsNormCPU(st.idxDead[layerIdx], ws.HHostIdxK[:kd], normW, cfg.RMSNormEps)
+						if e.ropeMScale != 1.0 {
+							for d := 0; d < cfg.RoPEDim; d++ {
+								st.idxDead[layerIdx][d] *= e.ropeMScale
+							}
+						}
 					}
 					if nB > 0 {
 						poolSlab := make([]float32, nB*kd)
@@ -1512,7 +1582,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					pcSel := spirv.QSAScorerPushConst{
 						SelAddr: selBDA, WidthsAddr: widthsBDA,
 						BasePos: uint32(basePos), T: uint32(T),
-						ResidentCells: uint32(st.residentCells), SelStride: prefill.QSASelStride,
+						ResidentCells: 0, SelStride: prefill.QSASelStride,
 						TopKBlocks: uint32(cfg.IdxTopK / cfg.CompressRatio),
 					}
 					e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSel), uint32(unsafe.Sizeof(pcSel)), uint32(T), 1, 1)
@@ -1583,7 +1653,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							BasePos:       uint32(basePos + tOff),
 							T:             uint32(bt),
 							NBlocks:       uint32(nBlocks),
-							ResidentCells: uint32(st.residentCells),
+							ResidentCells: 0,
 							SelStride:     prefill.QSASelStride,
 							TopKBlocks:    uint32(cfg.IdxTopK / cfg.CompressRatio),
 						}
@@ -1741,21 +1811,44 @@ func (e *Engine) recordPrefillQSAPart2(cb *vk.CommandBuffer, ps *prefillState, s
 	e.recordPrefillFFNPrepShExp(cb, ps, gl, T)
 }
 
-func (e *Engine) recordPrefillQSAPart2Router(cb *vk.CommandBuffer, ps *prefillState, st *SessionState, l int, gl *gpuLayer, T int, selBDA, widthsBDA uint64, useQ16FFN bool) {
+func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState, st *SessionState, l int, tOff, subT int, selBDA, widthsBDA uint64) {
 	cfg := &e.Cfg
 	ws := ps.ws
-
-	// 12:1 GQA INT8/UINT8 CoopMatrix QSA Attention (Buf12K QFull -> FP16 Buf6K QSAOut -> 2x less DRAM!)
-	pcAttn := spirv.QSAAttentionBatchPushConst{
-		QFullAddr: ws.Buf12K.BDA,
-		KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
-		KScaleAddr: st.qsaKScale[l].BDA, VScaleAddr: st.qsaVScale[l].BDA,
-		SelAddr: selBDA, WidthsAddr: widthsBDA, OutAddr: ws.Buf6K.BDA,
-		SelStride: prefill.QSASelStride, Pad: 1, // Pad=1: write packed FP16 directly!
+	ks := st.kvLayers[l]
+	sysK, sysV, sysKSc, sysVSc := ks.sysBDAs()
+	// If Queue 2 async prefix stage populated the shared single-layer GDDR6 buffer for layer l,
+	// point the evicted-page fallback directly to 640 GB/s GDDR6 instead of PCIe SysRAM GTT!
+	if e.kvPfStageLayer == l && e.kvPfStageReadyP > 0 && e.kvPfStageK != nil {
+		sysK, sysV, sysKSc, sysVSc = e.kvPfStageK.BDA, e.kvPfStageV.BDA, e.kvPfStageKSc.BDA, e.kvPfStageVSc.BDA
 	}
-	e.vkCtx.CmdBindDispatch(cb, ps.pQSAAttn, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHeadKV), uint32(T), 1)
+	pcAttn := spirv.QSAAttentionBatchPushConst{
+		QFullAddr:      ws.Buf12K.BDA + uint64(tOff)*uint64(cfg.NHead*2*cfg.HeadDim)*4,
+		KCacheAddr:     st.qsaKCache[l].BDA,
+		VCacheAddr:     st.qsaVCache[l].BDA,
+		KScaleAddr:     st.qsaKScale[l].BDA,
+		VScaleAddr:     st.qsaVScale[l].BDA,
+		SelAddr:        selBDA + uint64(tOff)*prefill.QSASelStride*4,
+		WidthsAddr:     widthsBDA + uint64(tOff)*4,
+		OutAddr:        ws.Buf6K.BDA + uint64(tOff)*uint64(cfg.NHead*cfg.HeadDim)*2, // Pad=1 packed FP16!
+		SelStride:      prefill.QSASelStride,
+		Pad:            1, // Pad=1: write packed FP16 directly!
+		PageToSlotAddr: ks.pageToSlotBuf.BDA,
+		KVFlags:        e.kvFlags,
+		SysKCacheAddr:  sysK,
+		SysVCacheAddr:  sysV,
+		SysKScaleAddr:  sysKSc,
+		SysVScaleAddr:  sysVSc,
+	}
+	if e.kvQuant == KVQuantINT8 {
+		e.vkCtx.CmdBindDispatch(cb, ps.pQSAAttn, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHeadKV), uint32(subT), 1)
+	} else {
+		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnQuant, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(subT), 1)
+	}
 	e.vkCtx.CmdBarrierCompute(cb)
+}
 
+func (e *Engine) recordPrefillQSAPostAttn(cb *vk.CommandBuffer, ps *prefillState, gl *gpuLayer, T int, useQ16FFN bool) {
+	ws := ps.ws
 	// attnOutput: quantize FP16 QSAOut -> per-256 S8 in dead ws.Buf10K -> 396-TOPS S8 GEMM!
 	if gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K {
 		outS8BDA := ws.Buf10K.BDA
@@ -1769,6 +1862,11 @@ func (e *Engine) recordPrefillQSAPart2Router(cb *vk.CommandBuffer, ps *prefillSt
 
 	// HC_FFN + RouterTop10!
 	e.recordPrefillFFNPrepRouter(cb, ps, gl, T, useQ16FFN)
+}
+
+func (e *Engine) recordPrefillQSAPart2Router(cb *vk.CommandBuffer, ps *prefillState, st *SessionState, l int, gl *gpuLayer, T int, selBDA, widthsBDA uint64, useQ16FFN bool) {
+	e.recordPrefillQSAAttnOnly(cb, ps, st, l, 0, T, selBDA, widthsBDA)
+	e.recordPrefillQSAPostAttn(cb, ps, gl, T, useQ16FFN)
 }
 
 func (e *Engine) recordPrefillFFNPrepRouter(cb *vk.CommandBuffer, ps *prefillState, gl *gpuLayer, T int, useQ16 bool) {
@@ -1848,6 +1946,11 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 	}
 	if basePos == 0 && T > 0 {
 		rmsNormCPU(st.idxDead[l], rawSlab[:kd], gl.idxKNorm, cfg.RMSNormEps)
+		if e.ropeMScale != 1.0 {
+			for d := 0; d < cfg.RoPEDim; d++ {
+				st.idxDead[l][d] *= e.ropeMScale
+			}
+		}
 	}
 	firstB := len(st.idxPooled[l])
 	totalB := (basePos + T) / cfg.CompressRatio
@@ -1891,7 +1994,7 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 					}
 					dst := st.idxPooled[l][b]
 					rmsNormCPU(dst, meanK[:kd], gl.idxKNorm, cfg.RMSNormEps)
-					applyPartialRoPECPU(dst, b*cfg.CompressRatio, cfg.RoPEDim, cfg.RoPEFreqBase)
+					applyPartialRoPEYaRNCPU(dst, b*cfg.CompressRatio, cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
 				}
 			}(s, en)
 		}
@@ -1923,7 +2026,7 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 				for ih := 0; ih < cfg.IdxHeads; ih++ {
 					iq := ws.HHostIdxQ[qBase+ih*cfg.IdxKeyDim : qBase+(ih+1)*cfg.IdxKeyDim]
 					rmsNormCPU(iq, iq, gl.idxQNorm, cfg.RMSNormEps)
-					applyPartialRoPECPU(iq, pos, cfg.RoPEDim, cfg.RoPEFreqBase)
+					applyPartialRoPEYaRNCPU(iq, pos, cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
 				}
 			}
 		}(s, en)
