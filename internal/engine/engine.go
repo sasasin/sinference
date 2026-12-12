@@ -232,11 +232,13 @@ type Engine struct {
 	pipeCopyVec4     *vk.ComputePipeline
 	pipeMTPFuseR     *vk.ComputePipeline
 
-	// Phase 4 adaptive VRAM cache + speculative drafter + Phase 5 CoopMatrix Prefill state
+	// Phase 4 adaptive VRAM cache + speculative drafter + Phase 5 CoopMatrix Prefill + Phase 7 Resident Megakernel
 	adapt              *AdaptiveCache
 	mtp                *MTPDrafter
 	pf                 *prefillState
+	mega               *megaState
 	disableSpeculative bool
+	disableMegakernel  bool
 	ProfileDecode      *DecodeProfile
 	ProfilePrefill     *PrefillProfile
 	shard2ExpRaw       []struct {
@@ -568,6 +570,11 @@ func Load(opts Options) (*Engine, error) {
 		return nil, fmt.Errorf("prerecord GDN command buffers: %w", err)
 	}
 
+	if err := e.initMegakernel(sess, uploader); err != nil {
+		e.Close()
+		return nil, fmt.Errorf("init Phase 7 megakernel: %w", err)
+	}
+
 	if e.adapt, err = NewAdaptiveCache(vkCtx, cfg.BlockCount*cfg.ExpertCount, opts.Adapt); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("adaptive cache: %w", err)
@@ -608,6 +615,7 @@ func (e *Engine) Close() {
 	}
 	e.spillSegs = nil
 	if e.vkCtx != nil {
+		e.closeMegakernel()
 		e.closeElasticBounce()
 		e.closePrefill()
 		for _, s := range e.vramSegs {

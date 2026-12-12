@@ -487,6 +487,7 @@ func (e *Engine) ShrinkVRAMSegments(count int, sysRAMKeepMiB uint64) (shrunkSegs
 		ssdDropped += sd
 	}
 	e.refreshTierMetricsLocked()
+	e.syncAllExpertTable()
 	return shrunkSegs, spilledExperts, ssdDropped, nil
 }
 
@@ -864,6 +865,7 @@ func (e *Engine) GrowVRAMOneSegment() (restored int, compactedSegs int, reclaime
 	reclaimedBytes = reclaimedEmpty + reclaimedComp
 
 	vramCnt, _, _, _, _ := e.refreshTierMetricsLocked()
+	e.syncAllExpertTable()
 	// Re-arm Prefill own_region capacity ONLY after Tier 1 VRAM Expert Cache has fully recovered (Spec 7.2)
 	if len(e.vramSegs) >= e.vramMaxSegs || vramCnt >= e.Cfg.BlockCount*e.Cfg.ExpertCount {
 		e.ownRegionShed = false
