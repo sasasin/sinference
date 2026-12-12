@@ -29,8 +29,9 @@ type Options struct {
 	KeepVRAMMiB     uint64 // VRAM headroom reserved for desktop/OS (default 2048 MiB)
 	MaxVRAMSegments int    // if > 0, caps Tier 1 VRAM 512 MiB expert segments (useful for fixed-slot Gate A/B testing)
 	CopyRAMExperts  bool   // if true, copies complement experts into 512 MiB off-heap mmap segments; if false, uses Shard 2 mmap zero-copy
-	KVResidentCells int    // VRAM resident KV cells per QSA layer (default 32768)
-	CPUWorkers      int    // physical-core AVX2 workers (0 = auto 11 on 3900XT)
+	KVResidentCells int           // VRAM resident KV cells per QSA layer (default 32768)
+	CPUWorkers      int           // physical-core AVX2 workers (0 = auto 11 on 3900XT)
+	VisionGate      <-chan struct{} // optional gate waited on right before sizing Tier 1 VRAM expert segments
 }
 
 type gpuTensor struct {
@@ -104,6 +105,8 @@ type Metrics struct {
 	VRAMExpertSegs      int
 	RAMExpertSegs       int
 	LoadDurationSec     float64
+	VisionGateWaitSec   float64
+	Phase2RAMReady      atomic.Bool
 	LastPrefillTokPerS  float64
 	LastDecodeTokPerS   float64
 }
@@ -172,6 +175,11 @@ type Engine struct {
 	vramSegs   []*VRAMSegment
 	ramSegs    []*RAMSegment
 	expertLocs []ExpertLoc // [48 * 512]
+
+	// Phase 2 background RAM expansion coordination (cleanly cancelled on Close)
+	locMu        sync.RWMutex
+	phase2Cancel atomic.Bool
+	phase2WG     sync.WaitGroup
 
 	// LUT BDAs in VRAM
 	lutXXSBDA   uint64
@@ -418,7 +426,7 @@ func Load(opts Options) (*Engine, error) {
 	}
 	e.activeSession = sess
 
-	if err := e.loadExperts3Tier(uploader, opts); err != nil {
+	if err := e.loadExpertsFast2Stage(uploader, opts); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("load experts 3-tier: %w", err)
 	}
@@ -431,6 +439,9 @@ func (e *Engine) Close() {
 	if e == nil {
 		return
 	}
+	// Cancel and join Phase 2 background RAM expansion BEFORE freeing any RAM segments or files!
+	e.phase2Cancel.Store(true)
+	e.phase2WG.Wait()
 	if e.vkCtx != nil {
 		_ = e.vkCtx.DeviceWaitIdle()
 	}
@@ -1785,6 +1796,7 @@ func (e *Engine) ForwardToken(st *SessionState, tokenID int32, computeLogits boo
 		}
 		var hits []gpuHit
 		var misses []cpuexec.MissExpert
+		e.locMu.RLock()
 		for k := 0; k < cfg.ExpertUsedCount; k++ {
 			w := float32(top10[k].p / denom)
 			loc := &e.expertLocs[l*cfg.ExpertCount+top10[k].id]
@@ -1801,6 +1813,7 @@ func (e *Engine) ForwardToken(st *SessionState, tokenID int32, computeLogits boo
 				})
 			}
 		}
+		e.locMu.RUnlock()
 		e.Metrics.ExpertVRAMHits.Add(int64(len(hits)))
 		e.Metrics.ExpertRAMMisses.Add(int64(len(misses)))
 
