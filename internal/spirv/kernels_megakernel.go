@@ -668,7 +668,7 @@ func emitMegaRouterAndShared(kb *KernelBuilder, xAddr, wRouterAddr, routerOutAdd
 		for t := 0; t < batchT; t++ {
 			initAccs[t] = kb.CF0
 		}
-		partials := kb.ForU32AccumN(lane, colsV4, kb.C32, initAccs, func(v4Idx uint32, accs []uint32) []uint32 {
+		partials := kb.ForU32AccumNDontUnroll(lane, colsV4, kb.C32, initAccs, func(v4Idx uint32, accs []uint32) []uint32 {
 			wv := kb.LoadVec4F32NP(wV4Buf, v4Idx)
 			f0 := kb.Extract(kb.TF32, wv, 0)
 			f1 := kb.Extract(kb.TF32, wv, 1)
@@ -721,7 +721,7 @@ func emitMegaRouterAndShared(kb *KernelBuilder, xAddr, wRouterAddr, routerOutAdd
 		for i := range initAccs {
 			initAccs[i] = kb.CF0
 		}
-		partials := kb.ForU32AccumN(bLane, nbQ8, kb.C4, initAccs, func(b uint32, accs []uint32) []uint32 {
+		partials := kb.ForU32AccumNDontUnroll(bLane, nbQ8, kb.C4, initAccs, func(b uint32, accs []uint32) []uint32 {
 			dg := kb.UnpackFP16Low(kb.LoadU16AsU32(gSc, b))
 			du := kb.UnpackFP16Low(kb.LoadU16AsU32(uSc, b))
 			idx := kb.IAdd(kb.Shl(b, kb.C3), wInBlk)
@@ -1049,23 +1049,25 @@ func MegaQSAHCShader(batchT int, withRouterShared bool) []uint32 {
 	gThr := kb.IAdd(kb.Shl(wg, kb.C7), lid)
 	gStride := kb.Shl(numWGs, kb.C7)
 
-	kb.If(hasFlag(MegaFlagCopyR), func() {
-		src := kb.U64ToBuf(kb.PtrBufF32, ldU64(4)) // XHostAddr reused as RHostAddr when CopyR=1 (output_hc/layer0)
-		dst := kb.U64ToBuf(kb.PtrBufF32, ldU64(0))
-		kb.ForU32(gThr, cTotalR, gStride, func(i uint32) {
-			kb.StoreF32NP(dst, i, kb.LoadF32(src, i))
+	if !withRouterShared {
+		kb.If(hasFlag(MegaFlagCopyR), func() {
+			src := kb.U64ToBuf(kb.PtrBufF32, ldU64(4)) // XHostAddr reused as RHostAddr when CopyR=1 (output_hc/layer0)
+			dst := kb.U64ToBuf(kb.PtrBufF32, ldU64(0))
+			kb.ForU32(gThr, cTotalR, gStride, func(i uint32) {
+				kb.StoreF32NP(dst, i, kb.LoadF32(src, i))
+			})
+			gbar.Sync()
 		})
-		gbar.Sync()
-	})
 
-	kb.If(hasFlag(MegaFlagAddCPUMiss), func() {
-		missBuf := kb.U64ToBuf(kb.PtrBufF32, ldU64(7))
-		prevBuf := kb.U64ToBuf(kb.PtrBufF32, ldU64(5))
-		kb.ForU32(gThr, cTotalD, gStride, func(i uint32) {
-			kb.StoreF32NP(prevBuf, i, kb.FAdd(kb.LoadF32NP(prevBuf, i), kb.LoadF32(missBuf, i)))
+		kb.If(hasFlag(MegaFlagAddCPUMiss), func() {
+			missBuf := kb.U64ToBuf(kb.PtrBufF32, ldU64(7))
+			prevBuf := kb.U64ToBuf(kb.PtrBufF32, ldU64(5))
+			kb.ForU32(gThr, cTotalD, gStride, func(i uint32) {
+				kb.StoreF32NP(prevBuf, i, kb.FAdd(kb.LoadF32NP(prevBuf, i), kb.LoadF32(missBuf, i)))
+			})
+			gbar.Sync()
 		})
-		gbar.Sync()
-	})
+	}
 
 	espScale := kb.U32BitsToF32(kb.LoadU32(descU32, kb.M.ConstantU32(kb.TU32, 42)))
 	emitMegaHCWriteNorm(kb, ldU64(0), ldU64(1), ldU64(10), ldU64(5), ldU64(6), ldU64(9), ldU64(8), espScale, kb.BitAnd(flags, kb.C1), batchT, wg, lid, subID, lane, smemRed, ptrSRed)

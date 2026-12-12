@@ -1299,20 +1299,25 @@ type QSANormRoPEKVBatchPushConst struct {
 	VCacheAddr    uint64 // [ResidentCells * 2 * 256] int8
 	KScaleAddr    uint64 // [ResidentCells * 2] F32
 	VScaleAddr    uint64 // [ResidentCells * 2] F32
-	BasePos       uint32 // token position of t=0
+	BasePos       uint32 // token position of t=0 (or 0xFFFFFFFF to load from BasePosPtr!)
 	ResidentCells uint32 // ring size for slot = (BasePos + t) % ResidentCells
+	BasePosPtr    uint64 // optional BDA to uint32 live BasePos (for pre-recorded SIMULTANEOUS_USE MTP CB!)
 }
 
 // QSANormRoPEKVBatchShader applies Norm + partial NEOX RoPE + INT8 KV write across all T tokens in 1 dispatch!
 // Grid = (26, T, 1), local_size_x = 256.
 func QSANormRoPEKVBatchShader() []uint32 {
 	const localX = 256
-	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76}
+	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU64}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	smemVal, ptrSVal := kb.DeclareWorkgroupF32(256)
 	smemRed, ptrSRed := kb.DeclareWorkgroupF32(8)
 	kb.BeginMain(localX)
+
+	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
+	vBasePos := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vBasePos, StorageFunction)
 
 	wg := kb.WGIdX()
 	tok := kb.WGIdY()
@@ -1329,8 +1334,15 @@ func QSANormRoPEKVBatchShader() []uint32 {
 	vCacheS8 := kb.U64ToBuf(kb.PtrBufS8, kb.LoadPC(6, kb.TU64))
 	kScBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(7, kb.TU64))
 	vScBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(8, kb.TU64))
-	basePos := kb.LoadPC(9, kb.TU32)
+	basePosPC := kb.LoadPC(9, kb.TU32)
 	resCells := kb.LoadPC(10, kb.TU32)
+	kb.M.Op(OpStore, vBasePos, basePosPC)
+	kb.If(kb.IEq(basePosPC, kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)), func() {
+		posBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(11, kb.TU64))
+		kb.M.Op(OpStore, vBasePos, kb.LoadU32(posBuf, kb.C0))
+	})
+	basePos := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, basePos, vBasePos)
 
 	pos := kb.IAdd(basePos, tok)
 	slot := kb.UMod(pos, resCells)
@@ -1549,6 +1561,179 @@ func QSAAttentionBatchShader() []uint32 {
 	attn := kb.FDiv(finalA, finalL)
 	gated := kb.FMul(attn, kb.Sigmoid(gateVal))
 	kb.StoreF32(outBuf, kb.IAdd(kb.IMul(tok, c6144), kb.IAdd(kb.IMul(qh, c256), d)), gated)
+	return kb.EndMain()
+}
+
+// QSAAttentionBatchV2Shader is an 8-wave in-WG Split-KV QSA Attention kernel with ZERO WorkgroupBarriers inside the KV loop!
+// Drop-in replacement for QSAAttentionBatchShader (same Grid=(24, T, 1), local_size_x=256, same PushConst):
+//   - 8 Wave32s independently stride across KV tokens (si = subID; si < width; si += 8) using 100% 128B-coalesced 32-bit K/V loads
+//     and 1-instruction SubgroupFAdd (eliminates 2*width WorkgroupBarriers -> ONLY 1 barrier total!).
+//   - All 256 threads collaboratively merge the 8 online-softmax partials at epilogue!
+func QSAAttentionBatchV2Shader() []uint32 {
+	const localX = 256 // 8 Wave32s
+	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68}
+	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+
+	// LDS: 8 waves x (m, l) + 8 waves x 256 f32 acc = 8,256 bytes!
+	smemM, ptrSM := kb.DeclareWorkgroupF32(8)
+	smemL, ptrSL := kb.DeclareWorkgroupF32(8)
+	smemAcc, ptrSAcc := kb.DeclareWorkgroupF32(8 * 256)
+	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
+	kb.BeginMain(localX)
+
+	vMax := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnF32, vMax, StorageFunction)
+	vSum := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnF32, vSum, StorageFunction)
+	var vAcc [8]uint32
+	for j := 0; j < 8; j++ {
+		vAcc[j] = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnF32, vAcc[j], StorageFunction)
+		kb.M.Op(OpStore, vAcc[j], kb.CF0)
+	}
+	cNegHuge := kb.M.ConstantF32(kb.TF32, -1e30)
+	kb.M.Op(OpStore, vMax, cNegHuge)
+	kb.M.Op(OpStore, vSum, kb.CF0)
+
+	qh := kb.WGIdX()
+	tok := kb.WGIdY()
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5) // 0..7
+
+	qAddr := kb.LoadPC(0, kb.TU64)
+	qFullV4 := kb.U64ToBuf(kb.PtrBufVec4F32, qAddr)
+	qFullF32 := kb.U64ToBuf(kb.PtrBufF32, qAddr)
+	kCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+	vCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
+	kScBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	vScBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(4, kb.TU64))
+	selBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(5, kb.TU64))
+	widthsBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(6, kb.TU64))
+	outBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(7, kb.TU64))
+	selStride := kb.LoadPC(8, kb.TU32)
+
+	width := kb.LoadU32(widthsBuf, tok)
+	selBase := kb.IMul(tok, selStride)
+
+	c12 := kb.M.ConstantU32(kb.TU32, 12)
+	c24 := kb.M.ConstantU32(kb.TU32, 24)
+	c64 := kb.M.ConstantU32(kb.TU32, 64)
+	c128 := kb.M.ConstantU32(kb.TU32, 128)
+	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	c512 := kb.M.ConstantU32(kb.TU32, 512)
+	c3072 := kb.M.ConstantU32(kb.TU32, 24*128) // 12288 / 4 vec4s
+	c6144 := kb.M.ConstantU32(kb.TU32, 24*256)
+	c12288 := kb.M.ConstantU32(kb.TU32, 24*512)
+	cfInvSqrt256 := kb.M.ConstantF32(kb.TF32, 1.0/16.0)
+
+	kvh := kb.UDiv(qh, c12)
+	// Load Q[0..255] via 2x 100%-coalesced 128-bit LoadVec4F32 per lane:
+	//   half 0 = cols [lane*4 .. lane*4+3], half 1 = cols [(lane+32)*4 .. (lane+32)*4+3]!
+	qBaseV4 := kb.IAdd(kb.IMul(tok, c3072), kb.IMul(qh, c128))
+	qv0 := kb.LoadVec4F32(qFullV4, kb.IAdd(qBaseV4, lane))
+	qv1 := kb.LoadVec4F32(qFullV4, kb.IAdd(qBaseV4, kb.IAdd(lane, kb.C32)))
+	var q8 [8]uint32
+	for j := uint32(0); j < 4; j++ {
+		q8[j] = kb.Extract(kb.TF32, qv0, j)
+		q8[j+4] = kb.Extract(kb.TF32, qv1, j)
+	}
+
+	// 8-way Split-KV loop: ZERO WorkgroupBarriers inside the loop!
+	kb.ForU32DontUnroll(subID, width, kb.C8, func(si uint32) {
+		slot := kb.LoadU32(selBuf, kb.IAdd(selBase, si))
+		cellHead := kb.IAdd(kb.IMul(slot, kb.C2), kvh)
+		cU32Base := kb.IMul(cellHead, c64) // 256 bytes / 4 = 64 u32s per head
+
+		// Issue K, V, and scale loads back-to-back (100% 128B cache-line coalesced!)
+		kSc := kb.LoadF32(kScBuf, cellHead)
+		vSc := kb.LoadF32(vScBuf, cellHead)
+		idx0 := kb.IAdd(cU32Base, lane)
+		idx1 := kb.IAdd(idx0, kb.C32)
+		kW0 := kb.LoadU32(kCacheU32, idx0)
+		kW1 := kb.LoadU32(kCacheU32, idx1)
+		vW0 := kb.LoadU32(vCacheU32, idx0)
+		vW1 := kb.LoadU32(vCacheU32, idx1)
+
+		// Unpack 8 K S8 weights -> dot with Q -> 1-op SubgroupFAdd (ZERO LDS, ZERO barrier!)
+		dotPart := kb.FMul(q8[0], kb.S32ToF32(kb.BitFieldSExtract(kW0, kb.C0, kb.C8)))
+		dotPart = kb.FMA(q8[1], kb.S32ToF32(kb.BitFieldSExtract(kW0, kb.C8, kb.C8)), dotPart)
+		dotPart = kb.FMA(q8[2], kb.S32ToF32(kb.BitFieldSExtract(kW0, kb.C16, kb.C8)), dotPart)
+		dotPart = kb.FMA(q8[3], kb.S32ToF32(kb.BitFieldSExtract(kW0, c24, kb.C8)), dotPart)
+		dotPart = kb.FMA(q8[4], kb.S32ToF32(kb.BitFieldSExtract(kW1, kb.C0, kb.C8)), dotPart)
+		dotPart = kb.FMA(q8[5], kb.S32ToF32(kb.BitFieldSExtract(kW1, kb.C8, kb.C8)), dotPart)
+		dotPart = kb.FMA(q8[6], kb.S32ToF32(kb.BitFieldSExtract(kW1, kb.C16, kb.C8)), dotPart)
+		dotPart = kb.FMA(q8[7], kb.S32ToF32(kb.BitFieldSExtract(kW1, c24, kb.C8)), dotPart)
+		logit := kb.FMul(kb.FMul(kb.SubgroupFAdd(dotPart), kSc), cfInvSqrt256)
+
+		curM := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TF32, curM, vMax)
+		curL := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TF32, curL, vSum)
+
+		newM := kb.FMax(curM, logit)
+		alpha := kb.Exp(kb.FSub(curM, newM))
+		p := kb.Exp(kb.FSub(logit, newM))
+		newL := kb.FMA(curL, alpha, p)
+		kb.M.Op(OpStore, vMax, newM)
+		kb.M.Op(OpStore, vSum, newL)
+
+		pv := kb.FMul(p, vSc)
+		vWords := [2]uint32{vW0, vW1}
+		shifts := [4]uint32{kb.C0, kb.C8, kb.C16, c24}
+		for h := 0; h < 2; h++ {
+			for j := 0; j < 4; j++ {
+				curA := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TF32, curA, vAcc[h*4+j])
+				vv := kb.S32ToF32(kb.BitFieldSExtract(vWords[h], shifts[j], kb.C8))
+				kb.M.Op(OpStore, vAcc[h*4+j], kb.FMA(pv, vv, kb.FMul(curA, alpha)))
+			}
+		}
+	})
+
+	// Stage 8 wave partials into LDS -> ONE single WorkgroupBarrier!
+	kb.If(kb.IEq(lane, kb.C0), func() {
+		fM := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TF32, fM, vMax)
+		fL := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TF32, fL, vSum)
+		kb.StoreSharedF32(smemM, ptrSM, subID, fM)
+		kb.StoreSharedF32(smemL, ptrSL, subID, fL)
+	})
+	subAccBase := kb.Shl(subID, kb.C8) // subID * 256
+	d0Base := kb.Shl(lane, kb.C2)      // lane * 4
+	d1Base := kb.IAdd(d0Base, c128)    // (lane + 32) * 4
+	for j := uint32(0); j < 4; j++ {
+		a0 := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TF32, a0, vAcc[j])
+		kb.StoreSharedF32(smemAcc, ptrSAcc, kb.IAdd(subAccBase, kb.IAdd(d0Base, kb.M.ConstantU32(kb.TU32, j))), a0)
+		a1 := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TF32, a1, vAcc[j+4])
+		kb.StoreSharedF32(smemAcc, ptrSAcc, kb.IAdd(subAccBase, kb.IAdd(d1Base, kb.M.ConstantU32(kb.TU32, j))), a1)
+	}
+	kb.WorkgroupBarrier()
+
+	// All 256 threads collaboratively merge the 8 partials for dim d = lid!
+	mMax := kb.LoadSharedF32(smemM, ptrSM, kb.C0)
+	for w := uint32(1); w < 8; w++ {
+		mMax = kb.FMax(mMax, kb.LoadSharedF32(smemM, ptrSM, kb.M.ConstantU32(kb.TU32, w)))
+	}
+	totL := kb.CF0
+	totA := kb.CF0
+	for w := uint32(0); w < 8; w++ {
+		cW := kb.M.ConstantU32(kb.TU32, w)
+		lw := kb.LoadSharedF32(smemL, ptrSL, cW)
+		mw := kb.LoadSharedF32(smemM, ptrSM, cW)
+		ww := kb.Select(kb.TF32, kb.FGt(lw, kb.CF0), kb.Exp(kb.FSub(mw, mMax)), kb.CF0)
+		totL = kb.FMA(lw, ww, totL)
+		aw := kb.LoadSharedF32(smemAcc, ptrSAcc, kb.IAdd(kb.M.ConstantU32(kb.TU32, w*256), lid))
+		totA = kb.FMA(aw, ww, totA)
+	}
+	qBaseF32 := kb.IAdd(kb.IMul(tok, c12288), kb.IMul(qh, c512))
+	gateVal := kb.LoadF32(qFullF32, kb.IAdd(kb.IAdd(qBaseF32, c256), lid))
+	gated := kb.FMul(kb.FDiv(totA, totL), kb.Sigmoid(gateVal))
+	kb.StoreF32(outBuf, kb.IAdd(kb.IMul(tok, c6144), kb.IAdd(kb.IMul(qh, c256), lid)), gated)
 	return kb.EndMain()
 }
 

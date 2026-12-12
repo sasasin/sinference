@@ -911,6 +911,14 @@ func (kb *KernelBuilder) AtomicAddSharedU32(smemVar, ptrElemT, idx, val uint32) 
 
 // ForU32AccumN emits a structured for (i = start; i < end; i += step) loop with N F32 accumulators.
 func (kb *KernelBuilder) ForU32AccumN(start, end, step uint32, initAccs []uint32, body func(i uint32, accs []uint32) []uint32) []uint32 {
+	return kb.forU32AccumNControl(start, end, step, initAccs, LoopControlNone, body)
+}
+
+func (kb *KernelBuilder) ForU32AccumNDontUnroll(start, end, step uint32, initAccs []uint32, body func(i uint32, accs []uint32) []uint32) []uint32 {
+	return kb.forU32AccumNControl(start, end, step, initAccs, uint32(2), body)
+}
+
+func (kb *KernelBuilder) forU32AccumNControl(start, end, step uint32, initAccs []uint32, loopCtrl uint32, body func(i uint32, accs []uint32) []uint32) []uint32 {
 	preBlock := kb.CurBlock()
 	lblHdr := kb.M.NewID()
 	lblBody := kb.M.NewID()
@@ -933,7 +941,7 @@ func (kb *KernelBuilder) ForU32AccumN(start, end, step uint32, initAccs []uint32
 	}
 
 	cond := kb.ULt(phiI, end)
-	kb.M.Op(OpLoopMerge, lblExit, lblCont, LoopControlNone)
+	kb.M.Op(OpLoopMerge, lblExit, lblCont, loopCtrl)
 	kb.M.Op(OpBranchConditional, cond, lblBody, lblExit)
 
 	kb.Label(lblBody)

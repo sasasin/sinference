@@ -461,7 +461,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 
 	// Shared Expert Down + Indirect VRAM Routed Experts (reading live TotalHits/NumUnique from ms.moeHdrBuf!)
 	e.cmdMatVecBatch(cb, gl.ffnDownShexp, e.scShHid.BDA, e.scPrevOut.BDA, T, 1.0, 0)
-	gL1, gL2 := e.lutFor(layerGateType)
+	gU1, gU2 := e.lutForUniqGateUp(layerGateType)
 	dL1, dL2 := e.lutFor(layerDownType)
 	maxSlots := uint32(T * 10)
 
@@ -469,7 +469,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 		pcGU := spirv.BatchMultiExpertPushConst{
 			PlanAddr: e.scUniqPlan.BDA, RangesAddr: ms.moeHdrBuf.BDA,
 			XAddr: e.scX.BDA, OutAddr: e.scExpHid.BDA,
-			LutAddr: gL1, Lut2Addr: gL2,
+			LutAddr: gU1, Lut2Addr: gU2,
 			TotalHits: 0xFFFFFFFF, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 		}
 		e.vkCtx.CmdBindDispatch(cb, e.uniqGateUpPipes[layerGateType], unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), maxSlots, 1)
@@ -481,7 +481,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 			LutAddr: dL1, Lut2Addr: dL2,
 			TotalHits: 0xFFFFFFFF, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 		}
-		e.vkCtx.CmdBindDispatch(cb, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/4), maxSlots, 1)
+		e.vkCtx.CmdBindDispatch(cb, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), maxSlots, 1)
 		e.vkCtx.CmdBarrierCompute(cb)
 
 		pcRed := spirv.BatchMultiExpertPushConst{
@@ -494,7 +494,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 		pcGU := spirv.BatchMultiExpertPushConst{
 			PlanAddr: e.scHitPlan.BDA, RangesAddr: ms.moeHdrBuf.BDA,
 			XAddr: e.scX.BDA, OutAddr: e.scExpHid.BDA,
-			LutAddr: gL1, Lut2Addr: gL2,
+			LutAddr: gU1, Lut2Addr: gU2,
 			TotalHits: 0xFFFFFFFF, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 		}
 		e.vkCtx.CmdBindDispatch(cb, e.batchGateUpPipes[layerGateType], unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), maxSlots, 1)
@@ -506,7 +506,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 			LutAddr: dL1, Lut2Addr: dL2,
 			TotalHits: uint32(T), Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 		}
-		e.vkCtx.CmdBindDispatch(cb, e.batchDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/4), uint32(T), 1)
+		e.vkCtx.CmdBindDispatch(cb, e.batchDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), uint32(T), 1)
 	}
 }
 

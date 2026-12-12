@@ -78,7 +78,7 @@ func (e *Engine) cmdMatVecBatch(cb *vk.CommandBuffer, gt gpuTensor, xBDA, yBDA u
 				LutAddr: l1, Lut2Addr: l2,
 				Rows: gt.rows, Cols: gt.cols, Scale: scale, Accum: accum, BatchT: uint32(batchT),
 			}
-			e.vkCtx.CmdBindDispatch(cb, e.pipeQ8Coop, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (gt.rows+31)/32, 1, 1)
+			e.vkCtx.CmdBindDispatch(cb, e.pipeQ8Coop, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (gt.rows+15)/16, 1, 1)
 			return
 		}
 		if gt.typ == gguf.TypeQ6_K && gt.rows >= 1024 && gt.cols%256 == 0 && e.pipeQ6Coop != nil {
@@ -90,6 +90,16 @@ func (e *Engine) cmdMatVecBatch(cb *vk.CommandBuffer, gt gpuTensor, xBDA, yBDA u
 			e.vkCtx.CmdBindDispatch(cb, e.pipeQ6Coop, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (gt.rows+63)/64, 1, 1)
 			return
 		}
+	}
+	if batchT == 4 && gt.typ == gguf.TypeQ6_K && gt.rows >= 32768 && gt.cols%256 == 0 && e.pipeQ6Coop != nil {
+		// LMHead output.weight (248,320 rows, final layer with no downstream routing): 1.60x faster at T=4!
+		pc := spirv.MatVecCoopPushConst{
+			WAddr: gt.bda, XAddr: xBDA, YAddr: yBDA,
+			LutAddr: l1, Lut2Addr: l2,
+			Rows: gt.rows, Cols: gt.cols, Scale: scale, Accum: accum, BatchT: 4,
+		}
+		e.vkCtx.CmdBindDispatch(cb, e.pipeQ6Coop, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (gt.rows+63)/64, 1, 1)
+		return
 	}
 	for t0 := 0; t0 < batchT; t0 += 4 {
 		bt := batchT - t0
@@ -130,7 +140,11 @@ func (e *Engine) cmdMatVecBatch(cb *vk.CommandBuffer, gt gpuTensor, xBDA, yBDA u
 				Rows: gt.rows, Cols: gt.cols,
 				Scale: scale, Accum: accum,
 			}
-			e.vkCtx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (gt.rows+3)/4, 1, 1)
+			gx := (gt.rows + 3) / 4
+			if gt.typ == gguf.TypeQ8_0 {
+				gx = (gt.rows + 7) / 8
+			}
+			e.vkCtx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), gx, 1, 1)
 		} else {
 			// Fallback to T=1 shader per token
 			for k := 0; k < bt; k++ {
@@ -1144,7 +1158,7 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 		e.cmdMatVecBatch(e.cbB, gl.ffnDownShexp, e.scShHid.BDA, e.scPrevOut.BDA, T, 1.0, 0)
 		if useUniq {
 			if numUnique > 0 {
-				gL1, gL2 := e.lutFor(layerGateType)
+				gL1, gL2 := e.lutForUniqGateUp(layerGateType)
 				pcGU := spirv.BatchMultiExpertPushConst{
 					PlanAddr: e.scUniqPlan.BDA, RangesAddr: e.scHitRange.BDA,
 					XAddr: e.scX.BDA, OutAddr: e.scExpHid.BDA,
@@ -1160,7 +1174,7 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 					LutAddr: dL1, Lut2Addr: dL2,
 					TotalHits: uint32(numUnique), Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 				}
-				e.vkCtx.CmdBindDispatch(e.cbB, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/4), uint32(numUnique), 1)
+				e.vkCtx.CmdBindDispatch(e.cbB, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), uint32(numUnique), 1)
 			}
 			e.vkCtx.CmdBarrierCompute(e.cbB)
 			pcRed := spirv.BatchMultiExpertPushConst{
@@ -1171,7 +1185,7 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 			e.vkCtx.CmdBindDispatch(e.cbB, e.pipeReduceDown, unsafe.Pointer(&pcRed), uint32(unsafe.Sizeof(pcRed)), uint32(cfg.D/128), uint32(T), 1)
 		} else {
 			if totalHits > 0 {
-				gL1, gL2 := e.lutFor(layerGateType)
+				gL1, gL2 := e.lutForUniqGateUp(layerGateType)
 				pcGU := spirv.BatchMultiExpertPushConst{
 					PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
 					XAddr: e.scX.BDA, OutAddr: e.scExpHid.BDA,
@@ -1188,7 +1202,7 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 				LutAddr: dL1, Lut2Addr: dL2,
 				TotalHits: uint32(T), Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 			}
-			e.vkCtx.CmdBindDispatch(e.cbB, e.batchDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/4), uint32(T), 1)
+			e.vkCtx.CmdBindDispatch(e.cbB, e.batchDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), uint32(T), 1)
 		}
 		chainNext := len(misses) == 0 && l+1 < cfg.BlockCount && !e.layers[l+1].isQSA && l+1 != cfg.PLELayer && usePreRec
 		if chainNext {
