@@ -9,17 +9,19 @@ import (
 	"time"
 
 	"github.com/sasasin/sinference/internal/engine"
+	"github.com/sasasin/sinference/internal/lifecycle"
 )
 
 const ModelID = "Qwen3.8-Flash-Next-UD-IQ2_XS"
 
 // Server exposes OpenAI (/v1/chat/completions, /v1/responses, /v1/models), Anthropic (/v1/messages),
-// and observability (/health, /metrics) endpoints over net/http.
+// lifecycle (/v1/load, /v1/unload, /load, /unload), and observability (/health, /metrics) endpoints.
 type Server struct {
-	eng      *engine.Engine
-	reqSeq   atomic.Int64
-	started  time.Time
-	mux      *http.ServeMux
+	eng     *engine.Engine
+	mgr     *lifecycle.Manager
+	reqSeq  atomic.Int64
+	started time.Time
+	mux     *http.ServeMux
 }
 
 func New(eng *engine.Engine) *Server {
@@ -28,13 +30,49 @@ func New(eng *engine.Engine) *Server {
 		started: time.Now(),
 		mux:     http.NewServeMux(),
 	}
+	s.registerRoutes()
+	return s
+}
+
+func NewWithManager(mgr *lifecycle.Manager) *Server {
+	s := &Server{
+		mgr:     mgr,
+		started: time.Now(),
+		mux:     http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 	s.mux.HandleFunc("GET /v1/models", s.handleModels)
+	s.mux.HandleFunc("POST /v1/load", s.handleLoad)
+	s.mux.HandleFunc("POST /load", s.handleLoad)
+	s.mux.HandleFunc("POST /v1/unload", s.handleUnload)
+	s.mux.HandleFunc("POST /unload", s.handleUnload)
 	s.mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
 	s.mux.HandleFunc("POST /v1/responses", s.handleResponses)
 	s.mux.HandleFunc("POST /v1/messages", s.handleAnthropicMessages)
-	return s
+}
+
+func (s *Server) acquireEngine() (*engine.Engine, func(), error) {
+	if s.mgr != nil {
+		eng, _, err := s.mgr.Acquire()
+		if err != nil {
+			return nil, nil, err
+		}
+		return eng, s.mgr.Release, nil
+	}
+	return s.eng, func() {}, nil
+}
+
+func (s *Server) snapshotEngine() *engine.Engine {
+	if s.mgr != nil {
+		return s.mgr.EngineSnapshot()
+	}
+	return s.eng
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -47,11 +85,58 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func (s *Server) handleLoad(w http.ResponseWriter, _ *http.Request) {
+	if s.mgr == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "loaded": true})
+		return
+	}
+	if err := s.mgr.Load(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.mgr.Status())
+}
+
+func (s *Server) handleUnload(w http.ResponseWriter, _ *http.Request) {
+	if s.mgr == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "lifecycle manager not configured"})
+		return
+	}
+	if err := s.mgr.Unload(); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.mgr.Status())
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	if s.mgr != nil {
+		st := s.mgr.Status()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":               "ok",
+			"model":                ModelID,
+			"uptime_sec":           time.Since(s.started).Seconds(),
+			"state":                st.State,
+			"loaded":               st.Loaded,
+			"vision_loaded":        st.VisionLoaded,
+			"phase2_ram_ready":     st.Phase2RAMReady,
+			"vram_experts":         st.VRAMExperts,
+			"ram_experts":          st.RAMExperts,
+			"vram_expert_segs":     st.VRAMExpertSegs,
+			"ram_expert_segs":      st.RAMExpertSegs,
+			"last_load_sec":        st.LastLoadSec,
+			"vision_load_sec":      st.VisionLoadSec,
+			"vision_gate_wait_sec": st.VisionGateWaitSec,
+			"unload_count":         st.UnloadCount,
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":           "ok",
 		"model":            ModelID,
 		"uptime_sec":       time.Since(s.started).Seconds(),
+		"state":            "ready",
+		"loaded":           true,
 		"vram_experts":     s.eng.Metrics.VRAMExpertCount,
 		"ram_experts":      s.eng.Metrics.RAMExpertCount,
 		"vram_expert_segs": s.eng.Metrics.VRAMExpertSegs,
@@ -74,7 +159,17 @@ func (s *Server) handleModels(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	m := &s.eng.Metrics
+	eng := s.snapshotEngine()
+	if eng == nil {
+		if r.URL.Query().Get("format") == "json" || strings.Contains(r.Header.Get("Accept"), "application/json") {
+			writeJSON(w, http.StatusOK, map[string]any{"loaded": false})
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		fmt.Fprintln(w, "sinference_loaded 0")
+		return
+	}
+	m := &eng.Metrics
 	hits := m.ExpertVRAMHits.Load()
 	misses := m.ExpertRAMMisses.Load()
 	hitRate := 0.0
@@ -83,20 +178,23 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Query().Get("format") == "json" || strings.Contains(r.Header.Get("Accept"), "application/json") {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"prompt_tokens_total":   m.TotalPromptTokens.Load(),
-			"gen_tokens_total":      m.TotalGenTokens.Load(),
-			"expert_vram_hits":      hits,
-			"expert_ram_misses":     misses,
-			"expert_vram_hit_rate":  hitRate,
-			"vram_expert_count":     m.VRAMExpertCount,
-			"ram_expert_count":      m.RAMExpertCount,
-			"load_duration_sec":     m.LoadDurationSec,
+			"loaded":                 true,
+			"phase2_ram_ready":       m.Phase2RAMReady.Load(),
+			"prompt_tokens_total":    m.TotalPromptTokens.Load(),
+			"gen_tokens_total":       m.TotalGenTokens.Load(),
+			"expert_vram_hits":       hits,
+			"expert_ram_misses":      misses,
+			"expert_vram_hit_rate":   hitRate,
+			"vram_expert_count":      m.VRAMExpertCount,
+			"ram_expert_count":       m.RAMExpertCount,
+			"load_duration_sec":      m.LoadDurationSec,
 			"last_prefill_tok_per_s": m.LastPrefillTokPerS,
 			"last_decode_tok_per_s":  m.LastDecodeTokPerS,
 		})
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprintln(w, "sinference_loaded 1")
 	fmt.Fprintf(w, "# TYPE sinference_prompt_tokens_total counter\nsinference_prompt_tokens_total %d\n", m.TotalPromptTokens.Load())
 	fmt.Fprintf(w, "# TYPE sinference_generation_tokens_total counter\nsinference_generation_tokens_total %d\n", m.TotalGenTokens.Load())
 	fmt.Fprintf(w, "# TYPE sinference_expert_vram_hits_total counter\nsinference_expert_vram_hits_total %d\n", hits)
@@ -125,11 +223,9 @@ func extractTextContent(raw any) string {
 	}
 }
 
-// --- OpenAI /v1/chat/completions ---
-
 type openAIChatRequest struct {
-	Model                       string `json:"model"`
-	Messages                    []struct {
+	Model    string `json:"model"`
+	Messages []struct {
 		Role    string `json:"role"`
 		Content any    `json:"content"`
 	} `json:"messages"`
@@ -152,6 +248,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": err.Error()}})
 		return
 	}
+	eng, release, err := s.acquireEngine()
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"message": err.Error()}})
+		return
+	}
+	defer release()
+
 	msgs := make([]ChatMessage, 0, len(req.Messages))
 	for _, m := range req.Messages {
 		msgs = append(msgs, ChatMessage{Role: m.Role, Content: extractTextContent(m.Content)})
@@ -184,13 +287,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		sp.Seed = *req.Seed
 	}
 
-	promptStr := RenderChatML(msgs, req.Tools, enableThink)
-	promptIDs := s.eng.Tokenizer.Encode(promptStr, true)
+	promptIDs := eng.Tokenizer.Encode(RenderChatML(msgs, req.Tools, enableThink), true)
 	reqID := fmt.Sprintf("chatcmpl-%d", s.reqSeq.Add(1))
 	created := time.Now().Unix()
 
 	if !req.Stream {
-		res, err := s.eng.Generate(engine.GenerateRequest{
+		res, err := eng.Generate(engine.GenerateRequest{
 			PromptTokens: promptIDs,
 			MaxTokens:    maxTok,
 			Sampling:     sp,
@@ -200,13 +302,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"message": err.Error()}})
 			return
 		}
-		rawOut := s.eng.Tokenizer.Decode(res.Tokens, false)
-		parsed := ParseAssistantOutput(rawOut, enableThink)
+		parsed := ParseAssistantOutput(eng.Tokenizer.Decode(res.Tokens, false), enableThink)
 		finish := res.FinishReason
-		msg := map[string]any{
-			"role":    "assistant",
-			"content": parsed.Content,
-		}
+		msg := map[string]any{"role": "assistant", "content": parsed.Content}
 		if parsed.Reasoning != "" {
 			msg["reasoning_content"] = parsed.Reasoning
 		}
@@ -215,56 +313,28 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			tcs := make([]map[string]any, len(parsed.ToolCalls))
 			for i, tc := range parsed.ToolCalls {
 				tcs[i] = map[string]any{
-					"id":   tc.ID,
-					"type": "function",
-					"function": map[string]any{
-						"name":      tc.Name,
-						"arguments": tc.ArgsJSON,
-					},
+					"id": tc.ID, "type": "function",
+					"function": map[string]any{"name": tc.Name, "arguments": tc.ArgsJSON},
 				}
 			}
 			msg["tool_calls"] = tcs
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"id":      reqID,
-			"object":  "chat.completion",
-			"created": created,
-			"model":   ModelID,
-			"choices": []map[string]any{
-				{
-					"index":         0,
-					"message":       msg,
-					"finish_reason": finish,
-				},
-			},
-			"usage": map[string]any{
-				"prompt_tokens":     res.PromptTokens,
-				"completion_tokens": len(res.Tokens),
-				"total_tokens":      res.PromptTokens + len(res.Tokens),
-			},
+			"id": reqID, "object": "chat.completion", "created": created, "model": ModelID,
+			"choices": []map[string]any{{"index": 0, "message": msg, "finish_reason": finish}},
+			"usage":   map[string]any{"prompt_tokens": res.PromptTokens, "completion_tokens": len(res.Tokens), "total_tokens": res.PromptTokens + len(res.Tokens)},
 		})
 		return
 	}
 
-	// Streaming SSE
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	flusher, _ := w.(http.Flusher)
-
 	sendChunk := func(delta map[string]any, finish *string) {
 		payload := map[string]any{
-			"id":      reqID,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   ModelID,
-			"choices": []map[string]any{
-				{
-					"index":         0,
-					"delta":         delta,
-					"finish_reason": finish,
-				},
-			},
+			"id": reqID, "object": "chat.completion.chunk", "created": created, "model": ModelID,
+			"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}},
 		}
 		b, _ := json.Marshal(payload)
 		fmt.Fprintf(w, "data: %s\n\n", b)
@@ -272,15 +342,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
-
 	sendChunk(map[string]any{"role": "assistant"}, nil)
 	inThink := enableThink
-	res, err := s.eng.Generate(engine.GenerateRequest{
+	res, err := eng.Generate(engine.GenerateRequest{
 		PromptTokens: promptIDs,
 		MaxTokens:    maxTok,
 		Sampling:     sp,
 		ESPOn:        req.ExperimentalSpeedProjection,
-		OnToken: func(tok int32, text string) bool {
+		OnToken: func(_ int32, text string) bool {
 			if text == "<think>" {
 				inThink = true
 				return true
@@ -307,8 +376,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// --- OpenAI /v1/responses ---
-
 type openAIResponsesRequest struct {
 	Model           string   `json:"model"`
 	Input           any      `json:"input"`
@@ -325,6 +392,13 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	eng, release, err := s.acquireEngine()
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error()})
+		return
+	}
+	defer release()
+
 	var msgs []ChatMessage
 	if req.Instructions != "" {
 		msgs = append(msgs, ChatMessage{Role: "system", Content: req.Instructions})
@@ -351,50 +425,32 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if req.Temperature != nil {
 		sp.Temperature = *req.Temperature
 	}
-	promptIDs := s.eng.Tokenizer.Encode(RenderChatML(msgs, nil, false), true)
+	promptIDs := eng.Tokenizer.Encode(RenderChatML(msgs, nil, false), true)
 	respID := fmt.Sprintf("resp_%d", s.reqSeq.Add(1))
 
-	res, err := s.eng.Generate(engine.GenerateRequest{
-		PromptTokens: promptIDs,
-		MaxTokens:    maxTok,
-		Sampling:     sp,
-		ESPOn:        req.ESP,
+	res, err := eng.Generate(engine.GenerateRequest{
+		PromptTokens: promptIDs, MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	parsed := ParseAssistantOutput(s.eng.Tokenizer.Decode(res.Tokens, false), false)
+	parsed := ParseAssistantOutput(eng.Tokenizer.Decode(res.Tokens, false), false)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":          respID,
-		"object":      "response",
-		"status":      "completed",
-		"model":       ModelID,
+		"id": respID, "object": "response", "status": "completed", "model": ModelID,
 		"output_text": parsed.Content,
-		"output": []map[string]any{
-			{
-				"type":   "message",
-				"role":   "assistant",
-				"status": "completed",
-				"content": []map[string]any{
-					{"type": "output_text", "text": parsed.Content},
-				},
-			},
-		},
-		"usage": map[string]any{
-			"input_tokens":  res.PromptTokens,
-			"output_tokens": len(res.Tokens),
-			"total_tokens":  res.PromptTokens + len(res.Tokens),
-		},
+		"output": []map[string]any{{
+			"type": "message", "role": "assistant", "status": "completed",
+			"content": []map[string]any{{"type": "output_text", "text": parsed.Content}},
+		}},
+		"usage": map[string]any{"input_tokens": res.PromptTokens, "output_tokens": len(res.Tokens), "total_tokens": res.PromptTokens + len(res.Tokens)},
 	})
 }
 
-// --- Anthropic /v1/messages ---
-
 type anthropicRequest struct {
-	Model       string `json:"model"`
-	System      any    `json:"system"`
-	Messages    []struct {
+	Model    string `json:"model"`
+	System   any    `json:"system"`
+	Messages []struct {
 		Role    string `json:"role"`
 		Content any    `json:"content"`
 	} `json:"messages"`
@@ -416,6 +472,13 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": err.Error()}})
 		return
 	}
+	eng, release, err := s.acquireEngine()
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"type": "error", "error": map[string]any{"type": "overloaded_error", "message": err.Error()}})
+		return
+	}
+	defer release()
+
 	var msgs []ChatMessage
 	if sys := extractTextContent(req.System); sys != "" {
 		msgs = append(msgs, ChatMessage{Role: "system", Content: sys})
@@ -438,22 +501,18 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	if req.TopK != nil {
 		sp.TopK = *req.TopK
 	}
-
-	promptIDs := s.eng.Tokenizer.Encode(RenderChatML(msgs, req.Tools, enableThink), true)
+	promptIDs := eng.Tokenizer.Encode(RenderChatML(msgs, req.Tools, enableThink), true)
 	msgID := fmt.Sprintf("msg_%d", s.reqSeq.Add(1))
 
 	if !req.Stream {
-		res, err := s.eng.Generate(engine.GenerateRequest{
-			PromptTokens: promptIDs,
-			MaxTokens:    maxTok,
-			Sampling:     sp,
-			ESPOn:        req.ESP,
+		res, err := eng.Generate(engine.GenerateRequest{
+			PromptTokens: promptIDs, MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP,
 		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": err.Error()}})
 			return
 		}
-		parsed := ParseAssistantOutput(s.eng.Tokenizer.Decode(res.Tokens, false), enableThink)
+		parsed := ParseAssistantOutput(eng.Tokenizer.Decode(res.Tokens, false), enableThink)
 		var content []map[string]any
 		if parsed.Reasoning != "" {
 			content = append(content, map[string]any{"type": "thinking", "thinking": parsed.Reasoning})
@@ -468,30 +527,17 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		if len(parsed.ToolCalls) > 0 {
 			stopReason = "tool_use"
 			for _, tc := range parsed.ToolCalls {
-				content = append(content, map[string]any{
-					"type":  "tool_use",
-					"id":    tc.ID,
-					"name":  tc.Name,
-					"input": tc.Arguments,
-				})
+				content = append(content, map[string]any{"type": "tool_use", "id": tc.ID, "name": tc.Name, "input": tc.Arguments})
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"id":          msgID,
-			"type":        "message",
-			"role":        "assistant",
-			"model":       ModelID,
-			"content":     content,
-			"stop_reason": stopReason,
-			"usage": map[string]any{
-				"input_tokens":  res.PromptTokens,
-				"output_tokens": len(res.Tokens),
-			},
+			"id": msgID, "type": "message", "role": "assistant", "model": ModelID,
+			"content": content, "stop_reason": stopReason,
+			"usage": map[string]any{"input_tokens": res.PromptTokens, "output_tokens": len(res.Tokens)},
 		})
 		return
 	}
 
-	// Anthropic SSE stream
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	flusher, _ := w.(http.Flusher)
@@ -513,11 +559,8 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		"type": "content_block_start", "index": 0,
 		"content_block": map[string]any{"type": "text", "text": ""},
 	})
-	res, err := s.eng.Generate(engine.GenerateRequest{
-		PromptTokens: promptIDs,
-		MaxTokens:    maxTok,
-		Sampling:     sp,
-		ESPOn:        req.ESP,
+	res, err := eng.Generate(engine.GenerateRequest{
+		PromptTokens: promptIDs, MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP,
 		OnToken: func(_ int32, text string) bool {
 			sendEvt("content_block_delta", map[string]any{
 				"type": "content_block_delta", "index": 0,
@@ -532,8 +575,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		outToks = len(res.Tokens)
 	}
 	sendEvt("message_delta", map[string]any{
-		"type":  "message_delta",
-		"delta": map[string]any{"stop_reason": "end_turn"},
+		"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"},
 		"usage": map[string]any{"output_tokens": outToks},
 	})
 	sendEvt("message_stop", map[string]any{"type": "message_stop"})

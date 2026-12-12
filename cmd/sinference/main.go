@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/sasasin/sinference/internal/engine"
+	"github.com/sasasin/sinference/internal/lifecycle"
 	"github.com/sasasin/sinference/internal/server"
 )
 
@@ -19,6 +20,7 @@ const (
 	defaultShard3  = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf"
 	defaultProfile = "/home/sasasin/.local/share/strata/components/control/0.1.77.5/data/expert-profile.bin"
 	defaultESP     = "/home/sasasin/.local/share/strata/Strata-data/control/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
+	defaultMMProj  = "/home/sasasin/.local/share/strata/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 )
 
 func main() {
@@ -28,39 +30,53 @@ func main() {
 	shard3 := flag.String("shard3", defaultShard3, "path to GGUF shard 3 (PLE)")
 	profile := flag.String("profile", defaultProfile, "path to expert-profile.bin")
 	esp := flag.String("esp", defaultESP, "optional path to ESP controlvector GGUF (empty to disable)")
+	mmproj := flag.String("mmproj", defaultMMProj, "optional path to Vision mmproj GGUF (empty to disable)")
 	keepVRAM := flag.Uint64("vram-keep-mib", 2048, "VRAM headroom to reserve for OS/GUI (MiB)")
 	maxVRAMSegs := flag.Int("max-vram-segs", 0, "optional cap on 512 MiB VRAM expert segments (0 = auto fill)")
-	copyRAM := flag.Bool("copy-ram-experts", true, "copy complement experts into off-heap 512 MiB mmap segments")
+	copyRAM := flag.Bool("copy-ram-experts", true, "Phase 2 background O_DIRECT copy of complement experts into off-heap mmap segments")
 	kvCells := flag.Int("kv-resident", 32768, "VRAM resident KV cells per QSA layer")
 	cpuWorkers := flag.Int("cpu-workers", 0, "physical-core AVX2 miss workers (0 = auto)")
+	lazyLoad := flag.Bool("lazy-load", false, "start HTTP server immediately and load model on first request or POST /v1/load")
+	idleUnload := flag.Int("idle-unload", 0, "automatically unload model after N idle seconds (0 = disabled)")
 	flag.Parse()
 
-	log.Printf("sinference starting (listen=%s, vram-keep=%d MiB, kv-resident=%d)", *addr, *keepVRAM, *kvCells)
-	eng, err := engine.Load(engine.Options{
-		Shard1Path:      *shard1,
-		Shard2Path:      *shard2,
-		Shard3Path:      *shard3,
-		ProfilePath:     *profile,
-		ESPPath:         *esp,
-		KeepVRAMMiB:     *keepVRAM,
-		MaxVRAMSegments: *maxVRAMSegs,
-		CopyRAMExperts:  *copyRAM,
-		KVResidentCells: *kvCells,
-		CPUWorkers:      *cpuWorkers,
+	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, vram-keep=%d MiB, vision=%v)",
+		*addr, *lazyLoad, *idleUnload, *keepVRAM, *mmproj != "")
+
+	mgr, err := lifecycle.NewManager(lifecycle.Config{
+		EngineOpts: engine.Options{
+			Shard1Path:      *shard1,
+			Shard2Path:      *shard2,
+			Shard3Path:      *shard3,
+			ProfilePath:     *profile,
+			ESPPath:         *esp,
+			KeepVRAMMiB:     *keepVRAM,
+			MaxVRAMSegments: *maxVRAMSegs,
+			CopyRAMExperts:  *copyRAM,
+			KVResidentCells: *kvCells,
+			CPUWorkers:      *cpuWorkers,
+		},
+		MMProjPath:    *mmproj,
+		LazyLoad:      *lazyLoad,
+		IdleUnloadSec: *idleUnload,
 	})
 	if err != nil {
-		log.Fatalf("engine load failed: %v", err)
+		log.Fatalf("lifecycle init failed: %v", err)
 	}
-	defer eng.Close()
+	defer mgr.Close()
 
-	log.Printf("READY in %.2fs | Tier1 VRAM: %d experts (%d x 512MiB segs) | Tier2 RAM: %d experts (%d x 512MiB segs)",
-		eng.Metrics.LoadDurationSec,
-		eng.Metrics.VRAMExpertCount, eng.Metrics.VRAMExpertSegs,
-		eng.Metrics.RAMExpertCount, eng.Metrics.RAMExpertSegs)
+	st := mgr.Status()
+	if st.Loaded {
+		log.Printf("READY in %.2fs (vision=%.2fs, gateWait=%.2fs) | Tier1 VRAM: %d experts (%d x 512MiB segs) | Tier2 RAM: %d experts (phase2=%v)",
+			st.LastLoadSec, st.VisionLoadSec, st.VisionGateWaitSec,
+			st.VRAMExperts, st.VRAMExpertSegs, st.RAMExperts, st.Phase2RAMReady)
+	} else {
+		log.Printf("READY (lazy-load: unloaded, awaiting first request or POST /v1/load)")
+	}
 
 	srv := &http.Server{
 		Addr:    *addr,
-		Handler: server.New(eng),
+		Handler: server.NewWithManager(mgr),
 	}
 
 	go func() {
