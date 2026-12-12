@@ -310,6 +310,10 @@ func BatchMultiExpertGateUpSwiGLUShader(gateType gguf.TensorType) []uint32 {
 	smemW, ptrSmemW := kb.DeclareWorkgroupU32(4 * 44)
 	kb.BeginMain(localX)
 
+	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
+	vTot := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vTot, StorageFunction)
+
 	wgX := kb.WGIdX()
 	hitIdx := kb.WGIdY()
 	lid := kb.LocalIdx()
@@ -317,7 +321,14 @@ func BatchMultiExpertGateUpSwiGLUShader(gateType gguf.TensorType) []uint32 {
 	subID := kb.Shr(lid, kb.C5)
 	row := kb.IAdd(kb.IMul(wgX, kb.C4), subID)
 
-	totalHits := kb.LoadPC(6, kb.TU32)
+	totalHitsPC := kb.LoadPC(6, kb.TU32)
+	kb.M.Op(OpStore, vTot, totalHitsPC)
+	cIndirect := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
+	kb.If(kb.IEq(totalHitsPC, cIndirect), func() {
+		kb.M.Op(OpStore, vTot, kb.LoadU32(kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64)), kb.C0))
+	})
+	totalHits := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, totalHits, vTot)
 	rows := kb.LoadPC(7, kb.TU32)
 	cols := kb.LoadPC(8, kb.TU32)
 
@@ -1572,12 +1583,17 @@ func BatchUniqueExpertGateUpSwiGLUShader(gateType gguf.TensorType) []uint32 {
 	kb.BeginMain(localX)
 
 	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
+	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
+	vUniq := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vUniq, StorageFunction)
 	var vG, vU [4]uint32
 	for k := 0; k < 4; k++ {
 		vG[k] = kb.M.NewID()
 		kb.M.Op(OpVariable, tPtrFnF32, vG[k], StorageFunction)
 		vU[k] = kb.M.NewID()
 		kb.M.Op(OpVariable, tPtrFnF32, vU[k], StorageFunction)
+	}
+	for k := 0; k < 4; k++ {
 		kb.M.Op(OpStore, vG[k], kb.CF0)
 		kb.M.Op(OpStore, vU[k], kb.CF0)
 	}
@@ -1589,7 +1605,14 @@ func BatchUniqueExpertGateUpSwiGLUShader(gateType gguf.TensorType) []uint32 {
 	subID := kb.Shr(lid, kb.C5)
 	row := kb.IAdd(kb.IMul(wgX, kb.C4), subID)
 
-	numUnique := kb.LoadPC(6, kb.TU32)
+	numUniqPC := kb.LoadPC(6, kb.TU32)
+	kb.M.Op(OpStore, vUniq, numUniqPC)
+	cIndirect := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
+	kb.If(kb.IEq(numUniqPC, cIndirect), func() {
+		kb.M.Op(OpStore, vUniq, kb.LoadU32(kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64)), kb.C1))
+	})
+	numUnique := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, numUnique, vUniq)
 	rows := kb.LoadPC(7, kb.TU32)
 	cols := kb.LoadPC(8, kb.TU32)
 
@@ -1853,10 +1876,15 @@ func BatchUniqueExpertDownShader(downType gguf.TensorType) []uint32 {
 	kb.BeginMain(localX)
 
 	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
+	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
+	vUniq := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vUniq, StorageFunction)
 	var vAcc [4]uint32
 	for k := 0; k < 4; k++ {
 		vAcc[k] = kb.M.NewID()
 		kb.M.Op(OpVariable, tPtrFnF32, vAcc[k], StorageFunction)
+	}
+	for k := 0; k < 4; k++ {
 		kb.M.Op(OpStore, vAcc[k], kb.CF0)
 	}
 
@@ -1867,7 +1895,14 @@ func BatchUniqueExpertDownShader(downType gguf.TensorType) []uint32 {
 	subID := kb.Shr(lid, kb.C5)
 	row := kb.IAdd(kb.IMul(wgX, kb.C4), subID)
 
-	numUnique := kb.LoadPC(6, kb.TU32)
+	numUniqPC := kb.LoadPC(6, kb.TU32)
+	kb.M.Op(OpStore, vUniq, numUniqPC)
+	cIndirect := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
+	kb.If(kb.IEq(numUniqPC, cIndirect), func() {
+		kb.M.Op(OpStore, vUniq, kb.LoadU32(kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64)), kb.C1))
+	})
+	numUnique := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, numUnique, vUniq)
 	rows := kb.LoadPC(7, kb.TU32)
 	cols := kb.LoadPC(8, kb.TU32)
 

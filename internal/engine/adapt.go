@@ -231,6 +231,8 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, b *pendingAdaptBatch) {
 		hot.BDAGate = it.bdaGate
 		hot.BDAUp = it.bdaUp
 		hot.BDADown = it.bdaDown
+		e.syncExpertTableEntry(it.coldFlat)
+		e.syncExpertTableEntry(it.hotFlat)
 		ac.swaps++
 	}
 }

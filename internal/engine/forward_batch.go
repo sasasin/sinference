@@ -400,8 +400,11 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 	hasPrev := uint32(0)
 	pendingCPUMiss := false
 	skipNextPartA := false
+	var megaInFlightSig uint64 // Layer l already chain-submitted on e.semGPU (0 = not yet submitted)
+	var megaChainWait uint64   // Previous layer sigVal to chain-wait on (eliminates GDN->QSA bubble too!)
 	cpuMissOut := make([]float32, T*cfg.D)
 	usePreRec := (st == e.activeSession && T <= 4 && ((T == 1) == commit))
+	useMega := (e.mega != nil && !e.disableMegakernel && st == e.activeSession && T <= 4)
 
 	for l := 0; l < cfg.BlockCount; l++ {
 		gl := &e.layers[l]
@@ -476,10 +479,81 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 			}
 		}
 
-		// --- Mixer + HC_FFN + Router + Shared Gate/Up/SwiGLU ---
+		// --- Mixer + HC_FFN + Router + Shared Gate/Up/SwiGLU (+ GPU-Driven Doorbell MoE when useMega!) ---
 		if !gl.isQSA {
 			if prof != nil {
 				t0 = time.Now()
+			}
+			if useMega {
+				// Phase 7 Full-Layer GPU-Driven Doorbell Megakernel with Zero-Bubble Timeline Chaining:
+				// ONE submit executes Part A -> GPURouterPlan (rings CPU Doorbell!) -> SharedDown + Indirect MoE!
+				// While Layer l finishes MoE on GPU, CPU runs any AVX2 misses and IMMEDIATELY chain-submits Layer l+1
+				// on e.semGPU -> ZERO inter-layer CPU-GPU bubbles across consecutive layers!
+				var sigVal uint64
+				if megaInFlightSig != 0 {
+					sigVal = megaInFlightSig
+					megaInFlightSig = 0
+				} else {
+					wm := 0
+					if pendingCPUMiss {
+						wm = 1
+						pendingCPUMiss = false
+					}
+					var targetCB *vk.CommandBuffer
+					if usePreRec {
+						targetCB = e.mega.preRecFullGDN[T-1][wm][e.gdnLayerIdx[l]]
+					} else {
+						if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
+							return nil, err
+						}
+						e.cmdMegaGDNPartA(e.cbA, st, l, T, commit, wm == 1)
+						e.vkCtx.CmdBarrierCompute(e.cbA)
+						e.cmdGPURouterAndIndirectMoE(e.cbA, l, T)
+						if err := e.vkCtx.EndCmd(e.cbA); err != nil {
+							return nil, err
+						}
+						targetCB = e.cbA
+					}
+					e.semSeq++
+					sigVal = e.semSeq
+					var wSem *vk.TimelineSemaphore
+					wVal := megaChainWait
+					megaChainWait = 0
+					if wVal != 0 {
+						wSem = e.semGPU
+					}
+					if err := e.vkCtx.SubmitTimeline(0, targetCB, wSem, wVal, vk.StageCompute, e.semGPU, sigVal, vk.StageAllCommands); err != nil {
+						return nil, err
+					}
+				}
+				pendingCPUMiss = e.waitDoorbellAndRunCPUMisses(l, T, cpuMissOut, prof)
+				if usePreRec && l+1 < cfg.BlockCount && !e.layers[l+1].isQSA && l+1 != cfg.PLELayer {
+					// Zero-bubble chain-submit Layer l+1 (GDN) while Layer l's MoE is still finishing on GPU!
+					nextWM := 0
+					if pendingCPUMiss {
+						nextWM = 1
+						pendingCPUMiss = false
+					}
+					nextCB := e.mega.preRecFullGDN[T-1][nextWM][e.gdnLayerIdx[l+1]]
+					e.semSeq++
+					nextSig := e.semSeq
+					if err := e.vkCtx.SubmitTimeline(0, nextCB, e.semGPU, sigVal, vk.StageCompute, e.semGPU, nextSig, vk.StageAllCommands); err != nil {
+						return nil, err
+					}
+					megaInFlightSig = nextSig
+				} else if usePreRec && l+1 < cfg.BlockCount && e.layers[l+1].isQSA {
+					// Zero-bubble handoff to QSA Layer l+1: QSA will record e.cbA (already idle!) and chain-wait on sigVal!
+					megaChainWait = sigVal
+				} else {
+					if err := e.vkCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
+						return nil, err
+					}
+				}
+				if prof != nil {
+					prof.GDNPartAMS += float64(time.Since(t0).Microseconds()) / 1000.0
+				}
+				hasPrev = 1
+				continue
 			}
 			if usePreRec {
 				wm := 0
@@ -528,7 +602,11 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 			if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 				return nil, err
 			}
-			e.recordHCReadBatch(e.cbA, T, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject, true, hasPrev, pendingCPUMiss, l-1)
+			if useMega {
+				e.cmdMegaQSAHC(e.cbA, e.mega.qsaLayerIdx[l], T, pendingCPUMiss)
+			} else {
+				e.recordHCReadBatch(e.cbA, T, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject, true, hasPrev, pendingCPUMiss, l-1)
+			}
 			pendingCPUMiss = false
 
 			e.cmdMatVecBatch(e.cbA, gl.attnQ, e.scX.BDA, e.scQFull.BDA, T, 1.0, 0)
@@ -564,22 +642,75 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 				e.cmdMatVecBatch(e.cbA, gl.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, T, 1.0, 0)
 				e.vkCtx.CmdBarrierCompute(e.cbA)
 
-				e.recordHCReadBatch(e.cbA, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, 1, false, -1)
-				e.cmdMatVecBatch(e.cbA, gl.ffnGateInp, e.scX.BDA, e.scRouter.BDA, T, 1.0, 0)
-				e.cmdMatVecBatch(e.cbA, gl.ffnGateInpShexpGPU, e.scX.BDA, e.scShGateDot.BDA, T, 1.0, 0)
-				e.cmdMatVecBatch(e.cbA, gl.ffnGateShexp, e.scX.BDA, e.scShGate.BDA, T, 1.0, 0)
-				e.cmdMatVecBatch(e.cbA, gl.ffnUpShexp, e.scX.BDA, e.scShUp.BDA, T, 1.0, 0)
-				e.cmdCopyF32(e.cbA, e.scX.BDA, e.scXHost.BDA, T*cfg.D)
-				e.vkCtx.CmdBarrierCompute(e.cbA)
-				pcShSwi := spirv.ElemPushConst{AAddr: e.scShGate.BDA, BAddr: e.scShUp.BDA, CAddr: e.scShHid.BDA, Count: uint32(T * cfg.SharedFFNDim)}
-				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint32(unsafe.Sizeof(pcShSwi)), uint32((T*cfg.SharedFFNDim+63)/64), 1, 1)
+				if useMega {
+					e.cmdMegaQSAFFNPrep(e.cbA, e.mega.qsaLayerIdx[l], T)
+					e.vkCtx.CmdBarrierCompute(e.cbA)
+					e.cmdGPURouterAndIndirectMoE(e.cbA, l, T)
+				} else {
+					e.recordHCReadBatch(e.cbA, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, 1, false, -1)
+					e.cmdMatVecBatch(e.cbA, gl.ffnGateInp, e.scX.BDA, e.scRouter.BDA, T, 1.0, 0)
+					e.cmdMatVecBatch(e.cbA, gl.ffnGateInpShexpGPU, e.scX.BDA, e.scShGateDot.BDA, T, 1.0, 0)
+					e.cmdMatVecBatch(e.cbA, gl.ffnGateShexp, e.scX.BDA, e.scShGate.BDA, T, 1.0, 0)
+					e.cmdMatVecBatch(e.cbA, gl.ffnUpShexp, e.scX.BDA, e.scShUp.BDA, T, 1.0, 0)
+					e.cmdCopyF32(e.cbA, e.scX.BDA, e.scXHost.BDA, T*cfg.D)
+					e.vkCtx.CmdBarrierCompute(e.cbA)
+					pcShSwi := spirv.ElemPushConst{AAddr: e.scShGate.BDA, BAddr: e.scShUp.BDA, CAddr: e.scShHid.BDA, Count: uint32(T * cfg.SharedFFNDim)}
+					e.vkCtx.CmdBindDispatch(e.cbA, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint32(unsafe.Sizeof(pcShSwi)), uint32((T*cfg.SharedFFNDim+63)/64), 1, 1)
+				}
 			}
 
 			if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 				return nil, err
 			}
-			if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
-				return nil, err
+			var qsaSigVal uint64
+			qsaDoorbellDone := shortCtx && useMega
+			if qsaDoorbellDone {
+				e.semSeq++
+				qsaSigVal = e.semSeq
+				var wSem *vk.TimelineSemaphore
+				wVal := megaChainWait
+				megaChainWait = 0
+				if wVal != 0 {
+					wSem = e.semGPU
+				}
+				if err := e.vkCtx.SubmitTimeline(0, e.cbA, wSem, wVal, vk.StageCompute, e.semGPU, qsaSigVal, vk.StageAllCommands); err != nil {
+					return nil, err
+				}
+				pendingCPUMiss = e.waitDoorbellAndRunCPUMisses(l, T, cpuMissOut, prof)
+				// Zero-bubble chain-submit GDN Layer l+1 while QSA Layer l finishes MoE on GPU!
+				if usePreRec && l+1 < cfg.BlockCount && !e.layers[l+1].isQSA && l+1 != cfg.PLELayer {
+					nextWM := 0
+					if pendingCPUMiss {
+						nextWM = 1
+						pendingCPUMiss = false
+					}
+					nextCB := e.mega.preRecFullGDN[T-1][nextWM][e.gdnLayerIdx[l+1]]
+					e.semSeq++
+					nextSig := e.semSeq
+					if err := e.vkCtx.SubmitTimeline(0, nextCB, e.semGPU, qsaSigVal, vk.StageCompute, e.semGPU, nextSig, vk.StageAllCommands); err != nil {
+						return nil, err
+					}
+					megaInFlightSig = nextSig
+				}
+				// Wait for QSA Layer l completion before reading e.hIdxKRaw & releasing e.cbA (overlapped with GDN l+1!)
+				if err := e.vkCtx.WaitTimeline(e.semGPU, qsaSigVal, math.MaxUint64); err != nil {
+					return nil, err
+				}
+			} else {
+				if megaChainWait != 0 {
+					e.semSeq++
+					qsaSigVal = e.semSeq
+					wVal := megaChainWait
+					megaChainWait = 0
+					if err := e.vkCtx.SubmitTimeline(0, e.cbA, e.semGPU, wVal, vk.StageCompute, e.semGPU, qsaSigVal, vk.StageAllCommands); err != nil {
+						return nil, err
+					}
+					if err := e.vkCtx.WaitTimeline(e.semGPU, qsaSigVal, math.MaxUint64); err != nil {
+						return nil, err
+					}
+				} else if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
+					return nil, err
+				}
 			}
 			if prof != nil {
 				prof.QSAPart1MS += float64(time.Since(t0).Microseconds()) / 1000.0
@@ -686,6 +817,13 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 				prof.QSAIdxMS += float64(time.Since(t0).Microseconds()) / 1000.0
 				t0 = time.Now()
 			}
+			if qsaDoorbellDone {
+				if prof != nil {
+					prof.QSAPart2MS += float64(time.Since(t0).Microseconds()) / 1000.0
+				}
+				hasPrev = 1
+				continue
+			}
 			if !shortCtx {
 				if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 					return nil, err
@@ -702,18 +840,54 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 				e.cmdMatVecBatch(e.cbA, gl.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, T, 1.0, 0)
 				e.vkCtx.CmdBarrierCompute(e.cbA)
 
-				e.recordHCReadBatch(e.cbA, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, 1, false, -1)
-				e.cmdMatVecBatch(e.cbA, gl.ffnGateInp, e.scX.BDA, e.scRouter.BDA, T, 1.0, 0)
-				e.cmdMatVecBatch(e.cbA, gl.ffnGateInpShexpGPU, e.scX.BDA, e.scShGateDot.BDA, T, 1.0, 0)
-				e.cmdMatVecBatch(e.cbA, gl.ffnGateShexp, e.scX.BDA, e.scShGate.BDA, T, 1.0, 0)
-				e.cmdMatVecBatch(e.cbA, gl.ffnUpShexp, e.scX.BDA, e.scShUp.BDA, T, 1.0, 0)
-				e.cmdCopyF32(e.cbA, e.scX.BDA, e.scXHost.BDA, T*cfg.D)
-				e.vkCtx.CmdBarrierCompute(e.cbA)
-				pcShSwi := spirv.ElemPushConst{AAddr: e.scShGate.BDA, BAddr: e.scShUp.BDA, CAddr: e.scShHid.BDA, Count: uint32(T * cfg.SharedFFNDim)}
-				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint32(unsafe.Sizeof(pcShSwi)), uint32((T*cfg.SharedFFNDim+63)/64), 1, 1)
+				if useMega {
+					e.cmdMegaQSAFFNPrep(e.cbA, e.mega.qsaLayerIdx[l], T)
+					e.vkCtx.CmdBarrierCompute(e.cbA)
+					e.cmdGPURouterAndIndirectMoE(e.cbA, l, T)
+				} else {
+					e.recordHCReadBatch(e.cbA, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, 1, false, -1)
+					e.cmdMatVecBatch(e.cbA, gl.ffnGateInp, e.scX.BDA, e.scRouter.BDA, T, 1.0, 0)
+					e.cmdMatVecBatch(e.cbA, gl.ffnGateInpShexpGPU, e.scX.BDA, e.scShGateDot.BDA, T, 1.0, 0)
+					e.cmdMatVecBatch(e.cbA, gl.ffnGateShexp, e.scX.BDA, e.scShGate.BDA, T, 1.0, 0)
+					e.cmdMatVecBatch(e.cbA, gl.ffnUpShexp, e.scX.BDA, e.scShUp.BDA, T, 1.0, 0)
+					e.cmdCopyF32(e.cbA, e.scX.BDA, e.scXHost.BDA, T*cfg.D)
+					e.vkCtx.CmdBarrierCompute(e.cbA)
+					pcShSwi := spirv.ElemPushConst{AAddr: e.scShGate.BDA, BAddr: e.scShUp.BDA, CAddr: e.scShHid.BDA, Count: uint32(T * cfg.SharedFFNDim)}
+					e.vkCtx.CmdBindDispatch(e.cbA, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint32(unsafe.Sizeof(pcShSwi)), uint32((T*cfg.SharedFFNDim+63)/64), 1, 1)
+				}
 
 				if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 					return nil, err
+				}
+				if useMega {
+					e.semSeq++
+					sigVal := e.semSeq
+					if err := e.vkCtx.SubmitTimeline(0, e.cbA, nil, 0, 0, e.semGPU, sigVal, vk.StageAllCommands); err != nil {
+						return nil, err
+					}
+					pendingCPUMiss = e.waitDoorbellAndRunCPUMisses(l, T, cpuMissOut, prof)
+					if usePreRec && l+1 < cfg.BlockCount && !e.layers[l+1].isQSA && l+1 != cfg.PLELayer {
+						nextWM := 0
+						if pendingCPUMiss {
+							nextWM = 1
+							pendingCPUMiss = false
+						}
+						nextCB := e.mega.preRecFullGDN[T-1][nextWM][e.gdnLayerIdx[l+1]]
+						e.semSeq++
+						nextSig := e.semSeq
+						if err := e.vkCtx.SubmitTimeline(0, nextCB, e.semGPU, sigVal, vk.StageCompute, e.semGPU, nextSig, vk.StageAllCommands); err != nil {
+							return nil, err
+						}
+						megaInFlightSig = nextSig
+					}
+					if err := e.vkCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
+						return nil, err
+					}
+					if prof != nil {
+						prof.QSAPart2MS += float64(time.Since(t0).Microseconds()) / 1000.0
+					}
+					hasPrev = 1
+					continue
 				}
 				if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 					return nil, err
@@ -1030,7 +1204,11 @@ func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bo
 	if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 		return nil, err
 	}
-	e.recordHCReadBatch(e.cbA, T, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, hasPrev, pendingCPUMiss, cfg.BlockCount-1)
+	if useMega {
+		e.cmdMegaQSAHC(e.cbA, 12, T, pendingCPUMiss)
+	} else {
+		e.recordHCReadBatch(e.cbA, T, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, hasPrev, pendingCPUMiss, cfg.BlockCount-1)
+	}
 	if e.mtp != nil {
 		e.cmdCopyF32(e.cbA, e.scR.BDA, e.scRHost.BDA, T*cfg.HCD)
 	}

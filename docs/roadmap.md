@@ -18,4 +18,17 @@
 | **Phase 4** | `phase-4-decode-opt` | 事前記録 `VkCommandBuffer` (`T=1..16`)、Wave32 INT8 CoopMatrix `Q6_K`/`Q8_0` MMVQ、ロード時インプレース `Q8_0` T32-SoA（本体＋MTP）、低 VGPR GPU Expert デコード、0-ULP 融合群、`ADAPT_LAG=2` 適応スワップ、MTP (`spec=3`, `MTP_CUM=0.2`, 58,625 語語彙) + Wide Suffix (`T=16`, V2, Shadow Automaton) + `thinking_temperature` | ゲート A（5,000 tok ビット一致）維持しつつ通常 Decode ≥ 105–110 tok/s、編集/JSON/diff 系 +24% 以上、`lm_head` ≥ 580 GB/s |
 | **Phase 5** | `phase-5-prefill-opt` | 20K チャンク、256-slot ストリーミングリング＋専用 Async Transfer Queue、MoE CoopMatrix（Phase 0 実測に基づく FP8/INT8 選択、16 KB LDS）、自作 INT8 CoopMatrix Dense GEMM（`XCACHE`, `K=6144` per-256-block, router 保護）、`Dm` & 残差 `R` の per-32-col 15-bit Q16 圧縮、HC Write/Down+SiLU + ESP インレジスタ融合、GDN FP16 直結、QSA 高占有 FP16 スコアラー v2 + 2 パス Top-K + INT8/UINT8 (`rintf`) Attention、専用 `own_region` + 非同期チャンク Refill、非同期 KV 先読み、`io_uring` PLE 重複排除＋GPU デコード | 128K `kl_first` 8/8 top-1 一致・平均 KL ≤ 0.0025、空 18K ≥ 6,000 tok/s、128K 一括 ≥ 5,700 tok/s、146K+18K ≥ 5,500 tok/s |
 | **Phase 6** | `phase-6-elastic-memory` | 512 MiB `vkQueueBindSparse` VRAM セグメント + 第 2 段階 `own_region` シェッド、512 MiB 独立 `mmap` SysRAM セグメント + 非ピン留め 4 KiB D2H スピル + 16 MiB ピン留めバウンスバッファ + 50% 未満自動コンパクション、3 閾値ヒステリシス 500 ms 監視（VRAM 優先復帰）、Phase 4 極限圧迫早期 `idle-unload`、`GET /v1/elastic` | 実 VRAM (+3〜6 GiB) / SysRAM (+8 GiB) 圧迫下で自動縮小・Eviction 0 ms・自動復帰・早期アンロード＆自動リロード全パス合格 |
-| **Phase 7** | `phase-7-megakernel` | Decode 検証窓における層内 20〜30 カーネルの単一常駐 Vulkan Compute シェーダ化（GPU 内グローバルアトミックによるワークグループ間同期） | 1 窓 13〜15 ms 帯（140〜160+ tok/s）到達、ゲート A/B 品質基準厳守 |
+| **Phase 7** | `phase-7-megakernel` | Decode 検証窓における層内常駐 Vulkan Compute メガカーネル（Vulkan Memory Model ロックフリー `GlobalBarrier` `1.236 µs/barrier`、`MegaHCRead` `<16 KB` + `GDNConvL2` + `MegaFFNPrep` `<22 KB`、GPU 完結 `GPURouterPlan` + HOST_COHERENT Doorbell、Indirect MoE、ゼロバブル `vkQueueSubmit2` タイムライン連結） | ゲート A（`esp=false/true`, `T=1/4` `KL=0.00000000`, `maxDiff=4e-6`, 48 tok E2E `exactMatch=true`）、R9700 フル VRAM Decode: `Prose T=1` `44.60 -> 52.08 tok/s` (+16.8%)、`Prose MTP+Suffix` `66.25 -> 71.56 tok/s` (+8.0%)、`GDN Layer 2 (T=1)` `264.3 -> 180.7 µs` (`1.46×`) |
+
+---
+
+## 進捗状況（全 8 Phase 完了）
+
+- **Phase 0** (`phase-0-vulkan-probes` / PR #1): 完了・マージ済
+- **Phase 1** (`phase-1-gguf-oracle` / PR #2): 完了・マージ済
+- **Phase 2** (`phase-2-vulkan-engine` / PR #3): 完了・マージ済
+- **Phase 3** (`phase-3-fast-startup` / PR #4): 完了・マージ済
+- **Phase 4** (`phase-4-decode-opt` / PR #5): 完了・マージ済
+- **Phase 5** (`phase-5-prefill-opt` / PR #6): 完了・マージ済
+- **Phase 6** (`phase-6-elastic-memory` / PR #7): 完了・マージ済
+- **Phase 7** (`phase-7-megakernel` / PR #8): 完了・R9700 実機検証済

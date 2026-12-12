@@ -43,7 +43,8 @@ const (
 	OpAtomicIAdd            uint16 = 234
 	OpGroupNonUniformShuffleXor uint16 = 346
 	OpGroupNonUniformFAdd       uint16 = 350
-	OpGroupNonUniformFMax       uint16 = 357
+	OpGroupNonUniformUMin       uint16 = 354
+	OpGroupNonUniformFMax       uint16 = 358
 
 	CapGroupNonUniform           uint32 = 61
 	CapGroupNonUniformArithmetic uint32 = 64
@@ -97,6 +98,12 @@ func (m *Module) ConstantF32(typeID uint32, val float32) uint32 {
 func (m *Module) ConstantS32(typeID uint32, val int32) uint32 {
 	id := m.NewID()
 	emit(&m.typesConsts, OpConstant, typeID, id, uint32(val))
+	return id
+}
+
+func (m *Module) ConstantU64(typeID uint32, val uint64) uint32 {
+	id := m.NewID()
+	emit(&m.typesConsts, OpConstant, typeID, id, uint32(val), uint32(val>>32))
 	return id
 }
 
@@ -575,6 +582,12 @@ func (kb *KernelBuilder) SubgroupFAdd(v uint32) uint32 {
 func (kb *KernelBuilder) SubgroupFMax(v uint32) uint32 {
 	r := kb.M.NewID()
 	kb.M.Op(OpGroupNonUniformFMax, kb.TF32, r, kb.CScopeSub, GroupOpReduce, v)
+	return r
+}
+
+func (kb *KernelBuilder) SubgroupUMin(v uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpGroupNonUniformUMin, kb.TU32, r, kb.CScopeSub, GroupOpReduce, v)
 	return r
 }
 func (kb *KernelBuilder) SubgroupShuffleXorF32(v, mask uint32) uint32 {
