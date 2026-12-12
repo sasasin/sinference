@@ -346,6 +346,29 @@ func (ks *kvLayerStore) Reset(vkCtx *vk.Context) {
 	ks.clockHand = 0
 }
 
+// RollbackToPos rolls back logical KV cache state to token position pos (0..Pos-1 preserved in SysRAM GTT!).
+// Invalidates VRAM mappings for pages >= pos/4 so any partial tail page at pos/4 is cleanly reloaded from SysRAM GTT on next write.
+func (ks *kvLayerStore) RollbackToPos(pos int) {
+	if ks == nil {
+		return
+	}
+	newTouched := (pos + 3) / 4
+	if newTouched < ks.touchedPages {
+		ks.touchedPages = newTouched
+	}
+	invFrom := pos / 4
+	for s := 0; s < ks.resPages; s++ {
+		lp := ks.slotToPage[s]
+		if lp >= int32(invFrom) {
+			ks.pageToSlot[lp] = -1
+			ks.hPageToSlot[lp] = -1
+			ks.slotToPage[s] = -1
+			ks.slotPinGen[s] = 0
+			ks.slotRef[s] = 0
+		}
+	}
+}
+
 // BeginPinGroup starts a new O(1) pin generation (unpinning all previously pinned slots).
 func (ks *kvLayerStore) BeginPinGroup() {
 	ks.pinGen++

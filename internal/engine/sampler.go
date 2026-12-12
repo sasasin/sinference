@@ -11,7 +11,7 @@ import (
 type SamplingParams struct {
 	Temperature         float64 // default 1.0 (0 = greedy)
 	ThinkingTemperature float64 // if >= 0, overrides Temperature while inside <think>...</think>
-	TopK                int     // default 20 (0 = disabled)
+	TopK                int     // default 20 (<= 0 = disabled / full vocab!)
 	TopP                float64 // default 0.95 (1.0 = disabled)
 	Seed                uint64  // deterministic per-(seed, pos) PRNG
 }
@@ -35,12 +35,194 @@ func deterministicRand(seed, pos uint64) float64 {
 	return float64(z>>11) * (1.0 / float64(uint64(1)<<53))
 }
 
-// Sample selects the next token ID from logits using greedy or (temp, top_k, top_p) sampling.
-func Sample(logits []float32, params SamplingParams, inThinking bool, pos uint64) int32 {
+type sampleCand struct {
+	id int32
+	v  float32
+}
+
+// filteredDistribution computes the exact normalized (temp, top_k, top_p) target probability distribution
+// over logits. When params.TopK <= 0 (or >= len(logits)), considers the FULL vocabulary without artificial truncation!
+func filteredDistribution(logits []float32, temp float64, topK int, topP float64) ([]sampleCand, []float64) {
+	n := len(logits)
+	if n == 0 {
+		return nil, nil
+	}
+	var cands []sampleCand
+	if topK > 0 && topK < n {
+		if topK <= 64 {
+			// Fast linear top-K scan (zero heap overhead for common K=20..64)
+			cands = make([]sampleCand, 0, topK)
+			minIdx := 0
+			for i, v := range logits {
+				if len(cands) < topK {
+					cands = append(cands, sampleCand{id: int32(i), v: v})
+					if len(cands) == topK {
+						minIdx = 0
+						for j := 1; j < topK; j++ {
+							if cands[j].v < cands[minIdx].v || (cands[j].v == cands[minIdx].v && cands[j].id > cands[minIdx].id) {
+								minIdx = j
+							}
+						}
+					}
+				} else if v > cands[minIdx].v || (v == cands[minIdx].v && int32(i) < cands[minIdx].id) {
+					cands[minIdx] = sampleCand{id: int32(i), v: v}
+					minIdx = 0
+					for j := 1; j < topK; j++ {
+						if cands[j].v < cands[minIdx].v || (cands[j].v == cands[minIdx].v && cands[j].id > cands[minIdx].id) {
+							minIdx = j
+						}
+					}
+				}
+			}
+		} else {
+			// Min-heap of size topK: O(V log K) for larger TopK
+			cands = make([]sampleCand, topK)
+			lessMin := func(a, b sampleCand) bool {
+				if a.v != b.v {
+					return a.v < b.v
+				}
+				return a.id > b.id
+			}
+			siftDown := func(i int) {
+				for {
+					l := 2*i + 1
+					if l >= topK {
+						break
+					}
+					best := l
+					if r := l + 1; r < topK && lessMin(cands[r], cands[l]) {
+						best = r
+					}
+					if !lessMin(cands[best], cands[i]) {
+						break
+					}
+					cands[i], cands[best] = cands[best], cands[i]
+					i = best
+				}
+			}
+			for i := 0; i < topK; i++ {
+				cands[i] = sampleCand{id: int32(i), v: logits[i]}
+			}
+			for i := topK/2 - 1; i >= 0; i-- {
+				siftDown(i)
+			}
+			for i := topK; i < n; i++ {
+				c := sampleCand{id: int32(i), v: logits[i]}
+				if lessMin(cands[0], c) {
+					cands[0] = c
+					siftDown(0)
+				}
+			}
+		}
+		sort.Slice(cands, func(i, j int) bool {
+			if cands[i].v != cands[j].v {
+				return cands[i].v > cands[j].v
+			}
+			return cands[i].id < cands[j].id
+		})
+	} else {
+		// TopK <= 0 (disabled) or TopK >= vocabSize: full vocabulary!
+		// Fast path: prune logits with exp((v - maxV)/temp) < 1e-12 (exact to float64 precision) unless topP needs all.
+		maxV32 := logits[0]
+		for i := 1; i < n; i++ {
+			if logits[i] > maxV32 {
+				maxV32 = logits[i]
+			}
+		}
+		// Compute full-vocab denominator in float64 for exact probabilities
+		invT := 1.0 / temp
+		maxV := float64(maxV32)
+		var sumAll float64
+		for i := 0; i < n; i++ {
+			sumAll += math.Exp((float64(logits[i]) - maxV) * invT)
+		}
+		// Keep all entries whose probability >= 1e-12 (or all if small vocab)
+		thresh := maxV + temp*math.Log(1e-12*sumAll)
+		cands = make([]sampleCand, 0, 1024)
+		for i, v := range logits {
+			if float64(v) >= thresh {
+				cands = append(cands, sampleCand{id: int32(i), v: v})
+			}
+		}
+		if len(cands) == 0 {
+			cands = make([]sampleCand, n)
+			for i, v := range logits {
+				cands[i] = sampleCand{id: int32(i), v: v}
+			}
+		}
+		sort.Slice(cands, func(i, j int) bool {
+			if cands[i].v != cands[j].v {
+				return cands[i].v > cands[j].v
+			}
+			return cands[i].id < cands[j].id
+		})
+		probs := make([]float64, len(cands))
+		var keptSum float64
+		for i, c := range cands {
+			p := math.Exp((float64(c.v)-maxV)*invT) / sumAll
+			probs[i] = p
+			keptSum += p
+		}
+		if keptSum > 0 {
+			for i := range probs {
+				probs[i] /= keptSum
+			}
+		}
+		return applyTopP(cands, probs, topP)
+	}
+
+	maxV := float64(cands[0].v)
+	invT := 1.0 / temp
+	probs := make([]float64, len(cands))
+	var sum float64
+	for i, c := range cands {
+		p := math.Exp((float64(c.v) - maxV) * invT)
+		probs[i] = p
+		sum += p
+	}
+	for i := range probs {
+		probs[i] /= sum
+	}
+	return applyTopP(cands, probs, topP)
+}
+
+func applyTopP(cands []sampleCand, probs []float64, topP float64) ([]sampleCand, []float64) {
+	if topP > 0 && topP < 1.0 {
+		var cum float64
+		cut := len(probs)
+		for i, p := range probs {
+			cum += p
+			if cum >= topP {
+				cut = i + 1
+				break
+			}
+		}
+		cands = cands[:cut]
+		probs = probs[:cut]
+		var sum float64
+		for _, p := range probs {
+			sum += p
+		}
+		if sum > 0 {
+			for i := range probs {
+				probs[i] /= sum
+			}
+		}
+	}
+	return cands, probs
+}
+
+func effectiveTemperature(params SamplingParams, inThinking bool) float64 {
 	temp := params.Temperature
 	if inThinking && params.ThinkingTemperature >= 0 {
 		temp = params.ThinkingTemperature
 	}
+	return temp
+}
+
+// Sample selects the next token ID from logits using greedy or (temp, top_k, top_p) sampling.
+func Sample(logits []float32, params SamplingParams, inThinking bool, pos uint64) int32 {
+	temp := effectiveTemperature(params, inThinking)
 	if temp <= 0 {
 		bestID := 0
 		bestVal := logits[0]
@@ -53,99 +235,75 @@ func Sample(logits []float32, params SamplingParams, inThinking bool, pos uint64
 		return int32(bestID)
 	}
 
-	type cand struct {
-		id int32
-		v  float32
-	}
-	// Pre-filter top-K candidates if TopK > 0 (fast partial scan)
-	k := params.TopK
-	if k <= 0 || k > len(logits) {
-		k = 256
-	}
-	if k > len(logits) {
-		k = len(logits)
-	}
-
-	// Keep top-k in a small slice (k is typically 20)
-	top := make([]cand, 0, k)
-	minIdx := 0
-	for i, v := range logits {
-		if len(top) < k {
-			top = append(top, cand{id: int32(i), v: v})
-			if len(top) == k {
-				minIdx = 0
-				for j := 1; j < k; j++ {
-					if top[j].v < top[minIdx].v {
-						minIdx = j
-					}
-				}
-			}
-		} else if v > top[minIdx].v {
-			top[minIdx] = cand{id: int32(i), v: v}
-			minIdx = 0
-			for j := 1; j < k; j++ {
-				if top[j].v < top[minIdx].v {
-					minIdx = j
-				}
-			}
-		}
-	}
-
-	sort.Slice(top, func(i, j int) bool {
-		if top[i].v != top[j].v {
-			return top[i].v > top[j].v
-		}
-		return top[i].id < top[j].id
-	})
-
-	maxV := float64(top[0].v)
-	invT := 1.0 / temp
-	probs := make([]float64, len(top))
-	var sum float64
-	for i, c := range top {
-		p := math.Exp((float64(c.v) - maxV) * invT)
-		probs[i] = p
-		sum += p
-	}
-	for i := range probs {
-		probs[i] /= sum
-	}
-
-	// Top-P nucleus truncation
-	topP := params.TopP
-	if topP > 0 && topP < 1.0 {
-		var cum float64
-		cut := len(probs)
-		for i, p := range probs {
-			cum += p
-			if cum >= topP {
-				cut = i + 1
-				break
-			}
-		}
-		top = top[:cut]
-		probs = probs[:cut]
-		sum = 0
-		for _, p := range probs {
-			sum += p
-		}
-		for i := range probs {
-			probs[i] /= sum
-		}
-	}
-
+	cands, probs := filteredDistribution(logits, temp, params.TopK, params.TopP)
 	u := deterministicRand(params.Seed, pos)
 	var acc float64
 	for i, p := range probs {
 		acc += p
-		if u <= acc {
-			return top[i].id
+		if u < acc {
+			return cands[i].id
 		}
 	}
-	return top[len(top)-1].id
+	return cands[len(cands)-1].id
 }
 
-// UpdateThinkingState tracks whether the model is currently inside a <think>...</think> block.
+// VerifyDraftTokenStochastic performs mathematically lossless Leviathan/Chen rejection sampling
+// for a deterministic draft token d (draft distribution q(x) = 1[x==d]):
+//   - Accepts d with probability p(d) (exact target probability after temp/top_k/top_p).
+//   - On rejection, resamples from exact normalized residual p(x)/(1-p(d)) for x != d.
+// Marginal distribution is mathematically 100% identical to Sample(logits, params, inThinking, pos)!
+func VerifyDraftTokenStochastic(logits []float32, draftTok int32, params SamplingParams, inThinking bool, pos uint64) (accepted bool, tok int32) {
+	temp := effectiveTemperature(params, inThinking)
+	if temp <= 0 {
+		bestID := int32(0)
+		bestVal := logits[0]
+		for i := 1; i < len(logits); i++ {
+			if logits[i] > bestVal {
+				bestVal = logits[i]
+				bestID = int32(i)
+			}
+		}
+		return bestID == draftTok, bestID
+	}
+
+	cands, probs := filteredDistribution(logits, temp, params.TopK, params.TopP)
+	pDraft := 0.0
+	draftIdx := -1
+	for i, c := range cands {
+		if c.id == draftTok {
+			pDraft = probs[i]
+			draftIdx = i
+			break
+		}
+	}
+	// Accept with probability min(1, p(d)/1) = p(d) using deterministic stream 1
+	uAccept := deterministicRand(params.Seed, pos)
+	if pDraft >= 1.0 || uAccept < pDraft {
+		return true, draftTok
+	}
+	// Resample from residual (p(x) - 1[x==d])_+ = p(x)/(1 - p(d)) for x != d using independent stream 2
+	uRes := deterministicRand(params.Seed^0x517CC1B727220A95, pos)
+	remSum := 1.0 - pDraft
+	if remSum <= 0 {
+		return true, draftTok
+	}
+	target := uRes * remSum
+	var acc float64
+	lastOther := cands[0].id
+	for i, p := range probs {
+		if i == draftIdx {
+			continue
+		}
+		lastOther = cands[i].id
+		acc += p
+		if target < acc {
+			return false, cands[i].id
+		}
+	}
+	return false, lastOther
+}
+
+// UpdateThinkingState tracks whether the token stream is currently inside <think>...</think>.
 func UpdateThinkingState(inThinking bool, tok int32) bool {
 	if tok == tokenizer.TokenThinkStart {
 		return true

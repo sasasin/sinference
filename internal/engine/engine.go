@@ -1,6 +1,9 @@
 package engine
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
@@ -42,8 +45,10 @@ type Options struct {
 	CopyRAMExperts     bool            // if true, copies complement experts into 512 MiB off-heap mmap segments; if false, uses Shard 2 mmap zero-copy
 	KVResidentCells    int             // VRAM resident KV cells per QSA layer (default 32768)
 	MaxContextLength   int             // max context length (0 = native 262144; 1048576 enables 1M YaRN factor=4)
-	KVQuant            string          // KV quantization mode: ""/"int8" (default), "k8v4", "q4_0"
-	CPUWorkers         int             // physical-core AVX2 workers (0 = auto 11 on 3900XT)
+	KVQuant              string          // KV quantization mode: ""/"int8" (default), "k8v4", "q4_0"
+	DeterministicPrefill bool            // OPTIN=0: strict deterministic FP32/FP16 Prefill (default false = OPTIN=1 fast)
+	CheckpointInterval   int             // off-heap prefix checkpoint interval in tokens (0 = default 16384; <0 = disable)
+	CPUWorkers           int             // physical-core AVX2 workers (0 = auto 11 on 3900XT)
 	VisionGate         <-chan struct{} // optional gate waited on right before sizing Tier 1 VRAM expert segments
 	Adapt                AdaptConfig     // dynamic VRAM expert cache with ADAPT_LAG=2 (default enabled unless AdaptSwaps==0)
 	DisableSpeculative   bool            // if true, forces T=1 non-speculative decode (useful for Gate A A/B verification)
@@ -142,9 +147,11 @@ type Metrics struct {
 
 // SessionState holds per-conversation GPU/CPU recurrent & KV state.
 type SessionState struct {
-	Pos    int
-	Tokens []int32
-	ESPOn  bool
+	Pos         int
+	Tokens      []int32
+	ESPOn       bool
+	ESPKey      string
+	checkpoints []*PrefixCheckpoint
 
 	// Last layer (layer 47) post-MoE 4-stream residual R [MaxBatchT * 10240] for MTP drafter!
 	LastR []float32
@@ -277,6 +284,10 @@ type Engine struct {
 	kvPfStageV       *vk.Buffer
 	kvPfStageKSc     *vk.Buffer
 	kvPfStageVSc     *vk.Buffer
+	cpStageBuf       *vk.Buffer // reusable HOST_CACHED staging buffer for off-heap 16K prefix checkpoints (~112 MiB, lazy)
+	hCPStage         []byte
+	checkpointIntv   int
+	optInFast        bool // true = OPTIN=1 (fast INT8/Q16 Prefill); false = OPTIN=0 (deterministic FP32/FP16 Prefill)
 	qsaLayerIdx      []int // layer -> 0..11 index for QSA layers (-1 for GDN)
 
 	// Phase 4 adaptive VRAM cache + speculative drafter + Phase 5 CoopMatrix Prefill + Phase 7 Resident Megakernel
@@ -348,6 +359,7 @@ type Engine struct {
 
 	// ESP control vector in VRAM (optional)
 	espLoaded bool
+	espDigest string    // SHA-256 digest of loaded control vector(s) for prefix cache isolation
 	espDirs   []uint64  // [48] BDA (0 if not steered)
 	espScales []float32 // [48]
 
@@ -560,6 +572,15 @@ func Load(opts Options) (*Engine, error) {
 		resCells = 256
 	}
 
+	optInFast := !opts.DeterministicPrefill
+	if os.Getenv("SINFERENCE_OPTIN") == "0" {
+		optInFast = false
+	}
+	cpIntv := opts.CheckpointInterval
+	if cpIntv == 0 {
+		cpIntv = DefaultCheckpointInterval
+	}
+
 	e := &Engine{
 		Cfg:                cfg,
 		Tokenizer:          tok,
@@ -578,6 +599,9 @@ func Load(opts Options) (*Engine, error) {
 		kvFlags:            kvQuantMode.KVFlags(),
 		maxCtx:             maxCtx,
 		kvPrefetchLayer:    -1,
+		kvPfStageLayer:     -1,
+		optInFast:          optInFast,
+		checkpointIntv:     cpIntv,
 		disableSpeculative: opts.DisableSpeculative,
 	}
 	gIdx, qIdx := 0, 0
@@ -720,6 +744,7 @@ func (e *Engine) Close() {
 	}
 	e.spillSegs = nil
 	if e.vkCtx != nil {
+		e.closeCheckpointResources()
 		e.closeKVStreamingResources()
 		e.closeMegakernel()
 		e.closeElasticBounce()
@@ -1623,6 +1648,14 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, espPath string) e
 				e.espScales[l] = float32(norm)
 			}
 		}
+		h := sha256.New()
+		h.Write([]byte("esp:project:4-44:"))
+		var tmp [4]byte
+		for l := 0; l < e.Cfg.BlockCount; l++ {
+			binary.LittleEndian.PutUint32(tmp[:], math.Float32bits(e.espScales[l]))
+			h.Write(tmp[:])
+		}
+		e.espDigest = hex.EncodeToString(h.Sum(nil)[:8])
 		e.espLoaded = true
 	}
 
@@ -1930,6 +1963,7 @@ func (e *Engine) DestroySession(st *SessionState) {
 		return
 	}
 	_ = e.waitKVPrefetch()
+	clearSessionCheckpoints(st)
 	e.kvPfStageLayer = -1
 	e.kvPfStageReadyP = 0
 	e.vkCtx.DestroyBuffer(st.pleConvHistBuf)
@@ -1962,11 +1996,20 @@ func (e *Engine) waitPendingCommit() error {
 func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 	_ = e.waitPendingCommit()
 	_ = e.waitKVPrefetch()
+	clearSessionCheckpoints(st)
 	e.kvPfStageLayer = -1
 	e.kvPfStageReadyP = 0
+	if e.mtp != nil {
+		e.mtp.Reset()
+	}
 	st.Pos = 0
 	st.Tokens = st.Tokens[:0]
 	st.ESPOn = espOn
+	if espOn {
+		st.ESPKey = e.espDigest
+	} else {
+		st.ESPKey = ""
+	}
 	for i := 0; i < 9; i++ {
 		clear(st.pleConvHist[i])
 	}
@@ -2147,9 +2190,13 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	}
 	st := e.activeSession
 
-	// Prefix cache check (strictly enforces ESPOn isolation per Section 3.6(D)!)
+	// Prefix cache & 16K off-heap checkpoint rollback (strictly enforces ESPOn + control-vector digest isolation per §3.6(D)!)
+	reqESPKey := ""
+	if req.ESPOn {
+		reqESPKey = e.espDigest
+	}
 	common := 0
-	if st.ESPOn == req.ESPOn && len(st.Tokens) > 0 {
+	if st.ESPOn == req.ESPOn && st.ESPKey == reqESPKey && len(st.Tokens) > 0 {
 		lim := len(st.Tokens)
 		if len(req.PromptTokens) < lim {
 			lim = len(req.PromptTokens)
@@ -2157,12 +2204,26 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		for common < lim && st.Tokens[common] == req.PromptTokens[common] {
 			common++
 		}
-		// Only reuse exact prefix if we haven't diverged past it (full prefix match; Phase 2 single-session checkpoint)
-		if common != len(st.Tokens) {
-			common = 0
-		}
 		// Need at least 1 token to run to obtain logits for next token
-		if common == len(req.PromptTokens) && common > 0 {
+		maxReuse := common
+		if maxReuse >= len(req.PromptTokens) {
+			maxReuse = len(req.PromptTokens) - 1
+		}
+		if maxReuse == len(st.Tokens) && maxReuse > 0 {
+			// Exact tail append: 0 ms reuse!
+			common = maxReuse
+		} else if maxReuse > 0 {
+			// Diverged or truncated prompt: restore deepest matching off-heap checkpoint <= maxReuse!
+			if cp := findBestCheckpoint(st, req.PromptTokens, maxReuse, req.ESPOn, reqESPKey); cp != nil {
+				if err := e.RestoreCheckpoint(st, cp); err != nil {
+					common = 0
+				} else {
+					common = cp.Pos
+				}
+			} else {
+				common = 0
+			}
+		} else {
 			common = 0
 		}
 	}
@@ -2220,6 +2281,10 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		}
 	}
 	prefillMS := float64(time.Since(tPrefill).Microseconds()) / 1000.0
+	// Save an off-heap prompt-end checkpoint when prompt is sizable so multi-turn branching/edits reuse the prefix!
+	if e.checkpointIntv > 0 && st.Pos >= 128 {
+		_ = e.SaveCheckpoint(st)
+	}
 	e.Metrics.TotalPromptTokens.Add(int64(len(toPrefill)))
 	if prefillMS > 0 {
 		e.Metrics.LastPrefillTokPerS = float64(len(toPrefill)) / (prefillMS / 1000.0)
@@ -2307,6 +2372,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					e.ProfileDecode.DraftHostMS += float64(time.Since(tDH).Microseconds()) / 1000.0
 				}
 				// 3. MTP Drafter (spec=3, MTP_CUM=0.2, 58,625-vocab narrowed head)
+				usedMTPDraft := false
 				if len(drafts) == 0 && e.mtp != nil {
 					if len(e.mtp.pendToks) > 0 {
 						tPop := time.Now()
@@ -2327,12 +2393,19 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					if e.mtpCumOverride > 0 {
 						minCum = e.mtpCumOverride
 					}
-					if md, errMTP := e.mtp.Draft(baseTok, lastR, st.Pos-1, specK, minCum); errMTP == nil && len(md) > 0 {
-						drafts = md
+					if md, errMTP := e.mtp.Draft(baseTok, lastR, st.Pos-1, specK, minCum); errMTP == nil {
+						usedMTPDraft = true // step 0 saved (baseTok, lastR) into MTP KV at st.Pos-1!
+						if len(md) > 0 {
+							drafts = md
+						}
 					}
 					if e.ProfileDecode != nil {
 						e.ProfileDecode.MTPDraftMS += float64(time.Since(tMTP).Microseconds()) / 1000.0
 					}
+				}
+				if len(drafts) > 0 && !usedMTPDraft && e.mtp != nil && st.Pos > 0 {
+					// Fix Phase 15 MTP 1-token KV hole: Suffix/Shadow skipped MTP.Draft(step=0), so enqueue (baseTok, lastR) at basePos-1!
+					e.mtp.EnqueueKV([]int32{baseTok}, lastR, st.Pos-1)
 				}
 			}
 
@@ -2358,8 +2431,11 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 						return nil, fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
 					}
 					tVer := time.Now()
-					vr = speculative.VerifyWindow(
+					vr = speculative.VerifyWindowStochastic(
 						winLogits, e.Cfg.VocabSize, drafts, basePos, inThinking, hasThinkTempSplit,
+						func(row []float32, draftTok int32, inThink bool, pos uint64) (bool, int32) {
+							return VerifyDraftTokenStochastic(row, draftTok, req.Sampling, inThink, pos)
+						},
 						func(row []float32, inThink bool, pos uint64) int32 {
 							return Sample(row, req.Sampling, inThink, pos)
 						},
@@ -2422,7 +2498,11 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					}
 					nextID = Sample(stepLogits, req.Sampling, inThinking, uint64(st.Pos))
 				}
-				if e.mtp != nil {
+				if e.mtp != nil && !e.disableSpeculative {
+					// Fix Phase 15 MTP 1-token KV hole on T=1 fallback: persist (baseTok, lastR) at old basePos-1 before updating lastR!
+					if st.Pos >= 2 && ((len(e.mtp.pendToks) == 0 && e.mtp.kvPos <= st.Pos-2) || (len(e.mtp.pendToks) > 0 && e.mtp.pendStartPos+len(e.mtp.pendToks) <= st.Pos-2)) {
+						e.mtp.EnqueueKV([]int32{baseTok}, lastR, st.Pos-2)
+					}
 					copy(lastR, st.LastR[:e.Cfg.HCD])
 				}
 				if isStop(nextID) {

@@ -143,8 +143,9 @@ func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
 
 // ChatMessage is a normalized message across OpenAI / Responses / Anthropic endpoints.
 type ChatMessage struct {
-	Role    string
-	Content string
+	Role             string
+	Content          string
+	ReasoningContent string
 }
 
 // RenderChatML formats messages and optional tool definitions using Qwen3.8 ChatML syntax.
@@ -188,6 +189,17 @@ func RenderChatML(msgs []ChatMessage, tools []any, enableThinking bool) string {
 			sb.WriteString("<|im_start|>user\n<tool_response>\n")
 			sb.WriteString(m.Content)
 			sb.WriteString("\n</tool_response><|im_end|>\n")
+			continue
+		}
+		if role == "assistant" {
+			// Match Shard 1 chat_template.jinja line 120: preserve <think>\n...\n</think>\n\n so multi-turn prefix cache matches!
+			sb.WriteString("<|im_start|>assistant\n<think>\n")
+			if rc := strings.TrimSpace(m.ReasoningContent); rc != "" {
+				sb.WriteString(rc)
+			}
+			sb.WriteString("\n</think>\n\n")
+			sb.WriteString(strings.TrimSpace(m.Content))
+			sb.WriteString("<|im_end|>\n")
 			continue
 		}
 		sb.WriteString("<|im_start|>")
