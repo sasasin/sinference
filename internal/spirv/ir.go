@@ -65,7 +65,9 @@ const (
 	MemSemAcquireRelease uint32 = 0x8
 	MemSemWorkgroupMem   uint32 = 0x100
 
-	GroupOpReduce uint32 = 0
+	GroupOpReduce        uint32 = 0
+	GroupOpInclusiveScan uint32 = 1
+	GroupOpExclusiveScan uint32 = 2
 
 	// GLSL.std.450 instruction numbers
 	GLSLFAbs           uint32 = 4
@@ -645,6 +647,12 @@ func (kb *KernelBuilder) SiLU(x uint32) uint32 {
 func (kb *KernelBuilder) SubgroupUAdd(v uint32) uint32 {
 	r := kb.M.NewID()
 	kb.M.Op(OpGroupNonUniformIAdd, kb.TU32, r, kb.CScopeSub, GroupOpReduce, v)
+	return r
+}
+
+func (kb *KernelBuilder) SubgroupExclusiveAddU32(v uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpGroupNonUniformIAdd, kb.TU32, r, kb.CScopeSub, GroupOpExclusiveScan, v)
 	return r
 }
 

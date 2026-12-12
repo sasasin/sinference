@@ -196,3 +196,33 @@ func TestElasticEndpointsSafeWhenUnloaded(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+func TestPhase15MultiTurnThinkPrefixMatch(t *testing.T) {
+	turn1 := RenderChatML([]ChatMessage{
+		{Role: "system", Content: "You are concise."},
+		{Role: "user", Content: "What is 2+2?"},
+	}, nil, false)
+	turn1Full := turn1 + "4<|im_end|>\n"
+	turn2 := RenderChatML([]ChatMessage{
+		{Role: "system", Content: "You are concise."},
+		{Role: "user", Content: "What is 2+2?"},
+		{Role: "assistant", Content: "4"},
+		{Role: "user", Content: "And 3+3?"},
+	}, nil, false)
+	if !strings.HasPrefix(turn2, turn1Full) {
+		t.Fatalf("Turn 2 broke Turn 1 prefix cache!\nturn1Full:\n%q\nturn2:\n%q", turn1Full, turn2)
+	}
+
+	turn1Think := RenderChatML([]ChatMessage{
+		{Role: "user", Content: "Solve 2+2."},
+	}, nil, true)
+	turn1ThinkFull := turn1Think + "2+2 is 4.\n</think>\n\n4<|im_end|>\n"
+	turn2Think := RenderChatML([]ChatMessage{
+		{Role: "user", Content: "Solve 2+2."},
+		{Role: "assistant", ReasoningContent: "2+2 is 4.", Content: "4"},
+		{Role: "user", Content: "Now 3+3."},
+	}, nil, true)
+	if !strings.HasPrefix(turn2Think, turn1ThinkFull) {
+		t.Fatalf("Turn 2 (thinking) broke Turn 1 prefix cache!\nturn1ThinkFull:\n%q\nturn2Think:\n%q", turn1ThinkFull, turn2Think)
+	}
+}

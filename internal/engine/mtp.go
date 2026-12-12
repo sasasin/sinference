@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"sort"
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/gguf"
@@ -87,6 +88,9 @@ type MTPDrafter struct {
 	vScale   *vk.Buffer
 	idxKRaw  [][]float32
 	idxPool  [][]float32
+	idxDead  []float32
+	scIdxQK  *vk.Buffer // [MaxBatchT * 640] F32 HOST_CACHED (512 Q + 128 K fused indexer projection!)
+	hIdxQK   []float32
 
 	// Reusable scratch for MTP (ReBAR write-only inputs, pure DEVICE_LOCAL logits, 8B HOST_CACHED top1 output!)
 	scEmbIn   *vk.Buffer
@@ -560,6 +564,12 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 		return nil, err
 	}
 	m.hPosU32 = unsafe.Slice((*uint32)(p), 16)
+	if m.scIdxQK, p, err = allocHostCached(uint64(MaxBatchT * (eng.Cfg.IdxHeads + 1) * eng.Cfg.IdxKeyDim * 4)); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.hIdxQK = unsafe.Slice((*float32)(p), MaxBatchT*(eng.Cfg.IdxHeads+1)*eng.Cfg.IdxKeyDim)
+	m.idxDead = make([]float32, eng.Cfg.IdxKeyDim)
 
 	if m.cb, err = eng.vkCtx.AllocCommandBuffer(eng.cmdPool); err != nil {
 		m.Close()
@@ -633,6 +643,86 @@ func (m *MTPDrafter) Reset() {
 	m.idxPool = m.idxPool[:0]
 	m.pendToks = m.pendToks[:0]
 	m.pendR = m.pendR[:0]
+	m.lastSelLen = 0
+}
+
+// Rollback truncates MTP's KV & Block Indexer state back to main-model position pos (MTP holds 0..pos-2).
+func (m *MTPDrafter) Rollback(pos int) {
+	if m == nil {
+		return
+	}
+	mtpLen := pos - 1
+	if mtpLen < 0 {
+		mtpLen = 0
+	}
+	if m.kvPos > mtpLen {
+		m.kvPos = mtpLen
+	}
+	if len(m.idxKRaw) > mtpLen {
+		m.idxKRaw = m.idxKRaw[:mtpLen]
+	}
+	poolLen := mtpLen / m.eng.Cfg.CompressRatio
+	if len(m.idxPool) > poolLen {
+		m.idxPool = m.idxPool[:poolLen]
+	}
+	m.pendToks = m.pendToks[:0]
+	m.pendR = m.pendR[:0]
+	m.lastSelLen = 0
+}
+
+// recordIdxK appends raw indexer K vectors from m.hIdxQK (offset 512 per token) at positions [startPos..startPos+bt-1].
+func (m *MTPDrafter) recordIdxK(startPos, bt int) {
+	cfg := &m.eng.Cfg
+	kd := cfg.IdxKeyDim
+	qDim := cfg.IdxHeads * kd // 512
+	stride := qDim + kd       // 640
+	for t := 0; t < bt; t++ {
+		pos := startPos + t
+		rawK := make([]float32, kd)
+		copy(rawK, m.hIdxQK[t*stride+qDim:t*stride+stride])
+		if pos < len(m.idxKRaw) {
+			m.idxKRaw[pos] = rawK
+		} else {
+			for len(m.idxKRaw) < pos {
+				m.idxKRaw = append(m.idxKRaw, make([]float32, kd))
+			}
+			m.idxKRaw = append(m.idxKRaw, rawK)
+		}
+		if pos == 0 {
+			rmsNormCPU(m.idxDead, rawK, m.idxKNorm, cfg.RMSNormEps)
+			if m.eng.ropeMScale != 1.0 {
+				for d := 0; d < cfg.RoPEDim; d++ {
+					m.idxDead[d] *= m.eng.ropeMScale
+				}
+			}
+		}
+		nKV := pos + 1
+		if nKV%cfg.CompressRatio == 0 {
+			b := nKV/cfg.CompressRatio - 1
+			meanK := make([]float32, kd)
+			for j := 0; j < cfg.CompressRatio; j++ {
+				src := m.idxKRaw[b*cfg.CompressRatio+j]
+				for d := 0; d < kd; d++ {
+					meanK[d] += src[d]
+				}
+			}
+			invR := float32(1.0 / float64(cfg.CompressRatio))
+			for d := 0; d < kd; d++ {
+				meanK[d] *= invR
+			}
+			pooled := make([]float32, kd)
+			rmsNormCPU(pooled, meanK, m.idxKNorm, cfg.RMSNormEps)
+			applyPartialRoPEYaRNCPU(pooled, b*cfg.CompressRatio, cfg.RoPEDim, m.eng.ropeInvFreq[:], m.eng.ropeMScale)
+			if b < len(m.idxPool) {
+				m.idxPool[b] = pooled
+			} else {
+				for len(m.idxPool) < b {
+					m.idxPool = append(m.idxPool, make([]float32, kd))
+				}
+				m.idxPool = append(m.idxPool, pooled)
+			}
+		}
+	}
 }
 
 // EnqueueKV lazily queues committed (tokens, R_48) pairs for MTP KV cache population.
@@ -685,6 +775,148 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 			off := c * cfg.D
 			rmsNormCPU(m.hHidIn[off:off+cfg.D], rIn[off:off+cfg.D], m.preFcNormHid[off:off+cfg.D], cfg.RMSNormEps)
 		}
+	}
+
+	// Long-context path (pos > 2051): use MTP's trained Block Indexer (idxQKProj + idxQNorm/idxKNorm + ReLU Top-512)!
+	useMTPIndexer := (pos+1) > (cfg.IdxTopK+cfg.CompressRatio-1) && m.idxQKProj.bda != 0 && len(m.idxPool) >= cfg.IdxTopK/cfg.CompressRatio
+	if useMTPIndexer {
+		// Part 1: Fuse R + HC_Attn + attnQ/K/V + idxQKProj + QSANormRoPEKV
+		e.hESPFlag[0] = 0
+		if err := e.vkCtx.BeginCmd(m.cb, vk.CmdUsageOneTime); err != nil {
+			return 0, 0, nil, err
+		}
+		hidInBDA := m.scHidIn.BDA
+		if gpuResR {
+			pcRN := spirv.HCWriteNormBatchPushConst{
+				RAddr: e.scR.BDA, XNAddr: m.scHidNormDev.BDA, NormWAddr: m.preFcNormHidGPU,
+				PrevOutAddr: e.scPrevOut.BDA, PrevInjAddr: e.scPrevInj.BDA,
+				ESPFlagAddr: e.scESPFlag.BDA,
+				D: uint32(cfg.D), HasPrev: 0, DoNorm: 1,
+			}
+			e.vkCtx.CmdBindDispatch(m.cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint32(unsafe.Sizeof(pcRN)), 4, 1, 1)
+			e.vkCtx.CmdBarrierCompute(m.cb)
+			hidInBDA = m.scHidNormDev.BDA
+		}
+		e.cmdMatVecBatch(m.cb, m.fcEmb, m.scEmbIn.BDA, m.scEmbProj.BDA, 1, 1.0, 0)
+		e.cmdMatVecBatch(m.cb, m.fcHid, hidInBDA, m.scHidProj.BDA, 4, 1.0, 0)
+		e.vkCtx.CmdBarrierCompute(m.cb)
+		pcFuse := spirv.ElemPushConst{AAddr: m.scEmbProj.BDA, BAddr: m.scHidProj.BDA, CAddr: e.scR.BDA, Count: uint32(cfg.D)}
+		e.vkCtx.CmdBindDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), 1, 1)
+		e.vkCtx.CmdBarrierCompute(m.cb)
+		if e.mega != nil {
+			e.cmdFusedHCRead(m.cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+		} else {
+			e.recordHCReadBatch(m.cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
+		}
+		e.cmdMatVecBatch(m.cb, m.attnQ, e.scX.BDA, e.scQFull.BDA, 1, 1.0, 0)
+		e.cmdMatVecBatch(m.cb, m.attnK, e.scX.BDA, e.scKCur.BDA, 1, 1.0, 0)
+		e.cmdMatVecBatch(m.cb, m.attnV, e.scX.BDA, e.scVCur.BDA, 1, 1.0, 0)
+		e.cmdMatVecBatch(m.cb, m.idxQKProj, e.scX.BDA, m.scIdxQK.BDA, 1, 1.0, 0)
+		e.vkCtx.CmdBarrierCompute(m.cb)
+		pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+			QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
+			QNormWAddr: m.attnQNorm, KNormWAddr: m.attnKNorm,
+			KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
+			KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
+			BasePos: uint32(pos), ResidentCells: uint32(m.resCells),
+			RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
+		}
+		e.vkCtx.CmdBindDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
+		if err := e.vkCtx.EndCmd(m.cb); err != nil {
+			return 0, 0, nil, err
+		}
+		if err := e.vkCtx.SubmitAndWait(0, m.cb); err != nil {
+			return 0, 0, nil, err
+		}
+		if saveKV {
+			m.recordIdxK(pos, 1)
+			m.kvPos = pos + 1
+		}
+		// Score MTP pooled blocks (restrict to resident ring window [pos-resCells+1 .. pos]!)
+		kd := cfg.IdxKeyDim
+		idxQ := make([]float32, cfg.IdxHeads*kd)
+		copy(idxQ, m.hIdxQK[:cfg.IdxHeads*kd])
+		for ih := 0; ih < cfg.IdxHeads; ih++ {
+			iq := idxQ[ih*kd : (ih+1)*kd]
+			rmsNormCPU(iq, iq, m.idxQNorm, cfg.RMSNormEps)
+			applyPartialRoPEYaRNCPU(iq, pos, cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
+		}
+		nKV := pos + 1
+		nBlocks := nKV / cfg.CompressRatio
+		if nBlocks > len(m.idxPool) {
+			nBlocks = len(m.idxPool)
+		}
+		minBlk := 0
+		if pos+1 > m.resCells {
+			minBlk = (pos + 1 - m.resCells + cfg.CompressRatio - 1) / cfg.CompressRatio
+		}
+		type bSc struct {
+			b int
+			s float32
+		}
+		scores := make([]bSc, 0, nBlocks-minBlk)
+		for b := minBlk; b < nBlocks; b++ {
+			pb := m.idxPool[b]
+			var sc float32
+			for ih := 0; ih < cfg.IdxHeads; ih++ {
+				iq := idxQ[ih*kd : (ih+1)*kd]
+				var dot float32
+				for d := 0; d < kd; d++ {
+					dot += iq[d] * pb[d]
+				}
+				if dot > 0 {
+					sc += dot
+				}
+			}
+			scores = append(scores, bSc{b: b, s: sc})
+		}
+		sort.Slice(scores, func(i, j int) bool {
+			if scores[i].s != scores[j].s {
+				return scores[i].s > scores[j].s
+			}
+			return scores[i].b < scores[j].b
+		})
+		topB := cfg.IdxTopK / cfg.CompressRatio
+		if topB > len(scores) {
+			topB = len(scores)
+		}
+		chosen := make([]int, topB)
+		for i := 0; i < topB; i++ {
+			chosen[i] = scores[i].b
+		}
+		sort.Ints(chosen)
+		idxCount := 0
+		for _, b := range chosen {
+			for j := 0; j < cfg.CompressRatio; j++ {
+				e.hSel[idxCount] = uint32((b*cfg.CompressRatio + j) % m.resCells)
+				idxCount++
+			}
+		}
+		for p := nBlocks * cfg.CompressRatio; p <= pos; p++ {
+			e.hSel[idxCount] = uint32(p % m.resCells)
+			idxCount++
+		}
+		e.hWidths[0] = uint32(idxCount)
+		m.lastSelLen = 0
+
+		// Part 2: QSA Attention + Output + MoE + Draft Head + Argmax
+		if err := e.vkCtx.BeginCmd(m.cb, vk.CmdUsageOneTime); err != nil {
+			return 0, 0, nil, err
+		}
+		m.recordStepPostQNormCB(m.cb)
+		if err := e.vkCtx.EndCmd(m.cb); err != nil {
+			return 0, 0, nil, err
+		}
+		if err := e.vkCtx.SubmitAndWait(0, m.cb); err != nil {
+			return 0, 0, nil, err
+		}
+		bestIdx := int(m.hTop1U32[0])
+		topProb := m.hTop1F32[1]
+		predTok := int32(bestIdx)
+		if len(m.draftVocabIDs) > 0 && bestIdx < len(m.draftVocabIDs) {
+			predTok = m.draftVocabIDs[bestIdx]
+		}
+		return predTok, topProb, nil, nil
 	}
 
 	// Build MTP QSA selection list BEFORE GPU submit (O(1) incremental append on step>=1 when pos < IdxTopK!)
@@ -794,10 +1026,16 @@ func (m *MTPDrafter) recordStepCB(cb *vk.CommandBuffer, basePos uint32, basePosP
 		KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
 		KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
 		BasePos: basePos, ResidentCells: uint32(m.resCells), BasePosPtr: basePosPtr,
+		RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
 	}
 	e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
+	m.recordStepPostQNormCB(cb)
+}
 
+func (m *MTPDrafter) recordStepPostQNormCB(cb *vk.CommandBuffer) {
+	e := m.eng
+	cfg := &e.Cfg
 	pcAttn := spirv.QSAAttentionBatchPushConst{
 		QFullAddr: e.scQFull.BDA,
 		KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
@@ -929,9 +1167,12 @@ func (m *MTPDrafter) PopulateKVBatch(tokens []int32, rFlat []float32, startPos i
 		}
 		e.vkCtx.CmdBarrierCompute(m.cb)
 		e.recordHCReadBatch(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
-		// Skip m.attnQ (63 MB BF16): only K and V are needed to populate KV cache!
+		// Skip m.attnQ (63 MB BF16): only K, V, and idxQKProj (3.2 MB) are needed to populate KV & Block Indexer!
 		e.cmdMatVecBatch(m.cb, m.attnK, e.scX.BDA, e.scKCur.BDA, bt, 1.0, 0)
 		e.cmdMatVecBatch(m.cb, m.attnV, e.scX.BDA, e.scVCur.BDA, bt, 1.0, 0)
+		if m.idxQKProj.bda != 0 {
+			e.cmdMatVecBatch(m.cb, m.idxQKProj, e.scX.BDA, m.scIdxQK.BDA, bt, 1.0, 0)
+		}
 		e.vkCtx.CmdBarrierCompute(m.cb)
 		pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
 			QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
@@ -939,6 +1180,7 @@ func (m *MTPDrafter) PopulateKVBatch(tokens []int32, rFlat []float32, startPos i
 			KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
 			KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
 			BasePos: uint32(startPos + off), ResidentCells: uint32(m.resCells),
+			RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
 		}
 		e.vkCtx.CmdBindDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1)
 		if err := e.vkCtx.EndCmd(m.cb); err != nil {
@@ -946,6 +1188,9 @@ func (m *MTPDrafter) PopulateKVBatch(tokens []int32, rFlat []float32, startPos i
 		}
 		if err := e.vkCtx.SubmitAndWait(0, m.cb); err != nil {
 			return err
+		}
+		if m.idxQKProj.bda != 0 {
+			m.recordIdxK(startPos+off, bt)
 		}
 		m.kvPos = startPos + off + bt
 	}

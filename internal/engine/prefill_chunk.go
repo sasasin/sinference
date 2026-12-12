@@ -475,6 +475,11 @@ func (e *Engine) cmdPrefillDenseFP16(cb *vk.CommandBuffer, ps *prefillState, gt 
 // cmdPrefillDenseS8 dispatches Y[T, N] = W[N, K] @ X[T, K] using 396-TOPS 128x128 S8xS8->S32 CoopMatrix (Q8_0/Q6_K)
 // or exact FP16 CoopMatrix (for BF16/F32 tensors). kBlock: 0 (per-row), 256 (per-256), or 512 (per-512).
 func (e *Engine) cmdPrefillDenseS8(cb *vk.CommandBuffer, ps *prefillState, gt gpuTensor, xF32BDA, xS8BDA, xScBDA, yBDA uint64, T int, flags uint32, kBlock uint32) {
+	if !e.optInFast && xF32BDA != 0 {
+		// OPTIN=0: exact FP16 CoopMatrix on FP16 ws.X activations (zero S8 activation quantization!)
+		e.cmdPrefillDenseFP16F16X(cb, ps, gt, xF32BDA, yBDA, 0, T, flags)
+		return
+	}
 	ws := ps.ws
 	switch gt.typ {
 	case gguf.TypeQ8_0, gguf.TypeQ6_K:
@@ -728,6 +733,10 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 	}
 	spans := prefill.PlanChunks(len(tokens), maxChunk)
 	var lastLogits []float32
+	lastCPBucket := 0
+	if e.checkpointIntv > 0 {
+		lastCPBucket = st.Pos / e.checkpointIntv
+	}
 	for ci, sp := range spans {
 		isLast := (ci == len(spans)-1)
 		lg, err := e.prefillSingleChunk(ps, st, tokens[sp.Start:sp.End], computeLastLogits && isLast, espOn)
@@ -736,6 +745,13 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 		}
 		if isLast {
 			lastLogits = lg
+		}
+		// Auto-save off-heap 16K prefix checkpoint whenever st.Pos crosses a checkpointIntv boundary!
+		if e.checkpointIntv > 0 && !isLast {
+			if curBucket := st.Pos / e.checkpointIntv; curBucket > lastCPBucket {
+				_ = e.SaveCheckpoint(st)
+				lastCPBucket = curBucket
+			}
 		}
 	}
 	if err := e.waitKVPrefetch(); err != nil {
@@ -1112,16 +1128,16 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			}
 		}
 
-		// Determine Q16 flags for this layer's Attn & FFN HC passes
+		// Determine Q16 flags for this layer's Attn & FFN HC passes (disabled when OPTIN=0 for FP32 determinism!)
 		hasPrevAttn := (l > 0 && !gl.hasPLE)
-		useQ16InAttn := (l >= 2 && l <= 40)
-		useQ16OutAttn := (l >= 1 && l <= 39)
-		prevIsQ16Attn := (l >= 2 && l <= 40)
+		useQ16InAttn := e.optInFast && (l >= 2 && l <= 40)
+		useQ16OutAttn := e.optInFast && (l >= 1 && l <= 39)
+		prevIsQ16Attn := e.optInFast && (l >= 2 && l <= 40)
 		espLayerAttn := l - 1
 		if !hasPrevAttn {
 			espLayerAttn = -1
 		}
-		useQ16FFN := (l >= 1 && l <= 39)
+		useQ16FFN := e.optInFast && (l >= 1 && l <= 39)
 
 		// --- Mixer (GDN or QSA) + HC_FFN + Router + Shared Expert ---
 		if !gl.isQSA {
@@ -1172,7 +1188,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			}
 			// Store QKVIn (attnQKV -> GDNConvL2) AND QKVOut (GDNConvL2 -> GDNChunkPrep/OutNorm) in packed FP16
 			// (-54 GB GDDR6 across 36 layers!), while strictly keeping Z (attnGate) in F32 for Gate B accuracy!
-			qkvInF16 := (gl.attnQKV.typ == gguf.TypeQ8_0 || gl.attnQKV.typ == gguf.TypeQ6_K)
+			qkvInF16 := e.optInFast && (gl.attnQKV.typ == gguf.TypeQ8_0 || gl.attnQKV.typ == gguf.TypeQ6_K)
 			var qkvOutFlags, convPad uint32
 			chkPad := uint32(1) // bit 0: GDNChunkOutNorm writes FP16 GDNOut directly to dead wChunkBDA!
 			pPrep := ps.pGDNChunkPrep
@@ -1228,7 +1244,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			if e.GPUProf != nil {
 				e.GPUProf.SetScope("Prefill/GDN_SSMOut", l)
 			}
-			if gl.ssmOut.typ == gguf.TypeQ8_0 || gl.ssmOut.typ == gguf.TypeQ6_K {
+			if e.optInFast && (gl.ssmOut.typ == gguf.TypeQ8_0 || gl.ssmOut.typ == gguf.TypeQ6_K) {
 				outS8BDA := ws.Buf10K.BDA
 				outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.ssmOut.cols))
 				e.cmdQuantBlk256F16ToS8(e.cbA, ps, wChunkBDA, outS8BDA, outScBDA, T, int(gl.ssmOut.cols))
@@ -1698,7 +1714,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			preSlotByID = &res.slotByID
 		}
 		var moeErr error
-		pendingSem, prevPreHalfFreeSem, lastMoEHalf, moeErr = e.runPrefillMoELayer(ps, l, T, l >= 1 && l <= 39, shExpSig, preHalf, preSlots, preSlotByID)
+		pendingSem, prevPreHalfFreeSem, lastMoEHalf, moeErr = e.runPrefillMoELayer(ps, l, T, useQ16FFN, shExpSig, preHalf, preSlots, preSlotByID)
 		if moeErr != nil {
 			return nil, fmt.Errorf("layer %d MoE: %w", l, moeErr)
 		}
@@ -1821,6 +1837,14 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState
 	if e.kvPfStageLayer == l && e.kvPfStageReadyP > 0 && e.kvPfStageK != nil {
 		sysK, sysV, sysKSc, sysVSc = e.kvPfStageK.BDA, e.kvPfStageV.BDA, e.kvPfStageKSc.BDA, e.kvPfStageVSc.BDA
 	}
+	useExactFP32Attn := !e.optInFast && e.kvQuant == KVQuantINT8
+	outStrideElem := uint64(cfg.NHead * cfg.HeadDim)
+	outAddr := ws.Buf6K.BDA + uint64(tOff)*outStrideElem*2 // Pad=1 packed FP16!
+	padFlag := uint32(1)
+	if useExactFP32Attn {
+		outAddr = ws.Buf6K.BDA + uint64(tOff)*outStrideElem*4 // OPTIN=0: exact FP32 output!
+		padFlag = 0
+	}
 	pcAttn := spirv.QSAAttentionBatchPushConst{
 		QFullAddr:      ws.Buf12K.BDA + uint64(tOff)*uint64(cfg.NHead*2*cfg.HeadDim)*4,
 		KCacheAddr:     st.qsaKCache[l].BDA,
@@ -1829,9 +1853,9 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState
 		VScaleAddr:     st.qsaVScale[l].BDA,
 		SelAddr:        selBDA + uint64(tOff)*prefill.QSASelStride*4,
 		WidthsAddr:     widthsBDA + uint64(tOff)*4,
-		OutAddr:        ws.Buf6K.BDA + uint64(tOff)*uint64(cfg.NHead*cfg.HeadDim)*2, // Pad=1 packed FP16!
+		OutAddr:        outAddr,
 		SelStride:      prefill.QSASelStride,
-		Pad:            1, // Pad=1: write packed FP16 directly!
+		Pad:            padFlag,
 		PageToSlotAddr: ks.pageToSlotBuf.BDA,
 		KVFlags:        e.kvFlags,
 		SysKCacheAddr:  sysK,
@@ -1839,7 +1863,9 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState
 		SysKScaleAddr:  sysKSc,
 		SysVScaleAddr:  sysVSc,
 	}
-	if e.kvQuant == KVQuantINT8 {
+	if useExactFP32Attn {
+		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(subT), 1)
+	} else if e.kvQuant == KVQuantINT8 {
 		e.vkCtx.CmdBindDispatch(cb, ps.pQSAAttn, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHeadKV), uint32(subT), 1)
 	} else {
 		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnQuant, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(subT), 1)
@@ -1849,8 +1875,10 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState
 
 func (e *Engine) recordPrefillQSAPostAttn(cb *vk.CommandBuffer, ps *prefillState, gl *gpuLayer, T int, useQ16FFN bool) {
 	ws := ps.ws
-	// attnOutput: quantize FP16 QSAOut -> per-256 S8 in dead ws.Buf10K -> 396-TOPS S8 GEMM!
-	if gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K {
+	if !e.optInFast && e.kvQuant == KVQuantINT8 {
+		// OPTIN=0: ws.Buf6K holds exact FP32 QSAOut -> FP16 CoopMatrix without S8 quantization!
+		e.cmdPrefillDenseFP16(cb, ps, gl.attnOutput, ws.Buf6K.BDA, ws.PrevOut.BDA, T, 0)
+	} else if gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K {
 		outS8BDA := ws.Buf10K.BDA
 		outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.attnOutput.cols))
 		e.cmdQuantBlk256F16ToS8(cb, ps, ws.Buf6K.BDA, outS8BDA, outScBDA, T, int(gl.attnOutput.cols))

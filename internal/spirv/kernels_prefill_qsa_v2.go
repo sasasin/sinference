@@ -2467,6 +2467,12 @@ func QSATopKSelectV2Shader() []uint32 {
 	kb.M.Op(OpVariable, tPtrU32, vAcc, StorageFunction)
 	vFound := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrU32, vFound, StorageFunction)
+	vEqCnt := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrU32, vEqCnt, StorageFunction)
+	vEqMask := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrU32, vEqMask, StorageFunction)
+	vEqRank := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrU32, vEqRank, StorageFunction)
 
 	t := kb.WGIdX()
 	lid := kb.LocalIdx()
@@ -2668,17 +2674,19 @@ func QSATopKSelectV2Shader() []uint32 {
 					kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C1, totNZ)
 					kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C3, kb.ISub(topKB, totNZ))
 				})
-				// Disjoint Pass 2 cursors: [0..strictCount-1] for bkt > threshBkt, [strictCount..topKB-1] for bkt == threshBkt!
+				// Pass 2A cursor [0..strictCount-1] for bkt > threshBkt; Pass 2B deterministic counter [4] = 0..eqLimit
 				kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C2, kb.C0)
-				kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C4, kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C1))
+				kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C4, kb.C0)
 			})
 			kb.WorkgroupBarrier()
 
-			// Fused Single-Pass Pass 2: GroupMax >= threshBkt -> 1 LoadVec4U32 -> fill disjoint (> / ==) slices!
+			// Pass 2A: Collect ALL blocks strictly above threshBkt (strictCount < topKB -> all fit, sorted by bitonic sort!)
 			threshBkt := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C0)
+			strictCount := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C1)
+			eqLimit := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C3)
 			kb.ForU32(lid, nValidGroups, c256, func(g uint32) {
 				gmBkt := scoreToBkt(kb.LoadF32(gmBuf, kb.IAdd(gmBase, g)))
-				kb.If(kb.UGe(gmBkt, threshBkt), func() {
+				kb.If(kb.UGt(gmBkt, threshBkt), func() {
 					sv4 := kb.LoadVec4U32(scV4Buf, kb.IAdd(gmBase, g))
 					bStart := kb.Shl(g, kb.C3)
 					for wi := uint32(0); wi < 4; wi++ {
@@ -2688,17 +2696,10 @@ func QSATopKSelectV2Shader() []uint32 {
 							b := kb.IAdd(bStart, kb.M.ConstantU32(kb.TU32, wi*2+pair))
 							kb.If(kb.ULt(b, nValid), func() {
 								bkt := scoreToBkt(kb.Extract(kb.TF32, p, pair))
-								kb.IfElse(kb.UGt(bkt, threshBkt), func() {
+								kb.If(kb.UGt(bkt, threshBkt), func() {
 									slot := kb.AtomicAddSharedU32(smemCtrl, ptrCtrl, kb.C2, kb.C1)
 									kb.If(kb.ULt(slot, topKB), func() {
 										kb.StoreSharedU32(smemChosen, ptrChosen, slot, b)
-									})
-								}, func() {
-									kb.If(kb.IEq(bkt, threshBkt), func() {
-										slot := kb.AtomicAddSharedU32(smemCtrl, ptrCtrl, kb.C4, kb.C1)
-										kb.If(kb.ULt(slot, topKB), func() {
-											kb.StoreSharedU32(smemChosen, ptrChosen, slot, b)
-										})
 									})
 								})
 							})
@@ -2707,6 +2708,83 @@ func QSATopKSelectV2Shader() []uint32 {
 				})
 			})
 			kb.WorkgroupBarrier()
+
+			// Pass 2B: 100% DETERMINISTIC lower-block-ID tie-breaking for bkt == threshBkt (Spec §2.4(D) Trap 8)!
+			// Uses wave exclusive prefix sums over ascending 256-group chunks -> zero atomic race, identical across runs!
+			kb.If(kb.UGt(eqLimit, kb.C0), func() {
+				kb.ForU32(kb.C0, nValidGroups, c256, func(gBase uint32) {
+					curEq := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C4)
+					kb.If(kb.ULt(curEq, eqLimit), func() {
+						kb.M.Op(OpStore, vEqCnt, kb.C0)
+						kb.M.Op(OpStore, vEqMask, kb.C0)
+						g := kb.IAdd(gBase, lid)
+						kb.If(kb.ULt(g, nValidGroups), func() {
+							gmBkt := scoreToBkt(kb.LoadF32(gmBuf, kb.IAdd(gmBase, g)))
+							kb.If(kb.UGe(gmBkt, threshBkt), func() {
+								sv4 := kb.LoadVec4U32(scV4Buf, kb.IAdd(gmBase, g))
+								bStart := kb.Shl(g, kb.C3)
+								for wi := uint32(0); wi < 4; wi++ {
+									p := kb.M.NewID()
+									kb.M.Op(OpExtInst, kb.TVec2F32, p, kb.GLSL, GLSLUnpackHalf2x16, kb.Extract(kb.TU32, sv4, wi))
+									for pair := uint32(0); pair < 2; pair++ {
+										bitIdx := wi*2 + pair
+										b := kb.IAdd(bStart, kb.M.ConstantU32(kb.TU32, bitIdx))
+										kb.If(kb.ULt(b, nValid), func() {
+											bkt := scoreToBkt(kb.Extract(kb.TF32, p, pair))
+											kb.If(kb.IEq(bkt, threshBkt), func() {
+												c := kb.M.NewID()
+												kb.M.Op(OpLoad, kb.TU32, c, vEqCnt)
+												kb.M.Op(OpStore, vEqCnt, kb.IAdd(c, kb.C1))
+												m := kb.M.NewID()
+												kb.M.Op(OpLoad, kb.TU32, m, vEqMask)
+												kb.M.Op(OpStore, vEqMask, kb.BitOr(m, kb.M.ConstantU32(kb.TU32, 1<<bitIdx)))
+											})
+										})
+									}
+								}
+							})
+						})
+						eqCnt := kb.M.NewID()
+						kb.M.Op(OpLoad, kb.TU32, eqCnt, vEqCnt)
+						inWave := kb.SubgroupExclusiveAddU32(eqCnt)
+						waveTot := kb.SubgroupUAdd(eqCnt)
+						kb.If(kb.IEq(lane, kb.C0), func() {
+							kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.IAdd(kb.C8, subID), waveTot)
+						})
+						kb.WorkgroupBarrier()
+						// Compute exact ascending wave prefix (0..7) + total chunk matches
+						wavePref := kb.C0
+						chunkTot := kb.C0
+						for w := uint32(0); w < 8; w++ {
+							cw := kb.M.ConstantU32(kb.TU32, w)
+							wv := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.IAdd(kb.C8, cw))
+							wavePref = kb.IAdd(wavePref, kb.Select(kb.TU32, kb.ULt(cw, subID), wv, kb.C0))
+							chunkTot = kb.IAdd(chunkTot, wv)
+						}
+						kb.If(kb.UGt(eqCnt, kb.C0), func() {
+							eqMask := kb.M.NewID()
+							kb.M.Op(OpLoad, kb.TU32, eqMask, vEqMask)
+							kb.M.Op(OpStore, vEqRank, kb.IAdd(curEq, kb.IAdd(wavePref, inWave)))
+							bStart := kb.Shl(g, kb.C3)
+							for bitIdx := uint32(0); bitIdx < 8; bitIdx++ {
+								kb.If(kb.INe(kb.BitAnd(eqMask, kb.M.ConstantU32(kb.TU32, 1<<bitIdx)), kb.C0), func() {
+									rk := kb.M.NewID()
+									kb.M.Op(OpLoad, kb.TU32, rk, vEqRank)
+									kb.If(kb.ULt(rk, eqLimit), func() {
+										kb.StoreSharedU32(smemChosen, ptrChosen, kb.IAdd(strictCount, rk), kb.IAdd(bStart, kb.M.ConstantU32(kb.TU32, bitIdx)))
+									})
+									kb.M.Op(OpStore, vEqRank, kb.IAdd(rk, kb.C1))
+								})
+							}
+						})
+						kb.WorkgroupBarrier()
+						kb.If(kb.IEq(lid, kb.C0), func() {
+							kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C4, kb.IAdd(curEq, chunkTot))
+						})
+						kb.WorkgroupBarrier()
+					})
+				})
+			})
 
 			// Parallel Bitonic Sort of smemChosen[0..511] ascending
 			for stage := uint32(1); stage <= 9; stage++ {

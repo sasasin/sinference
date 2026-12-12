@@ -5,6 +5,86 @@ import "github.com/sasasin/sinference/internal/tokenizer"
 // SamplerFunc samples a single token ID given logits[vocabSize], whether we are inside <think>, and the deterministic token position.
 type SamplerFunc func(logits []float32, inThinking bool, pos uint64) int32
 
+// StochasticVerifyFunc performs lossless Leviathan/Chen rejection sampling against draftTok at (inThinking, pos),
+// returning (accepted, emittedToken).
+type StochasticVerifyFunc func(logits []float32, draftTok int32, inThinking bool, pos uint64) (accepted bool, tok int32)
+
+// VerifyWindowStochastic performs exact lossless Leviathan/Chen stochastic speculative verification
+// for a window [baseTok, draft[0], ..., draft[K-1]], preserving exact target marginal distribution p(x)
+// and exact </think> phase temperature boundary truncation (Spec §3.4).
+func VerifyWindowStochastic(
+	logits []float32,
+	vocabSize int,
+	drafts []int32,
+	basePos uint64,
+	inThinking bool,
+	hasThinkingTempSplit bool,
+	verify StochasticVerifyFunc,
+	sampleBonus SamplerFunc,
+) VerifyResult {
+	K := len(drafts)
+	curThinking := inThinking
+	emitted := make([]int32, 0, K+1)
+
+	for i := 0; i < K; i++ {
+		row := logits[i*vocabSize : (i+1)*vocabSize]
+		pos := basePos + 1 + uint64(i)
+		accepted, targetTok := verify(row, drafts[i], curThinking, pos)
+		emitted = append(emitted, targetTok)
+
+		prevThinking := curThinking
+		if targetTok == tokenizer.TokenThinkStart {
+			curThinking = true
+		} else if targetTok == tokenizer.TokenThinkEnd {
+			curThinking = false
+		}
+
+		if !accepted {
+			return VerifyResult{
+				EmittedTokens: emitted,
+				CommitCount:   i + 1,
+				LastRIndex:    i,
+				NextBaseTok:   targetTok,
+				EndThinking:   curThinking,
+			}
+		}
+
+		if hasThinkingTempSplit && prevThinking && targetTok == tokenizer.TokenThinkEnd {
+			nextRow := logits[(i+1)*vocabSize : (i+2)*vocabSize]
+			nextTok := sampleBonus(nextRow, false, basePos+1+uint64(i+1))
+			emitted = append(emitted, nextTok)
+			endThink := false
+			if nextTok == tokenizer.TokenThinkStart {
+				endThink = true
+			}
+			return VerifyResult{
+				EmittedTokens:       emitted,
+				CommitCount:         i + 2,
+				LastRIndex:          i + 1,
+				NextBaseTok:         nextTok,
+				EndThinking:         endThink,
+				TruncatedAtThinkEnd: true,
+			}
+		}
+	}
+
+	bonusRow := logits[K*vocabSize : (K+1)*vocabSize]
+	bonusTok := sampleBonus(bonusRow, curThinking, basePos+1+uint64(K))
+	emitted = append(emitted, bonusTok)
+	if bonusTok == tokenizer.TokenThinkStart {
+		curThinking = true
+	} else if bonusTok == tokenizer.TokenThinkEnd {
+		curThinking = false
+	}
+	return VerifyResult{
+		EmittedTokens: emitted,
+		CommitCount:   K + 1,
+		LastRIndex:    K,
+		NextBaseTok:   bonusTok,
+		EndThinking:   curThinking,
+	}
+}
+
 // VerifyResult reports the exact lossless verification outcome for a window [baseTok, draft[0], ..., draft[K-1]].
 type VerifyResult struct {
 	// EmittedTokens are the newly verified tokens AFTER baseTok (i.e. accepted drafts + 1 correction/bonus token),

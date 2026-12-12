@@ -45,6 +45,7 @@ func main() {
 	kvCells := flag.Int("kv-resident", 32768, "VRAM resident KV cells per QSA layer")
 	maxCtx := flag.Int("max-ctx", 262144, "maximum context length (262144 native, 1048576 enables 1M YaRN factor=4)")
 	kvQuant := flag.String("kv-quant", "int8", "KV cache quantization mode: int8 (default), k8v4 (-22.3% mem), q4_0 (-44.6% mem)")
+	optIn := flag.Int("optin", 1, "Prefill quality/speed mode: 1 = fast INT8/Q16 OPTIN (default), 0 = strict deterministic FP32/FP16 Prefill")
 	cpuWorkers := flag.Int("cpu-workers", 0, "physical-core AVX2 miss workers (0 = auto)")
 	lazyLoad := flag.Bool("lazy-load", false, "start HTTP server immediately and load model on first request or POST /v1/load")
 	idleUnload := flag.Int("idle-unload", 0, "automatically unload model after N idle seconds (0 = disabled)")
@@ -98,6 +99,7 @@ func main() {
 			KVResidentCells:      *kvCells,
 			MaxContextLength:     *maxCtx,
 			KVQuant:              *kvQuant,
+			DeterministicPrefill: *optIn == 0,
 			CPUWorkers:           *cpuWorkers,
 			DisableSpeculative:   *disableSpec,
 			Adapt:                adaptCfg,
