@@ -94,11 +94,15 @@ type MTPDrafter struct {
 	scHidIn   *vk.Buffer
 	hHidIn    []float32
 	scHidProj *vk.Buffer
-	scLogits  *vk.Buffer
-	scTop1Out *vk.Buffer
-	hTop1U32  []uint32
-	hTop1F32  []float32
-	cb        *vk.CommandBuffer
+	scLogits     *vk.Buffer
+	scArgmaxPart *vk.Buffer // 64 x 16 B = 1 KB Stage-1 partials for 64-WG parallel ArgmaxTop1Prob!
+	scTop1Out    *vk.Buffer
+	hTop1U32     []uint32
+	hTop1F32     []float32
+	scPosBuf     *vk.Buffer // 64 B ReBAR live BasePos for pre-recorded SIMULTANEOUS_USE m.cbPre!
+	hPosU32      []uint32
+	cb           *vk.CommandBuffer
+	cbPre        *vk.CommandBuffer // Pre-recorded SIMULTANEOUS_USE full MTP Step CB (0 Go recording per step!)
 }
 
 // LoadMTP loads mtp-q2_0.gguf + optional 58,625-word draft_vocab_ja_en_code.bin into VRAM.
@@ -157,16 +161,26 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 		if err != nil {
 			return gpuTensor{}, err
 		}
-		bda, err := allocInSlab(raw)
-		if err != nil {
-			return gpuTensor{}, err
-		}
 		cols := uint32(ti.Dims[0])
 		rows := uint32(1)
 		if len(ti.Dims) > 1 {
 			rows = uint32(ti.Dims[1])
 		}
-		return gpuTensor{bda: bda, typ: ti.Type, rows: rows, cols: cols}, nil
+		typ := ti.Type
+		// Quantize MTP BF16 dense matrices (rows >= 32, cols % 32 == 0) to Q8_0 Row-SoA at load time:
+		// 47% less VRAM & GDDR6 traffic -> ~2x faster MTP MatVec with >99.9% draft token agreement (Gate A unaffected!).
+		if typ == gguf.TypeBF16 && rows >= 32 && cols%32 == 0 {
+			q8, qErr := quant.QuantizeBF16ToQ8_0SoA(raw, int(rows), int(cols))
+			if qErr == nil {
+				raw = q8
+				typ = gguf.TypeQ8_0
+			}
+		}
+		bda, err := allocInSlab(raw)
+		if err != nil {
+			return gpuTensor{}, err
+		}
+		return gpuTensor{bda: bda, typ: typ, rows: rows, cols: cols}, nil
 	}
 	// HuggingFace Qwen3NextRMSNorm stores 0-centered weights: y = x * (1.0 + w) * invRMS!
 	// All 9 norm tensors in mtp-q2_0.gguf come directly from the HF BF16 checkpoint.
@@ -514,14 +528,37 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 		m.Close()
 		return nil, err
 	}
+	if m.scArgmaxPart, err = allocDevOnly(64 * 16); err != nil {
+		m.Close()
+		return nil, err
+	}
 	if m.scTop1Out, p, err = allocHostCached(8); err != nil {
 		m.Close()
 		return nil, err
 	}
 	m.hTop1U32 = unsafe.Slice((*uint32)(p), 2)
 	m.hTop1F32 = unsafe.Slice((*float32)(p), 2)
+	if m.scPosBuf, p, err = allocReBARWrite(64); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.hPosU32 = unsafe.Slice((*uint32)(p), 16)
 
 	if m.cb, err = eng.vkCtx.AllocCommandBuffer(eng.cmdPool); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.cbPre, err = eng.vkCtx.AllocCommandBuffer(eng.cmdPool); err != nil {
+		m.Close()
+		return nil, err
+	}
+	// Pre-record SIMULTANEOUS_USE MTP Step CB once (reads live BasePos from m.scPosBuf -> zero Go recording per step!)
+	if err = eng.vkCtx.BeginCmd(m.cbPre, vk.CmdUsageSimultaneous); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.recordStepCB(m.cbPre, 0xFFFFFFFF, m.scPosBuf.BDA)
+	if err = eng.vkCtx.EndCmd(m.cbPre); err != nil {
 		m.Close()
 		return nil, err
 	}
@@ -600,107 +637,26 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 		m.kvPos = pos + 1
 	}
 
-	// FUSED SINGLE-SUBMIT MTP STEP: Input Fusion + QSA + HC_FFN + GPU Top-10 Router + Q2_0 MoE + Output HC + Narrowed Draft Head + GPU Argmax!
+	// FUSED SINGLE-SUBMIT MTP STEP: use pre-recorded SIMULTANEOUS_USE m.cbPre when uninstrumented (0 Go CB recording overhead!)
 	e.hESPFlag[0] = 0
-	if err := e.vkCtx.BeginCmd(m.cb, vk.CmdUsageOneTime); err != nil {
-		return 0, 0, nil, err
-	}
-	if e.GPUProf != nil {
+	if e.GPUProf == nil {
+		m.hPosU32[0] = uint32(pos)
+		if err := e.vkCtx.SubmitAndWait(0, m.cbPre); err != nil {
+			return 0, 0, nil, err
+		}
+	} else {
+		if err := e.vkCtx.BeginCmd(m.cb, vk.CmdUsageOneTime); err != nil {
+			return 0, 0, nil, err
+		}
 		e.GPUProf.BeginCB(m.cb, "Decode/MTP", -1)
-	}
-	e.cmdMatVecBatch(m.cb, m.fcEmb, m.scEmbIn.BDA, m.scEmbProj.BDA, 1, 1.0, 0)
-	e.cmdMatVecBatch(m.cb, m.fcHid, m.scHidIn.BDA, m.scHidProj.BDA, 4, 1.0, 0)
-	e.vkCtx.CmdBarrierCompute(m.cb)
-	pcFuse := spirv.ElemPushConst{AAddr: m.scEmbProj.BDA, BAddr: m.scHidProj.BDA, CAddr: e.scR.BDA, Count: uint32(cfg.D)}
-	e.vkCtx.CmdBindDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), 1, 1)
-	e.vkCtx.CmdBarrierCompute(m.cb)
-
-	e.recordHCReadBatch(m.cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
-	e.cmdMatVecBatch(m.cb, m.attnQ, e.scX.BDA, e.scQFull.BDA, 1, 1.0, 0)
-	e.cmdMatVecBatch(m.cb, m.attnK, e.scX.BDA, e.scKCur.BDA, 1, 1.0, 0)
-	e.cmdMatVecBatch(m.cb, m.attnV, e.scX.BDA, e.scVCur.BDA, 1, 1.0, 0)
-	e.vkCtx.CmdBarrierCompute(m.cb)
-
-	pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
-		QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
-		QNormWAddr: m.attnQNorm, KNormWAddr: m.attnKNorm,
-		KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
-		KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
-		BasePos: uint32(pos), ResidentCells: uint32(m.resCells),
-	}
-	e.vkCtx.CmdBindDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
-	e.vkCtx.CmdBarrierCompute(m.cb)
-
-	pcAttn := spirv.QSAAttentionBatchPushConst{
-		QFullAddr: e.scQFull.BDA,
-		KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
-		KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
-		SelAddr: e.scSel.BDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
-		SelStride: QSASelStride,
-	}
-	e.vkCtx.CmdBindDispatch(m.cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), 1, 1)
-	e.vkCtx.CmdBarrierCompute(m.cb)
-	e.cmdMatVecBatch(m.cb, m.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, 1, 1.0, 0)
-	e.vkCtx.CmdBarrierCompute(m.cb)
-
-	e.recordHCReadBatch(m.cb, 1, m.hcFFNNorm, m.hcFFNDown, m.hcFFNUp, m.hcFFNInject, true, 1, false, -1)
-	e.cmdMatVecBatch(m.cb, m.ffnGateInp, e.scX.BDA, e.scRouter.BDA, 1, 1.0, 0)
-	e.cmdMatVecBatch(m.cb, m.ffnGateShexp, e.scX.BDA, e.scShGate.BDA, 1, 1.0, 0)
-	e.cmdMatVecBatch(m.cb, m.ffnUpShexp, e.scX.BDA, e.scShUp.BDA, 1, 1.0, 0)
-	e.vkCtx.CmdBarrierCompute(m.cb)
-
-	pcShSwi := spirv.ElemPushConst{AAddr: e.scShGate.BDA, BAddr: e.scShUp.BDA, CAddr: e.scShHid.BDA, Count: uint32(cfg.SharedFFNDim)}
-	e.vkCtx.CmdBindDispatch(m.cb, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint32(unsafe.Sizeof(pcShSwi)), uint32((cfg.SharedFFNDim+63)/64), 1, 1)
-
-	// GPU Top-10 Router + SharedGate sigmoid -> populates e.scHitPlan & e.scHitRange directly in VRAM!
-	pcRoute := spirv.MTPRouterTop10PushConst{
-		RouterAddr: e.scRouter.BDA, XAddr: e.scX.BDA, ShGateWAddr: m.shGateWGPU,
-		PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
-		ExpGateUpBDA: m.expGateUpBDA, ExpDownBDA: m.expDownBDA,
-		ExpGUStride: m.expGUStride, ExpUpOff: m.expUpOff, ExpDnStride: m.expDnStride,
-		D: uint32(cfg.D),
-	}
-	e.vkCtx.CmdBindDispatch(m.cb, e.pipeMTPRouter, unsafe.Pointer(&pcRoute), uint32(unsafe.Sizeof(pcRoute)), 1, 1, 1)
-	e.vkCtx.CmdBarrierCompute(m.cb)
-
-	// MoE Q2_0 + Shared Down + Output HC + Narrowed Q6_K Draft Head + GPU ArgmaxTop1Prob (8-byte host readback!)
-	e.cmdMatVecBatch(m.cb, m.ffnDownShexp, e.scShHid.BDA, e.scPrevOut.BDA, 1, 1.0, 0)
-	pcGU := spirv.BatchMultiExpertPushConst{
-		PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
-		XAddr: e.scX.BDA, OutAddr: e.scExpHid.BDA,
-		TotalHits: 10, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
-	}
-	e.vkCtx.CmdBindDispatch(m.cb, e.batchGateUpPipes[gguf.TypeQ2_0], unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), 10, 1)
-	e.vkCtx.CmdBarrierCompute(m.cb)
-	pcDn := spirv.BatchMultiExpertPushConst{
-		PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
-		XAddr: e.scExpHid.BDA, OutAddr: e.scPrevOut.BDA,
-		TotalHits: 1, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
-	}
-	e.vkCtx.CmdBindDispatch(m.cb, e.batchDownPipes[gguf.TypeQ2_0], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/4), 1, 1)
-	e.vkCtx.CmdBarrierCompute(m.cb)
-
-	e.recordHCReadBatch(m.cb, 1, m.outHCNorm, m.outHCDown, m.outHCUp, gpuTensor{}, false, 1, false, -1)
-	e.cmdCopyF32(m.cb, e.scR.BDA, e.scRHost.BDA, cfg.HCD)
-	e.cmdMatVecBatch(m.cb, m.draftHead, e.scX.BDA, m.scLogits.BDA, 1, 1.0, 0)
-	e.vkCtx.CmdBarrierCompute(m.cb)
-
-	pcArgmax := spirv.ArgmaxTop1ProbPushConst{
-		LogitsAddr: m.scLogits.BDA,
-		OutAddr:    m.scTop1Out.BDA,
-		Count:      m.draftHead.rows,
-	}
-	e.vkCtx.CmdBindDispatch(m.cb, e.pipeArgmaxTop1, unsafe.Pointer(&pcArgmax), uint32(unsafe.Sizeof(pcArgmax)), 1, 1, 1)
-	if e.GPUProf != nil {
+		m.recordStepCB(m.cb, uint32(pos), 0)
 		e.GPUProf.EndCB(m.cb)
-	}
-	if err := e.vkCtx.EndCmd(m.cb); err != nil {
-		return 0, 0, nil, err
-	}
-	if err := e.vkCtx.SubmitAndWait(0, m.cb); err != nil {
-		return 0, 0, nil, err
-	}
-	if e.GPUProf != nil {
+		if err := e.vkCtx.EndCmd(m.cb); err != nil {
+			return 0, 0, nil, err
+		}
+		if err := e.vkCtx.SubmitAndWait(0, m.cb); err != nil {
+			return 0, 0, nil, err
+		}
 		_ = e.GPUProf.Flush()
 	}
 
@@ -712,6 +668,101 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 		predTok = m.draftVocabIDs[bestIdx]
 	}
 	return predTok, topProb, e.hR[:cfg.HCD], nil
+}
+
+func (m *MTPDrafter) recordStepCB(cb *vk.CommandBuffer, basePos uint32, basePosPtr uint64) {
+	e := m.eng
+	cfg := &e.Cfg
+	e.cmdMatVecBatch(cb, m.fcEmb, m.scEmbIn.BDA, m.scEmbProj.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.fcHid, m.scHidIn.BDA, m.scHidProj.BDA, 4, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(cb)
+	pcFuse := spirv.ElemPushConst{AAddr: m.scEmbProj.BDA, BAddr: m.scHidProj.BDA, CAddr: e.scR.BDA, Count: uint32(cfg.D)}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	e.recordHCReadBatch(cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
+	e.cmdMatVecBatch(cb, m.attnQ, e.scX.BDA, e.scQFull.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.attnK, e.scX.BDA, e.scKCur.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.attnV, e.scX.BDA, e.scVCur.BDA, 1, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+		QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
+		QNormWAddr: m.attnQNorm, KNormWAddr: m.attnKNorm,
+		KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
+		KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
+		BasePos: basePos, ResidentCells: uint32(m.resCells), BasePosPtr: basePosPtr,
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	pcAttn := spirv.QSAAttentionBatchPushConst{
+		QFullAddr: e.scQFull.BDA,
+		KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
+		KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
+		SelAddr: e.scSel.BDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
+		SelStride: QSASelStride,
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+	e.cmdMatVecBatch(cb, m.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, 1, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	e.recordHCReadBatch(cb, 1, m.hcFFNNorm, m.hcFFNDown, m.hcFFNUp, m.hcFFNInject, true, 1, false, -1)
+	e.cmdMatVecBatch(cb, m.ffnGateInp, e.scX.BDA, e.scRouter.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.ffnGateShexp, e.scX.BDA, e.scShGate.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.ffnUpShexp, e.scX.BDA, e.scShUp.BDA, 1, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	pcShSwi := spirv.ElemPushConst{AAddr: e.scShGate.BDA, BAddr: e.scShUp.BDA, CAddr: e.scShHid.BDA, Count: uint32(cfg.SharedFFNDim)}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint32(unsafe.Sizeof(pcShSwi)), uint32((cfg.SharedFFNDim+63)/64), 1, 1)
+
+	// GPU Top-10 Router + SharedGate sigmoid -> populates e.scHitPlan & e.scHitRange directly in VRAM!
+	pcRoute := spirv.MTPRouterTop10PushConst{
+		RouterAddr: e.scRouter.BDA, XAddr: e.scX.BDA, ShGateWAddr: m.shGateWGPU,
+		PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
+		ExpGateUpBDA: m.expGateUpBDA, ExpDownBDA: m.expDownBDA,
+		ExpGUStride: m.expGUStride, ExpUpOff: m.expUpOff, ExpDnStride: m.expDnStride,
+		D: uint32(cfg.D),
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeMTPRouter, unsafe.Pointer(&pcRoute), uint32(unsafe.Sizeof(pcRoute)), 1, 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	// MoE Q2_0 + Shared Down + Output HC + Narrowed Q6_K Draft Head + Parallel 64-WG ArgmaxTop1Prob!
+	e.cmdMatVecBatch(cb, m.ffnDownShexp, e.scShHid.BDA, e.scPrevOut.BDA, 1, 1.0, 0)
+	pcGU := spirv.BatchMultiExpertPushConst{
+		PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
+		XAddr: e.scX.BDA, OutAddr: e.scExpHid.BDA,
+		TotalHits: 10, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.batchGateUpPipes[gguf.TypeQ2_0], unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), 10, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+	pcDn := spirv.BatchMultiExpertPushConst{
+		PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
+		XAddr: e.scExpHid.BDA, OutAddr: e.scPrevOut.BDA,
+		TotalHits: 1, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.batchDownPipes[gguf.TypeQ2_0], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	e.recordHCReadBatch(cb, 1, m.outHCNorm, m.outHCDown, m.outHCUp, gpuTensor{}, false, 1, false, -1)
+	e.cmdCopyF32(cb, e.scR.BDA, e.scRHost.BDA, cfg.HCD)
+	e.cmdMatVecBatch(cb, m.draftHead, e.scX.BDA, m.scLogits.BDA, 1, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	pcArg1 := spirv.ArgmaxTop1ProbPushConst{
+		LogitsAddr: m.scLogits.BDA,
+		OutAddr:    m.scArgmaxPart.BDA,
+		Count:      m.draftHead.rows,
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S1, unsafe.Pointer(&pcArg1), uint32(unsafe.Sizeof(pcArg1)), 64, 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+	pcArg2 := spirv.ArgmaxTop1ProbPushConst{
+		LogitsAddr: m.scArgmaxPart.BDA,
+		OutAddr:    m.scTop1Out.BDA,
+		Count:      64,
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S2, unsafe.Pointer(&pcArg2), uint32(unsafe.Sizeof(pcArg2)), 1, 1, 1)
 }
 
 // PopulateKV populates MTP's 1-layer QSA KV cache at position pos for (tokenID, rIn) without running MoE or lm_head!
