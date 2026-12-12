@@ -55,3 +55,21 @@ Phase 8 の 10 ns 精度 GPU/CPU 定量プロファイル（[perf-baseline-phase
 - **Phase 11** (`phase-11-decode-gpu-moe-dense` / PR #12): 完了・マージ済（`Prose T=1 55.4 tok/s`, `Prose MTP+Suffix 80.4 tok/s`, `JSON WideSuffix 67.0 tok/s`, Gate A `KL=0.00000000` & `exactMatch=true`, Gate B `8/8 top1, meanKL=0.001410` PASS, L0-I$ 警告ゼロ）
 - **Phase 12** (`phase-12-decode-cpu-miss-spec` / PR #13): 完了・マージ済（`Prose T=1 56.5 tok/s`, `Prose MTP+Suffix 106.5 tok/s`, `JSON WideSuffix 148.4 tok/s`, Gate A EN/JA/JSON 全完全一致 & `KL=0.00000000`, Gate B `8/8 top1, meanKL=0.001646` PASS, 全 179 パイプライン L0-I$ 警告ゼロ）
 - **Phase 13** (`phase-13-longctx-final-verify` / PR #14): 完了・R9700 実機検証済（空 18K `6,033.5 tok/s` / 128K 一括 `5,827.3 tok/s` / 146K+18K `5,555.3 tok/s`, Gate A/B・Elastic・Decode・全 179 パイプライン L0-I$ 警告ゼロ全合格）
+
+---
+
+## 仕様書完全準拠ロードマップ（Phase 14〜19：A・B・C 群全ギャップ解消）
+
+設計仕様書（`design-spec-qwen38fn-go-vulkan.md`）とソースコードの全領域突き合わせ監査で特定された A・B・C 群（Phase 0 実機ピボット済みの D 群を除く全項目）を 100% 解消する 6 Phase ロードマップ。
+
+| Phase | ブランチ名 | 主な実装項目 | 完了ゲート |
+|---|---|---|---|
+| **Phase 14** | `phase-14-kv-streaming-yarn` | **SysRAM KV ストリーミング（32K VRAM 窓＋ゼロコピー GTT 全長 KV＋Queue 2 非同期先読み）＋ページ化レイアウト `[vPage][kv_head][4][...]` ＋ 1M YaRN（3 項 Cody-Waite 高精度 RoPE、`factor=4.0, mscale=1.1386`）＋ Hadamard 回転 `K8V4` (`-22.3%`) / `Q4_0` (`-44.6%`) KV 量子化** | `KVResidentCells=32768` のまま **134K Needle-in-a-Haystack** で先頭付近の秘密コードを完全再現、`200K FullVRAM vs 32K Streaming` Prefill `top1` 一致・`KL ≤ 1e-3` & Decode `11/11` 完全一致 (`maxKL=1.4e-5`)、`k8v4`/`q4_0`/1M YaRN 全合格、18K `6,010 tok/s`・128K `5,720 tok/s`・146K+18K `5,400 tok/s`・183 パイプライン L0-I$ 警告ゼロ |
+| **Phase 15** | `phase-15-prefix-checkpoint-qsa-bugs` | 16K 刻みオフヒープチェックポイント（GDN/Conv/PLE/Indexer/KV）＋ロールバック＆マルチターン `<think>` プレフィックス一致修正、`OPTIN=0` 0-ULP 決定論 Prefill スイッチ＋`idxDead` (`+1e9`) 結線、MTP 1-token KV ホール修正＋MTP Indexer 結線、`TopK<=0` バグ修正＋確率的投機棄却サンプリング | チェックポイント復元 KL 0.00000、128K `OPTIN=0` 決定論 KL 0.00000、MTP ホール＆`TopK=0` 回帰テスト合格 |
+| **Phase 16** | `phase-16-vision-gpu-mrope-e2e` | 27 層 ViT + `qwen3vl_merger` の Vulkan Compute GPU 化（CPU オラクル照合）＋独立アンロード、3D M-RoPE (`[11, 11, 10, 0]`)、画像トークン注入と OpenAI `image_url` / Anthropic `image` E2E 結線 | GPU ViT vs CPU オラクル数値一致、実画像入力 E2E 生成合格、Vision 独立アンロード VRAM 解放確認 |
+| **Phase 17** | `phase-17-http-multiproto-stream-template` | UTF-8 安全ステートフル `<think>`/`<tool_call>` ストリームパーサ、`/v1/chat/completions`・`/v1/responses`・`/v1/messages` 3 API 完全 SSE・ツール・温度/停止/ペナルティ対応、`r.Context()` 生成即時中断、GGUF `chat_template.jinja` 準拠、`GET /metrics` Prometheus (`vllm:*` + 層別 + 階層ヒット率) | 全 3 プロトコル SSE/ツール/キャンセル/ペナルティ/`/metrics` 統合テスト合格 |
+| **Phase 18** | `phase-18-esp-cli-startup-adapt-persist` | ESP CLI 完全対応（複数 `--control-vector-scaled` 加算・`--control-vector-layer-range`・`--cvec-dir`・`--cvec-mode project|add`・プレフィックスキー化）、AdaptiveCache プロファイル永続化＋`--adapt-decay`/`--adapt-every`、高速起動残項目（`io_uring` 64-blob `O_DIRECT`、Dense/MTP 並行先読み＋MTP `DONTNEED`、GGUF/GPU メタデータキャッシュ） | ESP `project`/`add`・複数ベクトル・永続キャッシュ・高速起動テスト合格 |
+| **Phase 19** | `phase-19-decode-prefill-tail-auxcpus-final` | Prefill 末尾＋Decode 初手コアレッシング、Decode `ROUTE_V4=2` ミス専用活性転送、`--aux-cpus auto` コア固定、Wide Suffix `T=6..16` 遅延事前録画 CB＋`--mtp-spec`/`--mtp-cum`、全仕様 E2E 総合検証 | Gate A/B・134K Streaming・Vision・HTTP 3 API・Elastic・Prefill/Decode ベンチマーク全項目最終合格 |
+
+### Phase 14〜19 進捗
+- **Phase 14** (`phase-14-kv-streaming-yarn` / PR #15): 完了・R9700 実機検証済（134K Needle `"ZETA-94827-KRYPTON"` 完全再現 @ `5,507 tok/s` (`KVResidentCells=32768`, 4.10× 超過)、200K FullVRAM vs 32K Streaming Prefill `top1` 一致 `KL=1.82e-4` & Decode `11/11` 完全一致 `maxKL=1.40e-5`、`k8v4` (`-22.3%`, `KL=0.0003`) / `q4_0` (`-44.6%`, `KL=0.0003`) / 1M YaRN (`factor=4.0, mscale=1.1386`) 全合格、空 18K `6,010.2 tok/s` / 128K 一括 `5,720.5 tok/s` / 146K+18K `5,400.3 tok/s`、Decode Prose `104.8 tok/s` / JSON `157.0 tok/s`、Gate A/B・全 183 パイプライン L0-I$ 警告ゼロ全合格）

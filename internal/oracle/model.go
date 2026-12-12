@@ -12,6 +12,7 @@ import (
 // Config holds qwen4exp model geometry loaded from Shard 1 GGUF metadata.
 type Config struct {
 	BlockCount     int
+	ContextLength  int // 262144 (native)
 	D              int // 2560
 	HC             int // 4
 	HCD            int // 10240
@@ -213,6 +214,7 @@ func LoadModel(paths LoadPaths) (*Model, error) {
 
 	cfg := Config{
 		BlockCount:      u64("qwen4exp.block_count", 48),
+		ContextLength:   u64("qwen4exp.context_length", 262144),
 		D:               u64("qwen4exp.embedding_length", 2560),
 		HC:              u64("qwen4exp.hyper_connection.count", 4),
 		HCLR:            u64("qwen4exp.hyper_connection.low_rank", 320),

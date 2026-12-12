@@ -42,6 +42,7 @@ const (
 	OpBitFieldUExtract      uint16 = 203
 	OpControlBarrier        uint16 = 224
 	OpAtomicIAdd            uint16 = 234
+	OpAtomicOr              uint16 = 241
 	OpGroupNonUniformShuffleXor uint16 = 346
 	OpGroupNonUniformIAdd       uint16 = 349
 	OpGroupNonUniformFAdd       uint16 = 350
@@ -713,6 +714,7 @@ func (kb *KernelBuilder) UGt(a, b uint32) uint32    { return kb.BinOp(OpUGreater
 func (kb *KernelBuilder) UGe(a, b uint32) uint32    { return kb.BinOp(OpUGreaterThanEqual, kb.TBool, a, b) }
 func (kb *KernelBuilder) IEq(a, b uint32) uint32    { return kb.BinOp(OpIEqual, kb.TBool, a, b) }
 func (kb *KernelBuilder) INe(a, b uint32) uint32    { return kb.BinOp(OpINotEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) INeU64(a, b uint32) uint32 { return kb.BinOp(OpINotEqual, kb.TBool, a, b) }
 func (kb *KernelBuilder) FEq(a, b uint32) uint32    { return kb.BinOp(OpFOrdEqual, kb.TBool, a, b) }
 func (kb *KernelBuilder) FGt(a, b uint32) uint32    { return kb.BinOp(OpFOrdGreaterThan, kb.TBool, a, b) }
 func (kb *KernelBuilder) FLt(a, b uint32) uint32    { return kb.BinOp(OpFOrdLessThan, kb.TBool, a, b) }
@@ -956,6 +958,15 @@ func (kb *KernelBuilder) AtomicAddSharedU32(smemVar, ptrElemT, idx, val uint32) 
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
 	r := kb.M.NewID()
 	kb.M.Op(OpAtomicIAdd, kb.TU32, r, p, kb.CScopeWG, kb.C0, val)
+	return r
+}
+
+func (kb *KernelBuilder) AtomicOrGlobalU32(bufU32, idx, val uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrU32, p, bufU32, kb.C0, idx)
+	cScopeDev := kb.M.ConstantU32(kb.TU32, 1) // ScopeDevice
+	r := kb.M.NewID()
+	kb.M.Op(OpAtomicOr, kb.TU32, r, p, cScopeDev, kb.C0, val)
 	return r
 }
 
