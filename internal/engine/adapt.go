@@ -225,9 +225,9 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, b *pendingAdaptBatch) {
 	defer e.locMu.Unlock()
 	for _, it := range b.items {
 		hot := &e.expertLocs[it.hotFlat]
-		cold := &e.expertLocs[it.coldFlat]
-		// Only commit if tiers haven't changed externally (e.g. Elastic shrink)
-		if hot.Tier == TierVRAM || cold.Tier != TierVRAM {
+		// Cold victim was already safely demoted to TierSSD BEFORE Queue 3 DMA started (zero torn-read race!).
+		// Only promote hot if it hasn't already been placed in VRAM and the target VRAM segment still exists.
+		if hot.Tier == TierVRAM || it.vramSeg < 0 || it.vramSeg >= len(e.vramSegs) {
 			continue
 		}
 		// If hot came from an unpinned D2H SpillSegment, decrement that spill segment's live count!
@@ -236,14 +236,6 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, b *pendingAdaptBatch) {
 				sp.LiveCount--
 			}
 		}
-		// Demote cold VRAM expert back to Shard 2 mmap fallback (TierSSD)
-		cold.Tier = TierSSD
-		cold.SegIdx = -1
-		cold.BDAGate, cold.BDAUp, cold.BDADown = 0, 0, 0
-		cold.PtrGate = it.ptrGate
-		cold.PtrUp = it.ptrUp
-		cold.PtrDown = it.ptrDown
-
 		// Promote hot expert to the newly uploaded VRAM slot!
 		hot.Tier = TierVRAM
 		hot.SegIdx = it.vramSeg
@@ -251,7 +243,6 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, b *pendingAdaptBatch) {
 		hot.BDAGate = it.bdaGate
 		hot.BDAUp = it.bdaUp
 		hot.BDADown = it.bdaDown
-		e.syncExpertTableEntry(it.coldFlat)
 		e.syncExpertTableEntry(it.hotFlat)
 		ac.swaps++
 	}
@@ -391,12 +382,30 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 	coldCursor := make(map[uint64]int, len(coldByBlob))
 	stageOff := uint64(0)
 
-	e.locMu.RLock()
+	// Build small set of experts already in flight in the other lag slot so we never double-promote.
+	inFlightHot := make(map[int]struct{}, 32)
+	for i := 0; i < 2; i++ {
+		if ac.pending[i].active {
+			for _, pi := range ac.pending[i].items {
+				inFlightHot[pi.hotFlat] = struct{}{}
+			}
+		}
+	}
+
+	// Lock locMu exclusively to atomically demote cold victims BEFORE Queue 3 DMA overwrites their VRAM slots!
+	// This guarantees strict disjoint ownership: Queue 0 never reads a VRAM slot while Queue 3 is writing it.
+	e.locMu.Lock()
 	for _, hr := range hotRAM {
 		if len(items) >= effMaxSwaps {
 			break
 		}
+		if _, busy := inFlightHot[hr.flat]; busy {
+			continue
+		}
 		hLoc := &e.expertLocs[hr.flat]
+		if hLoc.Tier == TierVRAM || hLoc.PtrGate == nil {
+			continue
+		}
 		aG := align64(hLoc.GateSize)
 		aU := align64(hLoc.UpSize)
 		aD := align64(hLoc.DownSize)
@@ -415,6 +424,9 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 		}
 		coldCursor[blobSz] = ci + 1
 		cLoc := &e.expertLocs[cv.flat]
+		if cLoc.Tier != TierVRAM {
+			continue
+		}
 
 		// Resolve cold expert's Shard 2 mmap pointers so demoting it never loses its weights!
 		cLayer := cv.flat / e.Cfg.ExpertCount
@@ -424,15 +436,27 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 			continue
 		}
 
-		// Record staging slice offsets; parallel memcpy happens outside RLock right below!
+		// Capture VRAM slot before demoting cold victim immediately!
+		vSeg := cLoc.SegIdx
+		vOff := cLoc.Offset
+		vBDAG := cLoc.BDAGate
+		cLoc.Tier = TierSSD
+		cLoc.SegIdx = -1
+		cLoc.BDAGate, cLoc.BDAUp, cLoc.BDADown = 0, 0, 0
+		cLoc.PtrGate = cPtrG
+		cLoc.PtrUp = cPtrU
+		cLoc.PtrDown = cPtrD
+		e.syncExpertTableEntry(cv.flat)
+
+		// Record staging slice offsets; parallel memcpy happens outside Lock right below!
 		items = append(items, pendingSwapItem{
 			hotFlat:  hr.flat,
 			coldFlat: cv.flat,
-			vramSeg:  cLoc.SegIdx,
-			vramOff:  cLoc.Offset,
-			bdaGate:  cLoc.BDAGate,
-			bdaUp:    cLoc.BDAGate + aG,
-			bdaDown:  cLoc.BDAGate + aG + aU,
+			vramSeg:  vSeg,
+			vramOff:  vOff,
+			bdaGate:  vBDAG,
+			bdaUp:    vBDAG + aG,
+			bdaDown:  vBDAG + aG + aU,
 			ptrGate:  cPtrG,
 			ptrUp:    cPtrU,
 			ptrDown:  cPtrD,
@@ -448,7 +472,7 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 		})
 		stageOff += blobSz
 	}
-	e.locMu.RUnlock()
+	e.locMu.Unlock()
 
 	if len(items) == 0 {
 		return

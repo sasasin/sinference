@@ -2063,3 +2063,545 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	}
 	return kb.EndMain()
 }
+
+// QSABlockScorerCoopV2Shader computes 128x128 FP16-output QSA Indexer Block Scores using:
+//   - 128x128 tile (2x less Q traffic, 2x less K traffic, 4x fewer WGs, 4x more WMMAs per barrier vs V1 64x64!),
+//   - Packed u32 smemK[128x68] (34.8 KB) + smemQ[128x20] (10.2 KB) = 45.0 KB LDS (ZERO smemC!),
+//   - Direct RDNA4 OpCompositeExtract ReLU accumulation across all 4 heads in VGPRs,
+//   - Packed FP16 QSAScores output (2x less GDDR6 write+read traffic, 8-block aligned stride = nGroups*8) + bit-exact F32 QSAGroupMax!
+// Grid = (ceil(nBlocks/128), ceil(T/128), 1), local_size_x = 256 (8 Wave32s, 4x2 waves -> 32x64 = 2x4 tiles/wave).
+// Uses QSAScorerPushConst.
+func QSABlockScorerCoopV2Shader() []uint32 {
+	const localX = 256
+	pcTypes := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68}
+	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	kb.M.Capability(CapCooperativeMatrixKHR)
+	kb.M.Capability(CapFloat16)
+	kb.M.Extension("SPV_KHR_cooperative_matrix")
+
+	tF16 := kb.M.TypeFloat(16)
+	c16 := kb.C16
+	c20 := kb.M.ConstantU32(kb.TU32, 20)
+	c32 := kb.C32
+	c68 := kb.M.ConstantU32(kb.TU32, 68)
+	c128 := kb.M.ConstantU32(kb.TU32, 128)
+	c15 := kb.M.ConstantU32(kb.TU32, 15)
+	cUseA := kb.M.ConstantU32(kb.TU32, CoopUseMatrixA)
+	cUseB := kb.M.ConstantU32(kb.TU32, CoopUseMatrixB)
+	cUseC := kb.M.ConstantU32(kb.TU32, CoopUseAccumulator)
+	cRowMajor := kb.M.ConstantU32(kb.TU32, CoopLayoutRowMajor)
+	cColMajor := kb.M.ConstantU32(kb.TU32, CoopLayoutColMajor)
+
+	tMatA := kb.M.TypeCoopMatrix(tF16, kb.CScopeSub, c16, c16, cUseA)
+	tMatB := kb.M.TypeCoopMatrix(tF16, kb.CScopeSub, c16, c16, cUseB)
+	tMatC := kb.M.TypeCoopMatrix(kb.TF32, kb.CScopeSub, c16, c16, cUseC)
+	cNullC := kb.M.ConstantNull(tMatC)
+	cV4Zero := kb.M.ConstantNull(kb.TVec4F32)
+
+	// LDS: smemK[128 x 68 u32] (34.8 KB) + smemQ[128 x 20 u32] (10.2 KB) = 45.0 KB (< 64 KB), ZERO smemC!
+	smemK, ptrSK := kb.DeclareWorkgroupU32(128 * 68)
+	smemQ, ptrSQ := kb.DeclareWorkgroupU32(128 * 20)
+
+	kb.BeginMain(localX)
+
+	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
+	tPtrFnMatC := kb.M.TypePointer(StorageFunction, tMatC)
+	var accSc [2][4][8]uint32
+	var vC [2][4]uint32
+	for tm := 0; tm < 2; tm++ {
+		for tn := 0; tn < 4; tn++ {
+			vC[tm][tn] = kb.M.NewID()
+			kb.M.Op(OpVariable, tPtrFnMatC, vC[tm][tn], StorageFunction)
+			for e := 0; e < 8; e++ {
+				accSc[tm][tn][e] = kb.M.NewID()
+				kb.M.Op(OpVariable, tPtrFnF32, accSc[tm][tn][e], StorageFunction)
+			}
+		}
+	}
+	for tm := 0; tm < 2; tm++ {
+		for tn := 0; tn < 4; tn++ {
+			for e := 0; e < 8; e++ {
+				kb.M.Op(OpStore, accSc[tm][tn][e], kb.CF0)
+			}
+		}
+	}
+
+	wgB := kb.WGIdX()
+	wgT := kb.WGIdY()
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5)     // 0..7
+	subM := kb.Shr(subID, kb.C1)    // 0..3 (32 queries each = 2 M-tiles)
+	subN := kb.BitAnd(subID, kb.C1) // 0..1 (64 blocks each = 4 N-tiles)
+
+	basePos := kb.LoadPC(6, kb.TU32)
+	T := kb.LoadPC(7, kb.TU32)
+	nBlocks := kb.LoadPC(8, kb.TU32)
+
+	t0 := kb.IMul(wgT, c128)
+	b0 := kb.IMul(wgB, c128)
+
+	// Causal early-exit: max valid block for this tile's last query is (basePos + t0 + 127 + 1) / 4!
+	lastT := kb.IAdd(t0, kb.M.ConstantU32(kb.TU32, 127))
+	maxValidB := kb.Shr(kb.IAdd(kb.IAdd(basePos, lastT), kb.C1), kb.C2)
+	kb.If(kb.LogAnd(kb.ULt(t0, T), kb.ULt(b0, maxValidB)), func() {
+		qV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+		kV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
+		scU32Buf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
+		gmBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+
+		cfClampHi := kb.M.ConstantF32(kb.TF32, 65504.0)
+		cfNegInf := kb.M.ConstantF32(kb.TF32, -3.4028234e38)
+
+		// 1. Stage ALL K[b0..b0+127, 0..127] ONCE into packed-u32 smemK[128 x 68]!
+		// 128 rows x 32 vec4_f32 = 4096 vec4 / 256 threads = 16 vec4/thread (rolled loop keeps ISA compact!)
+		kRow0 := kb.Shr(lid, kb.C5)                            // 0..7
+		kColV4 := kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, 31)) // 0..31
+		kColU32 := kb.Shl(kColV4, kb.C1)                       // 0, 2, ..., 62
+		kb.ForU32DontUnroll(kb.C0, c128, kb.C8, func(rStep uint32) {
+			rLoc := kb.IAdd(kRow0, rStep)
+			bGlob := kb.IAdd(b0, rLoc)
+			bOk := kb.ULt(bGlob, nBlocks)
+			bSafe := kb.Select(kb.TU32, bOk, bGlob, kb.C0)
+			kv := kb.Select(kb.TVec4F32, bOk, kb.LoadVec4F32(kV4Buf, kb.IAdd(kb.Shl(bSafe, kb.C5), kColV4)), cV4Zero)
+			smBase := kb.IAdd(kb.IMul(rLoc, c68), kColU32)
+			kb.StoreSharedU32(smemK, ptrSK, smBase, kb.PackHalf2x16(kb.Extract(kb.TF32, kv, 0), kb.Extract(kb.TF32, kv, 1)))
+			kb.StoreSharedU32(smemK, ptrSK, kb.IAdd(smBase, kb.C1), kb.PackHalf2x16(kb.Extract(kb.TF32, kv, 2), kb.Extract(kb.TF32, kv, 3)))
+		})
+
+		// Q load mapping for K_step=32: 128 rows x 8 vec4 = 1024 vec4 / 256 threads = 4 vec4/thread!
+		qRow0 := kb.Shr(lid, kb.C3)      // 0..31
+		qColV4 := kb.BitAnd(lid, kb.C7)  // 0..7
+		qColU32 := kb.Shl(qColV4, kb.C1) // 0, 2, ..., 14
+
+		subMInWG := kb.Shl(subM, kb.C5) // 0, 32, 64, 96
+		subNInWG := kb.Shl(subN, kb.C6) // 0, 64
+
+		var ptrQ [2][2]uint32
+		for tm := uint32(0); tm < 2; tm++ {
+			for ks := uint32(0); ks < 2; ks++ {
+				ptrQ[tm][ks] = kb.M.NewID()
+				rowM := kb.IAdd(subMInWG, kb.M.ConstantU32(kb.TU32, tm*16))
+				kb.M.Op(OpAccessChain, ptrSQ, ptrQ[tm][ks], smemQ, kb.IAdd(kb.IMul(rowM, c20), kb.M.ConstantU32(kb.TU32, ks*8)))
+			}
+		}
+
+		// 2. Rolled loop over 4 Indexer query heads h = 0..3 (compact ISA!)
+		kb.ForU32DontUnroll(kb.C0, kb.C4, kb.C1, func(h uint32) {
+			for tm := 0; tm < 2; tm++ {
+				for tn := 0; tn < 4; tn++ {
+					kb.M.Op(OpStore, vC[tm][tn], cNullC)
+				}
+			}
+			hV4Off := kb.Shl(h, kb.C5) // h * 32
+
+			kb.ForU32DontUnroll(kb.C0, c128, c32, func(kBase uint32) {
+				kV4 := kb.Shr(kBase, kb.C2)
+				kU32 := kb.Shr(kBase, kb.C1)
+				for rStep := uint32(0); rStep < 128; rStep += 32 {
+					rLoc := kb.IAdd(qRow0, kb.M.ConstantU32(kb.TU32, rStep))
+					tGlob := kb.IAdd(t0, rLoc)
+					tOk := kb.ULt(tGlob, T)
+					tSafe := kb.Select(kb.TU32, tOk, tGlob, kb.C0)
+					qv := kb.Select(kb.TVec4F32, tOk, kb.LoadVec4F32(qV4Buf, kb.IAdd(kb.IAdd(kb.IMul(tSafe, c128), hV4Off), kb.IAdd(kV4, qColV4))), cV4Zero)
+					smBase := kb.IAdd(kb.IMul(rLoc, c20), qColU32)
+					kb.StoreSharedU32(smemQ, ptrSQ, smBase, kb.PackHalf2x16(kb.Extract(kb.TF32, qv, 0), kb.Extract(kb.TF32, qv, 1)))
+					kb.StoreSharedU32(smemQ, ptrSQ, kb.IAdd(smBase, kb.C1), kb.PackHalf2x16(kb.Extract(kb.TF32, qv, 2), kb.Extract(kb.TF32, qv, 3)))
+				}
+				kb.WorkgroupBarrier()
+
+				var curC [2][4]uint32
+				for tm := 0; tm < 2; tm++ {
+					for tn := 0; tn < 4; tn++ {
+						curC[tm][tn] = kb.M.NewID()
+						kb.M.Op(OpLoad, tMatC, curC[tm][tn], vC[tm][tn])
+					}
+				}
+				for ks := uint32(0); ks < 2; ks++ {
+					var mA [2]uint32
+					for tm := 0; tm < 2; tm++ {
+						mA[tm] = kb.M.NewID()
+						kb.M.Op(OpCooperativeMatrixLoadKHR, tMatA, mA[tm], ptrQ[tm][ks], cRowMajor, c20)
+					}
+					kColOffU32 := kb.IAdd(kU32, kb.M.ConstantU32(kb.TU32, ks*8))
+					var mB [4]uint32
+					for tn := uint32(0); tn < 4; tn++ {
+						pK := kb.M.NewID()
+						rowN := kb.IAdd(subNInWG, kb.M.ConstantU32(kb.TU32, tn*16))
+						kb.M.Op(OpAccessChain, ptrSK, pK, smemK, kb.IAdd(kb.IMul(rowN, c68), kColOffU32))
+						mB[tn] = kb.M.NewID()
+						kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, mB[tn], pK, cColMajor, c68)
+					}
+					for tm := 0; tm < 2; tm++ {
+						for tn := 0; tn < 4; tn++ {
+							nxt := kb.M.NewID()
+							kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, nxt, mA[tm], mB[tn], curC[tm][tn])
+							curC[tm][tn] = nxt
+						}
+					}
+				}
+				for tm := 0; tm < 2; tm++ {
+					for tn := 0; tn < 4; tn++ {
+						kb.M.Op(OpStore, vC[tm][tn], curC[tm][tn])
+					}
+				}
+				kb.WorkgroupBarrier()
+			})
+
+			// Direct RDNA4 OpCompositeExtract ReLU accumulation purely in VGPRs (ZERO smemC!)
+			for tm := 0; tm < 2; tm++ {
+				for tn := 0; tn < 4; tn++ {
+					cMat := kb.M.NewID()
+					kb.M.Op(OpLoad, tMatC, cMat, vC[tm][tn])
+					for e := uint32(0); e < 8; e++ {
+						dot := kb.Extract(kb.TF32, cMat, e)
+						prev := kb.M.NewID()
+						kb.M.Op(OpLoad, kb.TF32, prev, accSc[tm][tn][e])
+						kb.M.Op(OpStore, accSc[tm][tn][e], kb.FAdd(prev, kb.FMax(dot, kb.CF0)))
+					}
+				}
+			}
+		})
+
+		// 3. Epilogue: Direct RDNA4 OpCompositeExtract -> packed FP16 QSAScores (StoreU32) + bit-exact F32 QSAGroupMax!
+		// RDNA4 16x16 tMatC layout: col (block) = lane & 15, row (query) = (lane >> 4)*8 + e!
+		nGroups := kb.Shr(kb.IAdd(nBlocks, kb.C7), kb.C3)
+		scoreStride := kb.Shl(nGroups, kb.C3)    // multiple of 8 blocks
+		scoreStrideU32 := kb.Shl(nGroups, kb.C2) // multiple of 4 u32s (= 1 vec4_u32 per group)
+		rnLane := kb.BitAnd(lane, c15)
+		rmBase := kb.Shl(kb.Shr(lane, kb.C4), kb.C3)
+		isEvenLane := kb.IEq(kb.BitAnd(lane, kb.C1), kb.C0)
+		isGrpLeader := kb.IEq(kb.BitAnd(lane, kb.C7), kb.C0)
+
+		for tm := uint32(0); tm < 2; tm++ {
+			tTileBase := kb.IAdd(t0, kb.IAdd(subMInWG, kb.M.ConstantU32(kb.TU32, tm*16)))
+			for tn := uint32(0); tn < 4; tn++ {
+				bGlob := kb.IAdd(b0, kb.IAdd(subNInWG, kb.IAdd(kb.M.ConstantU32(kb.TU32, tn*16), rnLane)))
+				bOk := kb.ULt(bGlob, nBlocks)
+				bInStride := kb.ULt(bGlob, scoreStride)
+				grpGlob := kb.Shr(bGlob, kb.C3)
+				bHalf := kb.Shr(bGlob, kb.C1)
+				for e := uint32(0); e < 8; e++ {
+					tGlob := kb.IAdd(tTileBase, kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, e)))
+					tOk := kb.ULt(tGlob, T)
+					nValidB := kb.Shr(kb.IAdd(kb.IAdd(basePos, tGlob), kb.C1), kb.C2)
+					sc := kb.M.NewID()
+					kb.M.Op(OpLoad, kb.TF32, sc, accSc[tm][tn][e])
+					causalOk := kb.LogAnd(bOk, kb.ULt(bGlob, nValidB))
+					clampedSc := kb.Select(kb.TF32, causalOk, kb.ExtF32(GLSLFClamp, sc, kb.CF0, cfClampHi), kb.CF0)
+					// Exact FP16 round-trip so GroupMax matches stored FP16 scores bit-for-bit!
+					sF16 := kb.M.NewID()
+					kb.M.Op(OpFConvert, tF16, sF16, clampedSc)
+					sF32 := kb.M.NewID()
+					kb.M.Op(OpFConvert, kb.TF32, sF32, sF16)
+
+					partner := kb.SubgroupShuffleXorF32(sF32, kb.C1)
+					kb.If(kb.LogAnd(kb.LogAnd(tOk, isEvenLane), bInStride), func() {
+						kb.StoreU32(scU32Buf, kb.IAdd(kb.IMul(tGlob, scoreStrideU32), bHalf), kb.PackHalf2x16(sF32, partner))
+					})
+
+					gmIn := kb.Select(kb.TF32, causalOk, sF32, cfNegInf)
+					gMax := kb.FMax(gmIn, kb.SubgroupShuffleXorF32(gmIn, kb.C1))
+					gMax = kb.FMax(gMax, kb.SubgroupShuffleXorF32(gMax, kb.C2))
+					gMax = kb.FMax(gMax, kb.SubgroupShuffleXorF32(gMax, kb.C4))
+					kb.If(kb.LogAnd(kb.LogAnd(tOk, isGrpLeader), kb.ULt(grpGlob, nGroups)), func() {
+						kb.StoreF32(gmBuf, kb.IAdd(kb.IMul(tGlob, nGroups), grpGlob), gMax)
+					})
+				}
+			}
+		}
+	})
+	return kb.EndMain()
+}
+
+// QSATopKSelectV2Shader selects exact Top-K blocks (K=512 -> 2048 KV tokens) from packed FP16 QSAScores:
+//   - 128-bit coalesced LoadVec4U32 (8 FP16 blocks = 1 Group per load!) matching QSABlockScorerCoopV2Shader,
+//   - GroupMax gmBkt==0 early-skip + bkt==0 zero-atomic skip in Pass 1 (eliminates bucket-0 LDS atomic contention!),
+//   - Fused single-pass Pass 2 using strictCount disjoint cursors (eliminates Pass 2B scan + 1 barrier!),
+//   - Parallel 48-step hierarchical threshold scan + Bitonic Sort.
+// Grid = (T, 1, 1), local_size_x = 256. Uses QSAScorerPushConst.
+func QSATopKSelectV2Shader() []uint32 {
+	const localX = 256
+	pcTypes := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68}
+	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	smemHist, ptrHist := kb.DeclareWorkgroupU32(2048)    // 8 KB LDS
+	smemChosen, ptrChosen := kb.DeclareWorkgroupU32(512) // 2 KB LDS
+	smemCtrl, ptrCtrl := kb.DeclareWorkgroupU32(16)      // [0]=threshBkt, [1]=strictCount, [2]=gtCursor, [3]=eqLimit, [4]=eqCursor, [8..15]=8 wave sums
+	smemMaxRed, ptrMaxRed := kb.DeclareWorkgroupF32(8)
+	kb.BeginMain(localX)
+
+	tPtrU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
+	vAcc := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrU32, vAcc, StorageFunction)
+	vFound := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrU32, vFound, StorageFunction)
+
+	t := kb.WGIdX()
+	lid := kb.LocalIdx()
+	basePos := kb.LoadPC(6, kb.TU32)
+	T := kb.LoadPC(7, kb.TU32)
+	nBlocks := kb.LoadPC(8, kb.TU32)
+	resCells := kb.LoadPC(9, kb.TU32)
+	selStride := kb.LoadPC(10, kb.TU32)
+	topKB := kb.LoadPC(11, kb.TU32) // 512
+
+	kb.If(kb.ULt(t, T), func() {
+		scV4Buf := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(2, kb.TU64))
+		gmBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+		selBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(4, kb.TU64))
+		widthsBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(5, kb.TU64))
+
+		c256 := kb.M.ConstantU32(kb.TU32, 256)
+		c512 := kb.M.ConstantU32(kb.TU32, 512)
+		c2048 := kb.M.ConstantU32(kb.TU32, 2048)
+		c2051 := kb.M.ConstantU32(kb.TU32, 2051)
+		c2047 := kb.M.ConstantU32(kb.TU32, 2047)
+
+		nKV := kb.IAdd(kb.IAdd(basePos, t), kb.C1)
+		selBase := kb.IMul(t, selStride)
+
+		// Fast path: 0-ULP short-circuit when nKV <= 2051!
+		isShort := kb.ULt(nKV, kb.IAdd(c2051, kb.C1))
+		kb.If(isShort, func() {
+			kb.ForU32(lid, nKV, c256, func(p uint32) {
+				kb.StoreU32(selBuf, kb.IAdd(selBase, p), kb.UMod(p, resCells))
+			})
+			kb.If(kb.IEq(lid, kb.C0), func() {
+				kb.StoreU32(widthsBuf, t, nKV)
+			})
+		})
+
+		// Long-context path: nKV > 2051
+		kb.If(kb.UGt(nKV, c2051), func() {
+			nValid := kb.Shr(nKV, kb.C2) // nKV / 4
+			nGroups := kb.Shr(kb.IAdd(nBlocks, kb.C7), kb.C3)
+			gmBase := kb.IMul(t, nGroups) // same index for gmBuf (F32) and scV4Buf (Vec4U32 = 8 FP16s)!
+			nValidGroups := kb.Shr(kb.IAdd(nValid, kb.C7), kb.C3)
+
+			lane := kb.SubLane()
+			subID := kb.Shr(lid, kb.C5)
+			cf2047 := kb.M.ConstantF32(kb.TF32, 2047.0)
+			cfTiny := kb.M.ConstantF32(kb.TF32, 1e-30)
+
+			// 1. Find maxScore over the 8x-smaller GroupMax array!
+			maxPart := kb.ForU32Accum(lid, nValidGroups, c256, kb.CF0, func(g, curM uint32) uint32 {
+				return kb.FMax(curM, kb.LoadF32(gmBuf, kb.IAdd(gmBase, g)))
+			})
+			subM := kb.SubgroupFMax(maxPart)
+			kb.If(kb.IEq(lane, kb.C0), func() { kb.StoreSharedF32(smemMaxRed, ptrMaxRed, subID, subM) })
+			kb.WorkgroupBarrier()
+			maxSc := kb.LoadSharedF32(smemMaxRed, ptrMaxRed, kb.C0)
+			for s := uint32(1); s < 8; s++ {
+				maxSc = kb.FMax(maxSc, kb.LoadSharedF32(smemMaxRed, ptrMaxRed, kb.M.ConstantU32(kb.TU32, s)))
+			}
+			bktScale := kb.Select(kb.TF32, kb.FGt(maxSc, cfTiny), kb.FDiv(cf2047, maxSc), kb.CF0)
+
+			scoreToBkt := func(vF32 uint32) uint32 {
+				cl := kb.ExtF32(GLSLFClamp, kb.FMul(kb.FMax(vF32, kb.CF0), bktScale), kb.CF0, cf2047)
+				u := kb.M.NewID()
+				kb.M.Op(OpConvertFToU, kb.TU32, u, cl)
+				return u
+			}
+
+			// Zero 2048-bucket histogram in LDS (8 stores/thread)
+			kb.ForU32(lid, c2048, c256, func(i uint32) {
+				kb.StoreSharedU32(smemHist, ptrHist, i, kb.C0)
+			})
+			kb.If(kb.ULt(lid, kb.C8), func() {
+				kb.StoreSharedU32(smemCtrl, ptrCtrl, lid, kb.C0)
+			})
+			kb.WorkgroupBarrier()
+
+			// Pass 1: GroupMax-pruned vectorized 8-block FP16 histogram (ZERO bucket-0 LDS atomics!)
+			kb.ForU32(lid, nValidGroups, c256, func(g uint32) {
+				gmBkt := scoreToBkt(kb.LoadF32(gmBuf, kb.IAdd(gmBase, g)))
+				kb.If(kb.UGt(gmBkt, kb.C0), func() {
+					sv4 := kb.LoadVec4U32(scV4Buf, kb.IAdd(gmBase, g))
+					bStart := kb.Shl(g, kb.C3)
+					for wi := uint32(0); wi < 4; wi++ {
+						p := kb.M.NewID()
+						kb.M.Op(OpExtInst, kb.TVec2F32, p, kb.GLSL, GLSLUnpackHalf2x16, kb.Extract(kb.TU32, sv4, wi))
+						for pair := uint32(0); pair < 2; pair++ {
+							b := kb.IAdd(bStart, kb.M.ConstantU32(kb.TU32, wi*2+pair))
+							kb.If(kb.ULt(b, nValid), func() {
+								bkt := scoreToBkt(kb.Extract(kb.TF32, p, pair))
+								kb.If(kb.UGt(bkt, kb.C0), func() {
+									kb.AtomicAddSharedU32(smemHist, ptrHist, bkt, kb.C1)
+								})
+							})
+						}
+					}
+				})
+			})
+			kb.WorkgroupBarrier()
+
+			// Parallel 256-thread hierarchical scan of 2048 descending buckets (48 steps)
+			revBase := kb.Shl(lid, kb.C3)
+			cSum := kb.C0
+			for k := uint32(0); k < 8; k++ {
+				bkt := kb.ISub(c2047, kb.IAdd(revBase, kb.M.ConstantU32(kb.TU32, k)))
+				cSum = kb.IAdd(cSum, kb.LoadSharedU32(smemHist, ptrHist, bkt))
+			}
+			kb.StoreSharedU32(smemChosen, ptrChosen, lid, cSum)
+			wSum := kb.SubgroupUAdd(cSum)
+			kb.If(kb.IEq(lane, kb.C0), func() {
+				kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.IAdd(kb.C8, subID), wSum)
+			})
+			kb.WorkgroupBarrier()
+
+			// Thread 0 pinpoints exact threshBkt + strictCount and initializes Pass 2 disjoint cursors!
+			kb.If(kb.IEq(lid, kb.C0), func() {
+				kb.M.Op(OpStore, vAcc, kb.C0)
+				kb.M.Op(OpStore, vFound, kb.C0)
+				kb.ForU32(kb.C0, kb.C8, kb.C1, func(w uint32) {
+					found := kb.M.NewID()
+					kb.M.Op(OpLoad, kb.TU32, found, vFound)
+					kb.If(kb.IEq(found, kb.C0), func() {
+						ws := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.IAdd(kb.C8, w))
+						cur := kb.M.NewID()
+						kb.M.Op(OpLoad, kb.TU32, cur, vAcc)
+						nxt := kb.IAdd(cur, ws)
+						kb.IfElse(kb.UGe(nxt, topKB), func() {
+							wBase := kb.Shl(w, kb.C5)
+							kb.ForU32(kb.C0, kb.C32, kb.C1, func(ci uint32) {
+								f2 := kb.M.NewID()
+								kb.M.Op(OpLoad, kb.TU32, f2, vFound)
+								kb.If(kb.IEq(f2, kb.C0), func() {
+									chIdx := kb.IAdd(wBase, ci)
+									cs := kb.LoadSharedU32(smemChosen, ptrChosen, chIdx)
+									cCur := kb.M.NewID()
+									kb.M.Op(OpLoad, kb.TU32, cCur, vAcc)
+									cNxt := kb.IAdd(cCur, cs)
+									kb.IfElse(kb.UGe(cNxt, topKB), func() {
+										chRevBase := kb.Shl(chIdx, kb.C3)
+										kb.ForU32(kb.C0, kb.C8, kb.C1, func(k uint32) {
+											f3 := kb.M.NewID()
+											kb.M.Op(OpLoad, kb.TU32, f3, vFound)
+											kb.If(kb.IEq(f3, kb.C0), func() {
+												bkt := kb.ISub(c2047, kb.IAdd(chRevBase, k))
+												cnt := kb.LoadSharedU32(smemHist, ptrHist, bkt)
+												bCur := kb.M.NewID()
+												kb.M.Op(OpLoad, kb.TU32, bCur, vAcc)
+												bNxt := kb.IAdd(bCur, cnt)
+												kb.If(kb.UGe(bNxt, topKB), func() {
+													kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C0, bkt)
+													kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C1, bCur)
+													kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C3, kb.ISub(topKB, bCur))
+													kb.M.Op(OpStore, vFound, kb.C1)
+												})
+												kb.M.Op(OpStore, vAcc, bNxt)
+											})
+										})
+									}, func() {
+										kb.M.Op(OpStore, vAcc, cNxt)
+									})
+								})
+							})
+						}, func() {
+							kb.M.Op(OpStore, vAcc, nxt)
+						})
+					})
+				})
+				// Fallback when total non-zero blocks < topKB: threshBkt = 0, strictCount = totalNonZero!
+				fEnd := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TU32, fEnd, vFound)
+				kb.If(kb.IEq(fEnd, kb.C0), func() {
+					totNZ := kb.M.NewID()
+					kb.M.Op(OpLoad, kb.TU32, totNZ, vAcc)
+					kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C0, kb.C0)
+					kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C1, totNZ)
+					kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C3, kb.ISub(topKB, totNZ))
+				})
+				// Disjoint Pass 2 cursors: [0..strictCount-1] for bkt > threshBkt, [strictCount..topKB-1] for bkt == threshBkt!
+				kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C2, kb.C0)
+				kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C4, kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C1))
+			})
+			kb.WorkgroupBarrier()
+
+			// Fused Single-Pass Pass 2: GroupMax >= threshBkt -> 1 LoadVec4U32 -> fill disjoint (> / ==) slices!
+			threshBkt := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C0)
+			kb.ForU32(lid, nValidGroups, c256, func(g uint32) {
+				gmBkt := scoreToBkt(kb.LoadF32(gmBuf, kb.IAdd(gmBase, g)))
+				kb.If(kb.UGe(gmBkt, threshBkt), func() {
+					sv4 := kb.LoadVec4U32(scV4Buf, kb.IAdd(gmBase, g))
+					bStart := kb.Shl(g, kb.C3)
+					for wi := uint32(0); wi < 4; wi++ {
+						p := kb.M.NewID()
+						kb.M.Op(OpExtInst, kb.TVec2F32, p, kb.GLSL, GLSLUnpackHalf2x16, kb.Extract(kb.TU32, sv4, wi))
+						for pair := uint32(0); pair < 2; pair++ {
+							b := kb.IAdd(bStart, kb.M.ConstantU32(kb.TU32, wi*2+pair))
+							kb.If(kb.ULt(b, nValid), func() {
+								bkt := scoreToBkt(kb.Extract(kb.TF32, p, pair))
+								kb.IfElse(kb.UGt(bkt, threshBkt), func() {
+									slot := kb.AtomicAddSharedU32(smemCtrl, ptrCtrl, kb.C2, kb.C1)
+									kb.If(kb.ULt(slot, topKB), func() {
+										kb.StoreSharedU32(smemChosen, ptrChosen, slot, b)
+									})
+								}, func() {
+									kb.If(kb.IEq(bkt, threshBkt), func() {
+										slot := kb.AtomicAddSharedU32(smemCtrl, ptrCtrl, kb.C4, kb.C1)
+										kb.If(kb.ULt(slot, topKB), func() {
+											kb.StoreSharedU32(smemChosen, ptrChosen, slot, b)
+										})
+									})
+								})
+							})
+						}
+					}
+				})
+			})
+			kb.WorkgroupBarrier()
+
+			// Parallel Bitonic Sort of smemChosen[0..511] ascending
+			for stage := uint32(1); stage <= 9; stage++ {
+				kSize := uint32(1) << stage
+				for sub := stage; sub >= 1; sub-- {
+					jDist := uint32(1) << (sub - 1)
+					cJ := kb.M.ConstantU32(kb.TU32, jDist)
+					cK := kb.M.ConstantU32(kb.TU32, kSize)
+					lo := kb.BitOr(kb.Shl(kb.Shr(lid, kb.M.ConstantU32(kb.TU32, sub-1)), kb.M.ConstantU32(kb.TU32, sub)), kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, jDist-1)))
+					hi := kb.IAdd(lo, cJ)
+					asc := kb.IEq(kb.BitAnd(lo, cK), kb.C0)
+					vLo := kb.LoadSharedU32(smemChosen, ptrChosen, lo)
+					vHi := kb.LoadSharedU32(smemChosen, ptrChosen, hi)
+					swap := kb.Select(kb.TBool, asc, kb.UGt(vLo, vHi), kb.ULt(vLo, vHi))
+					kb.StoreSharedU32(smemChosen, ptrChosen, lo, kb.Select(kb.TU32, swap, vHi, vLo))
+					kb.StoreSharedU32(smemChosen, ptrChosen, hi, kb.Select(kb.TU32, swap, vLo, vHi))
+					if sub <= 5 && !(sub == 1 && stage >= 5) {
+						kb.SubgroupBarrier()
+					} else {
+						kb.WorkgroupBarrier()
+					}
+				}
+			}
+
+			// Expand 512 sorted blocks -> 2048 KV cell indices + trailing unpooled 0..3 tokens!
+			kb.ForU32(lid, c512, c256, func(i uint32) {
+				b := kb.LoadSharedU32(smemChosen, ptrChosen, i)
+				baseP := kb.Shl(b, kb.C2)
+				outBase := kb.IAdd(selBase, kb.Shl(i, kb.C2))
+				for j := uint32(0); j < 4; j++ {
+					cj := kb.M.ConstantU32(kb.TU32, j)
+					kb.StoreU32(selBuf, kb.IAdd(outBase, cj), kb.UMod(kb.IAdd(baseP, cj), resCells))
+				}
+			})
+			kb.If(kb.IEq(lid, kb.C0), func() {
+				pooledEnd := kb.Shl(nValid, kb.C2)
+				rem := kb.ISub(nKV, pooledEnd)
+				kb.ForU32(kb.C0, rem, kb.C1, func(r uint32) {
+					kb.StoreU32(selBuf, kb.IAdd(selBase, kb.IAdd(c2048, r)), kb.UMod(kb.IAdd(pooledEnd, r), resCells))
+				})
+				kb.StoreU32(widthsBuf, t, kb.IAdd(c2048, rem))
+			})
+		})
+	})
+	return kb.EndMain()
+}
