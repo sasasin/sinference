@@ -738,6 +738,11 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 		lastCPBucket = st.Pos / e.checkpointIntv
 	}
 	for ci, sp := range spans {
+		if st.activeCtx != nil {
+			if err := st.activeCtx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		isLast := (ci == len(spans)-1)
 		lg, err := e.prefillSingleChunk(ps, st, tokens[sp.Start:sp.End], computeLastLogits && isLast, espOn)
 		if err != nil {
