@@ -81,6 +81,31 @@ func LoadExpertProfile(path string, numLayers, numExperts int) ([]ExpertProfileE
 	return out, nil
 }
 
+// SaveExpertProfile atomically writes a hotness-ranked expert profile in the exact "STRP" binary format
+// accepted by LoadExpertProfile (enabling --adapt-profile-save reload on next startup).
+func SaveExpertProfile(path string, entries []ExpertProfileEntry, numLayers, numExperts int) error {
+	if path == "" {
+		return nil
+	}
+	buf := make([]byte, 24+len(entries)*4)
+	copy(buf[0:4], "STRP")
+	binary.LittleEndian.PutUint32(buf[4:8], 1) // version
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(numLayers))
+	binary.LittleEndian.PutUint32(buf[12:16], uint32(numExperts))
+	binary.LittleEndian.PutUint32(buf[16:20], uint32(len(entries)))
+	binary.LittleEndian.PutUint32(buf[20:24], 0)
+	for i, ent := range entries {
+		off := 24 + i*4
+		binary.LittleEndian.PutUint16(buf[off:off+2], ent.Layer)
+		binary.LittleEndian.PutUint16(buf[off+2:off+4], ent.Expert)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, buf, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 // VRAMSegment is one independent 512 MiB BDA VkBuffer segment (Phase 0 Locked Decision #2).
 type VRAMSegment struct {
 	Buf  *vk.Buffer

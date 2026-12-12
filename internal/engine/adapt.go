@@ -12,20 +12,23 @@ import (
 
 // AdaptConfig configures the dynamic VRAM expert cache with ADAPT_LAG=2 async swap pipelining (Section 3.2).
 type AdaptConfig struct {
-	Enabled    bool
-	Decay      float32 // exponential decay per window (default 0.99)
-	Every      int     // evaluate swap candidates every N decode windows (default 16)
-	MaxSwaps   int     // max hot-RAM <-> cold-VRAM swaps per window (default 4)
-	LagWindows int     // pipeline lag before waiting for swap completion (locked at 2 per Section 3.2)
+	Enabled          bool
+	Decay            float32 // exponential decay per window (default 0.99)
+	Every            int     // evaluate swap candidates every N decode windows (default 16)
+	MaxSwaps         int     // max hot-RAM <-> cold-VRAM swaps per window (default 4)
+	LagWindows       int     // pipeline lag before waiting for swap completion (locked at 2 per Section 3.2)
+	ProfileSavePath  string  // optional path for periodic & shutdown expert-profile.bin persistence (--adapt-profile-save)
+	SaveEveryWindows int     // save interval in decode windows when ProfileSavePath != "" (default 64)
 }
 
 func DefaultAdaptConfig() AdaptConfig {
 	return AdaptConfig{
-		Enabled:    true,
-		Decay:      0.99,
-		Every:      16,
-		MaxSwaps:   4,
-		LagWindows: 2,
+		Enabled:          true,
+		Decay:            0.99,
+		Every:            16,
+		MaxSwaps:         4,
+		LagWindows:       2,
+		SaveEveryWindows: 64,
 	}
 }
 
@@ -101,6 +104,9 @@ func NewAdaptiveCache(vkCtx *vk.Context, totalExperts int, cfg AdaptConfig) (*Ad
 	if cfg.LagWindows <= 0 {
 		cfg.LagWindows = 2
 	}
+	if cfg.SaveEveryWindows <= 0 {
+		cfg.SaveEveryWindows = 64
+	}
 	ac := &AdaptiveCache{
 		cfg:      cfg,
 		scores:   make([]float32, totalExperts),
@@ -154,6 +160,9 @@ func (ac *AdaptiveCache) Close() {
 		return
 	}
 	ac.FlushPending(nil)
+	if ac.cfg.ProfileSavePath != "" {
+		_ = ac.SaveProfile(ac.cfg.ProfileSavePath, 48, len(ac.scores)/48)
+	}
 	for i := 0; i < 2; i++ {
 		if ac.stageBuf[i] != nil {
 			ac.vkCtx.DestroyBuffer(ac.stageBuf[i])
@@ -541,4 +550,55 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 		waitWin: ac.windows + ac.cfg.LagWindows,
 	}
 	ac.slotCur = 1 - slot
+	if ac.cfg.ProfileSavePath != "" && ac.cfg.SaveEveryWindows > 0 && ac.windows%ac.cfg.SaveEveryWindows == 0 {
+		numLayers := e.Cfg.BlockCount
+		numExperts := e.Cfg.ExpertCount
+		path := ac.cfg.ProfileSavePath
+		go func() {
+			_ = ac.SaveProfile(path, numLayers, numExperts)
+		}()
+	}
+}
+
+// SaveProfile snapshots the current live adaptive expert hotness ranking into an atomic STRP binary profile.
+func (ac *AdaptiveCache) SaveProfile(path string, numLayers, numExperts int) error {
+	if ac == nil || path == "" || numLayers <= 0 || numExperts <= 0 {
+		return nil
+	}
+	total := numLayers * numExperts
+	if len(ac.scores) < total {
+		return nil
+	}
+	type ranked struct {
+		flat  int
+		score float32
+	}
+	ac.mu.Lock()
+	list := make([]ranked, total)
+	hasNonZero := false
+	for i := 0; i < total; i++ {
+		sc := ac.scores[i]
+		if sc > 0 {
+			hasNonZero = true
+		}
+		list[i] = ranked{flat: i, score: sc}
+	}
+	ac.mu.Unlock()
+	if !hasNonZero {
+		return nil
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].score != list[j].score {
+			return list[i].score > list[j].score
+		}
+		return list[i].flat < list[j].flat
+	})
+	entries := make([]ExpertProfileEntry, total)
+	for i, r := range list {
+		entries[i] = ExpertProfileEntry{
+			Layer:  uint16(r.flat / numExperts),
+			Expert: uint16(r.flat % numExperts),
+		}
+	}
+	return SaveExpertProfile(path, entries, numLayers, numExperts)
 }

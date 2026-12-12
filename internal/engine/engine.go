@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,13 +33,24 @@ const (
 	QSASelStride = 2064 // >= IdxTopK(2048) + 16
 )
 
+// ControlVectorSpec specifies one scaled control vector GGUF for ESP / steering (--control-vector-scaled <path:scale>).
+type ControlVectorSpec struct {
+	Path  string
+	Scale float64
+}
+
 // Options configures loading and memory budgets for the 3-tier Vulkan engine.
 type Options struct {
-	Shard1Path         string
-	Shard2Path         string
-	Shard3Path         string
-	ProfilePath        string
-	ESPPath            string
+	Shard1Path           string
+	Shard2Path           string
+	Shard3Path           string
+	ProfilePath          string
+	ESPPath              string              // legacy single ESP controlvector GGUF (scale=1.0)
+	ControlVectors       []ControlVectorSpec // repeatable scaled control vectors summed per layer
+	CVecLayerFirst       int                 // first steered layer inclusive (default 4 when First==0 && Last==0)
+	CVecLayerLast        int                 // last steered layer inclusive (default 44 when First==0 && Last==0)
+	CVecDir              string              // "per-layer" (default) or "single:L"
+	CVecMode             string              // "project" (default: h -= s*(h.v)*v) or "add" (h += s*v)
 	MTPPath            string          // optional mtp-q2_0.gguf for speculative decoding
 	DraftVocabPath     string          // optional draft_vocab_ja_en_code.bin (58,625 vocab IDs)
 	KeepVRAMMiB         uint64          // VRAM headroom reserved for desktop/OS (default 2048 MiB)
@@ -372,10 +384,11 @@ type Engine struct {
 	layers        []gpuLayer
 
 	// ESP control vector in VRAM (optional)
-	espLoaded bool
-	espDigest string    // SHA-256 digest of loaded control vector(s) for prefix cache isolation
-	espDirs   []uint64  // [48] BDA (0 if not steered)
-	espScales []float32 // [48]
+	espLoaded  bool
+	espModeAdd bool      // false = "project" (h -= s*(h.v)*v), true = "add" (h += s*v)
+	espDigest  string    // SHA-256 digest of full ESP config & vectors for prefix cache isolation
+	espDirs    []uint64  // [48] BDA (0 if not steered)
+	espScales  []float32 // [48]
 
 	// Reusable ReBAR scratch buffers (HOST_VISIBLE | DEVICE_LOCAL | HOST_COHERENT)
 	scR        *vk.Buffer
@@ -487,6 +500,51 @@ func Load(opts Options) (*Engine, error) {
 		s3.Close()
 		return nil, err
 	}
+
+	// Spec §4.2 #4: Parallel Dense + MTP startup prefetch overlapped with vk.NewContext() & pipeline compilation!
+	// Only active when MemAvailable >= 12 GiB so it never triggers THP compact_stall under memory pressure.
+	var pfStop atomic.Bool
+	var pfWG sync.WaitGroup
+	if readMemAvailableGiB() >= 12.0 {
+		pfWG.Add(1)
+		go func() {
+			defer pfWG.Done()
+			var sink byte
+			// Touch non-expert dense tensors in Shard 2 sequentially (4 KiB stride) + MTP file
+			for _, ti := range s2.Tensors {
+				if pfStop.Load() {
+					return
+				}
+				if strings.Contains(ti.Name, "_exps.") {
+					continue
+				}
+				raw, err := s2.RawBytes(ti)
+				if err != nil {
+					continue
+				}
+				for off := 0; off < len(raw); off += 4096 {
+					sink ^= raw[off]
+				}
+			}
+			if opts.MTPPath != "" && !pfStop.Load() {
+				if f, err := os.Open(opts.MTPPath); err == nil {
+					buf := make([]byte, 1<<20)
+					for !pfStop.Load() {
+						if _, err := f.Read(buf); err != nil {
+							break
+						}
+					}
+					_ = f.Close()
+				}
+			}
+			_ = sink
+		}()
+	}
+	stopPrefetch := func() {
+		pfStop.Store(true)
+		pfWG.Wait()
+	}
+	defer stopPrefetch()
 
 	vkCtx, err := vk.NewContext()
 	if err != nil {
@@ -679,10 +737,11 @@ func Load(opts Options) (*Engine, error) {
 	}
 	defer uploader.Close()
 
-	if err := e.uploadDenseAndLUTs(uploader, opts.ESPPath); err != nil {
+	if err := e.uploadDenseAndLUTs(uploader, opts); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("upload dense weights: %w", err)
 	}
+	stopPrefetch()
 
 	// Create active session + optional MTP drafter BEFORE expert cache allocation so their VRAM is accounted for!
 	sess, err := e.NewSession()
@@ -1334,7 +1393,7 @@ func (e *Engine) allocScratch() error {
 }
 
 // uploadDenseAndLUTs packs all dense weights (~3.60 GiB + 521 MiB lm_head) into 512 MiB DEVICE_LOCAL slabs.
-func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, espPath string) error {
+func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, opts Options) error {
 	var curSlab *vk.Buffer
 	var curOff uint64
 	const slabSz = SegmentBytes
@@ -1628,48 +1687,151 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, espPath string) e
 		}
 	}
 
-	// Optional ESP control vector (layers 4..44)
+	// Optional ESP / Control Vectors (supports repeatable scaled vectors, layer-range, per-layer|single:L, project|add)
 	e.espDirs = make([]uint64, e.Cfg.BlockCount)
 	e.espScales = make([]float32, e.Cfg.BlockCount)
-	if espPath != "" {
-		ef, err := gguf.Open(espPath, gguf.OpenOptions{SkipLargeArrays: true, Mmap: true})
-		if err != nil {
-			return fmt.Errorf("open ESP %s: %w", espPath, err)
+
+	cvecs := opts.ControlVectors
+	if len(cvecs) == 0 && opts.ESPPath != "" {
+		cvecs = []ControlVectorSpec{{Path: opts.ESPPath, Scale: 1.0}}
+	}
+	if len(cvecs) > 0 {
+		mode := strings.ToLower(strings.TrimSpace(opts.CVecMode))
+		if mode == "" {
+			mode = "project"
 		}
-		defer ef.Close()
-		for l := 4; l <= 44 && l < e.Cfg.BlockCount; l++ {
-			ti := ef.TensorMap[fmt.Sprintf("direction.%d", l)]
-			if ti == nil {
-				continue
+		if mode != "project" && mode != "add" {
+			return fmt.Errorf("invalid cvec-mode %q (want project or add)", opts.CVecMode)
+		}
+		e.espModeAdd = (mode == "add")
+
+		dirMode := strings.ToLower(strings.TrimSpace(opts.CVecDir))
+		if dirMode == "" {
+			dirMode = "per-layer"
+		}
+		singleLayer := -1
+		if strings.HasPrefix(dirMode, "single:") {
+			lvl, err := strconv.Atoi(strings.TrimPrefix(dirMode, "single:"))
+			if err != nil || lvl < 0 || lvl >= e.Cfg.BlockCount {
+				return fmt.Errorf("invalid cvec-dir %q (layer must be 0..%d)", opts.CVecDir, e.Cfg.BlockCount-1)
 			}
-			raw, err := ef.RawBytes(ti)
+			singleLayer = lvl
+		} else if dirMode != "per-layer" {
+			return fmt.Errorf("invalid cvec-dir %q (want per-layer or single:L)", opts.CVecDir)
+		}
+
+		firstL, lastL := opts.CVecLayerFirst, opts.CVecLayerLast
+		if firstL == 0 && lastL == 0 {
+			firstL, lastL = 4, 44
+		}
+		if firstL < 0 {
+			firstL = 0
+		}
+		if lastL >= e.Cfg.BlockCount {
+			lastL = e.Cfg.BlockCount - 1
+		}
+
+		// Sum scaled vectors per layer across all configured control vector GGUFs
+		sumVecs := make([][]float64, e.Cfg.BlockCount)
+		negScaleOnly := true
+		for _, cv := range cvecs {
+			if cv.Scale >= 0 {
+				negScaleOnly = false
+			}
+			ef, err := gguf.Open(cv.Path, gguf.OpenOptions{SkipLargeArrays: true, Mmap: true})
+			if err != nil {
+				return fmt.Errorf("open control vector %s: %w", cv.Path, err)
+			}
+			loadLayer := func(srcLayer int) error {
+				ti := ef.TensorMap[fmt.Sprintf("direction.%d", srcLayer)]
+				if ti == nil {
+					return nil
+				}
+				raw, err := ef.RawBytes(ti)
+				if err != nil {
+					return err
+				}
+				v := make([]float32, e.Cfg.D)
+				if err := quant.DequantizeRow(ti.Type, raw, v); err != nil {
+					return err
+				}
+				if sumVecs[srcLayer] == nil {
+					sumVecs[srcLayer] = make([]float64, e.Cfg.D)
+				}
+				for i, x := range v {
+					sumVecs[srcLayer][i] += cv.Scale * float64(x)
+				}
+				return nil
+			}
+			if singleLayer >= 0 {
+				if err := loadLayer(singleLayer); err != nil {
+					ef.Close()
+					return err
+				}
+			} else {
+				for l := firstL; l <= lastL; l++ {
+					if err := loadLayer(l); err != nil {
+						ef.Close()
+						return err
+					}
+				}
+			}
+			ef.Close()
+		}
+
+		h := sha256.New()
+		fmt.Fprintf(h, "esp:%s:%s:%d-%d:", mode, dirMode, firstL, lastL)
+		for _, cv := range cvecs {
+			fmt.Fprintf(h, "%s@%.6g;", cv.Path, cv.Scale)
+		}
+		var tmp [4]byte
+
+		uploadVec := func(vec64 []float64) (uint64, float32, error) {
+			var nsq float64
+			for _, x := range vec64 {
+				nsq += x * x
+			}
+			norm := math.Sqrt(nsq)
+			if norm == 0 {
+				return 0, 0, nil
+			}
+			v := make([]float32, e.Cfg.D)
+			for i, x := range vec64 {
+				v[i] = float32(x / norm)
+			}
+			bda, err := allocInSlab(unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*4))
+			if err != nil {
+				return 0, 0, err
+			}
+			sc := float32(norm)
+			if !e.espModeAdd && negScaleOnly {
+				sc = -sc // preserve negative project sign (amplification) when all scales < 0
+			}
+			return bda, sc, nil
+		}
+
+		if singleLayer >= 0 && sumVecs[singleLayer] != nil {
+			bda, sc, err := uploadVec(sumVecs[singleLayer])
 			if err != nil {
 				return err
 			}
-			v := make([]float32, e.Cfg.D)
-			if err := quant.DequantizeRow(ti.Type, raw, v); err != nil {
-				return err
+			for l := firstL; l <= lastL; l++ {
+				e.espDirs[l] = bda
+				e.espScales[l] = sc
 			}
-			var nsq float64
-			for _, x := range v {
-				nsq += float64(x) * float64(x)
-			}
-			norm := math.Sqrt(nsq)
-			if norm > 0 {
-				for i := range v {
-					v[i] = float32(float64(v[i]) / norm)
+		} else {
+			for l := firstL; l <= lastL; l++ {
+				if sumVecs[l] == nil {
+					continue
 				}
-				bda, err := allocInSlab(unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*4))
+				bda, sc, err := uploadVec(sumVecs[l])
 				if err != nil {
 					return err
 				}
 				e.espDirs[l] = bda
-				e.espScales[l] = float32(norm)
+				e.espScales[l] = sc
 			}
 		}
-		h := sha256.New()
-		h.Write([]byte("esp:project:4-44:"))
-		var tmp [4]byte
 		for l := 0; l < e.Cfg.BlockCount; l++ {
 			binary.LittleEndian.PutUint32(tmp[:], math.Float32bits(e.espScales[l]))
 			h.Write(tmp[:])

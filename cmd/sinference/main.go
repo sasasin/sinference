@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -34,10 +35,18 @@ func main() {
 	shard3 := flag.String("shard3", defaultShard3, "path to GGUF shard 3 (PLE)")
 	profile := flag.String("profile", defaultProfile, "path to expert-profile.bin")
 	esp := flag.String("esp", defaultESP, "optional path to ESP controlvector GGUF (empty to disable)")
+	var cvecScaled cvecScaledFlag
+	flag.Var(&cvecScaled, "control-vector-scaled", "repeatable scaled control vector <path:scale> (summed per layer; overrides --esp)")
+	cvecRange := flag.String("control-vector-layer-range", "4:44", "control vector layer range <first:last> (inclusive)")
+	cvecDir := flag.String("cvec-dir", "per-layer", "control vector direction mode: per-layer or single:L")
+	cvecMode := flag.String("cvec-mode", "project", "control vector application mode: project or add")
 	mmproj := flag.String("mmproj", defaultMMProj, "optional path to Vision mmproj GGUF (empty to disable)")
 	mtp := flag.String("mtp", defaultMTP, "optional path to MTP Q2_0 drafter GGUF (empty to disable)")
 	draftVocab := flag.String("draft-vocab", defaultDraftVocab, "optional path to 58,625-word narrowed draft vocab binary")
 	adaptSwaps := flag.Int("adapt-swaps", 4, "max adaptive VRAM/RAM expert swaps per window (0 = disable adaptive cache)")
+	adaptDecay := flag.Float64("adapt-decay", 0.99, "adaptive cache exponential decay per window")
+	adaptEvery := flag.Int("adapt-every", 16, "adaptive cache evaluation interval in decode windows")
+	adaptProfileSave := flag.String("adapt-profile-save", "", "optional path to periodically persist live expert hotness profile (STRP format)")
 	disableSpec := flag.Bool("disable-speculative", false, "disable speculative decoding (MTP + Suffix + Shadow Automaton)")
 	keepVRAM := flag.Uint64("vram-keep-mib", 2048, "VRAM headroom to reserve for OS/GUI (MiB)")
 	maxVRAMSegs := flag.Int("max-vram-segs", 0, "optional cap on 512 MiB VRAM expert segments (0 = auto fill)")
@@ -67,11 +76,19 @@ func main() {
 		effKeepVRAM = *elasticVRAMKeep
 	}
 
+	cvecFirst, cvecLast, err := parseLayerRange(*cvecRange)
+	if err != nil {
+		log.Fatalf("flag error: %v", err)
+	}
+
 	adaptCfg := engine.DefaultAdaptConfig()
 	if *adaptSwaps <= 0 {
 		adaptCfg.Enabled = false
 	} else {
 		adaptCfg.MaxSwaps = *adaptSwaps
+		adaptCfg.Decay = float32(*adaptDecay)
+		adaptCfg.Every = *adaptEvery
+		adaptCfg.ProfileSavePath = *adaptProfileSave
 	}
 
 	elasticCfg := elastic.Config{
@@ -90,6 +107,11 @@ func main() {
 			Shard3Path:           *shard3,
 			ProfilePath:          *profile,
 			ESPPath:              *esp,
+			ControlVectors:       []engine.ControlVectorSpec(cvecScaled),
+			CVecLayerFirst:       cvecFirst,
+			CVecLayerLast:        cvecLast,
+			CVecDir:              *cvecDir,
+			CVecMode:             *cvecMode,
 			MTPPath:              *mtp,
 			DraftVocabPath:       *draftVocab,
 			KeepVRAMMiB:          effKeepVRAM,
@@ -171,4 +193,59 @@ func validateElasticFlags(explicit map[string]bool, elasticVRAMKeep, elasticSysR
 		return fmt.Errorf("elastic memory flags (--elastic-vram-keep-mib / --elastic-sysram-keep-mib) cannot be combined with static memory budget flags: %s", strings.Join(conflicts, ", "))
 	}
 	return nil
+}
+
+// cvecScaledFlag parses repeatable --control-vector-scaled <path:scale> flags.
+type cvecScaledFlag []engine.ControlVectorSpec
+
+func (f *cvecScaledFlag) String() string {
+	var parts []string
+	for _, s := range *f {
+		parts = append(parts, fmt.Sprintf("%s:%g", s.Path, s.Scale))
+	}
+	return strings.Join(parts, ",")
+}
+
+func (f *cvecScaledFlag) Set(val string) error {
+	idx := strings.LastIndex(val, ":")
+	if idx <= 0 || idx >= len(val)-1 {
+		return fmt.Errorf("--control-vector-scaled expects <path:scale>, got %q", val)
+	}
+	sc, err := strconv.ParseFloat(val[idx+1:], 64)
+	if err != nil {
+		return fmt.Errorf("invalid scale in --control-vector-scaled %q: %w", val, err)
+	}
+	*f = append(*f, engine.ControlVectorSpec{Path: val[:idx], Scale: sc})
+	return nil
+}
+
+func parseLayerRange(spec string) (int, int, error) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return 4, 44, nil
+	}
+	sep := ":"
+	if !strings.Contains(s, ":") {
+		if strings.Contains(s, "-") {
+			sep = "-"
+		} else if strings.Contains(s, ",") {
+			sep = ","
+		}
+	}
+	parts := strings.Split(s, sep)
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("--control-vector-layer-range expects <first:last>, got %q", spec)
+	}
+	a, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid layer-range first %q: %w", parts[0], err)
+	}
+	b, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid layer-range last %q: %w", parts[1], err)
+	}
+	if a < 0 || b < a {
+		return 0, 0, fmt.Errorf("invalid layer-range %d..%d", a, b)
+	}
+	return a, b, nil
 }

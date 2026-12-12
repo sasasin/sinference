@@ -212,6 +212,7 @@ func PrefillHCWriteNormQ16Shader() []uint32 {
 		prevIsQ16 := kb.INe(kb.BitAnd(flags, kb.C16), kb.C0)
 		espNonZero := kb.INe(kb.BitOr(kb.U64ToU32(espAddr), kb.U64ToU32(kb.ShrU64(espAddr, kb.C32))), kb.C0)
 		espOn := kb.LogAnd(kb.INe(kb.BitAnd(flags, kb.C32), kb.C0), espNonZero)
+		espAdd := kb.INe(kb.BitAnd(flags, kb.M.ConstantU32(kb.TU32, 128)), kb.C0)
 		xnOutF16 := kb.INe(kb.BitAnd(flags, kb.M.ConstantU32(kb.TU32, 64)), kb.C0)
 		isGrpLeader := kb.IEq(kb.BitAnd(lane, kb.C3), kb.C0)
 
@@ -345,7 +346,9 @@ func PrefillHCWriteNormQ16Shader() []uint32 {
 					proj = kb.FAdd(proj, kb.LoadSharedF32(smemRed, ptrSRed, kb.M.ConstantU32(kb.TU32, s)))
 				}
 				kb.WorkgroupBarrier()
-				coeff := kb.FMul(espScale, proj)
+				projCoeff := kb.FMul(espScale, proj)
+				addCoeff := kb.FSub(kb.CF0, espScale)
+				coeff := kb.Select(kb.TF32, espAdd, addCoeff, projCoeff)
 				for it := 0; it < 2; it++ {
 					for j := uint32(0); j < 4; j++ {
 						h0 := kb.M.NewID()
