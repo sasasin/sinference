@@ -1,15 +1,18 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/cpuexec"
@@ -137,6 +140,10 @@ type Metrics struct {
 	Phase2RAMReady      atomic.Bool
 	LastPrefillTokPerS  float64
 	LastDecodeTokPerS   float64
+	LastPrefillMS       float64
+	LastDecodeMS        float64
+	ActiveRequests      atomic.Int64
+	TotalRequests       atomic.Int64
 	// Metrics for Phase 4 speculative decoding & adaptive cache
 	SpecWindows         atomic.Int64
 	SpecDraftTokens     atomic.Int64
@@ -158,6 +165,7 @@ type SessionState struct {
 	// Active multimodal prefill overlays (set for duration of prefill, cleared immediately after)
 	activeImgEmbeds map[int][]float32 // logical token pos -> [2560] visual embedding
 	activePos3D     []uint32          // [promptLen * 3] (posT, posH, posW)
+	activeCtx       context.Context   // optional request cancellation context during prefill
 
 	// Last layer (layer 47) post-MoE 4-stream residual R [MaxBatchT * 10240] for MTP drafter!
 	LastR []float32
@@ -2247,29 +2255,153 @@ func computeImageDigest(spans []ImageSpan) string {
 
 // GenerateRequest describes a generation call to the engine.
 type GenerateRequest struct {
+	Ctx          context.Context // optional cancellation context (aborts prefill/decode immediately on cancel)
 	PromptTokens []int32
 	ImageSpans   []ImageSpan // optional multimodal vision embeddings for <|image_pad|> tokens
 	MaxTokens    int
 	Sampling     SamplingParams
 	ESPOn        bool
 	StopTokens   []int32
+	StopStrings  []string // optional stop sequences (UTF-8-safe rolling holdback; stops immediately & omits stop string)
 	OnToken      func(tok int32, text string) bool // return false to stop early
 }
 
 // GenerateResult returns generated tokens and timing stats.
 type GenerateResult struct {
-	Tokens         []int32
-	PromptTokens   int
-	CachedPrefix   int
-	PrefillMS      float64
-	DecodeMS       float64
-	FinishReason   string
+	Tokens        []int32
+	Text          string // UTF-8-clean emitted text (truncated before StoppedString when matched)
+	StoppedString string // non-empty when generation stopped due to matching a StopStrings entry
+	PromptTokens  int
+	CachedPrefix  int
+	PrefillMS     float64
+	DecodeMS      float64
+	FinishReason  string
+}
+
+// tokenStreamEmitter guarantees valid UTF-8 chunks and exact stop-string holdback/truncation across BPE token boundaries.
+type tokenStreamEmitter struct {
+	stops      []string
+	maxStopLen int
+	pending    []byte
+	emitted    strings.Builder
+	onToken    func(tok int32, text string) bool
+	stoppedStr string
+	aborted    bool
+}
+
+func newTokenStreamEmitter(stops []string, onToken func(int32, string) bool) *tokenStreamEmitter {
+	var clean []string
+	maxL := 0
+	for _, s := range stops {
+		if s == "" {
+			continue
+		}
+		clean = append(clean, s)
+		if len(s) > maxL {
+			maxL = len(s)
+		}
+	}
+	return &tokenStreamEmitter{stops: clean, maxStopLen: maxL, onToken: onToken}
+}
+
+// safeUTF8PrefixLen returns the largest prefix length <= lim that does not split a multi-byte UTF-8 rune.
+func safeUTF8PrefixLen(b []byte, lim int) int {
+	if lim <= 0 {
+		return 0
+	}
+	if lim > len(b) {
+		lim = len(b)
+	}
+	start := lim - 1
+	for start >= 0 && start >= lim-3 && !utf8.RuneStart(b[start]) {
+		start--
+	}
+	if start >= 0 && utf8.RuneStart(b[start]) {
+		r, sz := utf8.DecodeRune(b[start:lim])
+		if r == utf8.RuneError && sz == 1 && !utf8.FullRune(b[start:lim]) {
+			return start
+		}
+	}
+	return lim
+}
+
+// Push appends raw bytes for tok. Returns true to continue, false if a stop string matched or OnToken returned false.
+func (em *tokenStreamEmitter) Push(tok int32, raw []byte) bool {
+	em.pending = append(em.pending, raw...)
+	if len(em.stops) > 0 {
+		bestIdx := -1
+		bestStop := ""
+		pStr := string(em.pending)
+		for _, s := range em.stops {
+			if idx := strings.Index(pStr, s); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+				bestIdx = idx
+				bestStop = s
+			}
+		}
+		if bestIdx >= 0 {
+			em.stoppedStr = bestStop
+			if bestIdx > 0 {
+				chunk := string(em.pending[:bestIdx])
+				em.emitted.WriteString(chunk)
+				if em.onToken != nil {
+					em.onToken(tok, chunk)
+				}
+			}
+			em.pending = em.pending[:0]
+			return false
+		}
+	}
+	holdBack := 0
+	if em.maxStopLen > 1 {
+		holdBack = em.maxStopLen - 1
+	}
+	if len(em.pending) > holdBack {
+		emitLen := safeUTF8PrefixLen(em.pending, len(em.pending)-holdBack)
+		if emitLen > 0 {
+			chunk := string(em.pending[:emitLen])
+			em.emitted.WriteString(chunk)
+			copy(em.pending, em.pending[emitLen:])
+			em.pending = em.pending[:len(em.pending)-emitLen]
+			if em.onToken != nil && !em.onToken(tok, chunk) {
+				em.aborted = true
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Flush emits any remaining held-back bytes at EOS / max_tokens (no-op if already stopped by a stop string).
+func (em *tokenStreamEmitter) Flush() {
+	if em.stoppedStr != "" || em.aborted || len(em.pending) == 0 {
+		em.pending = em.pending[:0]
+		return
+	}
+	chunk := string(em.pending)
+	em.pending = em.pending[:0]
+	em.emitted.WriteString(chunk)
+	if em.onToken != nil {
+		em.onToken(-1, chunk)
+	}
 }
 
 // Generate runs prefill (with automatic prefix cache reuse when ESPOn & prefix match!) and decode.
 func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
+	if req.Ctx != nil {
+		if err := req.Ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if req.Ctx != nil {
+		if err := req.Ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	e.Metrics.ActiveRequests.Add(1)
+	defer e.Metrics.ActiveRequests.Add(-1)
+	e.Metrics.TotalRequests.Add(1)
 	if e.cpuPool != nil {
 		e.cpuPool.SetActive(true)
 		defer e.cpuPool.SetActive(false)
@@ -2279,6 +2411,8 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		return nil, fmt.Errorf("empty prompt tokens")
 	}
 	st := e.activeSession
+	st.activeCtx = req.Ctx
+	defer func() { st.activeCtx = nil }()
 
 	// Prefix cache & 16K off-heap checkpoint rollback (strictly enforces ESPOn + control-vector digest isolation per §3.6(D)!)
 	reqESPKey := ""
@@ -2360,6 +2494,11 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		prevChunkR := make([]float32, e.Cfg.HCD)
 		hasPrevChunkR := false
 		for off := 0; off < len(toPrefill); {
+			if req.Ctx != nil {
+				if err := req.Ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			end := off + MaxBatchT
 			if end > len(toPrefill) {
 				end = len(toPrefill)
@@ -2398,6 +2537,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		_ = e.SaveCheckpoint(st)
 	}
 	e.Metrics.TotalPromptTokens.Add(int64(len(toPrefill)))
+	e.Metrics.LastPrefillMS = prefillMS
 	if prefillMS > 0 {
 		e.Metrics.LastPrefillTokPerS = float64(len(toPrefill)) / (prefillMS / 1000.0)
 	}
@@ -2427,16 +2567,25 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	tDecode := time.Now()
 	var gen []int32
 	finishReason := "length"
+	emitter := newTokenStreamEmitter(req.StopStrings, req.OnToken)
+	hasPenalties := req.Sampling.HasPenalties()
+	var genCounts map[int32]int
+	if hasPenalties {
+		genCounts = make(map[int32]int, 64)
+	}
 
 	// Sample first token from prefill logits
-	firstTok := Sample(logits, req.Sampling, inThinking, uint64(st.Pos))
+	firstTok := SampleWithPenalties(logits, genCounts, req.Sampling, inThinking, uint64(st.Pos))
 	if isStop(firstTok) {
 		finishReason = "stop"
 	} else {
 		gen = append(gen, firstTok)
+		if hasPenalties {
+			genCounts[firstTok]++
+		}
 		inThinking = UpdateThinkingState(inThinking, firstTok)
 		stoppedEarly := false
-		if req.OnToken != nil && !req.OnToken(firstTok, string(e.Tokenizer.DecodeTokenBytes(firstTok))) {
+		if !emitter.Push(firstTok, e.Tokenizer.DecodeTokenBytes(firstTok)) {
 			finishReason = "stop"
 			stoppedEarly = true
 		}
@@ -2451,11 +2600,16 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		shadow.SetSource(e.Tokenizer.Decode(req.PromptTokens, false))
 
 		hasThinkTempSplit := req.Sampling.ThinkingTemperature >= 0 && req.Sampling.ThinkingTemperature != req.Sampling.Temperature
-		isPureGreedy := req.Sampling.Temperature <= 0 && req.Sampling.ThinkingTemperature <= 0
+		isPureGreedy := !hasPenalties && req.Sampling.Temperature <= 0 && req.Sampling.ThinkingTemperature <= 0
 		baseTok := firstTok
 		var topIDsBuf [MaxBatchT]int32
 
 		for !stoppedEarly && len(gen) < maxTok {
+			if req.Ctx != nil {
+				if err := req.Ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			rem := maxTok - len(gen)
 			var drafts []int32
 			if !e.disableSpeculative && rem > 1 {
@@ -2543,13 +2697,24 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 						return nil, fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
 					}
 					tVer := time.Now()
+					var winCounts map[int32]int
+					if hasPenalties {
+						winCounts = make(map[int32]int, len(genCounts)+len(drafts))
+						for k, v := range genCounts {
+							winCounts[k] = v
+						}
+					}
 					vr = speculative.VerifyWindowStochastic(
 						winLogits, e.Cfg.VocabSize, drafts, basePos, inThinking, hasThinkTempSplit,
 						func(row []float32, draftTok int32, inThink bool, pos uint64) (bool, int32) {
-							return VerifyDraftTokenStochastic(row, draftTok, req.Sampling, inThink, pos)
+							ok, tok := VerifyDraftTokenStochasticWithPenalties(row, winCounts, draftTok, req.Sampling, inThink, pos)
+							if hasPenalties {
+								winCounts[tok]++
+							}
+							return ok, tok
 						},
 						func(row []float32, inThink bool, pos uint64) int32 {
-							return Sample(row, req.Sampling, inThink, pos)
+							return SampleWithPenalties(row, winCounts, req.Sampling, inThink, pos)
 						},
 					)
 					if e.ProfileDecode != nil {
@@ -2566,7 +2731,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				e.Metrics.SpecDraftTokens.Add(int64(len(drafts)))
 				e.Metrics.SpecAcceptedTokens.Add(int64(vr.CommitCount - 1))
 
-				// Emit all verified tokens (checking stop tokens & maxTok)
+				// Emit all verified tokens (checking stop tokens, stop strings & maxTok)
 				for _, tok := range vr.EmittedTokens {
 					if isStop(tok) {
 						finishReason = "stop"
@@ -2574,8 +2739,11 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 						break
 					}
 					gen = append(gen, tok)
+					if hasPenalties {
+						genCounts[tok]++
+					}
 					inThinking = UpdateThinkingState(inThinking, tok)
-					if req.OnToken != nil && !req.OnToken(tok, string(e.Tokenizer.DecodeTokenBytes(tok))) {
+					if !emitter.Push(tok, e.Tokenizer.DecodeTokenBytes(tok)) {
 						finishReason = "stop"
 						stoppedEarly = true
 						break
@@ -2608,7 +2776,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					if err != nil {
 						return nil, fmt.Errorf("decode step: %w", err)
 					}
-					nextID = Sample(stepLogits, req.Sampling, inThinking, uint64(st.Pos))
+					nextID = SampleWithPenalties(stepLogits, genCounts, req.Sampling, inThinking, uint64(st.Pos))
 				}
 				if e.mtp != nil && !e.disableSpeculative {
 					// Fix Phase 15 MTP 1-token KV hole on T=1 fallback: persist (baseTok, lastR) at old basePos-1 before updating lastR!
@@ -2622,8 +2790,11 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					break
 				}
 				gen = append(gen, nextID)
+				if hasPenalties {
+					genCounts[nextID]++
+				}
 				inThinking = UpdateThinkingState(inThinking, nextID)
-				if req.OnToken != nil && !req.OnToken(nextID, string(e.Tokenizer.DecodeTokenBytes(nextID))) {
+				if !emitter.Push(nextID, e.Tokenizer.DecodeTokenBytes(nextID)) {
 					finishReason = "stop"
 					break
 				}
@@ -2631,18 +2802,22 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			}
 		}
 	}
+	emitter.Flush()
 	decodeMS := float64(time.Since(tDecode).Microseconds()) / 1000.0
 	e.Metrics.TotalGenTokens.Add(int64(len(gen)))
+	e.Metrics.LastDecodeMS = decodeMS
 	if decodeMS > 0 && len(gen) > 0 {
 		e.Metrics.LastDecodeTokPerS = float64(len(gen)) / (decodeMS / 1000.0)
 	}
 
 	return &GenerateResult{
-		Tokens:       gen,
-		PromptTokens: len(req.PromptTokens),
-		CachedPrefix: common,
-		PrefillMS:    prefillMS,
-		DecodeMS:     decodeMS,
-		FinishReason: finishReason,
+		Tokens:        gen,
+		Text:          emitter.emitted.String(),
+		StoppedString: emitter.stoppedStr,
+		PromptTokens:  len(req.PromptTokens),
+		CachedPrefix:  common,
+		PrefillMS:     prefillMS,
+		DecodeMS:      decodeMS,
+		FinishReason:  finishReason,
 	}, nil
 }

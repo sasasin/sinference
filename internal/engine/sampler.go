@@ -7,13 +7,21 @@ import (
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
-// SamplingParams controls token sampling, including phase-aware thinking_temperature.
+// SamplingParams controls token sampling, including phase-aware thinking_temperature and repetition/presence/frequency penalties.
 type SamplingParams struct {
 	Temperature         float64 // default 1.0 (0 = greedy)
 	ThinkingTemperature float64 // if >= 0, overrides Temperature while inside <think>...</think>
 	TopK                int     // default 20 (<= 0 = disabled / full vocab!)
 	TopP                float64 // default 0.95 (1.0 = disabled)
 	Seed                uint64  // deterministic per-(seed, pos) PRNG
+	PresencePenalty     float64 // default 0.0 (OpenAI/vLLM additive penalty for any seen token)
+	FrequencyPenalty    float64 // default 0.0 (OpenAI/vLLM additive penalty * count)
+	RepetitionPenalty   float64 // default 1.0 (multiplicative penalty; 0 or 1.0 = disabled)
+}
+
+// HasPenalties reports whether any repetition, presence, or frequency penalty is active.
+func (p SamplingParams) HasPenalties() bool {
+	return p.PresencePenalty != 0 || p.FrequencyPenalty != 0 || (p.RepetitionPenalty > 0 && p.RepetitionPenalty != 1.0)
 }
 
 func DefaultSamplingParams() SamplingParams {
@@ -23,7 +31,65 @@ func DefaultSamplingParams() SamplingParams {
 		TopK:                20,
 		TopP:                0.95,
 		Seed:                42,
+		RepetitionPenalty:   1.0,
 	}
+}
+
+type savedLogit struct {
+	id  int32
+	val float32
+}
+
+// applyPenaltiesTemporarily mutates only the logits present in counts and returns a restore closure (zero 1MB buffer copy!).
+func applyPenaltiesTemporarily(logits []float32, counts map[int32]int, params SamplingParams) func() {
+	if !params.HasPenalties() || len(counts) == 0 {
+		return func() {}
+	}
+	saved := make([]savedLogit, 0, len(counts))
+	rep := params.RepetitionPenalty
+	hasRep := rep > 0 && rep != 1.0
+	for id, cnt := range counts {
+		if cnt <= 0 || id < 0 || int(id) >= len(logits) {
+			continue
+		}
+		orig := logits[id]
+		saved = append(saved, savedLogit{id: id, val: orig})
+		v := float64(orig)
+		if hasRep {
+			if v > 0 {
+				v /= rep
+			} else {
+				v *= rep
+			}
+		}
+		if params.FrequencyPenalty != 0 {
+			v -= params.FrequencyPenalty * float64(cnt)
+		}
+		if params.PresencePenalty != 0 {
+			v -= params.PresencePenalty
+		}
+		logits[id] = float32(v)
+	}
+	return func() {
+		for _, s := range saved {
+			logits[s.id] = s.val
+		}
+	}
+}
+
+// SampleWithPenalties applies presence/frequency/repetition penalties (if active) without copying the logits slice,
+// samples the next token, and restores the original logits before returning.
+func SampleWithPenalties(logits []float32, counts map[int32]int, params SamplingParams, inThinking bool, pos uint64) int32 {
+	restore := applyPenaltiesTemporarily(logits, counts, params)
+	defer restore()
+	return Sample(logits, params, inThinking, pos)
+}
+
+// VerifyDraftTokenStochasticWithPenalties runs Leviathan/Chen rejection sampling with active penalties.
+func VerifyDraftTokenStochasticWithPenalties(logits []float32, counts map[int32]int, draftTok int32, params SamplingParams, inThinking bool, pos uint64) (bool, int32) {
+	restore := applyPenaltiesTemporarily(logits, counts, params)
+	defer restore()
+	return VerifyDraftTokenStochastic(logits, draftTok, params, inThinking, pos)
 }
 
 // splitMix64 returns a deterministic uniform float64 in [0, 1) for (seed, pos).
