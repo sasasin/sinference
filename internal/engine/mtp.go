@@ -605,6 +605,9 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 	if err := e.vkCtx.BeginCmd(m.cb, vk.CmdUsageOneTime); err != nil {
 		return 0, 0, nil, err
 	}
+	if e.GPUProf != nil {
+		e.GPUProf.BeginCB(m.cb, "Decode/MTP", -1)
+	}
 	e.cmdMatVecBatch(m.cb, m.fcEmb, m.scEmbIn.BDA, m.scEmbProj.BDA, 1, 1.0, 0)
 	e.cmdMatVecBatch(m.cb, m.fcHid, m.scHidIn.BDA, m.scHidProj.BDA, 4, 1.0, 0)
 	e.vkCtx.CmdBarrierCompute(m.cb)
@@ -688,11 +691,17 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 		Count:      m.draftHead.rows,
 	}
 	e.vkCtx.CmdBindDispatch(m.cb, e.pipeArgmaxTop1, unsafe.Pointer(&pcArgmax), uint32(unsafe.Sizeof(pcArgmax)), 1, 1, 1)
+	if e.GPUProf != nil {
+		e.GPUProf.EndCB(m.cb)
+	}
 	if err := e.vkCtx.EndCmd(m.cb); err != nil {
 		return 0, 0, nil, err
 	}
 	if err := e.vkCtx.SubmitAndWait(0, m.cb); err != nil {
 		return 0, 0, nil, err
+	}
+	if e.GPUProf != nil {
+		_ = e.GPUProf.Flush()
 	}
 
 	// Note: e.hR[:cfg.HCD] is HOST_CACHED WB memory and remains valid until the next GPU write to scRHost!

@@ -144,6 +144,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 			if err != nil {
 				return nil, fmt.Errorf("prefill compile %s: %w", name, err)
 			}
+			e.registerPipeline(p, "Prefill_"+name)
 			return p, nil
 		}
 		qSz := uint32(unsafe.Sizeof(spirv.QuantPushConst{}))
@@ -574,12 +575,21 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 		return nil, err
 	}
+	if e.GPUProf != nil {
+		e.GPUProf.BeginCB(e.cbA, "Prefill/EmbUpload", -1)
+	}
 	e.cmdCopyBytes(e.cbA, ws.HostR.BDA, ws.RFull.BDA, uint64(T*cfg.HCD*4))
+	if e.GPUProf != nil {
+		e.GPUProf.EndCB(e.cbA)
+	}
 	if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 		return nil, err
 	}
 	if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 		return nil, err
+	}
+	if e.GPUProf != nil {
+		_ = e.GPUProf.Flush()
 	}
 
 	// 3. Process all 48 layers!
@@ -595,6 +605,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			if prof != nil {
 				t0 = time.Now()
 			}
+			var tPLECPU time.Time
+			if e.GPUProf != nil {
+				tPLECPU = time.Now()
+			}
 			res := <-pleCh
 			pleCh = nil
 			if res.err != nil {
@@ -605,9 +619,15 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			copy(ws.HHostRBytes[:len(res.uniqRaw)], res.uniqRaw)
 			mapDst := unsafe.Slice((*uint32)(unsafe.Pointer(&ws.HHostRBytes[rawBytes])), len(res.mapIdx))
 			copy(mapDst, res.mapIdx)
+			if e.GPUProf != nil {
+				e.GPUProf.RecordCPU("Prefill/PLE", "IORingWait+Stage", float64(time.Since(tPLECPU).Microseconds()))
+			}
 
 			if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 				return nil, err
+			}
+			if e.GPUProf != nil {
+				e.GPUProf.BeginCB(e.cbA, "Prefill/PLE", l)
 			}
 			// Flush Layer 0 MoE PrevOut into RFull (FP32, DoNorm=0, HasPrev=1)
 			pcFlush := spirv.PrefillHCWriteNormPushConst{
@@ -655,11 +675,17 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				e.vkCtx.CmdBindDispatch(e.cbA, e.pipePLECommit, unsafe.Pointer(&pcPLE), uint32(unsafe.Sizeof(pcPLE)), uint32(cfg.HCD/128), 1, 1)
 				e.vkCtx.CmdBarrierCompute(e.cbA)
 			}
+			if e.GPUProf != nil {
+				e.GPUProf.EndCB(e.cbA)
+			}
 			if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 				return nil, err
 			}
 			if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 				return nil, err
+			}
+			if e.GPUProf != nil {
+				_ = e.GPUProf.Flush()
 			}
 			if prof != nil {
 				prof.PLEMS += float64(time.Since(t0).Microseconds()) / 1000.0
@@ -685,16 +711,25 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 				return nil, err
 			}
+			if e.GPUProf != nil {
+				e.GPUProf.BeginCB(e.cbA, "Prefill/GDN_HC", l)
+			}
 			// 1. HC_Attn Read (with in-register ESP for layer l-1!) -> ws.X [T, 2560]
 			e.cmdPrefillHCRead(e.cbA, ps, T, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject,
 				hasPrevAttn, useQ16InAttn, useQ16OutAttn, prevIsQ16Attn, espLayerAttn, espOn)
 
+			if e.GPUProf != nil {
+				e.GPUProf.SetScope("Prefill/GDN_Proj", l)
+			}
 			// 2. ssmAlpha + ssmBeta (10-bit FP16!) + attnQKV (Q8_0 XCACHE FP16 -> Buf12K) + attnGate (Q6_K XCACHE FP16 -> Buf6K)!
 			e.cmdPrefillDense(e.cbA, ps, gl.ssmAlpha, ws.X.BDA, ws.XFP16.BDA, ws.Alpha.BDA, T, 0)
 			e.cmdPrefillDense(e.cbA, ps, gl.ssmBeta, ws.X.BDA, ws.XFP16.BDA, ws.Beta.BDA, T, 0)
 			e.cmdPrefillDense(e.cbA, ps, gl.attnQKV, ws.X.BDA, ws.XFP16.BDA, ws.Buf12K.BDA, T, 0)
 			e.cmdPrefillDense(e.cbA, ps, gl.attnGate, ws.X.BDA, ws.XFP16.BDA, ws.Buf6K.BDA, T, 0)
 
+			if e.GPUProf != nil {
+				e.GPUProf.SetScope("Prefill/GDN_Scan", l)
+			}
 			// 4. Parallel GDN Conv1D (Buf12K -> Buf10K) + HistUpdate + L2Norm + 192-WG Zero-Barrier GDN Scan + Parallel OutNorm -> Buf12K!
 			pcConv := spirv.PrefillGDNConvPushConst{
 				QKVInAddr: ws.Buf12K.BDA, QKVOutAddr: ws.Buf10K.BDA,
@@ -725,18 +760,30 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			e.vkCtx.CmdBarrierCompute(e.cbA)
 
 			// 5. ssmOut (K=6144 10-bit FP16 F16X -> PrevOut [T, 2560]; convert GDNOut into aliased Buf10K!)
+			if e.GPUProf != nil {
+				e.GPUProf.SetScope("Prefill/GDN_SSMOut", l)
+			}
 			e.cmdConvertF16Safe(e.cbA, ps, ws.Buf12K.BDA, ws.Buf10K.BDA, T, int(gl.ssmOut.cols))
 			e.vkCtx.CmdBarrierCompute(e.cbA)
 			e.cmdPrefillDense(e.cbA, ps, gl.ssmOut, ws.Buf12K.BDA, ws.Buf10K.BDA, ws.PrevOut.BDA, T, 0)
 
 			// 6. HC_FFN Read + Router (BF16-protected!) + XFP8 + Shared Expert in the SAME CommandBuffer!
+			if e.GPUProf != nil {
+				e.GPUProf.SetScope("Prefill/FFNPrep", l)
+			}
 			e.recordPrefillFFNPrep(e.cbA, ps, gl, T, useQ16FFN)
 
+			if e.GPUProf != nil {
+				e.GPUProf.EndCB(e.cbA)
+			}
 			if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 				return nil, err
 			}
 			if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 				return nil, err
+			}
+			if e.GPUProf != nil {
+				_ = e.GPUProf.Flush()
 			}
 			if prof != nil {
 				prof.GDNMS += float64(time.Since(t0).Microseconds()) / 1000.0
@@ -755,9 +802,15 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 				return nil, err
 			}
+			if e.GPUProf != nil {
+				e.GPUProf.BeginCB(e.cbA, "Prefill/QSA_HC", l)
+			}
 			e.cmdPrefillHCRead(e.cbA, ps, T, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject,
 				hasPrevAttn, useQ16InAttn, useQ16OutAttn, prevIsQ16Attn, espLayerAttn, espOn)
 
+			if e.GPUProf != nil {
+				e.GPUProf.SetScope("Prefill/QSA_Proj", l)
+			}
 			// idxQ/idxK (10-bit FP16!) + attnQ/K/V (Q6_K XCACHE FP16!)
 			e.cmdPrefillDense(e.cbA, ps, gl.idxKProj, ws.X.BDA, ws.XFP16.BDA, ws.HostIdxK.BDA, T, 0)
 			if !shortCtx {
@@ -779,6 +832,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			e.vkCtx.CmdBarrierCompute(e.cbA)
 
 			if shortCtx {
+				if e.GPUProf != nil {
+					e.GPUProf.SetScope("Prefill/QSA_Attn", l)
+				}
 				// 0-ULP Short-Circuit: fuse QSATopKSelect + 12:1 GQA CoopMatrix QSA + attnOutput + HC_FFN + Router into ONE submit!
 				pcSel := spirv.QSAScorerPushConst{
 					SelAddr: selBDA, WidthsAddr: widthsBDA,
@@ -791,11 +847,17 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				e.recordPrefillQSAPart2(e.cbA, ps, st, l, gl, T, selBDA, widthsBDA, useQ16FFN)
 			}
 
+			if e.GPUProf != nil {
+				e.GPUProf.EndCB(e.cbA)
+			}
 			if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 				return nil, err
 			}
 			if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 				return nil, err
+			}
+			if e.GPUProf != nil {
+				_ = e.GPUProf.Flush()
 			}
 			if prof != nil {
 				prof.QSAMS += float64(time.Since(t0).Microseconds()) / 1000.0
@@ -803,7 +865,14 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			}
 
 			// Update host Block Indexer state seamlessly so Decode after Prefill is 100% continuous!
+			var tIdxCPU time.Time
+			if e.GPUProf != nil {
+				tIdxCPU = time.Now()
+			}
 			e.updateQSAIndexerChunk(st, l, gl, ws, basePos, T, !shortCtx)
+			if e.GPUProf != nil {
+				e.GPUProf.RecordCPU("Prefill/QSA", "IndexerCPU", float64(time.Since(tIdxCPU).Microseconds()))
+			}
 			if prof != nil {
 				prof.QSAIdxMS += float64(time.Since(t0).Microseconds()) / 1000.0
 			}
@@ -823,6 +892,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 
 				if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 					return nil, err
+				}
+				if e.GPUProf != nil {
+					e.GPUProf.BeginCB(e.cbA, "Prefill/QSA_Score", l)
 				}
 				// Score & Top-K in QSAScoreBatch (256) token slices so QSAScores VRAM stays <= 32 MiB even at 128K!
 				for tOff := 0; tOff < T; tOff += prefill.QSAScoreBatch {
@@ -851,12 +923,21 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), uint32(bt), 1, 1)
 					e.vkCtx.CmdBarrierCompute(e.cbA)
 				}
+				if e.GPUProf != nil {
+					e.GPUProf.SetScope("Prefill/QSA_Attn", l)
+				}
 				e.recordPrefillQSAPart2(e.cbA, ps, st, l, gl, T, selBDA, widthsBDA, useQ16FFN)
+				if e.GPUProf != nil {
+					e.GPUProf.EndCB(e.cbA)
+				}
 				if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 					return nil, err
 				}
 				if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 					return nil, err
+				}
+				if e.GPUProf != nil {
+					_ = e.GPUProf.Flush()
 				}
 				if prof != nil {
 					prof.QSAMS += float64(time.Since(t0).Microseconds()) / 1000.0
@@ -880,6 +961,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	if computeLastLogits || needMTP {
 		if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 			return nil, err
+		}
+		if e.GPUProf != nil {
+			e.GPUProf.BeginCB(e.cbA, "Prefill/LMHead", -1)
 		}
 		if needMTP {
 			// Flush all T tokens' Layer 47 PrevOut + ESP(47) into ws.RFull -> copy to HostR for MTP KV population!
@@ -921,11 +1005,17 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			e.cmdCopyF32(e.cbA, e.scR.BDA, e.scRHost.BDA, cfg.HCD)
 			e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.BDA, e.scLogits.BDA, 1, 1.0, 0)
 		}
+		if e.GPUProf != nil {
+			e.GPUProf.EndCB(e.cbA)
+		}
 		if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 			return nil, err
 		}
 		if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 			return nil, err
+		}
+		if e.GPUProf != nil {
+			_ = e.GPUProf.Flush()
 		}
 
 		if needMTP {
@@ -1120,7 +1210,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 	ws := ps.ws
 	prof := e.ProfilePrefill
 	var t0 time.Time
-	if prof != nil {
+	if prof != nil || e.GPUProf != nil {
 		t0 = time.Now()
 	}
 
@@ -1277,6 +1367,9 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 	e.Metrics.ExpertVRAMHits.Add(vramHits)
 	e.Metrics.ExpertRAMMisses.Add(offHits)
 
+	if e.GPUProf != nil {
+		e.GPUProf.RecordCPU("Prefill/MoE", "Router+BucketCPU", float64(time.Since(t0).Microseconds()))
+	}
 	if prof != nil {
 		prof.RouterMS += float64(time.Since(t0).Microseconds()) / 1000.0
 		t0 = time.Now()
@@ -1390,6 +1483,10 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			e.vkCtx.CmdBarrierCompute(cb)
 
 			// 5. Build unique-token reduce table for this wave -> ONE single race-free MoEWaveReduce dispatch & barrier!
+			var tRedCPU time.Time
+			if e.GPUProf != nil {
+				tRedCPU = time.Now()
+			}
 			ps.redGen++
 			gen := ps.redGen
 			if gen == 0 {
@@ -1438,6 +1535,9 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			copy(ws.HMoERedTokOff[redTokBase*2:(redTokBase+uCount)*2], ps.redTokOff[:uCount*2])
 			copy(ws.HMoERedRow[redEntBase:redEntBase+totTok], ps.redRow[:totTok])
 			copy(ws.HMoERedWt[redEntBase:redEntBase+totTok], ps.redWt[:totTok])
+			if e.GPUProf != nil {
+				e.GPUProf.RecordCPU("Prefill/MoE", "WaveRedTableCPU", float64(time.Since(tRedCPU).Microseconds()))
+			}
 
 			pcRed := spirv.MoEWaveReducePushConst{
 				SrcAddr:    ws.MoEOutF32.BDA,
@@ -1505,9 +1605,15 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 		if err := e.vkCtx.BeginCmd(e.cbB, vk.CmdUsageOneTime); err != nil {
 			return err
 		}
+		if e.GPUProf != nil {
+			e.GPUProf.BeginCB(e.cbB, "Prefill/MoE_VRAM", l)
+		}
 		recordExpertWave(e.cbB, vItems)
 		if !hasOff {
 			appendQ16(e.cbB)
+		}
+		if e.GPUProf != nil {
+			e.GPUProf.EndCB(e.cbB)
 		}
 		if err := e.vkCtx.EndCmd(e.cbB); err != nil {
 			return err
@@ -1522,13 +1628,28 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			if firstCnt > halfRing {
 				firstCnt = halfRing
 			}
+			var tStr time.Time
+			if e.GPUProf != nil {
+				tStr = time.Now()
+			}
 			firstRingSlots = ps.ring.StreamBatchParallel(offSrcs[:firstCnt], 0, 12)
+			if e.GPUProf != nil {
+				e.GPUProf.RecordCPU("Prefill/MoE", "ReBAR_Stream12t", float64(time.Since(tStr).Microseconds()))
+				tStr = time.Now()
+			}
 			if err := e.vkCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
 				return err
+			}
+			if e.GPUProf != nil {
+				e.GPUProf.RecordCPU("Prefill/MoE", "WaitGPU_AfterStream", float64(time.Since(tStr).Microseconds()))
+				_ = e.GPUProf.Flush()
 			}
 		} else {
 			if err := e.vkCtx.SubmitAndWait(0, e.cbB); err != nil {
 				return err
+			}
+			if e.GPUProf != nil {
+				_ = e.GPUProf.Flush()
 			}
 		}
 	}
@@ -1567,9 +1688,15 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
 				return err
 			}
+			if e.GPUProf != nil {
+				e.GPUProf.BeginCB(cb, "Prefill/MoE_OffVRAM", l)
+			}
 			recordExpertWave(cb, bItems)
 			if isLastBatch {
 				appendQ16(cb)
+			}
+			if e.GPUProf != nil {
+				e.GPUProf.EndCB(cb)
 			}
 			if err := e.vkCtx.EndCmd(cb); err != nil {
 				return err
@@ -1587,9 +1714,21 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 				if nextCnt > halfRing {
 					nextCnt = halfRing
 				}
+				var tStr time.Time
+				if e.GPUProf != nil {
+					tStr = time.Now()
+				}
 				nextSlots := ps.ring.StreamBatchParallel(offSrcs[nextStart:nextStart+nextCnt], nextHalf*halfRing, 12)
+				if e.GPUProf != nil {
+					e.GPUProf.RecordCPU("Prefill/MoE", "ReBAR_Stream12t", float64(time.Since(tStr).Microseconds()))
+					tStr = time.Now()
+				}
 				if err := e.vkCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
 					return err
+				}
+				if e.GPUProf != nil {
+					e.GPUProf.RecordCPU("Prefill/MoE", "WaitGPU_AfterStream", float64(time.Since(tStr).Microseconds()))
+					_ = e.GPUProf.Flush()
 				}
 				curStart = nextStart
 				curSlots = nextSlots
@@ -1597,6 +1736,9 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			} else {
 				if err := e.vkCtx.SubmitAndWait(0, cb); err != nil {
 					return err
+				}
+				if e.GPUProf != nil {
+					_ = e.GPUProf.Flush()
 				}
 				break
 			}

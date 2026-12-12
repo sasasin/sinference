@@ -32,3 +32,26 @@
 - **Phase 5** (`phase-5-prefill-opt` / PR #6): 完了・マージ済
 - **Phase 6** (`phase-6-elastic-memory` / PR #7): 完了・マージ済
 - **Phase 7** (`phase-7-megakernel` / PR #8): 完了・R9700 実機検証済
+
+---
+
+## 性能目標達成ロードマップ（Phase 8〜13：Prefill ≥ 6,000 tok/s ＆ Decode ≥ 160 tok/s）
+
+Phase 8 の 10 ns 精度 GPU/CPU 定量プロファイル（[perf-baseline-phase8.md](perf-baseline-phase8.md)）にもとづき、推論品質ゲート（Gate A: 0-ULP / Gate B: `8/8 top1` & `meanKL ≤ 0.0025`）を厳守しつつ目標性能の達成・超越を目指す段階的最適化ロードマップ。
+
+| Phase | ブランチ名 | 主な施策 | 期待効果（R9700 実測ベース） | 完了ゲート |
+|---|---|---|---|---|
+| **Phase 8** | `phase-8-profiler-baseline` | `VK_EXT_debug_utils`（RGP ラベル・パイプライン命名）、`VK_KHR_pipeline_executable_properties`（全 113 パイプライン RADV 静的統計）、10 ns 精度 `GPUProfiler`（Prefill / Decode / MTP 全ディスパッチ＋CPU/Sync 計測・Perfetto JSON 出力）、定量ボトルネック分析レポート | 全ボトルネックを 10 ns 精度で完全特定 | 全既存テスト PASS、[perf-baseline-phase8.md](perf-baseline-phase8.md) 確定 |
+| **Phase 9** | `phase-9-prefill-20k-fused-moe` | **Prefill 20K 1 チャンク完結 ＋ Fused FP8 E4M3 MoE**: `Workspace` 省メモリ化（`WExp*FP16` 廃止・`own_region` 最適化）で 18K を 3 チャンク→1 チャンク化（ReBAR 転送 1/3）、オンザフライ展開 Grouped Fused FP8 E4M3 CoopMatrix MoE（16 KB single-buffer LDS、`kWScale=128` FP32 事前畳み込み、35 万ディスパッチ→数千へ削減） | 空 18K Prefill `1,521 → 3,000–3,500 tok/s`（MoE `4,022 → ~700 ms`, ReBAR `2,255 → ~750 ms`） | Gate B（`8/8 top1`, `meanKL ≤ 0.0025`） |
+| **Phase 10** | `phase-10-prefill-int8-dense-qsa-gdn` | **Prefill Dense INT8 CoopMatrix ＋ QSA/GDN/HC 刷新**: Double-Buffered `128×128` INT8 CoopMatrix Dense GEMM (`S8×S8→S32`, 396 TOPS) + `XCACHE` + `K=6144` per-256 ブロック INT8、GPU Indexer + 高占有 FP16 CoopMatrix `QSAScorer v2` + 低 VGPR `QSAAttn`、HC Write→INT8 直出力 + `ConvertF32ToFP16` 廃止、高速 FP16 直結 / Chunkwise `GDNScan` | 空 18K Prefill **`≥ 6,000 tok/s`**（`< 3,072 ms`）到達・超越 | Gate B（`8/8 top1`, `meanKL ≤ 0.0025`）、空 18K **≥ 6,000 tok/s** |
+| **Phase 11** | `phase-11-decode-gpu-moe-dense` | **Decode GPU カーネル極限最適化 ＋ MTP 高速化**: `MatVecQ8_SoA_CoopFP16` (`VGPR=168`, 95 GB/s) 刷新＆`T=5..16` メガカーネル対応、GPU MoE (`UniqGateUp`/`UniqDown`) 低 VGPR・高帯域化（29–44% → 80%+）、`MTP 3-step` 高速化（並列 `ArgmaxTop1Prob` `123→3 µs` + Split-KV `QSAAttn` `133→15 µs` + `Q8_0` SoA + 事前録画 CB → `3.84 → ~1.5 ms`）、`Mega_FFNPrep_T2` L0-I$ 32 KB 収容 | `Prose T=1` `52 → 65+ tok/s`、`Prose MTP+Suffix` `71 → 115–125 tok/s`、`JSON WideSuffix` `63 → 115+ tok/s` | Gate A（0-ULP / `KL = 0.000000`, E2E exactMatch） |
+| **Phase 12** | `phase-12-decode-cpu-miss-spec` | **Decode CPU ミス 3 倍速化 ＋ 投機・パイプライン極限化**: `internal/cpuexec` の `Q8_K` 動的入力量子化 + AVX2 INT8 積和 (`maddubs`/`madd`) + `T>1` ユニーク Expert 集約読み込み（`124 → ~40 µs`, `T=16` `1,894 → ~450 µs`）、`ROUTE_V4=2`（ミスあり行のみホスト転送）、全層ゼロバブル Timeline Chaining 徹底、`AdaptiveCache` & 投機デコード最適点チューニング | `Prose MTP+Suffix` **`150–165+ tok/s`**、`JSON WideSuffix` **`170–210+ tok/s`** | Gate A 維持（または Gate B 基準内）、Decode **160 tok/s** 帯到達 |
+| **Phase 13** | `phase-13-longctx-final-verify` | **長文脈（128K 一括 / 146K+18K）最適化 ＆ E2E 総合ゲート検証**: 非同期 KV プレフィックス先読み、非同期チャンク Refill、空 18K / 128K 一括 / 146K+18K / Decode / Elastic / 起動の総合回帰検証 | 128K 一括 `≥ 5,700 tok/s`、146K+18K `≥ 5,500 tok/s`、全指標達成・超越 | Gate A・Gate B・Elastic・長文脈・Decode 全ゲート完全合格 |
+
+### Phase 8〜13 進捗
+- **Phase 8** (`phase-8-profiler-baseline`): 完了・R9700 実機プロファイル完了
+- **Phase 9** (`phase-9-prefill-20k-fused-moe`): 未着手
+- **Phase 10** (`phase-10-prefill-int8-dense-qsa-gdn`): 未着手
+- **Phase 11** (`phase-11-decode-gpu-moe-dense`): 未着手
+- **Phase 12** (`phase-12-decode-cpu-miss-spec`): 未着手
+- **Phase 13** (`phase-13-longctx-final-verify`): 未着手
