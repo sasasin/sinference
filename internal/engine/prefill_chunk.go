@@ -1812,7 +1812,11 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		} else {
 			// Fast path (no MTP): copy ONLY last token's (RFull, PrevOut, PrevInj) -> e.scR/scPrevOut/scPrevInj + T=1 output!
 			if espOn && e.espLoaded {
-				e.hESPFlag[0] = 1
+				if e.espModeAdd {
+					e.hESPFlag[0] = 2
+				} else {
+					e.hESPFlag[0] = 1
+				}
 			} else {
 				e.hESPFlag[0] = 0
 			}

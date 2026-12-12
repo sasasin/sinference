@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/iouring"
 	"github.com/sasasin/sinference/internal/vk"
 )
@@ -553,6 +554,10 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 	go func() {
 		defer e.phase2WG.Done()
 		defer directFile.Close()
+		if len(e.auxCPUs) > 0 {
+			restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
+			defer restore()
+		}
 
 		// Allocate only the initially-loaded Tier 2 512 MiB MADV_HUGEPAGE off-heap mmap segments (lazy fault behind O_DIRECT!).
 		for i := 0; i < initLoadRAMSegs; i++ {
@@ -575,6 +580,10 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				if len(e.auxCPUs) > 0 {
+					restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
+					defer restore()
+				}
 				ring, _ := iouring.NewRing(128)
 				if ring != nil {
 					defer ring.Close()

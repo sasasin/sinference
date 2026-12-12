@@ -470,8 +470,13 @@ func (e *Engine) forwardBatchCore(
 		cbSlot = 1 - slot
 		return cbPair[slot], slot, nil
 	}
-	usePreRec := (st == e.activeSession && T <= 5 && ((T == 1) == commit) && e.GPUProf == nil)
 	useMega := (e.mega != nil && !e.disableMegakernel && st == e.activeSession && T <= MaxBatchT)
+	usePreRec := (st == e.activeSession && ((T == 1) == commit) && e.GPUProf == nil && (T <= 5 || useMega))
+	if usePreRec && useMega && !e.mega.preRecRecorded[T-1] {
+		if err := e.ensurePreRecGDN(st, T); err != nil {
+			usePreRec = false
+		}
+	}
 
 	// Chain any in-flight async CommitBatch directly into Layer 0 on e.semGPU (zero CPU stall!)
 	if e.pendingCommitSig != 0 {
