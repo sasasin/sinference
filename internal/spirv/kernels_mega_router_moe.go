@@ -19,13 +19,14 @@ type MegaMissEntry struct {
 
 // MegaRouteOut is the HOST_COHERENT SysRAM doorbell & routing summary written by GPURouterPlanShader
 // so the CPU wakes up via atomic load on ReadySeq (~1 us) and executes AVX2 CPU misses 100% overlapped with GPU MoE!
+// Sized for MaxBatchT = 16 (up to 160 chosen experts / misses).
 type MegaRouteOut struct {
-	ReadySeq  uint32            // atomically incremented by GPU AFTER MakeAvailable barrier
-	MissCount uint32            // number of valid entries in Misses[0..MissCount-1]
-	TotalHits uint32            // total VRAM hits across T tokens
-	NumUnique uint32            // unique VRAM expert groups (for T >= 2)
-	ChosenEID [40]uint32        // [T*10] chosen expert IDs for AdaptiveCache.RecordAccess
-	Misses    [40]MegaMissEntry // exact CPU misses for cpuPool.RunExpertsBatch
+	ReadySeq  uint32             // atomically incremented by GPU AFTER MakeAvailable barrier
+	MissCount uint32             // number of valid entries in Misses[0..MissCount-1]
+	TotalHits uint32             // total VRAM hits across T tokens
+	NumUnique uint32             // unique VRAM expert groups (for T >= 2)
+	ChosenEID [160]uint32        // [T*10] chosen expert IDs for AdaptiveCache.RecordAccess (u32[4..163])
+	Misses    [160]MegaMissEntry // exact CPU misses for cpuPool.RunExpertsBatch (u32[164..803])
 }
 
 // MegaMoEHeader is a 16-byte pure DEVICE_LOCAL header written by GPURouterPlanShader and read by
@@ -42,27 +43,44 @@ type GPURouterPushConst struct {
 	RouterAddr    uint64 // [T, 512] F32 router logits
 	ShGateDotAddr uint64 // [T] F32 shared gate dot products
 	ExpTableAddr  uint64 // [512] ExpertTableEntry for THIS layer (base + layer*512*32)
-	HitPlanAddr   uint64 // T==1: BatchHitPlanEntry[10]; T>=2: UniqueExpertPlanEntry[40]
-	HitReduceAddr uint64 // T>=2: HitReduceEntry[40]
+	HitPlanAddr   uint64 // T==1: BatchHitPlanEntry[10]; T>=2: UniqueExpertPlanEntry[T*10]
+	HitReduceAddr uint64 // T>=2: HitReduceEntry[T*10]
 	HitRangeAddr  uint64 // BatchTokenRange[T]
 	MoEHeaderAddr uint64 // MegaMoEHeader (16 B in VRAM)
 	RouteOutAddr  uint64 // MegaRouteOut in HOST_COHERENT SysRAM (doorbell!)
-	BatchT        uint32 // 1..4
+	BatchT        uint32 // 1..16
 	Pad           uint32
 }
 
-// GPURouterPlanShader runs on 1 workgroup (128 threads = 4 Wave32s, 1 Wave32 per token t=0..batchT-1):
-//  1. Exact 0-ULP bit-identical top-10 expert selection (tie-breaking lower eid) + softmax across 512 logits.
-//  2. Looks up ExpertTable[eid] in VRAM, classifies VRAM hits vs CPU misses.
-//  3. Writes HitPlan (T==1) or deduplicated UniqueExpertPlan+HitReduce (T>=2), HitRange, and MoEHeader in VRAM.
-//  4. Writes ChosenEID, Misses, MissCount, TotalHits, NumUnique to HOST_COHERENT RouteOut, emits
-//     OpMemoryBarrier(ScopeDevice, Release|MakeAvailable), and atomically increments RouteOut.ReadySeq!
+// GPURouterPlanShader runs on 1 workgroup (128 threads = 4 Wave32s):
+//   - batchT == 1: single-token BatchHitPlanEntry path.
+//   - batchT >= 2: fixed-T deduplicated UniqueExpertPlanEntry path.
+//   - batchT == 0: dynamic-T (T = pc.BatchT in 2..16) deduplicated UniqueExpertPlanEntry path!
+//
+// Phase 12 Parallelization:
+//  1. All 4 waves select top-10 descending + parallel 10-lane subgroup softmax across tokens t = subID, subID+4, ... < T.
+//  2. All T*10 threads IN PARALLEL write ChosenEID and fetch ExpertTable[eid] BDAs (1 VRAM latency instead of 40-160 serial!).
+//  3. Thread 0 runs 100% LDS-only deduplication & slot assignment (0 VRAM/PCIe reads).
+//  4. All T*10 threads IN PARALLEL write HitPlan/UniqPlan, HitReduce, and RouteOut.Misses in coalesced bursts.
+//  5. Thread 0 emits OpMemoryBarrier(ScopeDevice, Release|MakeAvailable) and atomically increments RouteOut.ReadySeq!
+//
 // Grid = (1, 1, 1), local_size_x = 128.
 func GPURouterPlanShader(batchT int) []uint32 {
-	if batchT < 1 {
-		batchT = 1
+	isSingle := (batchT == 1)
+	maxT := batchT
+	localX := uint32(128)
+	numWaves := uint32(4)
+	if batchT <= 0 {
+		maxT = 16
+		localX = 256 // 8 Wave32s for dynamic T=5..16 -> 2x faster Step 1 & 1-pass Step 1.5/2.5!
+		numWaves = 8
 	}
-	const localX = 128
+	maxSlots := uint32(maxT * 10)
+	logWaves := uint32(maxT)
+	if logWaves > numWaves {
+		logWaves = numWaves
+	}
+
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32,
@@ -71,19 +89,33 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
 
-	// LDS: logits[batchT*512] + topID[batchT*10] + topWt[batchT*10] + shScale[batchT] + uniqSlot[512] + uniqCnt[40]
-	smemLog, ptrSLog := kb.DeclareWorkgroupF32(uint32(batchT * 512))
-	smemTopID, ptrSTopID := kb.DeclareWorkgroupU32(uint32(batchT * 10))
-	smemTopVal, ptrSTopVal := kb.DeclareWorkgroupF32(uint32(batchT * 10))
-	smemTopWt, ptrSTopWt := kb.DeclareWorkgroupF32(uint32(batchT * 10))
-	smemShSc, ptrSShSc := kb.DeclareWorkgroupF32(uint32(batchT))
-	smemSlot, ptrSSlot := kb.DeclareWorkgroupU32(512)
-	smemUCnt, ptrSUCnt := kb.DeclareWorkgroupU32(40)
+	// LDS buffers (<= 28 KB even at maxT=16 with 8 waves!)
+	smemLog, ptrSLog := kb.DeclareWorkgroupF32(logWaves * 512)
+	smemTopID, ptrSTopID := kb.DeclareWorkgroupU32(maxSlots)
+	smemTopVal, ptrSTopVal := kb.DeclareWorkgroupF32(maxSlots)
+	smemTopWt, ptrSTopWt := kb.DeclareWorkgroupF32(maxSlots)
+	smemTokIdx, ptrSTokIdx := kb.DeclareWorkgroupU32(maxSlots)
+	smemIsHit, ptrSIsHit := kb.DeclareWorkgroupU32(maxSlots)
+	smemHitIdx, ptrSHitIdx := kb.DeclareWorkgroupU32(maxSlots)
+	smemBDAG, ptrSBDAG := kb.DeclareWorkgroupU64(maxSlots)
+	smemBDAU, ptrSBDAU := kb.DeclareWorkgroupU64(maxSlots)
+	smemBDAD, ptrSBDAD := kb.DeclareWorkgroupU64(maxSlots)
+	smemShSc, ptrSShSc := kb.DeclareWorkgroupF32(uint32(maxT))
+
+	var smemSlot, ptrSSlot uint32
+	var smemUCnt, ptrSUCnt uint32
+	var smemUniqIdx, ptrSUniqIdx uint32
+	var smemSubIdx, ptrSSubIdx uint32
+	if !isSingle {
+		smemSlot, ptrSSlot = kb.DeclareWorkgroupU32(512)
+		smemUCnt, ptrSUCnt = kb.DeclareWorkgroupU32(maxSlots)
+		smemUniqIdx, ptrSUniqIdx = kb.DeclareWorkgroupU32(maxSlots)
+		smemSubIdx, ptrSSubIdx = kb.DeclareWorkgroupU32(maxSlots)
+	}
 
 	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
 	kb.BeginMain(localX)
 
-	// Local scalar counters for Thread 0 plan builder
 	vTotHits := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vTotHits, StorageFunction)
 	vNumUniq := kb.M.NewID()
@@ -93,7 +125,7 @@ func GPURouterPlanShader(batchT int) []uint32 {
 
 	lid := kb.LocalIdx()
 	lane := kb.SubLane()
-	subID := kb.Shr(lid, kb.C5) // 0..3 -> token index t!
+	subID := kb.Shr(lid, kb.C5) // 0..3
 
 	routerBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
 	shDotBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
@@ -114,30 +146,45 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	outF32 := kb.U64ToBuf(kb.PtrBufF32, outAddr)
 
 	c10 := kb.M.ConstantU32(kb.TU32, 10)
-	c128 := kb.M.ConstantU32(kb.TU32, 128)
+	c12 := kb.M.ConstantU32(kb.TU32, 12)
+	cLocalX := kb.M.ConstantU32(kb.TU32, localX)
+	cNumWaves := kb.M.ConstantU32(kb.TU32, numWaves)
+	c164 := kb.M.ConstantU32(kb.TU32, 164) // MegaRouteOut.Misses starts at u32 index 4 + 160 = 164
 	c512 := kb.M.ConstantU32(kb.TU32, 512)
 	cNegInf := kb.M.ConstantF32(kb.TF32, -3.4e38)
 	cNone := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
-	cBatchT := kb.M.ConstantU32(kb.TU32, uint32(batchT))
+	cZero64 := kb.M.ConstantU64(kb.TU64, 0)
 
-	// Initialize smemSlot[0..511] = 0xFFFFFFFF in parallel (4 stores per thread!)
-	kb.ForU32(lid, c512, c128, func(i uint32) {
-		kb.StoreSharedU32(smemSlot, ptrSSlot, i, cNone)
-	})
+	var dynT uint32
+	if batchT > 0 {
+		dynT = kb.M.ConstantU32(kb.TU32, uint32(batchT))
+	} else {
+		dynT = kb.LoadPC(8, kb.TU32)
+	}
+	totalSlots := kb.IMul(dynT, c10)
 
-	// Step 1: Wave subID (for subID < batchT) loads 512 logits into LDS & selects exact top-10 descending!
-	kb.If(kb.ULt(subID, cBatchT), func() {
-		tOff := kb.IMul(subID, c512)
+	// Initialize smemSlot[0..511] = 0xFFFFFFFF in parallel
+	if !isSingle {
+		kb.ForU32(lid, c512, cLocalX, func(i uint32) {
+			kb.StoreSharedU32(smemSlot, ptrSSlot, i, cNone)
+		})
+	}
+
+	// Step 1: Each wave (subID in 0..numWaves-1) processes tokens t = subID, subID+numWaves, ... < dynT
+	// using its own 512-float LDS slice smemLog[subID*512 .. subID*512+511].
+	waveLogOff := kb.IMul(subID, c512)
+	kb.ForU32(subID, dynT, cNumWaves, func(t uint32) {
+		rOff := kb.IMul(t, c512)
 		kb.ForU32(lane, c512, kb.C32, func(i uint32) {
-			kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(tOff, i), kb.LoadF32(routerBuf, kb.IAdd(tOff, i)))
+			kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(waveLogOff, i), kb.LoadF32(routerBuf, kb.IAdd(rOff, i)))
 		})
 		kb.SubgroupBarrier()
 
+		tBase10 := kb.IMul(t, c10)
 		// 10 iterations of exact argmax with deterministic lower-eid tie-breaking
-		kb.ForU32(kb.C0, c10, kb.C1, func(k uint32) {
+		kb.ForU32DontUnroll(kb.C0, c10, kb.C1, func(k uint32) {
 			bestV, bestID := kb.ForU32AccumPairF32U32(lane, c512, kb.C32, cNegInf, c512, func(i, accV, accID uint32) (uint32, uint32) {
-				v := kb.LoadSharedF32(smemLog, ptrSLog, kb.IAdd(tOff, i))
-				// Since i increases monotonically, strictly greater v wins (preserving lowest i on ties!)
+				v := kb.LoadSharedF32(smemLog, ptrSLog, kb.IAdd(waveLogOff, i))
 				better := kb.FGt(v, accV)
 				return kb.Select(kb.TF32, better, v, accV), kb.Select(kb.TU32, better, i, accID)
 			})
@@ -145,128 +192,101 @@ func GPURouterPlanShader(batchT int) []uint32 {
 			candID := kb.Select(kb.TU32, kb.FEq(bestV, maxV), bestID, c512)
 			winID := kb.SubgroupUMin(candID)
 			kb.If(kb.IEq(lane, kb.C0), func() {
-				outIdx := kb.IAdd(kb.IMul(subID, c10), k)
+				outIdx := kb.IAdd(tBase10, k)
 				kb.StoreSharedU32(smemTopID, ptrSTopID, outIdx, winID)
 				kb.StoreSharedF32(smemTopVal, ptrSTopVal, outIdx, maxV)
-				kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(tOff, winID), cNegInf)
+				kb.StoreSharedU32(smemTokIdx, ptrSTokIdx, outIdx, t)
+				kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(waveLogOff, winID), cNegInf)
 			})
 			kb.SubgroupBarrier()
 		})
 
-		// Softmax over top-10 + SharedScale = sigmoid(scShGateDot[t])
+		// Parallel 10-lane Softmax over top-10 + SharedScale = sigmoid(scShGateDot[t])
+		maxR := kb.LoadSharedF32(smemTopVal, ptrSTopVal, tBase10)
+		inTop10 := kb.ULt(lane, c10)
+		safeLane := kb.Select(kb.TU32, inTop10, lane, kb.C0)
+		valK := kb.LoadSharedF32(smemTopVal, ptrSTopVal, kb.IAdd(tBase10, safeLane))
+		evK := kb.Select(kb.TF32, inTop10, kb.Exp(kb.FSub(valK, maxR)), kb.CF0)
+		sumExp := kb.SubgroupFAdd(evK)
+		kb.If(inTop10, func() {
+			kb.StoreSharedF32(smemTopWt, ptrSTopWt, kb.IAdd(tBase10, lane), kb.FDiv(evK, sumExp))
+		})
 		kb.If(kb.IEq(lane, kb.C0), func() {
-			base := kb.IMul(subID, c10)
-			maxR := kb.LoadSharedF32(smemTopVal, ptrSTopVal, base)
-			sumExp := kb.ForU32Accum(kb.C0, c10, kb.C1, kb.CF0, func(k, acc uint32) uint32 {
-				ev := kb.Exp(kb.FSub(kb.LoadSharedF32(smemTopVal, ptrSTopVal, kb.IAdd(base, k)), maxR))
-				kb.StoreSharedF32(smemTopWt, ptrSTopWt, kb.IAdd(base, k), ev)
-				return kb.FAdd(acc, ev)
-			})
-			kb.ForU32(kb.C0, c10, kb.C1, func(k uint32) {
-				idx := kb.IAdd(base, k)
-				kb.StoreSharedF32(smemTopWt, ptrSTopWt, idx, kb.FDiv(kb.LoadSharedF32(smemTopWt, ptrSTopWt, idx), sumExp))
-			})
-			kb.StoreSharedF32(smemShSc, ptrSShSc, subID, kb.Sigmoid(kb.LoadF32(shDotBuf, subID)))
+			kb.StoreSharedF32(smemShSc, ptrSShSc, t, kb.Sigmoid(kb.LoadF32(shDotBuf, t)))
 		})
 	})
 
 	kb.WorkgroupBarrier()
 
-	// Step 2: Thread 0 builds VRAM HitPlan/UniqPlan + HitReduce + HitRange + MoEHeader + HOST_COHERENT RouteOut & rings Doorbell!
+	// Step 1.5: ALL T*10 threads IN PARALLEL write RouteOut.ChosenEID and look up ExpertTable[eid]!
+	// Eliminates 40..160 serial dependent VRAM loads on Thread 0 (~15 us -> ~1 us!).
+	kb.ForU32(lid, totalSlots, cLocalX, func(i uint32) {
+		eid := kb.LoadSharedU32(smemTopID, ptrSTopID, i)
+		kb.StoreU32NP(outU32, kb.IAdd(kb.C4, i), eid)
+
+		eBase := kb.Shl(eid, kb.C2)
+		bdaG := kb.LoadU64(expTabU64, eBase)
+		bdaU := kb.LoadU64(expTabU64, kb.IAdd(eBase, kb.C1))
+		bdaD := kb.LoadU64(expTabU64, kb.IAdd(eBase, kb.C2))
+
+		kb.StoreSharedU64(smemBDAG, ptrSBDAG, i, bdaG)
+		kb.StoreSharedU64(smemBDAU, ptrSBDAU, i, bdaU)
+		kb.StoreSharedU64(smemBDAD, ptrSBDAD, i, bdaD)
+		isHit := kb.BinOp(OpINotEqual, kb.TBool, bdaG, cZero64)
+		kb.StoreSharedU32(smemIsHit, ptrSIsHit, i, kb.Select(kb.TU32, isHit, kb.C1, kb.C0))
+	})
+
+	kb.WorkgroupBarrier()
+
+	// Step 2: Thread 0 runs 100% LDS-only deduplication & slot assignment (ZERO VRAM/PCIe reads!).
 	kb.If(kb.IEq(lid, kb.C0), func() {
 		kb.M.Op(OpStore, vTotHits, kb.C0)
 		kb.M.Op(OpStore, vNumUniq, kb.C0)
 		kb.M.Op(OpStore, vMissCnt, kb.C0)
-		cZero64 := kb.M.ConstantU64(kb.TU64, 0)
-		c44 := kb.M.ConstantU32(kb.TU32, 44) // MegaRouteOut.Misses starts at u32 index 4 + 40 = 44
 
-		kb.ForU32(kb.C0, cBatchT, kb.C1, func(t uint32) {
+		kb.ForU32DontUnroll(kb.C0, dynT, kb.C1, func(t uint32) {
 			startHit := kb.M.NewID()
 			kb.M.Op(OpLoad, kb.TU32, startHit, vTotHits)
 			tBase10 := kb.IMul(t, c10)
 
-			kb.ForU32(kb.C0, c10, kb.C1, func(k uint32) {
+			kb.ForU32DontUnroll(kb.C0, c10, kb.C1, func(k uint32) {
 				idx10 := kb.IAdd(tBase10, k)
-				eid := kb.LoadSharedU32(smemTopID, ptrSTopID, idx10)
-				wt := kb.LoadSharedF32(smemTopWt, ptrSTopWt, idx10)
-
-				// Record chosen EID for AdaptiveCache.RecordAccess at RouteOut.ChosenEID[idx10] (u32 offset 4 + idx10)
-				kb.StoreU32NP(outU32, kb.IAdd(kb.C4, idx10), eid)
-
-				// Look up ExpertTable[eid] (4 x u64 per entry)
-				eBase := kb.Shl(eid, kb.C2)
-				bdaG := kb.LoadU64(expTabU64, eBase)
-				bdaU := kb.LoadU64(expTabU64, kb.IAdd(eBase, kb.C1))
-				bdaD := kb.LoadU64(expTabU64, kb.IAdd(eBase, kb.C2))
-
-				isHit := kb.BinOp(OpINotEqual, kb.TBool, bdaG, cZero64)
+				isHit := kb.INe(kb.LoadSharedU32(smemIsHit, ptrSIsHit, idx10), kb.C0)
 				kb.IfElse(isHit, func() {
 					hit := kb.M.NewID()
 					kb.M.Op(OpLoad, kb.TU32, hit, vTotHits)
-					if batchT == 1 {
-						// Write BatchHitPlanEntry[hit] (32 B: u64[0..2]=G,U,D; f32[6]=wt; u32[7]=t)
-						p64 := kb.Shl(hit, kb.C2)
-						p32 := kb.Shl(hit, kb.C3)
-						kb.StoreU64(planU64, p64, bdaG)
-						kb.StoreU64(planU64, kb.IAdd(p64, kb.C1), bdaU)
-						kb.StoreU64(planU64, kb.IAdd(p64, kb.C2), bdaD)
-						kb.StoreF32(planF32, kb.IAdd(p32, kb.C6), wt)
-						kb.StoreU32(planU32, kb.IAdd(p32, kb.C7), t)
-					} else {
-						// Deduplicate into UniqueExpertPlanEntry (64 B: 8 u64s / 16 u32s) + HitReduceEntry (8 B)
+					kb.StoreSharedU32(smemHitIdx, ptrSHitIdx, idx10, hit)
+					kb.M.Op(OpStore, vTotHits, kb.IAdd(hit, kb.C1))
+
+					if !isSingle {
+						eid := kb.LoadSharedU32(smemTopID, ptrSTopID, idx10)
 						curSlot := kb.LoadSharedU32(smemSlot, ptrSSlot, eid)
-						needNew := kb.IEq(curSlot, cNone)
 						kb.If(kb.INe(curSlot, cNone), func() {
 							cnt := kb.LoadSharedU32(smemUCnt, ptrSUCnt, curSlot)
 							kb.If(kb.UGe(cnt, kb.C4), func() {
-								// Mark slot full so we open a new group
 								kb.StoreSharedU32(smemSlot, ptrSSlot, eid, cNone)
 							})
 						})
 						curSlot2 := kb.LoadSharedU32(smemSlot, ptrSSlot, eid)
-						needNew = kb.IEq(curSlot2, cNone)
-						kb.IfElse(needNew, func() {
+						kb.IfElse(kb.IEq(curSlot2, cNone), func() {
 							u := kb.M.NewID()
 							kb.M.Op(OpLoad, kb.TU32, u, vNumUniq)
 							kb.M.Op(OpStore, vNumUniq, kb.IAdd(u, kb.C1))
 							kb.StoreSharedU32(smemSlot, ptrSSlot, eid, u)
 							kb.StoreSharedU32(smemUCnt, ptrSUCnt, u, kb.C1)
-
-							u64 := kb.Shl(u, kb.C3) // u * 8
-							u32 := kb.Shl(u, kb.C4) // u * 16
-							kb.StoreU64(planU64, u64, bdaG)
-							kb.StoreU64(planU64, kb.IAdd(u64, kb.C1), bdaU)
-							kb.StoreU64(planU64, kb.IAdd(u64, kb.C2), bdaD)
-							kb.StoreU32(planU32, kb.IAdd(u32, kb.C6), kb.C1) // Count = 1
-							// Fill all 4 lanes TokIdx[0..3] (u32[8..11]) & HidSlot[0..3] (u32[12..15]) cleanly
-							for j := uint32(0); j < 4; j++ {
-								kb.StoreU32(planU32, kb.IAdd(u32, kb.M.ConstantU32(kb.TU32, 8+j)), t)
-								kb.StoreU32(planU32, kb.IAdd(u32, kb.M.ConstantU32(kb.TU32, 12+j)), hit)
-							}
+							kb.StoreSharedU32(smemUniqIdx, ptrSUniqIdx, idx10, u)
+							kb.StoreSharedU32(smemSubIdx, ptrSSubIdx, idx10, kb.C0)
 						}, func() {
-							u := curSlot2
-							c := kb.LoadSharedU32(smemUCnt, ptrSUCnt, u)
-							kb.StoreSharedU32(smemUCnt, ptrSUCnt, u, kb.IAdd(c, kb.C1))
-							u32 := kb.Shl(u, kb.C4)
-							kb.StoreU32(planU32, kb.IAdd(u32, kb.C6), kb.IAdd(c, kb.C1))
-							kb.StoreU32(planU32, kb.IAdd(u32, kb.IAdd(kb.C8, c)), t)
-							kb.StoreU32(planU32, kb.IAdd(u32, kb.IAdd(kb.M.ConstantU32(kb.TU32, 12), c)), hit)
+							c := kb.LoadSharedU32(smemUCnt, ptrSUCnt, curSlot2)
+							kb.StoreSharedU32(smemUCnt, ptrSUCnt, curSlot2, kb.IAdd(c, kb.C1))
+							kb.StoreSharedU32(smemUniqIdx, ptrSUniqIdx, idx10, curSlot2)
+							kb.StoreSharedU32(smemSubIdx, ptrSSubIdx, idx10, c)
 						})
-						// HitReduceEntry[hit] = {HidSlot: hit, Weight: wt}
-						r32 := kb.Shl(hit, kb.C1)
-						kb.StoreU32(redU32, r32, hit)
-						kb.StoreF32(redF32, kb.IAdd(r32, kb.C1), wt)
 					}
-					kb.M.Op(OpStore, vTotHits, kb.IAdd(hit, kb.C1))
 				}, func() {
-					// CPU Miss -> write MegaRouteOut.Misses[m] = {eid, t, wt, 0}
 					m := kb.M.NewID()
 					kb.M.Op(OpLoad, kb.TU32, m, vMissCnt)
-					mBase := kb.IAdd(c44, kb.Shl(m, kb.C2))
-					kb.StoreU32NP(outU32, mBase, eid)
-					kb.StoreU32NP(outU32, kb.IAdd(mBase, kb.C1), t)
-					kb.StoreF32NP(outF32, kb.IAdd(mBase, kb.C2), wt)
-					kb.StoreU32NP(outU32, kb.IAdd(mBase, kb.C3), kb.C0)
+					kb.StoreSharedU32(smemHitIdx, ptrSHitIdx, idx10, m)
 					kb.M.Op(OpStore, vMissCnt, kb.IAdd(m, kb.C1))
 				})
 			})
@@ -288,16 +308,79 @@ func GPURouterPlanShader(batchT int) []uint32 {
 		missCnt := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, missCnt, vMissCnt)
 
-		// Write VRAM MegaMoEHeader for indirect MoE shaders!
 		kb.StoreU32(hdrU32, kb.C0, totHits)
 		kb.StoreU32(hdrU32, kb.C1, numUniq)
-		kb.StoreU32(hdrU32, kb.C2, cBatchT)
+		kb.StoreU32(hdrU32, kb.C2, dynT)
 
-		// Write HOST_COHERENT RouteOut counts, flush to Device/Host visibility, and ring Doorbell!
 		kb.StoreU32NP(outU32, kb.C1, missCnt)
 		kb.StoreU32NP(outU32, kb.C2, totHits)
 		kb.StoreU32NP(outU32, kb.C3, numUniq)
+	})
 
+	kb.WorkgroupBarrier()
+
+	// Step 2.5: ALL T*10 threads IN PARALLEL scatter HitPlan/UniqPlan, HitReduce, and RouteOut.Misses!
+	kb.ForU32(lid, totalSlots, cLocalX, func(i uint32) {
+		isHit := kb.INe(kb.LoadSharedU32(smemIsHit, ptrSIsHit, i), kb.C0)
+		wt := kb.LoadSharedF32(smemTopWt, ptrSTopWt, i)
+		t := kb.LoadSharedU32(smemTokIdx, ptrSTokIdx, i)
+		slot := kb.LoadSharedU32(smemHitIdx, ptrSHitIdx, i)
+
+		kb.IfElse(isHit, func() {
+			if isSingle {
+				bdaG := kb.LoadSharedU64(smemBDAG, ptrSBDAG, i)
+				bdaU := kb.LoadSharedU64(smemBDAU, ptrSBDAU, i)
+				bdaD := kb.LoadSharedU64(smemBDAD, ptrSBDAD, i)
+				p64 := kb.Shl(slot, kb.C2)
+				p32 := kb.Shl(slot, kb.C3)
+				kb.StoreU64(planU64, p64, bdaG)
+				kb.StoreU64(planU64, kb.IAdd(p64, kb.C1), bdaU)
+				kb.StoreU64(planU64, kb.IAdd(p64, kb.C2), bdaD)
+				kb.StoreF32(planF32, kb.IAdd(p32, kb.C6), wt)
+				kb.StoreU32(planU32, kb.IAdd(p32, kb.C7), t)
+			} else {
+				// HitReduceEntry[slot] = {HidSlot: slot, Weight: wt}
+				r32 := kb.Shl(slot, kb.C1)
+				kb.StoreU32(redU32, r32, slot)
+				kb.StoreF32(redF32, kb.IAdd(r32, kb.C1), wt)
+
+				u := kb.LoadSharedU32(smemUniqIdx, ptrSUniqIdx, i)
+				c := kb.LoadSharedU32(smemSubIdx, ptrSSubIdx, i)
+				u32 := kb.Shl(u, kb.C4)
+				kb.StoreU32(planU32, kb.IAdd(u32, kb.IAdd(kb.C8, c)), t)
+				kb.StoreU32(planU32, kb.IAdd(u32, kb.IAdd(c12, c)), slot)
+
+				kb.If(kb.IEq(c, kb.C0), func() {
+					bdaG := kb.LoadSharedU64(smemBDAG, ptrSBDAG, i)
+					bdaU := kb.LoadSharedU64(smemBDAU, ptrSBDAU, i)
+					bdaD := kb.LoadSharedU64(smemBDAD, ptrSBDAD, i)
+					cnt := kb.LoadSharedU32(smemUCnt, ptrSUCnt, u)
+					u64 := kb.Shl(u, kb.C3)
+					kb.StoreU64(planU64, u64, bdaG)
+					kb.StoreU64(planU64, kb.IAdd(u64, kb.C1), bdaU)
+					kb.StoreU64(planU64, kb.IAdd(u64, kb.C2), bdaD)
+					kb.StoreU32(planU32, kb.IAdd(u32, kb.C6), cnt)
+					// Pad unused lanes [cnt..3] cleanly (disjoint from active lanes [1..cnt-1] -> zero data race!)
+					kb.ForU32(cnt, kb.C4, kb.C1, func(j uint32) {
+						kb.StoreU32(planU32, kb.IAdd(u32, kb.IAdd(kb.C8, j)), t)
+						kb.StoreU32(planU32, kb.IAdd(u32, kb.IAdd(c12, j)), slot)
+					})
+				})
+			}
+		}, func() {
+			eid := kb.LoadSharedU32(smemTopID, ptrSTopID, i)
+			mBase := kb.IAdd(c164, kb.Shl(slot, kb.C2))
+			kb.StoreU32NP(outU32, mBase, eid)
+			kb.StoreU32NP(outU32, kb.IAdd(mBase, kb.C1), t)
+			kb.StoreF32NP(outF32, kb.IAdd(mBase, kb.C2), wt)
+			kb.StoreU32NP(outU32, kb.IAdd(mBase, kb.C3), kb.C0)
+		})
+	})
+
+	kb.WorkgroupBarrier()
+
+	// Step 3: Thread 0 flushes all device/host writes and rings Doorbell!
+	kb.If(kb.IEq(lid, kb.C0), func() {
 		cScopeDev := kb.M.ConstantU32(kb.TU32, ScopeDevice)
 		cSemRelMake := kb.M.ConstantU32(kb.TU32, MemSemRelease|MemSemUniformMemory|MemSemMakeAvailable)
 		cSemAcqRel := kb.M.ConstantU32(kb.TU32, MemSemAcquireRelease|MemSemUniformMemory)

@@ -169,11 +169,16 @@ func emitMegaQ8MatVec(kb *KernelBuilder, wAddr, xAddr, yAddr uint32, rows, cols 
 }
 
 // emitMegaQ8SmallRows computes small-row high-K Q8_0 SoA matrices (hc_*_down [320 x 10240]) using
-// 1 FULL WORKGROUP (4 Wave32s = 128 threads = 16 blocks/iter) per row + fused SiLU(x * 0.25) epilogue!
-// Saturates ALL 64 CUs across all wgCount resident workgroups (4x faster than 4 rows/WG!).
+// multi-row-per-WG (2 rows/WG across 160 WGs for T=1; 4 rows/WG across 80 WGs for T>=2) + fused SiLU(x * 0.25) epilogue!
+// Eliminates Wave-2 tail AND cuts scXN (160 KB at T=4 > 32 KB vL1$) global reads by 2x-4x while staying 0-ULP bit-exact!
 func emitMegaQ8SmallRows(kb *KernelBuilder, wAddr, xAddr, yAddr uint32, rows, cols uint32, batchT int, wg, wgCount, lid, subID, lane uint32, smemF32, ptrSmemF32 uint32, postSiLUDiv4 bool) {
+	rowsPerWG := 2
+	if batchT >= 2 && rows%4 == 0 {
+		rowsPerWG = 4
+	}
+	activeWGs := rows / uint32(rowsPerWG)
+	cActiveWGs := kb.M.ConstantU32(kb.TU32, activeWGs)
 	c24 := kb.M.ConstantU32(kb.TU32, 24)
-	cRows := kb.M.ConstantU32(kb.TU32, rows)
 	nb := kb.M.ConstantU32(kb.TU32, cols/32)
 	colsV4 := kb.M.ConstantU32(kb.TU32, cols/4)
 	rowBytes := kb.M.ConstantU64(kb.TU64, uint64(cols/32)*34)
@@ -181,47 +186,70 @@ func emitMegaQ8SmallRows(kb *KernelBuilder, wAddr, xAddr, yAddr uint32, rows, co
 
 	xV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, xAddr)
 	yBuf := kb.U64ToBuf(kb.PtrBufF32, yAddr)
-	// 128 threads = 16 contiguous Q8_0 blocks/iter (bStart = lid >> 3 in 0..15, wInBlk = lid & 7 in 0..7)
 	bStart := kb.Shr(lid, kb.C3)    // 0..15
 	wInBlk := kb.BitAnd(lid, kb.C7) // 0..7
 
-	kb.If(kb.ULt(wg, wgCount), func() {
-		kb.ForU32(wg, cRows, wgCount, func(row uint32) {
-			rowBase := kb.IAddU64(wAddr, kb.IMulU64(kb.U32ToU64(row), rowBytes))
-			scalesBuf := kb.U64ToBuf(kb.PtrBufU16, rowBase)
-			qsU32Buf := kb.U64ToBuf(kb.PtrBufU32, kb.IAddU64(rowBase, scaleBytes))
-
-			initAccs := make([]uint32, batchT)
-			for t := 0; t < batchT; t++ {
-				initAccs[t] = kb.CF0
+	kb.If(kb.ULt(wg, cActiveWGs), func() {
+		scalesBufs := make([]uint32, rowsPerWG)
+		qsU32Bufs := make([]uint32, rowsPerWG)
+		rowIDs := make([]uint32, rowsPerWG)
+		for r := 0; r < rowsPerWG; r++ {
+			row := wg
+			if r > 0 {
+				row = kb.IAdd(wg, kb.M.ConstantU32(kb.TU32, uint32(r)*activeWGs))
 			}
-			partials := kb.ForU32AccumN(bStart, nb, kb.C16, initAccs, func(b uint32, accs []uint32) []uint32 {
-				d := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, b))
-				idx := kb.IAdd(kb.Shl(b, kb.C3), wInBlk)
-				qWord := kb.LoadU32(qsU32Buf, idx)
+			rowIDs[r] = row
+			rowBase := kb.IAddU64(wAddr, kb.IMulU64(kb.U32ToU64(row), rowBytes))
+			scalesBufs[r] = kb.U64ToBuf(kb.PtrBufU16, rowBase)
+			qsU32Bufs[r] = kb.U64ToBuf(kb.PtrBufU32, kb.IAddU64(rowBase, scaleBytes))
+		}
+
+		initAccs := make([]uint32, rowsPerWG*batchT)
+		for i := range initAccs {
+			initAccs[i] = kb.CF0
+		}
+		partials := kb.ForU32AccumNDontUnroll(bStart, nb, kb.C16, initAccs, func(b uint32, accs []uint32) []uint32 {
+			idx := kb.IAdd(kb.Shl(b, kb.C3), wInBlk)
+			// Load xv[0..batchT-1] ONCE into registers and reuse across all rowsPerWG rows!
+			x0 := make([]uint32, batchT)
+			x1 := make([]uint32, batchT)
+			x2 := make([]uint32, batchT)
+			x3 := make([]uint32, batchT)
+			for t := 0; t < batchT; t++ {
+				xIdx := idx
+				if t > 0 {
+					xIdx = kb.IAdd(idx, kb.IMul(kb.M.ConstantU32(kb.TU32, uint32(t)), colsV4))
+				}
+				xv := kb.LoadVec4F32NP(xV4Buf, xIdx)
+				x0[t] = kb.Extract(kb.TF32, xv, 0)
+				x1[t] = kb.Extract(kb.TF32, xv, 1)
+				x2[t] = kb.Extract(kb.TF32, xv, 2)
+				x3[t] = kb.Extract(kb.TF32, xv, 3)
+			}
+
+			outAccs := make([]uint32, rowsPerWG*batchT)
+			for r := 0; r < rowsPerWG; r++ {
+				d := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBufs[r], b))
+				qWord := kb.LoadU32(qsU32Bufs[r], idx)
 				q0 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C0, kb.C8))
 				q1 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C8, kb.C8))
 				q2 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C16, kb.C8))
 				q3 := kb.S32ToF32(kb.BitFieldSExtract(qWord, c24, kb.C8))
 
-				outAccs := make([]uint32, batchT)
 				for t := 0; t < batchT; t++ {
-					xIdx := idx
-					if t > 0 {
-						xIdx = kb.IAdd(idx, kb.IMul(kb.M.ConstantU32(kb.TU32, uint32(t)), colsV4))
-					}
-					xv := kb.LoadVec4F32NP(xV4Buf, xIdx)
-					bs := kb.FMul(q0, kb.Extract(kb.TF32, xv, 0))
-					bs = kb.FMA(q1, kb.Extract(kb.TF32, xv, 1), bs)
-					bs = kb.FMA(q2, kb.Extract(kb.TF32, xv, 2), bs)
-					bs = kb.FMA(q3, kb.Extract(kb.TF32, xv, 3), bs)
-					outAccs[t] = kb.FMA(d, bs, accs[t])
+					bs := kb.FMul(q0, x0[t])
+					bs = kb.FMA(q1, x1[t], bs)
+					bs = kb.FMA(q2, x2[t], bs)
+					bs = kb.FMA(q3, x3[t], bs)
+					outAccs[r*batchT+t] = kb.FMA(d, bs, accs[r*batchT+t])
 				}
-				return outAccs
-			})
+			}
+			return outAccs
+		})
 
+		for r := 0; r < rowsPerWG; r++ {
 			for t := 0; t < batchT; t++ {
-				subS := kb.SubgroupFAdd(partials[t])
+				subS := kb.SubgroupFAdd(partials[r*batchT+t])
 				kb.If(kb.IEq(lane, kb.C0), func() {
 					kb.StoreSharedF32(smemF32, ptrSmemF32, kb.IAdd(kb.M.ConstantU32(kb.TU32, uint32(t*4)), subID), subS)
 				})
@@ -238,15 +266,15 @@ func emitMegaQ8SmallRows(kb *KernelBuilder, wAddr, xAddr, yAddr uint32, rows, co
 					if postSiLUDiv4 {
 						tot = kb.SiLU(kb.FMul(tot, kb.CFQuarter))
 					}
-					yIdx := row
+					yIdx := rowIDs[r]
 					if t > 0 {
-						yIdx = kb.IAdd(row, kb.M.ConstantU32(kb.TU32, uint32(t)*rows))
+						yIdx = kb.IAdd(yIdx, kb.M.ConstantU32(kb.TU32, uint32(t)*rows))
 					}
 					kb.StoreF32NP(yBuf, yIdx, tot)
 				}
 			})
 			kb.WorkgroupBarrier()
-		})
+		}
 	})
 }
 
@@ -541,6 +569,388 @@ func emitMegaHCWriteNorm(kb *KernelBuilder, rAddr, xnAddr, nwAddr, prevOutAddr, 
 			rv := kb.LoadF32NP(rBuf, idx)
 			wv := kb.LoadF32(nwBuf, kb.IAdd(nwOff, d))
 			kb.StoreF32NP(xnBuf, idx, kb.FMul(kb.FMul(rv, wv), rs))
+		})
+	})
+}
+
+// emitMegaHCUpMixLDS stages lo[0..batchT*320-1] into 5 KB LDS (ds_read_b128!) and fuses
+// hc_*_up (10240 x 320 Q8_0 SoA) + HCMixUp directly into X[t, d] (and optionally XHost[t, d]),
+// performing xnBuf loads & Sigmoid ONLY on lane 0 (eliminating 97% of xnBuf reads & Sigmoid ops!).
+func emitMegaHCUpMixLDS(kb *KernelBuilder, wUpAddr, loAddr, xnAddr, xAddr, xHostAddr uint32, writeHostX bool, batchT int, wg, numWGs, lid, subID, lane uint32, smemV4, ptrSV4 uint32, vMix []uint32) {
+	const D = 2560
+	const K = 320
+	cD := kb.M.ConstantU32(kb.TU32, D)
+	c24 := kb.M.ConstantU32(kb.TU32, 24)
+	c128 := kb.M.ConstantU32(kb.TU32, 128)
+	nb := kb.M.ConstantU32(kb.TU32, K/32)
+	colsV4 := kb.M.ConstantU32(kb.TU32, K/4)
+	totalLoV4 := kb.M.ConstantU32(kb.TU32, uint32(batchT*(K/4)))
+	rowBytes := kb.M.ConstantU64(kb.TU64, uint64(K/32)*34)
+	scaleBytes := kb.M.ConstantU64(kb.TU64, uint64(K/32)*2)
+
+	loV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, loAddr)
+	xnBuf := kb.U64ToBuf(kb.PtrBufF32, xnAddr)
+	xBuf := kb.U64ToBuf(kb.PtrBufF32, xAddr)
+	var xHostBuf uint32
+	if writeHostX {
+		xHostBuf = kb.U64ToBuf(kb.PtrBufF32, xHostAddr)
+	}
+
+	// Cooperatively stage entire lo[batchT, 320] (1.28..5.12 KB) into LDS ONCE per WG!
+	kb.ForU32(lid, totalLoV4, c128, func(i uint32) {
+		kb.StoreSharedVec4F32(smemV4, ptrSV4, i, kb.LoadVec4F32NP(loV4Buf, i))
+	})
+	kb.WorkgroupBarrier()
+
+	bLane := kb.Shr(lane, kb.C3)    // 0..3
+	wInBlk := kb.BitAnd(lane, kb.C7) // 0..7
+
+	startD := kb.IAdd(kb.Shl(wg, kb.C2), subID)
+	stride := kb.Shl(numWGs, kb.C2)
+
+	kb.ForU32(startD, cD, stride, func(d uint32) {
+		for t := 0; t < batchT; t++ {
+			kb.M.Op(OpStore, vMix[t], kb.CF0)
+		}
+		kb.ForU32(kb.C0, kb.C4, kb.C1, func(c uint32) {
+			cOff := kb.IMul(c, cD)
+			row := kb.IAdd(cOff, d)
+			rowBase := kb.IAddU64(wUpAddr, kb.IMulU64(kb.U32ToU64(row), rowBytes))
+			scalesBuf := kb.U64ToBuf(kb.PtrBufU16, rowBase)
+			qsU32Buf := kb.U64ToBuf(kb.PtrBufU32, kb.IAddU64(rowBase, scaleBytes))
+
+			initAccs := make([]uint32, batchT)
+			for t := 0; t < batchT; t++ {
+				initAccs[t] = kb.CF0
+			}
+			partials := kb.ForU32AccumNDontUnroll(bLane, nb, kb.C4, initAccs, func(b uint32, accs []uint32) []uint32 {
+				sc := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, b))
+				idx := kb.IAdd(kb.Shl(b, kb.C3), wInBlk)
+				qWord := kb.LoadU32(qsU32Buf, idx)
+				q0 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C0, kb.C8))
+				q1 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C8, kb.C8))
+				q2 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C16, kb.C8))
+				q3 := kb.S32ToF32(kb.BitFieldSExtract(qWord, c24, kb.C8))
+
+				outAccs := make([]uint32, batchT)
+				for t := 0; t < batchT; t++ {
+					xIdx := idx
+					if t > 0 {
+						xIdx = kb.IAdd(idx, kb.IMul(kb.M.ConstantU32(kb.TU32, uint32(t)), colsV4))
+					}
+					xv := kb.LoadSharedVec4F32(smemV4, ptrSV4, xIdx)
+					bs := kb.FMul(q0, kb.Extract(kb.TF32, xv, 0))
+					bs = kb.FMA(q1, kb.Extract(kb.TF32, xv, 1), bs)
+					bs = kb.FMA(q2, kb.Extract(kb.TF32, xv, 2), bs)
+					bs = kb.FMA(q3, kb.Extract(kb.TF32, xv, 3), bs)
+					outAccs[t] = kb.FMA(sc, bs, accs[t])
+				}
+				return outAccs
+			})
+			for t := 0; t < batchT; t++ {
+				upVal := kb.SubgroupFAdd(partials[t])
+				kb.If(kb.IEq(lane, kb.C0), func() {
+					xnIdx := kb.IAdd(kb.M.ConstantU32(kb.TU32, uint32(t)*10240), row)
+					xnVal := kb.LoadF32NP(xnBuf, xnIdx)
+					cur := kb.M.NewID()
+					kb.M.Op(OpLoad, kb.TF32, cur, vMix[t])
+					kb.M.Op(OpStore, vMix[t], kb.FMA(xnVal, kb.Sigmoid(upVal), cur))
+				})
+			}
+		})
+		kb.If(kb.IEq(lane, kb.C0), func() {
+			for t := 0; t < batchT; t++ {
+				xIdx := d
+				if t > 0 {
+					xIdx = kb.IAdd(d, kb.M.ConstantU32(kb.TU32, uint32(t)*D))
+				}
+				cur := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TF32, cur, vMix[t])
+				res := kb.FMul(cur, kb.CFQuarter)
+				kb.StoreF32NP(xBuf, xIdx, res)
+				if writeHostX {
+					kb.StoreF32NP(xHostBuf, xIdx, res)
+				}
+			}
+		})
+	})
+}
+
+// emitMegaRouterAndSharedTiled runs Router (512x2560 F32 + ShDot 1x2560 F32 on WGs 0..127) AND
+// FUSED SharedGate + SharedUp + SwiGLU (640x2560 Q8_0 SoA on WGs 128..191) SIMULTANEOUSLY across all 192 WGs!
+// Reuses smemV4 (4 KB K-tile of 256 floats x batchT tokens) -> cuts scX global reads 6x (46.1 MB -> 7.68 MB)!
+func emitMegaRouterAndSharedTiled(kb *KernelBuilder, xAddr, wRouterAddr, routerOutAddr, wShDotAddr, shDotOutAddr, wShGateAddr, wShUpAddr, shHidOutAddr uint32, batchT int, wg, lid, subID, lane uint32, smemV4, ptrSV4 uint32, vShAcc []uint32) {
+	const D = 2560
+	c10 := kb.M.ConstantU32(kb.TU32, 10)
+	c24 := kb.M.ConstantU32(kb.TU32, 24)
+	c63 := kb.M.ConstantU32(kb.TU32, 63)
+	c128 := kb.M.ConstantU32(kb.TU32, 128)
+	c192 := kb.M.ConstantU32(kb.TU32, 192)
+	colsV4 := kb.M.ConstantU32(kb.TU32, D/4)
+	tileV4Total := kb.M.ConstantU32(kb.TU32, uint32(batchT*64))
+	rowBytesF32 := kb.M.ConstantU64(kb.TU64, uint64(D)*4)
+	rowBytesQ8 := kb.M.ConstantU64(kb.TU64, uint64(D/32)*34)
+	scaleBytesQ8 := kb.M.ConstantU64(kb.TU64, uint64(D/32)*2)
+
+	xV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, xAddr)
+	routerBuf := kb.U64ToBuf(kb.PtrBufF32, routerOutAddr)
+	shDotBuf := kb.U64ToBuf(kb.PtrBufF32, shDotOutAddr)
+	shHidBuf := kb.U64ToBuf(kb.PtrBufF32, shHidOutAddr)
+
+	loadTileX := func(tileBaseV4 uint32) {
+		kb.ForU32(lid, tileV4Total, c128, func(idx uint32) {
+			t := kb.Shr(idx, kb.C6)
+			j := kb.BitAnd(idx, c63)
+			gIdx := kb.IAdd(kb.IAdd(kb.IMul(t, colsV4), tileBaseV4), j)
+			kb.StoreSharedVec4F32(smemV4, ptrSV4, idx, kb.LoadVec4F32NP(xV4Buf, gIdx))
+		})
+		kb.WorkgroupBarrier()
+	}
+
+	// Half A: WGs 0..127 -> 512 waves = EXACTLY 512 Router rows (1 row/wave, 41 KB/WG) + ShDot on (wg=0, subID=0)!
+	kb.IfElse(kb.ULt(wg, c128), func() {
+		row := kb.IAdd(kb.Shl(wg, kb.C2), subID)
+		wV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.IAddU64(wRouterAddr, kb.IMulU64(kb.U32ToU64(row), rowBytesF32)))
+		wShV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, wShDotAddr)
+		isShWave := kb.IEq(row, kb.C0)
+
+		for t := 0; t < batchT; t++ {
+			kb.M.Op(OpStore, vShAcc[t], kb.CF0)
+		}
+		initAccs := make([]uint32, batchT)
+		for t := 0; t < batchT; t++ {
+			initAccs[t] = kb.CF0
+		}
+		partials := kb.ForU32AccumNDontUnroll(kb.C0, c10, kb.C1, initAccs, func(tile uint32, accs []uint32) []uint32 {
+			tileBaseV4 := kb.Shl(tile, kb.C6) // tile * 64 vec4s = tile * 256 floats
+			loadTileX(tileBaseV4)
+
+			curAccs := make([]uint32, batchT)
+			copy(curAccs, accs)
+			for half := uint32(0); half < 2; half++ {
+				locV4 := lane
+				if half == 1 {
+					locV4 = kb.IAdd(lane, kb.C32)
+				}
+				wv := kb.LoadVec4F32NP(wV4Buf, kb.IAdd(tileBaseV4, locV4))
+				f0 := kb.Extract(kb.TF32, wv, 0)
+				f1 := kb.Extract(kb.TF32, wv, 1)
+				f2 := kb.Extract(kb.TF32, wv, 2)
+				f3 := kb.Extract(kb.TF32, wv, 3)
+
+				for t := 0; t < batchT; t++ {
+					sIdx := locV4
+					if t > 0 {
+						sIdx = kb.IAdd(locV4, kb.M.ConstantU32(kb.TU32, uint32(t*64)))
+					}
+					xv := kb.LoadSharedVec4F32(smemV4, ptrSV4, sIdx)
+					a := kb.FMA(f0, kb.Extract(kb.TF32, xv, 0), curAccs[t])
+					a = kb.FMA(f1, kb.Extract(kb.TF32, xv, 1), a)
+					a = kb.FMA(f2, kb.Extract(kb.TF32, xv, 2), a)
+					curAccs[t] = kb.FMA(f3, kb.Extract(kb.TF32, xv, 3), a)
+				}
+				kb.If(isShWave, func() {
+					wsh := kb.LoadVec4F32NP(wShV4Buf, kb.IAdd(tileBaseV4, locV4))
+					s0 := kb.Extract(kb.TF32, wsh, 0)
+					s1 := kb.Extract(kb.TF32, wsh, 1)
+					s2 := kb.Extract(kb.TF32, wsh, 2)
+					s3 := kb.Extract(kb.TF32, wsh, 3)
+					for t := 0; t < batchT; t++ {
+						sIdx := locV4
+						if t > 0 {
+							sIdx = kb.IAdd(locV4, kb.M.ConstantU32(kb.TU32, uint32(t*64)))
+						}
+						xv := kb.LoadSharedVec4F32(smemV4, ptrSV4, sIdx)
+						cur := kb.M.NewID()
+						kb.M.Op(OpLoad, kb.TF32, cur, vShAcc[t])
+						a := kb.FMA(s0, kb.Extract(kb.TF32, xv, 0), cur)
+						a = kb.FMA(s1, kb.Extract(kb.TF32, xv, 1), a)
+						a = kb.FMA(s2, kb.Extract(kb.TF32, xv, 2), a)
+						a = kb.FMA(s3, kb.Extract(kb.TF32, xv, 3), a)
+						kb.M.Op(OpStore, vShAcc[t], a)
+					}
+				})
+			}
+			kb.WorkgroupBarrier()
+			return curAccs
+		})
+
+		for t := 0; t < batchT; t++ {
+			sum := kb.SubgroupFAdd(partials[t])
+			kb.If(kb.IEq(lane, kb.C0), func() {
+				yIdx := row
+				if t > 0 {
+					yIdx = kb.IAdd(row, kb.M.ConstantU32(kb.TU32, uint32(t)*512))
+				}
+				kb.StoreF32(routerBuf, yIdx, sum)
+			})
+		}
+		kb.If(isShWave, func() {
+			for t := 0; t < batchT; t++ {
+				cur := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TF32, cur, vShAcc[t])
+				sum := kb.SubgroupFAdd(cur)
+				kb.If(kb.IEq(lane, kb.C0), func() {
+					kb.StoreF32(shDotBuf, kb.M.ConstantU32(kb.TU32, uint32(t)), sum)
+				})
+			}
+		})
+	}, func() {
+		// Half B: WGs 128..191 -> 64 WGs x 10 rows/WG = EXACTLY 640 SharedGate+Up rows (54 KB/WG, 10x scX reuse!)
+		kb.If(kb.ULt(wg, c192), func() {
+			relWG := kb.ISub(wg, c128)
+			wgRowBase := kb.IMul(relWG, c10)
+			r0 := kb.IAdd(wgRowBase, subID)
+			r1 := kb.IAdd(r0, kb.C4)
+			r2 := kb.IAdd(r0, kb.C8)
+			hasR2 := kb.ULt(subID, kb.C2)
+
+			makeQ8Pair := func(row uint32) (uint32, uint32, uint32, uint32) {
+				rOff := kb.IMulU64(kb.U32ToU64(row), rowBytesQ8)
+				gB := kb.IAddU64(wShGateAddr, rOff)
+				uB := kb.IAddU64(wShUpAddr, rOff)
+				return kb.U64ToBuf(kb.PtrBufU16, gB),
+					kb.U64ToBuf(kb.PtrBufU32, kb.IAddU64(gB, scaleBytesQ8)),
+					kb.U64ToBuf(kb.PtrBufU16, uB),
+					kb.U64ToBuf(kb.PtrBufU32, kb.IAddU64(uB, scaleBytesQ8))
+			}
+			gSc0, gQs0, uSc0, uQs0 := makeQ8Pair(r0)
+			gSc1, gQs1, uSc1, uQs1 := makeQ8Pair(r1)
+			safeR2 := kb.Select(kb.TU32, hasR2, r2, r0)
+			gSc2, gQs2, uSc2, uQs2 := makeQ8Pair(safeR2)
+
+			bLane := kb.Shr(lane, kb.C3)    // 0..3
+			wInBlk := kb.BitAnd(lane, kb.C7) // 0..7
+
+			// Accumulate 3 rows x 2 (gate,up) x batchT tokens across 10 K-tiles (256 floats = 8 Q8 blocks/tile)
+			// Store row 2 in vShAcc[0..2*batchT-1] (already declared!) and rows 0,1 in SSA loop accumulators.
+			for i := 0; i < 2*batchT; i++ {
+				kb.M.Op(OpStore, vShAcc[i], kb.CF0)
+			}
+			initAccs := make([]uint32, 4*batchT)
+			for i := range initAccs {
+				initAccs[i] = kb.CF0
+			}
+			partials := kb.ForU32AccumNDontUnroll(kb.C0, c10, kb.C1, initAccs, func(tile uint32, accs []uint32) []uint32 {
+				tileBaseV4 := kb.Shl(tile, kb.C6)
+				tileBaseB := kb.Shl(tile, kb.C3) // tile * 8 Q8 blocks
+				loadTileX(tileBaseV4)
+
+				cur := make([]uint32, 4*batchT)
+				copy(cur, accs)
+
+				// 2 steps of 4 Q8 blocks each cover the 8 blocks (256 floats) in this LDS tile!
+				for bStep := uint32(0); bStep < 2; bStep++ {
+					locB := bLane
+					if bStep == 1 {
+						locB = kb.IAdd(bLane, kb.C4)
+					}
+					b := kb.IAdd(tileBaseB, locB)
+					locIdx := kb.IAdd(kb.Shl(locB, kb.C3), wInBlk) // 0..63 vec4 index in tile!
+					gIdx := kb.IAdd(tileBaseV4, locIdx)
+
+					x0 := make([]uint32, batchT)
+					x1 := make([]uint32, batchT)
+					x2 := make([]uint32, batchT)
+					x3 := make([]uint32, batchT)
+					for t := 0; t < batchT; t++ {
+						sIdx := locIdx
+						if t > 0 {
+							sIdx = kb.IAdd(locIdx, kb.M.ConstantU32(kb.TU32, uint32(t*64)))
+						}
+						xv := kb.LoadSharedVec4F32(smemV4, ptrSV4, sIdx)
+						x0[t] = kb.Extract(kb.TF32, xv, 0)
+						x1[t] = kb.Extract(kb.TF32, xv, 1)
+						x2[t] = kb.Extract(kb.TF32, xv, 2)
+						x3[t] = kb.Extract(kb.TF32, xv, 3)
+					}
+
+					stepRow := func(gSc, gQs, uSc, uQs uint32, gIn, uIn []uint32) ([]uint32, []uint32) {
+						dg := kb.UnpackFP16Low(kb.LoadU16AsU32(gSc, b))
+						du := kb.UnpackFP16Low(kb.LoadU16AsU32(uSc, b))
+						gw := kb.LoadU32(gQs, gIdx)
+						uw := kb.LoadU32(uQs, gIdx)
+						gq0 := kb.S32ToF32(kb.BitFieldSExtract(gw, kb.C0, kb.C8))
+						gq1 := kb.S32ToF32(kb.BitFieldSExtract(gw, kb.C8, kb.C8))
+						gq2 := kb.S32ToF32(kb.BitFieldSExtract(gw, kb.C16, kb.C8))
+						gq3 := kb.S32ToF32(kb.BitFieldSExtract(gw, c24, kb.C8))
+						uq0 := kb.S32ToF32(kb.BitFieldSExtract(uw, kb.C0, kb.C8))
+						uq1 := kb.S32ToF32(kb.BitFieldSExtract(uw, kb.C8, kb.C8))
+						uq2 := kb.S32ToF32(kb.BitFieldSExtract(uw, kb.C16, kb.C8))
+						uq3 := kb.S32ToF32(kb.BitFieldSExtract(uw, c24, kb.C8))
+
+						gOut := make([]uint32, batchT)
+						uOut := make([]uint32, batchT)
+						for t := 0; t < batchT; t++ {
+							gs := kb.FMul(gq0, x0[t])
+							gs = kb.FMA(gq1, x1[t], gs)
+							gs = kb.FMA(gq2, x2[t], gs)
+							gs = kb.FMA(gq3, x3[t], gs)
+							gOut[t] = kb.FMA(dg, gs, gIn[t])
+
+							us := kb.FMul(uq0, x0[t])
+							us = kb.FMA(uq1, x1[t], us)
+							us = kb.FMA(uq2, x2[t], us)
+							us = kb.FMA(uq3, x3[t], us)
+							uOut[t] = kb.FMA(du, us, uIn[t])
+						}
+						return gOut, uOut
+					}
+
+					g0, u0 := stepRow(gSc0, gQs0, uSc0, uQs0, cur[0:batchT], cur[batchT:2*batchT])
+					copy(cur[0:batchT], g0)
+					copy(cur[batchT:2*batchT], u0)
+
+					g1, u1 := stepRow(gSc1, gQs1, uSc1, uQs1, cur[2*batchT:3*batchT], cur[3*batchT:4*batchT])
+					copy(cur[2*batchT:3*batchT], g1)
+					copy(cur[3*batchT:4*batchT], u1)
+
+					kb.If(hasR2, func() {
+						gIn2 := make([]uint32, batchT)
+						uIn2 := make([]uint32, batchT)
+						for t := 0; t < batchT; t++ {
+							gIn2[t] = kb.M.NewID()
+							kb.M.Op(OpLoad, kb.TF32, gIn2[t], vShAcc[t])
+							uIn2[t] = kb.M.NewID()
+							kb.M.Op(OpLoad, kb.TF32, uIn2[t], vShAcc[batchT+t])
+						}
+						g2, u2 := stepRow(gSc2, gQs2, uSc2, uQs2, gIn2, uIn2)
+						for t := 0; t < batchT; t++ {
+							kb.M.Op(OpStore, vShAcc[t], g2[t])
+							kb.M.Op(OpStore, vShAcc[batchT+t], u2[t])
+						}
+					})
+				}
+				kb.WorkgroupBarrier()
+				return cur
+			})
+
+			emitWriteRow := func(row uint32, gParts, uParts []uint32) {
+				for t := 0; t < batchT; t++ {
+					gSum := kb.SubgroupFAdd(gParts[t])
+					uSum := kb.SubgroupFAdd(uParts[t])
+					kb.If(kb.IEq(lane, kb.C0), func() {
+						yIdx := row
+						if t > 0 {
+							yIdx = kb.IAdd(row, kb.M.ConstantU32(kb.TU32, uint32(t)*640))
+						}
+						kb.StoreF32NP(shHidBuf, yIdx, kb.FMul(kb.SiLU(gSum), uSum))
+					})
+				}
+			}
+			emitWriteRow(r0, partials[0:batchT], partials[batchT:2*batchT])
+			emitWriteRow(r1, partials[2*batchT:3*batchT], partials[3*batchT:4*batchT])
+			kb.If(hasR2, func() {
+				g2 := make([]uint32, batchT)
+				u2 := make([]uint32, batchT)
+				for t := 0; t < batchT; t++ {
+					g2[t] = kb.M.NewID()
+					kb.M.Op(OpLoad, kb.TF32, g2[t], vShAcc[t])
+					u2[t] = kb.M.NewID()
+					kb.M.Op(OpLoad, kb.TF32, u2[t], vShAcc[batchT+t])
+				}
+				emitWriteRow(r2, g2, u2)
+			})
 		})
 	})
 }
@@ -1021,7 +1431,24 @@ func MegaQSAHCShader(batchT int, withRouterShared bool) []uint32 {
 
 	gbar := DeclareGlobalBarrier(kb)
 	smemRed, ptrSRed := kb.DeclareWorkgroupF32(16)
+	// 1.28..5.12 KB LDS reused for BOTH lo[batchT, 320] (emitMegaHCUpMixLDS) AND 256-float K-tile of scX (emitMegaRouterAndSharedTiled)!
+	smemV4, ptrSV4 := kb.DeclareWorkgroupVec4F32(uint32(batchT * 80))
+	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
 	kb.BeginMain(localX)
+
+	vMix := make([]uint32, batchT)
+	for t := 0; t < batchT; t++ {
+		vMix[t] = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnF32, vMix[t], StorageFunction)
+	}
+	var vShAcc []uint32
+	if withRouterShared {
+		vShAcc = make([]uint32, 2*batchT)
+		for i := range vShAcc {
+			vShAcc[i] = kb.M.NewID()
+			kb.M.Op(OpVariable, tPtrFnF32, vShAcc[i], StorageFunction)
+		}
+	}
 
 	descAddr := kb.LoadPC(0, kb.TU64)
 	barAddr := kb.LoadPC(1, kb.TU64)
@@ -1073,17 +1500,21 @@ func MegaQSAHCShader(batchT int, withRouterShared bool) []uint32 {
 	emitMegaHCWriteNorm(kb, ldU64(0), ldU64(1), ldU64(10), ldU64(5), ldU64(6), ldU64(9), ldU64(8), espScale, kb.BitAnd(flags, kb.C1), batchT, wg, lid, subID, lane, smemRed, ptrSRed)
 	gbar.Sync()
 
-	downWGs := kb.ISub(numWGs, kb.C4)
+	// Stage 1: hcDown (320x10240 Q8_0 SoA, 2 or 4 rows/WG -> 160 or 80 WGs) || hcInject (4x10240 BF16 on trailing 4 WGs!)
+	downWGs := kb.M.ConstantU32(kb.TU32, 160)
+	if batchT >= 2 {
+		downWGs = kb.M.ConstantU32(kb.TU32, 80)
+	}
 	emitMegaQ8SmallRows(kb, ldU64(11), ldU64(1), ldU64(2), 320, 10240, batchT, wg, downWGs, lid, subID, lane, smemRed, ptrSRed, true)
 	kb.If(hasFlag(MegaFlagWithInj), func() {
 		emitMegaBF16MatVec(kb, ldU64(13), ldU64(1), ldU64(6), 4, 10240, batchT, wg, downWGs, kb.C4, lid, subID, lane, smemRed, ptrSRed)
 	})
 	gbar.Sync()
 
-	emitMegaHCUpMix(kb, ldU64(12), ldU64(2), ldU64(1), ldU64(3), ldU64(4), withRouterShared, batchT, wg, numWGs, subID, lane)
+	emitMegaHCUpMixLDS(kb, ldU64(12), ldU64(2), ldU64(1), ldU64(3), ldU64(4), withRouterShared, batchT, wg, numWGs, lid, subID, lane, smemV4, ptrSV4, vMix)
 	if withRouterShared {
 		gbar.Sync()
-		emitMegaRouterAndShared(kb, ldU64(3), ldU64(17), ldU64(14), ldU64(18), ldU64(15), ldU64(19), ldU64(20), ldU64(16), batchT, wg, numWGs, subID, lane)
+		emitMegaRouterAndSharedTiled(kb, ldU64(3), ldU64(17), ldU64(14), ldU64(18), ldU64(15), ldU64(19), ldU64(20), ldU64(16), batchT, wg, lid, subID, lane, smemV4, ptrSV4, vShAcc)
 		// Flush NonPrivatePointer writes (including scXHost in HOST_COHERENT SysRAM) to Device/Host visibility!
 		kb.M.Op(OpMemoryBarrier, gbar.CScopeDev, gbar.CSemRelMake)
 	}

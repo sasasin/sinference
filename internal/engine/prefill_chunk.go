@@ -706,6 +706,9 @@ func (e *Engine) cmdSwiGLUSafe(cb *vk.CommandBuffer, gateBDA, upBDA, outBDA uint
 //   - GPU QSA Block Scorer + 2-Pass Top-K (0-ULP short-circuit <= 2051) + 12:1 GQA INT8/UINT8 CoopMatrix Attention.
 // Returns final token logits [VocabSize] when computeLastLogits == true, and populates st.LastR[:HCD] (plus MTP KV when enabled).
 func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogits bool, espOn bool) ([]float32, error) {
+	if err := e.waitPendingCommit(); err != nil {
+		return nil, err
+	}
 	if len(tokens) == 0 {
 		return nil, fmt.Errorf("PrefillChunk: empty tokens")
 	}
@@ -2039,7 +2042,15 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 		if cnt == 0 {
 			continue
 		}
-		loc := &e.expertLocs[l*cfg.ExpertCount+eid]
+		flat := l*cfg.ExpertCount + eid
+		if e.adapt != nil {
+			w := float32(cnt)
+			if w > 8.0 {
+				w = 8.0
+			}
+			e.adapt.RecordAccessWeight(flat, w)
+		}
+		loc := &e.expertLocs[flat]
 		if loc.Tier == TierVRAM {
 			vramJobs = append(vramJobs, vramJob{
 				eid: eid, bdaG: loc.BDAGate, bdaU: loc.BDAUp, bdaD: loc.BDADown,

@@ -183,12 +183,16 @@ type Engine struct {
 	Tokenizer *tokenizer.Tokenizer
 	Metrics   Metrics
 
-	vkCtx   *vk.Context
-	cmdPool *vk.CommandPool
-	cbA     *vk.CommandBuffer
-	cbB     *vk.CommandBuffer
-	semGPU  *vk.TimelineSemaphore
-	semSeq  uint64
+	vkCtx            *vk.Context
+	cmdPool          *vk.CommandPool
+	cbA              *vk.CommandBuffer
+	cbB              *vk.CommandBuffer
+	cbCommit         *vk.CommandBuffer
+	commitQueue      uint32
+	pendingCommitSig uint64
+	commitCBSig      uint64
+	semGPU           *vk.TimelineSemaphore
+	semSeq           uint64
 
 	cpuPool   *cpuexec.Pool
 	pleReader *iouring.PLEReader
@@ -197,11 +201,11 @@ type Engine struct {
 	shard2 *gguf.File
 	shard3 *gguf.File
 
-	// Pipelines (Phase 2 fallback + Phase 4 optimized batched T=1..4 kernels)
+	// Pipelines (Phase 2 fallback + Phase 4/12 optimized pure-FP32 batched T=1..5 kernels)
 	matVecPipes          map[gguf.TensorType]*vk.ComputePipeline
-	matVecBatchPipes     [4]map[gguf.TensorType]*vk.ComputePipeline
-	matVecBF16SmallPipes [4]*vk.ComputePipeline
-	matVecQ8SmallPipes   [4]*vk.ComputePipeline
+	matVecBatchPipes     [5]map[gguf.TensorType]*vk.ComputePipeline
+	matVecBF16SmallPipes [5]*vk.ComputePipeline
+	matVecQ8SmallPipes   [5]*vk.ComputePipeline
 	batchGateUpPipes     map[gguf.TensorType]*vk.ComputePipeline
 	batchDownPipes       map[gguf.TensorType]*vk.ComputePipeline
 	uniqGateUpPipes      map[gguf.TensorType]*vk.ComputePipeline
@@ -245,6 +249,8 @@ type Engine struct {
 	mega               *megaState
 	disableSpeculative bool
 	disableMegakernel  bool
+	mtpSpecOverride    int
+	mtpCumOverride     float32
 	ProfileDecode      *DecodeProfile
 	ProfilePrefill     *PrefillProfile
 	GPUProf            *GPUProfiler
@@ -256,7 +262,7 @@ type Engine struct {
 	gdnLayerIdx []int // layer -> 0..35 index for GDN layers (-1 for QSA)
 
 	// Pre-recorded GDN Layer cbA command buffers (keyed by [batchT-1][withMiss 0..1][gdnIdx])
-	preRecGDN [4][2][36]*vk.CommandBuffer
+	preRecGDN [5][2][36]*vk.CommandBuffer
 
 	// VRAM buffers owned by Engine
 	denseBufs  []*vk.Buffer
@@ -342,8 +348,11 @@ type Engine struct {
 	scPLEEmb   *vk.Buffer
 	scPLEKey   *vk.Buffer
 	scPLEVal   *vk.Buffer
-	scLogits   *vk.Buffer
-	scESPFlag  *vk.Buffer
+	scLogits     *vk.Buffer
+	scLogitsDev  *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT, VocabSize] F32 for zero-PCIe greedy GPU argmax!
+	scArgmaxPart *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
+	scTop1Out    *vk.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
+	scESPFlag    *vk.Buffer
 	scWidths   *vk.Buffer
 	scHitPlan    *vk.Buffer
 	scHitRange   *vk.Buffer
@@ -375,6 +384,7 @@ type Engine struct {
 	hPLEKey    []float32
 	hPLEVal    []float32
 	hLogits    []float32
+	hTop1Out   []uint32
 
 	// Active single session (with prefix cache support)
 	activeSession *SessionState
@@ -534,6 +544,13 @@ func Load(opts Options) (*Engine, error) {
 		e.Close()
 		return nil, errInit
 	}
+	if e.cbCommit, errInit = vkCtx.AllocCommandBuffer(e.cmdPool); errInit != nil {
+		e.Close()
+		return nil, errInit
+	}
+	if vkCtx.Info.QueueCount > 1 {
+		e.commitQueue = 1
+	}
 	if e.semGPU, errInit = vkCtx.CreateTimelineSemaphore(0); errInit != nil {
 		e.Close()
 		return nil, errInit
@@ -588,6 +605,12 @@ func Load(opts Options) (*Engine, error) {
 	if err := e.initMegakernel(sess, uploader); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("init Phase 7 megakernel: %w", err)
+	}
+	if e.mtp != nil {
+		if err := e.mtp.RebuildPreRecCB(); err != nil {
+			e.Close()
+			return nil, fmt.Errorf("rebuild MTP preRec CB: %w", err)
+		}
 	}
 
 	if e.adapt, err = NewAdaptiveCache(vkCtx, cfg.BlockCount*cfg.ExpertCount, opts.Adapt); err != nil {
@@ -648,7 +671,7 @@ func (e *Engine) Close() {
 		for _, p := range e.matVecPipes {
 			e.vkCtx.DestroyComputePipeline(p)
 		}
-		for bt := 0; bt < 4; bt++ {
+		for bt := 0; bt < 5; bt++ {
 			for _, p := range e.matVecBatchPipes[bt] {
 				e.vkCtx.DestroyComputePipeline(p)
 			}
@@ -737,7 +760,7 @@ func (e *Engine) compilePipelines() error {
 		e.matVecPipes[tt] = p
 	}
 	// Phase 4 optimized batched T=1..4 MatVec pipelines (Q8_0 Row-SoA, 600 GB/s Q6_K LDS, coalesced BF16 & F32)
-	for bt := 1; bt <= 4; bt++ {
+	for bt := 1; bt <= 5; bt++ {
 		m := make(map[gguf.TensorType]*vk.ComputePipeline)
 		var err error
 		if m[gguf.TypeQ8_0], err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_BatchV2Shader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
@@ -1097,6 +1120,27 @@ func (e *Engine) allocScratch() error {
 	if e.scLogits, e.hLogits, err = allocHostReadF32(T * e.Cfg.VocabSize); err != nil {
 		return err
 	}
+	if e.scLogitsDev, err = allocDevOnly(uint64(T * e.Cfg.VocabSize * 4)); err != nil {
+		return err
+	}
+	if e.scArgmaxPart, err = allocDevOnly(uint64(T * 64 * 16)); err != nil {
+		return err
+	}
+	topBuf, err := e.vkCtx.CreateBuffer(uint64(T*16), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	if err != nil {
+		topBuf, err = e.vkCtx.CreateBuffer(uint64(T*16), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		if err != nil {
+			return err
+		}
+	}
+	topPtr, err := e.vkCtx.MapBuffer(topBuf)
+	if err != nil {
+		e.vkCtx.DestroyBuffer(topBuf)
+		return err
+	}
+	e.scratchAll = append(e.scratchAll, topBuf)
+	e.scTop1Out = topBuf
+	e.hTop1Out = unsafe.Slice((*uint32)(topPtr), T*4)
 	if e.scESPFlag, e.hESPFlag, err = allocReBARWriteU32(4); err != nil {
 		return err
 	}
@@ -1815,8 +1859,19 @@ func (e *Engine) DestroySession(st *SessionState) {
 	}
 }
 
+// waitPendingCommit waits for any asynchronous CommitBatch GPU work to complete before touching recurrent state.
+func (e *Engine) waitPendingCommit() error {
+	if e.pendingCommitSig == 0 {
+		return nil
+	}
+	sig := e.pendingCommitSig
+	e.pendingCommitSig = 0
+	return e.vkCtx.WaitTimeline(e.semGPU, sig, math.MaxUint64)
+}
+
 // ResetSession zeroes all recurrent/conv/indexer state on GPU in ~0.18ms (reusing allocated pure DEVICE_LOCAL VRAM!).
 func (e *Engine) ResetSession(st *SessionState, espOn bool) {
+	_ = e.waitPendingCommit()
 	st.Pos = 0
 	st.Tokens = st.Tokens[:0]
 	st.ESPOn = espOn
@@ -2124,12 +2179,15 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		shadow.SetSource(e.Tokenizer.Decode(req.PromptTokens, false))
 
 		hasThinkTempSplit := req.Sampling.ThinkingTemperature >= 0 && req.Sampling.ThinkingTemperature != req.Sampling.Temperature
+		isPureGreedy := req.Sampling.Temperature <= 0 && req.Sampling.ThinkingTemperature <= 0
 		baseTok := firstTok
+		var topIDsBuf [MaxBatchT]int32
 
 		for !stoppedEarly && len(gen) < maxTok {
 			rem := maxTok - len(gen)
 			var drafts []int32
 			if !e.disableSpeculative && rem > 1 {
+				tDH := time.Now()
 				maxD := rem - 1
 				if maxD > speculative.WideSuffixMaxK {
 					maxD = speculative.WideSuffixMaxK
@@ -2150,14 +2208,35 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 						e.Metrics.SuffixHits.Add(1)
 					}
 				}
+				if e.ProfileDecode != nil {
+					e.ProfileDecode.DraftHostMS += float64(time.Since(tDH).Microseconds()) / 1000.0
+				}
 				// 3. MTP Drafter (spec=3, MTP_CUM=0.2, 58,625-vocab narrowed head)
 				if len(drafts) == 0 && e.mtp != nil {
+					if len(e.mtp.pendToks) > 0 {
+						tPop := time.Now()
+						_ = e.mtp.FlushPendingKV()
+						if e.ProfileDecode != nil {
+							e.ProfileDecode.MTPPopKVMS += float64(time.Since(tPop).Microseconds()) / 1000.0
+						}
+					}
+					tMTP := time.Now()
 					specK := MTPDefaultSpec
+					if e.mtpSpecOverride > 0 {
+						specK = e.mtpSpecOverride
+					}
 					if specK > maxD {
 						specK = maxD
 					}
-					if md, errMTP := e.mtp.Draft(baseTok, lastR, st.Pos-1, specK, MTPDefaultCum); errMTP == nil && len(md) > 0 {
+					minCum := float32(MTPDefaultCum)
+					if e.mtpCumOverride > 0 {
+						minCum = e.mtpCumOverride
+					}
+					if md, errMTP := e.mtp.Draft(baseTok, lastR, st.Pos-1, specK, minCum); errMTP == nil && len(md) > 0 {
 						drafts = md
+					}
+					if e.ProfileDecode != nil {
+						e.ProfileDecode.MTPDraftMS += float64(time.Since(tMTP).Microseconds()) / 1000.0
 					}
 				}
 			}
@@ -2168,16 +2247,32 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				copy(win[1:], drafts)
 				basePos := uint64(st.Pos)
 
-				winLogits, err := e.ForwardBatch(st, win, true, req.ESPOn, false)
-				if err != nil {
-					return nil, fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
+				var vr speculative.VerifyResult
+				if isPureGreedy {
+					if _, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, true, false, topIDsBuf[:len(win)]); err != nil {
+						return nil, fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
+					}
+					tVer := time.Now()
+					vr = speculative.VerifyWindowTopIDs(topIDsBuf[:len(win)], drafts, inThinking)
+					if e.ProfileDecode != nil {
+						e.ProfileDecode.VerifyMS += float64(time.Since(tVer).Microseconds()) / 1000.0
+					}
+				} else {
+					winLogits, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, false, true, nil)
+					if err != nil {
+						return nil, fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
+					}
+					tVer := time.Now()
+					vr = speculative.VerifyWindow(
+						winLogits, e.Cfg.VocabSize, drafts, basePos, inThinking, hasThinkTempSplit,
+						func(row []float32, inThink bool, pos uint64) int32 {
+							return Sample(row, req.Sampling, inThink, pos)
+						},
+					)
+					if e.ProfileDecode != nil {
+						e.ProfileDecode.VerifyMS += float64(time.Since(tVer).Microseconds()) / 1000.0
+					}
 				}
-				vr := speculative.VerifyWindow(
-					winLogits, e.Cfg.VocabSize, drafts, basePos, inThinking, hasThinkTempSplit,
-					func(row []float32, inThink bool, pos uint64) int32 {
-						return Sample(row, req.Sampling, inThink, pos)
-					},
-				)
 				if err := e.CommitBatch(st, vr.CommitCount); err != nil {
 					return nil, fmt.Errorf("spec commit (k=%d): %w", vr.CommitCount, err)
 				}
@@ -2208,9 +2303,9 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					}
 				}
 				if !stoppedEarly {
-					// Sync MTP KV cache with exact main-model R_48 for all accepted window tokens in ONE batched submit!
+					// Lazily queue accepted tokens for MTP KV sync (flushed only if MTP.Draft is actually invoked!)
 					if e.mtp != nil && vr.CommitCount > 1 {
-						_ = e.mtp.PopulateKVBatch(win[1:vr.CommitCount], st.LastR[:(vr.CommitCount-1)*e.Cfg.HCD], int(basePos))
+						e.mtp.EnqueueKV(win[1:vr.CommitCount], st.LastR[:(vr.CommitCount-1)*e.Cfg.HCD], int(basePos))
 					}
 					copy(lastR, st.LastR[vr.LastRIndex*e.Cfg.HCD:(vr.LastRIndex+1)*e.Cfg.HCD])
 					baseTok = vr.NextBaseTok
@@ -2219,12 +2314,22 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			} else {
 				// Standard T=1 step (fast path!)
 				suffix.Append([]int32{baseTok})
-				stepLogits, err := e.ForwardBatch(st, []int32{baseTok}, true, req.ESPOn, true)
-				if err != nil {
-					return nil, fmt.Errorf("decode step: %w", err)
+				var nextID int32
+				if isPureGreedy {
+					if _, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, true, false, topIDsBuf[:1]); err != nil {
+						return nil, fmt.Errorf("decode step: %w", err)
+					}
+					nextID = topIDsBuf[0]
+				} else {
+					stepLogits, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, false, true, nil)
+					if err != nil {
+						return nil, fmt.Errorf("decode step: %w", err)
+					}
+					nextID = Sample(stepLogits, req.Sampling, inThinking, uint64(st.Pos))
 				}
-				copy(lastR, st.LastR[:e.Cfg.HCD])
-				nextID := Sample(stepLogits, req.Sampling, inThinking, uint64(st.Pos))
+				if e.mtp != nil {
+					copy(lastR, st.LastR[:e.Cfg.HCD])
+				}
 				if isStop(nextID) {
 					finishReason = "stop"
 					break

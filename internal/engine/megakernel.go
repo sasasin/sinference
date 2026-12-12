@@ -15,10 +15,16 @@ import (
 const megaNumWGs uint32 = 192 // 192 resident WGs x 128 threads = 3 WGs/CU on R9700 (64 CUs, 100% deadlock-free!)
 
 type megaState struct {
-	pipeQSAHC    [4]*vk.ComputePipeline // T = 1..4 (compact <16 KB MegaHCRead for GDN, QSA, and output_hc!)
-	pipeQSAFFN   [4]*vk.ComputePipeline // T = 1..4 (compact <22 KB MegaFFNPrep: HC_FFN + Router + ShDot + SharedGateUpSwiGLU!)
-	pipeConvL2   *vk.ComputePipeline    // zero-global-barrier fused GDNConv + GDNL2Norm!
-	pipeGPURoute [4]*vk.ComputePipeline // T = 1..4 GPU Top-10 Router + VRAM Hit/Uniq Plan + Doorbell!
+	pipeQSAHC       [4]*vk.ComputePipeline // T = 1..4 (legacy resident MegaHCRead)
+	pipeQSAFFN      [4]*vk.ComputePipeline // T = 1..4 (legacy resident MegaFFNPrep)
+	pipeHCDownSiLU  [5]*vk.ComputePipeline // T = 1..5 full-grid 320-WG (5 WGs/CU) pure-FP32 hc_down + SiLU!
+	pipeHCUpMix     [8]*vk.ComputePipeline // T = 1..8 full-grid 640-WG (10 WGs/CU) LDS hc_up + HCMixUp!
+	pipeHCUpMixHost [8]*vk.ComputePipeline // T = 1..8 full-grid 640-WG LDS hc_up + HCMixUp + scXHost!
+	pipeRouterShDot [8]*vk.ComputePipeline // T = 1..8 full-grid 128-WG LDS-tiled Router + ShDot!
+	pipeShGateUp    [5]*vk.ComputePipeline // T = 1..5 full-grid 160-WG pure-FP32 LDS-tiled SharedGate+Up+SwiGLU!
+	pipeConvL2      *vk.ComputePipeline    // zero-global-barrier fused GDNConv + GDNL2Norm!
+	pipeGPURoute    [5]*vk.ComputePipeline // T = 1..5 GPU Top-10 Router + VRAM Hit/Uniq Plan + Doorbell!
+	pipeGPURouteDyn *vk.ComputePipeline    // Dynamic T = 6..16 GPU Top-10 Router + Doorbell (WideSuffix!)
 
 	barBuf        *vk.Buffer // 64 B pure DEVICE_LOCAL zero-initialized once
 	gdnHCDescBuf  *vk.Buffer // 36 GDN layers HC_attn descriptors
@@ -36,10 +42,10 @@ type megaState struct {
 
 	qsaLayerIdx []int // layer -> 0..11 for QSA (-1 for GDN)
 
-	// Pre-recorded SIMULTANEOUS_USE full-layer command buffers for all 36 GDN layers (T=1..4, withMiss=0..1):
+	// Pre-recorded SIMULTANEOUS_USE full-layer command buffers for all 36 GDN layers (T=1..5, withMiss=0..1):
 	// Each CB runs COMPLETE Part A -> GPURouterPlan (rings Doorbell!) -> SharedDown + Indirect GateUp/Down/Reduce
 	// in ONE single vkQueueSubmit2 with ZERO dynamic recording and ZERO PartA->MoE GPU bubble!
-	preRecFullGDN [4][2][36]*vk.CommandBuffer
+	preRecFullGDN [5][2][36]*vk.CommandBuffer
 }
 
 func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) error {
@@ -65,7 +71,48 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 		return fmt.Errorf("GDNConvL2Batch: %w", err)
 	}
 	e.registerPipeline(ms.pipeConvL2, "Mega_GDNConvL2")
+	if ms.pipeGPURouteDyn, err = e.vkCtx.CreateComputePipeline(spirv.GPURouterPlanShader(0), rtrPcSz, 32); err != nil {
+		e.mega = ms
+		e.closeMegakernel()
+		return fmt.Errorf("GPURouterPlan(dyn): %w", err)
+	}
+	e.registerPipeline(ms.pipeGPURouteDyn, "Mega_GPURouter_Dyn")
+
+	hcDnPcSz := uint32(unsafe.Sizeof(spirv.DecodeHCDownSiLUPushConst{}))
+	hcUpPcSz := uint32(unsafe.Sizeof(spirv.DecodeHCUpMixPushConst{}))
+	rtrShPcSz := uint32(unsafe.Sizeof(spirv.DecodeRouterShDotPushConst{}))
+	shGuPcSz := uint32(unsafe.Sizeof(spirv.DecodeSharedGateUpPushConst{}))
 	for bt := 1; bt <= 4; bt++ {
+		if ms.pipeHCDownSiLU[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.DecodeHCDownSiLUShader(bt), hcDnPcSz, 32); err != nil {
+			e.mega = ms
+			e.closeMegakernel()
+			return fmt.Errorf("DecodeHCDownSiLU(T=%d): %w", bt, err)
+		}
+		e.registerPipeline(ms.pipeHCDownSiLU[bt-1], fmt.Sprintf("Decode_HCDownSiLU_T%d", bt))
+		if ms.pipeHCUpMix[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.DecodeHCUpMixShader(bt, false), hcUpPcSz, 32); err != nil {
+			e.mega = ms
+			e.closeMegakernel()
+			return fmt.Errorf("DecodeHCUpMix(T=%d): %w", bt, err)
+		}
+		e.registerPipeline(ms.pipeHCUpMix[bt-1], fmt.Sprintf("Decode_HCUpMix_T%d", bt))
+		if ms.pipeHCUpMixHost[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.DecodeHCUpMixShader(bt, true), hcUpPcSz, 32); err != nil {
+			e.mega = ms
+			e.closeMegakernel()
+			return fmt.Errorf("DecodeHCUpMixHost(T=%d): %w", bt, err)
+		}
+		e.registerPipeline(ms.pipeHCUpMixHost[bt-1], fmt.Sprintf("Decode_HCUpMixHost_T%d", bt))
+		if ms.pipeRouterShDot[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.DecodeRouterShDotShader(bt), rtrShPcSz, 32); err != nil {
+			e.mega = ms
+			e.closeMegakernel()
+			return fmt.Errorf("DecodeRouterShDot(T=%d): %w", bt, err)
+		}
+		e.registerPipeline(ms.pipeRouterShDot[bt-1], fmt.Sprintf("Decode_RouterShDot_T%d", bt))
+		if ms.pipeShGateUp[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.DecodeSharedGateUpSwiGLUShader(bt), shGuPcSz, 32); err != nil {
+			e.mega = ms
+			e.closeMegakernel()
+			return fmt.Errorf("DecodeSharedGateUpSwiGLU(T=%d): %w", bt, err)
+		}
+		e.registerPipeline(ms.pipeShGateUp[bt-1], fmt.Sprintf("Decode_ShGateUpSwi_T%d", bt))
 		if ms.pipeQSAHC[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.MegaQSAHCShader(bt, false), pcSz, 32); err != nil {
 			e.mega = ms
 			e.closeMegakernel()
@@ -84,6 +131,46 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 			return fmt.Errorf("GPURouterPlan(T=%d): %w", bt, err)
 		}
 		e.registerPipeline(ms.pipeGPURoute[bt-1], fmt.Sprintf("Mega_GPURouter_T%d", bt))
+	}
+	for bt := 5; bt <= 8; bt++ {
+		if bt == 5 {
+			if ms.pipeHCDownSiLU[4], err = e.vkCtx.CreateComputePipeline(spirv.DecodeHCDownSiLUShader(5), hcDnPcSz, 32); err != nil {
+				e.mega = ms
+				e.closeMegakernel()
+				return fmt.Errorf("DecodeHCDownSiLU(T=5): %w", err)
+			}
+			e.registerPipeline(ms.pipeHCDownSiLU[4], "Decode_HCDownSiLU_T5")
+			if ms.pipeShGateUp[4], err = e.vkCtx.CreateComputePipeline(spirv.DecodeSharedGateUpSwiGLUShader(5), shGuPcSz, 32); err != nil {
+				e.mega = ms
+				e.closeMegakernel()
+				return fmt.Errorf("DecodeSharedGateUpSwiGLU(T=5): %w", err)
+			}
+			e.registerPipeline(ms.pipeShGateUp[4], "Decode_ShGateUpSwi_T5")
+			if ms.pipeGPURoute[4], err = e.vkCtx.CreateComputePipeline(spirv.GPURouterPlanShader(5), rtrPcSz, 32); err != nil {
+				e.mega = ms
+				e.closeMegakernel()
+				return fmt.Errorf("GPURouterPlan(T=5): %w", err)
+			}
+			e.registerPipeline(ms.pipeGPURoute[4], "Mega_GPURouter_T5")
+		}
+		if ms.pipeHCUpMix[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.DecodeHCUpMixShader(bt, false), hcUpPcSz, 32); err != nil {
+			e.mega = ms
+			e.closeMegakernel()
+			return fmt.Errorf("DecodeHCUpMix(T=%d): %w", bt, err)
+		}
+		e.registerPipeline(ms.pipeHCUpMix[bt-1], fmt.Sprintf("Decode_HCUpMix_T%d", bt))
+		if ms.pipeHCUpMixHost[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.DecodeHCUpMixShader(bt, true), hcUpPcSz, 32); err != nil {
+			e.mega = ms
+			e.closeMegakernel()
+			return fmt.Errorf("DecodeHCUpMixHost(T=%d): %w", bt, err)
+		}
+		e.registerPipeline(ms.pipeHCUpMixHost[bt-1], fmt.Sprintf("Decode_HCUpMixHost_T%d", bt))
+		if ms.pipeRouterShDot[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.DecodeRouterShDotShader(bt), rtrShPcSz, 32); err != nil {
+			e.mega = ms
+			e.closeMegakernel()
+			return fmt.Errorf("DecodeRouterShDot(T=%d): %w", bt, err)
+		}
+		e.registerPipeline(ms.pipeRouterShDot[bt-1], fmt.Sprintf("Decode_RouterShDot_T%d", bt))
 	}
 
 	zeros := make([]byte, 64)
@@ -256,11 +343,11 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 	e.mega = ms
 	e.syncAllExpertTable()
 
-	// Pre-record COMPLETE Full-Layer SIMULTANEOUS_USE command buffers for all 36 GDN layers (T=1..4, withMiss=0..1):
-	//   Part A (MegaHCRead + Parallel QKV/Gate/AB + GDNConvL2 + GDNRec + ssmOut + MegaFFNPrep)
+	// Pre-record COMPLETE Full-Layer SIMULTANEOUS_USE command buffers for all 36 GDN layers (T=1..5, withMiss=0..1):
+	//   Part A (Fused HC + Parallel QKV/Gate/AB + GDNConvL2 + GDNRec + ssmOut + Fused FFNPrep)
 	//   -> GPURouterPlan (rings CPU Doorbell!)
 	//   -> SharedDown + Indirect GateUp/Down/Reduce!
-	for bt := 1; bt <= 4; bt++ {
+	for bt := 1; bt <= 5; bt++ {
 		commit := (bt == 1)
 		for wm := 0; wm < 2; wm++ {
 			for l := 0; l < e.Cfg.BlockCount; l++ {
@@ -299,15 +386,34 @@ func (e *Engine) closeMegakernel() {
 	if ms.pipeConvL2 != nil {
 		e.vkCtx.DestroyComputePipeline(ms.pipeConvL2)
 	}
+	if ms.pipeGPURouteDyn != nil {
+		e.vkCtx.DestroyComputePipeline(ms.pipeGPURouteDyn)
+	}
+	for bt := 0; bt < 8; bt++ {
+		for _, p := range []*vk.ComputePipeline{
+			ms.pipeHCUpMix[bt], ms.pipeHCUpMixHost[bt], ms.pipeRouterShDot[bt],
+		} {
+			if p != nil {
+				e.vkCtx.DestroyComputePipeline(p)
+			}
+		}
+	}
+	for bt := 0; bt < 5; bt++ {
+		for _, p := range []*vk.ComputePipeline{
+			ms.pipeHCDownSiLU[bt], ms.pipeShGateUp[bt], ms.pipeGPURoute[bt],
+		} {
+			if p != nil {
+				e.vkCtx.DestroyComputePipeline(p)
+			}
+		}
+	}
 	for bt := 0; bt < 4; bt++ {
-		if ms.pipeQSAHC[bt] != nil {
-			e.vkCtx.DestroyComputePipeline(ms.pipeQSAHC[bt])
-		}
-		if ms.pipeQSAFFN[bt] != nil {
-			e.vkCtx.DestroyComputePipeline(ms.pipeQSAFFN[bt])
-		}
-		if ms.pipeGPURoute[bt] != nil {
-			e.vkCtx.DestroyComputePipeline(ms.pipeGPURoute[bt])
+		for _, p := range []*vk.ComputePipeline{
+			ms.pipeQSAHC[bt], ms.pipeQSAFFN[bt],
+		} {
+			if p != nil {
+				e.vkCtx.DestroyComputePipeline(p)
+			}
 		}
 	}
 	for _, b := range []*vk.Buffer{ms.barBuf, ms.gdnHCDescBuf, ms.gdnFFNDescBuf, ms.qsaHCDescBuf, ms.qsaFFNDescBuf, ms.expTableBuf, ms.moeHdrBuf, ms.routeOutBuf} {
@@ -356,32 +462,144 @@ func (e *Engine) syncAllExpertTable() {
 	e.locMu.RUnlock()
 }
 
-// cmdMegaGDNPartA records the compact L0-I$-resident GDN Part-A pipeline (27 dispatches -> 6 dispatches!):
-//   1. MegaHCRead (6 dispatches -> 1, <16 KB)
-//   2. Parallel full-grid attnQKV || attnGate || ssmAlpha || ssmBeta (256-WG peak bandwidth!)
-//   3. GDNConvL2 (2 dispatches -> 1, zero global barriers!)
-//   4. GDNRecurrenceBatch (5.8 us register-resident!)
-//   5. ssmOut (256-WG peak bandwidth!)
-//   6. MegaFFNPrep (12 dispatches -> 1, <22 KB: HC_FFN + Router + ShDot + SharedGateUpSwiGLU!)
+// cmdFusedHCRead runs full-grid zero-global-barrier HC Read for ANY T in 1..16:
+//   [opt CopyR] -> [opt CPUMiss+=PrevOut] -> HCWriteNormBatch -> (DecodeHCDownSiLU [320 WGs] || hcInj [4 WGs])
+//   -> DecodeHCUpMix [640 WGs, LDS lo, lane0-only xnBuf/Sigmoid, opt XHost write]!
+func (e *Engine) cmdFusedHCRead(cb *vk.CommandBuffer, T int, normBDA uint64, down, up, inj gpuTensor, withInj bool, hasPrev uint32, addCPUMiss, copyRHost, writeHostX bool, espLayer int) {
+	ms := e.mega
+	cfg := &e.Cfg
+	if copyRHost {
+		e.cmdCopyF32(cb, e.scRHost.BDA, e.scR.BDA, T*cfg.HCD)
+		e.vkCtx.CmdBarrierCompute(cb)
+	}
+	if addCPUMiss {
+		pcAdd := spirv.ElemPushConst{AAddr: e.scCPUMiss.BDA, BAddr: e.scPrevOut.BDA, Count: uint32(T * cfg.D), Scale: 1.0}
+		e.vkCtx.CmdBindDispatch(cb, e.pipeVecAdd, unsafe.Pointer(&pcAdd), uint32(unsafe.Sizeof(pcAdd)), uint32((T*cfg.D+127)/128), 1, 1)
+		e.vkCtx.CmdBarrierCompute(cb)
+	}
+	var espAddr uint64
+	var espSc float32
+	if e.espLoaded && espLayer >= 0 && espLayer < cfg.BlockCount && e.espDirs[espLayer] != 0 {
+		espAddr = e.espDirs[espLayer]
+		espSc = e.espScales[espLayer]
+	}
+	pcHC := spirv.HCWriteNormBatchPushConst{
+		RAddr: e.scR.BDA, XNAddr: e.scXN.BDA, NormWAddr: normBDA,
+		PrevOutAddr: e.scPrevOut.BDA, PrevInjAddr: e.scPrevInj.BDA,
+		ESPDirAddr: espAddr, ESPFlagAddr: e.scESPFlag.BDA,
+		D: uint32(cfg.D), HasPrev: hasPrev, DoNorm: 1, ESPScale: espSc,
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcHC), uint32(unsafe.Sizeof(pcHC)), 4, uint32(T), 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	// Parallel: DecodeHCDownSiLU (pure FP32, 320 WGs = 5 WGs/CU) || hcInject (4 WGs)
+	for t0 := 0; t0 < T; t0 += 5 {
+		bt := T - t0
+		if bt > 5 {
+			bt = 5
+		}
+		pcDn := spirv.DecodeHCDownSiLUPushConst{
+			WAddr: down.bda,
+			XAddr: e.scXN.BDA + uint64(t0)*uint64(cfg.HCD)*4,
+			YAddr: e.scLo.BDA + uint64(t0)*uint64(cfg.HCLR)*4,
+			Rows:  uint32(cfg.HCLR),
+			Cols:  uint32(cfg.HCD),
+		}
+		e.vkCtx.CmdBindDispatch(cb, ms.pipeHCDownSiLU[bt-1], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.HCLR), 1, 1)
+	}
+	if withInj {
+		e.cmdMatVecBatch(cb, inj, e.scXN.BDA, e.scPrevInj.BDA, T, 1.0, 0)
+	}
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	// Full-grid 640-WG (10 WGs/CU) LDS-staged hcUp + HCMixUp (+ optional scXHost): 1-pass for T=1..8, 2-pass for T=9..16!
+	for t0 := 0; t0 < T; t0 += 8 {
+		bt := T - t0
+		if bt > 8 {
+			bt = 8
+		}
+		pcUp := spirv.DecodeHCUpMixPushConst{
+			WUpAddr:   up.bda,
+			LoAddr:    e.scLo.BDA + uint64(t0)*uint64(cfg.HCLR)*4,
+			XNAddr:    e.scXN.BDA + uint64(t0)*uint64(cfg.HCD)*4,
+			XAddr:     e.scX.BDA + uint64(t0)*uint64(cfg.D)*4,
+			XHostAddr: e.scXHost.BDA + uint64(t0)*uint64(cfg.D)*4,
+		}
+		pipe := ms.pipeHCUpMix[bt-1]
+		if writeHostX {
+			pipe = ms.pipeHCUpMixHost[bt-1]
+		}
+		e.vkCtx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pcUp), uint32(unsafe.Sizeof(pcUp)), uint32(cfg.D/4), 1, 1)
+	}
+	e.vkCtx.CmdBarrierCompute(cb)
+}
+
+// cmdFusedFFNPrep runs HC_FFN Read (with XHost write) + concurrent LDS-tiled Router+ShDot (128 WGs) || SharedGateUpSwiGLU (160 WGs)!
+func (e *Engine) cmdFusedFFNPrep(cb *vk.CommandBuffer, l int, T int) {
+	ms := e.mega
+	cfg := &e.Cfg
+	gl := &e.layers[l]
+	e.cmdFusedHCRead(cb, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, 1, false, false, true, -1)
+
+	// Concurrent: 1..2-pass LDS-tiled Router+ShDot (T=1..8 in 1 pass!) || pure-FP32 LDS-tiled SharedGateUpSwiGLU!
+	for t0 := 0; t0 < T; t0 += 8 {
+		bt := T - t0
+		if bt > 8 {
+			bt = 8
+		}
+		xOff := e.scX.BDA + uint64(t0)*uint64(cfg.D)*4
+		pcRtr := spirv.DecodeRouterShDotPushConst{
+			XAddr:         xOff,
+			WRouterAddr:   gl.ffnGateInp.bda,
+			RouterOutAddr: e.scRouter.BDA + uint64(t0)*uint64(cfg.ExpertCount)*4,
+			WShDotAddr:    gl.ffnGateInpShexpGPU.bda,
+			ShDotOutAddr:  e.scShGateDot.BDA + uint64(t0)*4,
+		}
+		e.vkCtx.CmdBindDispatch(cb, ms.pipeRouterShDot[bt-1], unsafe.Pointer(&pcRtr), uint32(unsafe.Sizeof(pcRtr)), uint32(cfg.ExpertCount/4), 1, 1)
+	}
+	for t0 := 0; t0 < T; t0 += 5 {
+		bt := T - t0
+		if bt > 5 {
+			bt = 5
+		}
+		xOff := e.scX.BDA + uint64(t0)*uint64(cfg.D)*4
+		pcSh := spirv.DecodeSharedGateUpPushConst{
+			XAddr:        xOff,
+			WShGateAddr:  gl.ffnGateShexp.bda,
+			WShUpAddr:    gl.ffnUpShexp.bda,
+			ShHidOutAddr: e.scShHid.BDA + uint64(t0)*uint64(cfg.SharedFFNDim)*4,
+		}
+		e.vkCtx.CmdBindDispatch(cb, ms.pipeShGateUp[bt-1], unsafe.Pointer(&pcSh), uint32(unsafe.Sizeof(pcSh)), uint32(cfg.SharedFFNDim/4), 1, 1)
+	}
+}
+
+// cmdMegaGDNPartA records the full-grid zero-global-barrier GDN Part-A pipeline for ANY T in 1..16:
+//   1. Fused HC_attn Read (HCWriteNorm + 320-WG HCDownSiLU||Inj + 640-WG LDS HCUpMix)
+//   2. Parallel full-grid attnQKV || attnGate || ssmAlpha || ssmBeta (Q8_V2/CoopV3 + Q6K/CoopV2!)
+//   3. GDNConvL2 (zero global barriers!)
+//   4. GDNRecurrenceBatch
+//   5. ssmOut
+//   6. Fused FFNPrep (HC_FFN Read + concurrent 128-WG RouterShDot || 160-WG SharedGateUpSwiGLU!)
 func (e *Engine) cmdMegaGDNPartA(cb *vk.CommandBuffer, st *SessionState, l int, T int, commit bool, addCPUMiss bool) {
 	ms := e.mega
 	cfg := &e.Cfg
 	gl := &e.layers[l]
 	gIdx := e.gdnLayerIdx[l]
 
-	var extra uint32
-	if addCPUMiss && l != 0 && l != cfg.PLELayer {
-		extra = spirv.MegaFlagAddCPUMiss
+	hasPrev := uint32(1)
+	copyR := false
+	espLayer := l - 1
+	if l == 0 {
+		hasPrev = 0
+		copyR = true
+		addCPUMiss = false
+		espLayer = -1
+	} else if l == cfg.PLELayer {
+		hasPrev = 0
+		addCPUMiss = false
+		espLayer = -1
 	}
-	descStride := uint64(unsafe.Sizeof(spirv.MegaQSAHCDesc{}))
-	pcHC := spirv.MegaLayerPushConst{
-		DescAddr: ms.gdnHCDescBuf.BDA + uint64(gIdx)*descStride,
-		BarAddr:  ms.barBuf.BDA,
-		NumWGs:   megaNumWGs,
-		Flags:    extra,
-	}
-	e.vkCtx.CmdBindDispatch(cb, ms.pipeQSAHC[T-1], unsafe.Pointer(&pcHC), uint32(unsafe.Sizeof(pcHC)), megaNumWGs, 1, 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	e.cmdFusedHCRead(cb, T, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject, true, hasPrev, addCPUMiss, copyR, false, espLayer)
 
 	qkvDst := e.scQKVIn.BDA
 	updHist := uint32(1)
@@ -422,13 +640,7 @@ func (e *Engine) cmdMegaGDNPartA(cb *vk.CommandBuffer, st *SessionState, l int, 
 	e.cmdMatVecBatch(cb, gl.ssmOut, e.scGDNOut.BDA, e.scPrevOut.BDA, T, 1.0, 0)
 	e.vkCtx.CmdBarrierCompute(cb)
 
-	pcFFN := spirv.MegaLayerPushConst{
-		DescAddr: ms.gdnFFNDescBuf.BDA + uint64(gIdx)*descStride,
-		BarAddr:  ms.barBuf.BDA,
-		NumWGs:   megaNumWGs,
-		Flags:    0,
-	}
-	e.vkCtx.CmdBindDispatch(cb, ms.pipeQSAFFN[T-1], unsafe.Pointer(&pcFFN), uint32(unsafe.Sizeof(pcFFN)), megaNumWGs, 1, 1)
+	e.cmdFusedFFNPrep(cb, l, T)
 }
 
 // cmdGPURouterAndIndirectMoE records GPURouterPlan (fires CPU Doorbell!) + SharedDown + Indirect GateUp/Down/Reduce
@@ -456,7 +668,11 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 		RouteOutAddr:  ms.routeOutBuf.BDA,
 		BatchT:        uint32(T),
 	}
-	e.vkCtx.CmdBindDispatch(cb, ms.pipeGPURoute[T-1], unsafe.Pointer(&pcRtr), uint32(unsafe.Sizeof(pcRtr)), 1, 1, 1)
+	rtrPipe := ms.pipeGPURouteDyn
+	if T <= 5 {
+		rtrPipe = ms.pipeGPURoute[T-1]
+	}
+	e.vkCtx.CmdBindDispatch(cb, rtrPipe, unsafe.Pointer(&pcRtr), uint32(unsafe.Sizeof(pcRtr)), 1, 1, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
 
 	// Shared Expert Down + Indirect VRAM Routed Experts (reading live TotalHits/NumUnique from ms.moeHdrBuf!)
@@ -511,8 +727,8 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 }
 
 // waitDoorbellAndRunCPUMisses spins on the HOST_COHERENT GPU->CPU Doorbell (~1 us wakeup!), records adaptive accesses,
-// and executes any CPU miss experts 100% OVERLAPPED with the GPU's Indirect MoE execution!
-func (e *Engine) waitDoorbellAndRunCPUMisses(l int, T int, cpuMissOut []float32, prof *DecodeProfile) (hasMiss bool) {
+// and executes any CPU miss experts 100% OVERLAPPED with the GPU's Indirect MoE execution, writing directly into WC ReBAR e.hCPUMiss!
+func (e *Engine) waitDoorbellAndRunCPUMisses(l int, T int, prof *DecodeProfile) (hasMiss bool) {
 	ms := e.mega
 	ms.doorbellSeq++
 	wantSeq := ms.doorbellSeq
@@ -564,8 +780,7 @@ func (e *Engine) waitDoorbellAndRunCPUMisses(l int, T int, cpuMissOut []float32,
 	}
 	e.locMu.RUnlock()
 
-	e.cpuPool.RunExpertsBatch(misses, e.hX[:T*e.Cfg.D], cpuMissOut, T, e.Cfg.D, e.Cfg.ExpertFFNDim)
-	copy(e.hCPUMiss[:T*e.Cfg.D], cpuMissOut)
+	e.cpuPool.RunExpertsBatch(misses, e.hX[:T*e.Cfg.D], e.hCPUMiss[:T*e.Cfg.D], T, e.Cfg.D, e.Cfg.ExpertFFNDim)
 	if prof != nil {
 		prof.CPUMissMS += float64(time.Since(tCPU).Microseconds()) / 1000.0
 	}
@@ -576,28 +791,17 @@ func (e *Engine) waitDoorbellAndRunCPUMisses(l int, T int, cpuMissOut []float32,
 }
 
 func (e *Engine) cmdMegaQSAHC(cb *vk.CommandBuffer, slot int, T int, addCPUMiss bool) {
-	ms := e.mega
-	var extra uint32
-	if addCPUMiss {
-		extra = spirv.MegaFlagAddCPUMiss
+	if slot == 12 {
+		e.cmdFusedHCRead(cb, T, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, 1, addCPUMiss, false, false, e.Cfg.BlockCount-1)
+		return
 	}
-	pc := spirv.MegaLayerPushConst{
-		DescAddr: ms.qsaHCDescBuf.BDA + uint64(slot)*uint64(unsafe.Sizeof(spirv.MegaQSAHCDesc{})),
-		BarAddr:  ms.barBuf.BDA,
-		NumWGs:   megaNumWGs,
-		Flags:    extra,
-	}
-	e.vkCtx.CmdBindDispatch(cb, ms.pipeQSAHC[T-1], unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), megaNumWGs, 1, 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	// QSA layer index: l = (slot+1)*4 - 1
+	l := (slot+1)*e.Cfg.FullAttnIntv - 1
+	gl := &e.layers[l]
+	e.cmdFusedHCRead(cb, T, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject, true, 1, addCPUMiss, false, false, l-1)
 }
 
 func (e *Engine) cmdMegaQSAFFNPrep(cb *vk.CommandBuffer, qIdx int, T int) {
-	ms := e.mega
-	pc := spirv.MegaLayerPushConst{
-		DescAddr: ms.qsaFFNDescBuf.BDA + uint64(qIdx)*uint64(unsafe.Sizeof(spirv.MegaQSAHCDesc{})),
-		BarAddr:  ms.barBuf.BDA,
-		NumWGs:   megaNumWGs,
-		Flags:    0,
-	}
-	e.vkCtx.CmdBindDispatch(cb, ms.pipeQSAFFN[T-1], unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), megaNumWGs, 1, 1)
+	l := (qIdx+1)*e.Cfg.FullAttnIntv - 1
+	e.cmdFusedFFNPrep(cb, l, T)
 }

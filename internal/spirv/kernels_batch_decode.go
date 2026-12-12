@@ -1248,42 +1248,61 @@ func GDNRecurrenceBatchShader() []uint32 {
 	return kb.EndMain()
 }
 
-// GDNStateCommitShader replays exact acceptedK rank-1 updates from LogAddr onto StateAddr!
-// Grid = (48, 1, 1), local_size_x = 128. Bit-identical to running only the acceptedK tokens!
+// GDNStateCommitShader replays exact acceptedK (1..16) rank-1 updates from LogAddr onto StateAddr!
+// V2: Grid = (48, 4, 1), local_size_x = 128 (4 WGs/head x 32 ki rows/WG = 192 WGs saturating all 64 CUs!).
+// Loads all acceptedK (g, k[wgY*32..+31], delta[0..127]) ONCE into 10.3 KB LDS, then reads & writes each
+// global State[vh, ki, vi] element ONLY ONCE (12x less VRAM traffic for WideSuffix acceptedK=12!).
 func GDNStateCommitShader() []uint32 {
 	const localX = 128
 	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
 	pcOffs := []uint32{0, 8, 16, 20}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, false)
-	smemK, ptrSK := kb.DeclareWorkgroupF32(128)
+	smemK, ptrSK := kb.DeclareWorkgroupF32(16 * 32)  // 2,048 B
+	smemD, ptrSD := kb.DeclareWorkgroupF32(16 * 128) // 8,192 B
+	smemG, ptrSG := kb.DeclareWorkgroupF32(16)       // 64 B (Total = 10,304 B LDS!)
 	kb.BeginMain(localX)
 
 	vh := kb.WGIdX()
+	strip := kb.WGIdY() // 0..3 -> kiBase = strip * 32
 	vi := kb.LocalIdx()
 	stateBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
 	logBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
 	acceptedK := kb.LoadPC(2, kb.TU32)
 
 	c48 := kb.M.ConstantU32(kb.TU32, 48)
-	c128 := kb.M.ConstantU32(kb.TU32, 128)
 	c129 := kb.M.ConstantU32(kb.TU32, 129)
 	c257 := kb.M.ConstantU32(kb.TU32, 257)
 	c16384 := kb.M.ConstantU32(kb.TU32, 16384)
 	sBase := kb.IMul(vh, c16384)
+	kiBase := kb.Shl(strip, kb.C5) // strip * 32
 
-	kb.ForU32(kb.C0, acceptedK, kb.C1, func(t uint32) {
+	// 1. Load all acceptedK rank-1 update vectors into LDS ONCE!
+	kb.ForU32DontUnroll(kb.C0, acceptedK, kb.C1, func(t uint32) {
 		logBase := kb.IMul(kb.IAdd(kb.IMul(t, c48), vh), c257)
-		gt := kb.LoadF32(logBuf, logBase)
-		kb.StoreSharedF32(smemK, ptrSK, vi, kb.LoadF32(logBuf, kb.IAdd(logBase, kb.IAdd(kb.C1, vi))))
-		delta := kb.LoadF32(logBuf, kb.IAdd(logBase, kb.IAdd(c129, vi)))
-		kb.WorkgroupBarrier()
-		kb.ForU32(kb.C0, c128, kb.C1, func(ki uint32) {
-			sIdx := kb.IAdd(sBase, kb.IAdd(kb.Shl(ki, kb.C7), vi))
-			sv := kb.LoadF32(stateBuf, sIdx)
-			nv := kb.FMA(kb.LoadSharedF32(smemK, ptrSK, ki), delta, kb.FMul(gt, sv))
-			kb.StoreF32(stateBuf, sIdx, nv)
+		kb.If(kb.IEq(vi, kb.C0), func() {
+			kb.StoreSharedF32(smemG, ptrSG, t, kb.LoadF32(logBuf, logBase))
 		})
-		kb.WorkgroupBarrier()
+		kb.If(kb.ULt(vi, kb.C32), func() {
+			kVal := kb.LoadF32(logBuf, kb.IAdd(logBase, kb.IAdd(kb.C1, kb.IAdd(kiBase, vi))))
+			kb.StoreSharedF32(smemK, ptrSK, kb.IAdd(kb.Shl(t, kb.C5), vi), kVal)
+		})
+		dVal := kb.LoadF32(logBuf, kb.IAdd(logBase, kb.IAdd(c129, vi)))
+		kb.StoreSharedF32(smemD, ptrSD, kb.IAdd(kb.Shl(t, kb.C7), vi), dVal)
+	})
+	kb.WorkgroupBarrier()
+
+	// 2. Stream each of our 32 state rows ONCE: load sv -> apply all acceptedK updates in register -> store sv!
+	kb.ForU32DontUnroll(kb.C0, kb.C32, kb.C1, func(r uint32) {
+		ki := kb.IAdd(kiBase, r)
+		sIdx := kb.IAdd(sBase, kb.IAdd(kb.Shl(ki, kb.C7), vi))
+		sv0 := kb.LoadF32(stateBuf, sIdx)
+		sv := kb.ForU32Accum(kb.C0, acceptedK, kb.C1, sv0, func(t, cur uint32) uint32 {
+			gt := kb.LoadSharedF32(smemG, ptrSG, t)
+			kt := kb.LoadSharedF32(smemK, ptrSK, kb.IAdd(kb.Shl(t, kb.C5), r))
+			dt := kb.LoadSharedF32(smemD, ptrSD, kb.IAdd(kb.Shl(t, kb.C7), vi))
+			return kb.FMA(kt, dt, kb.FMul(gt, cur))
+		})
+		kb.StoreF32(stateBuf, sIdx, sv)
 	})
 	return kb.EndMain()
 }
