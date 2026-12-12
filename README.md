@@ -7,13 +7,22 @@
 - [開発ロードマップ](docs/roadmap.md)
 - [Phase 0: Vulkan RADV マイクロプローブ実測結果](docs/phase0-probe-results.md)
 
-## クイックテスト（Phase 0）
+## クイックスタート
 
 ```bash
+# 全パッケージのテスト実行（R9700 GPU 実機テスト含む）
 go test -v ./...
+
+# Phase 0: Vulkan RADV マイクロプローブ
 go run ./cmd/vkprobe -probe 1
 go run ./cmd/vkprobe -probe 2b
 go run ./cmd/vkprobe -probe 3e
 go run ./cmd/vkprobe -probe 4c
 go run ./cmd/vkprobe -probe 5
+
+# Phase 1: CPU FP32/FP64 参照オラクル
+go run ./cmd/oracle -prompt "日本の首都はどこですか？一文で簡潔に答えてください。"
+
+# Phase 2: 3 階層 Vulkan 推論サーバー（OpenAI / Anthropic 互換 API）
+go run ./cmd/sinference -listen 127.0.0.1:8080 -vram-keep-mib 2048
 ```

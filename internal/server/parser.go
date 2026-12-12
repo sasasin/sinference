@@ -1,0 +1,207 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// ToolCall represents a parsed structured tool invocation.
+type ToolCall struct {
+	ID        string         `json:"id"`
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments"`
+	ArgsJSON  string         `json:"-"`
+}
+
+// ParsedOutput splits raw assistant text into reasoning, content, and structured tool calls.
+type ParsedOutput struct {
+	Reasoning string
+	Content   string
+	ToolCalls []ToolCall
+}
+
+// ParseAssistantOutput extracts <think>...</think> and <tool_call><function=...><parameter=...></tool_call>.
+func ParseAssistantOutput(raw string, startedInThink bool) ParsedOutput {
+	var out ParsedOutput
+	rest := raw
+
+	if startedInThink {
+		if idx := strings.Index(rest, "</think>"); idx >= 0 {
+			out.Reasoning = strings.TrimSpace(rest[:idx])
+			rest = strings.TrimLeft(rest[idx+len("</think>"):], "\r\n")
+		} else {
+			out.Reasoning = strings.TrimSpace(rest)
+			return out
+		}
+	} else if sIdx := strings.Index(rest, "<think>"); sIdx >= 0 {
+		before := rest[:sIdx]
+		after := rest[sIdx+len("<think>"):]
+		if eIdx := strings.Index(after, "</think>"); eIdx >= 0 {
+			out.Reasoning = strings.TrimSpace(after[:eIdx])
+			rest = strings.TrimLeft(before+after[eIdx+len("</think>"):], "\r\n")
+		}
+	}
+
+	// Extract all <tool_call>...</tool_call> blocks
+	var contentBuf strings.Builder
+	callNum := 0
+	for {
+		sIdx := strings.Index(rest, "<tool_call>")
+		if sIdx < 0 {
+			contentBuf.WriteString(rest)
+			break
+		}
+		contentBuf.WriteString(rest[:sIdx])
+		after := rest[sIdx+len("<tool_call>"):]
+		eIdx := strings.Index(after, "</tool_call>")
+		if eIdx < 0 {
+			contentBuf.WriteString(rest[sIdx:])
+			break
+		}
+		block := strings.TrimSpace(after[:eIdx])
+		rest = after[eIdx+len("</tool_call>"):]
+		if tc, ok := parseToolCallBlock(block, callNum); ok {
+			callNum++
+			out.ToolCalls = append(out.ToolCalls, tc)
+		}
+	}
+
+	out.Content = strings.TrimSpace(contentBuf.String())
+	return out
+}
+
+func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
+	// Format 1: Qwen3.8 XML: <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
+	fStart := strings.Index(block, "<function=")
+	if fStart >= 0 {
+		after := block[fStart+len("<function="):]
+		gt := strings.IndexByte(after, '>')
+		if gt < 0 {
+			return ToolCall{}, false
+		}
+		name := strings.TrimSpace(after[:gt])
+		body := after[gt+1:]
+		if fEnd := strings.Index(body, "</function>"); fEnd >= 0 {
+			body = body[:fEnd]
+		}
+		args := make(map[string]any)
+		for {
+			pStart := strings.Index(body, "<parameter=")
+			if pStart < 0 {
+				break
+			}
+			pa := body[pStart+len("<parameter="):]
+			pgt := strings.IndexByte(pa, '>')
+			if pgt < 0 {
+				break
+			}
+			pName := strings.TrimSpace(pa[:pgt])
+			pRest := pa[pgt+1:]
+			pEnd := strings.Index(pRest, "</parameter>")
+			if pEnd < 0 {
+				break
+			}
+			pValRaw := strings.Trim(pRest[:pEnd], "\r\n")
+			// Try parsing JSON primitive/object/array; fall back to raw string
+			var parsed any
+			if err := json.Unmarshal([]byte(pValRaw), &parsed); err == nil {
+				args[pName] = parsed
+			} else {
+				args[pName] = pValRaw
+			}
+			body = pRest[pEnd+len("</parameter>"):]
+		}
+		b, _ := json.Marshal(args)
+		return ToolCall{
+			ID:        fmt.Sprintf("call_%d", idx+1),
+			Name:      name,
+			Arguments: args,
+			ArgsJSON:  string(b),
+		}, true
+	}
+
+	// Format 2: JSON fallback {"name": ..., "arguments": {...}}
+	var j struct {
+		Name      string         `json:"name"`
+		Arguments map[string]any `json:"arguments"`
+	}
+	if err := json.Unmarshal([]byte(block), &j); err == nil && j.Name != "" {
+		if j.Arguments == nil {
+			j.Arguments = map[string]any{}
+		}
+		b, _ := json.Marshal(j.Arguments)
+		return ToolCall{
+			ID:        fmt.Sprintf("call_%d", idx+1),
+			Name:      j.Name,
+			Arguments: j.Arguments,
+			ArgsJSON:  string(b),
+		}, true
+	}
+	return ToolCall{}, false
+}
+
+// ChatMessage is a normalized message across OpenAI / Responses / Anthropic endpoints.
+type ChatMessage struct {
+	Role    string
+	Content string
+}
+
+// RenderChatML formats messages and optional tool definitions using Qwen3.8 ChatML syntax.
+func RenderChatML(msgs []ChatMessage, tools []any, enableThinking bool) string {
+	var sysParts []string
+	var nonSys []ChatMessage
+	for _, m := range msgs {
+		if m.Role == "system" || m.Role == "developer" {
+			if t := strings.TrimSpace(m.Content); t != "" {
+				sysParts = append(sysParts, t)
+			}
+		} else {
+			nonSys = append(nonSys, m)
+		}
+	}
+	mergedSys := strings.Join(sysParts, "\n")
+
+	var sb strings.Builder
+	if len(tools) > 0 {
+		sb.WriteString("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>")
+		for _, tool := range tools {
+			b, _ := json.Marshal(tool)
+			sb.WriteByte('\n')
+			sb.Write(b)
+		}
+		sb.WriteString("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>")
+		if mergedSys != "" {
+			sb.WriteString("\n\n")
+			sb.WriteString(mergedSys)
+		}
+		sb.WriteString("<|im_end|>\n")
+	} else if mergedSys != "" {
+		sb.WriteString("<|im_start|>system\n")
+		sb.WriteString(mergedSys)
+		sb.WriteString("<|im_end|>\n")
+	}
+
+	for _, m := range nonSys {
+		role := m.Role
+		if role == "tool" {
+			sb.WriteString("<|im_start|>user\n<tool_response>\n")
+			sb.WriteString(m.Content)
+			sb.WriteString("\n</tool_response><|im_end|>\n")
+			continue
+		}
+		sb.WriteString("<|im_start|>")
+		sb.WriteString(role)
+		sb.WriteByte('\n')
+		sb.WriteString(m.Content)
+		sb.WriteString("<|im_end|>\n")
+	}
+
+	sb.WriteString("<|im_start|>assistant\n")
+	if enableThinking {
+		sb.WriteString("<think>\n")
+	} else {
+		sb.WriteString("<think>\n\n</think>\n\n")
+	}
+	return sb.String()
+}
