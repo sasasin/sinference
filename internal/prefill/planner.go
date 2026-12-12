@@ -33,6 +33,10 @@ const (
 	// MoEScratchTok is the shared token pool across a concurrent FP16 MoE expert batch (4096 tokens -> ~85 MiB fixed!).
 	MoEScratchTok = 4096
 
+	// MoEGroupMaxJobs and MoEGroupMaxTiles bound the compact ReBAR descriptors for Grouped Fused FP8 MoE.
+	MoEGroupMaxJobs  = 1024
+	MoEGroupMaxTiles = 16384
+
 	// QSASelStride matches engine.QSASelStride (>= 2048 + 16).
 	QSASelStride = 2064
 
@@ -208,13 +212,13 @@ type Workspace struct {
 	hostBufs []*vk.Buffer
 
 	// Core activation buffers in pure DEVICE_LOCAL GDDR6 VRAM:
-	// R uses per-32-col 15-bit Q16 compression (5,440 B/row = 21,760 B/tok) for layers 1..39,
-	// and FP32 (RFull) for exact layers 0 and 40..47.
-	RQ16      *vk.Buffer // [maxT, 4, 2560] s16
-	RQ16Scale *vk.Buffer // [maxT, 4, 80] f32
-	RFull     *vk.Buffer // [maxT, 4, 2560] f32
-	X         *vk.Buffer // [maxT, 2560] f32 (mixed_h, also PLE decoded emb)
-	XFP16     *vk.Buffer // [maxT, 2560] fp16 (XCACHE 10-bit lossless FP16, reused across all K=2560 Dense + all 512 MoE!)
+	// RFull [maxT, 4, 2560] f32 is used for exact layers 0 & 40..47, and ALIASSES RQ16 + RQ16Scale
+	// (21,760 B/tok <= 40,960 B/tok) in-place during layers 1..39 -> saves 425 MiB at 20K!
+	RFull        *vk.Buffer // [maxT, 4, 2560] f32 (also hosts RQ16 + RQ16Scale for layers 1..39!)
+	RQ16BDA      uint64     // aliased to RFull.BDA
+	RQ16ScaleBDA uint64     // aliased to RFull.BDA + align64(maxT * 10240 * 2)
+	X            *vk.Buffer // [maxT, 2560] f32 (mixed_h, also PLE decoded emb)
+	XFP16        *vk.Buffer // [maxT, 2560] fp16 (XCACHE 10-bit lossless FP16, reused across K=2560 Dense)
 
 	// HC intermediates
 	Lo      *vk.Buffer // [maxT, 320] f32
@@ -225,10 +229,10 @@ type Workspace struct {
 	DmQ16      *vk.Buffer // [maxT, 2560] s16
 	DmQ16Scale *vk.Buffer // [maxT, 80] f32
 
-	// Aliased large chunk activation buffers (mutually exclusive lifetimes across HC / PLE / GDN / QSA / SharedMoE!):
-	//   Buf12K [maxT, 12288] f32: HC Up[T,10240] | HC_down XN_FP16 | PLE Key[T,10240] | GDN QKVIn -> GDNOut | QSA QFull | ShGate+ShUp+ShFP16
-	//   Buf10K [maxT, 10240] f32: HC XN[T,10240] | GDN QKVOut -> ssm_out FP16 | QSA KCur+VCur -> Sel+Widths -> attn_out FP16
-	//   Buf6K  [maxT, 6144]  f32: GDN Z[T,6144]  | QSA QSAOut[T,6144]
+	// Aliased large chunk activation buffers (mutually exclusive lifetimes across HC / PLE / GDN / QSA / Fused MoE!):
+	//   Buf12K [maxT, 12288] f32: HC Up | PLE Key | GDN QKVIn/Out | QSA QFull | ShGate/Up | MoEOutF32 (up to 4*maxT rows!)
+	//   Buf10K [maxT, 10240] f32: HC XN | GDN QKVOut | QSA KCur/VCur/Sel | MoEHiddenF32 (up to 4*maxT rows!)
+	//   Buf6K  [maxT, 6144]  f32: GDN Z | QSA QSAOut | MoE XFP8 + XFP8Scale + MoEHiddenFP8 + MoEHiddenScale!
 	Buf12K *vk.Buffer
 	Buf10K *vk.Buffer
 	Buf6K  *vk.Buffer
@@ -236,16 +240,14 @@ type Workspace struct {
 	Beta   *vk.Buffer // [maxT, 48] f32
 	ShDot  *vk.Buffer // [maxT] f32
 
-	// Fixed-size shared Dense FP16 & 8-Expert Concurrent 10-bit FP16 MoE scratch (~220 MiB total, independent of maxT!)
-	WFP16         *vk.Buffer // 12288 * 2560 * 2 B (60 MiB; holds largest dense matrix attn_q in 10-bit FP16)
-	WExpGateFP16  *vk.Buffer // MoEParSlots * 640 * 2560 * 2 B (25 MiB)
-	WExpUpFP16    *vk.Buffer // MoEParSlots * 640 * 2560 * 2 B (25 MiB)
-	WExpDownFP16  *vk.Buffer // MoEParSlots * 2560 * 640 * 2 B (25 MiB)
-	MoEGatherFP16 *vk.Buffer // MoEScratchTok * 2560 * 2 B (20 MiB)
-	MoEGateF32    *vk.Buffer // MoEScratchTok * 640 * 4 B (10 MiB)
-	MoEUpF32      *vk.Buffer // MoEScratchTok * 640 * 4 B (10 MiB)
-	MoESwiGLUFP16 *vk.Buffer // MoEScratchTok * 640 * 2 B (5 MiB)
-	MoEOutF32     *vk.Buffer // MoEScratchTok * 2560 * 4 B (40 MiB)
+	// Fixed-size shared Dense FP16 scratch (60 MiB; all MoE weight/activation scratch eliminated via on-the-fly Fused FP8 + aliasing!)
+	WFP16 *vk.Buffer // 12288 * 2560 * 2 B (60 MiB; holds largest dense matrix attn_q in 10-bit FP16)
+
+	// Compact ReBAR descriptors for Grouped Fused FP8 MoE (~180 KB total)
+	MoEJobsBuf    *vk.Buffer
+	HMoEJobsBytes []byte
+	MoETilesBuf   *vk.Buffer
+	HMoETilesU32  []uint32
 
 	// Host-accessible staging buffers (HOST_CACHED SysRAM for CPU read/write, ReBAR write-only for bucket/reduce indices)
 	HostR         *vk.Buffer // [maxT, 10240] f32 (also hosts compact PLE raw+mapIdx during Layer 1!)
@@ -285,19 +287,17 @@ func EstimateWorkspaceBytes(maxT int) uint64 {
 	}
 	T := uint64(maxT)
 	perTok := uint64(
-		10240*2 + 320*4 + // RQ16 + scale
-			10240*4 + // RFull
+		10240*4 + // RFull (aliases RQ16 + RQ16Scale for layers 1..39!)
 			2560*4 + 2560*2 + // X + XFP16 (XCACHE)
 			320*4 + 2560*4 + 4*4 + // Lo, PrevOut, PrevInj
 			2560*2 + 80*4 + // DmQ16
-			12288*4 + 10240*4 + 6144*4 + // Buf12K, Buf10K, Buf6K (aliased!)
+			12288*4 + 10240*4 + 6144*4 + // Buf12K, Buf10K, Buf6K (aliased for HC/GDN/QSA/FusedMoE!)
 			48*4 + 48*4 + 4 + // Alpha, Beta, ShDot
 			10*4*6, // ReBAR MoEBucketIdx/Wt + MoERedTokOff/Row/Wt
 	)
 	fixed := uint64(
 		12288*2560*2 + // WFP16 (60 MiB)
-			MoEParSlots*640*2560*2*3 + // 8-slot WExpGate/Up/Down FP16 (75 MiB)
-			MoEScratchTok*(2560*2+640*4*2+640*2+2560*4), // 10-bit FP16 MoE batch scratch (85 MiB)
+			MoEGroupMaxJobs*48 + MoEGroupMaxTiles*8, // Grouped Fused MoE descriptors (~180 KB)
 	)
 	return T*perTok + fixed
 }
@@ -365,9 +365,9 @@ func NewWorkspace(vkCtx *vk.Context, maxT int) (*Workspace, error) {
 
 	var err error
 	T := uint64(maxT)
-	if w.RQ16, err = allocDev(T * 10240 * 2); err != nil { w.Close(); return nil, err }
-	if w.RQ16Scale, err = allocDev(T * 320 * 4); err != nil { w.Close(); return nil, err }
 	if w.RFull, err = allocDev(T * 10240 * 4); err != nil { w.Close(); return nil, err }
+	w.RQ16BDA = w.RFull.BDA
+	w.RQ16ScaleBDA = w.RFull.BDA + align64(T*10240*2)
 	if w.X, err = allocDev(T * 2560 * 4); err != nil { w.Close(); return nil, err }
 	if w.XFP16, err = allocDev(T * 2560 * 2); err != nil { w.Close(); return nil, err }
 	if w.Lo, err = allocDev(T * 320 * 4); err != nil { w.Close(); return nil, err }
@@ -382,16 +382,13 @@ func NewWorkspace(vkCtx *vk.Context, maxT int) (*Workspace, error) {
 	if w.Beta, err = allocDev(T * 48 * 4); err != nil { w.Close(); return nil, err }
 	if w.ShDot, err = allocDev(T * 4); err != nil { w.Close(); return nil, err }
 
-	// Fixed-size Dense FP16 + 8-Expert Concurrent 10-bit FP16 MoE scratch
+	// Fixed-size Dense FP16 scratch (60 MiB) + compact Grouped Fused FP8 MoE ReBAR descriptors (~180 KB)
 	if w.WFP16, err = allocDev(12288 * 2560 * 2); err != nil { w.Close(); return nil, err }
-	if w.WExpGateFP16, err = allocDev(MoEParSlots * 640 * 2560 * 2); err != nil { w.Close(); return nil, err }
-	if w.WExpUpFP16, err = allocDev(MoEParSlots * 640 * 2560 * 2); err != nil { w.Close(); return nil, err }
-	if w.WExpDownFP16, err = allocDev(MoEParSlots * 2560 * 640 * 2); err != nil { w.Close(); return nil, err }
-	if w.MoEGatherFP16, err = allocDev(MoEScratchTok * 2560 * 2); err != nil { w.Close(); return nil, err }
-	if w.MoEGateF32, err = allocDev(MoEScratchTok * 640 * 4); err != nil { w.Close(); return nil, err }
-	if w.MoEUpF32, err = allocDev(MoEScratchTok * 640 * 4); err != nil { w.Close(); return nil, err }
-	if w.MoESwiGLUFP16, err = allocDev(MoEScratchTok * 640 * 2); err != nil { w.Close(); return nil, err }
-	if w.MoEOutF32, err = allocDev(MoEScratchTok * 2560 * 4); err != nil { w.Close(); return nil, err }
+	var pJobs, pTiles unsafe.Pointer
+	if w.MoEJobsBuf, pJobs, err = allocReBAR(MoEGroupMaxJobs * 48); err != nil { w.Close(); return nil, err }
+	w.HMoEJobsBytes = unsafe.Slice((*byte)(pJobs), MoEGroupMaxJobs*48)
+	if w.MoETilesBuf, pTiles, err = allocReBAR(MoEGroupMaxTiles * 8); err != nil { w.Close(); return nil, err }
+	w.HMoETilesU32 = unsafe.Slice((*uint32)(pTiles), MoEGroupMaxTiles*2)
 
 	// Host-cached staging buffers (SysRAM)
 	var pR unsafe.Pointer

@@ -13,6 +13,7 @@ const (
 	OpUConvert              uint16 = 113
 	OpSConvert              uint16 = 114
 	OpBitcast               uint16 = 124
+	OpSNegate               uint16 = 126
 	OpFNegate               uint16 = 127
 	OpISub                  uint16 = 130
 	OpFSub                  uint16 = 131
@@ -47,7 +48,8 @@ const (
 	OpGroupNonUniformFMax       uint16 = 358
 
 	CapGroupNonUniform           uint32 = 61
-	CapGroupNonUniformArithmetic uint32 = 64
+	CapGroupNonUniformArithmetic uint32 = 63
+	CapGroupNonUniformBallot     uint32 = 64
 	CapGroupNonUniformShuffle    uint32 = 65
 
 	StorageWorkgroup uint32 = 4
@@ -75,11 +77,11 @@ const (
 	GLSLUnpackHalf2x16 uint32 = 62
 )
 
-// AddExtInstImport adds an OpExtInstImport in the module header (stored in exts after OpExtension).
+// ExtInstImport adds an OpExtInstImport in the module header (emitted strictly after all OpExtension).
 func (m *Module) ExtInstImport(name string) uint32 {
 	id := m.NewID()
 	w := append([]uint32{id}, encodeString(name)...)
-	emit(&m.exts, OpExtInstImport, w...)
+	emit(&m.extImports, OpExtInstImport, w...)
 	return id
 }
 
@@ -317,12 +319,26 @@ func (kb *KernelBuilder) WGIdY() uint32 {
 	return r
 }
 
+func (kb *KernelBuilder) WGIdZ() uint32 {
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TVec3U32, v, kb.VWGID)
+	r := kb.M.NewID()
+	kb.M.Op(OpCompositeExtract, kb.TU32, r, v, 2)
+	return r
+}
+
 func (kb *KernelBuilder) LoadVec4F32(bufV4, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrVec4F32, p, bufV4, kb.C0, idx)
 	v := kb.M.NewID()
 	kb.M.Op(OpLoad, kb.TVec4F32, v, p, MemAccessAligned, 16)
 	return v
+}
+
+func (kb *KernelBuilder) StoreVec4F32(bufV4, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec4F32, p, bufV4, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned, 16)
 }
 
 func (kb *KernelBuilder) LoadVec4U32(bufV4, idx uint32) uint32 {
@@ -429,6 +445,14 @@ func (kb *KernelBuilder) LoadU8AsU32(bufU8, idx uint32) uint32 {
 	return v32
 }
 
+func (kb *KernelBuilder) LoadS8(bufS8, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrS8, p, bufS8, kb.C0, idx)
+	v8 := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TS8, v8, p, MemAccessAligned, 1)
+	return v8
+}
+
 func (kb *KernelBuilder) LoadS8AsF32(bufS8, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrS8, p, bufS8, kb.C0, idx)
@@ -518,6 +542,18 @@ func (kb *KernelBuilder) F32ToU32Bits(a uint32) uint32 {
 func (kb *KernelBuilder) U32BitsToF32(a uint32) uint32 {
 	r := kb.M.NewID()
 	kb.M.Op(OpBitcast, kb.TF32, r, a)
+	return r
+}
+
+func (kb *KernelBuilder) BitcastU32(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpBitcast, kb.TU32, r, a)
+	return r
+}
+
+func (kb *KernelBuilder) BitcastS32(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpBitcast, kb.TS32, r, a)
 	return r
 }
 
