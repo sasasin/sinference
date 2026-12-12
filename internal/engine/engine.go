@@ -12,6 +12,7 @@ import (
 	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/iouring"
 	"github.com/sasasin/sinference/internal/oracle"
+	"github.com/sasasin/sinference/internal/prefill"
 	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/speculative"
 	"github.com/sasasin/sinference/internal/spirv"
@@ -229,11 +230,13 @@ type Engine struct {
 	pipeCopyVec4     *vk.ComputePipeline
 	pipeMTPFuseR     *vk.ComputePipeline
 
-	// Phase 4 adaptive VRAM cache + speculative drafter
+	// Phase 4 adaptive VRAM cache + speculative drafter + Phase 5 CoopMatrix Prefill state
 	adapt              *AdaptiveCache
 	mtp                *MTPDrafter
+	pf                 *prefillState
 	disableSpeculative bool
 	ProfileDecode      *DecodeProfile
+	ProfilePrefill     *PrefillProfile
 	shard2ExpRaw       []struct {
 		gRaw, uRaw, dRaw []byte
 		gSz, uSz, dSz    uint64
@@ -584,6 +587,7 @@ func (e *Engine) Close() {
 	}
 	e.ramSegs = nil
 	if e.vkCtx != nil {
+		e.closePrefill()
 		for _, s := range e.vramSegs {
 			e.vkCtx.DestroyBuffer(s.Buf)
 		}
@@ -1895,37 +1899,47 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	var logits []float32
 	toPrefill := req.PromptTokens[common:]
 	lastR := make([]float32, e.Cfg.HCD)
-	prevChunkR := make([]float32, e.Cfg.HCD)
-	hasPrevChunkR := false
-	for off := 0; off < len(toPrefill); {
-		end := off + MaxBatchT
-		if end > len(toPrefill) {
-			end = len(toPrefill)
-		}
-		chunk := toPrefill[off:end]
-		isLastChunk := (end == len(toPrefill))
-		chunkLogits, err := e.ForwardBatch(st, chunk, isLastChunk, req.ESPOn, true)
+	if len(toPrefill) >= prefill.MinPrefillTokens {
+		// Phase 5 Chunked CoopMatrix Prefill (INT8 Dense + FP8 MoE + Q16 + In-Register ESP + GPU QSA + GDN Scan)
+		var err error
+		logits, err = e.PrefillChunk(st, toPrefill, true, req.ESPOn)
 		if err != nil {
-			return nil, fmt.Errorf("prefill chunk [%d:%d]: %w", common+off, common+end, err)
+			return nil, fmt.Errorf("PrefillChunk(%d tokens): %w", len(toPrefill), err)
 		}
-		// Populate MTP KV cache for (prompt[p+1], R_48[p]) at MTP position p in ONE batched GPU submit!
-		if e.mtp != nil && !e.disableSpeculative {
-			if hasPrevChunkR {
-				_ = e.mtp.PopulateKV(chunk[0], prevChunkR, common+off-1)
+		copy(lastR, st.LastR[:e.Cfg.HCD])
+	} else {
+		prevChunkR := make([]float32, e.Cfg.HCD)
+		hasPrevChunkR := false
+		for off := 0; off < len(toPrefill); {
+			end := off + MaxBatchT
+			if end > len(toPrefill) {
+				end = len(toPrefill)
 			}
-			if len(chunk) > 1 {
-				_ = e.mtp.PopulateKVBatch(chunk[1:], st.LastR[:(len(chunk)-1)*e.Cfg.HCD], common+off)
+			chunk := toPrefill[off:end]
+			isLastChunk := (end == len(toPrefill))
+			chunkLogits, err := e.ForwardBatch(st, chunk, isLastChunk, req.ESPOn, true)
+			if err != nil {
+				return nil, fmt.Errorf("prefill chunk [%d:%d]: %w", common+off, common+end, err)
 			}
-			lastIdx := len(chunk) - 1
-			copy(prevChunkR, st.LastR[lastIdx*e.Cfg.HCD:(lastIdx+1)*e.Cfg.HCD])
-			hasPrevChunkR = true
+			// Populate MTP KV cache for (prompt[p+1], R_48[p]) at MTP position p in ONE batched GPU submit!
+			if e.mtp != nil && !e.disableSpeculative {
+				if hasPrevChunkR {
+					_ = e.mtp.PopulateKV(chunk[0], prevChunkR, common+off-1)
+				}
+				if len(chunk) > 1 {
+					_ = e.mtp.PopulateKVBatch(chunk[1:], st.LastR[:(len(chunk)-1)*e.Cfg.HCD], common+off)
+				}
+				lastIdx := len(chunk) - 1
+				copy(prevChunkR, st.LastR[lastIdx*e.Cfg.HCD:(lastIdx+1)*e.Cfg.HCD])
+				hasPrevChunkR = true
+			}
+			if isLastChunk {
+				lastIdx := len(chunk) - 1
+				logits = chunkLogits[lastIdx*e.Cfg.VocabSize : (lastIdx+1)*e.Cfg.VocabSize]
+				copy(lastR, st.LastR[lastIdx*e.Cfg.HCD:(lastIdx+1)*e.Cfg.HCD])
+			}
+			off = end
 		}
-		if isLastChunk {
-			lastIdx := len(chunk) - 1
-			logits = chunkLogits[lastIdx*e.Cfg.VocabSize : (lastIdx+1)*e.Cfg.VocabSize]
-			copy(lastR, st.LastR[lastIdx*e.Cfg.HCD:(lastIdx+1)*e.Cfg.HCD])
-		}
-		off = end
 	}
 	prefillMS := float64(time.Since(tPrefill).Microseconds()) / 1000.0
 	e.Metrics.TotalPromptTokens.Add(int64(len(toPrefill)))

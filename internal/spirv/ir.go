@@ -40,11 +40,14 @@ const (
 	OpBitFieldSExtract      uint16 = 202
 	OpBitFieldUExtract      uint16 = 203
 	OpControlBarrier        uint16 = 224
-	OpGroupNonUniformFAdd   uint16 = 350
-	OpGroupNonUniformFMax   uint16 = 357
+	OpAtomicIAdd            uint16 = 234
+	OpGroupNonUniformShuffleXor uint16 = 346
+	OpGroupNonUniformFAdd       uint16 = 350
+	OpGroupNonUniformFMax       uint16 = 357
 
 	CapGroupNonUniform           uint32 = 61
 	CapGroupNonUniformArithmetic uint32 = 64
+	CapGroupNonUniformShuffle    uint32 = 65
 
 	StorageWorkgroup uint32 = 4
 
@@ -144,6 +147,7 @@ func NewKernelBuilder(localX uint32, pcFieldTypes []uint32, pcOffsets []uint32, 
 	if useSubgroup {
 		m.Capability(CapGroupNonUniform)
 		m.Capability(CapGroupNonUniformArithmetic)
+		m.Capability(CapGroupNonUniformShuffle)
 	}
 	glsl := m.ExtInstImport("GLSL.std.450")
 	m.MemoryModel(AddressingPhysicalStorageBuffer64, MemoryModelVulkan)
@@ -573,6 +577,11 @@ func (kb *KernelBuilder) SubgroupFMax(v uint32) uint32 {
 	kb.M.Op(OpGroupNonUniformFMax, kb.TF32, r, kb.CScopeSub, GroupOpReduce, v)
 	return r
 }
+func (kb *KernelBuilder) SubgroupShuffleXorF32(v, mask uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpGroupNonUniformShuffleXor, kb.TF32, r, kb.CScopeSub, v, mask)
+	return r
+}
 
 func (kb *KernelBuilder) WorkgroupBarrier() {
 	kb.M.Op(OpControlBarrier, kb.CScopeWG, kb.CScopeWG, kb.CSemWG)
@@ -736,6 +745,14 @@ func (kb *KernelBuilder) LoadSharedU32(smemVar, ptrElemT, idx uint32) uint32 {
 	v := kb.M.NewID()
 	kb.M.Op(OpLoad, kb.TU32, v, p)
 	return v
+}
+
+func (kb *KernelBuilder) AtomicAddSharedU32(smemVar, ptrElemT, idx, val uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	r := kb.M.NewID()
+	kb.M.Op(OpAtomicIAdd, kb.TU32, r, p, kb.CScopeWG, kb.C0, val)
+	return r
 }
 
 // ForU32AccumN emits a structured for (i = start; i < end; i += step) loop with N F32 accumulators.
