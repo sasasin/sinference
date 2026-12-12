@@ -804,9 +804,30 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	}
 
 	// 2. Stage embeddings into ws.HostR: for IQ4_XS copy compact raw rows (25 MB vs 189 MB F32 -> 0 CPU dequant, 7.5x less PCIe!);
-	// otherwise fall back to 16-thread CPU dequantization.
+	// when multimodal image embeddings overlap this chunk, use the F32 path so visual embeddings inject directly into ws.HHostR!
 	embRB, _ := e.tokenEmbdInfo.RowBytes()
-	useGPUIQ4XSEmb := e.tokenEmbdInfo.Type == gguf.TypeIQ4_XS && cfg.D%256 == 0
+	hasChunkImages := false
+	if len(st.activeImgEmbeds) > 0 {
+		for t := 0; t < T; t++ {
+			if st.activeImgEmbeds[basePos+t] != nil {
+				hasChunkImages = true
+				break
+			}
+		}
+	}
+	useGPUIQ4XSEmb := !hasChunkImages && e.tokenEmbdInfo.Type == gguf.TypeIQ4_XS && cfg.D%256 == 0
+
+	// Populate 3D Interleaved M-RoPE coordinates in ws.Pos3D when multimodal prompt or MRoPEDelta != 0 (0 overhead for pure text!)
+	var chunkPos3DAddr uint64
+	if len(st.activePos3D) > 0 || st.MRoPEDelta != 0 {
+		for t := 0; t < T; t++ {
+			p3 := st.ropePos3D(basePos + t)
+			ws.HPos3D[t*3+0] = p3[0]
+			ws.HPos3D[t*3+1] = p3[1]
+			ws.HPos3D[t*3+2] = p3[2]
+		}
+		chunkPos3DAddr = ws.Pos3D.BDA
+	}
 	const embWorkers = 16
 	var embWG sync.WaitGroup
 	embChunk := (T + embWorkers - 1) / embWorkers
@@ -833,6 +854,12 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				return
 			}
 			for t := start; t < end; t++ {
+				if hasChunkImages {
+					if imgVec := st.activeImgEmbeds[basePos+t]; imgVec != nil {
+						copy(ws.HHostR[t*cfg.D:(t+1)*cfg.D], imgVec)
+						continue
+					}
+				}
 				embOff := uint64(tokens[t]) * embRB
 				if err := quant.DequantizeRow(e.tokenEmbdInfo.Type, e.tokenEmbdData[embOff:embOff+embRB], ws.HHostR[t*cfg.D:(t+1)*cfg.D]); err != nil {
 					embErrOnce.Do(func() { embErr = err })
@@ -1401,7 +1428,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				}
 			}
 
-			// PrefillQSANormRoPEKV: Zero-LDS, zero-barrier 8-heads/WG Q/K RMSNorm + YaRN RoPE + Paged KV write!
+			// PrefillQSANormRoPEKV: Zero-LDS, zero-barrier 8-heads/WG Q/K RMSNorm + YaRN/3D M-RoPE + Paged KV write!
 			pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
 				QFullAddr: ws.Buf12K.BDA, KInAddr: kCurBDA, VInAddr: vCurBDA,
 				QNormWAddr: gl.attnQNorm, KNormWAddr: gl.attnKNorm,
@@ -1412,6 +1439,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
 				RoPEMScale:      e.ropeMScale,
 				KVFlags:         e.kvFlags,
+				Pos3DAddr:       chunkPos3DAddr,
 			}
 			if e.kvQuant == KVQuantINT8 {
 				e.vkCtx.CmdBindDispatch(e.cbA, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
@@ -1442,6 +1470,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						BasePos: uint32(firstB * cfg.CompressRatio), FirstBlock: uint32(firstB), Count: uint32(newB),
 						Eps: float32(cfg.RMSNormEps), NegTwoLnFB: neg2LnFB,
 						RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
+						Pos3DAddr: chunkPos3DAddr,
 					}
 					e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAIdxPoolK, unsafe.Pointer(&pcPK), uint32(unsafe.Sizeof(pcPK)), uint32(newB), 1, 1)
 				}
@@ -1462,6 +1491,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						BasePos: uint32(basePos), Count: uint32(T),
 						Eps: float32(cfg.RMSNormEps), NegTwoLnFB: neg2LnFB,
 						RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
+						Pos3DAddr: chunkPos3DAddr,
 					}
 					e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAIdxNormQ, unsafe.Pointer(&pcNQ), uint32(unsafe.Sizeof(pcNQ)), 1, uint32(T), 1)
 					e.vkCtx.CmdBarrierCompute(e.cbA)
@@ -2022,7 +2052,7 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 					}
 					dst := st.idxPooled[l][b]
 					rmsNormCPU(dst, meanK[:kd], gl.idxKNorm, cfg.RMSNormEps)
-					applyPartialRoPEYaRNCPU(dst, b*cfg.CompressRatio, cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
+					applyPartialMRoPEYaRNCPU(dst, st.ropePos3D(b*cfg.CompressRatio), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
 				}
 			}(s, en)
 		}
@@ -2054,7 +2084,7 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 				for ih := 0; ih < cfg.IdxHeads; ih++ {
 					iq := ws.HHostIdxQ[qBase+ih*cfg.IdxKeyDim : qBase+(ih+1)*cfg.IdxKeyDim]
 					rmsNormCPU(iq, iq, gl.idxQNorm, cfg.RMSNormEps)
-					applyPartialRoPEYaRNCPU(iq, pos, cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
+					applyPartialMRoPEYaRNCPU(iq, st.ropePos3D(pos), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
 				}
 			}
 		}(s, en)

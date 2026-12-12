@@ -190,6 +190,22 @@ func emitCosSinHighPrec(kb *KernelBuilder, theta uint32) (uint32, uint32) {
 	return kb.Cos(r), kb.Sin(r)
 }
 
+// emitMRoPEPos resolves the 3D Interleaved M-RoPE [11, 11, 10, 0] position for (tokIdx, pairIdx in 0..31):
+//   - If pos3DAddr == 0: returns fallbackPos (1D RoPE, zero overhead).
+//   - If pos3DAddr != 0: loads pos3D[tokIdx*3 + (pairIdx % 3)] (0=T: 11 pairs, 1=H: 11 pairs, 2=W: 10 pairs).
+func emitMRoPEPos(kb *KernelBuilder, vPos, pos3DAddr, tokIdx, pairIdx, fallbackPos uint32) uint32 {
+	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
+	kb.M.Op(OpStore, vPos, fallbackPos)
+	kb.If(kb.INeU64(pos3DAddr, cU64Zero), func() {
+		p3Buf := kb.U64ToBuf(kb.PtrBufU32, pos3DAddr)
+		axis := kb.UMod(pairIdx, kb.C3)
+		kb.M.Op(OpStore, vPos, kb.LoadU32(p3Buf, kb.IAdd(kb.IMul(tokIdx, kb.C3), axis)))
+	})
+	res := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, res, vPos)
+	return res
+}
+
 // QSANormRoPEKVQuantShader applies Q/K RMSNorm + partial NEOX RoPE(64) (with optional YaRN invFreq + mscale)
 // + Paged [vPage][kvh][4][...] KV cache write with Hadamard-rotated Q4_0 for K8V4 or Q4_0 modes!
 //   - KVFlags bits 1..2: 1 = K8V4 (K=INT8, V=FWHT256+Q4_0), 2 = Q4_0 (K=FWHT256+Q4_0, V=FWHT256+Q4_0).
@@ -199,9 +215,9 @@ func QSANormRoPEKVQuantShader() []uint32 {
 	const localX = 256
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeF32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeF32, PCTypeU32, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 88, 96, 104, 108}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 88, 96, 104, 108, 112}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.BeginMain(localX)
 
@@ -211,6 +227,8 @@ func QSANormRoPEKVQuantShader() []uint32 {
 	kb.M.Op(OpVariable, tPtrFnU32, vBP, StorageFunction)
 	vVPage := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vVPage, StorageFunction)
+	vRopePos := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vRopePos, StorageFunction)
 	vFreq := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnF32, vFreq, StorageFunction)
 
@@ -240,6 +258,7 @@ func QSANormRoPEKVQuantShader() []uint32 {
 		invFreqAddr := kb.LoadPC(13, kb.TU64)
 		mscalePC := kb.LoadPC(14, kb.TF32)
 		kvFlags := kb.LoadPC(15, kb.TU32)
+		pos3DAddr := kb.LoadPC(16, kb.TU64)
 
 		cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
 		basePos := basePosPC
@@ -290,7 +309,8 @@ func QSANormRoPEKVQuantShader() []uint32 {
 		freq := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TF32, freq, vFreq)
 		mscale := kb.Select(kb.TF32, kb.FGt(mscalePC, kb.CF0), mscalePC, kb.CF1)
-		theta := kb.FMul(kb.U32ToF32(pos), freq)
+		ropePos := emitMRoPEPos(kb, vRopePos, pos3DAddr, tok, lane, pos)
+		theta := kb.FMul(kb.U32ToF32(ropePos), freq)
 		cRaw, sRaw := emitCosSinHighPrec(kb, theta)
 		cv := kb.FMul(cRaw, mscale)
 		sv := kb.FMul(sRaw, mscale)

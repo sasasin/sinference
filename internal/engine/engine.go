@@ -151,7 +151,13 @@ type SessionState struct {
 	Tokens      []int32
 	ESPOn       bool
 	ESPKey      string
+	ImageDigest string
+	MRoPEDelta  int32 // post-image 3D M-RoPE offset (ropePos = logicalPos + MRoPEDelta); 0 for pure text
 	checkpoints []*PrefixCheckpoint
+
+	// Active multimodal prefill overlays (set for duration of prefill, cleared immediately after)
+	activeImgEmbeds map[int][]float32 // logical token pos -> [2560] visual embedding
+	activePos3D     []uint32          // [promptLen * 3] (posT, posH, posW)
 
 	// Last layer (layer 47) post-MoE 4-stream residual R [MaxBatchT * 10240] for MTP drafter!
 	LastR []float32
@@ -403,6 +409,7 @@ type Engine struct {
 	scTop1Out    *vk.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
 	scESPFlag    *vk.Buffer
 	scWidths   *vk.Buffer
+	scPos3D    *vk.Buffer
 	scHitPlan    *vk.Buffer
 	scHitRange   *vk.Buffer
 	scUniqPlan   *vk.Buffer
@@ -422,6 +429,7 @@ type Engine struct {
 	hIdxKRaw   []float32
 	hSel       []uint32
 	hWidths    []uint32
+	hPos3D     []uint32
 	hRouter    []float32
 	hHitPlan   []spirv.BatchHitPlanEntry
 	hHitRange  []spirv.BatchTokenRange
@@ -1171,6 +1179,9 @@ func (e *Engine) allocScratch() error {
 		return err
 	}
 	if e.scWidths, e.hWidths, err = allocReBARWriteU32(T); err != nil {
+		return err
+	}
+	if e.scPos3D, e.hPos3D, err = allocReBARWriteU32(T * 3); err != nil {
 		return err
 	}
 	if e.scRouter, e.hRouter, err = allocHostReadF32(T * e.Cfg.ExpertCount); err != nil {
@@ -2005,6 +2016,10 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 	st.Pos = 0
 	st.Tokens = st.Tokens[:0]
 	st.ESPOn = espOn
+	st.ImageDigest = ""
+	st.MRoPEDelta = 0
+	st.activeImgEmbeds = nil
+	st.activePos3D = nil
 	if espOn {
 		st.ESPKey = e.espDigest
 	} else {
@@ -2156,9 +2171,84 @@ func applyPartialRoPECPU(vec []float32, pos, ropeDim int, freqBase float64) {
 	}
 }
 
+// TokenImagePad is the Qwen3.8-Flash-Next <|image_pad|> token ID (qwen4exp.ple.image_token_id).
+const TokenImagePad int32 = 248056
+
+// ImageSpan represents one Vision-encoded image to inject at <|image_pad|> positions in PromptTokens.
+type ImageSpan struct {
+	TokenOffset int         // index in PromptTokens of the first <|image_pad|> token for this image
+	GridW       int         // merged visual grid width  (w / 32)
+	GridH       int         // merged visual grid height (h / 32)
+	Embeds      [][]float32 // [GridH * GridW][2560] visual token embeddings
+}
+
+// BuildMRoPEPositions computes 3D Interleaved M-RoPE coordinates [promptLen*3]uint32 (posT, posH, posW)
+// and the post-prompt MRoPEDelta (nextRoPEPos - promptLen) for Decode continuation.
+// Pure text (len(spans) == 0) returns (nil, 0) for zero-overhead 1D RoPE fast path.
+func BuildMRoPEPositions(promptLen int, spans []ImageSpan) ([]uint32, int32) {
+	if len(spans) == 0 {
+		return nil, 0
+	}
+	pos3D := make([]uint32, promptLen*3)
+	cur := uint32(0)
+	spanIdx := 0
+	for i := 0; i < promptLen; {
+		if spanIdx < len(spans) && i == spans[spanIdx].TokenOffset {
+			sp := spans[spanIdx]
+			for my := 0; my < sp.GridH; my++ {
+				for mx := 0; mx < sp.GridW; mx++ {
+					if i < promptLen {
+						pos3D[i*3+0] = cur
+						pos3D[i*3+1] = cur + uint32(my)
+						pos3D[i*3+2] = cur + uint32(mx)
+						i++
+					}
+				}
+			}
+			adv := sp.GridH
+			if sp.GridW > adv {
+				adv = sp.GridW
+			}
+			if adv < 1 {
+				adv = 1
+			}
+			cur += uint32(adv)
+			spanIdx++
+			continue
+		}
+		pos3D[i*3+0] = cur
+		pos3D[i*3+1] = cur
+		pos3D[i*3+2] = cur
+		cur++
+		i++
+	}
+	return pos3D, int32(int64(cur) - int64(promptLen))
+}
+
+func computeImageDigest(spans []ImageSpan) string {
+	if len(spans) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	var buf [8]byte
+	for _, sp := range spans {
+		binary.LittleEndian.PutUint32(buf[0:4], uint32(sp.TokenOffset))
+		binary.LittleEndian.PutUint32(buf[4:8], uint32(sp.GridW<<16|sp.GridH))
+		h.Write(buf[:])
+		for _, vec := range sp.Embeds {
+			for k := 0; k < len(vec); k += 64 {
+				binary.LittleEndian.PutUint32(buf[0:4], math.Float32bits(vec[k]))
+				h.Write(buf[0:4])
+			}
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)[:8])
+}
+
 // GenerateRequest describes a generation call to the engine.
 type GenerateRequest struct {
 	PromptTokens []int32
+	ImageSpans   []ImageSpan // optional multimodal vision embeddings for <|image_pad|> tokens
 	MaxTokens    int
 	Sampling     SamplingParams
 	ESPOn        bool
@@ -2195,8 +2285,9 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	if req.ESPOn {
 		reqESPKey = e.espDigest
 	}
+	reqImgDigest := computeImageDigest(req.ImageSpans)
 	common := 0
-	if st.ESPOn == req.ESPOn && st.ESPKey == reqESPKey && len(st.Tokens) > 0 {
+	if st.ESPOn == req.ESPOn && st.ESPKey == reqESPKey && st.ImageDigest == reqImgDigest && len(st.Tokens) > 0 {
 		lim := len(st.Tokens)
 		if len(req.PromptTokens) < lim {
 			lim = len(req.PromptTokens)
@@ -2232,6 +2323,25 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		if e.mtp != nil {
 			e.mtp.Reset()
 		}
+	}
+	if len(req.ImageSpans) > 0 {
+		st.ImageDigest = reqImgDigest
+		imgMap := make(map[int][]float32)
+		for _, sp := range req.ImageSpans {
+			for k, vec := range sp.Embeds {
+				if len(vec) == e.Cfg.D {
+					imgMap[sp.TokenOffset+k] = vec
+				}
+			}
+		}
+		pos3D, mropeDelta := BuildMRoPEPositions(len(req.PromptTokens), req.ImageSpans)
+		st.activeImgEmbeds = imgMap
+		st.activePos3D = pos3D
+		st.MRoPEDelta = mropeDelta
+		defer func() {
+			st.activeImgEmbeds = nil
+			st.activePos3D = nil
+		}()
 	}
 
 	tPrefill := time.Now()
@@ -2281,6 +2391,8 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		}
 	}
 	prefillMS := float64(time.Since(tPrefill).Microseconds()) / 1000.0
+	st.activeImgEmbeds = nil
+	st.activePos3D = nil
 	// Save an off-heap prompt-end checkpoint when prompt is sizable so multi-turn branching/edits reuse the prefix!
 	if e.checkpointIntv > 0 && st.Pos >= 128 {
 		_ = e.SaveCheckpoint(st)
@@ -2371,9 +2483,9 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				if e.ProfileDecode != nil {
 					e.ProfileDecode.DraftHostMS += float64(time.Since(tDH).Microseconds()) / 1000.0
 				}
-				// 3. MTP Drafter (spec=3, MTP_CUM=0.2, 58,625-vocab narrowed head)
+				// 3. MTP Drafter (spec=3, MTP_CUM=0.2, 58,625-vocab narrowed head; skipped on multimodal MRoPE turns)
 				usedMTPDraft := false
-				if len(drafts) == 0 && e.mtp != nil {
+				if len(drafts) == 0 && e.mtp != nil && st.MRoPEDelta == 0 {
 					if len(e.mtp.pendToks) > 0 {
 						tPop := time.Now()
 						_ = e.mtp.FlushPendingKV()

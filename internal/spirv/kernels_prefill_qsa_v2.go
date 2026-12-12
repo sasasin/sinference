@@ -2,7 +2,7 @@ package spirv
 
 import "math"
 
-// QSAIdxPoolPushConst is the push constant block for QSAIdxPoolKShader and QSAIdxNormQShader (64 bytes).
+// QSAIdxPoolPushConst is the push constant block for QSAIdxPoolKShader and QSAIdxNormQShader (72 bytes).
 type QSAIdxPoolPushConst struct {
 	SrcAddr         uint64 // PoolK: RawK [T, 128] f32; NormQ: IdxQ [T, 4, 128] f32 (in-place!)
 	DstAddr         uint64 // PoolK: PooledK [totalB, 128] f32; NormQ: unused
@@ -16,24 +16,28 @@ type QSAIdxPoolPushConst struct {
 	RoPEInvFreqAddr uint64  // optional BDA to [32] F32 YaRN inv_freq (0 = unscaled NegTwoLnFB)
 	RoPEMScale      float32 // optional YaRN mscale (0 = 1.0)
 	Pad1            uint32
+	Pos3DAddr       uint64 // optional BDA to [T*3] u32 3D Interleaved M-RoPE (posT, posH, posW); 0 = 1D RoPE
 }
 
-// QSAIdxPoolKShader computes mean-pool(4) + RMSNorm + NeoX partial RoPE(64) (+ optional YaRN) on GPU for all new QSA Indexer K blocks!
+// QSAIdxPoolKShader computes mean-pool(4) + RMSNorm + NeoX partial RoPE(64) (+ optional YaRN / 3D M-RoPE) on GPU for all new QSA Indexer K blocks!
 // Replaces 380 ms of IndexerCPU Go loops with ~0.2 ms/layer GPU compute!
 // Grid = (newB, 1, 1), local_size_x = 128 (4 Wave32s, 1 dim/thread).
 func QSAIdxPoolKShader() []uint32 {
 	const localX = 128
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32, PCTypeF32, PCTypeU32,
-		PCTypeU64, PCTypeF32, PCTypeU32,
+		PCTypeU64, PCTypeF32, PCTypeU32, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 60}
+	pcOffs := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 60, 64}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	smemRed, ptrRed := kb.DeclareWorkgroupF32(4)
 	smemV, ptrSV := kb.DeclareWorkgroupF32(128)
 	kb.BeginMain(localX)
 
+	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
 	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
+	vRopePos := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vRopePos, StorageFunction)
 	vFreq := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnF32, vFreq, StorageFunction)
 
@@ -79,14 +83,16 @@ func QSAIdxPoolKShader() []uint32 {
 		kb.StoreSharedF32(smemV, ptrSV, lid, normed)
 		kb.WorkgroupBarrier()
 
-		// 3. Partial NeoX RoPE (ropeDim = 64 -> half = 32) (+ optional YaRN) at pos = basePos + bi*4!
+		// 3. Partial NeoX RoPE (ropeDim = 64 -> half = 32) (+ optional YaRN / 3D M-RoPE) at pos = basePos + bi*4!
 		invFreqAddr := kb.LoadPC(9, kb.TU64)
 		mscalePC := kb.LoadPC(10, kb.TF32)
+		pos3DAddr := kb.LoadPC(12, kb.TU64)
 		cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
 		mscale := kb.Select(kb.TF32, kb.FGt(mscalePC, kb.CF0), mscalePC, kb.CF1)
 		dstBase := kb.IMul(kb.IAdd(firstBlk, bi), c128)
 		kb.If(kb.ULt(lid, c32), func() {
 			pos := kb.IAdd(basePos, kb.Shl(bi, kb.C2))
+			ropePos := emitMRoPEPos(kb, vRopePos, pos3DAddr, kb.Shl(bi, kb.C2), lid, pos)
 			kb.IfElse(kb.INeU64(invFreqAddr, cU64Zero), func() {
 				ifBuf := kb.U64ToBuf(kb.PtrBufF32, invFreqAddr)
 				kb.M.Op(OpStore, vFreq, kb.LoadF32(ifBuf, lid))
@@ -95,7 +101,7 @@ func QSAIdxPoolKShader() []uint32 {
 			})
 			freq := kb.M.NewID()
 			kb.M.Op(OpLoad, kb.TF32, freq, vFreq)
-			theta := kb.FMul(kb.U32ToF32(pos), freq)
+			theta := kb.FMul(kb.U32ToF32(ropePos), freq)
 			cRaw, sRaw := emitCosSinHighPrec(kb, theta)
 			cv := kb.FMul(cRaw, mscale)
 			sv := kb.FMul(sRaw, mscale)
@@ -119,13 +125,16 @@ func QSAIdxNormQShader() []uint32 {
 	const localX = 128
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32, PCTypeF32, PCTypeU32,
-		PCTypeU64, PCTypeF32, PCTypeU32,
+		PCTypeU64, PCTypeF32, PCTypeU32, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 60}
+	pcOffs := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 60, 64}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.BeginMain(localX)
 
+	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
 	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
+	vRopePos := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vRopePos, StorageFunction)
 	vFreq := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnF32, vFreq, StorageFunction)
 
@@ -171,6 +180,7 @@ func QSAIdxNormQShader() []uint32 {
 		pos := kb.IAdd(basePos, t)
 		invFreqAddr := kb.LoadPC(9, kb.TU64)
 		mscalePC := kb.LoadPC(10, kb.TF32)
+		pos3DAddr := kb.LoadPC(12, kb.TU64)
 		cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
 		mscale := kb.Select(kb.TF32, kb.FGt(mscalePC, kb.CF0), mscalePC, kb.CF1)
 		kb.IfElse(kb.INeU64(invFreqAddr, cU64Zero), func() {
@@ -181,7 +191,8 @@ func QSAIdxNormQShader() []uint32 {
 		})
 		freq := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TF32, freq, vFreq)
-		theta := kb.FMul(kb.U32ToF32(pos), freq)
+		ropePos := emitMRoPEPos(kb, vRopePos, pos3DAddr, t, lane, pos)
+		theta := kb.FMul(kb.U32ToF32(ropePos), freq)
 		cRaw, sRaw := emitCosSinHighPrec(kb, theta)
 		cv := kb.FMul(cRaw, mscale)
 		sv := kb.FMul(sRaw, mscale)
@@ -202,9 +213,9 @@ func PrefillQSANormRoPEKVShader() []uint32 {
 	const localX = 256
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeF32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeF32, PCTypeU32, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 88, 96, 104, 108}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 88, 96, 104, 108, 112}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.BeginMain(localX)
 
@@ -212,6 +223,8 @@ func PrefillQSANormRoPEKVShader() []uint32 {
 	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
 	vVPage := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vVPage, StorageFunction)
+	vRopePos := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vRopePos, StorageFunction)
 	vFreq := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnF32, vFreq, StorageFunction)
 
@@ -297,7 +310,9 @@ func PrefillQSANormRoPEKVShader() []uint32 {
 		})
 		freq := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TF32, freq, vFreq)
-		theta := kb.FMul(kb.U32ToF32(pos), freq)
+		pos3DAddr := kb.LoadPC(16, kb.TU64)
+		ropePos := emitMRoPEPos(kb, vRopePos, pos3DAddr, tok, lane, pos)
+		theta := kb.FMul(kb.U32ToF32(ropePos), freq)
 		cRaw, sRaw := emitCosSinHighPrec(kb, theta)
 		cv := kb.FMul(cRaw, mscale)
 		sv := kb.FMul(sRaw, mscale)

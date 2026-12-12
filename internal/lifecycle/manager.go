@@ -417,6 +417,52 @@ func (m *Manager) Status() Status {
 	return st
 }
 
+// UnloadVision releases 100% of Vision encoder VRAM independently without disturbing the loaded LLM Engine.
+// Refuses while inference requests are in flight.
+func (m *Manager) UnloadVision() error {
+	if !m.opMu.TryLock() {
+		return fmt.Errorf("cannot unload vision while requests are in flight")
+	}
+	defer m.opMu.Unlock()
+	m.mu.Lock()
+	vis := m.vis
+	m.vis = nil
+	m.mu.Unlock()
+	if vis != nil {
+		vis.Close()
+	}
+	return nil
+}
+
+// LoadVision independently loads (or reloads) the Vision encoder if MMProjPath was configured.
+func (m *Manager) LoadVision() error {
+	if m.cfg.MMProjPath == "" {
+		return fmt.Errorf("mmproj path not configured")
+	}
+	m.loadMu.Lock()
+	defer m.loadMu.Unlock()
+	m.mu.Lock()
+	if m.vis != nil {
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
+
+	vis, err := vision.Load(m.cfg.MMProjPath)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if m.vis != nil {
+		m.mu.Unlock()
+		vis.Close()
+		return nil
+	}
+	m.vis = vis
+	m.mu.Unlock()
+	return nil
+}
+
 // EngineSnapshot returns the currently loaded Engine without triggering a load (nil if unloaded).
 func (m *Manager) EngineSnapshot() *engine.Engine {
 	m.mu.Lock()
