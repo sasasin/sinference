@@ -320,6 +320,15 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
 
     for (uint32_t i = 0; i < ctx->queue_count; i++) {
         ctx->GetDeviceQueue(ctx->device, ctx->queue_family, i, &ctx->queues[i]);
+        VkSemaphoreTypeCreateInfo st = {0};
+        st.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        st.initialValue = 0;
+        VkSemaphoreCreateInfo sci = {0};
+        sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        sci.pNext = &st;
+        ctx->CreateSemaphore(ctx->device, &sci, NULL, &ctx->fast_sem[i]);
+        ctx->fast_val[i] = 0;
     }
 
     return VK_SUCCESS;
@@ -329,6 +338,14 @@ void sinf_vk_destroy(sinf_vk_ctx* ctx) {
     if (!ctx) return;
     if (ctx->device && ctx->DeviceWaitIdle) {
         ctx->DeviceWaitIdle(ctx->device);
+    }
+    if (ctx->device && ctx->DestroySemaphore) {
+        for (uint32_t i = 0; i < ctx->queue_count && i < 4; i++) {
+            if (ctx->fast_sem[i]) {
+                ctx->DestroySemaphore(ctx->device, ctx->fast_sem[i], NULL);
+                ctx->fast_sem[i] = VK_NULL_HANDLE;
+            }
+        }
     }
     if (ctx->device && ctx->DestroyDevice) {
         ctx->DestroyDevice(ctx->device, NULL);
@@ -670,6 +687,13 @@ void sinf_vk_destroy_semaphore(sinf_vk_ctx* ctx, VkSemaphore sem) {
 }
 
 VkResult sinf_vk_wait_timeline_semaphore(sinf_vk_ctx* ctx, VkSemaphore sem, uint64_t val, uint64_t timeout_ns) {
+    /* Fast user-space poll before entering kernel DRM syncobj wait */
+    for (int i = 0; i < 64; i++) {
+        uint64_t cur = 0;
+        if (ctx->GetSemaphoreCounterValue(ctx->device, sem, &cur) == VK_SUCCESS && cur >= val) {
+            return VK_SUCCESS;
+        }
+    }
     VkSemaphoreWaitInfo wi = {0};
     wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
     wi.semaphoreCount = 1;
@@ -685,27 +709,60 @@ VkResult sinf_vk_get_semaphore_value(sinf_vk_ctx* ctx, VkSemaphore sem, uint64_t
 VkResult sinf_vk_submit_and_wait(sinf_vk_ctx* ctx, uint32_t queue_idx, VkCommandBuffer cb) {
     if (queue_idx >= ctx->queue_count) queue_idx = 0;
 
-    VkFenceCreateInfo fci = {0};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence = VK_NULL_HANDLE;
-    VkResult r = ctx->CreateFence(ctx->device, &fci, NULL, &fence);
-    if (r != VK_SUCCESS) return r;
+    VkSemaphore sem = ctx->fast_sem[queue_idx];
+    uint64_t sig_val = ++ctx->fast_val[queue_idx];
 
     VkCommandBufferSubmitInfo cbsi = {0};
     cbsi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
     cbsi.commandBuffer = cb;
 
+    VkSemaphoreSubmitInfo ssi = {0};
+    ssi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    ssi.semaphore = sem;
+    ssi.value = sig_val;
+    ssi.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
     VkSubmitInfo2 si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbsi;
+    si.signalSemaphoreInfoCount = 1;
+    si.pSignalSemaphoreInfos = &ssi;
 
-    r = ctx->QueueSubmit2(ctx->queues[queue_idx], 1, &si, fence);
-    if (r == VK_SUCCESS) {
-        r = ctx->WaitForFences(ctx->device, 1, &fence, VK_TRUE, UINT64_MAX);
-    }
-    ctx->DestroyFence(ctx->device, fence, NULL);
-    return r;
+    VkResult r = ctx->QueueSubmit2(ctx->queues[queue_idx], 1, &si, VK_NULL_HANDLE);
+    if (r != VK_SUCCESS) return r;
+    return sinf_vk_wait_timeline_semaphore(ctx, sem, sig_val, UINT64_MAX);
+}
+
+VkResult sinf_vk_submit_pair_and_wait(sinf_vk_ctx* ctx, uint32_t queue_idx, VkCommandBuffer cb1, VkCommandBuffer cb2) {
+    if (queue_idx >= ctx->queue_count) queue_idx = 0;
+
+    VkSemaphore sem = ctx->fast_sem[queue_idx];
+    uint64_t sig_val = ++ctx->fast_val[queue_idx];
+
+    VkCommandBufferSubmitInfo cbs[2];
+    memset(cbs, 0, sizeof(cbs));
+    cbs[0].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    cbs[0].commandBuffer = cb1;
+    cbs[1].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    cbs[1].commandBuffer = cb2;
+
+    VkSemaphoreSubmitInfo ssi = {0};
+    ssi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    ssi.semaphore = sem;
+    ssi.value = sig_val;
+    ssi.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+    VkSubmitInfo2 si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    si.commandBufferInfoCount = 2;
+    si.pCommandBufferInfos = cbs;
+    si.signalSemaphoreInfoCount = 1;
+    si.pSignalSemaphoreInfos = &ssi;
+
+    VkResult r = ctx->QueueSubmit2(ctx->queues[queue_idx], 1, &si, VK_NULL_HANDLE);
+    if (r != VK_SUCCESS) return r;
+    return sinf_vk_wait_timeline_semaphore(ctx, sem, sig_val, UINT64_MAX);
 }
 
 VkResult sinf_vk_submit_timeline(sinf_vk_ctx* ctx, uint32_t queue_idx, VkCommandBuffer cb,

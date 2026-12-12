@@ -176,6 +176,15 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if hits+misses > 0 {
 		hitRate = float64(hits) / float64(hits+misses)
 	}
+	specWins := m.SpecWindows.Load()
+	specDraft := m.SpecDraftTokens.Load()
+	specAcc := m.SpecAcceptedTokens.Load()
+	specAccRate := 0.0
+	if specDraft > 0 {
+		specAccRate = float64(specAcc) / float64(specDraft)
+	}
+	suffixHits := m.SuffixHits.Load()
+	adaptSwaps := m.AdaptSwaps.Load()
 	if r.URL.Query().Get("format") == "json" || strings.Contains(r.Header.Get("Accept"), "application/json") {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"loaded":                 true,
@@ -190,6 +199,12 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			"load_duration_sec":      m.LoadDurationSec,
 			"last_prefill_tok_per_s": m.LastPrefillTokPerS,
 			"last_decode_tok_per_s":  m.LastDecodeTokPerS,
+			"spec_windows":           specWins,
+			"spec_draft_tokens":      specDraft,
+			"spec_accepted_tokens":   specAcc,
+			"spec_acceptance_rate":   specAccRate,
+			"suffix_hits":            suffixHits,
+			"adapt_swaps":            adaptSwaps,
 		})
 		return
 	}
@@ -202,6 +217,12 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# TYPE sinference_expert_vram_hit_ratio gauge\nsinference_expert_vram_hit_ratio %.6f\n", hitRate)
 	fmt.Fprintf(w, "# TYPE sinference_last_prefill_tok_per_sec gauge\nsinference_last_prefill_tok_per_sec %.2f\n", m.LastPrefillTokPerS)
 	fmt.Fprintf(w, "# TYPE sinference_last_decode_tok_per_sec gauge\nsinference_last_decode_tok_per_sec %.2f\n", m.LastDecodeTokPerS)
+	fmt.Fprintf(w, "# TYPE sinference_spec_windows_total counter\nsinference_spec_windows_total %d\n", specWins)
+	fmt.Fprintf(w, "# TYPE sinference_spec_draft_tokens_total counter\nsinference_spec_draft_tokens_total %d\n", specDraft)
+	fmt.Fprintf(w, "# TYPE sinference_spec_accepted_tokens_total counter\nsinference_spec_accepted_tokens_total %d\n", specAcc)
+	fmt.Fprintf(w, "# TYPE sinference_spec_acceptance_ratio gauge\nsinference_spec_acceptance_ratio %.6f\n", specAccRate)
+	fmt.Fprintf(w, "# TYPE sinference_suffix_hits_total counter\nsinference_suffix_hits_total %d\n", suffixHits)
+	fmt.Fprintf(w, "# TYPE sinference_adapt_swaps_total counter\nsinference_adapt_swaps_total %d\n", adaptSwaps)
 }
 
 func extractTextContent(raw any) string {

@@ -18,9 +18,11 @@ const (
 	defaultShard1  = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"
 	defaultShard2  = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf"
 	defaultShard3  = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf"
-	defaultProfile = "/home/sasasin/.local/share/strata/components/control/0.1.77.5/data/expert-profile.bin"
-	defaultESP     = "/home/sasasin/.local/share/strata/Strata-data/control/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
-	defaultMMProj  = "/home/sasasin/.local/share/strata/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+	defaultProfile    = "/home/sasasin/.local/share/strata/components/control/0.1.77.5/data/expert-profile.bin"
+	defaultESP        = "/home/sasasin/.local/share/strata/Strata-data/control/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
+	defaultMMProj     = "/home/sasasin/.local/share/strata/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+	defaultMTP        = "/home/sasasin/.local/share/strata/Strata-data/mtp/mtp-q2_0.gguf"
+	defaultDraftVocab = "/home/sasasin/.local/share/strata/Strata-data/mtp/draft_vocab_ja_en_code.bin"
 )
 
 func main() {
@@ -31,6 +33,10 @@ func main() {
 	profile := flag.String("profile", defaultProfile, "path to expert-profile.bin")
 	esp := flag.String("esp", defaultESP, "optional path to ESP controlvector GGUF (empty to disable)")
 	mmproj := flag.String("mmproj", defaultMMProj, "optional path to Vision mmproj GGUF (empty to disable)")
+	mtp := flag.String("mtp", defaultMTP, "optional path to MTP Q2_0 drafter GGUF (empty to disable)")
+	draftVocab := flag.String("draft-vocab", defaultDraftVocab, "optional path to 58,625-word narrowed draft vocab binary")
+	adaptSwaps := flag.Int("adapt-swaps", 4, "max adaptive VRAM/RAM expert swaps per window (0 = disable adaptive cache)")
+	disableSpec := flag.Bool("disable-speculative", false, "disable speculative decoding (MTP + Suffix + Shadow Automaton)")
 	keepVRAM := flag.Uint64("vram-keep-mib", 2048, "VRAM headroom to reserve for OS/GUI (MiB)")
 	maxVRAMSegs := flag.Int("max-vram-segs", 0, "optional cap on 512 MiB VRAM expert segments (0 = auto fill)")
 	copyRAM := flag.Bool("copy-ram-experts", true, "Phase 2 background O_DIRECT copy of complement experts into off-heap mmap segments")
@@ -40,21 +46,32 @@ func main() {
 	idleUnload := flag.Int("idle-unload", 0, "automatically unload model after N idle seconds (0 = disabled)")
 	flag.Parse()
 
-	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, vram-keep=%d MiB, vision=%v)",
-		*addr, *lazyLoad, *idleUnload, *keepVRAM, *mmproj != "")
+	adaptCfg := engine.DefaultAdaptConfig()
+	if *adaptSwaps <= 0 {
+		adaptCfg.Enabled = false
+	} else {
+		adaptCfg.MaxSwaps = *adaptSwaps
+	}
+
+	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, vram-keep=%d MiB, vision=%v, mtp=%v, spec=%v, adapt=%v)",
+		*addr, *lazyLoad, *idleUnload, *keepVRAM, *mmproj != "", *mtp != "", !*disableSpec, adaptCfg.Enabled)
 
 	mgr, err := lifecycle.NewManager(lifecycle.Config{
 		EngineOpts: engine.Options{
-			Shard1Path:      *shard1,
-			Shard2Path:      *shard2,
-			Shard3Path:      *shard3,
-			ProfilePath:     *profile,
-			ESPPath:         *esp,
-			KeepVRAMMiB:     *keepVRAM,
-			MaxVRAMSegments: *maxVRAMSegs,
-			CopyRAMExperts:  *copyRAM,
-			KVResidentCells: *kvCells,
-			CPUWorkers:      *cpuWorkers,
+			Shard1Path:         *shard1,
+			Shard2Path:         *shard2,
+			Shard3Path:         *shard3,
+			ProfilePath:        *profile,
+			ESPPath:            *esp,
+			MTPPath:            *mtp,
+			DraftVocabPath:     *draftVocab,
+			KeepVRAMMiB:        *keepVRAM,
+			MaxVRAMSegments:    *maxVRAMSegs,
+			CopyRAMExperts:     *copyRAM,
+			KVResidentCells:    *kvCells,
+			CPUWorkers:         *cpuWorkers,
+			DisableSpeculative: *disableSpec,
+			Adapt:              adaptCfg,
 		},
 		MMProjPath:    *mmproj,
 		LazyLoad:      *lazyLoad,

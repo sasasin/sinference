@@ -23,6 +23,7 @@ type MissExpert struct {
 	GateType gguf.TensorType
 	DownType gguf.TensorType
 	Weight   float32
+	TokenIdx uint32
 }
 
 // Pool manages physical-core-pinned AVX2/FMA worker threads for MoE VRAM-miss execution.
@@ -75,20 +76,41 @@ func (p *Pool) Workers() int {
 	return p.numWorkers
 }
 
-// RunExperts evaluates all miss experts in parallel and writes their weighted sum into out[dModel].
-func (p *Pool) RunExperts(experts []MissExpert, x []float32, out []float32, dModel, ffnDim int) {
-	if len(experts) == 0 {
-		for i := range out[:dModel] {
-			out[i] = 0
-		}
+// SetActive keeps workers spinning with sub-microsecond wakeup latency during active generation,
+// and lets them sleep with 0% CPU usage when idle.
+func (p *Pool) SetActive(active bool) {
+	if p == nil || p.c == nil {
 		return
 	}
-	var cExps [16]C.sinf_miss_expert
-	n := len(experts)
-	if n > len(cExps) {
-		n = len(cExps)
+	v := C.int(0)
+	if active {
+		v = 1
 	}
-	for i := 0; i < n; i++ {
+	C.sinf_cpu_pool_set_active(p.c, v)
+}
+
+// RunExperts evaluates all miss experts in parallel for T=1 and writes their weighted sum into out[dModel].
+func (p *Pool) RunExperts(experts []MissExpert, x []float32, out []float32, dModel, ffnDim int) {
+	p.RunExpertsBatch(experts, x, out, 1, dModel, ffnDim)
+}
+
+// RunExpertsBatch evaluates miss experts across batchT tokens in ONE lock-free spin-wait batch call!
+func (p *Pool) RunExpertsBatch(experts []MissExpert, x []float32, out []float32, batchT, dModel, ffnDim int) {
+	if batchT < 1 {
+		batchT = 1
+	}
+	if len(experts) == 0 {
+		clear(out[:batchT*dModel])
+		return
+	}
+	var cExpsStack [160]C.sinf_miss_expert
+	cExps := cExpsStack[:0]
+	if len(experts) > len(cExpsStack) {
+		cExps = make([]C.sinf_miss_expert, len(experts))
+	} else {
+		cExps = cExpsStack[:len(experts)]
+	}
+	for i := range experts {
 		cExps[i] = C.sinf_miss_expert{
 			gate_ptr:  (*C.uint8_t)(experts[i].GatePtr),
 			up_ptr:    (*C.uint8_t)(experts[i].UpPtr),
@@ -96,14 +118,16 @@ func (p *Pool) RunExperts(experts []MissExpert, x []float32, out []float32, dMod
 			gate_type: C.uint32_t(experts[i].GateType),
 			down_type: C.uint32_t(experts[i].DownType),
 			weight:    C.float(experts[i].Weight),
+			token_idx: C.uint32_t(experts[i].TokenIdx),
 		}
 	}
-	C.sinf_cpu_pool_run_experts(
+	C.sinf_cpu_pool_run_experts_batch(
 		p.c,
 		&cExps[0],
-		C.int(n),
+		C.int(len(cExps)),
 		(*C.float)(unsafe.Pointer(&x[0])),
 		(*C.float)(unsafe.Pointer(&out[0])),
+		C.int(batchT),
 		C.int(dModel),
 		C.int(ffnDim),
 	)
