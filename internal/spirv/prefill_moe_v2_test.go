@@ -1,0 +1,767 @@
+package spirv
+
+import (
+	"math"
+	"math/rand"
+	"testing"
+	"unsafe"
+
+	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/quant"
+	"github.com/sasasin/sinference/internal/vk"
+)
+
+func TestPrefillMoEV2R9700(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+	ctx.SetCapturePipelineStats(true)
+	pool, _ := ctx.CreateCommandPool()
+	defer ctx.DestroyCommandPool(pool)
+	cb, _ := ctx.AllocCommandBuffer(pool)
+
+	logStats := func(name string, p *vk.ComputePipeline) {
+		if stats, _, err := ctx.GetPipelineStats(p); err == nil {
+			var vgpr, spill, code, lds, waves int64
+			for _, s := range stats {
+				switch s.Name {
+				case "VGPRs":
+					vgpr = int64(s.ValueFloat())
+				case "Spilled VGPRs":
+					spill = int64(s.ValueFloat())
+				case "Code size":
+					code = int64(s.ValueFloat())
+				case "LDS size":
+					lds = int64(s.ValueFloat())
+				case "Subgroups per SIMD":
+					waves = int64(s.ValueFloat())
+				}
+			}
+			t.Logf("RADV Stats %-24s: VGPR=%3d Spill=%d CodeB=%5d LDS=%5d W/SM=%2d", name, vgpr, spill, code, lds, waves)
+		}
+	}
+
+	v2Sz := uint32(unsafe.Sizeof(GroupedFusedMoEV2PushConst{}))
+	v1Sz := uint32(unsafe.Sizeof(GroupedFusedMoEPushConst{}))
+
+	guV1, _ := ctx.CreateComputePipeline(GroupedFusedMoEGateUpS8Shader(gguf.TypeIQ2_S), v1Sz, 32)
+	defer ctx.DestroyComputePipeline(guV1)
+	dnV1, _ := ctx.CreateComputePipeline(GroupedFusedMoEDownS8Shader(gguf.TypeIQ4_NL), v1Sz, 32)
+	defer ctx.DestroyComputePipeline(dnV1)
+	dnQ2V1, _ := ctx.CreateComputePipeline(GroupedFusedMoEDownS8Shader(gguf.TypeQ2_0), v1Sz, 32)
+	defer ctx.DestroyComputePipeline(dnQ2V1)
+	q32P, _ := ctx.CreateComputePipeline(QuantizePerBlock32S8Shader(), uint32(unsafe.Sizeof(QuantPushConst{})), 32)
+	defer ctx.DestroyComputePipeline(q32P)
+
+	guV2SPV := GroupedFusedMoEGateUpS8V2Shader(gguf.TypeIQ2_S, 32)
+	validateSPIRVIfToolAvailable(t, "FusedMoEGuS8V2_IQ2_S_32", guV2SPV)
+	guV2, err := ctx.CreateComputePipeline(guV2SPV, v2Sz, 32)
+	if err != nil {
+		t.Fatalf("compile guV2: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(guV2)
+	logStats("FusedMoEGuS8V2_IQ2_S_32", guV2)
+
+	guV264SPV := GroupedFusedMoEGateUpS8V2Shader(gguf.TypeIQ2_S, 64)
+	validateSPIRVIfToolAvailable(t, "FusedMoEGuS8V2_IQ2_S_64", guV264SPV)
+	guV264, _ := ctx.CreateComputePipeline(guV264SPV, v2Sz, 32)
+	defer ctx.DestroyComputePipeline(guV264)
+
+	dnV2SPV := GroupedFusedMoEDownS8V2Shader(gguf.TypeIQ4_NL)
+	validateSPIRVIfToolAvailable(t, "FusedMoEDnS8V2_IQ4_NL", dnV2SPV)
+	dnV2, err := ctx.CreateComputePipeline(dnV2SPV, v2Sz, 32)
+	if err != nil {
+		t.Fatalf("compile dnV2: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(dnV2)
+	logStats("FusedMoEDnS8V2_IQ4_NL", dnV2)
+
+	dnQ2V2SPV := GroupedFusedMoEDownS8V2Shader(gguf.TypeQ2_0)
+	validateSPIRVIfToolAvailable(t, "FusedMoEDnS8V2_Q2_0", dnQ2V2SPV)
+	dnQ2V2, err := ctx.CreateComputePipeline(dnQ2V2SPV, v2Sz, 32)
+	if err != nil {
+		t.Fatalf("compile dnQ2V2: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(dnQ2V2)
+	logStats("FusedMoEDnS8V2_Q2_0", dnQ2V2)
+
+	wrF16SPV := MoEWaveReduceF16Shader()
+	validateSPIRVIfToolAvailable(t, "MoEWaveReduceF16", wrF16SPV)
+	pWRF16, err := ctx.CreateComputePipeline(wrF16SPV, uint32(unsafe.Sizeof(MoEWaveReducePushConst{})), 32)
+	if err != nil {
+		t.Fatalf("compile MoEWaveReduceF16: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pWRF16)
+	logStats("MoEWaveReduceF16", pWRF16)
+
+	rtSPV := PrefillRouterTop10Shader()
+	validateSPIRVIfToolAvailable(t, "PrefillRouterTop10", rtSPV)
+	pRT, err := ctx.CreateComputePipeline(rtSPV, uint32(unsafe.Sizeof(PrefillRouterTop10PushConst{})), 32)
+	if err != nil {
+		t.Fatalf("compile PrefillRouterTop10: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pRT)
+	logStats("PrefillRouterTop10", pRT)
+
+	mkHost := func(bytes int) *vk.Buffer {
+		b, err := ctx.CreateBuffer(uint64(bytes), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = ctx.MapBuffer(b)
+		return b
+	}
+
+	// 1. Verify PrefillRouterTop10 exact match vs CPU!
+	rng := rand.New(rand.NewSource(42))
+	const rT = 64
+	rLogB := mkHost(rT * 512 * 4)
+	rEIDB := mkHost(rT * 10 * 4)
+	rWtB := mkHost(rT * 10 * 4)
+	defer func() { ctx.DestroyBuffer(rLogB); ctx.DestroyBuffer(rEIDB); ctx.DestroyBuffer(rWtB) }()
+	rLog := unsafe.Slice((*float32)(rLogB.Mapped), rT*512)
+	for i := range rLog {
+		rLog[i] = float32(rng.NormFloat64() * 2.0)
+	}
+	pcRT := PrefillRouterTop10PushConst{LogitsAddr: rLogB.BDA, OutEIDAddr: rEIDB.BDA, OutWtAddr: rWtB.BDA, T: rT}
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, pRT, unsafe.Pointer(&pcRT), uint32(unsafe.Sizeof(pcRT)), rT, 1, 1)
+	_ = ctx.EndCmd(cb)
+	if err := ctx.SubmitAndWait(0, cb); err != nil {
+		t.Fatal(err)
+	}
+	gEID := unsafe.Slice((*uint32)(rEIDB.Mapped), rT*10)
+	gWt := unsafe.Slice((*float32)(rWtB.Mapped), rT*10)
+	maxWtDiff := 0.0
+	for ti := 0; ti < rT; ti++ {
+		row := rLog[ti*512 : (ti+1)*512]
+		type kv struct {
+			id int
+			v  float32
+		}
+		var top10 [10]kv
+		for k := 0; k < 10; k++ {
+			top10[k] = kv{-1, -1e30}
+		}
+		for eid := 0; eid < 512; eid++ {
+			v := row[eid]
+			if v > top10[9].v {
+				pos := 9
+				for pos > 0 && v > top10[pos-1].v {
+					top10[pos] = top10[pos-1]
+					pos--
+				}
+				top10[pos] = kv{eid, v}
+			}
+		}
+		var sumE float64
+		for k := 0; k < 10; k++ {
+			sumE += math.Exp(float64(top10[k].v - top10[0].v))
+		}
+		for k := 0; k < 10; k++ {
+			if int(gEID[ti*10+k]) != top10[k].id {
+				t.Fatalf("RouterTop10 tok=%d k=%d: got eid=%d want=%d", ti, k, gEID[ti*10+k], top10[k].id)
+			}
+			wantW := math.Exp(float64(top10[k].v-top10[0].v)) / sumE
+			d := math.Abs(float64(gWt[ti*10+k]) - wantW)
+			if d > maxWtDiff {
+				maxWtDiff = d
+			}
+		}
+	}
+	t.Logf("PrefillRouterTop10 exact EID match 64/64! maxWtDiff=%.2e", maxWtDiff)
+	if maxWtDiff > 1e-5 {
+		t.Fatalf("RouterTop10 weight drift: %.2e", maxWtDiff)
+	}
+
+	// 2. Verify GateUpV2 + DownV2 + WaveReduceF16 vs V1 pipeline!
+	const M, N, K = 160, 640, 2560
+	const D = 2560
+	lutGridB := mkHost(1024 * 8)
+	copy(unsafe.Slice((*byte)(lutGridB.Mapped), 1024*8), unsafe.Slice((*byte)(unsafe.Pointer(&quant.IQ2SGrid()[0])), 1024*8))
+	lutNLB := mkHost(16)
+	copy(unsafe.Slice((*int8)(lutNLB.Mapped), 16), quant.KValuesIQ4NL()[:])
+	defer func() { ctx.DestroyBuffer(lutGridB); ctx.DestroyBuffer(lutNLB) }()
+
+	gateB := mkHost(N * (K / 256) * 82)
+	upB := mkHost(N * (K / 256) * 82)
+	downB := mkHost(D * (N / 32) * 18)
+	xS8B := mkHost(M * K)
+	xScB := mkHost(M * (K / 256) * 4)
+	bktB := mkHost(M * 4)
+	jobsB := mkHost(48)
+	tilesB := mkHost(2 * 8)
+	hidF32B := mkHost(M * N * 4)
+	hidS8V1B := mkHost(M * N)
+	hidScV1B := mkHost(M * (N / 32) * 4)
+	hidS8V2B := mkHost(M * N)
+	hidScV2B := mkHost(M * (N / 32) * 4)
+	outV1B := mkHost(M * D * 4)
+	outV2F16B := mkHost(M * D * 2)
+	wrDstB := mkHost(M * D * 4)
+	wrTokB := mkHost(M * 2 * 4)
+	wrRowB := mkHost(M * 4)
+	wrWtB := mkHost(M * 4)
+	defer func() {
+		for _, b := range []*vk.Buffer{gateB, upB, downB, xS8B, xScB, bktB, jobsB, tilesB, hidF32B, hidS8V1B, hidScV1B, hidS8V2B, hidScV2B, outV1B, outV2F16B, wrDstB, wrTokB, wrRowB, wrWtB} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+	fillRandBytes := func(b *vk.Buffer, sz int) {
+		s := unsafe.Slice((*byte)(b.Mapped), sz)
+		for i := range s {
+			s[i] = byte(rng.Intn(256))
+		}
+	}
+	fillRandBytes(gateB, N*(K/256)*82)
+	fillRandBytes(upB, N*(K/256)*82)
+	fillRandBytes(downB, D*(N/32)*18)
+	// Set valid FP16 block scales (0x3400 = 0.25) so no NaN/Inf in random blocks!
+	for _, pair := range []struct {
+		b  *vk.Buffer
+		bs int
+		nb int
+	}{{gateB, 82, N * (K / 256)}, {upB, 82, N * (K / 256)}, {downB, 18, D * (N / 32)}} {
+		s := unsafe.Slice((*byte)(pair.b.Mapped), pair.nb*pair.bs)
+		for i := 0; i < pair.nb; i++ {
+			s[i*pair.bs] = 0x00
+			s[i*pair.bs+1] = 0x20 // realistic FP16 scale (~0.00098) so Down outputs are O(1..10)!
+		}
+	}
+	for i, s := 0, unsafe.Slice((*int8)(xS8B.Mapped), M*K); i < len(s); i++ {
+		s[i] = int8(rng.Intn(255) - 127)
+	}
+	for i, s := 0, unsafe.Slice((*float32)(xScB.Mapped), M*(K/256)); i < len(s); i++ {
+		s[i] = 0.02
+	}
+	for i, s := 0, unsafe.Slice((*uint32)(bktB.Mapped), M); i < len(s); i++ {
+		s[i] = uint32(i)
+	}
+	job := (*MoEGroupJob)(jobsB.Mapped)
+	*job = MoEGroupJob{BDAGate: gateB.BDA, BDAUp: upB.BDA, BDADown: downB.BDA, TokOff: 0, TokCnt: M, OutOff: 0}
+	tm := unsafe.Slice((*uint32)(tilesB.Mapped), 4)
+	tm[0], tm[1], tm[2], tm[3] = 0, 0, 0, 128
+	for i := 0; i < M; i++ {
+		unsafe.Slice((*uint32)(wrTokB.Mapped), M*2)[i*2] = uint32(i)
+		unsafe.Slice((*uint32)(wrTokB.Mapped), M*2)[i*2+1] = uint32((i << 5) | 1)
+		unsafe.Slice((*uint32)(wrRowB.Mapped), M)[i] = uint32(i)
+		unsafe.Slice((*float32)(wrWtB.Mapped), M)[i] = 1.0
+	}
+
+	pcG1 := GroupedFusedMoEPushConst{JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XFP8Addr: xS8B.BDA, XScaleAddr: xScB.BDA, BucketIdxAddr: bktB.BDA, OutAddr: hidF32B.BDA, LutAddr: lutGridB.BDA, N: N, K: K, WScale: 1.0, TotalMTiles: 2}
+	pcQ1 := QuantPushConst{SrcAddr: hidF32B.BDA, DstAddr: hidS8V1B.BDA, ScaleAddr: hidScV1B.BDA, Rows: M, Cols: N}
+	pcD1 := GroupedFusedMoEPushConst{JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XFP8Addr: hidS8V1B.BDA, XScaleAddr: hidScV1B.BDA, OutAddr: outV1B.BDA, LutAddr: lutNLB.BDA, N: D, K: N, WScale: 1.0, TotalMTiles: 2}
+
+	pcG2 := GroupedFusedMoEV2PushConst{JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XS8Addr: xS8B.BDA, XScAddr: xScB.BDA, BucketIdx: bktB.BDA, OutAddr: hidS8V2B.BDA, OutScAddr: hidScV2B.BDA, LUTAddr: lutGridB.BDA, N: N, K: K, TotalMTiles: 2}
+	pcD2 := GroupedFusedMoEV2PushConst{JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XS8Addr: hidS8V2B.BDA, XScAddr: hidScV2B.BDA, OutAddr: outV2F16B.BDA, LUTAddr: lutNLB.BDA, N: D, K: N, TotalMTiles: 2}
+	pcWR := MoEWaveReducePushConst{SrcAddr: outV2F16B.BDA, DstAddr: wrDstB.BDA, TokOffAddr: wrTokB.BDA, RowAddr: wrRowB.BDA, WtAddr: wrWtB.BDA, UCount: M, Cols: D}
+
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, guV1, unsafe.Pointer(&pcG1), v1Sz, N/32, 2, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, q32P, unsafe.Pointer(&pcQ1), uint32(unsafe.Sizeof(pcQ1)), N/32, M, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, dnV1, unsafe.Pointer(&pcD1), v1Sz, D/64, 2, 1)
+	ctx.CmdBindDispatch(cb, guV2, unsafe.Pointer(&pcG2), v2Sz, N/64, 2, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, dnV2, unsafe.Pointer(&pcD2), v2Sz, D/128, 2, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, pWRF16, unsafe.Pointer(&pcWR), uint32(unsafe.Sizeof(pcWR)), (D+1023)/1024, M, 1)
+	_ = ctx.EndCmd(cb)
+	if err := ctx.SubmitAndWait(0, cb); err != nil {
+		t.Fatal(err)
+	}
+	h1 := unsafe.Slice((*int8)(hidS8V1B.Mapped), M*N)
+	h2 := unsafe.Slice((*int8)(hidS8V2B.Mapped), M*N)
+	s1 := unsafe.Slice((*float32)(hidScV1B.Mapped), M*(N/32))
+	s2 := unsafe.Slice((*float32)(hidScV2B.Mapped), M*(N/32))
+	var hd, hn1, hn2 float64
+	for r := 0; r < M; r++ {
+		for c := 0; c < N; c++ {
+			a := float64(h1[r*N+c]) * float64(s1[r*(N/32)+c/32])
+			b := float64(h2[r*N+c]) * float64(s2[r*(N/32)+c/32])
+			hd += a * b
+			hn1 += a * a
+			hn2 += b * b
+		}
+	}
+	t.Logf("GateUpV2 HidS8*Sc vs V1: cos=%.7f (first 4 sc1=%.4f %.4f %.4f %.4f vs sc2=%.4f %.4f %.4f %.4f)",
+		hd/(math.Sqrt(hn1)*math.Sqrt(hn2)), s1[0], s1[1], s1[2], s1[3], s2[0], s2[1], s2[2], s2[3])
+	o1 := unsafe.Slice((*float32)(outV1B.Mapped), M*D)
+	o2 := unsafe.Slice((*float32)(wrDstB.Mapped), M*D)
+	var dot, n1, n2 float64
+	for i := range o1 {
+		a, b := float64(o1[i]), float64(o2[i])
+		dot += a * b
+		n1 += a * a
+		n2 += b * b
+	}
+	cosM := dot / (math.Sqrt(n1) * math.Sqrt(n2))
+	t.Logf("MoE V2 (GateUpV2+DownV2+WaveReduceF16) vs V1: cos=%.7f", cosM)
+	if cosM < 0.9999 {
+		t.Fatalf("MoE V2 mismatch: cos=%.7f", cosM)
+	}
+
+	// 3. Speed benchmark: 64 experts x 384 tokens = 24,576 tokens (192 M-tiles) on R9700!
+	allocDev := func(bytes uint64) *vk.Buffer {
+		b, err := ctx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	qp, _ := ctx.CreateTimestampPool(6)
+	defer ctx.DestroyQueryPool(qp)
+
+	const nExp, tokPerExp = 64, 384
+	const totTok = nExp * tokPerExp
+	const nTiles = nExp * (tokPerExp / 128) // 192 tiles
+	dXS8 := allocDev(18432 * K)
+	dXSc := allocDev(18432 * (K / 256) * 4)
+	dBkt := mkHost(totTok * 4)
+	dJobs := mkHost(nExp * 48)
+	dTiles := mkHost(nTiles * 8)
+	dGate := allocDev(nExp * N * (K / 256) * 82)
+	dUp := allocDev(nExp * N * (K / 256) * 82)
+	dDown := allocDev(nExp * D * (N / 32) * 18)
+	dHidF32 := allocDev(totTok * N * 4)
+	dHidS8 := allocDev(totTok * N)
+	dHidSc := allocDev(totTok * (N / 32) * 4)
+	dOut := allocDev(totTok * D * 4)
+	defer func() {
+		for _, b := range []*vk.Buffer{dXS8, dXSc, dBkt, dJobs, dTiles, dGate, dUp, dDown, dHidF32, dHidS8, dHidSc, dOut} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+	jbS := unsafe.Slice((*MoEGroupJob)(dJobs.Mapped), nExp)
+	tmS := unsafe.Slice((*uint32)(dTiles.Mapped), nTiles*2)
+	bkS := unsafe.Slice((*uint32)(dBkt.Mapped), totTok)
+	for i := range bkS {
+		bkS[i] = uint32((i * 13) % 18432)
+	}
+	ti := 0
+	for e := 0; e < nExp; e++ {
+		jbS[e] = MoEGroupJob{
+			BDAGate: dGate.BDA + uint64(e*N*(K/256)*82),
+			BDAUp:   dUp.BDA + uint64(e*N*(K/256)*82),
+			BDADown: dDown.BDA + uint64(e*D*(N/32)*18),
+			TokOff:  uint32(e * tokPerExp), TokCnt: tokPerExp, OutOff: uint32(e * tokPerExp),
+		}
+		for m := 0; m < tokPerExp; m += 128 {
+			tmS[ti*2] = uint32(e)
+			tmS[ti*2+1] = uint32(m)
+			ti++
+		}
+	}
+
+	bG1 := GroupedFusedMoEPushConst{JobsAddr: dJobs.BDA, TileMapAddr: dTiles.BDA, XFP8Addr: dXS8.BDA, XScaleAddr: dXSc.BDA, BucketIdxAddr: dBkt.BDA, OutAddr: dHidF32.BDA, LutAddr: lutGridB.BDA, N: N, K: K, WScale: 1.0, TotalMTiles: nTiles}
+	bQ1 := QuantPushConst{SrcAddr: dHidF32.BDA, DstAddr: dHidS8.BDA, ScaleAddr: dHidSc.BDA, Rows: totTok, Cols: N}
+	bD1 := GroupedFusedMoEPushConst{JobsAddr: dJobs.BDA, TileMapAddr: dTiles.BDA, XFP8Addr: dHidS8.BDA, XScaleAddr: dHidSc.BDA, OutAddr: dOut.BDA, LutAddr: lutNLB.BDA, N: D, K: N, WScale: 1.0, TotalMTiles: nTiles}
+	bG2 := GroupedFusedMoEV2PushConst{JobsAddr: dJobs.BDA, TileMapAddr: dTiles.BDA, XS8Addr: dXS8.BDA, XScAddr: dXSc.BDA, BucketIdx: dBkt.BDA, OutAddr: dHidS8.BDA, OutScAddr: dHidSc.BDA, LUTAddr: lutGridB.BDA, N: N, K: K, TotalMTiles: nTiles}
+	bD2 := GroupedFusedMoEV2PushConst{JobsAddr: dJobs.BDA, TileMapAddr: dTiles.BDA, XS8Addr: dHidS8.BDA, XScAddr: dHidSc.BDA, OutAddr: dOut.BDA, LUTAddr: lutNLB.BDA, N: D, K: N, TotalMTiles: nTiles}
+
+	benchV1 := func() (guMS, dnMS float64) {
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdResetQueries(cb, qp, 0, 6)
+		ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+		ctx.CmdBindDispatch(cb, guV1, unsafe.Pointer(&bG1), v1Sz, N/32, nTiles, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdBindDispatch(cb, q32P, unsafe.Pointer(&bQ1), uint32(unsafe.Sizeof(bQ1)), N/32, totTok, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+		ctx.CmdBindDispatch(cb, dnV1, unsafe.Pointer(&bD1), v1Sz, D/64, nTiles, 1)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 2)
+		_ = ctx.EndCmd(cb)
+		_ = ctx.SubmitAndWait(0, cb)
+		ts, _ := ctx.GetTimestamps(qp, 0, 3)
+		ns := float64(ctx.Info.TimestampPeriodNS) / 1e6
+		return float64(ts[1]-ts[0]) * ns, float64(ts[2]-ts[1]) * ns
+	}
+	benchV2 := func() (guMS, dnMS float64) {
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdResetQueries(cb, qp, 0, 6)
+		ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+		ctx.CmdBindDispatch(cb, guV2, unsafe.Pointer(&bG2), v2Sz, N/64, nTiles, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+		ctx.CmdBindDispatch(cb, dnV2, unsafe.Pointer(&bD2), v2Sz, D/128, nTiles, 1)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 2)
+		_ = ctx.EndCmd(cb)
+		_ = ctx.SubmitAndWait(0, cb)
+		ts, _ := ctx.GetTimestamps(qp, 0, 3)
+		ns := float64(ctx.Info.TimestampPeriodNS) / 1e6
+		return float64(ts[1]-ts[0]) * ns, float64(ts[2]-ts[1]) * ns
+	}
+	benchQ2 := func() float64 {
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdResetQueries(cb, qp, 0, 2)
+		ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+		ctx.CmdBindDispatch(cb, dnQ2V2, unsafe.Pointer(&bD2), v2Sz, D/128, nTiles, 1)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+		_ = ctx.EndCmd(cb)
+		_ = ctx.SubmitAndWait(0, cb)
+		ts, _ := ctx.GetTimestamps(qp, 0, 2)
+		return float64(ts[1]-ts[0]) * float64(ctx.Info.TimestampPeriodNS) / 1e6
+	}
+	for i := 0; i < 5; i++ {
+		benchV1()
+		benchV2()
+		benchQ2()
+	}
+	g1, d1 := benchV1()
+	g2, d2 := benchV2()
+	dq2 := benchQ2()
+	t.Logf("Bench 64-exp MoE (24,576 tok): GateUp+Quant %.2f -> %.2f ms (%.2fx!) | Down_IQ4NL %.2f -> %.2f ms (%.2fx!) | Down_Q2_0=%.2f ms | Total %.2f -> %.2f ms (%.2fx FASTER!)",
+		g1, g2, g1/g2, d1, d2, d1/d2, dq2, g1+d1, g2+d2, (g1+d1)/(g2+d2))
+
+	// 4. Verify DownV2(Q2_0) vs DownV1(Q2_0), DownV2(Q5_0) vs DownV1(Q5_0), GateUpV2(IQ2_XXS) vs GateUpV1(IQ2_XXS),
+	//    PrefillQSANormRoPEKV vs QSANormRoPEKVBatch, and QuantizePerRowFP16ToS8 vs QuantizePerRowS8Fast!
+	_ = dnQ2V1
+	q64P, _ := ctx.CreateComputePipeline(QuantizePerBlock64S8Shader(), uint32(unsafe.Sizeof(QuantPushConst{})), 32)
+	defer ctx.DestroyComputePipeline(q64P)
+	dnQ5V1, _ := ctx.CreateComputePipeline(GroupedFusedMoEDownS8Shader(gguf.TypeQ5_0), v1Sz, 32)
+	defer ctx.DestroyComputePipeline(dnQ5V1)
+	dnQ5V2, _ := ctx.CreateComputePipeline(GroupedFusedMoEDownS8V2Shader(gguf.TypeQ5_0), v2Sz, 32)
+	defer ctx.DestroyComputePipeline(dnQ5V2)
+	guXXSV1, _ := ctx.CreateComputePipeline(GroupedFusedMoEGateUpS8Shader(gguf.TypeIQ2_XXS), v1Sz, 32)
+	defer ctx.DestroyComputePipeline(guXXSV1)
+	guXXSV2, _ := ctx.CreateComputePipeline(GroupedFusedMoEGateUpS8V2Shader(gguf.TypeIQ2_XXS, 32), v2Sz, 32)
+	defer ctx.DestroyComputePipeline(guXXSV2)
+
+	// Q2_0 Down check
+	downQ2B := mkHost(D * (N / 64) * 18)
+	fillRandBytes(downQ2B, D*(N/64)*18)
+	for i := 0; i < D*(N/64); i++ {
+		s := unsafe.Slice((*byte)(downQ2B.Mapped), D*(N/64)*18)
+		s[i*18] = 0x00
+		s[i*18+1] = 0x24
+	}
+	hidSc64B := mkHost(M * (N / 64) * 4)
+	defer func() { ctx.DestroyBuffer(downQ2B); ctx.DestroyBuffer(hidSc64B) }()
+	job.BDADown = downQ2B.BDA
+	pcQ64 := QuantPushConst{SrcAddr: hidF32B.BDA, DstAddr: hidS8V1B.BDA, ScaleAddr: hidSc64B.BDA, Rows: M, Cols: N}
+	pcDQ2_1 := GroupedFusedMoEPushConst{JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XFP8Addr: hidS8V1B.BDA, XScaleAddr: hidSc64B.BDA, OutAddr: outV1B.BDA, N: D, K: N, WScale: 1.0, TotalMTiles: 2}
+	pcDQ2_2 := GroupedFusedMoEV2PushConst{JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XS8Addr: hidS8V1B.BDA, XScAddr: hidSc64B.BDA, OutAddr: outV2F16B.BDA, N: D, K: N, TotalMTiles: 2}
+	clear(unsafe.Slice((*float32)(wrDstB.Mapped), M*D))
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, q64P, unsafe.Pointer(&pcQ64), uint32(unsafe.Sizeof(pcQ64)), N/64, M, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, dnQ2V1, unsafe.Pointer(&pcDQ2_1), v1Sz, D/64, 2, 1)
+	ctx.CmdBindDispatch(cb, dnQ2V2, unsafe.Pointer(&pcDQ2_2), v2Sz, D/128, 2, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, pWRF16, unsafe.Pointer(&pcWR), uint32(unsafe.Sizeof(pcWR)), (D+1023)/1024, M, 1)
+	_ = ctx.EndCmd(cb)
+	_ = ctx.SubmitAndWait(0, cb)
+	dot, n1, n2 = 0, 0, 0
+	for i := range o1 {
+		a, b := float64(o1[i]), float64(o2[i])
+		dot += a * b
+		n1 += a * a
+		n2 += b * b
+	}
+	t.Logf("DownV2_Q2_0 vs V1: cos=%.7f", dot/(math.Sqrt(n1)*math.Sqrt(n2)))
+	if dot/(math.Sqrt(n1)*math.Sqrt(n2)) < 0.9999 {
+		t.Fatalf("DownV2_Q2_0 MISMATCH: cos=%.7f", dot/(math.Sqrt(n1)*math.Sqrt(n2)))
+	}
+
+	// Q5_0 Down check
+	downQ5B := mkHost(D * (N / 32) * 22)
+	fillRandBytes(downQ5B, D*(N/32)*22)
+	for i := 0; i < D*(N/32); i++ {
+		s := unsafe.Slice((*byte)(downQ5B.Mapped), D*(N/32)*22)
+		s[i*22] = 0x00
+		s[i*22+1] = 0x24
+	}
+	defer ctx.DestroyBuffer(downQ5B)
+	job.BDADown = downQ5B.BDA
+	pcDQ5_1 := GroupedFusedMoEPushConst{JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XFP8Addr: hidS8V2B.BDA, XScaleAddr: hidScV2B.BDA, OutAddr: outV1B.BDA, N: D, K: N, WScale: 1.0, TotalMTiles: 2}
+	pcDQ5_2 := GroupedFusedMoEV2PushConst{JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XS8Addr: hidS8V2B.BDA, XScAddr: hidScV2B.BDA, OutAddr: outV2F16B.BDA, N: D, K: N, TotalMTiles: 2}
+	clear(unsafe.Slice((*float32)(wrDstB.Mapped), M*D))
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, dnQ5V1, unsafe.Pointer(&pcDQ5_1), v1Sz, D/64, 2, 1)
+	ctx.CmdBindDispatch(cb, dnQ5V2, unsafe.Pointer(&pcDQ5_2), v2Sz, D/128, 2, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, pWRF16, unsafe.Pointer(&pcWR), uint32(unsafe.Sizeof(pcWR)), (D+1023)/1024, M, 1)
+	_ = ctx.EndCmd(cb)
+	_ = ctx.SubmitAndWait(0, cb)
+	dot, n1, n2 = 0, 0, 0
+	for i := range o1 {
+		a, b := float64(o1[i]), float64(o2[i])
+		dot += a * b
+		n1 += a * a
+		n2 += b * b
+	}
+	t.Logf("DownV2_Q5_0 vs V1: cos=%.7f", dot/(math.Sqrt(n1)*math.Sqrt(n2)))
+	if dot/(math.Sqrt(n1)*math.Sqrt(n2)) < 0.9999 {
+		t.Fatalf("DownV2_Q5_0 MISMATCH: cos=%.7f", dot/(math.Sqrt(n1)*math.Sqrt(n2)))
+	}
+
+	// PrefillQSANormRoPEKV vs QSANormRoPEKVBatch check!
+	pQOld, _ := ctx.CreateComputePipeline(QSANormRoPEKVBatchShader(), uint32(unsafe.Sizeof(QSANormRoPEKVBatchPushConst{})), 32)
+	defer ctx.DestroyComputePipeline(pQOld)
+	pQNew, _ := ctx.CreateComputePipeline(PrefillQSANormRoPEKVShader(), uint32(unsafe.Sizeof(QSANormRoPEKVBatchPushConst{})), 32)
+	defer ctx.DestroyComputePipeline(pQNew)
+	const qT = 16
+	q1B := mkHost(qT * 24 * 512 * 4)
+	q2B := mkHost(qT * 24 * 512 * 4)
+	kiB := mkHost(qT * 512 * 4)
+	viB := mkHost(qT * 512 * 4)
+	qnB := mkHost(256 * 4)
+	knB := mkHost(256 * 4)
+	kc1B := mkHost(qT * 512)
+	vc1B := mkHost(qT * 512)
+	ks1B := mkHost(qT * 2 * 4)
+	vs1B := mkHost(qT * 2 * 4)
+	kc2B := mkHost(qT * 512)
+	vc2B := mkHost(qT * 512)
+	ks2B := mkHost(qT * 2 * 4)
+	vs2B := mkHost(qT * 2 * 4)
+	defer func() {
+		for _, b := range []*vk.Buffer{q1B, q2B, kiB, viB, qnB, knB, kc1B, vc1B, ks1B, vs1B, kc2B, vc2B, ks2B, vs2B} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+	for i, s := 0, unsafe.Slice((*float32)(q1B.Mapped), qT*24*512); i < len(s); i++ {
+		v := float32(rng.NormFloat64())
+		s[i] = v
+		unsafe.Slice((*float32)(q2B.Mapped), qT*24*512)[i] = v
+	}
+	for i, s := 0, unsafe.Slice((*float32)(kiB.Mapped), qT*512); i < len(s); i++ {
+		s[i] = float32(rng.NormFloat64())
+		unsafe.Slice((*float32)(viB.Mapped), qT*512)[i] = float32(rng.NormFloat64())
+	}
+	for i := 0; i < 256; i++ {
+		unsafe.Slice((*float32)(qnB.Mapped), 256)[i] = float32(0.5 + rng.Float64())
+		unsafe.Slice((*float32)(knB.Mapped), 256)[i] = float32(0.5 + rng.Float64())
+	}
+	pcOld := QSANormRoPEKVBatchPushConst{QFullAddr: q1B.BDA, KInAddr: kiB.BDA, VInAddr: viB.BDA, QNormWAddr: qnB.BDA, KNormWAddr: knB.BDA, KCacheAddr: kc1B.BDA, VCacheAddr: vc1B.BDA, KScaleAddr: ks1B.BDA, VScaleAddr: vs1B.BDA, BasePos: 7, ResidentCells: qT}
+	pcNew := QSANormRoPEKVBatchPushConst{QFullAddr: q2B.BDA, KInAddr: kiB.BDA, VInAddr: viB.BDA, QNormWAddr: qnB.BDA, KNormWAddr: knB.BDA, KCacheAddr: kc2B.BDA, VCacheAddr: vc2B.BDA, KScaleAddr: ks2B.BDA, VScaleAddr: vs2B.BDA, BasePos: 7, ResidentCells: qT}
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, pQOld, unsafe.Pointer(&pcOld), uint32(unsafe.Sizeof(pcOld)), 26, qT, 1)
+	ctx.CmdBindDispatch(cb, pQNew, unsafe.Pointer(&pcNew), uint32(unsafe.Sizeof(pcNew)), 4, qT, 1)
+	_ = ctx.EndCmd(cb)
+	_ = ctx.SubmitAndWait(0, cb)
+	maxQDiff := 0.0
+	qs1 := unsafe.Slice((*float32)(q1B.Mapped), qT*24*512)
+	qs2 := unsafe.Slice((*float32)(q2B.Mapped), qT*24*512)
+	for i := range qs1 {
+		if d := math.Abs(float64(qs1[i] - qs2[i])); d > maxQDiff {
+			maxQDiff = d
+		}
+	}
+	kMism := 0
+	for i := 0; i < qT*512; i++ {
+		if unsafe.Slice((*int8)(kc1B.Mapped), qT*512)[i] != unsafe.Slice((*int8)(kc2B.Mapped), qT*512)[i] {
+			kMism++
+		}
+		if unsafe.Slice((*int8)(vc1B.Mapped), qT*512)[i] != unsafe.Slice((*int8)(vc2B.Mapped), qT*512)[i] {
+			kMism++
+		}
+	}
+	t.Logf("PrefillQSANormRoPEKV vs Batch: maxQDiff=%.2e kvByteMism=%d/%d", maxQDiff, kMism, qT*1024)
+	if maxQDiff > 1e-4 || kMism > 8 {
+		t.Fatalf("PrefillQSANormRoPEKV MISMATCH: maxQDiff=%.2e kvByteMism=%d", maxQDiff, kMism)
+	}
+}
+
+func TestPrefillPLER9700(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+	pool, _ := ctx.CreateCommandPool()
+	defer ctx.DestroyCommandPool(pool)
+	cb, _ := ctx.AllocCommandBuffer(pool)
+
+	pcSz := uint32(unsafe.Sizeof(PLEBatchPushConst{}))
+	prepSPV := PrefillPLEPrepShader()
+	validateSPIRVIfToolAvailable(t, "PrefillPLEPrep", prepSPV)
+	convSPV := PrefillPLEConvAddShader()
+	validateSPIRVIfToolAvailable(t, "PrefillPLEConvAdd", convSPV)
+
+	pPrep, err := ctx.CreateComputePipeline(prepSPV, pcSz, 32)
+	if err != nil {
+		t.Fatalf("compile PrefillPLEPrep: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pPrep)
+	pConv, err := ctx.CreateComputePipeline(convSPV, pcSz, 32)
+	if err != nil {
+		t.Fatalf("compile PrefillPLEConvAdd: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pConv)
+	pRef, _ := ctx.CreateComputePipeline(PLEApplyBatchShader(), pcSz, 32)
+	defer ctx.DestroyComputePipeline(pRef)
+	pCommit, _ := ctx.CreateComputePipeline(PLECommitShader(), pcSz, 32)
+	defer ctx.DestroyComputePipeline(pCommit)
+
+	mk := func(n int) *vk.Buffer {
+		b, err := ctx.CreateBuffer(uint64(n*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = ctx.MapBuffer(b)
+		return b
+	}
+
+	const T = 37
+	const HCD = 10240
+	const D = 2560
+	rRef := mk(T * HCD)
+	rFast := mk(T * HCD)
+	keyB := mk(T * HCD)
+	valB := mk(T * D)
+	nKeyB := mk(HCD)
+	nQB := mk(HCD)
+	nConvB := mk(HCD)
+	convWB := mk(HCD * 4)
+	histRef := mk(9 * HCD)
+	histFast := mk(9 * HCD)
+	pendRef := mk(16 * HCD)
+	pendFast := mk(T * HCD)
+	defer func() {
+		for _, b := range []*vk.Buffer{rRef, rFast, keyB, valB, nKeyB, nQB, nConvB, convWB, histRef, histFast, pendRef, pendFast} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+
+	rng := rand.New(rand.NewSource(77))
+	fill := func(b *vk.Buffer, n int) {
+		s := unsafe.Slice((*float32)(b.Mapped), n)
+		for i := range s {
+			s[i] = float32(rng.NormFloat64() * 0.5)
+		}
+	}
+	fill(rRef, T*HCD)
+	copy(unsafe.Slice((*float32)(rFast.Mapped), T*HCD), unsafe.Slice((*float32)(rRef.Mapped), T*HCD))
+	fill(keyB, T*HCD)
+	fill(valB, T*D)
+	fill(nKeyB, HCD)
+	fill(nQB, HCD)
+	fill(nConvB, HCD)
+	fill(convWB, HCD*4)
+	fill(histRef, 9*HCD)
+	copy(unsafe.Slice((*float32)(histFast.Mapped), 9*HCD), unsafe.Slice((*float32)(histRef.Mapped), 9*HCD))
+
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	for tOff := 0; tOff < T; tOff += 16 {
+		bt := T - tOff
+		if bt > 16 {
+			bt = 16
+		}
+		pc := PLEBatchPushConst{
+			RAddr: rRef.BDA + uint64(tOff*HCD*4), KeyAddr: keyB.BDA + uint64(tOff*HCD*4), ValAddr: valB.BDA + uint64(tOff*D*4),
+			NormKeyAddr: nKeyB.BDA, NormQAddr: nQB.BDA, NormConvAddr: nConvB.BDA, ConvWAddr: convWB.BDA,
+			HistAddr: histRef.BDA, PendingAddr: pendRef.BDA, BatchT: uint32(bt),
+		}
+		ctx.CmdBindDispatch(cb, pRef, unsafe.Pointer(&pc), pcSz, 4, 1, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdBindDispatch(cb, pCommit, unsafe.Pointer(&pc), pcSz, HCD/128, 1, 1)
+		ctx.CmdBarrierCompute(cb)
+	}
+	pcFast := PLEBatchPushConst{
+		RAddr: rFast.BDA, KeyAddr: keyB.BDA, ValAddr: valB.BDA,
+		NormKeyAddr: nKeyB.BDA, NormQAddr: nQB.BDA, NormConvAddr: nConvB.BDA, ConvWAddr: convWB.BDA,
+		HistAddr: histFast.BDA, PendingAddr: pendFast.BDA, BatchT: T,
+	}
+	ctx.CmdBindDispatch(cb, pPrep, unsafe.Pointer(&pcFast), pcSz, 4, T, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, pConv, unsafe.Pointer(&pcFast), pcSz, HCD/128, T, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, pCommit, unsafe.Pointer(&pcFast), pcSz, HCD/128, 1, 1)
+	_ = ctx.EndCmd(cb)
+	if err := ctx.SubmitAndWait(0, cb); err != nil {
+		t.Fatal(err)
+	}
+
+	maxR := 0.0
+	aR := unsafe.Slice((*float32)(rRef.Mapped), T*HCD)
+	bR := unsafe.Slice((*float32)(rFast.Mapped), T*HCD)
+	for i := range aR {
+		if d := math.Abs(float64(aR[i] - bR[i])); d > maxR {
+			maxR = d
+		}
+	}
+	maxH := 0.0
+	aH := unsafe.Slice((*float32)(histRef.Mapped), 9*HCD)
+	bH := unsafe.Slice((*float32)(histFast.Mapped), 9*HCD)
+	for i := range aH {
+		if d := math.Abs(float64(aH[i] - bH[i])); d > maxH {
+			maxH = d
+		}
+	}
+	t.Logf("Parallel PLE vs serial PLEApplyBatch (T=%d): maxRDiff=%.2e maxHistDiff=%.2e", T, maxR, maxH)
+	if maxR > 1e-5 || maxH > 1e-5 {
+		t.Fatalf("PLE mismatch: maxR=%.2e maxH=%.2e", maxR, maxH)
+	}
+}
+
+func TestCoopMatrixExtractLayoutR9700(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+	pool, _ := ctx.CreateCommandPool()
+	defer ctx.DestroyCommandPool(pool)
+	cb, _ := ctx.AllocCommandBuffer(pool)
+
+	// Build a tiny shader that loads 16x16 S32 [r*100+c] via CoopMatrixLoadKHR and extracts e=0..7 via OpCompositeExtract!
+	kb := NewKernelBuilder(32, []uint32{PCTypeU64, PCTypeU64}, []uint32{0, 8}, true)
+	kb.M.Capability(CapCooperativeMatrixKHR)
+	kb.M.Extension("SPV_KHR_cooperative_matrix")
+	c16 := kb.M.ConstantU32(kb.TU32, 16)
+	cUseAcc := kb.M.ConstantU32(kb.TU32, CoopUseAccumulator)
+	cRowMajor := kb.M.ConstantU32(kb.TU32, CoopLayoutRowMajor)
+	tMatS32 := kb.M.TypeCoopMatrix(kb.TS32, kb.CScopeSub, c16, c16, cUseAcc)
+	smem, ptrS := kb.DeclareWorkgroupU32(256)
+	kb.BeginMain(32)
+	lane := kb.SubLane()
+	inBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+	outBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+	for e := uint32(0); e < 8; e++ {
+		idx := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, e*32))
+		kb.StoreSharedU32(smem, ptrS, idx, kb.LoadU32(inBuf, idx))
+	}
+	kb.WorkgroupBarrier()
+	ptr0 := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrS, ptr0, smem, kb.C0)
+	mat := kb.M.NewID()
+	kb.M.Op(OpCooperativeMatrixLoadKHR, tMatS32, mat, ptr0, cRowMajor, c16)
+	for e := uint32(0); e < 8; e++ {
+		v := kb.Extract(kb.TS32, mat, e)
+		kb.StoreU32(outBuf, kb.IAdd(kb.IMul(lane, kb.C8), kb.M.ConstantU32(kb.TU32, e)), kb.BitcastU32(v))
+	}
+	spv := kb.EndMain()
+	validateSPIRVIfToolAvailable(t, "CoopExtractProbe", spv)
+	pipe, err := ctx.CreateComputePipeline(spv, 16, 32)
+	if err != nil {
+		t.Fatalf("compile probe: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pipe)
+
+	inB, _ := ctx.CreateBuffer(256*4, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	outB, _ := ctx.CreateBuffer(256*4, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	_, _ = ctx.MapBuffer(inB)
+	_, _ = ctx.MapBuffer(outB)
+	defer func() { ctx.DestroyBuffer(inB); ctx.DestroyBuffer(outB) }()
+	inS := unsafe.Slice((*uint32)(inB.Mapped), 256)
+	for r := 0; r < 16; r++ {
+		for c := 0; c < 16; c++ {
+			inS[r*16+c] = uint32(r*100 + c)
+		}
+	}
+	pc := [2]uint64{inB.BDA, outB.BDA}
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), 16, 1, 1, 1)
+	_ = ctx.EndCmd(cb)
+	if err := ctx.SubmitAndWait(0, cb); err != nil {
+		t.Fatal(err)
+	}
+	outS := unsafe.Slice((*uint32)(outB.Mapped), 256)
+	for _, lane := range []int{0, 1, 15, 16, 17, 31} {
+		t.Logf("lane=%2d: %v", lane, outS[lane*8:(lane+1)*8])
+	}
+}

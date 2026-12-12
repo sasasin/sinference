@@ -43,6 +43,7 @@ const (
 	OpControlBarrier        uint16 = 224
 	OpAtomicIAdd            uint16 = 234
 	OpGroupNonUniformShuffleXor uint16 = 346
+	OpGroupNonUniformIAdd       uint16 = 349
 	OpGroupNonUniformFAdd       uint16 = 350
 	OpGroupNonUniformUMin       uint16 = 354
 	OpGroupNonUniformFMax       uint16 = 358
@@ -70,10 +71,12 @@ const (
 	GLSLSin            uint32 = 13
 	GLSLCos            uint32 = 14
 	GLSLExp            uint32 = 27
+	GLSLExp2           uint32 = 29
 	GLSLLog            uint32 = 28
 	GLSLSqrt           uint32 = 31
 	GLSLFMax           uint32 = 40
 	GLSLFma            uint32 = 50
+	GLSLPackHalf2x16   uint32 = 58
 	GLSLUnpackHalf2x16 uint32 = 62
 )
 
@@ -341,6 +344,20 @@ func (kb *KernelBuilder) StoreVec4F32(bufV4, idx, val uint32) {
 	kb.M.Op(OpStore, p, val, MemAccessAligned, 16)
 }
 
+func (kb *KernelBuilder) StoreVec4U32(bufV4, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec4U32, p, bufV4, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned, 16)
+}
+
+func (kb *KernelBuilder) PackHalf2x16(a, b uint32) uint32 {
+	v2 := kb.M.NewID()
+	kb.M.Op(OpCompositeConstruct, kb.TVec2F32, v2, a, b)
+	r := kb.M.NewID()
+	kb.M.Op(OpExtInst, kb.TU32, r, kb.GLSL, GLSLPackHalf2x16, v2)
+	return r
+}
+
 func (kb *KernelBuilder) LoadVec4U32(bufV4, idx uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrVec4U32, p, bufV4, kb.C0, idx)
@@ -433,6 +450,20 @@ func (kb *KernelBuilder) LoadU16AsU32(bufU16, idx uint32) uint32 {
 	v32 := kb.M.NewID()
 	kb.M.Op(OpUConvert, kb.TU32, v32, v16)
 	return v32
+}
+
+func (kb *KernelBuilder) LoadU16(bufU16, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrU16, p, bufU16, kb.C0, idx)
+	v16 := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU16, v16, p, MemAccessAligned, 2)
+	return v16
+}
+
+func (kb *KernelBuilder) StoreU16(bufU16, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrU16, p, bufU16, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned, 2)
 }
 
 func (kb *KernelBuilder) LoadU8AsU32(bufU8, idx uint32) uint32 {
@@ -593,6 +624,7 @@ func (kb *KernelBuilder) ExtF32(inst uint32, args ...uint32) uint32 {
 }
 
 func (kb *KernelBuilder) Exp(a uint32) uint32     { return kb.ExtF32(GLSLExp, a) }
+func (kb *KernelBuilder) Exp2(a uint32) uint32    { return kb.ExtF32(GLSLExp2, a) }
 func (kb *KernelBuilder) Log(a uint32) uint32     { return kb.ExtF32(GLSLLog, a) }
 func (kb *KernelBuilder) Sqrt(a uint32) uint32    { return kb.ExtF32(GLSLSqrt, a) }
 func (kb *KernelBuilder) FAbs(a uint32) uint32    { return kb.ExtF32(GLSLFAbs, a) }
@@ -609,9 +641,21 @@ func (kb *KernelBuilder) SiLU(x uint32) uint32 {
 	return kb.FMul(x, kb.Sigmoid(x))
 }
 
+func (kb *KernelBuilder) SubgroupUAdd(v uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpGroupNonUniformIAdd, kb.TU32, r, kb.CScopeSub, GroupOpReduce, v)
+	return r
+}
+
 func (kb *KernelBuilder) SubgroupFAdd(v uint32) uint32 {
 	r := kb.M.NewID()
 	kb.M.Op(OpGroupNonUniformFAdd, kb.TF32, r, kb.CScopeSub, GroupOpReduce, v)
+	return r
+}
+
+func (kb *KernelBuilder) SubgroupInclusiveAddF32(v uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpGroupNonUniformFAdd, kb.TF32, r, kb.CScopeSub, uint32(1), v) // GroupOperationInclusiveScan
 	return r
 }
 
@@ -629,6 +673,12 @@ func (kb *KernelBuilder) SubgroupUMin(v uint32) uint32 {
 func (kb *KernelBuilder) SubgroupShuffleXorF32(v, mask uint32) uint32 {
 	r := kb.M.NewID()
 	kb.M.Op(OpGroupNonUniformShuffleXor, kb.TF32, r, kb.CScopeSub, v, mask)
+	return r
+}
+
+func (kb *KernelBuilder) SubgroupShuffleXorU32(v, mask uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpGroupNonUniformShuffleXor, kb.TU32, r, kb.CScopeSub, v, mask)
 	return r
 }
 
@@ -718,6 +768,35 @@ func (kb *KernelBuilder) ForU32Accum(start, end, step, initAcc uint32, body func
 }
 
 // ForU32 emits a structured for (i = start; i < end; i += step) loop without accumulator.
+// ForU32DontUnroll emits a counted u32 loop with LoopControlDontUnroll (0x2) to keep CodeB compact inside RDNA4 32 KB L0 I$!
+func (kb *KernelBuilder) ForU32DontUnroll(start, end, step uint32, body func(i uint32)) {
+	preBlock := kb.CurBlock()
+	lblHdr := kb.M.NewID()
+	lblBody := kb.M.NewID()
+	lblCont := kb.M.NewID()
+	lblExit := kb.M.NewID()
+
+	kb.M.Op(OpBranch, lblHdr)
+	kb.Label(lblHdr)
+	phiI := kb.M.NewID()
+	nextI := kb.M.NewID()
+	kb.M.Op(OpPhi, kb.TU32, phiI, start, preBlock, nextI, lblCont)
+
+	cond := kb.ULt(phiI, end)
+	kb.M.Op(OpLoopMerge, lblExit, lblCont, uint32(2)) // LoopControlDontUnroll
+	kb.M.Op(OpBranchConditional, cond, lblBody, lblExit)
+
+	kb.Label(lblBody)
+	body(phiI)
+	kb.M.Op(OpBranch, lblCont)
+
+	kb.Label(lblCont)
+	kb.M.Op(OpIAdd, kb.TU32, nextI, phiI, step)
+	kb.M.Op(OpBranch, lblHdr)
+
+	kb.Label(lblExit)
+}
+
 func (kb *KernelBuilder) ForU32(start, end, step uint32, body func(i uint32)) {
 	preBlock := kb.CurBlock()
 	lblHdr := kb.M.NewID()
@@ -793,6 +872,32 @@ func (kb *KernelBuilder) LoadSharedU32(smemVar, ptrElemT, idx uint32) uint32 {
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
 	v := kb.M.NewID()
 	kb.M.Op(OpLoad, kb.TU32, v, p)
+	return v
+}
+
+// DeclareWorkgroupVec2U32 declares a workgroup-shared uvec2 array (for 64-bit ds_read_b64 / ds_write_b64!).
+func (kb *KernelBuilder) DeclareWorkgroupVec2U32(n uint32) (uint32, uint32, uint32) {
+	tV2 := kb.M.TypeVector(kb.TU32, 2)
+	cLen := kb.M.ConstantU32(kb.TU32, n)
+	tArr := kb.M.TypeArray(tV2, cLen)
+	tPtrArr := kb.M.TypePointer(StorageWorkgroup, tArr)
+	tPtrElem := kb.M.TypePointer(StorageWorkgroup, tV2)
+	v := kb.M.GlobalVar(tPtrArr, StorageWorkgroup)
+	kb.IfaceVars = append(kb.IfaceVars, v)
+	return v, tPtrElem, tV2
+}
+
+func (kb *KernelBuilder) StoreSharedVec2U32(smemVar, ptrElemT, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	kb.M.Op(OpStore, p, val)
+}
+
+func (kb *KernelBuilder) LoadSharedVec2U32(smemVar, ptrElemT, tV2, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, tV2, v, p)
 	return v
 }
 

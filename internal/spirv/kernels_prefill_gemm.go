@@ -212,6 +212,16 @@ func QuantizePerTokenFP8Shader() []uint32 {
 // or per-256-block S8 (per256=true) + FP32 scales in ~45 us, enabling pure 396-TOPS S8xS8->S32 CoopMatrix GEMM!
 // Grid = (Rows, 1, 1) for per-row; Grid = (Cols/256, Rows, 1) for per-256-block. local_size_x = 256.
 func DequantQ8_0SoAToInt8Shader(per256 bool) []uint32 {
+	if per256 {
+		return DequantQ8_0SoAToInt8BlockShader(256)
+	}
+	return DequantQ8_0SoAToInt8BlockShader(0)
+}
+
+// DequantQ8_0SoAToInt8BlockShader converts Q8_0_SoA [Rows, Cols] into per-row (kBlock=0), per-256 (kBlock=256),
+// or per-512 (kBlock=512) S8 + FP32 scales.
+// Grid = (Rows, 1, 1) for kBlock=0; (Cols/kBlock, Rows, 1) for kBlock=256 or 512. local_size_x = 256.
+func DequantQ8_0SoAToInt8BlockShader(kBlock uint32) []uint32 {
 	const localX = 256
 	kb := NewKernelBuilder(localX, []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}, []uint32{0, 8, 16, 24, 28}, true)
 	smem, ptrSmem := kb.DeclareWorkgroupF32(8)
@@ -223,9 +233,9 @@ func DequantQ8_0SoAToInt8Shader(per256 bool) []uint32 {
 	rows := kb.LoadPC(3, kb.TU32)
 	cols := kb.LoadPC(4, kb.TU32)
 
-	var row, blk256 uint32
-	if per256 {
-		blk256 = kb.WGIdX()
+	var row, blk uint32
+	if kBlock > 0 {
+		blk = kb.WGIdX()
 		row = kb.WGIdY()
 	} else {
 		row = kb.WGIdX()
@@ -251,8 +261,41 @@ func DequantQ8_0SoAToInt8Shader(per256 bool) []uint32 {
 		scBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 		dstRowOff := kb.IMul(row, cols)
 
-		if per256 {
-			cStart := kb.Shl(blk256, kb.C8)
+		if kBlock == 512 {
+			cStart := kb.Shl(blk, kb.M.ConstantU32(kb.TU32, 9))
+			col0 := kb.IAdd(cStart, lid)
+			col1 := kb.IAdd(col0, c256)
+			d0 := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, kb.Shr(col0, kb.C5)))
+			d1 := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, kb.Shr(col1, kb.C5)))
+			vf0 := kb.FMul(d0, kb.LoadS8AsF32(qsS8Buf, col0))
+			vf1 := kb.FMul(d1, kb.LoadS8AsF32(qsS8Buf, col1))
+			subM := kb.SubgroupFMax(kb.FMax(kb.FAbs(vf0), kb.FAbs(vf1)))
+			kb.If(kb.IEq(lane, kb.C0), func() { kb.StoreSharedF32(smem, ptrSmem, subID, subM) })
+			kb.WorkgroupBarrier()
+			maxAbs := kb.LoadSharedF32(smem, ptrSmem, kb.C0)
+			for s := uint32(1); s < 8; s++ {
+				maxAbs = kb.FMax(maxAbs, kb.LoadSharedF32(smem, ptrSmem, kb.M.ConstantU32(kb.TU32, s)))
+			}
+			sc := kb.FMul(maxAbs, cfInv127)
+			invSc := kb.Select(kb.TF32, kb.FGt(maxAbs, cfTiny), kb.FDiv(cf127, maxAbs), kb.CF0)
+			kb.If(kb.IEq(lid, kb.C0), func() {
+				nb512 := kb.Shr(cols, kb.M.ConstantU32(kb.TU32, 9))
+				kb.StoreF32(scBuf, kb.IAdd(kb.IMul(row, nb512), blk), sc)
+			})
+			for i, col := range [2]uint32{col0, col1} {
+				vf := vf0
+				if i == 1 {
+					vf = vf1
+				}
+				qf := kb.ExtF32(GLSLFClamp, kb.ExtF32(GLSLRoundEven, kb.FMul(vf, invSc)), cfNeg127, cf127)
+				qs32 := kb.M.NewID()
+				kb.M.Op(OpConvertFToS, kb.TS32, qs32, qf)
+				qs8 := kb.M.NewID()
+				kb.M.Op(OpSConvert, kb.TS8, qs8, qs32)
+				kb.StoreS8(dstBuf, kb.IAdd(dstRowOff, col), qs8)
+			}
+		} else if kBlock == 256 {
+			cStart := kb.Shl(blk, kb.C8)
 			col := kb.IAdd(cStart, lid)
 			b32 := kb.Shr(col, kb.C5)
 			d := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, b32))
@@ -268,7 +311,7 @@ func DequantQ8_0SoAToInt8Shader(per256 bool) []uint32 {
 			invSc := kb.Select(kb.TF32, kb.FGt(maxAbs, cfTiny), kb.FDiv(cf127, maxAbs), kb.CF0)
 			kb.If(kb.IEq(lid, kb.C0), func() {
 				nb256 := kb.Shr(cols, kb.C8)
-				kb.StoreF32(scBuf, kb.IAdd(kb.IMul(row, nb256), blk256), sc)
+				kb.StoreF32(scBuf, kb.IAdd(kb.IMul(row, nb256), blk), sc)
 			})
 			qf := kb.ExtF32(GLSLFClamp, kb.ExtF32(GLSLRoundEven, kb.FMul(vf, invSc)), cfNeg127, cf127)
 			qs32 := kb.M.NewID()
@@ -2270,6 +2313,16 @@ func ScaleBySigmoidDotShader() []uint32 {
 // Used for attn_gate, attn_q, attn_k, attn_v, and attn_output (K=6144 per256=true).
 // Grid = (Rows, 1, 1) if !per256, or (Cols/256, Rows, 1) if per256; local_size_x = 256.
 func DequantQ6_KToInt8Shader(per256 bool) []uint32 {
+	if per256 {
+		return DequantQ6_KToInt8BlockShader(256)
+	}
+	return DequantQ6_KToInt8BlockShader(0)
+}
+
+// DequantQ6_KToInt8BlockShader converts a Q6_K dense weight matrix [Rows, Cols] into per-row (kBlock=0),
+// per-256 (kBlock=256), or per-512 (kBlock=512) S8 + FP32 scales.
+// Grid = (Rows, 1, 1) if kBlock=0; (Cols/kBlock, Rows, 1) if kBlock=256 or 512. local_size_x = 256.
+func DequantQ6_KToInt8BlockShader(kBlock uint32) []uint32 {
 	const localX = 256
 	kb := NewKernelBuilder(localX, []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}, []uint32{0, 8, 16, 24, 28}, true)
 	smem, ptrSmem := kb.DeclareWorkgroupF32(8)
@@ -2281,9 +2334,9 @@ func DequantQ6_KToInt8Shader(per256 bool) []uint32 {
 	rows := kb.LoadPC(3, kb.TU32)
 	cols := kb.LoadPC(4, kb.TU32)
 
-	var row, blk256 uint32
-	if per256 {
-		blk256 = kb.WGIdX()
+	var row, blk uint32
+	if kBlock > 0 {
+		blk = kb.WGIdX()
 		row = kb.WGIdY()
 	} else {
 		row = kb.WGIdX()
@@ -2337,8 +2390,39 @@ func DequantQ6_KToInt8Shader(per256 bool) []uint32 {
 			return kb.FMul(kb.FMul(d, sc), qVal)
 		}
 
-		if per256 {
-			vf := decodeElem(blk256)
+		if kBlock == 512 {
+			b0 := kb.Shl(blk, kb.C1)
+			b1 := kb.IAdd(b0, kb.C1)
+			vf0 := decodeElem(b0)
+			vf1 := decodeElem(b1)
+			subM := kb.SubgroupFMax(kb.FMax(kb.FAbs(vf0), kb.FAbs(vf1)))
+			kb.If(kb.IEq(lane, kb.C0), func() { kb.StoreSharedF32(smem, ptrSmem, subID, subM) })
+			kb.WorkgroupBarrier()
+			maxAbs := kb.LoadSharedF32(smem, ptrSmem, kb.C0)
+			for s := uint32(1); s < 8; s++ {
+				maxAbs = kb.FMax(maxAbs, kb.LoadSharedF32(smem, ptrSmem, kb.M.ConstantU32(kb.TU32, s)))
+			}
+			sc := kb.FMul(maxAbs, cfInv127)
+			invSc := kb.Select(kb.TF32, kb.FGt(maxAbs, cfTiny), kb.FDiv(cf127, maxAbs), kb.CF0)
+			kb.If(kb.IEq(lid, kb.C0), func() {
+				nb512 := kb.Shr(cols, kb.M.ConstantU32(kb.TU32, 9))
+				kb.StoreF32(scBuf, kb.IAdd(kb.IMul(row, nb512), blk), sc)
+			})
+			for i, bIdx := range [2]uint32{b0, b1} {
+				vf := vf0
+				if i == 1 {
+					vf = vf1
+				}
+				qf := kb.ExtF32(GLSLFClamp, kb.ExtF32(GLSLRoundEven, kb.FMul(vf, invSc)), cfNeg127, cf127)
+				qs32 := kb.M.NewID()
+				kb.M.Op(OpConvertFToS, kb.TS32, qs32, qf)
+				qs8 := kb.M.NewID()
+				kb.M.Op(OpSConvert, kb.TS8, qs8, qs32)
+				col := kb.IAdd(kb.Shl(bIdx, kb.C8), lid)
+				kb.StoreS8(dstBuf, kb.IAdd(dstRowOff, col), qs8)
+			}
+		} else if kBlock == 256 {
+			vf := decodeElem(blk)
 			subM := kb.SubgroupFMax(kb.FAbs(vf))
 			kb.If(kb.IEq(lane, kb.C0), func() { kb.StoreSharedF32(smem, ptrSmem, subID, subM) })
 			kb.WorkgroupBarrier()
@@ -2349,14 +2433,14 @@ func DequantQ6_KToInt8Shader(per256 bool) []uint32 {
 			sc := kb.FMul(maxAbs, cfInv127)
 			invSc := kb.Select(kb.TF32, kb.FGt(maxAbs, cfTiny), kb.FDiv(cf127, maxAbs), kb.CF0)
 			kb.If(kb.IEq(lid, kb.C0), func() {
-				kb.StoreF32(scBuf, kb.IAdd(kb.IMul(row, nb256), blk256), sc)
+				kb.StoreF32(scBuf, kb.IAdd(kb.IMul(row, nb256), blk), sc)
 			})
 			qf := kb.ExtF32(GLSLFClamp, kb.ExtF32(GLSLRoundEven, kb.FMul(vf, invSc)), cfNeg127, cf127)
 			qs32 := kb.M.NewID()
 			kb.M.Op(OpConvertFToS, kb.TS32, qs32, qf)
 			qs8 := kb.M.NewID()
 			kb.M.Op(OpSConvert, kb.TS8, qs8, qs32)
-			col := kb.IAdd(kb.Shl(blk256, kb.C8), lid)
+			col := kb.IAdd(kb.Shl(blk, kb.C8), lid)
 			kb.StoreS8(dstBuf, kb.IAdd(dstRowOff, col), qs8)
 		} else {
 			maxPart := kb.ForU32Accum(kb.C0, nb256, kb.C1, kb.CF0, func(b, curMax uint32) uint32 {

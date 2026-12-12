@@ -98,6 +98,77 @@ func TestPrefillOpsQ16ESPAndGDNR9700(t *testing.T) {
 		t.Logf("PLEDecodeIQ4NL (T=%d, uniq=%d): maxDiff=%.2e (0-ULP!)", T, uniqCount, maxDiff)
 	})
 
+	t.Run("BroadcastEmbIQ4XS_MatchesCPU", func(t *testing.T) {
+		pEmb, err := ctx.CreateComputePipeline(PrefillBroadcastEmbIQ4XSShader(), uint32(unsafe.Sizeof(PrefillBroadcastEmbIQ4XSPushConst{})), 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctx.DestroyComputePipeline(pEmb)
+
+		const T = 6
+		const D = 2560
+		const rowBytes = (D / 256) * 136
+		rawB, rawP := allocHost(T * rowBytes)
+		defer ctx.DestroyBuffer(rawB)
+		rawBytes := unsafe.Slice((*byte)(rawP), T*rowBytes)
+		for tok := 0; tok < T; tok++ {
+			for b := 0; b < D/256; b++ {
+				off := tok*rowBytes + b*136
+				// fp16 d = 0.125 (0x3000) or 0.25 (0x3400)
+				rawBytes[off] = 0x00
+				if (tok+b)&1 == 0 {
+					rawBytes[off+1] = 0x30
+				} else {
+					rawBytes[off+1] = 0x34
+				}
+				// scalesH (2B) + scalesL (4B)
+				rawBytes[off+2] = byte((tok*17 + b*29 + 0x5A) & 0xFF)
+				rawBytes[off+3] = byte((tok*31 + b*13 + 0xA5) & 0xFF)
+				for s := 0; s < 4; s++ {
+					rawBytes[off+4+s] = byte((tok*11 + b*7 + s*43) & 0xFF)
+				}
+				for j := 0; j < 128; j++ {
+					rawBytes[off+8+j] = byte((tok*37 + b*19 + j*5) & 0xFF)
+				}
+			}
+		}
+		lutB, lutP := allocHost(16)
+		defer ctx.DestroyBuffer(lutB)
+		copy(unsafe.Slice((*int8)(lutP), 16), quant.KValuesIQ4NL()[:])
+
+		outB, outP := allocHost(T * 4 * D * 4)
+		defer ctx.DestroyBuffer(outB)
+		outH := unsafe.Slice((*float32)(outP), T*4*D)
+
+		pc := PrefillBroadcastEmbIQ4XSPushConst{RawAddr: rawB.BDA, LutAddr: lutB.BDA, DstAddr: outB.BDA, T: T, D: D}
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pEmb, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), D/256, T, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+
+		maxDiff := 0.0
+		var ref [D]float32
+		for tok := 0; tok < T; tok++ {
+			if err := quant.DequantizeRow(gguf.TypeIQ4_XS, rawBytes[tok*rowBytes:(tok+1)*rowBytes], ref[:]); err != nil {
+				t.Fatal(err)
+			}
+			for c := 0; c < 4; c++ {
+				for d := 0; d < D; d++ {
+					got := outH[tok*4*D+c*D+d]
+					if diff := math.Abs(float64(got - ref[d])); diff > maxDiff {
+						maxDiff = diff
+					}
+				}
+			}
+		}
+		if maxDiff > 1e-6 {
+			t.Fatalf("BroadcastEmbIQ4XS maxDiff=%e", maxDiff)
+		}
+		t.Logf("BroadcastEmbIQ4XS (T=%d, D=%d): maxDiff=%.2e (bit-exact!)", T, D, maxDiff)
+	})
+
 	t.Run("Q16_HCWriteNorm_WithInRegisterESP_MatchesCPU", func(t *testing.T) {
 		pComp, err := ctx.CreateComputePipeline(CompressQ16Shader(), uint32(unsafe.Sizeof(Q16PushConst{})), 32)
 		if err != nil {
@@ -177,7 +248,7 @@ func TestPrefillOpsQ16ESPAndGDNR9700(t *testing.T) {
 		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
 		ctx.CmdBindDispatch(cb, pComp, unsafe.Pointer(&pcComp), uint32(unsafe.Sizeof(pcComp)), 80, T, 1)
 		ctx.CmdBarrierCompute(cb)
-		ctx.CmdBindDispatch(cb, pHC, unsafe.Pointer(&pcHC), uint32(unsafe.Sizeof(pcHC)), 4, T, 1)
+		ctx.CmdBindDispatch(cb, pHC, unsafe.Pointer(&pcHC), uint32(unsafe.Sizeof(pcHC)), T, 1, 1)
 		_ = ctx.EndCmd(cb)
 		if err := ctx.SubmitAndWait(0, cb); err != nil {
 			t.Fatal(err)
@@ -358,5 +429,49 @@ func TestPrefillOpsQ16ESPAndGDNR9700(t *testing.T) {
 			t.Fatalf("PrefillGDN drift: out=%e st=%e hist=%e", maxOut, maxSt, maxHist)
 		}
 		t.Logf("PrefillGDN (T=%d): maxOut=%.1e, maxState=%.1e, maxHist=%.1e (0-ULP BIT-EXACT!)", T, maxOut, maxSt, maxHist)
+
+		// Also verify PrefillGDNConvL2Shader Pad=2 (FP16 out) vs Pad=0 (F32 out)!
+		pConvL2, err := ctx.CreateComputePipeline(PrefillGDNConvL2Shader(), uint32(unsafe.Sizeof(PrefillGDNConvPushConst{})), 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctx.DestroyComputePipeline(pConvL2)
+		l2F32B, l2F32P := allocHost(T * 10240 * 4)
+		defer ctx.DestroyBuffer(l2F32B)
+		l2F16B, l2F16P := allocHost(T * 10240 * 2)
+		defer ctx.DestroyBuffer(l2F16B)
+		pcL0 := PrefillGDNConvPushConst{QKVInAddr: qkvInB.BDA, QKVOutAddr: l2F32B.BDA, HistAddr: histRefB.BDA, WeightAddr: cwB.BDA, T: T, Pad: 0}
+		pcL2 := PrefillGDNConvPushConst{QKVInAddr: qkvInB.BDA, QKVOutAddr: l2F16B.BDA, HistAddr: histRefB.BDA, WeightAddr: cwB.BDA, T: T, Pad: 2}
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pConvL2, unsafe.Pointer(&pcL0), uint32(unsafe.Sizeof(pcL0)), 10240/128, (T+15)/16, 1)
+		ctx.CmdBindDispatch(cb, pConvL2, unsafe.Pointer(&pcL2), uint32(unsafe.Sizeof(pcL2)), 10240/128, (T+15)/16, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+		f32S := unsafe.Slice((*float32)(l2F32P), T*10240)
+		f16S := unsafe.Slice((*uint16)(l2F16P), T*10240)
+		maxL2D := 0.0
+		for i := range f32S {
+			h16 := f16S[i]
+			sign := uint32(h16>>15) << 31
+			exp := uint32((h16 >> 10) & 0x1F)
+			mant := uint32(h16 & 0x3FF)
+			var u uint32
+			if exp == 0 {
+				u = sign
+			} else if exp == 31 {
+				u = sign | 0x7F800000 | (mant << 13)
+			} else {
+				u = sign | ((exp + 112) << 23) | (mant << 13)
+			}
+			if d := math.Abs(float64(math.Float32frombits(u) - f32S[i])); d > maxL2D {
+				maxL2D = d
+			}
+		}
+		t.Logf("PrefillGDNConvL2 Pad=2 (FP16 out) vs Pad=0 (F32 out): maxDiff=%.5f", maxL2D)
+		if maxL2D > 0.01 {
+			t.Fatalf("PrefillGDNConvL2 Pad=2 mismatch: maxDiff=%.5f", maxL2D)
+		}
 	})
 }
