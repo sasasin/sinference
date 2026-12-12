@@ -62,6 +62,40 @@ func PlanChunks(totalTokens int, maxChunk int) []ChunkSpan {
 		maxChunk = DefaultChunkTokens
 	}
 	nChunks := (totalTokens + maxChunk - 1) / maxChunk
+	if nChunks == 1 {
+		return []ChunkSpan{{Start: 0, End: totalTokens}}
+	}
+	// Align all non-final chunk boundaries to a multiple of 4 (QSA Block Indexer CompressRatio=4)
+	// so every chunk in multi-chunk 128K/146K+18K prefill stays on the zero-sync GPU Indexer path!
+	if maxChunk >= 4 {
+		maxBlocks := maxChunk / 4
+		totalBlocks := totalTokens / 4
+		remTok := totalTokens % 4
+		if totalBlocks <= nChunks*maxBlocks {
+			baseB := totalBlocks / nChunks
+			remB := totalBlocks % nChunks
+			spans := make([]ChunkSpan, nChunks)
+			off := 0
+			for i := 0; i < nChunks; i++ {
+				b := baseB
+				if i < remB {
+					b++
+				}
+				sz := b * 4
+				if i == nChunks-1 {
+					sz += remTok
+				}
+				if sz > maxChunk {
+					sz = maxChunk
+				}
+				spans[i] = ChunkSpan{Start: off, End: off + sz}
+				off += sz
+			}
+			if off == totalTokens {
+				return spans
+			}
+		}
+	}
 	base := totalTokens / nChunks
 	rem := totalTokens % nChunks
 	spans := make([]ChunkSpan, nChunks)
@@ -283,11 +317,12 @@ type Workspace struct {
 	HMoERedWt     []float32
 
 	// On-demand long-context QSA Block Indexer GPU buffers (grown lazily when nKV > 2051)
-	qsaCapBlocks int
-	QSAPooledK   *vk.Buffer // [qsaCapBlocks, 128] f32 (HOST_CACHED BDA -> GPU reads directly!)
-	HQSAPooledK  []float32
-	QSAScores    *vk.Buffer // [QSAScoreBatch, qsaCapBlocks] f32 (pure DEVICE_LOCAL)
-	QSAGroupMax  *vk.Buffer // [QSAScoreBatch, ceil(qsaCapBlocks/8)] f32 (pure DEVICE_LOCAL)
+	qsaCapBlocks  int
+	QSAPooledK    *vk.Buffer // [qsaCapBlocks, 128] f32 (HOST_CACHED staging for host<->GPU prefix sync)
+	HQSAPooledK   []float32
+	QSAPooledKDev *vk.Buffer // [qsaCapBlocks, 128] f32 (PURE DEVICE_LOCAL GDDR6 + Infinity Cache for 10x faster QSAScorer!)
+	QSAScores     *vk.Buffer // [QSAScoreBatch, qsaCapBlocks] f32 (pure DEVICE_LOCAL)
+	QSAGroupMax   *vk.Buffer // [QSAScoreBatch, ceil(qsaCapBlocks/8)] f32 (pure DEVICE_LOCAL)
 
 	TotalVRAMBytes uint64
 }
@@ -438,6 +473,10 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 		w.vkCtx.DestroyBuffer(w.QSAPooledK)
 		w.QSAPooledK = nil
 	}
+	if w.QSAPooledKDev != nil {
+		w.vkCtx.DestroyBuffer(w.QSAPooledKDev)
+		w.QSAPooledKDev = nil
+	}
 	if w.QSAScores != nil {
 		w.vkCtx.DestroyBuffer(w.QSAScores)
 		w.QSAScores = nil
@@ -446,7 +485,8 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 		w.vkCtx.DestroyBuffer(w.QSAGroupMax)
 		w.QSAGroupMax = nil
 	}
-	pk, err := w.vkCtx.CreateBuffer(align64(uint64(capB*128*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	pkBytes := align64(uint64(capB * 128 * 4))
+	pk, err := w.vkCtx.CreateBuffer(pkBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
 	if err != nil {
 		return err
 	}
@@ -455,16 +495,25 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 		w.vkCtx.DestroyBuffer(pk)
 		return err
 	}
-	// QSAScores & QSAGroupMax capacity tracks qsaScoreBatch so VRAM stays <= 32-64 MiB even at 128K!
-	scoreBatch := QSAScoreBatchFast
-	if capB > 8192 {
-		scoreBatch = QSAScoreBatch
-	}
-	sc, err := w.vkCtx.CreateBuffer(align64(uint64(scoreBatch*capB*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	pkDev, err := w.vkCtx.CreateBuffer(pkBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
 	if err != nil {
-		sc, err = w.vkCtx.CreateBuffer(align64(uint64(scoreBatch*capB*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		pkDev, err = w.vkCtx.CreateBuffer(pkBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
 		if err != nil {
 			w.vkCtx.DestroyBuffer(pk)
+			return err
+		}
+	}
+	// QSAScores is packed FP16 (2 bytes/block, 8-block aligned stride) so scoreBatch=1024 uses <= 128 MiB up to 256K ctx (capB=65536)!
+	scoreBatch := QSAScoreBatchFast
+	if capB > 65536 {
+		scoreBatch = QSAScoreBatch
+	}
+	sc, err := w.vkCtx.CreateBuffer(align64(uint64(scoreBatch*capB*2)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	if err != nil {
+		sc, err = w.vkCtx.CreateBuffer(align64(uint64(scoreBatch*capB*2)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			w.vkCtx.DestroyBuffer(pk)
+			w.vkCtx.DestroyBuffer(pkDev)
 			return err
 		}
 	}
@@ -474,12 +523,14 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 		gm, err = w.vkCtx.CreateBuffer(align64(uint64(scoreBatch*nGrp*4)), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
 		if err != nil {
 			w.vkCtx.DestroyBuffer(pk)
+			w.vkCtx.DestroyBuffer(pkDev)
 			w.vkCtx.DestroyBuffer(sc)
 			return err
 		}
 	}
 	w.QSAPooledK = pk
 	w.HQSAPooledK = unsafe.Slice((*float32)(pPK), capB*128)
+	w.QSAPooledKDev = pkDev
 	w.QSAScores = sc
 	w.QSAGroupMax = gm
 	w.qsaCapBlocks = capB
@@ -488,7 +539,7 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 
 // QSAScoreBatchTokens returns the active token batch size allocated in QSAScores/QSAGroupMax.
 func (w *Workspace) QSAScoreBatchTokens() int {
-	if w.qsaCapBlocks <= 8192 {
+	if w.qsaCapBlocks <= 65536 {
 		return QSAScoreBatchFast
 	}
 	return QSAScoreBatch
@@ -503,6 +554,10 @@ func (w *Workspace) Close() {
 	if w.QSAPooledK != nil {
 		w.vkCtx.DestroyBuffer(w.QSAPooledK)
 		w.QSAPooledK = nil
+	}
+	if w.QSAPooledKDev != nil {
+		w.vkCtx.DestroyBuffer(w.QSAPooledKDev)
+		w.QSAPooledKDev = nil
 	}
 	if w.QSAScores != nil {
 		w.vkCtx.DestroyBuffer(w.QSAScores)

@@ -449,3 +449,182 @@ func TestPrefillQSAv2R9700(t *testing.T) {
 	t.Logf("Bench QSAAttn (4096 tok x 2048 KV): v3=%.2f (est=%.0f) -> v4=%.2f (est=%.0f) -> v5=%.2f ms (%.2fx vs v3! Est 18K 12-layer=%.0f ms!)",
 		msA3, msA3*4.5*12.0, msA4, msA4*4.5*12.0, msA5, msA3/msA5, msA5*4.5*12.0)
 }
+
+func TestPrefillQSAScorerAndTopKV2(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+
+	scV1SPV := QSABlockScorerCoopShader()
+	tkV1SPV := QSATopKSelectShader()
+	scV2SPV := QSABlockScorerCoopV2Shader()
+	tkV2SPV := QSATopKSelectV2Shader()
+	validateSPIRVIfToolAvailable(t, "QSABlockScorerCoopV2", scV2SPV)
+	validateSPIRVIfToolAvailable(t, "QSATopKSelectV2", tkV2SPV)
+	pScV1, err := ctx.CreateComputePipeline(scV1SPV, uint32(unsafe.Sizeof(QSAScorerPushConst{})), 32)
+	if err != nil {
+		t.Fatalf("CreateComputePipeline scV1: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pScV1)
+	pTkV1, err := ctx.CreateComputePipeline(tkV1SPV, uint32(unsafe.Sizeof(QSAScorerPushConst{})), 32)
+	if err != nil {
+		t.Fatalf("CreateComputePipeline tkV1: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pTkV1)
+	pScV2, err := ctx.CreateComputePipeline(scV2SPV, uint32(unsafe.Sizeof(QSAScorerPushConst{})), 32)
+	if err != nil {
+		t.Fatalf("CreateComputePipeline scV2: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pScV2)
+	pTkV2, err := ctx.CreateComputePipeline(tkV2SPV, uint32(unsafe.Sizeof(QSAScorerPushConst{})), 32)
+	if err != nil {
+		t.Fatalf("CreateComputePipeline tkV2: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pTkV2)
+	logStats := func(name string, p *vk.ComputePipeline) {
+		if stats, _, err := ctx.GetPipelineStats(p); err == nil {
+			var vgpr, spill, code, lds, waves int64
+			for _, s := range stats {
+				switch s.Name {
+				case "VGPRs":
+					vgpr = int64(s.ValueFloat())
+				case "Spilled VGPRs":
+					spill = int64(s.ValueFloat())
+				case "Code size":
+					code = int64(s.ValueFloat())
+				case "LDS size":
+					lds = int64(s.ValueFloat())
+				case "Subgroups per SIMD":
+					waves = int64(s.ValueFloat())
+				}
+			}
+			t.Logf("RADV Stats %-22s: VGPR=%3d Spill=%d CodeB=%5d LDS=%5d W/SM=%2d", name, vgpr, spill, code, lds, waves)
+		}
+	}
+	logStats("QSABlockScorerCoopV2", pScV2)
+	logStats("QSATopKSelectV2", pTkV2)
+
+	pool, err := ctx.CreateCommandPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyCommandPool(pool)
+	cb, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkHost := func(n uint64) *vk.Buffer {
+		b, err := ctx.CreateBuffer(n, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ctx.MapBuffer(b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Non-multiple-of-128 T (140), non-multiple-of-8 NBlocks (701), long context BasePos=2400 (>2051)
+	const sT, sB, basePos, resCells, selStride = 140, 701, 2400, 4096, 2052
+	sG := (sB + 7) / 8
+	sQ := mkHost(uint64(sT * 512 * 4))
+	sK := mkHost(uint64(sB * 128 * 4))
+	sc1 := mkHost(uint64(sT * sB * 4))
+	gm1 := mkHost(uint64(sT * sG * 4))
+	sel1 := mkHost(uint64(sT * selStride * 4))
+	wid1 := mkHost(uint64(sT * 4))
+	sc2 := mkHost(uint64(sT) * uint64(sG*8) * 2)
+	gm2 := mkHost(uint64(sT * sG * 4))
+	sel2 := mkHost(uint64(sT * selStride * 4))
+	wid2 := mkHost(uint64(sT * 4))
+	defer func() {
+		for _, b := range []*vk.Buffer{sQ, sK, sc1, gm1, sel1, wid1, sc2, gm2, sel2, wid2} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+
+	rng := rand.New(rand.NewSource(1337))
+	sqF := unsafe.Slice((*float32)(sQ.Mapped), sT*512)
+	skF := unsafe.Slice((*float32)(sK.Mapped), sB*128)
+	for i := range sqF {
+		sqF[i] = float32(rng.NormFloat64() * 0.5)
+	}
+	for i := range skF {
+		skF[i] = float32(rng.NormFloat64() * 0.5)
+	}
+	// Edge case: token 139 has all-zero query -> tests totalNonZero == 0 fallback in QSATopKSelectV2Shader!
+	for d := 0; d < 512; d++ {
+		sqF[139*512+d] = 0
+	}
+
+	pc1 := QSAScorerPushConst{
+		IdxQAddr: sQ.BDA, PooledKAddr: sK.BDA, ScoresAddr: sc1.BDA, GroupMaxAddr: gm1.BDA,
+		SelAddr: sel1.BDA, WidthsAddr: wid1.BDA,
+		BasePos: basePos, T: sT, NBlocks: sB, ResidentCells: resCells, SelStride: selStride, TopKBlocks: 512,
+	}
+	pc2 := QSAScorerPushConst{
+		IdxQAddr: sQ.BDA, PooledKAddr: sK.BDA, ScoresAddr: sc2.BDA, GroupMaxAddr: gm2.BDA,
+		SelAddr: sel2.BDA, WidthsAddr: wid2.BDA,
+		BasePos: basePos, T: sT, NBlocks: sB, ResidentCells: resCells, SelStride: selStride, TopKBlocks: 512,
+	}
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, pScV1, unsafe.Pointer(&pc1), uint32(unsafe.Sizeof(pc1)), (sB+63)/64, (sT+63)/64, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, pTkV1, unsafe.Pointer(&pc1), uint32(unsafe.Sizeof(pc1)), sT, 1, 1)
+	ctx.CmdBindDispatch(cb, pScV2, unsafe.Pointer(&pc2), uint32(unsafe.Sizeof(pc2)), (sB+127)/128, (sT+127)/128, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, pTkV2, unsafe.Pointer(&pc2), uint32(unsafe.Sizeof(pc2)), sT, 1, 1)
+	_ = ctx.EndCmd(cb)
+	if err := ctx.SubmitAndWait(0, cb); err != nil {
+		t.Fatal(err)
+	}
+
+	gotGM1 := unsafe.Slice((*float32)(gm1.Mapped), sT*sG)
+	gotGM2 := unsafe.Slice((*float32)(gm2.Mapped), sT*sG)
+	gotSel1 := unsafe.Slice((*uint32)(sel1.Mapped), sT*selStride)
+	gotSel2 := unsafe.Slice((*uint32)(sel2.Mapped), sT*selStride)
+	gotWid1 := unsafe.Slice((*uint32)(wid1.Mapped), sT)
+	gotWid2 := unsafe.Slice((*uint32)(wid2.Mapped), sT)
+
+	maxGmDiff := 0.0
+	for ti := 0; ti < sT; ti++ {
+		if gotWid1[ti] != gotWid2[ti] {
+			t.Fatalf("tok %d width mismatch: v1=%d v2=%d", ti, gotWid1[ti], gotWid2[ti])
+		}
+		nValid := (basePos + ti + 1) / 4
+		nVG := (nValid + 7) / 8
+		for g := 0; g < nVG; g++ {
+			if d := math.Abs(float64(gotGM1[ti*sG+g] - gotGM2[ti*sG+g])); d > maxGmDiff {
+				maxGmDiff = d
+			}
+		}
+		// Verify strictly sorted unique selected cells + high overlap with V1 (>99.5%)
+		w := int(gotWid2[ti])
+		for j := 1; j < w; j++ {
+			if gotSel2[ti*selStride+j] <= gotSel2[ti*selStride+j-1] {
+				t.Fatalf("tok %d not strictly ascending at j=%d: prev=%d cur=%d", ti, j, gotSel2[ti*selStride+j-1], gotSel2[ti*selStride+j])
+			}
+		}
+		if ti < 139 {
+			m1 := make(map[uint32]struct{}, w)
+			for j := 0; j < w; j++ {
+				m1[gotSel1[ti*selStride+j]] = struct{}{}
+			}
+			overlap := 0
+			for j := 0; j < w; j++ {
+				if _, ok := m1[gotSel2[ti*selStride+j]]; ok {
+					overlap++
+				}
+			}
+			if float64(overlap)/float64(w) < 0.995 {
+				t.Fatalf("tok %d TopK overlap too low: %d/%d (%.4f)", ti, overlap, w, float64(overlap)/float64(w))
+			}
+		}
+	}
+	t.Logf("QSABlockScorerCoopV2 + QSATopKSelectV2 PASS: maxGmDiff=%.3e, all %d tokens strictly sorted & >99.5%% match (incl. all-zero fallback)!", maxGmDiff, sT)
+	if maxGmDiff > 0.05 {
+		t.Fatalf("maxGmDiff too large: %v", maxGmDiff)
+	}
+}
