@@ -20,6 +20,8 @@ const (
 	OpSDiv                  uint16 = 135
 	OpFDiv                  uint16 = 136
 	OpUMod                  uint16 = 137
+	OpLogicalOr             uint16 = 166
+	OpLogicalAnd            uint16 = 167
 	OpSelect                uint16 = 169
 	OpIEqual                uint16 = 170
 	OpINotEqual             uint16 = 171
@@ -27,6 +29,7 @@ const (
 	OpSGreaterThan          uint16 = 173
 	OpUGreaterThanEqual     uint16 = 174
 	OpSLessThan             uint16 = 177
+	OpFOrdEqual             uint16 = 180
 	OpFOrdLessThan          uint16 = 184
 	OpFOrdGreaterThan       uint16 = 186
 	OpShiftRightLogical     uint16 = 194
@@ -34,6 +37,8 @@ const (
 	OpShiftLeftLogical      uint16 = 196
 	OpBitwiseOr             uint16 = 197
 	OpBitwiseAnd            uint16 = 199
+	OpBitFieldSExtract      uint16 = 202
+	OpBitFieldUExtract      uint16 = 203
 	OpControlBarrier        uint16 = 224
 	OpGroupNonUniformFAdd   uint16 = 350
 	OpGroupNonUniformFMax   uint16 = 357
@@ -62,6 +67,7 @@ const (
 	GLSLLog            uint32 = 28
 	GLSLSqrt           uint32 = 31
 	GLSLFMax           uint32 = 40
+	GLSLFma            uint32 = 50
 	GLSLUnpackHalf2x16 uint32 = 62
 )
 
@@ -99,19 +105,21 @@ type KernelBuilder struct {
 	TVoid, TBool             uint32
 	TU32, TS32, TU64         uint32
 	TU8, TS8, TU16           uint32
-	TF32, TVec2F32, TVec3U32 uint32
+	TF32, TVec2F32, TVec3U32, TVec4F32, TVec4U32 uint32
 
 	C0, C1, C2, C3, C4, C5, C6, C7, C8, C16, C32 uint32
 	CF0, CF1, CFHalf, CFQuarter                  uint32
 	CScopeSub, CScopeWG, CSemWG                  uint32
 
 	// BDA runtime-array buffer pointer types
-	PtrBufF32, PtrF32 uint32
-	PtrBufU32, PtrU32 uint32
-	PtrBufU16, PtrU16 uint32
-	PtrBufU8, PtrU8   uint32
-	PtrBufS8, PtrS8   uint32
-	PtrBufU64, PtrU64 uint32
+	PtrBufF32, PtrF32   uint32
+	PtrBufVec4F32, PtrVec4F32 uint32
+	PtrBufU32, PtrU32   uint32
+	PtrBufVec4U32, PtrVec4U32 uint32
+	PtrBufU16, PtrU16   uint32
+	PtrBufU8, PtrU8     uint32
+	PtrBufS8, PtrS8     uint32
+	PtrBufU64, PtrU64   uint32
 
 	// Push constants
 	VPC       uint32
@@ -152,6 +160,8 @@ func NewKernelBuilder(localX uint32, pcFieldTypes []uint32, pcOffsets []uint32, 
 	kb.TF32 = m.TypeFloat(32)
 	kb.TVec2F32 = m.TypeVector(kb.TF32, 2)
 	kb.TVec3U32 = m.TypeVector(kb.TU32, 3)
+	kb.TVec4F32 = m.TypeVector(kb.TF32, 4)
+	kb.TVec4U32 = m.TypeVector(kb.TU32, 4)
 
 	kb.C0 = m.ConstantU32(kb.TU32, 0)
 	kb.C1 = m.ConstantU32(kb.TU32, 1)
@@ -180,7 +190,9 @@ func NewKernelBuilder(localX uint32, pcFieldTypes []uint32, pcOffsets []uint32, 
 		return m.TypePointer(StoragePhysicalStorageBuffer, st), m.TypePointer(StoragePhysicalStorageBuffer, elemT)
 	}
 	kb.PtrBufF32, kb.PtrF32 = makeBDA(kb.TF32, 4)
+	kb.PtrBufVec4F32, kb.PtrVec4F32 = makeBDA(kb.TVec4F32, 16)
 	kb.PtrBufU32, kb.PtrU32 = makeBDA(kb.TU32, 4)
+	kb.PtrBufVec4U32, kb.PtrVec4U32 = makeBDA(kb.TVec4U32, 16)
 	kb.PtrBufU16, kb.PtrU16 = makeBDA(kb.TU16, 2)
 	kb.PtrBufU8, kb.PtrU8 = makeBDA(kb.TU8, 1)
 	kb.PtrBufS8, kb.PtrS8 = makeBDA(kb.TS8, 1)
@@ -283,6 +295,50 @@ func (kb *KernelBuilder) WGIdX() uint32 {
 	kb.M.Op(OpLoad, kb.TVec3U32, v, kb.VWGID)
 	r := kb.M.NewID()
 	kb.M.Op(OpCompositeExtract, kb.TU32, r, v, 0)
+	return r
+}
+
+func (kb *KernelBuilder) WGIdY() uint32 {
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TVec3U32, v, kb.VWGID)
+	r := kb.M.NewID()
+	kb.M.Op(OpCompositeExtract, kb.TU32, r, v, 1)
+	return r
+}
+
+func (kb *KernelBuilder) LoadVec4F32(bufV4, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec4F32, p, bufV4, kb.C0, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TVec4F32, v, p, MemAccessAligned, 16)
+	return v
+}
+
+func (kb *KernelBuilder) LoadVec4U32(bufV4, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec4U32, p, bufV4, kb.C0, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TVec4U32, v, p, MemAccessAligned, 16)
+	return v
+}
+
+func (kb *KernelBuilder) Extract(resType, vec, comp uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpCompositeExtract, resType, r, vec, comp)
+	return r
+}
+
+func (kb *KernelBuilder) BitFieldSExtract(baseU32, offset, count uint32) uint32 {
+	s := kb.M.NewID()
+	kb.M.Op(OpBitcast, kb.TS32, s, baseU32)
+	r := kb.M.NewID()
+	kb.M.Op(OpBitFieldSExtract, kb.TS32, r, s, offset, count)
+	return r
+}
+
+func (kb *KernelBuilder) BitFieldUExtract(baseU32, offset, count uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpBitFieldUExtract, kb.TU32, r, baseU32, offset, count)
 	return r
 }
 
@@ -440,6 +496,19 @@ func (kb *KernelBuilder) Shr(a, b uint32) uint32  { return kb.BinOp(OpShiftRight
 func (kb *KernelBuilder) ShrU64(a, b uint32) uint32 { return kb.BinOp(OpShiftRightLogical, kb.TU64, a, b) }
 func (kb *KernelBuilder) BitAnd(a, b uint32) uint32 { return kb.BinOp(OpBitwiseAnd, kb.TU32, a, b) }
 func (kb *KernelBuilder) BitOr(a, b uint32) uint32  { return kb.BinOp(OpBitwiseOr, kb.TU32, a, b) }
+func (kb *KernelBuilder) BitXor(a, b uint32) uint32 { return kb.BinOp(OpBitwiseXor, kb.TU32, a, b) }
+
+func (kb *KernelBuilder) F32ToU32Bits(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpBitcast, kb.TU32, r, a)
+	return r
+}
+
+func (kb *KernelBuilder) U32BitsToF32(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpBitcast, kb.TF32, r, a)
+	return r
+}
 
 func (kb *KernelBuilder) FAdd(a, b uint32) uint32 { return kb.BinOp(OpFAdd, kb.TF32, a, b) }
 func (kb *KernelBuilder) FSub(a, b uint32) uint32 { return kb.BinOp(OpFSub, kb.TF32, a, b) }
@@ -483,6 +552,7 @@ func (kb *KernelBuilder) FAbs(a uint32) uint32    { return kb.ExtF32(GLSLFAbs, a
 func (kb *KernelBuilder) FMax(a, b uint32) uint32 { return kb.ExtF32(GLSLFMax, a, b) }
 func (kb *KernelBuilder) Sin(a uint32) uint32     { return kb.ExtF32(GLSLSin, a) }
 func (kb *KernelBuilder) Cos(a uint32) uint32     { return kb.ExtF32(GLSLCos, a) }
+func (kb *KernelBuilder) FMA(a, b, c uint32) uint32 { return kb.ExtF32(GLSLFma, a, b, c) }
 
 func (kb *KernelBuilder) Sigmoid(x uint32) uint32 {
 	return kb.FDiv(kb.CF1, kb.FAdd(kb.CF1, kb.Exp(kb.FNeg(x))))
@@ -508,17 +578,38 @@ func (kb *KernelBuilder) WorkgroupBarrier() {
 	kb.M.Op(OpControlBarrier, kb.CScopeWG, kb.CScopeWG, kb.CSemWG)
 }
 
+func (kb *KernelBuilder) SubgroupBarrier() {
+	kb.M.Op(OpControlBarrier, kb.CScopeSub, kb.CScopeSub, kb.CSemWG)
+}
+
+func (kb *KernelBuilder) StoreU32(bufU32, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrU32, p, bufU32, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned, 4)
+}
+
+func (kb *KernelBuilder) StoreU64(bufU64, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrU64, p, bufU64, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned, 8)
+}
+
 func (kb *KernelBuilder) Select(resType, cond, trueVal, falseVal uint32) uint32 {
 	r := kb.M.NewID()
 	kb.M.Op(OpSelect, resType, r, cond, trueVal, falseVal)
 	return r
 }
 
-func (kb *KernelBuilder) ULt(a, b uint32) uint32  { return kb.BinOp(OpULessThan, kb.TBool, a, b) }
-func (kb *KernelBuilder) IEq(a, b uint32) uint32  { return kb.BinOp(OpIEqual, kb.TBool, a, b) }
-func (kb *KernelBuilder) INe(a, b uint32) uint32  { return kb.BinOp(OpINotEqual, kb.TBool, a, b) }
-func (kb *KernelBuilder) FGt(a, b uint32) uint32  { return kb.BinOp(OpFOrdGreaterThan, kb.TBool, a, b) }
-func (kb *KernelBuilder) FLt(a, b uint32) uint32  { return kb.BinOp(OpFOrdLessThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) ULt(a, b uint32) uint32    { return kb.BinOp(OpULessThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) UGt(a, b uint32) uint32    { return kb.BinOp(OpUGreaterThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) UGe(a, b uint32) uint32    { return kb.BinOp(OpUGreaterThanEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) IEq(a, b uint32) uint32    { return kb.BinOp(OpIEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) INe(a, b uint32) uint32    { return kb.BinOp(OpINotEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) FEq(a, b uint32) uint32    { return kb.BinOp(OpFOrdEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) FGt(a, b uint32) uint32    { return kb.BinOp(OpFOrdGreaterThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) FLt(a, b uint32) uint32    { return kb.BinOp(OpFOrdLessThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) LogOr(a, b uint32) uint32  { return kb.BinOp(OpLogicalOr, kb.TBool, a, b) }
+func (kb *KernelBuilder) LogAnd(a, b uint32) uint32 { return kb.BinOp(OpLogicalAnd, kb.TBool, a, b) }
 
 // If emits structured if (cond) { body() } endif.
 func (kb *KernelBuilder) If(cond uint32, body func()) {
@@ -620,4 +711,109 @@ func (kb *KernelBuilder) LoadSharedF32(smemVar, ptrElemT, idx uint32) uint32 {
 	v := kb.M.NewID()
 	kb.M.Op(OpLoad, kb.TF32, v, p)
 	return v
+}
+
+// DeclareWorkgroupU32 declares a workgroup-shared uint32 array of length n and returns (varID, ptrElemType).
+func (kb *KernelBuilder) DeclareWorkgroupU32(n uint32) (uint32, uint32) {
+	cLen := kb.M.ConstantU32(kb.TU32, n)
+	tArr := kb.M.TypeArray(kb.TU32, cLen)
+	tPtrArr := kb.M.TypePointer(StorageWorkgroup, tArr)
+	tPtrElem := kb.M.TypePointer(StorageWorkgroup, kb.TU32)
+	v := kb.M.GlobalVar(tPtrArr, StorageWorkgroup)
+	kb.IfaceVars = append(kb.IfaceVars, v)
+	return v, tPtrElem
+}
+
+func (kb *KernelBuilder) StoreSharedU32(smemVar, ptrElemT, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	kb.M.Op(OpStore, p, val)
+}
+
+func (kb *KernelBuilder) LoadSharedU32(smemVar, ptrElemT, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, v, p)
+	return v
+}
+
+// ForU32AccumN emits a structured for (i = start; i < end; i += step) loop with N F32 accumulators.
+func (kb *KernelBuilder) ForU32AccumN(start, end, step uint32, initAccs []uint32, body func(i uint32, accs []uint32) []uint32) []uint32 {
+	preBlock := kb.CurBlock()
+	lblHdr := kb.M.NewID()
+	lblBody := kb.M.NewID()
+	lblCont := kb.M.NewID()
+	lblExit := kb.M.NewID()
+
+	n := len(initAccs)
+	kb.M.Op(OpBranch, lblHdr)
+	kb.Label(lblHdr)
+	phiI := kb.M.NewID()
+	nextI := kb.M.NewID()
+	kb.M.Op(OpPhi, kb.TU32, phiI, start, preBlock, nextI, lblCont)
+
+	phiAccs := make([]uint32, n)
+	nextAccs := make([]uint32, n)
+	for k := 0; k < n; k++ {
+		phiAccs[k] = kb.M.NewID()
+		nextAccs[k] = kb.M.NewID()
+		kb.M.Op(OpPhi, kb.TF32, phiAccs[k], initAccs[k], preBlock, nextAccs[k], lblCont)
+	}
+
+	cond := kb.ULt(phiI, end)
+	kb.M.Op(OpLoopMerge, lblExit, lblCont, LoopControlNone)
+	kb.M.Op(OpBranchConditional, cond, lblBody, lblExit)
+
+	kb.Label(lblBody)
+	newAccs := body(phiI, phiAccs)
+	kb.M.Op(OpBranch, lblCont)
+
+	kb.Label(lblCont)
+	kb.M.Op(OpIAdd, kb.TU32, nextI, phiI, step)
+	for k := 0; k < n; k++ {
+		kb.M.Op(OpFAdd, kb.TF32, nextAccs[k], newAccs[k], kb.CF0)
+	}
+	kb.M.Op(OpBranch, lblHdr)
+
+	kb.Label(lblExit)
+	return phiAccs
+}
+
+// ForU32AccumPairF32U32 emits a structured loop carrying one F32 accumulator and one U32 accumulator (e.g. argmax).
+func (kb *KernelBuilder) ForU32AccumPairF32U32(start, end, step, initF, initU uint32, body func(i, accF, accU uint32) (uint32, uint32)) (uint32, uint32) {
+	preBlock := kb.CurBlock()
+	lblHdr := kb.M.NewID()
+	lblBody := kb.M.NewID()
+	lblCont := kb.M.NewID()
+	lblExit := kb.M.NewID()
+
+	kb.M.Op(OpBranch, lblHdr)
+	kb.Label(lblHdr)
+	phiI := kb.M.NewID()
+	nextI := kb.M.NewID()
+	phiF := kb.M.NewID()
+	nextF := kb.M.NewID()
+	phiU := kb.M.NewID()
+	nextU := kb.M.NewID()
+	kb.M.Op(OpPhi, kb.TU32, phiI, start, preBlock, nextI, lblCont)
+	kb.M.Op(OpPhi, kb.TF32, phiF, initF, preBlock, nextF, lblCont)
+	kb.M.Op(OpPhi, kb.TU32, phiU, initU, preBlock, nextU, lblCont)
+
+	cond := kb.ULt(phiI, end)
+	kb.M.Op(OpLoopMerge, lblExit, lblCont, LoopControlNone)
+	kb.M.Op(OpBranchConditional, cond, lblBody, lblExit)
+
+	kb.Label(lblBody)
+	newF, newU := body(phiI, phiF, phiU)
+	kb.M.Op(OpBranch, lblCont)
+
+	kb.Label(lblCont)
+	kb.M.Op(OpIAdd, kb.TU32, nextI, phiI, step)
+	kb.M.Op(OpFAdd, kb.TF32, nextF, newF, kb.CF0)
+	kb.M.Op(OpIAdd, kb.TU32, nextU, newU, kb.C0)
+	kb.M.Op(OpBranch, lblHdr)
+
+	kb.Label(lblExit)
+	return phiF, phiU
 }

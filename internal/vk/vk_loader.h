@@ -103,6 +103,10 @@ typedef struct sinf_vk_ctx {
     VkResult (*CreateQueryPool)(VkDevice, const VkQueryPoolCreateInfo*, const void*, VkQueryPool*);
     void     (*DestroyQueryPool)(VkDevice, VkQueryPool, const void*);
     VkResult (*GetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize, VkFlags);
+
+    /* Reusable per-queue timeline semaphores for zero-allocation SubmitAndWait / SubmitPairAndWait */
+    VkSemaphore fast_sem[4];
+    uint64_t    fast_val[4];
 } sinf_vk_ctx;
 
 VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz);
@@ -145,6 +149,7 @@ VkResult sinf_vk_wait_timeline_semaphore(sinf_vk_ctx* ctx, VkSemaphore sem, uint
 VkResult sinf_vk_get_semaphore_value(sinf_vk_ctx* ctx, VkSemaphore sem, uint64_t* out_val);
 
 VkResult sinf_vk_submit_and_wait(sinf_vk_ctx* ctx, uint32_t queue_idx, VkCommandBuffer cb);
+VkResult sinf_vk_submit_pair_and_wait(sinf_vk_ctx* ctx, uint32_t queue_idx, VkCommandBuffer cb1, VkCommandBuffer cb2);
 VkResult sinf_vk_submit_timeline(sinf_vk_ctx* ctx, uint32_t queue_idx, VkCommandBuffer cb,
                                  VkSemaphore wait_sem, uint64_t wait_val, VkFlags64 wait_stage,
                                  VkSemaphore sig_sem, uint64_t sig_val, VkFlags64 sig_stage);

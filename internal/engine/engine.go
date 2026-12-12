@@ -3,7 +3,6 @@ package engine
 import (
 	"fmt"
 	"math"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,24 +13,34 @@ import (
 	"github.com/sasasin/sinference/internal/iouring"
 	"github.com/sasasin/sinference/internal/oracle"
 	"github.com/sasasin/sinference/internal/quant"
+	"github.com/sasasin/sinference/internal/speculative"
 	"github.com/sasasin/sinference/internal/spirv"
 	"github.com/sasasin/sinference/internal/tokenizer"
 	"github.com/sasasin/sinference/internal/vk"
 )
 
+const (
+	MaxBatchT    = 16
+	QSASelStride = 2064 // >= IdxTopK(2048) + 16
+)
+
 // Options configures loading and memory budgets for the 3-tier Vulkan engine.
 type Options struct {
-	Shard1Path      string
-	Shard2Path      string
-	Shard3Path      string
-	ProfilePath     string
-	ESPPath         string
-	KeepVRAMMiB     uint64 // VRAM headroom reserved for desktop/OS (default 2048 MiB)
-	MaxVRAMSegments int    // if > 0, caps Tier 1 VRAM 512 MiB expert segments (useful for fixed-slot Gate A/B testing)
-	CopyRAMExperts  bool   // if true, copies complement experts into 512 MiB off-heap mmap segments; if false, uses Shard 2 mmap zero-copy
-	KVResidentCells int           // VRAM resident KV cells per QSA layer (default 32768)
-	CPUWorkers      int           // physical-core AVX2 workers (0 = auto 11 on 3900XT)
-	VisionGate      <-chan struct{} // optional gate waited on right before sizing Tier 1 VRAM expert segments
+	Shard1Path         string
+	Shard2Path         string
+	Shard3Path         string
+	ProfilePath        string
+	ESPPath            string
+	MTPPath            string          // optional mtp-q2_0.gguf for speculative decoding
+	DraftVocabPath     string          // optional draft_vocab_ja_en_code.bin (58,625 vocab IDs)
+	KeepVRAMMiB        uint64          // VRAM headroom reserved for desktop/OS (default 2048 MiB)
+	MaxVRAMSegments    int             // if > 0, caps Tier 1 VRAM 512 MiB expert segments (useful for fixed-slot Gate A/B testing)
+	CopyRAMExperts     bool            // if true, copies complement experts into 512 MiB off-heap mmap segments; if false, uses Shard 2 mmap zero-copy
+	KVResidentCells    int             // VRAM resident KV cells per QSA layer (default 32768)
+	CPUWorkers         int             // physical-core AVX2 workers (0 = auto 11 on 3900XT)
+	VisionGate         <-chan struct{} // optional gate waited on right before sizing Tier 1 VRAM expert segments
+	Adapt              AdaptConfig     // dynamic VRAM expert cache with ADAPT_LAG=2 (default enabled unless AdaptSwaps==0)
+	DisableSpeculative bool            // if true, forces T=1 non-speculative decode (useful for Gate A A/B verification)
 }
 
 type gpuTensor struct {
@@ -55,13 +64,17 @@ type gpuLayer struct {
 	hcFFNInject gpuTensor
 
 	// PLE (layer 1 only)
-	hasPLE       bool
-	pleKey       gpuTensor
-	pleValue     gpuTensor
-	pleConv1D    []float32
-	pleNormConv  []float32
-	pleNormKey   []float32
-	pleNormQuery []float32
+	hasPLE          bool
+	pleKey          gpuTensor
+	pleValue        gpuTensor
+	pleConv1D       []float32
+	pleNormConv     []float32
+	pleNormKey      []float32
+	pleNormQuery    []float32
+	pleConv1DGPU    uint64
+	pleNormConvGPU  uint64
+	pleNormKeyGPU   uint64
+	pleNormQueryGPU uint64
 
 	// GDN
 	attnQKV   gpuTensor
@@ -87,11 +100,12 @@ type gpuLayer struct {
 	idxKNorm   []float32
 
 	// MoE
-	ffnGateInp      gpuTensor
-	ffnGateInpShexp []float32
-	ffnGateShexp    gpuTensor
-	ffnUpShexp      gpuTensor
-	ffnDownShexp    gpuTensor
+	ffnGateInp         gpuTensor
+	ffnGateInpShexp    []float32
+	ffnGateInpShexpGPU gpuTensor
+	ffnGateShexp       gpuTensor
+	ffnUpShexp         gpuTensor
+	ffnDownShexp       gpuTensor
 }
 
 // Metrics tracks runtime counters for /metrics and benchmarks.
@@ -109,6 +123,12 @@ type Metrics struct {
 	Phase2RAMReady      atomic.Bool
 	LastPrefillTokPerS  float64
 	LastDecodeTokPerS   float64
+	// Metrics for Phase 4 speculative decoding & adaptive cache
+	SpecWindows         atomic.Int64
+	SpecDraftTokens     atomic.Int64
+	SpecAcceptedTokens  atomic.Int64
+	SuffixHits          atomic.Int64
+	AdaptSwaps          atomic.Int64
 }
 
 // SessionState holds per-conversation GPU/CPU recurrent & KV state.
@@ -117,8 +137,21 @@ type SessionState struct {
 	Tokens []int32
 	ESPOn  bool
 
-	// PLE 9-row conv history [9][10240]
-	pleConvHist [9][]float32
+	// Last layer (layer 47) post-MoE 4-stream residual R [MaxBatchT * 10240] for MTP drafter!
+	LastR []float32
+
+	// Pending speculative verify rollback state (valid between ForwardBatch(commit=false) and CommitBatch)
+	pendingT          int
+	pendingOldPos     int
+	pendingOldTokLen  int
+	pendingPLENormed  [MaxBatchT][]float32
+	pendingIdxKLen    []int
+	pendingIdxPoolLen []int
+
+	// PLE 9-row conv history [9][10240] (both host fallback and pure DEVICE_LOCAL GPU buffers!)
+	pleConvHist    [9][]float32
+	pleConvHistBuf *vk.Buffer
+	plePendingBuf  *vk.Buffer
 
 	// GDN states in VRAM (36 layers)
 	gdnStateBufs []*vk.Buffer // indexed by layer (nil for QSA)
@@ -157,18 +190,58 @@ type Engine struct {
 	shard2 *gguf.File
 	shard3 *gguf.File
 
-	// Pipelines
-	matVecPipes  map[gguf.TensorType]*vk.ComputePipeline
-	pipeHCNorm   *vk.ComputePipeline
-	pipeSiLUDiv4 *vk.ComputePipeline
-	pipeHCMixUp  *vk.ComputePipeline
-	pipeSwiGLU   *vk.ComputePipeline
-	pipeVecAdd   *vk.ComputePipeline
-	pipeGDNConv  *vk.ComputePipeline
-	pipeGDNL2    *vk.ComputePipeline
-	pipeGDNRec   *vk.ComputePipeline
-	pipeQSANorm  *vk.ComputePipeline
-	pipeQSAAttn  *vk.ComputePipeline
+	// Pipelines (Phase 2 fallback + Phase 4 optimized batched T=1..4 kernels)
+	matVecPipes          map[gguf.TensorType]*vk.ComputePipeline
+	matVecBatchPipes     [4]map[gguf.TensorType]*vk.ComputePipeline
+	matVecBF16SmallPipes [4]*vk.ComputePipeline
+	matVecQ8SmallPipes   [4]*vk.ComputePipeline
+	batchGateUpPipes     map[gguf.TensorType]*vk.ComputePipeline
+	batchDownPipes       map[gguf.TensorType]*vk.ComputePipeline
+	uniqGateUpPipes      map[gguf.TensorType]*vk.ComputePipeline
+	uniqDownPipes        map[gguf.TensorType]*vk.ComputePipeline
+	pipeReduceDown       *vk.ComputePipeline
+	pipePLEApply         *vk.ComputePipeline
+	pipePLECommit        *vk.ComputePipeline
+	pipeMTPRouter        *vk.ComputePipeline
+	pipeArgmaxTop1       *vk.ComputePipeline
+	pipeQ8Coop           *vk.ComputePipeline
+	pipeQ6Coop           *vk.ComputePipeline
+	pipeHCNorm       *vk.ComputePipeline
+	pipeHCNormBatch  *vk.ComputePipeline
+	pipeSiLUDiv4     *vk.ComputePipeline
+	pipeHCMixUp      *vk.ComputePipeline
+	pipeHCMixUpBatch *vk.ComputePipeline
+	pipeSwiGLU       *vk.ComputePipeline
+	pipeVecAdd       *vk.ComputePipeline
+	pipeGDNConv      *vk.ComputePipeline
+	pipeGDNConvBatch *vk.ComputePipeline
+	pipeGDNConvCom   *vk.ComputePipeline
+	pipeGDNL2        *vk.ComputePipeline
+	pipeGDNL2Batch   *vk.ComputePipeline
+	pipeGDNRec       *vk.ComputePipeline
+	pipeGDNRecBatch  *vk.ComputePipeline
+	pipeGDNStateCom  *vk.ComputePipeline
+	pipeQSANorm      *vk.ComputePipeline
+	pipeQSANormBatch *vk.ComputePipeline
+	pipeQSAAttn      *vk.ComputePipeline
+	pipeQSAAttnBatch *vk.ComputePipeline
+	pipeZeroBuf      *vk.ComputePipeline
+	pipeCopyVec4     *vk.ComputePipeline
+	pipeMTPFuseR     *vk.ComputePipeline
+
+	// Phase 4 adaptive VRAM cache + speculative drafter
+	adapt              *AdaptiveCache
+	mtp                *MTPDrafter
+	disableSpeculative bool
+	ProfileDecode      *DecodeProfile
+	shard2ExpRaw       []struct {
+		gRaw, uRaw, dRaw []byte
+		gSz, uSz, dSz    uint64
+	}
+	gdnLayerIdx []int // layer -> 0..35 index for GDN layers (-1 for QSA)
+
+	// Pre-recorded GDN Layer cbA command buffers (keyed by [batchT-1][withMiss 0..1][gdnIdx])
+	preRecGDN [4][2][36]*vk.CommandBuffer
 
 	// VRAM buffers owned by Engine
 	denseBufs  []*vk.Buffer
@@ -203,10 +276,12 @@ type Engine struct {
 
 	// Reusable ReBAR scratch buffers (HOST_VISIBLE | DEVICE_LOCAL | HOST_COHERENT)
 	scR        *vk.Buffer
+	scRHost    *vk.Buffer
 	scXN       *vk.Buffer
 	scLo       *vk.Buffer
 	scUp       *vk.Buffer
 	scX        *vk.Buffer
+	scXHost    *vk.Buffer
 	scPrevOut  *vk.Buffer
 	scPrevInj  *vk.Buffer
 	scCPUMiss  *vk.Buffer
@@ -234,20 +309,38 @@ type Engine struct {
 	scPLEKey   *vk.Buffer
 	scPLEVal   *vk.Buffer
 	scLogits   *vk.Buffer
+	scESPFlag  *vk.Buffer
+	scWidths   *vk.Buffer
+	scHitPlan    *vk.Buffer
+	scHitRange   *vk.Buffer
+	scUniqPlan   *vk.Buffer
+	scHitReduce  *vk.Buffer
+	scExpDownTmp *vk.Buffer
+	scShGateDot  *vk.Buffer
+	scGDNWork    *vk.Buffer
+	scGDNLog   [36]*vk.Buffer
+	scGDNQKV   [36]*vk.Buffer
 	scratchAll []*vk.Buffer
 
 	// Host mapped views of ReBAR scratch
-	hR       []float32
-	hX       []float32
-	hCPUMiss []float32
-	hIdxQ    []float32
-	hIdxKRaw []float32
-	hSel     []uint32
-	hRouter  []float32
-	hPLEEmb  []float32
-	hPLEKey  []float32
-	hPLEVal  []float32
-	hLogits  []float32
+	hR         []float32
+	hX         []float32
+	hCPUMiss   []float32
+	hIdxQ      []float32
+	hIdxKRaw   []float32
+	hSel       []uint32
+	hWidths    []uint32
+	hRouter    []float32
+	hHitPlan   []spirv.BatchHitPlanEntry
+	hHitRange  []spirv.BatchTokenRange
+	hUniqPlan  []spirv.UniqueExpertPlanEntry
+	hHitReduce []spirv.HitReduceEntry
+	hShGateDot []float32
+	hESPFlag   []uint32
+	hPLEEmb    []float32
+	hPLEKey    []float32
+	hPLEVal    []float32
+	hLogits    []float32
 
 	// Active single session (with prefix cache support)
 	activeSession *SessionState
@@ -366,18 +459,30 @@ func Load(opts Options) (*Engine, error) {
 	cfg.HCD = cfg.HC * cfg.D
 
 	e := &Engine{
-		Cfg:        cfg,
-		Tokenizer:  tok,
-		vkCtx:      vkCtx,
-		cpuPool:    cpuexec.NewPool(opts.CPUWorkers),
-		pleReader:  pleReader,
-		shard1:     s1,
-		shard2:     s2,
-		shard3:     s3,
-		layers:     make([]gpuLayer, cfg.BlockCount),
-		expertLocs: make([]ExpertLoc, cfg.BlockCount*cfg.ExpertCount),
-		kvResCells: opts.KVResidentCells,
+		Cfg:                cfg,
+		Tokenizer:          tok,
+		vkCtx:              vkCtx,
+		cpuPool:            cpuexec.NewPool(opts.CPUWorkers),
+		pleReader:          pleReader,
+		shard1:             s1,
+		shard2:             s2,
+		shard3:             s3,
+		layers:             make([]gpuLayer, cfg.BlockCount),
+		expertLocs:         make([]ExpertLoc, cfg.BlockCount*cfg.ExpertCount),
+		gdnLayerIdx:        make([]int, cfg.BlockCount),
+		kvResCells:         opts.KVResidentCells,
+		disableSpeculative: opts.DisableSpeculative,
 	}
+	gIdx := 0
+	for l := 0; l < cfg.BlockCount; l++ {
+		if l%cfg.FullAttnIntv == cfg.FullAttnIntv-1 {
+			e.gdnLayerIdx[l] = -1
+		} else {
+			e.gdnLayerIdx[l] = gIdx
+			gIdx++
+		}
+	}
+	e.initShard2ExpertRaw()
 
 	var errInit error
 	if e.cmdPool, errInit = vkCtx.CreateCommandPool(); errInit != nil {
@@ -418,7 +523,7 @@ func Load(opts Options) (*Engine, error) {
 		return nil, fmt.Errorf("upload dense weights: %w", err)
 	}
 
-	// Create active session BEFORE expert cache allocation so GDN (108 MiB) & KV (390 MiB) VRAM is accounted for!
+	// Create active session + optional MTP drafter BEFORE expert cache allocation so their VRAM is accounted for!
 	sess, err := e.NewSession()
 	if err != nil {
 		e.Close()
@@ -426,9 +531,26 @@ func Load(opts Options) (*Engine, error) {
 	}
 	e.activeSession = sess
 
+	if opts.MTPPath != "" {
+		if e.mtp, err = LoadMTP(e, uploader, opts.MTPPath, opts.DraftVocabPath); err != nil {
+			e.Close()
+			return nil, fmt.Errorf("load MTP: %w", err)
+		}
+	}
+
 	if err := e.loadExpertsFast2Stage(uploader, opts); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("load experts 3-tier: %w", err)
+	}
+
+	if err := e.preRecordGDNBuffers(sess); err != nil {
+		e.Close()
+		return nil, fmt.Errorf("prerecord GDN command buffers: %w", err)
+	}
+
+	if e.adapt, err = NewAdaptiveCache(vkCtx, cfg.BlockCount*cfg.ExpertCount, opts.Adapt); err != nil {
+		e.Close()
+		return nil, fmt.Errorf("adaptive cache: %w", err)
 	}
 
 	e.Metrics.LoadDurationSec = time.Since(tStart).Seconds()
@@ -442,6 +564,14 @@ func (e *Engine) Close() {
 	// Cancel and join Phase 2 background RAM expansion BEFORE freeing any RAM segments or files!
 	e.phase2Cancel.Store(true)
 	e.phase2WG.Wait()
+	if e.adapt != nil {
+		e.adapt.Close()
+		e.adapt = nil
+	}
+	if e.mtp != nil {
+		e.mtp.Close()
+		e.mtp = nil
+	}
 	if e.vkCtx != nil {
 		_ = e.vkCtx.DeviceWaitIdle()
 	}
@@ -469,16 +599,54 @@ func (e *Engine) Close() {
 		for _, p := range e.matVecPipes {
 			e.vkCtx.DestroyComputePipeline(p)
 		}
+		for bt := 0; bt < 4; bt++ {
+			for _, p := range e.matVecBatchPipes[bt] {
+				e.vkCtx.DestroyComputePipeline(p)
+			}
+			e.vkCtx.DestroyComputePipeline(e.matVecBF16SmallPipes[bt])
+			e.vkCtx.DestroyComputePipeline(e.matVecQ8SmallPipes[bt])
+		}
+		for _, p := range e.batchGateUpPipes {
+			e.vkCtx.DestroyComputePipeline(p)
+		}
+		for _, p := range e.batchDownPipes {
+			e.vkCtx.DestroyComputePipeline(p)
+		}
+		for _, p := range e.uniqGateUpPipes {
+			e.vkCtx.DestroyComputePipeline(p)
+		}
+		for _, p := range e.uniqDownPipes {
+			e.vkCtx.DestroyComputePipeline(p)
+		}
+		e.vkCtx.DestroyComputePipeline(e.pipeReduceDown)
+		e.vkCtx.DestroyComputePipeline(e.pipePLEApply)
+		e.vkCtx.DestroyComputePipeline(e.pipePLECommit)
+		e.vkCtx.DestroyComputePipeline(e.pipeMTPRouter)
+		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1)
+		e.vkCtx.DestroyComputePipeline(e.pipeQ8Coop)
+		e.vkCtx.DestroyComputePipeline(e.pipeQ6Coop)
 		e.vkCtx.DestroyComputePipeline(e.pipeHCNorm)
+		e.vkCtx.DestroyComputePipeline(e.pipeHCNormBatch)
 		e.vkCtx.DestroyComputePipeline(e.pipeSiLUDiv4)
 		e.vkCtx.DestroyComputePipeline(e.pipeHCMixUp)
+		e.vkCtx.DestroyComputePipeline(e.pipeHCMixUpBatch)
 		e.vkCtx.DestroyComputePipeline(e.pipeSwiGLU)
 		e.vkCtx.DestroyComputePipeline(e.pipeVecAdd)
 		e.vkCtx.DestroyComputePipeline(e.pipeGDNConv)
+		e.vkCtx.DestroyComputePipeline(e.pipeGDNConvBatch)
+		e.vkCtx.DestroyComputePipeline(e.pipeGDNConvCom)
 		e.vkCtx.DestroyComputePipeline(e.pipeGDNL2)
+		e.vkCtx.DestroyComputePipeline(e.pipeGDNL2Batch)
 		e.vkCtx.DestroyComputePipeline(e.pipeGDNRec)
+		e.vkCtx.DestroyComputePipeline(e.pipeGDNRecBatch)
+		e.vkCtx.DestroyComputePipeline(e.pipeGDNStateCom)
 		e.vkCtx.DestroyComputePipeline(e.pipeQSANorm)
+		e.vkCtx.DestroyComputePipeline(e.pipeQSANormBatch)
 		e.vkCtx.DestroyComputePipeline(e.pipeQSAAttn)
+		e.vkCtx.DestroyComputePipeline(e.pipeQSAAttnBatch)
+		e.vkCtx.DestroyComputePipeline(e.pipeZeroBuf)
+		e.vkCtx.DestroyComputePipeline(e.pipeCopyVec4)
+		e.vkCtx.DestroyComputePipeline(e.pipeMTPFuseR)
 		e.vkCtx.DestroySemaphore(e.semGPU)
 		e.vkCtx.DestroyCommandPool(e.cmdPool)
 		e.vkCtx.Close()
@@ -516,14 +684,95 @@ func (e *Engine) compilePipelines() error {
 		}
 		e.matVecPipes[tt] = p
 	}
+	// Phase 4 optimized batched T=1..4 MatVec pipelines (Q8_0 Row-SoA, 600 GB/s Q6_K LDS, coalesced BF16 & F32)
+	for bt := 1; bt <= 4; bt++ {
+		m := make(map[gguf.TensorType]*vk.ComputePipeline)
+		var err error
+		if m[gguf.TypeQ8_0], err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_BatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+			return fmt.Errorf("MatVecQ8_0_SoA(T=%d): %w", bt, err)
+		}
+		if m[gguf.TypeQ6_K], err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ6_K_BatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+			return fmt.Errorf("MatVecQ6_K_Batch(T=%d): %w", bt, err)
+		}
+		if m[gguf.TypeBF16], err = e.vkCtx.CreateComputePipeline(spirv.MatVecBF16_BatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+			return fmt.Errorf("MatVecBF16_Batch(T=%d): %w", bt, err)
+		}
+		if m[gguf.TypeF32], err = e.vkCtx.CreateComputePipeline(spirv.MatVecF32_BatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+			return fmt.Errorf("MatVecF32_Batch(T=%d): %w", bt, err)
+		}
+		if e.matVecBF16SmallPipes[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.MatVecBF16_SmallRowsBatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+			return fmt.Errorf("MatVecBF16_SmallRows(T=%d): %w", bt, err)
+		}
+		if e.matVecQ8SmallPipes[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_SmallRowsBatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+			return fmt.Errorf("MatVecQ8_0_SmallRows(T=%d): %w", bt, err)
+		}
+		e.matVecBatchPipes[bt-1] = m
+	}
+	e.batchGateUpPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
+	e.uniqGateUpPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
+	for _, gt := range []gguf.TensorType{gguf.TypeIQ2_XXS, gguf.TypeIQ2_S, gguf.TypeQ2_0} {
+		p, err := e.vkCtx.CreateComputePipeline(spirv.BatchMultiExpertGateUpSwiGLUShader(gt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		if err != nil {
+			return fmt.Errorf("BatchGateUp(%s): %w", gt, err)
+		}
+		e.batchGateUpPipes[gt] = p
+		pu, err := e.vkCtx.CreateComputePipeline(spirv.BatchUniqueExpertGateUpSwiGLUShader(gt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		if err != nil {
+			return fmt.Errorf("BatchUniqueGateUp(%s): %w", gt, err)
+		}
+		e.uniqGateUpPipes[gt] = pu
+	}
+	e.batchDownPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
+	e.uniqDownPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
+	for _, dt := range []gguf.TensorType{gguf.TypeIQ4_NL, gguf.TypeQ2_0, gguf.TypeQ5_0} {
+		p, err := e.vkCtx.CreateComputePipeline(spirv.BatchMultiExpertDownAccumShader(dt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		if err != nil {
+			return fmt.Errorf("BatchDown(%s): %w", dt, err)
+		}
+		e.batchDownPipes[dt] = p
+		pu, err := e.vkCtx.CreateComputePipeline(spirv.BatchUniqueExpertDownShader(dt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		if err != nil {
+			return fmt.Errorf("BatchUniqueDown(%s): %w", dt, err)
+		}
+		e.uniqDownPipes[dt] = pu
+	}
+	var errPipe error
+	if e.pipeReduceDown, errPipe = e.vkCtx.CreateComputePipeline(spirv.ReduceExpertDownShader(), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32); errPipe != nil {
+		return fmt.Errorf("ReduceExpertDown: %w", errPipe)
+	}
+	if e.pipePLEApply, errPipe = e.vkCtx.CreateComputePipeline(spirv.PLEApplyBatchShader(), uint32(unsafe.Sizeof(spirv.PLEBatchPushConst{})), 32); errPipe != nil {
+		return fmt.Errorf("PLEApplyBatch: %w", errPipe)
+	}
+	if e.pipePLECommit, errPipe = e.vkCtx.CreateComputePipeline(spirv.PLECommitShader(), uint32(unsafe.Sizeof(spirv.PLEBatchPushConst{})), 32); errPipe != nil {
+		return fmt.Errorf("PLECommit: %w", errPipe)
+	}
+	if e.pipeMTPRouter, errPipe = e.vkCtx.CreateComputePipeline(spirv.MTPRouterTop10Shader(), uint32(unsafe.Sizeof(spirv.MTPRouterTop10PushConst{})), 32); errPipe != nil {
+		return fmt.Errorf("MTPRouterTop10: %w", errPipe)
+	}
+	if e.pipeArgmaxTop1, errPipe = e.vkCtx.CreateComputePipeline(spirv.ArgmaxTop1ProbShader(), uint32(unsafe.Sizeof(spirv.ArgmaxTop1ProbPushConst{})), 32); errPipe != nil {
+		return fmt.Errorf("ArgmaxTop1Prob: %w", errPipe)
+	}
+	if e.pipeQ8Coop, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_CoopFP16Shader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
+		return fmt.Errorf("MatVecQ8_0_SoA_CoopFP16: %w", errPipe)
+	}
+	if e.pipeQ6Coop, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ6_K_CoopFP16Shader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
+		return fmt.Errorf("MatVecQ6_K_CoopFP16: %w", errPipe)
+	}
+
 	var err error
 	if e.pipeHCNorm, err = e.vkCtx.CreateComputePipeline(spirv.HCWriteNormShader(), uint32(unsafe.Sizeof(spirv.HCWriteNormPushConst{})), 32); err != nil {
+		return err
+	}
+	if e.pipeHCNormBatch, err = e.vkCtx.CreateComputePipeline(spirv.HCWriteNormBatchShader(), uint32(unsafe.Sizeof(spirv.HCWriteNormBatchPushConst{})), 32); err != nil {
 		return err
 	}
 	if e.pipeSiLUDiv4, err = e.vkCtx.CreateComputePipeline(spirv.SiLUDiv4Shader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
 		return err
 	}
 	if e.pipeHCMixUp, err = e.vkCtx.CreateComputePipeline(spirv.HCMixUpShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
+		return err
+	}
+	if e.pipeHCMixUpBatch, err = e.vkCtx.CreateComputePipeline(spirv.HCMixUpBatchShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
 		return err
 	}
 	if e.pipeSwiGLU, err = e.vkCtx.CreateComputePipeline(spirv.SwiGLUShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
@@ -535,23 +784,68 @@ func (e *Engine) compilePipelines() error {
 	if e.pipeGDNConv, err = e.vkCtx.CreateComputePipeline(spirv.GDNConvShader(), uint32(unsafe.Sizeof(spirv.GDNConvPushConst{})), 32); err != nil {
 		return err
 	}
+	if e.pipeGDNConvBatch, err = e.vkCtx.CreateComputePipeline(spirv.GDNConvBatchShader(), uint32(unsafe.Sizeof(spirv.GDNConvBatchPushConst{})), 32); err != nil {
+		return err
+	}
+	if e.pipeGDNConvCom, err = e.vkCtx.CreateComputePipeline(spirv.GDNConvCommitShader(), uint32(unsafe.Sizeof(spirv.GDNConvBatchPushConst{})), 32); err != nil {
+		return err
+	}
 	if e.pipeGDNL2, err = e.vkCtx.CreateComputePipeline(spirv.GDNL2NormShader(), 16, 32); err != nil {
+		return err
+	}
+	if e.pipeGDNL2Batch, err = e.vkCtx.CreateComputePipeline(spirv.GDNL2NormBatchShader(), 16, 32); err != nil {
 		return err
 	}
 	if e.pipeGDNRec, err = e.vkCtx.CreateComputePipeline(spirv.GDNRecurrenceShader(), uint32(unsafe.Sizeof(spirv.GDNRecurrencePushConst{})), 32); err != nil {
 		return err
 	}
+	if e.pipeGDNRecBatch, err = e.vkCtx.CreateComputePipeline(spirv.GDNRecurrenceBatchShader(), uint32(unsafe.Sizeof(spirv.GDNRecurrenceBatchPushConst{})), 32); err != nil {
+		return err
+	}
+	if e.pipeGDNStateCom, err = e.vkCtx.CreateComputePipeline(spirv.GDNStateCommitShader(), 24, 32); err != nil {
+		return err
+	}
 	if e.pipeQSANorm, err = e.vkCtx.CreateComputePipeline(spirv.QSANormRoPEKVShader(), uint32(unsafe.Sizeof(spirv.QSANormRoPEKVPushConst{})), 32); err != nil {
 		return err
 	}
+	if e.pipeQSANormBatch, err = e.vkCtx.CreateComputePipeline(spirv.QSANormRoPEKVBatchShader(), uint32(unsafe.Sizeof(spirv.QSANormRoPEKVBatchPushConst{})), 32); err != nil {
+		return err
+	}
 	if e.pipeQSAAttn, err = e.vkCtx.CreateComputePipeline(spirv.QSAAttentionShader(), uint32(unsafe.Sizeof(spirv.QSAAttentionPushConst{})), 32); err != nil {
+		return err
+	}
+	if e.pipeQSAAttnBatch, err = e.vkCtx.CreateComputePipeline(spirv.QSAAttentionBatchShader(), uint32(unsafe.Sizeof(spirv.QSAAttentionBatchPushConst{})), 32); err != nil {
+		return err
+	}
+	if e.pipeZeroBuf, err = e.vkCtx.CreateComputePipeline(spirv.ZeroBufShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
+		return err
+	}
+	if e.pipeCopyVec4, err = e.vkCtx.CreateComputePipeline(spirv.CopyVec4Shader(256), uint32(unsafe.Sizeof(spirv.CopyVec4PushConst{})), 32); err != nil {
+		return err
+	}
+	if e.pipeMTPFuseR, err = e.vkCtx.CreateComputePipeline(spirv.MTPFuseRShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
 		return err
 	}
 	return nil
 }
 
 func (e *Engine) allocScratch() error {
-	allocF32 := func(n int) (*vk.Buffer, []float32, error) {
+	// CPU-cached WB SysRAM (memoryTypes[5]): 40+ GB/s CPU reads, zero WC ReBAR read stall!
+	allocHostReadF32 := func(n int) (*vk.Buffer, []float32, error) {
+		b, err := e.vkCtx.CreateBuffer(uint64(n*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		p, err := e.vkCtx.MapBuffer(b)
+		if err != nil {
+			e.vkCtx.DestroyBuffer(b)
+			return nil, nil, err
+		}
+		e.scratchAll = append(e.scratchAll, b)
+		return b, unsafe.Slice((*float32)(p), n), nil
+	}
+	// ReBAR WC VRAM (memoryTypes[3]): fast CPU WRITE-ONLY (21.8 GB/s) + GPU read! NEVER read on CPU!
+	allocReBARWriteF32 := func(n int) (*vk.Buffer, []float32, error) {
 		b, err := e.vkCtx.CreateBuffer(uint64(n*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
 		if err != nil {
 			return nil, nil, err
@@ -564,7 +858,7 @@ func (e *Engine) allocScratch() error {
 		e.scratchAll = append(e.scratchAll, b)
 		return b, unsafe.Slice((*float32)(p), n), nil
 	}
-	allocU32 := func(n int) (*vk.Buffer, []uint32, error) {
+	allocReBARWriteU32 := func(n int) (*vk.Buffer, []uint32, error) {
 		b, err := e.vkCtx.CreateBuffer(uint64(n*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
 		if err != nil {
 			return nil, nil, err
@@ -577,103 +871,209 @@ func (e *Engine) allocScratch() error {
 		e.scratchAll = append(e.scratchAll, b)
 		return b, unsafe.Slice((*uint32)(p), n), nil
 	}
+	// Pure DEVICE_LOCAL GDDR6 VRAM (memoryTypes[0]): max 640 GB/s GPU R/W!
+	allocDevOnly := func(bytes uint64) (*vk.Buffer, error) {
+		b, err := e.vkCtx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+		if err != nil {
+			b, err = e.vkCtx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+			if err != nil {
+				return nil, err
+			}
+		}
+		e.scratchAll = append(e.scratchAll, b)
+		return b, nil
+	}
 
+	const T = MaxBatchT
 	var err error
-	if e.scR, e.hR, err = allocF32(e.Cfg.HCD); err != nil {
+	if e.scR, err = allocDevOnly(uint64(T * e.Cfg.HCD * 4)); err != nil {
 		return err
 	}
-	if e.scXN, _, err = allocF32(e.Cfg.HCD); err != nil {
+	if e.scRHost, e.hR, err = allocHostReadF32(T * e.Cfg.HCD); err != nil {
 		return err
 	}
-	if e.scLo, _, err = allocF32(e.Cfg.HCLR); err != nil {
+	if e.scXN, err = allocDevOnly(uint64(T * e.Cfg.HCD * 4)); err != nil {
 		return err
 	}
-	if e.scUp, _, err = allocF32(e.Cfg.HCD); err != nil {
+	if e.scLo, err = allocDevOnly(uint64(T * e.Cfg.HCLR * 4)); err != nil {
 		return err
 	}
-	if e.scX, e.hX, err = allocF32(e.Cfg.D); err != nil {
+	if e.scUp, err = allocDevOnly(uint64(T * e.Cfg.HCD * 4)); err != nil {
 		return err
 	}
-	if e.scPrevOut, _, err = allocF32(e.Cfg.D); err != nil {
+	if e.scX, err = allocDevOnly(uint64(T * e.Cfg.D * 4)); err != nil {
 		return err
 	}
-	if e.scPrevInj, _, err = allocF32(e.Cfg.HC); err != nil {
+	if e.scXHost, e.hX, err = allocHostReadF32(T * e.Cfg.D); err != nil {
 		return err
 	}
-	if e.scCPUMiss, e.hCPUMiss, err = allocF32(e.Cfg.D); err != nil {
+	if e.scPrevOut, err = allocDevOnly(uint64(T * e.Cfg.D * 4)); err != nil {
 		return err
 	}
-	if e.scQKVIn, _, err = allocF32(e.Cfg.HCD); err != nil {
+	if e.scPrevInj, err = allocDevOnly(uint64(T * e.Cfg.HC * 4)); err != nil {
 		return err
 	}
-	if e.scQKVOut, _, err = allocF32(e.Cfg.HCD); err != nil {
+	if e.scCPUMiss, e.hCPUMiss, err = allocReBARWriteF32(T * e.Cfg.D); err != nil {
 		return err
 	}
-	if e.scZ, _, err = allocF32(e.Cfg.SSMInnerSize); err != nil {
+	if e.scQKVIn, err = allocDevOnly(uint64(T * e.Cfg.HCD * 4)); err != nil {
 		return err
 	}
-	if e.scAlpha, _, err = allocF32(e.Cfg.SSMTimeRank); err != nil {
+	if e.scQKVOut, err = allocDevOnly(uint64(T * e.Cfg.HCD * 4)); err != nil {
 		return err
 	}
-	if e.scBeta, _, err = allocF32(e.Cfg.SSMTimeRank); err != nil {
+	if e.scZ, err = allocDevOnly(uint64(T * e.Cfg.SSMInnerSize * 4)); err != nil {
 		return err
 	}
-	if e.scGDNOut, _, err = allocF32(e.Cfg.SSMInnerSize); err != nil {
+	if e.scAlpha, err = allocDevOnly(uint64(T * e.Cfg.SSMTimeRank * 4)); err != nil {
 		return err
 	}
-	if e.scQFull, _, err = allocF32(e.Cfg.NHead * e.Cfg.HeadDim * 2); err != nil {
+	if e.scBeta, err = allocDevOnly(uint64(T * e.Cfg.SSMTimeRank * 4)); err != nil {
 		return err
 	}
-	if e.scKCur, _, err = allocF32(e.Cfg.NHeadKV * e.Cfg.HeadDim); err != nil {
+	if e.scGDNOut, err = allocDevOnly(uint64(T * e.Cfg.SSMInnerSize * 4)); err != nil {
 		return err
 	}
-	if e.scVCur, _, err = allocF32(e.Cfg.NHeadKV * e.Cfg.HeadDim); err != nil {
+	if e.scQFull, err = allocDevOnly(uint64(T * e.Cfg.NHead * e.Cfg.HeadDim * 2 * 4)); err != nil {
 		return err
 	}
-	if e.scQSAOut, _, err = allocF32(e.Cfg.NHead * e.Cfg.HeadDim); err != nil {
+	if e.scKCur, err = allocDevOnly(uint64(T * e.Cfg.NHeadKV * e.Cfg.HeadDim * 4)); err != nil {
 		return err
 	}
-	if e.scIdxQ, e.hIdxQ, err = allocF32(e.Cfg.IdxHeads * e.Cfg.IdxKeyDim); err != nil {
+	if e.scVCur, err = allocDevOnly(uint64(T * e.Cfg.NHeadKV * e.Cfg.HeadDim * 4)); err != nil {
 		return err
 	}
-	if e.scIdxKRaw, e.hIdxKRaw, err = allocF32(e.Cfg.IdxKeyDim); err != nil {
+	if e.scQSAOut, err = allocDevOnly(uint64(T * e.Cfg.NHead * e.Cfg.HeadDim * 4)); err != nil {
 		return err
 	}
-	if e.scSel, e.hSel, err = allocU32(e.Cfg.IdxTopK + 16); err != nil {
+	if e.scIdxQ, e.hIdxQ, err = allocHostReadF32(T * e.Cfg.IdxHeads * e.Cfg.IdxKeyDim); err != nil {
 		return err
 	}
-	if e.scRouter, e.hRouter, err = allocF32(e.Cfg.ExpertCount); err != nil {
+	if e.scIdxKRaw, e.hIdxKRaw, err = allocHostReadF32(T * e.Cfg.IdxKeyDim); err != nil {
 		return err
 	}
-	if e.scExpGate, _, err = allocF32(e.Cfg.ExpertFFNDim); err != nil {
+	if e.scSel, e.hSel, err = allocReBARWriteU32(T * QSASelStride); err != nil {
 		return err
 	}
-	if e.scExpUp, _, err = allocF32(e.Cfg.ExpertFFNDim); err != nil {
+	if e.scWidths, e.hWidths, err = allocReBARWriteU32(T); err != nil {
 		return err
 	}
-	if e.scExpHid, _, err = allocF32(e.Cfg.ExpertFFNDim); err != nil {
+	if e.scRouter, e.hRouter, err = allocHostReadF32(T * e.Cfg.ExpertCount); err != nil {
 		return err
 	}
-	if e.scShGate, _, err = allocF32(e.Cfg.SharedFFNDim); err != nil {
+	if e.scExpGate, err = allocDevOnly(uint64(e.Cfg.ExpertFFNDim * 4)); err != nil {
 		return err
 	}
-	if e.scShUp, _, err = allocF32(e.Cfg.SharedFFNDim); err != nil {
+	if e.scExpUp, err = allocDevOnly(uint64(e.Cfg.ExpertFFNDim * 4)); err != nil {
 		return err
 	}
-	if e.scShHid, _, err = allocF32(e.Cfg.SharedFFNDim); err != nil {
+	// Up to T * 10 hits simultaneously
+	if e.scExpHid, err = allocDevOnly(uint64(T * 10 * e.Cfg.ExpertFFNDim * 4)); err != nil {
 		return err
 	}
-	if e.scPLEEmb, e.hPLEEmb, err = allocF32(e.Cfg.D); err != nil {
+	if e.scShGate, err = allocDevOnly(uint64(T * e.Cfg.SharedFFNDim * 4)); err != nil {
 		return err
 	}
-	if e.scPLEKey, e.hPLEKey, err = allocF32(e.Cfg.HCD); err != nil {
+	if e.scShUp, err = allocDevOnly(uint64(T * e.Cfg.SharedFFNDim * 4)); err != nil {
 		return err
 	}
-	if e.scPLEVal, e.hPLEVal, err = allocF32(e.Cfg.D); err != nil {
+	if e.scShHid, err = allocDevOnly(uint64(T * e.Cfg.SharedFFNDim * 4)); err != nil {
 		return err
 	}
-	if e.scLogits, e.hLogits, err = allocF32(e.Cfg.VocabSize); err != nil {
+	if e.scPLEEmb, e.hPLEEmb, err = allocReBARWriteF32(T * e.Cfg.D); err != nil {
 		return err
+	}
+	if e.scPLEKey, err = allocDevOnly(uint64(T * e.Cfg.HCD * 4)); err != nil {
+		return err
+	}
+	if e.scPLEVal, err = allocDevOnly(uint64(T * e.Cfg.D * 4)); err != nil {
+		return err
+	}
+	if e.scShGateDot, e.hShGateDot, err = allocHostReadF32(T); err != nil {
+		return err
+	}
+	if e.scExpDownTmp, err = allocDevOnly(uint64(T * 10 * e.Cfg.D * 4)); err != nil {
+		return err
+	}
+	if e.scLogits, e.hLogits, err = allocHostReadF32(T * e.Cfg.VocabSize); err != nil {
+		return err
+	}
+	if e.scESPFlag, e.hESPFlag, err = allocReBARWriteU32(4); err != nil {
+		return err
+	}
+
+	// HitPlan & HitRange ReBAR descriptors
+	hpBytes := uint64(T * 10 * int(unsafe.Sizeof(spirv.BatchHitPlanEntry{})))
+	hpBuf, err := e.vkCtx.CreateBuffer(hpBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	if err != nil {
+		return err
+	}
+	hpPtr, err := e.vkCtx.MapBuffer(hpBuf)
+	if err != nil {
+		e.vkCtx.DestroyBuffer(hpBuf)
+		return err
+	}
+	e.scratchAll = append(e.scratchAll, hpBuf)
+	e.scHitPlan = hpBuf
+	e.hHitPlan = unsafe.Slice((*spirv.BatchHitPlanEntry)(hpPtr), T*10)
+
+	hrBytes := uint64(T * int(unsafe.Sizeof(spirv.BatchTokenRange{})))
+	hrBuf, err := e.vkCtx.CreateBuffer(hrBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	if err != nil {
+		return err
+	}
+	hrPtr, err := e.vkCtx.MapBuffer(hrBuf)
+	if err != nil {
+		e.vkCtx.DestroyBuffer(hrBuf)
+		return err
+	}
+	e.scratchAll = append(e.scratchAll, hrBuf)
+	e.scHitRange = hrBuf
+	e.hHitRange = unsafe.Slice((*spirv.BatchTokenRange)(hrPtr), T)
+
+	// UniqueExpertPlan & HitReduce ReBAR write-only descriptors for deduplicated batch MoE!
+	upBytes := uint64(T * 10 * int(unsafe.Sizeof(spirv.UniqueExpertPlanEntry{})))
+	upBuf, err := e.vkCtx.CreateBuffer(upBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	if err != nil {
+		return err
+	}
+	upPtr, err := e.vkCtx.MapBuffer(upBuf)
+	if err != nil {
+		e.vkCtx.DestroyBuffer(upBuf)
+		return err
+	}
+	e.scratchAll = append(e.scratchAll, upBuf)
+	e.scUniqPlan = upBuf
+	e.hUniqPlan = unsafe.Slice((*spirv.UniqueExpertPlanEntry)(upPtr), T*10)
+
+	redBytes := uint64(T * 10 * int(unsafe.Sizeof(spirv.HitReduceEntry{})))
+	redBuf, err := e.vkCtx.CreateBuffer(redBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	if err != nil {
+		return err
+	}
+	redPtr, err := e.vkCtx.MapBuffer(redBuf)
+	if err != nil {
+		e.vkCtx.DestroyBuffer(redBuf)
+		return err
+	}
+	e.scratchAll = append(e.scratchAll, redBuf)
+	e.scHitReduce = redBuf
+	e.hHitReduce = unsafe.Slice((*spirv.HitReduceEntry)(redPtr), T*10)
+
+	// GDN speculative verify working state (3 MiB shared across all 36 layers) + per-layer rank-1 rollback logs (52 MiB total in pure DEVICE_LOCAL)
+	gdnStateSz := uint64(e.Cfg.SSMTimeRank * e.Cfg.SSMStateSize * e.Cfg.SSMStateSize * 4)
+	if e.scGDNWork, err = allocDevOnly(gdnStateSz); err != nil {
+		return err
+	}
+	gdnLogSz := uint64(T * e.Cfg.SSMTimeRank * 257 * 4)
+	gdnQKVSz := uint64(T * e.Cfg.HCD * 4)
+	for g := 0; g < 36; g++ {
+		if e.scGDNLog[g], err = allocDevOnly(gdnLogSz); err != nil {
+			return err
+		}
+		if e.scGDNQKV[g], err = allocDevOnly(gdnQKVSz); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -734,14 +1134,23 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, espPath string) e
 		if err != nil {
 			return gpuTensor{}, err
 		}
-		bda, err := allocInSlab(raw)
-		if err != nil {
-			return gpuTensor{}, err
-		}
 		cols := uint32(ti.Dims[0])
 		rows := uint32(1)
 		if len(ti.Dims) > 1 {
 			rows = uint32(ti.Dims[1])
+		}
+		// Phase 4: load-time 0-extra-byte, 0-ULP Q8_0 Row-SoA repack (~700 GB/s on R9700)!
+		data := raw
+		if ti.Type == gguf.TypeQ8_0 && len(ti.Dims) == 2 {
+			repacked, err := quant.RepackQ8_0ToSoA(raw, int(rows), int(cols))
+			if err != nil {
+				return gpuTensor{}, fmt.Errorf("repack Q8_0 SoA %s: %w", name, err)
+			}
+			data = repacked
+		}
+		bda, err := allocInSlab(data)
+		if err != nil {
+			return gpuTensor{}, err
 		}
 		return gpuTensor{bda: bda, typ: ti.Type, rows: rows, cols: cols}, nil
 	}
@@ -839,6 +1248,18 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, espPath string) e
 			if gl.pleNormQuery, err = decodeHostF32(p + "ple_norm_query.weight"); err != nil {
 				return err
 			}
+			if gl.pleConv1DGPU, err = allocInSlab(unsafe.Slice((*byte)(unsafe.Pointer(&gl.pleConv1D[0])), len(gl.pleConv1D)*4)); err != nil {
+				return err
+			}
+			if gl.pleNormConvGPU, err = allocInSlab(unsafe.Slice((*byte)(unsafe.Pointer(&gl.pleNormConv[0])), len(gl.pleNormConv)*4)); err != nil {
+				return err
+			}
+			if gl.pleNormKeyGPU, err = allocInSlab(unsafe.Slice((*byte)(unsafe.Pointer(&gl.pleNormKey[0])), len(gl.pleNormKey)*4)); err != nil {
+				return err
+			}
+			if gl.pleNormQueryGPU, err = allocInSlab(unsafe.Slice((*byte)(unsafe.Pointer(&gl.pleNormQuery[0])), len(gl.pleNormQuery)*4)); err != nil {
+				return err
+			}
 		}
 
 		if gl.isQSA {
@@ -914,6 +1335,11 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, espPath string) e
 		if gl.ffnGateInpShexp, err = decodeHostF32(p + "ffn_gate_inp_shexp.weight"); err != nil {
 			return err
 		}
+		shBDA, err := allocInSlab(unsafe.Slice((*byte)(unsafe.Pointer(&gl.ffnGateInpShexp[0])), len(gl.ffnGateInpShexp)*4))
+		if err != nil {
+			return err
+		}
+		gl.ffnGateInpShexpGPU = gpuTensor{bda: shBDA, typ: gguf.TypeF32, rows: 1, cols: uint32(len(gl.ffnGateInpShexp))}
 		if gl.ffnGateShexp, err = uploadTensor(p + "ffn_gate_shexp.weight"); err != nil {
 			return err
 		}
@@ -1168,34 +1594,35 @@ func (e *Engine) loadExperts3Tier(uploader *StagingUploader, opts Options) error
 // NewSession allocates VRAM GDN recurrent state (108 MiB) & QSA INT8 KV resident cache (~390 MiB).
 func (e *Engine) NewSession() (*SessionState, error) {
 	st := &SessionState{
-		gdnStateBufs:  make([]*vk.Buffer, e.Cfg.BlockCount),
-		gdnHistBufs:   make([]*vk.Buffer, e.Cfg.BlockCount),
-		qsaKCache:     make([]*vk.Buffer, e.Cfg.BlockCount),
-		qsaVCache:     make([]*vk.Buffer, e.Cfg.BlockCount),
-		qsaKScale:     make([]*vk.Buffer, e.Cfg.BlockCount),
-		qsaVScale:     make([]*vk.Buffer, e.Cfg.BlockCount),
-		idxKRaw:       make([][][]float32, e.Cfg.BlockCount),
-		idxPooled:     make([][][]float32, e.Cfg.BlockCount),
-		idxDead:       make([][]float32, e.Cfg.BlockCount),
-		residentCells: e.kvResCells,
+		LastR:             make([]float32, MaxBatchT*e.Cfg.HCD),
+		pendingIdxKLen:    make([]int, e.Cfg.BlockCount),
+		pendingIdxPoolLen: make([]int, e.Cfg.BlockCount),
+		gdnStateBufs:      make([]*vk.Buffer, e.Cfg.BlockCount),
+		gdnHistBufs:       make([]*vk.Buffer, e.Cfg.BlockCount),
+		qsaKCache:         make([]*vk.Buffer, e.Cfg.BlockCount),
+		qsaVCache:         make([]*vk.Buffer, e.Cfg.BlockCount),
+		qsaKScale:         make([]*vk.Buffer, e.Cfg.BlockCount),
+		qsaVScale:         make([]*vk.Buffer, e.Cfg.BlockCount),
+		idxKRaw:           make([][][]float32, e.Cfg.BlockCount),
+		idxPooled:         make([][][]float32, e.Cfg.BlockCount),
+		idxDead:           make([][]float32, e.Cfg.BlockCount),
+		residentCells:     e.kvResCells,
+	}
+	for i := 0; i < MaxBatchT; i++ {
+		st.pendingPLENormed[i] = make([]float32, e.Cfg.HCD)
 	}
 	for i := 0; i < 9; i++ {
 		st.pleConvHist[i] = make([]float32, e.Cfg.HCD)
 	}
 
-	allocZeroReBAR := func(sz uint64) (*vk.Buffer, error) {
-		b, err := e.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	// Allocate GDN & KV caches in pure DEVICE_LOCAL GDDR6 VRAM (640 GB/s!) instead of ReBAR!
+	allocDevOnly := func(sz uint64) (*vk.Buffer, error) {
+		b, err := e.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
 		if err != nil {
-			return nil, err
-		}
-		p, err := e.vkCtx.MapBuffer(b)
-		if err != nil {
-			e.vkCtx.DestroyBuffer(b)
-			return nil, err
-		}
-		sl := unsafe.Slice((*byte)(p), sz)
-		for i := range sl {
-			sl[i] = 0
+			b, err = e.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return b, nil
 	}
@@ -1205,38 +1632,49 @@ func (e *Engine) NewSession() (*SessionState, error) {
 	kvDataSz := uint64(st.residentCells * e.Cfg.NHeadKV * e.Cfg.HeadDim)
 	kvScaleSz := uint64(st.residentCells * e.Cfg.NHeadKV * 4)
 
+	var errPLE error
+	if st.pleConvHistBuf, errPLE = allocDevOnly(uint64(9 * e.Cfg.HCD * 4)); errPLE != nil {
+		e.DestroySession(st)
+		return nil, errPLE
+	}
+	if st.plePendingBuf, errPLE = allocDevOnly(uint64(MaxBatchT * e.Cfg.HCD * 4)); errPLE != nil {
+		e.DestroySession(st)
+		return nil, errPLE
+	}
+
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if e.layers[l].isQSA {
 			var err error
-			if st.qsaKCache[l], err = allocZeroReBAR(kvDataSz); err != nil {
+			if st.qsaKCache[l], err = allocDevOnly(kvDataSz); err != nil {
 				e.DestroySession(st)
 				return nil, err
 			}
-			if st.qsaVCache[l], err = allocZeroReBAR(kvDataSz); err != nil {
+			if st.qsaVCache[l], err = allocDevOnly(kvDataSz); err != nil {
 				e.DestroySession(st)
 				return nil, err
 			}
-			if st.qsaKScale[l], err = allocZeroReBAR(kvScaleSz); err != nil {
+			if st.qsaKScale[l], err = allocDevOnly(kvScaleSz); err != nil {
 				e.DestroySession(st)
 				return nil, err
 			}
-			if st.qsaVScale[l], err = allocZeroReBAR(kvScaleSz); err != nil {
+			if st.qsaVScale[l], err = allocDevOnly(kvScaleSz); err != nil {
 				e.DestroySession(st)
 				return nil, err
 			}
 			st.idxDead[l] = make([]float32, e.Cfg.IdxKeyDim)
 		} else {
 			var err error
-			if st.gdnStateBufs[l], err = allocZeroReBAR(gdnStateSz); err != nil {
+			if st.gdnStateBufs[l], err = allocDevOnly(gdnStateSz); err != nil {
 				e.DestroySession(st)
 				return nil, err
 			}
-			if st.gdnHistBufs[l], err = allocZeroReBAR(gdnHistSz); err != nil {
+			if st.gdnHistBufs[l], err = allocDevOnly(gdnHistSz); err != nil {
 				e.DestroySession(st)
 				return nil, err
 			}
 		}
 	}
+	e.ResetSession(st, false)
 	return st, nil
 }
 
@@ -1244,6 +1682,8 @@ func (e *Engine) DestroySession(st *SessionState) {
 	if st == nil || e.vkCtx == nil {
 		return
 	}
+	e.vkCtx.DestroyBuffer(st.pleConvHistBuf)
+	e.vkCtx.DestroyBuffer(st.plePendingBuf)
 	for l := 0; l < len(st.gdnStateBufs); l++ {
 		e.vkCtx.DestroyBuffer(st.gdnStateBufs[l])
 		e.vkCtx.DestroyBuffer(st.gdnHistBufs[l])
@@ -1254,32 +1694,47 @@ func (e *Engine) DestroySession(st *SessionState) {
 	}
 }
 
-// ResetSession zeroes all recurrent/conv/indexer state for a fresh conversation (reusing allocated VRAM!).
+// ResetSession zeroes all recurrent/conv/indexer state on GPU in ~0.18ms (reusing allocated pure DEVICE_LOCAL VRAM!).
 func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 	st.Pos = 0
 	st.Tokens = st.Tokens[:0]
 	st.ESPOn = espOn
 	for i := 0; i < 9; i++ {
-		for j := range st.pleConvHist[i] {
-			st.pleConvHist[i][j] = 0
-		}
-	}
-	zeroBuf := func(b *vk.Buffer) {
-		if b == nil || b.Mapped == nil {
-			return
-		}
-		sl := unsafe.Slice((*byte)(b.Mapped), b.Size)
-		clear(sl)
+		clear(st.pleConvHist[i])
 	}
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if e.layers[l].isQSA {
 			st.idxKRaw[l] = st.idxKRaw[l][:0]
 			st.idxPooled[l] = st.idxPooled[l][:0]
-		} else {
-			zeroBuf(st.gdnStateBufs[l])
-			zeroBuf(st.gdnHistBufs[l])
 		}
 	}
+	if e.vkCtx == nil || e.pipeZeroBuf == nil || e.cbA == nil {
+		return
+	}
+	if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
+		return
+	}
+	if b := st.pleConvHistBuf; b != nil {
+		cnt := uint32(b.Size / 4)
+		pc := spirv.ElemPushConst{AAddr: b.BDA, Count: cnt}
+		e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (cnt+255)/256, 1, 1)
+	}
+	for l := 0; l < e.Cfg.BlockCount; l++ {
+		if !e.layers[l].isQSA {
+			if b := st.gdnStateBufs[l]; b != nil {
+				cnt := uint32(b.Size / 4)
+				pc := spirv.ElemPushConst{AAddr: b.BDA, Count: cnt}
+				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (cnt+255)/256, 1, 1)
+			}
+			if b := st.gdnHistBufs[l]; b != nil {
+				cnt := uint32(b.Size / 4)
+				pc := spirv.ElemPushConst{AAddr: b.BDA, Count: cnt}
+				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (cnt+255)/256, 1, 1)
+			}
+		}
+	}
+	_ = e.vkCtx.EndCmd(e.cbA)
+	_ = e.vkCtx.SubmitAndWait(0, e.cbA)
 }
 
 func (e *Engine) lutFor(t gguf.TensorType) (uint64, uint64) {
@@ -1376,508 +1831,6 @@ func applyPartialRoPECPU(vec []float32, pos, ropeDim int, freqBase float64) {
 	}
 }
 
-// ForwardToken executes one complete 48-layer forward step on GPU + parallel AVX2 CPU miss workers + io_uring PLE.
-func (e *Engine) ForwardToken(st *SessionState, tokenID int32, computeLogits bool, espOn bool) ([]float32, error) {
-	cfg := &e.Cfg
-	pos := st.Pos
-	st.Tokens = append(st.Tokens, tokenID)
-
-	// 1. Decode token embedding (IQ4_XS) and replicate across 4 HC streams in ReBAR scR
-	embRB, _ := e.tokenEmbdInfo.RowBytes()
-	embOff := uint64(tokenID) * embRB
-	var emb [2560]float32
-	if err := quant.DequantizeRow(e.tokenEmbdInfo.Type, e.tokenEmbdData[embOff:embOff+embRB], emb[:]); err != nil {
-		return nil, err
-	}
-	for c := 0; c < cfg.HC; c++ {
-		copy(e.hR[c*cfg.D:(c+1)*cfg.D], emb[:])
-	}
-
-	hasPrev := uint32(0)
-	pendingCPUMiss := false
-	xHostCopy := make([]float32, cfg.D)
-	cpuMissOut := make([]float32, cfg.D)
-
-	recordHCRead := func(cb *vk.CommandBuffer, normBDA uint64, down, up, inj gpuTensor, withInj bool, espLayer int) {
-		if pendingCPUMiss {
-			pcAdd := spirv.ElemPushConst{AAddr: e.scCPUMiss.BDA, BAddr: e.scPrevOut.BDA, Count: uint32(cfg.D), Scale: 1.0}
-			e.vkCtx.CmdBindDispatch(cb, e.pipeVecAdd, unsafe.Pointer(&pcAdd), uint32(unsafe.Sizeof(pcAdd)), uint32((cfg.D+127)/128), 1, 1)
-			e.vkCtx.CmdBarrierCompute(cb)
-			pendingCPUMiss = false
-		}
-		var espAddr uint64
-		var espSc float32
-		if espOn && e.espLoaded && espLayer >= 0 && espLayer < cfg.BlockCount && e.espDirs[espLayer] != 0 {
-			espAddr = e.espDirs[espLayer]
-			espSc = e.espScales[espLayer]
-		}
-		pcHC := spirv.HCWriteNormPushConst{
-			RAddr: e.scR.BDA, XNAddr: e.scXN.BDA, NormWAddr: normBDA,
-			PrevOutAddr: e.scPrevOut.BDA, PrevInjAddr: e.scPrevInj.BDA, ESPDirAddr: espAddr,
-			D: uint32(cfg.D), HasPrev: hasPrev, DoNorm: 1, ESPScale: espSc,
-		}
-		e.vkCtx.CmdBindDispatch(cb, e.pipeHCNorm, unsafe.Pointer(&pcHC), uint32(unsafe.Sizeof(pcHC)), 4, 1, 1)
-		e.vkCtx.CmdBarrierCompute(cb)
-
-		e.cmdMatVec(cb, down, e.scXN.BDA, e.scLo.BDA, 1.0, 0)
-		if withInj {
-			e.cmdMatVec(cb, inj, e.scXN.BDA, e.scPrevInj.BDA, 1.0, 0)
-		}
-		e.vkCtx.CmdBarrierCompute(cb)
-
-		pcSiLU := spirv.ElemPushConst{AAddr: e.scLo.BDA, Count: uint32(cfg.HCLR)}
-		e.vkCtx.CmdBindDispatch(cb, e.pipeSiLUDiv4, unsafe.Pointer(&pcSiLU), uint32(unsafe.Sizeof(pcSiLU)), uint32((cfg.HCLR+63)/64), 1, 1)
-		e.vkCtx.CmdBarrierCompute(cb)
-
-		e.cmdMatVec(cb, up, e.scLo.BDA, e.scUp.BDA, 1.0, 0)
-		e.vkCtx.CmdBarrierCompute(cb)
-
-		pcMix := spirv.ElemPushConst{AAddr: e.scXN.BDA, BAddr: e.scUp.BDA, CAddr: e.scX.BDA, Count: uint32(cfg.D)}
-		e.vkCtx.CmdBindDispatch(cb, e.pipeHCMixUp, unsafe.Pointer(&pcMix), uint32(unsafe.Sizeof(pcMix)), uint32((cfg.D+127)/128), 1, 1)
-		e.vkCtx.CmdBarrierCompute(cb)
-	}
-
-	for l := 0; l < cfg.BlockCount; l++ {
-		gl := &e.layers[l]
-
-		// --- Layer 1 PLE (via io_uring O_DIRECT Shard 3 read) ---
-		if gl.hasPLE {
-			// Flush Layer 0 MoE residual into R first
-			if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
-				return nil, err
-			}
-			if pendingCPUMiss {
-				pcAdd := spirv.ElemPushConst{AAddr: e.scCPUMiss.BDA, BAddr: e.scPrevOut.BDA, Count: uint32(cfg.D), Scale: 1.0}
-				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeVecAdd, unsafe.Pointer(&pcAdd), uint32(unsafe.Sizeof(pcAdd)), uint32((cfg.D+127)/128), 1, 1)
-				e.vkCtx.CmdBarrierCompute(e.cbA)
-				pendingCPUMiss = false
-			}
-			pcFlush := spirv.HCWriteNormPushConst{
-				RAddr: e.scR.BDA, XNAddr: e.scXN.BDA, NormWAddr: gl.hcAttnNorm,
-				PrevOutAddr: e.scPrevOut.BDA, PrevInjAddr: e.scPrevInj.BDA,
-				D: uint32(cfg.D), HasPrev: hasPrev, DoNorm: 0,
-			}
-			e.vkCtx.CmdBindDispatch(e.cbA, e.pipeHCNorm, unsafe.Pointer(&pcFlush), uint32(unsafe.Sizeof(pcFlush)), 4, 1, 1)
-			if err := e.vkCtx.EndCmd(e.cbA); err != nil {
-				return nil, err
-			}
-			// Run io_uring O_DIRECT PLE read in parallel with GPU residual flush!
-			rows := e.pleHashRows(st.Tokens, pos)
-			var pleRaw [16 * 90]byte
-			pleDone := make(chan error, 1)
-			go func() {
-				pleDone <- e.pleReader.ReadRows(rows[:], pleRaw[:])
-			}()
-			if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
-				<-pleDone
-				return nil, err
-			}
-			if err := <-pleDone; err != nil {
-				return nil, err
-			}
-			hasPrev = 0
-
-			for h := 0; h < 16; h++ {
-				if err := quant.DequantizeRow(gguf.TypeIQ4_NL, pleRaw[h*90:(h+1)*90], e.hPLEEmb[h*160:(h+1)*160]); err != nil {
-					return nil, err
-				}
-			}
-			// Compute ple_key & ple_value on GPU
-			if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
-				return nil, err
-			}
-			e.cmdMatVec(e.cbA, gl.pleKey, e.scPLEEmb.BDA, e.scPLEKey.BDA, 1.0, 0)
-			e.cmdMatVec(e.cbA, gl.pleValue, e.scPLEEmb.BDA, e.scPLEVal.BDA, 1.0, 0)
-			if err := e.vkCtx.EndCmd(e.cbA); err != nil {
-				return nil, err
-			}
-			if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
-				return nil, err
-			}
-
-			// 10K PLE gating + dilation=3 conv directly on ReBAR R
-			pleKeyNorm := make([]float32, cfg.HCD)
-			pleQueryNorm := make([]float32, cfg.HCD)
-			gated := make([]float32, cfg.HCD)
-			normed := make([]float32, cfg.HCD)
-			rCopy := append([]float32(nil), e.hR...)
-			keyCopy := append([]float32(nil), e.hPLEKey...)
-			valCopy := append([]float32(nil), e.hPLEVal...)
-
-			invSqrtD := 1.0 / math.Sqrt(float64(cfg.D))
-			for c := 0; c < cfg.HC; c++ {
-				off := c * cfg.D
-				rmsNormCPU(pleKeyNorm[off:off+cfg.D], keyCopy[off:off+cfg.D], gl.pleNormKey[off:off+cfg.D], cfg.RMSNormEps)
-				rmsNormCPU(pleQueryNorm[off:off+cfg.D], rCopy[off:off+cfg.D], gl.pleNormQuery[off:off+cfg.D], cfg.RMSNormEps)
-				var dot float64
-				for d := 0; d < cfg.D; d++ {
-					dot += float64(pleKeyNorm[off+d]) * float64(pleQueryNorm[off+d])
-				}
-				sc := dot * invSqrtD
-				absSc := math.Abs(sc)
-				if absSc < 1e-6 {
-					absSc = 1e-6
-				}
-				ss := math.Sqrt(absSc)
-				if sc < 0 {
-					ss = -ss
-				}
-				g := float32(1.0 / (1.0 + math.Exp(-ss)))
-				for d := 0; d < cfg.D; d++ {
-					gated[off+d] = valCopy[d] * g
-				}
-				rmsNormCPU(normed[off:off+cfg.D], gated[off:off+cfg.D], gl.pleNormConv[off:off+cfg.D], cfg.RMSNormEps)
-			}
-			for ch := 0; ch < cfg.HCD; ch++ {
-				wb := ch * 4
-				conv := gl.pleConv1D[wb+0]*st.pleConvHist[0][ch] +
-					gl.pleConv1D[wb+1]*st.pleConvHist[3][ch] +
-					gl.pleConv1D[wb+2]*st.pleConvHist[6][ch] +
-					gl.pleConv1D[wb+3]*normed[ch]
-				siluConv := float32(float64(conv) / (1.0 + math.Exp(-float64(conv))))
-				rCopy[ch] += gated[ch] + siluConv
-			}
-			copy(e.hR, rCopy)
-			old0 := st.pleConvHist[0]
-			for i := 0; i < 8; i++ {
-				st.pleConvHist[i] = st.pleConvHist[i+1]
-			}
-			copy(old0, normed)
-			st.pleConvHist[8] = old0
-		}
-
-		// --- Mixer + HC_FFN + Router + Shared Gate/Up ---
-		if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
-			return nil, err
-		}
-		recordHCRead(e.cbA, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject, true, l-1)
-
-		if !gl.isQSA {
-			// GDN full GPU pipeline
-			e.cmdMatVec(e.cbA, gl.attnQKV, e.scX.BDA, e.scQKVIn.BDA, 1.0, 0)
-			e.cmdMatVec(e.cbA, gl.attnGate, e.scX.BDA, e.scZ.BDA, 1.0, 0)
-			e.cmdMatVec(e.cbA, gl.ssmAlpha, e.scX.BDA, e.scAlpha.BDA, 1.0, 0)
-			e.cmdMatVec(e.cbA, gl.ssmBeta, e.scX.BDA, e.scBeta.BDA, 1.0, 0)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-
-			pcConv := spirv.GDNConvPushConst{
-				QKVInAddr: e.scQKVIn.BDA, QKVOutAddr: e.scQKVOut.BDA,
-				HistAddr: st.gdnHistBufs[l].BDA, WeightAddr: gl.ssmConv1D,
-				Channels: uint32(cfg.HCD),
-			}
-			e.vkCtx.CmdBindDispatch(e.cbA, e.pipeGDNConv, unsafe.Pointer(&pcConv), uint32(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), 1, 1)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-
-			var pcL2 struct {
-				Addr uint64
-				Pad0 uint32
-				Pad1 uint32
-			}
-			pcL2.Addr = e.scQKVOut.BDA
-			e.vkCtx.CmdBindDispatch(e.cbA, e.pipeGDNL2, unsafe.Pointer(&pcL2), 16, 32, 1, 1)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-
-			pcRec := spirv.GDNRecurrencePushConst{
-				QKVAddr: e.scQKVOut.BDA, ZAddr: e.scZ.BDA,
-				AlphaAddr: e.scAlpha.BDA, BetaAddr: e.scBeta.BDA,
-				DtBiasAddr: gl.ssmDtBias, SSMAAdr: gl.ssmA,
-				NormWAddr: gl.ssmNorm, StateAddr: st.gdnStateBufs[l].BDA,
-				OutAddr: e.scGDNOut.BDA,
-			}
-			e.vkCtx.CmdBindDispatch(e.cbA, e.pipeGDNRec, unsafe.Pointer(&pcRec), uint32(unsafe.Sizeof(pcRec)), uint32(cfg.SSMTimeRank), 1, 1)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-
-			e.cmdMatVec(e.cbA, gl.ssmOut, e.scGDNOut.BDA, e.scPrevOut.BDA, 1.0, 0)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-		} else {
-			// QSA Part 1: Q/K/V/Indexer proj + Norm + RoPE + INT8 KV store
-			cellSlot := uint32(pos % st.residentCells)
-			e.cmdMatVec(e.cbA, gl.attnQ, e.scX.BDA, e.scQFull.BDA, 1.0, 0)
-			e.cmdMatVec(e.cbA, gl.attnK, e.scX.BDA, e.scKCur.BDA, 1.0, 0)
-			e.cmdMatVec(e.cbA, gl.attnV, e.scX.BDA, e.scVCur.BDA, 1.0, 0)
-			e.cmdMatVec(e.cbA, gl.idxQProj, e.scX.BDA, e.scIdxQ.BDA, 1.0, 0)
-			e.cmdMatVec(e.cbA, gl.idxKProj, e.scX.BDA, e.scIdxKRaw.BDA, 1.0, 0)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-
-			pcQNorm := spirv.QSANormRoPEKVPushConst{
-				QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
-				QNormWAddr: gl.attnQNorm, KNormWAddr: gl.attnKNorm,
-				KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
-				KScaleAddr: st.qsaKScale[l].BDA, VScaleAddr: st.qsaVScale[l].BDA,
-				Pos: uint32(pos), CellSlot: cellSlot,
-			}
-			e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSANorm, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
-			if err := e.vkCtx.EndCmd(e.cbA); err != nil {
-				return nil, err
-			}
-			if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
-				return nil, err
-			}
-
-			// Host Block Indexer update & top-K selection (instant when n_kv <= 2051)
-			rawK := make([]float32, cfg.IdxKeyDim)
-			copy(rawK, e.hIdxKRaw)
-			st.idxKRaw[l] = append(st.idxKRaw[l], rawK)
-			if pos == 0 {
-				rmsNormCPU(st.idxDead[l], rawK, gl.idxKNorm, cfg.RMSNormEps)
-			}
-			nKV := pos + 1
-			if nKV%cfg.CompressRatio == 0 {
-				b := nKV/cfg.CompressRatio - 1
-				meanK := make([]float32, cfg.IdxKeyDim)
-				for j := 0; j < cfg.CompressRatio; j++ {
-					src := st.idxKRaw[l][b*cfg.CompressRatio+j]
-					for d := 0; d < cfg.IdxKeyDim; d++ {
-						meanK[d] += src[d]
-					}
-				}
-				invR := float32(1.0 / float64(cfg.CompressRatio))
-				for d := 0; d < cfg.IdxKeyDim; d++ {
-					meanK[d] *= invR
-				}
-				pooled := make([]float32, cfg.IdxKeyDim)
-				rmsNormCPU(pooled, meanK, gl.idxKNorm, cfg.RMSNormEps)
-				applyPartialRoPECPU(pooled, b*cfg.CompressRatio, cfg.RoPEDim, cfg.RoPEFreqBase)
-				st.idxPooled[l] = append(st.idxPooled[l], pooled)
-			}
-
-			var width uint32
-			if nKV <= cfg.IdxTopK+cfg.CompressRatio-1 {
-				width = uint32(nKV)
-				for t := 0; t < nKV; t++ {
-					e.hSel[t] = uint32(t % st.residentCells)
-				}
-			} else {
-				idxQCopy := append([]float32(nil), e.hIdxQ...)
-				for ih := 0; ih < cfg.IdxHeads; ih++ {
-					iq := idxQCopy[ih*cfg.IdxKeyDim : (ih+1)*cfg.IdxKeyDim]
-					rmsNormCPU(iq, iq, gl.idxQNorm, cfg.RMSNormEps)
-					applyPartialRoPECPU(iq, pos, cfg.RoPEDim, cfg.RoPEFreqBase)
-				}
-				nBlocks := len(st.idxPooled[l])
-				type bSc struct {
-					b int
-					s float32
-				}
-				scores := make([]bSc, nBlocks)
-				for b := 0; b < nBlocks; b++ {
-					pb := st.idxPooled[l][b]
-					var sc float32
-					for ih := 0; ih < cfg.IdxHeads; ih++ {
-						iq := idxQCopy[ih*cfg.IdxKeyDim : (ih+1)*cfg.IdxKeyDim]
-						var dot float32
-						for d := 0; d < cfg.IdxKeyDim; d++ {
-							dot += iq[d] * pb[d]
-						}
-						if dot > 0 {
-							sc += dot
-						}
-					}
-					scores[b] = bSc{b: b, s: sc}
-				}
-				sort.Slice(scores, func(i, j int) bool {
-					if scores[i].s != scores[j].s {
-						return scores[i].s > scores[j].s
-					}
-					return scores[i].b < scores[j].b
-				})
-				topB := cfg.IdxTopK / cfg.CompressRatio
-				if topB > nBlocks {
-					topB = nBlocks
-				}
-				chosen := make([]int, topB)
-				for i := 0; i < topB; i++ {
-					chosen[i] = scores[i].b
-				}
-				sort.Ints(chosen)
-				idx := 0
-				for _, b := range chosen {
-					for j := 0; j < cfg.CompressRatio; j++ {
-						e.hSel[idx] = uint32((b*cfg.CompressRatio + j) % st.residentCells)
-						idx++
-					}
-				}
-				for t := nBlocks * cfg.CompressRatio; t < nKV; t++ {
-					e.hSel[idx] = uint32(t % st.residentCells)
-					idx++
-				}
-				width = uint32(idx)
-			}
-
-			// QSA Part 2: Sparse Attention + attn_output
-			if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
-				return nil, err
-			}
-			pcAttn := spirv.QSAAttentionPushConst{
-				QFullAddr: e.scQFull.BDA,
-				KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
-				KScaleAddr: st.qsaKScale[l].BDA, VScaleAddr: st.qsaVScale[l].BDA,
-				SelAddr: e.scSel.BDA, OutAddr: e.scQSAOut.BDA,
-				Width: width,
-			}
-			e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSAAttn, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), 1, 1)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-			e.cmdMatVec(e.cbA, gl.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, 1.0, 0)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-		}
-		hasPrev = 1
-
-		// HC_FFN Read + Router + Shared Expert Gate/Up
-		recordHCRead(e.cbA, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, -1)
-		e.cmdMatVec(e.cbA, gl.ffnGateInp, e.scX.BDA, e.scRouter.BDA, 1.0, 0)
-		e.cmdMatVec(e.cbA, gl.ffnGateShexp, e.scX.BDA, e.scShGate.BDA, 1.0, 0)
-		e.cmdMatVec(e.cbA, gl.ffnUpShexp, e.scX.BDA, e.scShUp.BDA, 1.0, 0)
-		e.vkCtx.CmdBarrierCompute(e.cbA)
-		pcShSwi := spirv.ElemPushConst{AAddr: e.scShGate.BDA, BAddr: e.scShUp.BDA, CAddr: e.scShHid.BDA, Count: uint32(cfg.SharedFFNDim)}
-		e.vkCtx.CmdBindDispatch(e.cbA, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint32(unsafe.Sizeof(pcShSwi)), uint32((cfg.SharedFFNDim+63)/64), 1, 1)
-
-		if err := e.vkCtx.EndCmd(e.cbA); err != nil {
-			return nil, err
-		}
-		if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
-			return nil, err
-		}
-
-		// Router Softmax -> Top-10 -> Partition VRAM Hits vs CPU Misses
-		var routerLocal [512]float32
-		copy(routerLocal[:], e.hRouter)
-		copy(xHostCopy, e.hX)
-
-		maxR := routerLocal[0]
-		for i := 1; i < cfg.ExpertCount; i++ {
-			if routerLocal[i] > maxR {
-				maxR = routerLocal[i]
-			}
-		}
-		type expCand struct {
-			id int
-			p  float64
-		}
-		var cands [512]expCand
-		var sumExp float64
-		for i := 0; i < cfg.ExpertCount; i++ {
-			ev := math.Exp(float64(routerLocal[i] - maxR))
-			cands[i] = expCand{id: i, p: ev}
-			sumExp += ev
-		}
-		for i := 0; i < cfg.ExpertCount; i++ {
-			cands[i].p /= sumExp
-		}
-		// Partial top-10 selection (tie-break lower id)
-		var top10 [10]expCand
-		for k := 0; k < cfg.ExpertUsedCount; k++ {
-			best := k
-			for j := k + 1; j < cfg.ExpertCount; j++ {
-				if cands[j].p > cands[best].p || (cands[j].p == cands[best].p && cands[j].id < cands[best].id) {
-					best = j
-				}
-			}
-			cands[k], cands[best] = cands[best], cands[k]
-			top10[k] = cands[k]
-		}
-		var sumTop float64
-		for k := 0; k < cfg.ExpertUsedCount; k++ {
-			sumTop += top10[k].p
-		}
-		denom := sumTop
-		if minD := math.Ldexp(1.0, -14); denom < minD {
-			denom = minD
-		}
-
-		var sgDot float64
-		for d := 0; d < cfg.D; d++ {
-			sgDot += float64(gl.ffnGateInpShexp[d]) * float64(xHostCopy[d])
-		}
-		sg := float32(1.0 / (1.0 + math.Exp(-sgDot)))
-
-		type gpuHit struct {
-			loc *ExpertLoc
-			w   float32
-		}
-		var hits []gpuHit
-		var misses []cpuexec.MissExpert
-		e.locMu.RLock()
-		for k := 0; k < cfg.ExpertUsedCount; k++ {
-			w := float32(top10[k].p / denom)
-			loc := &e.expertLocs[l*cfg.ExpertCount+top10[k].id]
-			if loc.Tier == TierVRAM {
-				hits = append(hits, gpuHit{loc: loc, w: w})
-			} else {
-				misses = append(misses, cpuexec.MissExpert{
-					GatePtr:  loc.PtrGate,
-					UpPtr:    loc.PtrUp,
-					DownPtr:  loc.PtrDown,
-					GateType: loc.GateType,
-					DownType: loc.DownType,
-					Weight:   w,
-				})
-			}
-		}
-		e.locMu.RUnlock()
-		e.Metrics.ExpertVRAMHits.Add(int64(len(hits)))
-		e.Metrics.ExpertRAMMisses.Add(int64(len(misses)))
-
-		// Record CB B: Shared Expert Down + All VRAM-Hit Routed Experts
-		if err := e.vkCtx.BeginCmd(e.cbB, vk.CmdUsageOneTime); err != nil {
-			return nil, err
-		}
-		e.cmdMatVec(e.cbB, gl.ffnDownShexp, e.scShHid.BDA, e.scPrevOut.BDA, sg, 0)
-		if len(hits) > 0 {
-			e.vkCtx.CmdBarrierCompute(e.cbB)
-		}
-		for _, h := range hits {
-			e.cmdMatVecRaw(e.cbB, h.loc.GateType, h.loc.BDAGate, uint32(cfg.ExpertFFNDim), uint32(cfg.D), e.scX.BDA, e.scExpGate.BDA, 1.0, 0)
-			e.cmdMatVecRaw(e.cbB, h.loc.GateType, h.loc.BDAUp, uint32(cfg.ExpertFFNDim), uint32(cfg.D), e.scX.BDA, e.scExpUp.BDA, 1.0, 0)
-			e.vkCtx.CmdBarrierCompute(e.cbB)
-			pcSwi := spirv.ElemPushConst{AAddr: e.scExpGate.BDA, BAddr: e.scExpUp.BDA, CAddr: e.scExpHid.BDA, Count: uint32(cfg.ExpertFFNDim)}
-			e.vkCtx.CmdBindDispatch(e.cbB, e.pipeSwiGLU, unsafe.Pointer(&pcSwi), uint32(unsafe.Sizeof(pcSwi)), uint32((cfg.ExpertFFNDim+63)/64), 1, 1)
-			e.vkCtx.CmdBarrierCompute(e.cbB)
-			e.cmdMatVecRaw(e.cbB, h.loc.DownType, h.loc.BDADown, uint32(cfg.D), uint32(cfg.ExpertFFNDim), e.scExpHid.BDA, e.scPrevOut.BDA, h.w, 1)
-			e.vkCtx.CmdBarrierCompute(e.cbB)
-		}
-		if err := e.vkCtx.EndCmd(e.cbB); err != nil {
-			return nil, err
-		}
-
-		// OVERLAP: Submit GPU Hits asynchronously while 11 physical AVX2 cores execute CPU Misses!
-		e.semSeq++
-		sigVal := e.semSeq
-		if err := e.vkCtx.SubmitTimeline(0, e.cbB, nil, 0, 0, e.semGPU, sigVal, vk.StageAllCommands); err != nil {
-			return nil, err
-		}
-		if len(misses) > 0 {
-			e.cpuPool.RunExperts(misses, xHostCopy, cpuMissOut, cfg.D, cfg.ExpertFFNDim)
-			copy(e.hCPUMiss, cpuMissOut)
-			pendingCPUMiss = true
-		}
-		if err := e.vkCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
-			return nil, err
-		}
-		hasPrev = 1
-	}
-
-	st.Pos++
-	if !computeLogits {
-		return nil, nil
-	}
-
-	// Final output_hc collapse + output.weight (Q6_K, 248,320 rows)
-	if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
-		return nil, err
-	}
-	recordHCRead(e.cbA, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, cfg.BlockCount-1)
-	e.cmdMatVec(e.cbA, e.outputWeight, e.scX.BDA, e.scLogits.BDA, 1.0, 0)
-	if err := e.vkCtx.EndCmd(e.cbA); err != nil {
-		return nil, err
-	}
-	if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
-		return nil, err
-	}
-	out := make([]float32, cfg.VocabSize)
-	copy(out, e.hLogits)
-	return out, nil
-}
-
 // GenerateRequest describes a generation call to the engine.
 type GenerateRequest struct {
 	PromptTokens []int32
@@ -1902,6 +1855,10 @@ type GenerateResult struct {
 func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.cpuPool != nil {
+		e.cpuPool.SetActive(true)
+		defer e.cpuPool.SetActive(false)
+	}
 
 	if len(req.PromptTokens) == 0 {
 		return nil, fmt.Errorf("empty prompt tokens")
@@ -1929,18 +1886,46 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	}
 	if common == 0 {
 		e.ResetSession(st, req.ESPOn)
+		if e.mtp != nil {
+			e.mtp.Reset()
+		}
 	}
 
 	tPrefill := time.Now()
 	var logits []float32
-	var err error
 	toPrefill := req.PromptTokens[common:]
-	for i, tid := range toPrefill {
-		needLogits := (i == len(toPrefill)-1)
-		logits, err = e.ForwardToken(st, tid, needLogits, req.ESPOn)
-		if err != nil {
-			return nil, fmt.Errorf("prefill pos %d: %w", common+i, err)
+	lastR := make([]float32, e.Cfg.HCD)
+	prevChunkR := make([]float32, e.Cfg.HCD)
+	hasPrevChunkR := false
+	for off := 0; off < len(toPrefill); {
+		end := off + MaxBatchT
+		if end > len(toPrefill) {
+			end = len(toPrefill)
 		}
+		chunk := toPrefill[off:end]
+		isLastChunk := (end == len(toPrefill))
+		chunkLogits, err := e.ForwardBatch(st, chunk, isLastChunk, req.ESPOn, true)
+		if err != nil {
+			return nil, fmt.Errorf("prefill chunk [%d:%d]: %w", common+off, common+end, err)
+		}
+		// Populate MTP KV cache for (prompt[p+1], R_48[p]) at MTP position p in ONE batched GPU submit!
+		if e.mtp != nil && !e.disableSpeculative {
+			if hasPrevChunkR {
+				_ = e.mtp.PopulateKV(chunk[0], prevChunkR, common+off-1)
+			}
+			if len(chunk) > 1 {
+				_ = e.mtp.PopulateKVBatch(chunk[1:], st.LastR[:(len(chunk)-1)*e.Cfg.HCD], common+off)
+			}
+			lastIdx := len(chunk) - 1
+			copy(prevChunkR, st.LastR[lastIdx*e.Cfg.HCD:(lastIdx+1)*e.Cfg.HCD])
+			hasPrevChunkR = true
+		}
+		if isLastChunk {
+			lastIdx := len(chunk) - 1
+			logits = chunkLogits[lastIdx*e.Cfg.VocabSize : (lastIdx+1)*e.Cfg.VocabSize]
+			copy(lastR, st.LastR[lastIdx*e.Cfg.HCD:(lastIdx+1)*e.Cfg.HCD])
+		}
+		off = end
 	}
 	prefillMS := float64(time.Since(tPrefill).Microseconds()) / 1000.0
 	e.Metrics.TotalPromptTokens.Add(int64(len(toPrefill)))
@@ -1973,24 +1958,142 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	tDecode := time.Now()
 	var gen []int32
 	finishReason := "length"
-	for step := 0; step < maxTok; step++ {
-		nextID := Sample(logits, req.Sampling, inThinking, uint64(st.Pos))
-		if isStop(nextID) {
+
+	// Sample first token from prefill logits
+	firstTok := Sample(logits, req.Sampling, inThinking, uint64(st.Pos))
+	if isStop(firstTok) {
+		finishReason = "stop"
+	} else {
+		gen = append(gen, firstTok)
+		inThinking = UpdateThinkingState(inThinking, firstTok)
+		stoppedEarly := false
+		if req.OnToken != nil && !req.OnToken(firstTok, string(e.Tokenizer.DecodeTokenBytes(firstTok))) {
 			finishReason = "stop"
-			break
+			stoppedEarly = true
 		}
-		gen = append(gen, nextID)
-		inThinking = UpdateThinkingState(inThinking, nextID)
-		if req.OnToken != nil {
-			if !req.OnToken(nextID, string(e.Tokenizer.DecodeTokenBytes(nextID))) {
-				finishReason = "stop"
-				break
+
+		// Initialize Suffix V2 (6-gram/16-way) + Wide Suffix (T=16) + Shadow Automaton
+		suffix := speculative.NewSuffixDrafter()
+		suffix.Append(req.PromptTokens)
+		shadow := speculative.NewShadowAutomaton(
+			func(s string) []int32 { return e.Tokenizer.Encode(s, false) },
+			func(toks []int32) string { return e.Tokenizer.Decode(toks, false) },
+		)
+		shadow.SetSource(e.Tokenizer.Decode(req.PromptTokens, false))
+
+		hasThinkTempSplit := req.Sampling.ThinkingTemperature >= 0 && req.Sampling.ThinkingTemperature != req.Sampling.Temperature
+		baseTok := firstTok
+
+		for !stoppedEarly && len(gen) < maxTok {
+			rem := maxTok - len(gen)
+			var drafts []int32
+			if !e.disableSpeculative && rem > 1 {
+				maxD := rem - 1
+				if maxD > speculative.WideSuffixMaxK {
+					maxD = speculative.WideSuffixMaxK
+				}
+				// 1. Suffix V2 / Wide Suffix (T=16)
+				sd, isWide := suffix.Draft(baseTok, maxD)
+				if len(sd) >= 2 || isWide {
+					drafts = sd
+					e.Metrics.SuffixHits.Add(1)
+				} else {
+					// 2. Shadow Automaton (JSON escape / unified diff prediction)
+					recent := append(append([]int32(nil), gen...), baseTok)
+					if len(recent) > 1 {
+						recent = gen // baseTok is already last element of gen!
+					}
+					if sh := shadow.DraftJSONOrDiff(recent, maxD); len(sh) >= 2 {
+						drafts = sh
+						e.Metrics.SuffixHits.Add(1)
+					}
+				}
+				// 3. MTP Drafter (spec=3, MTP_CUM=0.2, 58,625-vocab narrowed head)
+				if len(drafts) == 0 && e.mtp != nil {
+					specK := MTPDefaultSpec
+					if specK > maxD {
+						specK = maxD
+					}
+					if md, errMTP := e.mtp.Draft(baseTok, lastR, st.Pos-1, specK, MTPDefaultCum); errMTP == nil && len(md) > 0 {
+						drafts = md
+					}
+				}
 			}
-		}
-		if step+1 < maxTok {
-			logits, err = e.ForwardToken(st, nextID, true, req.ESPOn)
-			if err != nil {
-				return nil, fmt.Errorf("decode step %d: %w", step, err)
+
+			if len(drafts) > 0 {
+				win := make([]int32, 1+len(drafts))
+				win[0] = baseTok
+				copy(win[1:], drafts)
+				basePos := uint64(st.Pos)
+
+				winLogits, err := e.ForwardBatch(st, win, true, req.ESPOn, false)
+				if err != nil {
+					return nil, fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
+				}
+				vr := speculative.VerifyWindow(
+					winLogits, e.Cfg.VocabSize, drafts, basePos, inThinking, hasThinkTempSplit,
+					func(row []float32, inThink bool, pos uint64) int32 {
+						return Sample(row, req.Sampling, inThink, pos)
+					},
+				)
+				if err := e.CommitBatch(st, vr.CommitCount); err != nil {
+					return nil, fmt.Errorf("spec commit (k=%d): %w", vr.CommitCount, err)
+				}
+				// Update Suffix index with committed window tokens [baseTok, accepted drafts...]
+				suffix.Append(win[:vr.CommitCount])
+
+				e.Metrics.SpecWindows.Add(1)
+				e.Metrics.SpecDraftTokens.Add(int64(len(drafts)))
+				e.Metrics.SpecAcceptedTokens.Add(int64(vr.CommitCount - 1))
+
+				// Emit all verified tokens (checking stop tokens & maxTok)
+				for _, tok := range vr.EmittedTokens {
+					if isStop(tok) {
+						finishReason = "stop"
+						stoppedEarly = true
+						break
+					}
+					gen = append(gen, tok)
+					inThinking = UpdateThinkingState(inThinking, tok)
+					if req.OnToken != nil && !req.OnToken(tok, string(e.Tokenizer.DecodeTokenBytes(tok))) {
+						finishReason = "stop"
+						stoppedEarly = true
+						break
+					}
+					if len(gen) >= maxTok {
+						stoppedEarly = true
+						break
+					}
+				}
+				if !stoppedEarly {
+					// Sync MTP KV cache with exact main-model R_48 for all accepted window tokens in ONE batched submit!
+					if e.mtp != nil && vr.CommitCount > 1 {
+						_ = e.mtp.PopulateKVBatch(win[1:vr.CommitCount], st.LastR[:(vr.CommitCount-1)*e.Cfg.HCD], int(basePos))
+					}
+					copy(lastR, st.LastR[vr.LastRIndex*e.Cfg.HCD:(vr.LastRIndex+1)*e.Cfg.HCD])
+					baseTok = vr.NextBaseTok
+					inThinking = vr.EndThinking
+				}
+			} else {
+				// Standard T=1 step (fast path!)
+				suffix.Append([]int32{baseTok})
+				stepLogits, err := e.ForwardBatch(st, []int32{baseTok}, true, req.ESPOn, true)
+				if err != nil {
+					return nil, fmt.Errorf("decode step: %w", err)
+				}
+				copy(lastR, st.LastR[:e.Cfg.HCD])
+				nextID := Sample(stepLogits, req.Sampling, inThinking, uint64(st.Pos))
+				if isStop(nextID) {
+					finishReason = "stop"
+					break
+				}
+				gen = append(gen, nextID)
+				inThinking = UpdateThinkingState(inThinking, nextID)
+				if req.OnToken != nil && !req.OnToken(nextID, string(e.Tokenizer.DecodeTokenBytes(nextID))) {
+					finishReason = "stop"
+					break
+				}
+				baseTok = nextID
 			}
 		}
 	}

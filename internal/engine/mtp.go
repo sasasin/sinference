@@ -1,0 +1,809 @@
+package engine
+
+import (
+	"encoding/binary"
+	"fmt"
+	"os"
+	"unsafe"
+
+	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/quant"
+	"github.com/sasasin/sinference/internal/spirv"
+	"github.com/sasasin/sinference/internal/vk"
+)
+
+const (
+	MTPDefaultSpec = 3    // Section 6.2 #5: optimal draft depth on R9700 is spec=3
+	MTPDefaultCum  = 0.20 // Section 6.2 #5: stop drafting when cumulative prob < 0.2
+)
+
+// MTPDrafter runs the 1-layer Qwen3.8-Flash-Next Q2_0 MTP draft model + 58,625-vocab narrowed Q6_K head on GPU.
+type MTPDrafter struct {
+	eng *Engine
+	f   *gguf.File
+
+	// GPU buffers owned by MTPDrafter
+	weightBufs []*vk.Buffer
+	scratchAll []*vk.Buffer
+
+	// Input fusion weights
+	preFcNormEmb []float32 // [2560] F32 on host for fast ReBAR prep (or GPU)
+	preFcNormHid []float32 // [10240] F32
+	fcEmb        gpuTensor // [2560, 2560] BF16
+	fcHid        gpuTensor // [2560, 2560] BF16
+
+	// 1-layer QSA + MoE weights
+	hcAttnNorm   uint64
+	hcAttnDown   gpuTensor // [320, 10240] BF16
+	hcAttnUp     gpuTensor // [10240, 320] BF16
+	hcAttnInject gpuTensor // [4, 10240] BF16
+
+	attnQ      gpuTensor // [12288, 2560] BF16
+	attnK      gpuTensor // [512, 2560] BF16
+	attnV      gpuTensor // [512, 2560] BF16
+	attnOutput gpuTensor // [2560, 6144] BF16
+	attnQNorm  uint64
+	attnKNorm  uint64
+	idxQKProj  gpuTensor // [640, 2560] BF16 (512 Q + 128 K)
+	idxQNorm   []float32
+	idxKNorm   []float32
+
+	hcFFNNorm   uint64
+	hcFFNDown   gpuTensor
+	hcFFNUp     gpuTensor
+	hcFFNInject gpuTensor
+
+	ffnGateInp      gpuTensor // [512, 2560] BF16
+	ffnGateInpShexp []float32 // [2560]
+	shGateWGPU      uint64    // [2560] F32 in pure DEVICE_LOCAL VRAM
+	ffnGateShexp    gpuTensor // [640, 2560] BF16
+	ffnUpShexp      gpuTensor // [640, 2560] BF16
+	ffnDownShexp    gpuTensor // [2560, 640] BF16
+
+	// All 512 Q2_0 experts resident in pure DEVICE_LOCAL VRAM (707.8 MiB -> 100% VRAM hit!)
+	expGateUpBDA uint64
+	expDownBDA   uint64
+	expGateBytes uint64 // 640 * 720 = 460,800 B
+	expUpOff     uint64 // 460,800 B
+	expGUStride  uint64 // 921,600 B
+	expDnStride  uint64 // 2560 * 180 = 460,800 B
+
+	// Output HC collapse
+	outHCNorm uint64
+	outHCDown gpuTensor
+	outHCUp   gpuTensor
+
+	// Narrowed 58,625-vocab draft head (117.4 MiB Q6_K in pure DEVICE_LOCAL VRAM -> 0.20 ms!)
+	draftVocabIDs []int32
+	draftHead     gpuTensor // [len(draftVocabIDs), 2560] Q6_K (or main outputWeight if no draft vocab file)
+
+	// MTP's own KV cache (1 QSA layer, residentCells cells)
+	resCells int
+	kvPos    int
+	kCache   *vk.Buffer
+	vCache   *vk.Buffer
+	kScale   *vk.Buffer
+	vScale   *vk.Buffer
+	idxKRaw  [][]float32
+	idxPool  [][]float32
+
+	// Reusable scratch for MTP (ReBAR write-only inputs, pure DEVICE_LOCAL logits, 8B HOST_CACHED top1 output!)
+	scEmbIn   *vk.Buffer
+	hEmbIn    []float32
+	scEmbProj *vk.Buffer
+	scHidIn   *vk.Buffer
+	hHidIn    []float32
+	scHidProj *vk.Buffer
+	scLogits  *vk.Buffer
+	scTop1Out *vk.Buffer
+	hTop1U32  []uint32
+	hTop1F32  []float32
+	cb        *vk.CommandBuffer
+}
+
+// LoadMTP loads mtp-q2_0.gguf + optional 58,625-word draft_vocab_ja_en_code.bin into VRAM.
+func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath string) (*MTPDrafter, error) {
+	if mtpPath == "" {
+		return nil, nil
+	}
+	f, err := gguf.Open(mtpPath, gguf.OpenOptions{SkipLargeArrays: true, Mmap: true})
+	if err != nil {
+		return nil, fmt.Errorf("open MTP %s: %w", mtpPath, err)
+	}
+	m := &MTPDrafter{
+		eng:      eng,
+		f:        f,
+		resCells: eng.kvResCells,
+	}
+	if m.resCells > 32768 {
+		m.resCells = 32768
+	}
+
+	var curSlab *vk.Buffer
+	var curOff uint64
+	const slabSz = SegmentBytes
+	allocInSlab := func(data []byte) (uint64, error) {
+		need := align64(uint64(len(data)))
+		if curSlab == nil || curOff+need > slabSz {
+			sz := uint64(slabSz)
+			if need > sz {
+				sz = need
+			}
+			b, err := eng.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+			if err != nil {
+				b, err = eng.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+				if err != nil {
+					return 0, err
+				}
+			}
+			m.weightBufs = append(m.weightBufs, b)
+			curSlab = b
+			curOff = 0
+		}
+		off := curOff
+		if err := uploader.Upload(curSlab, off, data); err != nil {
+			return 0, err
+		}
+		curOff += need
+		return curSlab.BDA + off, nil
+	}
+
+	uploadT := func(name string) (gpuTensor, error) {
+		ti, ok := f.TensorMap[name]
+		if !ok {
+			return gpuTensor{}, fmt.Errorf("MTP missing tensor %s", name)
+		}
+		raw, err := f.RawBytes(ti)
+		if err != nil {
+			return gpuTensor{}, err
+		}
+		bda, err := allocInSlab(raw)
+		if err != nil {
+			return gpuTensor{}, err
+		}
+		cols := uint32(ti.Dims[0])
+		rows := uint32(1)
+		if len(ti.Dims) > 1 {
+			rows = uint32(ti.Dims[1])
+		}
+		return gpuTensor{bda: bda, typ: ti.Type, rows: rows, cols: cols}, nil
+	}
+	// HuggingFace Qwen3NextRMSNorm stores 0-centered weights: y = x * (1.0 + w) * invRMS!
+	// All 9 norm tensors in mtp-q2_0.gguf come directly from the HF BF16 checkpoint.
+	uploadNormPlus1 := func(name string) (gpuTensor, error) {
+		ti, ok := f.TensorMap[name]
+		if !ok {
+			return gpuTensor{}, fmt.Errorf("MTP missing tensor %s", name)
+		}
+		raw, err := f.RawBytes(ti)
+		if err != nil {
+			return gpuTensor{}, err
+		}
+		vals := make([]float32, ti.NumElements())
+		if err := quant.DequantizeRow(ti.Type, raw, vals); err != nil {
+			return gpuTensor{}, err
+		}
+		for i := range vals {
+			vals[i] += 1.0
+		}
+		bda, err := allocInSlab(unsafe.Slice((*byte)(unsafe.Pointer(&vals[0])), len(vals)*4))
+		if err != nil {
+			return gpuTensor{}, err
+		}
+		return gpuTensor{bda: bda, typ: gguf.TypeF32, rows: 1, cols: uint32(len(vals))}, nil
+	}
+	decodeNormPlus1 := func(name string) ([]float32, error) {
+		ti, ok := f.TensorMap[name]
+		if !ok {
+			return nil, fmt.Errorf("MTP missing tensor %s", name)
+		}
+		raw, err := f.RawBytes(ti)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]float32, ti.NumElements())
+		if err := quant.DequantizeRow(ti.Type, raw, out); err != nil {
+			return nil, err
+		}
+		for i := range out {
+			out[i] += 1.0
+		}
+		return out, nil
+	}
+	decodeF32 := func(name string) ([]float32, error) {
+		ti, ok := f.TensorMap[name]
+		if !ok {
+			return nil, fmt.Errorf("MTP missing tensor %s", name)
+		}
+		raw, err := f.RawBytes(ti)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]float32, ti.NumElements())
+		if err := quant.DequantizeRow(ti.Type, raw, out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
+	if m.preFcNormEmb, err = decodeNormPlus1("mtp.pre_fc_norm_embedding.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.preFcNormHid, err = decodeNormPlus1("mtp.pre_fc_norm_hidden.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.fcEmb, err = uploadT("mtp.fc_embedding.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.fcHid, err = uploadT("mtp.fc_hidden.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+
+	var gt gpuTensor
+	if gt, err = uploadNormPlus1("mtp.layers.0.attn_hyper_connection.hc_norm.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.hcAttnNorm = gt.bda
+	if m.hcAttnDown, err = uploadT("mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.hcAttnUp, err = uploadT("mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.hcAttnInject, err = uploadT("mtp.layers.0.attn_hyper_connection.block_inject_weight.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+
+	if m.attnQ, err = uploadT("mtp.layers.0.self_attn.q_proj.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.attnK, err = uploadT("mtp.layers.0.self_attn.k_proj.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.attnV, err = uploadT("mtp.layers.0.self_attn.v_proj.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.attnOutput, err = uploadT("mtp.layers.0.self_attn.o_proj.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if gt, err = uploadNormPlus1("mtp.layers.0.self_attn.q_norm.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.attnQNorm = gt.bda
+	if gt, err = uploadNormPlus1("mtp.layers.0.self_attn.k_norm.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.attnKNorm = gt.bda
+	if m.idxQKProj, err = uploadT("mtp.layers.0.self_attn.indexer.index_qk_proj.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.idxQNorm, err = decodeNormPlus1("mtp.layers.0.self_attn.indexer.q_layernorm.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.idxKNorm, err = decodeNormPlus1("mtp.layers.0.self_attn.indexer.k_layernorm.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+
+	if gt, err = uploadNormPlus1("mtp.layers.0.mlp_hyper_connection.hc_norm.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.hcFFNNorm = gt.bda
+	if m.hcFFNDown, err = uploadT("mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.hcFFNUp, err = uploadT("mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.hcFFNInject, err = uploadT("mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+
+	if m.ffnGateInp, err = uploadT("mtp.layers.0.mlp.gate.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.ffnGateInpShexp, err = decodeF32("mtp.layers.0.mlp.shared_expert_gate.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.shGateWGPU, err = allocInSlab(unsafe.Slice((*byte)(unsafe.Pointer(&m.ffnGateInpShexp[0])), len(m.ffnGateInpShexp)*4)); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.ffnGateShexp, err = uploadT("mtp.layers.0.mlp.shared_expert.gate_proj.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.ffnUpShexp, err = uploadT("mtp.layers.0.mlp.shared_expert.up_proj.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.ffnDownShexp, err = uploadT("mtp.layers.0.mlp.shared_expert.down_proj.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+
+	// Upload all 512 Q2_0 experts into pure DEVICE_LOCAL VRAM (707.8 MiB)
+	guTi := f.TensorMap["mtp.layers.0.mlp.experts.gate_up_proj"]
+	dnTi := f.TensorMap["mtp.layers.0.mlp.experts.down_proj"]
+	if guTi == nil || dnTi == nil {
+		m.Close()
+		return nil, fmt.Errorf("MTP missing experts tensors")
+	}
+	guRaw, err := f.RawBytes(guTi)
+	if err != nil {
+		m.Close()
+		return nil, err
+	}
+	dnRaw, err := f.RawBytes(dnTi)
+	if err != nil {
+		m.Close()
+		return nil, err
+	}
+	guBuf, err := uploader.UploadNewBuffer(guRaw)
+	if err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.weightBufs = append(m.weightBufs, guBuf)
+	m.expGateUpBDA = guBuf.BDA
+	m.expGUStride = guTi.SizeBytes / 512
+	m.expGateBytes = m.expGUStride / 2
+	m.expUpOff = m.expGateBytes
+
+	dnBuf, err := uploader.UploadNewBuffer(dnRaw)
+	if err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.weightBufs = append(m.weightBufs, dnBuf)
+	m.expDownBDA = dnBuf.BDA
+	m.expDnStride = dnTi.SizeBytes / 512
+
+	// Output HC collapse (also HF 1+w RMSNorm!)
+	if gt, err = uploadNormPlus1("mtp.hyper_connection_mixer.hc_norm.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.outHCNorm = gt.bda
+	if m.outHCDown, err = uploadT("mtp.hyper_connection_mixer.input_mix_weight_down.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.outHCUp, err = uploadT("mtp.hyper_connection_mixer.input_mix_weight_up.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+
+	// Optional 58,625-vocab narrowed draft head (117.4 MiB Q6_K -> 0.20 ms at 600 GB/s!)
+	if draftVocabPath != "" {
+		if rawIDs, err := os.ReadFile(draftVocabPath); err == nil && len(rawIDs) >= 4 && len(rawIDs)%4 == 0 {
+			nVocab := len(rawIDs) / 4
+			ids := make([]int32, nVocab)
+			for i := 0; i < nVocab; i++ {
+				ids[i] = int32(binary.LittleEndian.Uint32(rawIDs[i*4 : i*4+4]))
+			}
+			outTi := eng.shard2.TensorMap["output.weight"]
+			outRaw, err := eng.shard2.RawBytes(outTi)
+			if err == nil {
+				rb, _ := outTi.RowBytes()
+				packed := make([]byte, uint64(nVocab)*rb)
+				for i, tid := range ids {
+					srcOff := uint64(tid) * rb
+					copy(packed[uint64(i)*rb:uint64(i+1)*rb], outRaw[srcOff:srcOff+rb])
+				}
+				hb, err := uploader.UploadNewBuffer(packed)
+				if err == nil {
+					m.weightBufs = append(m.weightBufs, hb)
+					m.draftVocabIDs = ids
+					m.draftHead = gpuTensor{
+						bda:  hb.BDA,
+						typ:  outTi.Type,
+						rows: uint32(nVocab),
+						cols: uint32(outTi.Dims[0]),
+					}
+				}
+			}
+		}
+	}
+	if m.draftHead.bda == 0 {
+		m.draftHead = eng.outputWeight
+	}
+
+	// Allocate MTP KV cache in pure DEVICE_LOCAL GDDR6 VRAM & host-read scratch in HOST_CACHED WB SysRAM (zero WC reads!)
+	allocDevOnly := func(sz uint64) (*vk.Buffer, error) {
+		b, err := eng.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+		if err != nil {
+			b, err = eng.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+			if err != nil {
+				return nil, err
+			}
+		}
+		m.scratchAll = append(m.scratchAll, b)
+		return b, nil
+	}
+	allocHostCached := func(sz uint64) (*vk.Buffer, unsafe.Pointer, error) {
+		b, err := eng.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		p, err := eng.vkCtx.MapBuffer(b)
+		if err != nil {
+			eng.vkCtx.DestroyBuffer(b)
+			return nil, nil, err
+		}
+		clear(unsafe.Slice((*byte)(p), sz))
+		m.scratchAll = append(m.scratchAll, b)
+		return b, p, nil
+	}
+
+	allocReBARWrite := func(sz uint64) (*vk.Buffer, unsafe.Pointer, error) {
+		b, err := eng.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		p, err := eng.vkCtx.MapBuffer(b)
+		if err != nil {
+			eng.vkCtx.DestroyBuffer(b)
+			return nil, nil, err
+		}
+		m.scratchAll = append(m.scratchAll, b)
+		return b, p, nil
+	}
+
+	kvDataSz := uint64(m.resCells * eng.Cfg.NHeadKV * eng.Cfg.HeadDim)
+	kvScaleSz := uint64(m.resCells * eng.Cfg.NHeadKV * 4)
+	if m.kCache, err = allocDevOnly(kvDataSz); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.vCache, err = allocDevOnly(kvDataSz); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.kScale, err = allocDevOnly(kvScaleSz); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.vScale, err = allocDevOnly(kvScaleSz); err != nil {
+		m.Close()
+		return nil, err
+	}
+
+	var p unsafe.Pointer
+	if m.scEmbIn, p, err = allocReBARWrite(uint64(MaxBatchT * eng.Cfg.D * 4)); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.hEmbIn = unsafe.Slice((*float32)(p), MaxBatchT*eng.Cfg.D)
+	if m.scEmbProj, err = allocDevOnly(uint64(MaxBatchT * eng.Cfg.D * 4)); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.scHidIn, p, err = allocReBARWrite(uint64(MaxBatchT * eng.Cfg.HCD * 4)); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.hHidIn = unsafe.Slice((*float32)(p), MaxBatchT*eng.Cfg.HCD)
+	if m.scHidProj, err = allocDevOnly(uint64(MaxBatchT * eng.Cfg.HCD * 4)); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.scLogits, err = allocDevOnly(uint64(m.draftHead.rows) * 4); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if m.scTop1Out, p, err = allocHostCached(8); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.hTop1U32 = unsafe.Slice((*uint32)(p), 2)
+	m.hTop1F32 = unsafe.Slice((*float32)(p), 2)
+
+	if m.cb, err = eng.vkCtx.AllocCommandBuffer(eng.cmdPool); err != nil {
+		m.Close()
+		return nil, err
+	}
+	return m, nil
+}
+
+func (m *MTPDrafter) Close() {
+	if m == nil {
+		return
+	}
+	if m.eng != nil && m.eng.vkCtx != nil {
+		for _, b := range m.weightBufs {
+			m.eng.vkCtx.DestroyBuffer(b)
+		}
+		for _, b := range m.scratchAll {
+			m.eng.vkCtx.DestroyBuffer(b)
+		}
+	}
+	m.weightBufs = nil
+	m.scratchAll = nil
+	if m.f != nil {
+		_ = m.f.Close()
+		m.f = nil
+	}
+}
+
+func (m *MTPDrafter) Reset() {
+	if m == nil {
+		return
+	}
+	m.kvPos = 0
+	m.idxKRaw = m.idxKRaw[:0]
+	m.idxPool = m.idxPool[:0]
+}
+
+// Step executes one 1-layer MTP forward pass given tokenID (e.g. x_{t+1}) and 4-stream hidden state R_in (e.g. R_48(x_t))
+// at MTP KV position pos. Returns (predictedTokenID, top1Prob, nextHiddenR_4streams, err).
+// Uses speculativeKV=true so draft steps don't permanently corrupt committed MTP KV state!
+func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (int32, float32, []float32, error) {
+	e := m.eng
+	cfg := &e.Cfg
+
+	// 1. Decode token embedding + RMSNorm(emb) and per-stream RMSNorm(rIn[c]) directly into ReBAR write-only buffers!
+	embRB, _ := e.tokenEmbdInfo.RowBytes()
+	embOff := uint64(tokenID) * embRB
+	var emb [2560]float32
+	if err := quant.DequantizeRow(e.tokenEmbdInfo.Type, e.tokenEmbdData[embOff:embOff+embRB], emb[:]); err != nil {
+		return 0, 0, nil, err
+	}
+	rmsNormCPU(m.hEmbIn[:cfg.D], emb[:], m.preFcNormEmb, cfg.RMSNormEps)
+	for c := 0; c < cfg.HC; c++ {
+		off := c * cfg.D
+		rmsNormCPU(m.hHidIn[off:off+cfg.D], rIn[off:off+cfg.D], m.preFcNormHid[off:off+cfg.D], cfg.RMSNormEps)
+	}
+
+	// Build MTP QSA selection list BEFORE GPU submit
+	idxCount := 0
+	nHist := m.kvPos
+	if nHist > pos {
+		nHist = pos
+	}
+	start := 0
+	if nHist+1 > cfg.IdxTopK {
+		start = (nHist + 1) - cfg.IdxTopK
+	}
+	for p := start; p < nHist; p++ {
+		e.hSel[idxCount] = uint32(p % m.resCells)
+		idxCount++
+	}
+	for p := nHist; p <= pos; p++ {
+		e.hSel[idxCount] = uint32(p % m.resCells)
+		idxCount++
+	}
+	e.hWidths[0] = uint32(idxCount)
+	if saveKV {
+		m.kvPos = pos + 1
+	}
+
+	// FUSED SINGLE-SUBMIT MTP STEP: Input Fusion + QSA + HC_FFN + GPU Top-10 Router + Q2_0 MoE + Output HC + Narrowed Draft Head + GPU Argmax!
+	e.hESPFlag[0] = 0
+	if err := e.vkCtx.BeginCmd(m.cb, vk.CmdUsageOneTime); err != nil {
+		return 0, 0, nil, err
+	}
+	e.cmdMatVecBatch(m.cb, m.fcEmb, m.scEmbIn.BDA, m.scEmbProj.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(m.cb, m.fcHid, m.scHidIn.BDA, m.scHidProj.BDA, 4, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+	pcFuse := spirv.ElemPushConst{AAddr: m.scEmbProj.BDA, BAddr: m.scHidProj.BDA, CAddr: e.scR.BDA, Count: uint32(cfg.D)}
+	e.vkCtx.CmdBindDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), 1, 1)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+
+	e.recordHCReadBatch(m.cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
+	e.cmdMatVecBatch(m.cb, m.attnQ, e.scX.BDA, e.scQFull.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(m.cb, m.attnK, e.scX.BDA, e.scKCur.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(m.cb, m.attnV, e.scX.BDA, e.scVCur.BDA, 1, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+
+	pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+		QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
+		QNormWAddr: m.attnQNorm, KNormWAddr: m.attnKNorm,
+		KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
+		KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
+		BasePos: uint32(pos), ResidentCells: uint32(m.resCells),
+	}
+	e.vkCtx.CmdBindDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+
+	pcAttn := spirv.QSAAttentionBatchPushConst{
+		QFullAddr: e.scQFull.BDA,
+		KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
+		KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
+		SelAddr: e.scSel.BDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
+		SelStride: QSASelStride,
+	}
+	e.vkCtx.CmdBindDispatch(m.cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), 1, 1)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+	e.cmdMatVecBatch(m.cb, m.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, 1, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+
+	e.recordHCReadBatch(m.cb, 1, m.hcFFNNorm, m.hcFFNDown, m.hcFFNUp, m.hcFFNInject, true, 1, false, -1)
+	e.cmdMatVecBatch(m.cb, m.ffnGateInp, e.scX.BDA, e.scRouter.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(m.cb, m.ffnGateShexp, e.scX.BDA, e.scShGate.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(m.cb, m.ffnUpShexp, e.scX.BDA, e.scShUp.BDA, 1, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+
+	pcShSwi := spirv.ElemPushConst{AAddr: e.scShGate.BDA, BAddr: e.scShUp.BDA, CAddr: e.scShHid.BDA, Count: uint32(cfg.SharedFFNDim)}
+	e.vkCtx.CmdBindDispatch(m.cb, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint32(unsafe.Sizeof(pcShSwi)), uint32((cfg.SharedFFNDim+63)/64), 1, 1)
+
+	// GPU Top-10 Router + SharedGate sigmoid -> populates e.scHitPlan & e.scHitRange directly in VRAM!
+	pcRoute := spirv.MTPRouterTop10PushConst{
+		RouterAddr: e.scRouter.BDA, XAddr: e.scX.BDA, ShGateWAddr: m.shGateWGPU,
+		PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
+		ExpGateUpBDA: m.expGateUpBDA, ExpDownBDA: m.expDownBDA,
+		ExpGUStride: m.expGUStride, ExpUpOff: m.expUpOff, ExpDnStride: m.expDnStride,
+		D: uint32(cfg.D),
+	}
+	e.vkCtx.CmdBindDispatch(m.cb, e.pipeMTPRouter, unsafe.Pointer(&pcRoute), uint32(unsafe.Sizeof(pcRoute)), 1, 1, 1)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+
+	// MoE Q2_0 + Shared Down + Output HC + Narrowed Q6_K Draft Head + GPU ArgmaxTop1Prob (8-byte host readback!)
+	e.cmdMatVecBatch(m.cb, m.ffnDownShexp, e.scShHid.BDA, e.scPrevOut.BDA, 1, 1.0, 0)
+	pcGU := spirv.BatchMultiExpertPushConst{
+		PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
+		XAddr: e.scX.BDA, OutAddr: e.scExpHid.BDA,
+		TotalHits: 10, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
+	}
+	e.vkCtx.CmdBindDispatch(m.cb, e.batchGateUpPipes[gguf.TypeQ2_0], unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), 10, 1)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+	pcDn := spirv.BatchMultiExpertPushConst{
+		PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
+		XAddr: e.scExpHid.BDA, OutAddr: e.scPrevOut.BDA,
+		TotalHits: 1, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
+	}
+	e.vkCtx.CmdBindDispatch(m.cb, e.batchDownPipes[gguf.TypeQ2_0], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/4), 1, 1)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+
+	e.recordHCReadBatch(m.cb, 1, m.outHCNorm, m.outHCDown, m.outHCUp, gpuTensor{}, false, 1, false, -1)
+	e.cmdCopyF32(m.cb, e.scR.BDA, e.scRHost.BDA, cfg.HCD)
+	e.cmdMatVecBatch(m.cb, m.draftHead, e.scX.BDA, m.scLogits.BDA, 1, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+
+	pcArgmax := spirv.ArgmaxTop1ProbPushConst{
+		LogitsAddr: m.scLogits.BDA,
+		OutAddr:    m.scTop1Out.BDA,
+		Count:      m.draftHead.rows,
+	}
+	e.vkCtx.CmdBindDispatch(m.cb, e.pipeArgmaxTop1, unsafe.Pointer(&pcArgmax), uint32(unsafe.Sizeof(pcArgmax)), 1, 1, 1)
+	if err := e.vkCtx.EndCmd(m.cb); err != nil {
+		return 0, 0, nil, err
+	}
+	if err := e.vkCtx.SubmitAndWait(0, m.cb); err != nil {
+		return 0, 0, nil, err
+	}
+
+	// Note: e.hR[:cfg.HCD] is HOST_CACHED WB memory and remains valid until the next GPU write to scRHost!
+	bestIdx := int(m.hTop1U32[0])
+	topProb := m.hTop1F32[1]
+	predTok := int32(bestIdx)
+	if len(m.draftVocabIDs) > 0 && bestIdx < len(m.draftVocabIDs) {
+		predTok = m.draftVocabIDs[bestIdx]
+	}
+	return predTok, topProb, e.hR[:cfg.HCD], nil
+}
+
+// PopulateKV populates MTP's 1-layer QSA KV cache at position pos for (tokenID, rIn) without running MoE or lm_head!
+func (m *MTPDrafter) PopulateKV(tokenID int32, rIn []float32, pos int) error {
+	return m.PopulateKVBatch([]int32{tokenID}, rIn, pos)
+}
+
+// PopulateKVBatch populates MTP's 1-layer QSA KV cache for n tokens [startPos .. startPos+n-1] in batched GPU submits!
+// Skips attnQ (63 MB BF16) since only K/V caches are written!
+func (m *MTPDrafter) PopulateKVBatch(tokens []int32, rFlat []float32, startPos int) error {
+	if m == nil || len(tokens) == 0 {
+		return nil
+	}
+	e := m.eng
+	cfg := &e.Cfg
+	embRB, _ := e.tokenEmbdInfo.RowBytes()
+	var emb [2560]float32
+
+	for off := 0; off < len(tokens); off += MaxBatchT {
+		bt := len(tokens) - off
+		if bt > MaxBatchT {
+			bt = MaxBatchT
+		}
+		for t := 0; t < bt; t++ {
+			embOff := uint64(tokens[off+t]) * embRB
+			if err := quant.DequantizeRow(e.tokenEmbdInfo.Type, e.tokenEmbdData[embOff:embOff+embRB], emb[:]); err != nil {
+				return err
+			}
+			rmsNormCPU(m.hEmbIn[t*cfg.D:(t+1)*cfg.D], emb[:], m.preFcNormEmb, cfg.RMSNormEps)
+			rSrc := rFlat[(off+t)*cfg.HCD : (off+t+1)*cfg.HCD]
+			for c := 0; c < cfg.HC; c++ {
+				cOff := c * cfg.D
+				dstOff := t*cfg.HCD + cOff
+				rmsNormCPU(m.hHidIn[dstOff:dstOff+cfg.D], rSrc[cOff:cOff+cfg.D], m.preFcNormHid[cOff:cOff+cfg.D], cfg.RMSNormEps)
+			}
+		}
+
+		e.hESPFlag[0] = 0
+		if err := e.vkCtx.BeginCmd(m.cb, vk.CmdUsageOneTime); err != nil {
+			return err
+		}
+		e.cmdMatVecBatch(m.cb, m.fcEmb, m.scEmbIn.BDA, m.scEmbProj.BDA, bt, 1.0, 0)
+		// fcHid projects each stream independently (4*bt vectors of size D)
+		e.cmdMatVecBatch(m.cb, m.fcHid, m.scHidIn.BDA, m.scHidProj.BDA, bt*cfg.HC, 1.0, 0)
+		e.vkCtx.CmdBarrierCompute(m.cb)
+		for t := 0; t < bt; t++ {
+			pcFuse := spirv.ElemPushConst{
+				AAddr: m.scEmbProj.BDA + uint64(t*cfg.D*4),
+				BAddr: m.scHidProj.BDA + uint64(t*cfg.HCD*4),
+				CAddr: e.scR.BDA + uint64(t*cfg.HCD*4),
+				Count: uint32(cfg.D),
+			}
+			e.vkCtx.CmdBindDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), 1, 1)
+		}
+		e.vkCtx.CmdBarrierCompute(m.cb)
+		e.recordHCReadBatch(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
+		// Skip m.attnQ (63 MB BF16): only K and V are needed to populate KV cache!
+		e.cmdMatVecBatch(m.cb, m.attnK, e.scX.BDA, e.scKCur.BDA, bt, 1.0, 0)
+		e.cmdMatVecBatch(m.cb, m.attnV, e.scX.BDA, e.scVCur.BDA, bt, 1.0, 0)
+		e.vkCtx.CmdBarrierCompute(m.cb)
+		pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+			QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
+			QNormWAddr: m.attnQNorm, KNormWAddr: m.attnKNorm,
+			KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
+			KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
+			BasePos: uint32(startPos + off), ResidentCells: uint32(m.resCells),
+		}
+		e.vkCtx.CmdBindDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1)
+		if err := e.vkCtx.EndCmd(m.cb); err != nil {
+			return err
+		}
+		if err := e.vkCtx.SubmitAndWait(0, m.cb); err != nil {
+			return err
+		}
+		m.kvPos = startPos + off + bt
+	}
+	return nil
+}
+
+// Draft proposes up to maxSpec (default 3) draft tokens starting from (baseTok, baseR) at mtpPos (mainPos - 1),
+// stopping early when cumulative MTP probability drops below minCumProb (default 0.20 per Section 6.2 #5).
+func (m *MTPDrafter) Draft(baseTok int32, baseR []float32, mtpPos int, maxSpec int, minCumProb float32) ([]int32, error) {
+	if m == nil || maxSpec <= 0 {
+		return nil, nil
+	}
+	var drafts []int32
+	curTok := baseTok
+	curR := baseR
+	cumProb := float32(1.0)
+	for step := 0; step < maxSpec; step++ {
+		pred, prob, nextR, err := m.Step(curTok, curR, mtpPos+step, step == 0)
+		if err != nil {
+			return drafts, err
+		}
+		cumProb *= prob
+		drafts = append(drafts, pred)
+		if cumProb < minCumProb {
+			break
+		}
+		curTok = pred
+		curR = nextR
+	}
+	return drafts, nil
+}

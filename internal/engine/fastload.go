@@ -450,3 +450,10 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 
 	return nil
 }
+
+// WaitPhase2RAM blocks until the Stage-2 background Tier-2 HugePage RAM expansion completes.
+func (e *Engine) WaitPhase2RAM() {
+	if e != nil {
+		e.phase2WG.Wait()
+	}
+}

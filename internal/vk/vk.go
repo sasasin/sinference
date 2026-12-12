@@ -657,6 +657,14 @@ func (ctx *Context) SubmitAndWait(queueIdx uint32, cb *CommandBuffer) error {
 	return nil
 }
 
+func (ctx *Context) SubmitPairAndWait(queueIdx uint32, cb1, cb2 *CommandBuffer) error {
+	r := C.sinf_vk_submit_pair_and_wait(ctx.c, C.uint32_t(queueIdx), cb1.Handle, cb2.Handle)
+	if r != C.VK_SUCCESS {
+		return fmt.Errorf("vkQueueSubmit2(pair) failed: %d", int32(r))
+	}
+	return nil
+}
+
 func (ctx *Context) SubmitTimeline(queueIdx uint32, cb *CommandBuffer,
 	waitSem *TimelineSemaphore, waitVal uint64, waitStage uint64,
 	sigSem *TimelineSemaphore, sigVal uint64, sigStage uint64) error {
