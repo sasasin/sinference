@@ -168,9 +168,12 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	needRing := e.Metrics.VRAMExpertCount < totalExps
 	wantBigRing := needRing && desiredT >= 4096 && !e.ownRegionShed
 	if e.pf != nil && e.pf.ws != nil {
-		wsOK := e.pf.ws.MaxTokens() >= desiredT || (e.pf.wsCapped && (!wantBigRing || e.pf.ringAutoUpgraded))
+		// Never tear down a >=16K workspace just to chase 18K-20K when doing so would spill extra VRAM segments!
+		wsLargeEnough := e.pf.ws.MaxTokens() >= desiredT ||
+			(e.pf.ws.MaxTokens() >= 16384 && e.keepVRAMMiB > 0) ||
+			(e.pf.wsCapped && (!wantBigRing || e.pf.ringAutoUpgraded))
 		ringOK := !needRing || (e.pf.ring != nil && (!wantBigRing || e.pf.ring.NumSlots() >= 128 || e.pf.ringAutoUpgraded))
-		if wsOK && ringOK {
+		if wsLargeEnough && ringOK {
 			return e.pf, nil
 		}
 	}
@@ -278,22 +281,6 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		e.elasticMu.Unlock()
 	}
 
-	// If resizing an existing smaller workspace (or upgrading a 32-slot ring for >=4K prompts),
-	// free it first before querying live VRAM headroom.
-	if ps.ws != nil {
-		e.elasticMu.Lock()
-		ps.ws.Close()
-		ps.ws = nil
-		ps.wsCapped = false
-		e.elasticMu.Unlock()
-	}
-	if ps.ring != nil && wantBigRing && ps.ring.NumSlots() < 128 && !ps.ringAutoUpgraded {
-		e.elasticMu.Lock()
-		ps.ring.Close()
-		ps.ring = nil
-		e.elasticMu.Unlock()
-	}
-
 	// Size Workspace + ReBARExpertRing safely from live Vulkan memory budget!
 	queryAvailVRAM := func() uint64 {
 		budgets, _ := e.vkCtx.QueryMemoryBudget()
@@ -306,7 +293,32 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		}
 		return av
 	}
+
+	// If resizing an existing smaller workspace (or upgrading a 32-slot ring for >=4K prompts),
+	// capture availBeforeFree + freedBytes so delayed AMDGPU sysfs updates never cause double-spilling!
+	availBeforeFree := queryAvailVRAM()
+	var freedBytes uint64
+	if ps.ws != nil {
+		_ = e.vkCtx.DeviceWaitIdle()
+		e.elasticMu.Lock()
+		freedBytes += ps.ws.TotalVRAMBytes
+		ps.ws.Close()
+		ps.ws = nil
+		ps.wsCapped = false
+		e.elasticMu.Unlock()
+	}
+	if ps.ring != nil && wantBigRing && ps.ring.NumSlots() < 128 && !ps.ringAutoUpgraded {
+		_ = e.vkCtx.DeviceWaitIdle()
+		e.elasticMu.Lock()
+		freedBytes += uint64(ps.ring.NumSlots()) * ps.ring.SlotBytes()
+		ps.ring.Close()
+		ps.ring = nil
+		e.elasticMu.Unlock()
+	}
 	availVRAM := queryAvailVRAM()
+	if freedBytes > 0 && availBeforeFree+freedBytes > availVRAM {
+		availVRAM = availBeforeFree + freedBytes
+	}
 
 	// Compute max off-VRAM expert slot bytes once so both auto-headroom sizing and ring allocation agree.
 	var maxSlotBytes uint64 = 2560 << 10 // 2.50 MiB floor (covers IQ2_S+IQ2_S+Q5_0 = 2.49 MiB)
@@ -341,9 +353,13 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	if desiredT >= 4096 && !e.ownRegionShed {
 		wantRingBytes := uint64(0)
 		if ps.ring == nil && needRing {
-			wantRingBytes = 192 * maxSlotBytes
+			if desiredT >= 8192 {
+				wantRingBytes = 256 * maxSlotBytes
+			} else {
+				wantRingBytes = 128 * maxSlotBytes
+			}
 		}
-		// Include 256 MiB AMDGPU driver/pipeline slack so 128-192 slot ring + 16K ws fit cleanly!
+		// Include 256 MiB AMDGPU driver/pipeline slack so 256-slot ring + 16K ws fit cleanly!
 		needAvail := prefill.EstimateWorkspaceBytes(spillTargetT) + wantRingBytes + keepReserve + (256 << 20)
 		if availVRAM < needAvail {
 			deficit := needAvail - availVRAM
