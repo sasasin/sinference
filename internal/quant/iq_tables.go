@@ -1,4 +1,6 @@
 // Code generated from public GGUF/GGML E8 lattice codebook specification. DO NOT EDIT.
+// IQ2_XXS / IQ2_S grid tables and sign tables are derived from ggml / llama.cpp
+// (MIT License, Copyright (c) 2023-2026 The ggml authors; see THIRD_PARTY_NOTICES.md).
 package quant
 
 var kmaskIQ2XS = [8]uint8{1, 2, 4, 8, 16, 32, 64, 128}

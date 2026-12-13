@@ -10,7 +10,8 @@ import (
 	"github.com/sasasin/sinference/internal/gguf"
 )
 
-// kvaluesIQ4NL is the 16-entry non-linear IQ4_NL / IQ4_XS codebook (no -8 offset).
+// kvaluesIQ4NL is the 16-entry non-linear IQ4_NL / IQ4_XS codebook (no -8 offset),
+// derived from ggml / llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors; see THIRD_PARTY_NOTICES.md).
 var kvaluesIQ4NL = [16]int8{
 	-127, -104, -83, -65, -49, -35, -22, -10,
 	1, 13, 25, 38, 53, 69, 89, 113,

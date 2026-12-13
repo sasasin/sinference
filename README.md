@@ -220,3 +220,8 @@ go run ./cmd/sinference \
   -profile ./models/expert-profile.bin \
   -draft-vocab ./models/draft_vocab_ja_en_code.bin
 ```
+
+## ライセンス
+
+本リポジトリは [MIT License](LICENSE) の下で公開されています。  
+量子化テーブル・コードブック等の第三者由来コンテンツおよび著作権表記については [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。

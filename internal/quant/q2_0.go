@@ -337,7 +337,8 @@ func QuantizeBF16ToQ8_0(srcBF16 []byte, dst []byte, n int, workers int) error {
 	return nil
 }
 
-// iq4nlMidpoints holds midpoints between consecutive entries of kvaluesIQ4NL for fast nearest lookup.
+// iq4nlMidpoints holds midpoints between consecutive entries of kvaluesIQ4NL for fast nearest lookup
+// (derived from ggml / llama.cpp IQ4_NL codebook; MIT License, Copyright (c) 2023-2026 The ggml authors; see THIRD_PARTY_NOTICES.md).
 var iq4nlMidpoints = [15]float32{
 	-115.5, -93.5, -74.0, -57.0, -42.0, -28.5, -16.0, -4.5,
 	7.0, 19.0, 31.5, 45.5, 61.0, 79.0, 101.0,
