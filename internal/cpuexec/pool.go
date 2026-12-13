@@ -154,6 +154,43 @@ func (p *Pool) ScoreQSABlocks(q, kPooled, outScores []float32, batchT, nHeads, k
 	)
 }
 
+// ScoreQSABlocksS8 computes ReLU-summed multi-head block indexer scores across all batchT tokens
+// and nBlocks INT8-quantized pooled keys in parallel across all physical cores using AVX2 INT8.
+//   q:         [batchT * nHeads * keyDim]
+//   kS8:       [nBlocks * keyDim]
+//   kScales:   [nBlocks]
+//   outScores: [batchT * nBlocks]
+func (p *Pool) ScoreQSABlocksS8(q []float32, kS8 []int8, kScales []float32, outScores []float32, batchT, nHeads, keyDim, nBlocks int) {
+	if p == nil || p.c == nil || batchT <= 0 || nHeads <= 0 || keyDim <= 0 || nBlocks <= 0 {
+		return
+	}
+	C.sinf_cpu_pool_score_qsa_blocks_s8(
+		p.c,
+		(*C.float)(unsafe.Pointer(&q[0])),
+		(*C.int8_t)(unsafe.Pointer(&kS8[0])),
+		(*C.float)(unsafe.Pointer(&kScales[0])),
+		(*C.float)(unsafe.Pointer(&outScores[0])),
+		C.int(batchT),
+		C.int(nHeads),
+		C.int(keyDim),
+		C.int(nBlocks),
+	)
+}
+
+// QuantizeBlocksS8 quantizes nBlocks contiguous F32 vectors of length keyDim into symmetric int8 [-127..127] + F32 scales using AVX2.
+func QuantizeBlocksS8(src []float32, dstS8 []int8, dstSc []float32, nBlocks, keyDim int) {
+	if nBlocks <= 0 || keyDim <= 0 {
+		return
+	}
+	C.sinf_quantize_blocks_s8(
+		(*C.float)(unsafe.Pointer(&src[0])),
+		(*C.int8_t)(unsafe.Pointer(&dstS8[0])),
+		(*C.float)(unsafe.Pointer(&dstSc[0])),
+		C.int(nBlocks),
+		C.int(keyDim),
+	)
+}
+
 // SelectTopKBatch runs parallel C O(N) Top-K block selection across all batchT tokens
 // (1 pinned physical core per token), returning ascending block IDs in outChosen[t*topK : t*topK+outCounts[t]].
 func (p *Pool) SelectTopKBatch(scores []float32, scoreStride int, nBlocksPerTok []int32, blockOffset, topK, batchT int, outChosen, outCounts []int32) {

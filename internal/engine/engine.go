@@ -209,12 +209,53 @@ type SessionState struct {
 	qsaKScale []*vk.Buffer // [resPages * lay.kScBytes]
 	qsaVScale []*vk.Buffer // [resPages * lay.vScBytes]
 	kvLayers  []*kvLayerStore
-	idxKRaw   []idxRawTail
-	idxPooled [][]float32 // flat [nBlocks * IdxKeyDim] contiguous per QSA layer (L3-resident for 12-core AVX2 scoring!)
-	idxDead   [][]float32
+	idxKRaw     []idxRawTail
+	idxPooled   [][]float32 // flat [nBlocks * IdxKeyDim] contiguous per QSA layer (used by GPU prefill & OPTIN=0)
+	idxPooledS8 [][]int8    // flat [nBlocks * IdxKeyDim] symmetric INT8 shadow (3.88x smaller DDR4 footprint for 190K decode!)
+	idxPooledSc [][]float32 // [nBlocks] per-block INT8 scale shadow
+	idxDead     [][]float32
 
 	residentCells int
 	residentPages int
+}
+
+// syncIdxPooledS8 lazily quantizes any newly appended F32 blocks in st.idxPooled[l] into the compact
+// symmetric INT8 shadow buffers (st.idxPooledS8[l], st.idxPooledSc[l]) and truncates if rolled back.
+func (st *SessionState) syncIdxPooledS8(l, kd int) {
+	totalBlocks := len(st.idxPooled[l]) / kd
+	curBlocks := len(st.idxPooledSc[l])
+	if curBlocks > totalBlocks {
+		st.idxPooledS8[l] = st.idxPooledS8[l][:totalBlocks*kd]
+		st.idxPooledSc[l] = st.idxPooledSc[l][:totalBlocks]
+		return
+	}
+	if curBlocks == totalBlocks {
+		return
+	}
+	needS8 := totalBlocks * kd
+	if cap(st.idxPooledS8[l]) < needS8 {
+		newCap := cap(st.idxPooledS8[l]) * 2
+		if newCap < needS8 {
+			newCap = needS8
+		}
+		grown := make([]int8, needS8, newCap)
+		copy(grown, st.idxPooledS8[l])
+		st.idxPooledS8[l] = grown
+	} else {
+		st.idxPooledS8[l] = st.idxPooledS8[l][:needS8]
+	}
+	if cap(st.idxPooledSc[l]) < totalBlocks {
+		newCap := cap(st.idxPooledSc[l]) * 2
+		if newCap < totalBlocks {
+			newCap = totalBlocks
+		}
+		grown := make([]float32, totalBlocks, newCap)
+		copy(grown, st.idxPooledSc[l])
+		st.idxPooledSc[l] = grown
+	} else {
+		st.idxPooledSc[l] = st.idxPooledSc[l][:totalBlocks]
+	}
+	cpuexec.QuantizeBlocksS8(st.idxPooled[l][curBlocks*kd:], st.idxPooledS8[l][curBlocks*kd:], st.idxPooledSc[l][curBlocks:], totalBlocks-curBlocks, kd)
 }
 
 // Engine is the 3-tier Vulkan + AVX2 + io_uring inference engine for Qwen3.8-Flash-Next UD-IQ2_XS.
@@ -2138,6 +2179,8 @@ func (e *Engine) NewSession() (*SessionState, error) {
 		kvLayers:          make([]*kvLayerStore, e.Cfg.BlockCount),
 		idxKRaw:           make([]idxRawTail, e.Cfg.BlockCount),
 		idxPooled:         make([][]float32, e.Cfg.BlockCount),
+		idxPooledS8:       make([][]int8, e.Cfg.BlockCount),
+		idxPooledSc:       make([][]float32, e.Cfg.BlockCount),
 		idxDead:           make([][]float32, e.Cfg.BlockCount),
 		residentCells:     e.kvResCells,
 		residentPages:     e.kvResCells / 4,
@@ -2287,6 +2330,8 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 		if e.layers[l].isQSA {
 			st.idxKRaw[l].Reset()
 			st.idxPooled[l] = st.idxPooled[l][:0]
+			st.idxPooledS8[l] = st.idxPooledS8[l][:0]
+			st.idxPooledSc[l] = st.idxPooledSc[l][:0]
 			if st.kvLayers[l] != nil {
 				st.kvLayers[l].Reset(e.vkCtx)
 			}

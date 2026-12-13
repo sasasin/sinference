@@ -356,6 +356,11 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 		} else {
 			st.idxPooled[l] = st.idxPooled[l][:0]
 		}
+		st.idxPooledS8[l] = st.idxPooledS8[l][:0]
+		st.idxPooledSc[l] = st.idxPooledSc[l][:0]
+		if e.optInFast && nP > 0 {
+			st.syncIdxPooledS8(l, kd)
+		}
 
 		remStart := nP * e.Cfg.CompressRatio
 		st.idxKRaw[l].ResetAt(remStart)

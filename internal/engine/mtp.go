@@ -7,6 +7,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/spirv"
@@ -92,9 +93,11 @@ type MTPDrafter struct {
 	vCache   *vk.Buffer
 	kScale   *vk.Buffer
 	vScale   *vk.Buffer
-	idxKRaw  idxRawTail
-	idxPool  []float32 // flat [nBlocks * IdxKeyDim] contiguous for 12-core AVX2 block scoring!
-	idxDead  []float32
+	idxKRaw   idxRawTail
+	idxPool   []float32 // flat [nBlocks * IdxKeyDim] contiguous for 12-core AVX2 block scoring!
+	idxPoolS8 []int8    // symmetric INT8 shadow for 3.88x smaller DDR4 footprint at 190K context
+	idxPoolSc []float32
+	idxDead   []float32
 	scIdxQK  *vk.Buffer // [MaxBatchT * 640] F32 HOST_CACHED (512 Q + 128 K fused indexer projection!)
 	hIdxQK   []float32
 
@@ -940,6 +943,8 @@ func (m *MTPDrafter) Reset() {
 	m.kvPos = 0
 	m.idxKRaw.Reset()
 	m.idxPool = m.idxPool[:0]
+	m.idxPoolS8 = m.idxPoolS8[:0]
+	m.idxPoolSc = m.idxPoolSc[:0]
 	m.pendToks = m.pendToks[:0]
 	m.pendR = m.pendR[:0]
 	m.lastSelLen = 0
@@ -981,6 +986,12 @@ func (m *MTPDrafter) RollbackWithTail(pos int, tail [][]float32) {
 	poolFloats := poolLen * m.eng.Cfg.IdxKeyDim
 	if len(m.idxPool) > poolFloats {
 		m.idxPool = m.idxPool[:poolFloats]
+	}
+	if len(m.idxPoolS8) > poolFloats {
+		m.idxPoolS8 = m.idxPoolS8[:poolFloats]
+	}
+	if len(m.idxPoolSc) > poolLen {
+		m.idxPoolSc = m.idxPoolSc[:poolLen]
 	}
 	m.pendToks = m.pendToks[:0]
 	m.pendR = m.pendR[:0]
@@ -1175,7 +1186,47 @@ func (m *MTPDrafter) recordIdxKFlat(startPos int, idxKFlat []float32, count int)
 			wg.Wait()
 		}
 	}
+	if m.eng.optInFast {
+		m.syncIdxPoolS8(kd)
+	}
 	m.idxKRaw.PrunePooled(endPos, cr, true)
+}
+
+func (m *MTPDrafter) syncIdxPoolS8(kd int) {
+	totalBlocks := len(m.idxPool) / kd
+	curBlocks := len(m.idxPoolSc)
+	if curBlocks > totalBlocks {
+		m.idxPoolS8 = m.idxPoolS8[:totalBlocks*kd]
+		m.idxPoolSc = m.idxPoolSc[:totalBlocks]
+		return
+	}
+	if curBlocks == totalBlocks {
+		return
+	}
+	needS8 := totalBlocks * kd
+	if cap(m.idxPoolS8) < needS8 {
+		newCap := cap(m.idxPoolS8) * 2
+		if newCap < needS8 {
+			newCap = needS8
+		}
+		grown := make([]int8, needS8, newCap)
+		copy(grown, m.idxPoolS8)
+		m.idxPoolS8 = grown
+	} else {
+		m.idxPoolS8 = m.idxPoolS8[:needS8]
+	}
+	if cap(m.idxPoolSc) < totalBlocks {
+		newCap := cap(m.idxPoolSc) * 2
+		if newCap < totalBlocks {
+			newCap = totalBlocks
+		}
+		grown := make([]float32, totalBlocks, newCap)
+		copy(grown, m.idxPoolSc)
+		m.idxPoolSc = grown
+	} else {
+		m.idxPoolSc = m.idxPoolSc[:totalBlocks]
+	}
+	cpuexec.QuantizeBlocksS8(m.idxPool[curBlocks*kd:], m.idxPoolS8[curBlocks*kd:], m.idxPoolSc[curBlocks:], totalBlocks-curBlocks, kd)
 }
 
 // EnqueueKV lazily queues committed (tokens, R_48) pairs for MTP KV cache population.
@@ -1310,7 +1361,12 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 		}
 		scoreBuf := e.qsaScoreScratch[:winBlocks]
 		if winBlocks > 0 {
-			e.cpuPool.ScoreQSABlocks(idxQ, m.idxPool[minBlk*kd:nBlocks*kd], scoreBuf, 1, cfg.IdxHeads, kd, winBlocks)
+			if e.optInFast {
+				m.syncIdxPoolS8(kd)
+				e.cpuPool.ScoreQSABlocksS8(idxQ, m.idxPoolS8[minBlk*kd:nBlocks*kd], m.idxPoolSc[minBlk:nBlocks], scoreBuf, 1, cfg.IdxHeads, kd, winBlocks)
+			} else {
+				e.cpuPool.ScoreQSABlocks(idxQ, m.idxPool[minBlk*kd:nBlocks*kd], scoreBuf, 1, cfg.IdxHeads, kd, winBlocks)
+			}
 		}
 		topB := cfg.IdxTopK / cfg.CompressRatio
 		if topB > winBlocks {

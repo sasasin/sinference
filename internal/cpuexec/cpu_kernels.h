@@ -67,6 +67,30 @@ void sinf_cpu_pool_score_qsa_blocks(
     int n_blocks
 );
 
+/* 12-core AVX2 INT8 QSA Block Indexer scoring (3.88x less DDR4 traffic than F32 at 190K context!):
+ * Quantizes q per-(t,h) on the fly to symmetric int8 [-127..127] and scores against k_s8 [n_blocks * key_dim]
+ * + k_scales [n_blocks] using _mm256_abs_epi8 + _mm256_sign_epi8 + _mm256_maddubs_epi16 (zero saturation). */
+void sinf_cpu_pool_score_qsa_blocks_s8(
+    sinf_cpu_pool* pool,
+    const float* q,         /* [batch_t * n_heads * key_dim] */
+    const int8_t* k_s8,     /* [n_blocks * key_dim] */
+    const float* k_scales,  /* [n_blocks] */
+    float* out_scores,      /* [batch_t * n_blocks] */
+    int batch_t,
+    int n_heads,
+    int key_dim,
+    int n_blocks
+);
+
+/* AVX2 per-block symmetric INT8 quantization: src [n_blocks * key_dim] F32 -> dst_s8 + dst_sc [n_blocks]. */
+void sinf_quantize_blocks_s8(
+    const float* src,
+    int8_t* dst_s8,
+    float* dst_sc,
+    int n_blocks,
+    int key_dim
+);
+
 /* Parallel C O(N) Top-K block selection across all batch_t tokens (1 physical core per token).
  * For each token t in 0..batch_t-1: picks top_k blocks from scores[t*stride .. t*stride + n_blocks_per_tok[t] - 1]
  * with block IDs offset by block_offset, tie-breaking descending score then ascending block ID,
