@@ -253,7 +253,7 @@ func PrefillHCWriteNormQ16Shader() []uint32 {
 			kb.IfElse(prevIsQ16, func() {
 				for it := 0; it < 2; it++ {
 					psc := kb.LoadF32(prevScBuf, kb.IAdd(t80, grp[it]))
-					uv := kb.LoadVec4U32(prevQ16V4, kb.IAdd(t320, blk8[it]))
+					uv := kb.LoadVec4U32NT(prevQ16V4, kb.IAdd(t320, blk8[it]))
 					for wi := uint32(0); wi < 4; wi++ {
 						w := kb.Extract(kb.TU32, uv, wi)
 						v0 := kb.FMul(kb.S32ToF32(kb.BitFieldSExtract(w, kb.C0, kb.C16)), psc)
@@ -289,7 +289,7 @@ func PrefillHCWriteNormQ16Shader() []uint32 {
 			kb.IfElse(useQ16In, func() {
 				for it := 0; it < 2; it++ {
 					sc := kb.LoadF32(rQ16ScBuf, kb.IAdd(tcGrpBase, grp[it]))
-					uv := kb.LoadVec4U32(rQ16V4, kb.IAdd(tcV8Base, blk8[it]))
+					uv := kb.LoadVec4U32NT(rQ16V4, kb.IAdd(tcV8Base, blk8[it]))
 					for wi := uint32(0); wi < 4; wi++ {
 						w := kb.Extract(kb.TU32, uv, wi)
 						v0 := kb.FMul(kb.S32ToF32(kb.BitFieldSExtract(w, kb.C0, kb.C16)), sc)
@@ -393,7 +393,7 @@ func PrefillHCWriteNormQ16Shader() []uint32 {
 					}
 					v4 := kb.M.NewID()
 					kb.M.Op(OpCompositeConstruct, kb.TVec4U32, v4, pk[0], pk[1], pk[2], pk[3])
-					kb.StoreVec4U32(rQ16V4, kb.IAdd(tcV8Base, blk8[it]), v4)
+					kb.StoreVec4U32NT(rQ16V4, kb.IAdd(tcV8Base, blk8[it]), v4)
 				}, func() {
 					v0 := kb.M.NewID()
 					kb.M.Op(OpCompositeConstruct, kb.TVec4F32, v0, hv[0], hv[1], hv[2], hv[3])
@@ -436,7 +436,7 @@ func PrefillHCWriteNormQ16Shader() []uint32 {
 							kb.PackHalf2x16(xv[4], xv[5]),
 							kb.PackHalf2x16(xv[6], xv[7]),
 						)
-						kb.StoreVec4U32(xnOutF16V4, kb.IAdd(tcV8Base, blk8[it]), v4)
+						kb.StoreVec4U32NT(xnOutF16V4, kb.IAdd(tcV8Base, blk8[it]), v4)
 					}, func() {
 						v0 := kb.M.NewID()
 						kb.M.Op(OpCompositeConstruct, kb.TVec4F32, v0, xv[0], xv[1], xv[2], xv[3])

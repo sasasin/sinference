@@ -62,6 +62,11 @@ func FusedHCDownInjectSingleReadShader() []uint32 {
 	kb.BeginMain(localX)
 
 	tPtrFnMatC := kb.M.TypePointer(StorageFunction, tMatC)
+	tPtrFnV4U32 := kb.M.TypePointer(StorageFunction, kb.TVec4U32)
+	vPX := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnV4U32, vPX, StorageFunction)
+	vPW3 := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnV4U32, vPW3, StorageFunction)
 	var vC [6]uint32 // 1M (16 rows/wave) x (5 down N-tiles + 1 inject N-tile on subN==3) = ONLY 48 VGPRs!
 	for hn := 0; hn < 6; hn++ {
 		vC[hn] = kb.M.NewID()
@@ -177,7 +182,7 @@ func FusedHCDownInjectSingleReadShader() []uint32 {
 	// Preload K = 0
 	{
 		kb.If(isALd, func() {
-			storeV4U32(smemA, ptrSA, smABase, kb.LoadVec4U32(xV4Buf, mRowBaseV4), mOkA)
+			storeV4U32(smemA, ptrSA, smABase, kb.LoadVec4U32NT(xV4Buf, mRowBaseV4), mOkA)
 		})
 		storeV4U32NoMask(smemB, ptrSB, smB0Base, kb.LoadVec4U32(wV4Buf, wRow0BaseV4))
 		storeV4U32NoMask(smemB, ptrSB, smB1Base, kb.LoadVec4U32(wV4Buf, wRow1BaseV4))
@@ -188,23 +193,27 @@ func FusedHCDownInjectSingleReadShader() []uint32 {
 		kb.WorkgroupBarrier()
 	}
 
-	// Full software-pipelined K-loop: prefetch pX + pW[0..3] overlapped with 10-12 WMMAs x 2 WGs/CU = 24 waves/CU!
+	// Full software-pipelined K-loop: prefetch pX (NT, guarded by isALd!) + pW[0..3] overlapped with 10-12 WMMAs x 2 WGs/CU!
 	kb.ForU32(c32, K, c32, func(kNext uint32) {
 		kV8 := kb.Shr(kNext, kb.C3)
-		pX := kb.LoadVec4U32(xV4Buf, kb.IAdd(mRowBaseV4, kV8))
 		pW0 := kb.LoadVec4U32(wV4Buf, kb.IAdd(wRow0BaseV4, kV8))
 		pW1 := kb.LoadVec4U32(wV4Buf, kb.IAdd(wRow1BaseV4, kV8))
 		pW2 := kb.LoadVec4U32(wV4Buf, kb.IAdd(wRow2BaseV4, kV8))
-		pW3 := kb.LoadVec4U32(wV4Buf, kb.IAdd(wRow3BaseV4, kV8))
+		kb.If(isALd, func() {
+			kb.M.Op(OpStore, vPX, kb.LoadVec4U32NT(xV4Buf, kb.IAdd(mRowBaseV4, kV8)))
+			kb.M.Op(OpStore, vPW3, kb.LoadVec4U32(wV4Buf, kb.IAdd(wRow3BaseV4, kV8)))
+		})
 		emitWMMA()
 		kb.WorkgroupBarrier()
-		kb.If(isALd, func() {
-			storeV4U32(smemA, ptrSA, smABase, pX, mOkA)
-		})
 		storeV4U32NoMask(smemB, ptrSB, smB0Base, pW0)
 		storeV4U32NoMask(smemB, ptrSB, smB1Base, pW1)
 		storeV4U32NoMask(smemB, ptrSB, smB2Base, pW2)
 		kb.If(isALd, func() {
+			pX := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TVec4U32, pX, vPX)
+			pW3 := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TVec4U32, pW3, vPW3)
+			storeV4U32(smemA, ptrSA, smABase, pX, mOkA)
 			storeV4U32(smemB, ptrSB, smB3Base, pW3, w3Ok)
 		})
 		kb.WorkgroupBarrier()
