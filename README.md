@@ -13,10 +13,13 @@
 ```bash
 git clone https://github.com/sasasin/sinference
 cd sinference
+go install ./cmd/sinference
 ```
 
+単一バイナリ `sinference`（`serve` / `mtpconvert` / `oracle` / `vkprobe` サブコマンド同梱）がインストールされます（リモートから直接入れる場合は `go install github.com/sasasin/sinference/cmd/sinference@latest`、インストールせず実行する場合は `sinference ...` を `go run ./cmd/sinference ...` に読み替えてください）。
+
 以降の例では、モデルファイルをすべて `./models` ディレクトリに配置するものとして記述します（`/models/` は `.gitignore` 対象です）。  
-なお `sinference` や `mtpconvert` 自体は任意のパスにあるモデルファイルをコマンドラインフラグで指定できます。
+なお `sinference serve` や `sinference mtpconvert` 自体は任意のパスにあるモデルファイルをコマンドラインフラグで指定できます。
 
 ## モデルファイルの準備
 
@@ -37,7 +40,7 @@ uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
 
 ### 2. MTP ドラフトモデルのダウンロードと変換（投機デコード用・推奨）
 
-[unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) から BF16 版 MTP モデル（`MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf`、約 5.2 GB）を取得し、`cmd/mtpconvert` で `sinference` 互換の量子化 MTP GGUF へ変換します。
+[unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) から BF16 版 MTP モデル（`MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf`、約 5.2 GB）を取得し、`sinference mtpconvert` で `sinference` 互換の量子化 MTP GGUF へ変換します。
 
 ```bash
 # 1. Unsloth shared-BF16 MTP GGUF を ./models へダウンロード
@@ -46,13 +49,13 @@ uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
   --local-dir ./models
 
 # 2. sinference 互換フォーマットへ変換（推奨: iq4_nl）
-go run ./cmd/mtpconvert \
+sinference mtpconvert \
   -in ./models/MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf \
   -out ./models/mtp-iq4_nl.gguf \
   -expert-type iq4_nl
 ```
 
-`-expert-type` は用途に応じて選択できます（`cmd/mtpconvert` は `-in` / `-out` に任意のパスを指定可能）。
+`-expert-type` は用途に応じて選択できます（`sinference mtpconvert` は `-in` / `-out` に任意のパスを指定可能）。
 
 | `-expert-type` | 生成サイズ | 特徴・推奨用途 |
 |---|---:|---|
@@ -80,7 +83,7 @@ models/
 
 ```bash
 # 3 階層 Vulkan 推論サーバー（OpenAI / Anthropic 互換 API）
-go run ./cmd/sinference \
+sinference serve \
   -listen 127.0.0.1:8080 \
   -vram-keep-mib 2048 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
@@ -102,7 +105,7 @@ go run ./cmd/sinference \
 `-adapt-profile-save` に出力先パスを指定してサーバーを起動し、普段使うプロンプト（日本語・英語・コードなど）で数回推論を実行します。AdaptiveCache が実際の Expert 発火頻度を学習し、64 デコード窓ごとおよびサーバー終了時に `./models/expert-profile.bin` へ自動保存します。
 
 ```bash
-go run ./cmd/sinference \
+sinference serve \
   -listen 127.0.0.1:8080 \
   -vram-keep-mib 2048 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
@@ -118,7 +121,7 @@ go run ./cmd/sinference \
 生成したプロファイルを `-profile` に指定して起動します（`-adapt-profile-save` も同時に指定しておくと、運用しながら最新の発火傾向へ継続更新されます）。
 
 ```bash
-go run ./cmd/sinference \
+sinference serve \
   -listen 127.0.0.1:8080 \
   -vram-keep-mib 2048 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
@@ -209,7 +212,7 @@ EOF
 #### `-draft-vocab` への指定例
 
 ```bash
-go run ./cmd/sinference \
+sinference serve \
   -listen 127.0.0.1:8080 \
   -vram-keep-mib 2048 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \

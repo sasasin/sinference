@@ -1,9 +1,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
-	"os"
+	"io"
 	"strings"
 	"time"
 
@@ -11,26 +12,29 @@ import (
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
-func checkOracleFile(flagName, path string) error {
-	st, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("%s: %q not accessible: %w", flagName, path, err)
+func runOracle(args []string, errOut io.Writer) int {
+	fs := flag.NewFlagSet("sinference oracle", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fs.Usage = func() {
+		fmt.Fprintf(errOut, "Usage: sinference oracle -shard1 <s1.gguf> -shard2 <s2.gguf> -shard3 <s3.gguf> [flags]\n\n")
+		fmt.Fprintf(errOut, "Runs the CPU FP32/FP64 reference forward oracle.\n\n")
+		fs.PrintDefaults()
 	}
-	if st.IsDir() {
-		return fmt.Errorf("%s: %q is a directory, expected a file", flagName, path)
-	}
-	return nil
-}
 
-func main() {
-	shard1 := flag.String("shard1", "", "path to GGUF shard 1 (required)")
-	shard2 := flag.String("shard2", "", "path to GGUF shard 2 (required)")
-	shard3 := flag.String("shard3", "", "path to GGUF shard 3 / PLE (required)")
-	espPath := flag.String("esp", "", "optional path to ESP control vector GGUF (empty to disable)")
-	prompt := flag.String("prompt", "What is the capital of Japan? Answer in one short sentence.", "user prompt")
-	maxTok := flag.Int("max-tokens", 24, "maximum tokens to generate")
-	think := flag.Bool("think", false, "enable <think> block")
-	flag.Parse()
+	shard1 := fs.String("shard1", "", "path to GGUF shard 1 (required)")
+	shard2 := fs.String("shard2", "", "path to GGUF shard 2 (required)")
+	shard3 := fs.String("shard3", "", "path to GGUF shard 3 / PLE (required)")
+	espPath := fs.String("esp", "", "optional path to ESP control vector GGUF (empty to disable)")
+	prompt := fs.String("prompt", "What is the capital of Japan? Answer in one short sentence.", "user prompt")
+	maxTok := fs.Int("max-tokens", 24, "maximum tokens to generate")
+	think := fs.Bool("think", false, "enable <think> block")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 
 	for _, r := range []struct{ flag, path string }{
 		{"-shard1", *shard1},
@@ -38,19 +42,19 @@ func main() {
 		{"-shard3", *shard3},
 	} {
 		if strings.TrimSpace(r.path) == "" {
-			fmt.Fprintf(os.Stderr, "model file error: %s is required\n", r.flag)
-			os.Exit(2)
+			fmt.Fprintf(errOut, "model file error: %s is required\n", r.flag)
+			return 2
 		}
-		if err := checkOracleFile(r.flag, r.path); err != nil {
-			fmt.Fprintf(os.Stderr, "model file error: %v\n", err)
-			os.Exit(2)
+		if err := checkRegularFile(r.flag, r.path); err != nil {
+			fmt.Fprintf(errOut, "model file error: %v\n", err)
+			return 2
 		}
 	}
 	useESP := strings.TrimSpace(*espPath) != ""
 	if useESP {
-		if err := checkOracleFile("-esp", *espPath); err != nil {
-			fmt.Fprintf(os.Stderr, "model file error: %v\n", err)
-			os.Exit(2)
+		if err := checkRegularFile("-esp", *espPath); err != nil {
+			fmt.Fprintf(errOut, "model file error: %v\n", err)
+			return 2
 		}
 	}
 
@@ -63,8 +67,8 @@ func main() {
 	}
 	m, err := oracle.LoadModel(paths)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "LoadModel error: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(errOut, "LoadModel error: %v\n", err)
+		return 1
 	}
 	defer m.Close()
 	fmt.Printf("Loaded qwen4exp model in %.2fs (esp=%v)\n", time.Since(tLoad).Seconds(), useESP)
@@ -79,8 +83,8 @@ func main() {
 	for i, tid := range promptIDs {
 		logits, err = m.ForwardToken(st, tid, i == len(promptIDs)-1, useESP)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "prefill token %d error: %v\n", i, err)
-			os.Exit(1)
+			fmt.Fprintf(errOut, "prefill token %d error: %v\n", i, err)
+			return 1
 		}
 	}
 	fmt.Printf("Prefill %d tokens in %.2fs (%.2f tok/s)\n",
@@ -99,10 +103,11 @@ func main() {
 		fmt.Print(string(m.Tokenizer.DecodeTokenBytes(nextID)))
 		logits, err = m.ForwardToken(st, nextID, true, useESP)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "\ndecode step %d error: %v\n", step, err)
-			os.Exit(1)
+			fmt.Fprintf(errOut, "\ndecode step %d error: %v\n", step, err)
+			return 1
 		}
 	}
 	fmt.Printf("\nGenerated %d tokens in %.2fs (%.2f tok/s)\n",
 		len(genIDs), time.Since(tDec).Seconds(), float64(len(genIDs))/time.Since(tDec).Seconds())
+	return 0
 }
