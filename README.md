@@ -2,11 +2,6 @@
 
 `Qwen3.8-Flash-Next (qwen4exp) UD-IQ2_XS` 特化 Go + Vulkan 1.4 LLM 推論エンジン（AMD Radeon AI PRO R9700 / Mesa RADV 向け）。
 
-## ドキュメント
-
-- [開発ロードマップ](docs/roadmap.md)
-- [Phase 0: Vulkan RADV マイクロプローブ実測結果](docs/phase0-probe-results.md)
-
 ## クイックスタート
 
 ```bash
