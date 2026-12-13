@@ -2,7 +2,9 @@ package quant
 
 import "math"
 
-// Exported read-only table accessors for GPU LUT upload and CPU AVX2 kernels.
+// Exported read-only table accessors and FP16 LUT packers for GPU upload and CPU AVX2 kernels.
+// Underlying IQ2_XXS / IQ2_S / IQ4_NL tables are derived from ggml / llama.cpp
+// (MIT License, Copyright (c) 2023-2026 The ggml authors; see THIRD_PARTY_NOTICES.md).
 func IQ2XXSGrid() *[256]uint64 { return &iq2xxsGrid }
 func IQ2SGrid() *[1024]uint64  { return &iq2sGrid }
 func KSignsIQ2XS() *[128]uint8 { return &ksignsIQ2XS }
