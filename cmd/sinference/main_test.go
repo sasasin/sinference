@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,7 +87,9 @@ func TestValidateModelFiles(t *testing.T) {
 		{"missing esp", func(a *modelFileArgs) { a.ESP = filepath.Join(dir, "nope.gguf") }, "-esp"},
 		{"missing draft-vocab", func(a *modelFileArgs) { a.DraftVocab = filepath.Join(dir, "nope.bin") }, "-draft-vocab"},
 		{"missing profile", func(a *modelFileArgs) { a.Profile = filepath.Join(dir, "nope.bin") }, "-profile"},
-		{"missing cvec", func(a *modelFileArgs) { a.ControlVectors = []engine.ControlVectorSpec{{Path: filepath.Join(dir, "nope.gguf"), Scale: 1.0}} }, "-control-vector-scaled"},
+		{"missing cvec", func(a *modelFileArgs) {
+			a.ControlVectors = []engine.ControlVectorSpec{{Path: filepath.Join(dir, "nope.gguf"), Scale: 1.0}}
+		}, "-control-vector-scaled"},
 	}
 	for _, tc := range missingCases {
 		a := base()
@@ -94,6 +97,37 @@ func TestValidateModelFiles(t *testing.T) {
 		err := validateModelFiles(a)
 		if err == nil || !strings.Contains(err.Error(), tc.match) {
 			t.Errorf("%s: expected error containing %q, got %v", tc.name, tc.match, err)
+		}
+	}
+}
+
+func TestSubcommandDispatch(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		wantCode int
+		wantOut  string
+	}{
+		{"no args", nil, 2, "Usage: sinference <command>"},
+		{"top help flag", []string{"-h"}, 0, "serve"},
+		{"help cmd", []string{"help"}, 0, "mtpconvert"},
+		{"help serve", []string{"help", "serve"}, 0, "Usage: sinference serve"},
+		{"help mtpconvert", []string{"help", "mtpconvert"}, 0, "Usage: sinference mtpconvert"},
+		{"help oracle", []string{"help", "oracle"}, 0, "Usage: sinference oracle"},
+		{"help vkprobe", []string{"help", "vkprobe"}, 0, "Usage: sinference vkprobe"},
+		{"unknown cmd", []string{"bogus"}, 2, `unknown command "bogus"`},
+		{"serve missing required", []string{"serve"}, 2, "-shard1 is required"},
+		{"mtpconvert missing required", []string{"mtpconvert"}, 2, "Usage: sinference mtpconvert"},
+		{"oracle missing required", []string{"oracle"}, 2, "-shard1 is required"},
+	}
+	for _, tc := range cases {
+		var buf bytes.Buffer
+		got := run(tc.args, &buf)
+		if got != tc.wantCode {
+			t.Errorf("%s: exit code=%d, want %d (out=%q)", tc.name, got, tc.wantCode, buf.String())
+		}
+		if !strings.Contains(buf.String(), tc.wantOut) {
+			t.Errorf("%s: output %q does not contain %q", tc.name, buf.String(), tc.wantOut)
 		}
 	}
 }

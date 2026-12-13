@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"sort"
@@ -118,19 +120,31 @@ func median(xs []float64) float64 {
 	return 0.5 * (cp[n/2-1] + cp[n/2])
 }
 
-func main() {
-	probeSel := flag.String("probe", "all", "which probe to run: all, 1, 2, 3, 4, 5")
-	maxPinGiB := flag.Int("max-pin-gib", 40, "max GiB to probe for Probe 3D GTT pin ceiling")
-	flag.Parse()
+func runVKProbe(args []string, errOut io.Writer) int {
+	fs := flag.NewFlagSet("sinference vkprobe", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fs.Usage = func() {
+		fmt.Fprintf(errOut, "Usage: sinference vkprobe [flags]\n\n")
+		fmt.Fprintf(errOut, "Runs Vulkan 1.4 / RADV GPU microprobes.\n\n")
+		fs.PrintDefaults()
+	}
+	probeSel := fs.String("probe", "all", "which probe to run: all, 1, 2, 2b, 3, 3e, 4, 4b, 4c, 5")
+	maxPinGiB := fs.Int("max-pin-gib", 40, "max GiB to probe for Probe 3D GTT pin ceiling")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 
 	ctx, err := vk.NewContext()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "FATAL: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(errOut, "FATAL: %v\n", err)
+		return 1
 	}
 	defer ctx.Close()
 
-	fmt.Printf("=== sinference Phase 0 Vulkan RADV Microprobe ===\n")
+	fmt.Printf("=== sinference Vulkan RADV Microprobe ===\n")
 	fmt.Printf("GPU: %s (vendor=0x%x device=0x%x)\n", ctx.Info.Name, ctx.Info.VendorID, ctx.Info.DeviceID)
 	fmt.Printf("QueueFamily=%d QueueCount=%d TimestampPeriod=%.2f ns MaxSharedMem=%d MinHostAlign=0x%x\n",
 		ctx.Info.QueueFamily, ctx.Info.QueueCount, ctx.Info.TimestampPeriodNS,
@@ -148,58 +162,59 @@ func main() {
 
 	if run("1") {
 		if err := runProbe1(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "Probe 1 ERROR: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(errOut, "Probe 1 ERROR: %v\n", err)
+			return 1
 		}
 	}
 	if run("2") {
 		if err := runProbe2(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "Probe 2 ERROR: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(errOut, "Probe 2 ERROR: %v\n", err)
+			return 1
 		}
 	}
 	if run("2b") {
 		if err := runProbe2B(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "Probe 2B ERROR: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(errOut, "Probe 2B ERROR: %v\n", err)
+			return 1
 		}
 	}
 	if run("3") {
 		if err := runProbe3(ctx, *maxPinGiB); err != nil {
-			fmt.Fprintf(os.Stderr, "Probe 3 ERROR: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(errOut, "Probe 3 ERROR: %v\n", err)
+			return 1
 		}
 	}
 	if run("3e") {
 		if err := runProbe3E(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "Probe 3E ERROR: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(errOut, "Probe 3E ERROR: %v\n", err)
+			return 1
 		}
 	}
 	if run("4") {
 		if err := runProbe4(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "Probe 4 ERROR: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(errOut, "Probe 4 ERROR: %v\n", err)
+			return 1
 		}
 	}
 	if run("4b") {
 		if err := runProbe4B(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "Probe 4B ERROR: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(errOut, "Probe 4B ERROR: %v\n", err)
+			return 1
 		}
 	}
 	if run("4c") {
 		if err := runProbe4C(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "Probe 4C ERROR: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(errOut, "Probe 4C ERROR: %v\n", err)
+			return 1
 		}
 	}
 	if run("5") {
 		if err := runProbe5(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "Probe 5 ERROR: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(errOut, "Probe 5 ERROR: %v\n", err)
+			return 1
 		}
 	}
+	return 0
 }
 
 // Probe 1: Cooperative Matrix properties & peak throughput

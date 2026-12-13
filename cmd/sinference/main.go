@@ -1,332 +1,55 @@
 package main
 
 import (
-	"flag"
 	"fmt"
-	"log"
-	"net/http"
+	"io"
 	"os"
-	"os/signal"
-	"strconv"
-	"strings"
-	"syscall"
-
-	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/elastic"
-	"github.com/sasasin/sinference/internal/engine"
-	"github.com/sasasin/sinference/internal/lifecycle"
-	"github.com/sasasin/sinference/internal/server"
 )
 
 func main() {
-	addr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
-	shard1 := flag.String("shard1", "", "path to GGUF shard 1 (required)")
-	shard2 := flag.String("shard2", "", "path to GGUF shard 2 (required)")
-	shard3 := flag.String("shard3", "", "path to GGUF shard 3 / PLE (required)")
-	profile := flag.String("profile", "", "optional path to expert-profile.bin (STRP format)")
-	esp := flag.String("esp", "", "optional path to ESP controlvector GGUF (empty to disable)")
-	var cvecScaled cvecScaledFlag
-	flag.Var(&cvecScaled, "control-vector-scaled", "repeatable scaled control vector <path:scale> (summed per layer; overrides --esp)")
-	cvecRange := flag.String("control-vector-layer-range", "4:44", "control vector layer range <first:last> (inclusive)")
-	cvecDir := flag.String("cvec-dir", "per-layer", "control vector direction mode: per-layer or single:L")
-	cvecMode := flag.String("cvec-mode", "project", "control vector application mode: project or add")
-	mmproj := flag.String("mmproj", "", "path to Vision mmproj GGUF (required)")
-	mtp := flag.String("mtp", "", "path to MTP drafter GGUF (required)")
-	mtpSpec := flag.Int("mtp-spec", 0, "optional MTP speculative draft depth (0 = default 3)")
-	mtpCum := flag.Float64("mtp-cum", 0.0, "optional MTP cumulative probability cutoff (0 = default 0.2)")
-	draftVocab := flag.String("draft-vocab", "", "optional path to narrowed draft vocab binary")
-	adaptSwaps := flag.Int("adapt-swaps", 4, "max adaptive VRAM/RAM expert swaps per window (0 = disable adaptive cache)")
-	adaptDecay := flag.Float64("adapt-decay", 0.99, "adaptive cache exponential decay per window")
-	adaptEvery := flag.Int("adapt-every", 16, "adaptive cache evaluation interval in decode windows")
-	adaptProfileSave := flag.String("adapt-profile-save", "", "optional path to periodically persist live expert hotness profile (STRP format)")
-	disableSpec := flag.Bool("disable-speculative", false, "disable speculative decoding (MTP + Suffix + Shadow Automaton)")
-	keepVRAM := flag.Uint64("vram-keep-mib", 2048, "VRAM headroom to reserve for OS/GUI (MiB)")
-	maxVRAMSegs := flag.Int("max-vram-segs", 0, "optional cap on 512 MiB VRAM expert segments (0 = auto fill)")
-	copyRAM := flag.Bool("copy-ram-experts", true, "Phase 2 background O_DIRECT copy of complement experts into off-heap mmap segments")
-	kvCells := flag.Int("kv-resident", 32768, "VRAM resident KV cells per QSA layer")
-	maxCtx := flag.Int("max-ctx", 262144, "maximum context length (262144 native, 1048576 enables 1M YaRN factor=4)")
-	kvQuant := flag.String("kv-quant", "int8", "KV cache quantization mode: int8 (default), k8v4 (-22.3% mem), q4_0 (-44.6% mem)")
-	optIn := flag.Int("optin", 1, "Prefill quality/speed mode: 1 = fast INT8/Q16 OPTIN (default), 0 = strict deterministic FP32/FP16 Prefill")
-	cpuWorkers := flag.Int("cpu-workers", 0, "physical-core AVX2 miss workers (0 = auto)")
-	auxCPUs := flag.String("aux-cpus", "auto", "auxiliary logical CPU set for background threads (auto, off, or list like 12-23)")
-	lazyLoad := flag.Bool("lazy-load", false, "start HTTP server immediately and load model on first request or POST /v1/load")
-	idleUnload := flag.Int("idle-unload", 0, "automatically unload model after N idle seconds (0 = disabled)")
-	elasticVRAMKeep := flag.Uint64("elastic-vram-keep-mib", 0, "declarative target free VRAM headroom in MiB (0 = disabled; typical 1280)")
-	elasticSysRAMKeep := flag.Uint64("elastic-sysram-keep-mib", 0, "declarative target MemAvailable SysRAM headroom in MiB (0 = disabled; typical 4096)")
-	elasticPressureUnload := flag.Int("elastic-pressure-unload-s", 30, "early idle-unload after N seconds of extreme pressure at floor (0 = disabled)")
-	flag.Parse()
-
-	explicitFlags := make(map[string]bool)
-	flag.Visit(func(f *flag.Flag) {
-		explicitFlags[f.Name] = true
-	})
-	if err := validateElasticFlags(explicitFlags, *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload); err != nil {
-		log.Fatalf("flag error: %v", err)
-	}
-	if err := validateModelFiles(modelFileArgs{
-		Shard1:         *shard1,
-		Shard2:         *shard2,
-		Shard3:         *shard3,
-		MTP:            *mtp,
-		MMProj:         *mmproj,
-		ESP:            *esp,
-		ControlVectors: []engine.ControlVectorSpec(cvecScaled),
-		DraftVocab:     *draftVocab,
-		Profile:        *profile,
-	}); err != nil {
-		log.Fatalf("model file error: %v", err)
-	}
-
-	effKeepVRAM := *keepVRAM
-	if *elasticVRAMKeep > 0 {
-		effKeepVRAM = *elasticVRAMKeep
-	}
-
-	cvecFirst, cvecLast, err := parseLayerRange(*cvecRange)
-	if err != nil {
-		log.Fatalf("flag error: %v", err)
-	}
-	if _, err := cpuexec.ParseAuxCPUs(*auxCPUs, *cpuWorkers); err != nil {
-		log.Fatalf("flag error: %v", err)
-	}
-
-	adaptCfg := engine.DefaultAdaptConfig()
-	if *adaptSwaps <= 0 {
-		adaptCfg.Enabled = false
-	} else {
-		adaptCfg.MaxSwaps = *adaptSwaps
-		adaptCfg.Decay = float32(*adaptDecay)
-		adaptCfg.Every = *adaptEvery
-		adaptCfg.ProfileSavePath = *adaptProfileSave
-	}
-
-	elasticCfg := elastic.Config{
-		VRAMKeepMiB:       *elasticVRAMKeep,
-		SysRAMKeepMiB:     *elasticSysRAMKeep,
-		PressureUnloadSec: *elasticPressureUnload,
-	}
-
-	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, vram-keep=%d MiB, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, vision=%v, mtp=%v, spec=%v, adapt=%v)",
-		*addr, *lazyLoad, *idleUnload, effKeepVRAM, *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload, *mmproj != "", *mtp != "", !*disableSpec, adaptCfg.Enabled)
-
-	mgr, err := lifecycle.NewManager(lifecycle.Config{
-		EngineOpts: engine.Options{
-			Shard1Path:           *shard1,
-			Shard2Path:           *shard2,
-			Shard3Path:           *shard3,
-			ProfilePath:          *profile,
-			ESPPath:              *esp,
-			ControlVectors:       []engine.ControlVectorSpec(cvecScaled),
-			CVecLayerFirst:       cvecFirst,
-			CVecLayerLast:        cvecLast,
-			CVecDir:              *cvecDir,
-			CVecMode:             *cvecMode,
-			MTPPath:              *mtp,
-			MTPSpec:              *mtpSpec,
-			MTPCum:               *mtpCum,
-			DraftVocabPath:       *draftVocab,
-			KeepVRAMMiB:          effKeepVRAM,
-			ElasticSysRAMKeepMiB: *elasticSysRAMKeep,
-			MaxVRAMSegments:      *maxVRAMSegs,
-			CopyRAMExperts:       *copyRAM,
-			KVResidentCells:      *kvCells,
-			MaxContextLength:     *maxCtx,
-			KVQuant:              *kvQuant,
-			DeterministicPrefill: *optIn == 0,
-			CPUWorkers:           *cpuWorkers,
-			AuxCPUs:              *auxCPUs,
-			DisableSpeculative:   *disableSpec,
-			Adapt:                adaptCfg,
-		},
-		MMProjPath:    *mmproj,
-		LazyLoad:      *lazyLoad,
-		IdleUnloadSec: *idleUnload,
-		Elastic:       elasticCfg,
-	})
-	if err != nil {
-		log.Fatalf("lifecycle init failed: %v", err)
-	}
-	defer mgr.Close()
-
-	st := mgr.Status()
-	if st.Loaded {
-		log.Printf("READY in %.2fs (vision=%.2fs, gateWait=%.2fs) | Tier1 VRAM: %d experts (%d x 512MiB segs) | Tier2 RAM: %d experts (phase2=%v)",
-			st.LastLoadSec, st.VisionLoadSec, st.VisionGateWaitSec,
-			st.VRAMExperts, st.VRAMExpertSegs, st.RAMExperts, st.Phase2RAMReady)
-	} else {
-		log.Printf("READY (lazy-load: unloaded, awaiting first request or POST /v1/load)")
-	}
-
-	srv := &http.Server{
-		Addr:    *addr,
-		Handler: server.NewWithManager(mgr),
-	}
-
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
-		log.Printf("shutting down...")
-		_ = srv.Close()
-	}()
-
-	fmt.Printf("Listening on http://%s\n", *addr)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("server error: %v", err)
-	}
+	os.Exit(run(os.Args[1:], os.Stderr))
 }
 
-// validateElasticFlags enforces Section 7.1 #3: declarative elastic flags are strictly mutually exclusive
-// with static memory budget flags (rejecting mixed usage with a clear error).
-func validateElasticFlags(explicit map[string]bool, elasticVRAMKeep, elasticSysRAMKeep uint64, pressureUnloadSec int) error {
-	if pressureUnloadSec < 0 {
-		return fmt.Errorf("--elastic-pressure-unload-s must be >= 0 (got %d)", pressureUnloadSec)
-	}
-	elasticActive := elasticVRAMKeep > 0 || elasticSysRAMKeep > 0 || explicit["elastic-vram-keep-mib"] || explicit["elastic-sysram-keep-mib"]
-	if !elasticActive {
-		return nil
-	}
-	staticFlags := []string{
-		"vram-keep-mib",
-		"vram-reserve-mib",
-		"max-vram-segs",
-		"resident-budget-gib",
-		"ram-experts-gb",
-		"ssd-experts",
-		"kv-grow",
-	}
-	var conflicts []string
-	for _, sf := range staticFlags {
-		if explicit[sf] {
-			conflicts = append(conflicts, "--"+sf)
-		}
-	}
-	if len(conflicts) > 0 {
-		return fmt.Errorf("elastic memory flags (--elastic-vram-keep-mib / --elastic-sysram-keep-mib) cannot be combined with static memory budget flags: %s", strings.Join(conflicts, ", "))
-	}
-	return nil
+func printTopUsage(w io.Writer) {
+	fmt.Fprintf(w, "Usage: sinference <command> [flags]\n\n")
+	fmt.Fprintf(w, "Commands:\n")
+	fmt.Fprintf(w, "  serve        Start the 3-tier Vulkan LLM inference HTTP server (OpenAI / Anthropic API)\n")
+	fmt.Fprintf(w, "  mtpconvert   Convert Unsloth BF16 MTP GGUF into sinference quantized MTP GGUF\n")
+	fmt.Fprintf(w, "  oracle       Run the CPU FP32/FP64 reference forward oracle\n")
+	fmt.Fprintf(w, "  vkprobe      Run Vulkan 1.4 / RADV GPU microprobes\n")
+	fmt.Fprintf(w, "  help         Show help for a subcommand (e.g. 'sinference help serve')\n")
+	fmt.Fprintf(w, "\nRun 'sinference <command> -h' for command-specific flags.\n")
 }
 
-type modelFileArgs struct {
-	Shard1         string
-	Shard2         string
-	Shard3         string
-	MTP            string
-	MMProj         string
-	ESP            string
-	ControlVectors []engine.ControlVectorSpec
-	DraftVocab     string
-	Profile        string
-}
+func run(args []string, errOut io.Writer) int {
+	if len(args) == 0 {
+		printTopUsage(errOut)
+		return 2
+	}
+	sub := args[0]
+	rest := args[1:]
 
-func checkRegularFile(flagName, path string) error {
-	st, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("%s: %q not accessible: %w", flagName, path, err)
-	}
-	if st.IsDir() {
-		return fmt.Errorf("%s: %q is a directory, expected a file", flagName, path)
-	}
-	return nil
-}
-
-// validateModelFiles enforces that core model files (shard1/2/3, mtp, mmproj) are provided and exist,
-// and that optional files (esp, control-vector-scaled, draft-vocab, profile) exist when non-empty.
-func validateModelFiles(args modelFileArgs) error {
-	required := []struct {
-		flag string
-		path string
-	}{
-		{"-shard1", args.Shard1},
-		{"-shard2", args.Shard2},
-		{"-shard3", args.Shard3},
-		{"-mtp", args.MTP},
-		{"-mmproj", args.MMProj},
-	}
-	for _, r := range required {
-		if strings.TrimSpace(r.path) == "" {
-			return fmt.Errorf("%s is required", r.flag)
+	switch sub {
+	case "-h", "--help":
+		printTopUsage(errOut)
+		return 0
+	case "help":
+		if len(rest) == 0 {
+			printTopUsage(errOut)
+			return 0
 		}
-		if err := checkRegularFile(r.flag, r.path); err != nil {
-			return err
-		}
+		return run([]string{rest[0], "-h"}, errOut)
+	case "serve":
+		return runServe(rest, errOut)
+	case "mtpconvert":
+		return runMTPConvert(rest, errOut)
+	case "oracle":
+		return runOracle(rest, errOut)
+	case "vkprobe":
+		return runVKProbe(rest, errOut)
+	default:
+		fmt.Fprintf(errOut, "unknown command %q\n\n", sub)
+		printTopUsage(errOut)
+		return 2
 	}
-
-	optional := []struct {
-		flag string
-		path string
-	}{
-		{"-esp", args.ESP},
-		{"-draft-vocab", args.DraftVocab},
-		{"-profile", args.Profile},
-	}
-	for _, o := range optional {
-		if strings.TrimSpace(o.path) == "" {
-			continue
-		}
-		if err := checkRegularFile(o.flag, o.path); err != nil {
-			return err
-		}
-	}
-	for _, cv := range args.ControlVectors {
-		if err := checkRegularFile("-control-vector-scaled", cv.Path); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// cvecScaledFlag parses repeatable --control-vector-scaled <path:scale> flags.
-type cvecScaledFlag []engine.ControlVectorSpec
-
-func (f *cvecScaledFlag) String() string {
-	var parts []string
-	for _, s := range *f {
-		parts = append(parts, fmt.Sprintf("%s:%g", s.Path, s.Scale))
-	}
-	return strings.Join(parts, ",")
-}
-
-func (f *cvecScaledFlag) Set(val string) error {
-	idx := strings.LastIndex(val, ":")
-	if idx <= 0 || idx >= len(val)-1 {
-		return fmt.Errorf("--control-vector-scaled expects <path:scale>, got %q", val)
-	}
-	sc, err := strconv.ParseFloat(val[idx+1:], 64)
-	if err != nil {
-		return fmt.Errorf("invalid scale in --control-vector-scaled %q: %w", val, err)
-	}
-	*f = append(*f, engine.ControlVectorSpec{Path: val[:idx], Scale: sc})
-	return nil
-}
-
-func parseLayerRange(spec string) (int, int, error) {
-	s := strings.TrimSpace(spec)
-	if s == "" {
-		return 4, 44, nil
-	}
-	sep := ":"
-	if !strings.Contains(s, ":") {
-		if strings.Contains(s, "-") {
-			sep = "-"
-		} else if strings.Contains(s, ",") {
-			sep = ","
-		}
-	}
-	parts := strings.Split(s, sep)
-	if len(parts) != 2 {
-		return 0, 0, fmt.Errorf("--control-vector-layer-range expects <first:last>, got %q", spec)
-	}
-	a, err := strconv.Atoi(strings.TrimSpace(parts[0]))
-	if err != nil {
-		return 0, 0, fmt.Errorf("invalid layer-range first %q: %w", parts[0], err)
-	}
-	b, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if err != nil {
-		return 0, 0, fmt.Errorf("invalid layer-range last %q: %w", parts[1], err)
-	}
-	if a < 0 || b < a {
-		return 0, 0, fmt.Errorf("invalid layer-range %d..%d", a, b)
-	}
-	return a, b, nil
 }
