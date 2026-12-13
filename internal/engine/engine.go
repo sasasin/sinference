@@ -479,9 +479,14 @@ type Engine struct {
 	hTop1Out     []uint32
 
 	// Active single session (with prefix cache support)
-	activeSession   *SessionState
-	qsaScoreScratch []float32 // reusable [T * nBlocks] scratch for 12-core AVX2 QSA block scoring (0 heap allocs!)
-	kvResCells    int
+	activeSession     *SessionState
+	qsaScoreScratch   []float32 // reusable [T * nBlocks] scratch for 12-core AVX2 QSA block scoring (0 heap allocs!)
+	qsaNeedGen        []uint32  // reusable generation-stamp dedup table for >32K QSA KV page tracking (0 map allocs!)
+	qsaNeedCur        uint32
+	qsaNeedPages      []int32
+	kvMissLogScratch  []int32
+	kvMissSlotScratch []uint32
+	kvResCells        int
 }
 
 func Load(opts Options) (*Engine, error) {
@@ -2886,6 +2891,8 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		isPureGreedy := !hasPenalties && req.Sampling.Temperature <= 0 && req.Sampling.ThinkingTemperature <= 0
 		baseTok := firstTok
 		var topIDsBuf [MaxBatchT]int32
+		suffixCooldown := 0
+		suffixStreak := 0
 
 		for !stoppedEarly && len(gen) < maxTok {
 			if req.Ctx != nil {
@@ -2895,26 +2902,61 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			}
 			rem := maxTok - len(gen)
 			var drafts []int32
+			usedSuffixDraft := false
 			if !e.disableSpeculative && rem > 1 {
 				tDH := time.Now()
 				maxD := rem - 1
 				if maxD > speculative.WideSuffixMaxK {
 					maxD = speculative.WideSuffixMaxK
 				}
-				// 1. Suffix V2 / Wide Suffix (T=16)
-				sd, isWide := suffix.Draft(baseTok, maxD)
-				if len(sd) >= 2 || isWide {
-					drafts = sd
-					e.Metrics.SuffixHits.Add(1)
-				} else {
-					// 2. Shadow Automaton (JSON escape / unified diff prediction)
-					recent := append(append([]int32(nil), gen...), baseTok)
-					if len(recent) > 1 {
-						recent = gen // baseTok is already last element of gen!
+				// 1. Context-aware Suffix V2 / Wide Suffix (T=16):
+				// When neural MTP is active, scale minOrder with context length (4 -> 5 at 4K -> 6 at 16K+)
+				// and apply short cooldown on low-acceptance false positives so random n-gram collisions
+				// in 32K-1M prompts never hijack MTP with wasteful wide verify batches!
+				trySuffix := true
+				if e.mtp != nil && suffixCooldown > 0 {
+					suffixCooldown--
+					trySuffix = false
+				}
+				if trySuffix {
+					minOrd := 2
+					if e.mtp != nil {
+						switch {
+						case st.Pos >= 16384:
+							minOrd = 6
+						case st.Pos >= 4096:
+							minOrd = 5
+						default:
+							minOrd = 4
+						}
 					}
-					if sh := shadow.DraftJSONOrDiff(recent, maxD); len(sh) >= 2 {
-						drafts = sh
+					sd, matchOrd, isWide := suffix.DraftWithMinOrder(baseTok, minOrd, maxD)
+					if len(sd) >= 2 || isWide {
+						if e.mtp != nil && suffixStreak == 0 {
+							// Probe conservatively on a cold long-context match before unleashing full T=16!
+							if st.Pos >= 16384 && len(sd) > 8 {
+								sd = sd[:8]
+							} else if st.Pos >= 1024 && matchOrd == 4 && len(sd) > 6 {
+								sd = sd[:6]
+							}
+						}
+						drafts = sd
+						usedSuffixDraft = true
 						e.Metrics.SuffixHits.Add(1)
+					} else {
+						// 2. Shadow Automaton (JSON escape / unified diff prediction)
+						recent := append(append([]int32(nil), gen...), baseTok)
+						if len(recent) > 1 {
+							recent = gen // baseTok is already last element of gen!
+						}
+						if sh := shadow.DraftJSONOrDiff(recent, maxD); len(sh) >= 2 {
+							if e.mtp != nil && suffixStreak == 0 && st.Pos >= 4096 && len(sh) > 8 {
+								sh = sh[:8]
+							}
+							drafts = sh
+							usedSuffixDraft = true
+							e.Metrics.SuffixHits.Add(1)
+						}
 					}
 				}
 				if e.ProfileDecode != nil {
@@ -3029,6 +3071,15 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				e.Metrics.SpecWindows.Add(1)
 				e.Metrics.SpecDraftTokens.Add(int64(len(drafts)))
 				e.Metrics.SpecAcceptedTokens.Add(int64(vr.CommitCount - 1))
+				if usedSuffixDraft {
+					if vr.CommitCount-1 >= 2 {
+						suffixStreak++
+						suffixCooldown = 0
+					} else {
+						suffixStreak = 0
+						suffixCooldown = 4
+					}
+				}
 
 				// Emit all verified tokens (checking stop tokens, stop strings & maxTok)
 				for _, tok := range vr.EmittedTokens {

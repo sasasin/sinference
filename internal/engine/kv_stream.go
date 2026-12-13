@@ -851,15 +851,26 @@ func (e *Engine) ensureKVWritePages(st *SessionState, l int, basePos, T int) (pS
 // ensurePagesResidentForAttn pins all requested logical pages in VRAM and scatters any misses directly from SysRAM GTT in 1 dispatch.
 // Caller must guarantee len(uniquePages) <= ks.resPages.
 func (e *Engine) ensurePagesResidentForAttn(st *SessionState, l int, uniquePages []int32) error {
+	cnt, err := e.prepareMissPagesForAttn(st, l, uniquePages)
+	if err != nil || cnt == 0 {
+		return err
+	}
+	return e.stageMissPagesToVRAM(st, l, e.kvMissLogScratch[:cnt], e.kvMissSlotScratch[:cnt], false)
+}
+
+// prepareMissPagesForAttn pins all requested logical pages in VRAM, populates e.hKVLogMap/e.hKVSlotMap
+// for any cache misses (zero heap allocs), and returns the miss count so the caller can either fuse
+// e.pipeKVScatter directly into QSA_Part2 CB (0 extra submits!) or submit via stageMissPagesToVRAM.
+func (e *Engine) prepareMissPagesForAttn(st *SessionState, l int, uniquePages []int32) (int, error) {
 	if e.kvPrefetchLayer == l {
 		if err := e.waitKVPrefetch(); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	ks := st.kvLayers[l]
 	ks.BeginPinGroup()
-	var missLog []int32
-	var missSlots []uint32
+	missLog := e.kvMissLogScratch[:0]
+	missSlots := e.kvMissSlotScratch[:0]
 	for _, lp := range uniquePages {
 		vSlot, wasMiss := ks.PinOrAlloc(lp)
 		if wasMiss {
@@ -867,8 +878,21 @@ func (e *Engine) ensurePagesResidentForAttn(st *SessionState, l int, uniquePages
 			missSlots = append(missSlots, uint32(vSlot))
 		}
 	}
-	if len(missLog) == 0 {
-		return nil
+	e.kvMissLogScratch = missLog
+	e.kvMissSlotScratch = missSlots
+	cnt := len(missLog)
+	if cnt == 0 {
+		return 0, nil
 	}
-	return e.stageMissPagesToVRAM(st, l, missLog, missSlots, false)
+	if err := e.waitKVPrefetch(); err != nil {
+		return 0, err
+	}
+	if err := e.ensureKVIndexMaps(cnt); err != nil {
+		return 0, err
+	}
+	for i, lp := range missLog {
+		e.hKVLogMap[i] = uint32(lp)
+		e.hKVSlotMap[i] = missSlots[i]
+	}
+	return cnt, nil
 }
