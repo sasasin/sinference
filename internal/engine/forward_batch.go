@@ -388,7 +388,7 @@ func (e *Engine) forwardBatchCore(
 		st.pendingOldTokLen = oldTokLen
 		for l := 0; l < cfg.BlockCount; l++ {
 			if e.layers[l].isQSA {
-				st.pendingIdxKLen[l] = len(st.idxKRaw[l])
+				st.pendingIdxKLen[l] = st.idxKRaw[l].Len()
 				st.pendingIdxPoolLen[l] = len(st.idxPooled[l])
 			}
 		}
@@ -697,7 +697,7 @@ func (e *Engine) forwardBatchCore(
 					pos := basePos + t
 					rawK := make([]float32, cfg.IdxKeyDim)
 					copy(rawK, e.hIdxKRaw[qBase+t*cfg.IdxKeyDim:qBase+(t+1)*cfg.IdxKeyDim])
-					st.idxKRaw[l] = append(st.idxKRaw[l], rawK)
+					st.idxKRaw[l].Append(rawK)
 					if pos == 0 {
 						rmsNormCPU(st.idxDead[l], rawK, gl.idxKNorm, cfg.RMSNormEps)
 						if e.ropeMScale != 1.0 {
@@ -711,7 +711,7 @@ func (e *Engine) forwardBatchCore(
 						b := nKV/cfg.CompressRatio - 1
 						meanK := make([]float32, cfg.IdxKeyDim)
 						for j := 0; j < cfg.CompressRatio; j++ {
-							src := st.idxKRaw[l][b*cfg.CompressRatio+j]
+							src := st.idxKRaw[l].Get(b*cfg.CompressRatio + j)
 							for d := 0; d < cfg.IdxKeyDim; d++ {
 								meanK[d] += src[d]
 							}
@@ -725,6 +725,9 @@ func (e *Engine) forwardBatchCore(
 						applyPartialMRoPEYaRNCPU(pooled[:cfg.IdxKeyDim], st.ropePos3D(b*cfg.CompressRatio), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
 						st.idxPooled[l] = append(st.idxPooled[l], pooled[:cfg.IdxKeyDim]...)
 					}
+				}
+				if commit {
+					st.idxKRaw[l].PrunePooled(basePos+T, cfg.CompressRatio, false)
 				}
 			}
 
@@ -1225,7 +1228,7 @@ func (e *Engine) forwardBatchCore(
 				pos := basePos + t
 				rawK := make([]float32, kd)
 				copy(rawK, e.hIdxKRaw[t*kd:(t+1)*kd])
-				st.idxKRaw[l] = append(st.idxKRaw[l], rawK)
+				st.idxKRaw[l].Append(rawK)
 				if pos == 0 {
 					rmsNormCPU(st.idxDead[l], rawK, gl.idxKNorm, cfg.RMSNormEps)
 					if e.ropeMScale != 1.0 {
@@ -1239,7 +1242,7 @@ func (e *Engine) forwardBatchCore(
 					b := nKV/cfg.CompressRatio - 1
 					clear(meanK[:kd])
 					for j := 0; j < cfg.CompressRatio; j++ {
-						src := st.idxKRaw[l][b*cfg.CompressRatio+j]
+						src := st.idxKRaw[l].Get(b*cfg.CompressRatio + j)
 						for d := 0; d < kd; d++ {
 							meanK[d] += src[d]
 						}
@@ -1252,6 +1255,9 @@ func (e *Engine) forwardBatchCore(
 					applyPartialMRoPEYaRNCPU(pooled[:kd], st.ropePos3D(b*cfg.CompressRatio), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
 					st.idxPooled[l] = append(st.idxPooled[l], pooled[:kd]...)
 				}
+			}
+			if commit {
+				st.idxKRaw[l].PrunePooled(basePos+T, cfg.CompressRatio, false)
 			}
 
 			var needPages []int32
@@ -2048,9 +2054,8 @@ func (e *Engine) CommitBatch(st *SessionState, acceptedK int) error {
 	newPools := newNKV / cfg.CompressRatio
 	for l := 0; l < cfg.BlockCount; l++ {
 		if e.layers[l].isQSA {
-			if len(st.idxKRaw[l]) > newNKV {
-				st.idxKRaw[l] = st.idxKRaw[l][:newNKV]
-			}
+			st.idxKRaw[l].Truncate(newNKV)
+			st.idxKRaw[l].PrunePooled(newNKV, cfg.CompressRatio, false)
 			if len(st.idxPooled[l]) > newPools*cfg.IdxKeyDim {
 				st.idxPooled[l] = st.idxPooled[l][:newPools*cfg.IdxKeyDim]
 			}

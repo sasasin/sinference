@@ -94,6 +94,13 @@ sinference serve \
   -mtp ./models/mtp-iq4_nl.gguf
 ```
 
+### メモリ管理オプション
+
+通常運用で意識するメモリ関連フラグは **`-elastic-vram-keep-mib`（既定 `1280` MiB）** と **`-elastic-sysram-keep-mib`（既定 `4096` MiB）** の 2 つだけです（必要に応じて長文上限の `-max-ctx` を指定）。  
+`sinference` は指定された OS/他アプリ向けの空き枠を守りつつ、内側の利用可能予算内で「計算作業領域・KV キャッシュ ＞ ホットなエキスパートキャッシュ ＞ コールドなエキスパートキャッシュ ＞ Prefix チェックポイント」の優先順位で自動調停します。
+
+`-max-vram-segs`（既定 `0`）、`-kv-resident`（既定 `32768`）、`-kv-quant`（既定 `int8`）、`-copy-ram-experts`（既定 `true`）は固定既定値を持つ上級者向けの手動上書きオプションです（詳細は `sinference serve -h` を参照）。
+
 ## 発展した使い方
 
 ### 1. Expert ホットネスプロファイル（`profile`）の生成と利用

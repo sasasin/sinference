@@ -209,7 +209,7 @@ type SessionState struct {
 	qsaKScale []*vk.Buffer // [resPages * lay.kScBytes]
 	qsaVScale []*vk.Buffer // [resPages * lay.vScBytes]
 	kvLayers  []*kvLayerStore
-	idxKRaw   [][][]float32
+	idxKRaw   []idxRawTail
 	idxPooled [][]float32 // flat [nBlocks * IdxKeyDim] contiguous per QSA layer (L3-resident for 12-core AVX2 scoring!)
 	idxDead   [][]float32
 
@@ -2124,7 +2124,7 @@ func (e *Engine) NewSession() (*SessionState, error) {
 		qsaKScale:         make([]*vk.Buffer, e.Cfg.BlockCount),
 		qsaVScale:         make([]*vk.Buffer, e.Cfg.BlockCount),
 		kvLayers:          make([]*kvLayerStore, e.Cfg.BlockCount),
-		idxKRaw:           make([][][]float32, e.Cfg.BlockCount),
+		idxKRaw:           make([]idxRawTail, e.Cfg.BlockCount),
 		idxPooled:         make([][]float32, e.Cfg.BlockCount),
 		idxDead:           make([][]float32, e.Cfg.BlockCount),
 		residentCells:     e.kvResCells,
@@ -2273,7 +2273,7 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 	}
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if e.layers[l].isQSA {
-			st.idxKRaw[l] = st.idxKRaw[l][:0]
+			st.idxKRaw[l].Reset()
 			st.idxPooled[l] = st.idxPooled[l][:0]
 			if st.kvLayers[l] != nil {
 				st.kvLayers[l].Reset(e.vkCtx)

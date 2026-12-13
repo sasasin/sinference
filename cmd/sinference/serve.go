@@ -26,7 +26,22 @@ func runServe(args []string, errOut io.Writer) int {
 	fs.Usage = func() {
 		fmt.Fprintf(errOut, "Usage: sinference serve [flags]\n\n")
 		fmt.Fprintf(errOut, "Starts the 3-tier Vulkan 1.4 LLM inference server (OpenAI / Anthropic compatible HTTP API).\n\n")
-		fs.PrintDefaults()
+		printFlagGroup(errOut, fs, "Model & server flags:", []string{
+			"listen", "shard1", "shard2", "shard3", "mmproj", "mtp",
+			"profile", "draft-vocab", "lazy-load", "idle-unload",
+		})
+		printFlagGroup(errOut, fs, "Memory budget flags (all GPU/SysRAM tiers self-arbitrate inside these headrooms):", []string{
+			"elastic-vram-keep-mib", "elastic-sysram-keep-mib", "elastic-pressure-unload-s", "max-ctx",
+		})
+		printFlagGroup(errOut, fs, "Control vector / steering flags:", []string{
+			"esp", "control-vector-scaled", "control-vector-layer-range", "cvec-dir", "cvec-mode",
+		})
+		printFlagGroup(errOut, fs, "Advanced override flags (fixed defaults; override manually only when needed):", []string{
+			"max-vram-segs", "kv-resident", "kv-quant", "copy-ram-experts",
+			"optin", "cpu-workers", "aux-cpus",
+			"mtp-spec", "mtp-cum", "adapt-swaps", "adapt-decay", "adapt-every", "adapt-profile-save",
+			"disable-speculative",
+		})
 	}
 
 	addr := fs.String("listen", "127.0.0.1:8080", "HTTP listen address")
@@ -36,34 +51,33 @@ func runServe(args []string, errOut io.Writer) int {
 	profile := fs.String("profile", "", "optional path to expert-profile.bin (STRP format)")
 	esp := fs.String("esp", "", "optional path to ESP controlvector GGUF (empty to disable)")
 	var cvecScaled cvecScaledFlag
-	fs.Var(&cvecScaled, "control-vector-scaled", "repeatable scaled control vector <path:scale> (summed per layer; overrides --esp)")
+	fs.Var(&cvecScaled, "control-vector-scaled", "repeatable scaled control vector <path:scale> (summed per layer; overrides -esp)")
 	cvecRange := fs.String("control-vector-layer-range", "4:44", "control vector layer range <first:last> (inclusive)")
 	cvecDir := fs.String("cvec-dir", "per-layer", "control vector direction mode: per-layer or single:L")
 	cvecMode := fs.String("cvec-mode", "project", "control vector application mode: project or add")
 	mmproj := fs.String("mmproj", "", "path to Vision mmproj GGUF (required)")
 	mtp := fs.String("mtp", "", "path to MTP drafter GGUF (required)")
-	mtpSpec := fs.Int("mtp-spec", 0, "optional MTP speculative draft depth (0 = default 3)")
-	mtpCum := fs.Float64("mtp-cum", 0.0, "optional MTP cumulative probability cutoff (0 = default 0.2)")
+	mtpSpec := fs.Int("mtp-spec", 0, "optional MTP speculative draft depth (0 = default 4)")
+	mtpCum := fs.Float64("mtp-cum", 0.0, "optional MTP cumulative probability cutoff (0 = default 0.10)")
 	draftVocab := fs.String("draft-vocab", "", "optional path to narrowed draft vocab binary")
 	adaptSwaps := fs.Int("adapt-swaps", 4, "max adaptive VRAM/RAM expert swaps per window (0 = disable adaptive cache)")
 	adaptDecay := fs.Float64("adapt-decay", 0.99, "adaptive cache exponential decay per window")
 	adaptEvery := fs.Int("adapt-every", 16, "adaptive cache evaluation interval in decode windows")
 	adaptProfileSave := fs.String("adapt-profile-save", "", "optional path to periodically persist live expert hotness profile (STRP format)")
 	disableSpec := fs.Bool("disable-speculative", false, "disable speculative decoding (MTP + Suffix + Shadow Automaton)")
-	keepVRAM := fs.Uint64("vram-keep-mib", 2048, "VRAM headroom to reserve for OS/GUI (MiB)")
-	maxVRAMSegs := fs.Int("max-vram-segs", 0, "optional cap on 512 MiB VRAM expert segments (0 = auto fill)")
-	copyRAM := fs.Bool("copy-ram-experts", true, "Phase 2 background O_DIRECT copy of complement experts into off-heap mmap segments")
-	kvCells := fs.Int("kv-resident", 32768, "VRAM resident KV cells per QSA layer")
+	elasticVRAMKeep := fs.Uint64("elastic-vram-keep-mib", 1280, "target free VRAM headroom reserved for OS/other apps in MiB (0 = disable elastic VRAM arbitration)")
+	elasticSysRAMKeep := fs.Uint64("elastic-sysram-keep-mib", 4096, "target MemAvailable SysRAM headroom reserved for OS/other apps in MiB (0 = disable elastic SysRAM arbitration)")
+	elasticPressureUnload := fs.Int("elastic-pressure-unload-s", 30, "early idle-unload after N seconds of extreme pressure at floor (0 = disabled)")
 	maxCtx := fs.Int("max-ctx", 262144, "maximum context length (262144 native, 1048576 enables 1M YaRN factor=4)")
-	kvQuant := fs.String("kv-quant", "int8", "KV cache quantization mode: int8 (default), k8v4 (-22.3% mem), q4_0 (-44.6% mem)")
-	optIn := fs.Int("optin", 1, "Prefill quality/speed mode: 1 = fast INT8/Q16 OPTIN (default), 0 = strict deterministic FP32/FP16 Prefill")
-	cpuWorkers := fs.Int("cpu-workers", 0, "physical-core AVX2 miss workers (0 = auto)")
-	auxCPUs := fs.String("aux-cpus", "auto", "auxiliary logical CPU set for background threads (auto, off, or list like 12-23)")
+	maxVRAMSegs := fs.Int("max-vram-segs", 0, "[advanced] manual upper cap on 512 MiB Tier-1 VRAM expert segments (0 = uncapped within VRAM keep)")
+	copyRAM := fs.Bool("copy-ram-experts", true, "[advanced] Phase 2 background O_DIRECT copy of complement experts into off-heap mmap segments")
+	kvCells := fs.Int("kv-resident", 32768, "[advanced] fixed VRAM resident KV cells per QSA layer (manual override)")
+	kvQuant := fs.String("kv-quant", "int8", "[advanced] KV cache quantization mode: int8 (default), k8v4 (-22.3% mem), q4_0 (-44.6% mem)")
+	optIn := fs.Int("optin", 1, "[advanced] Prefill quality/speed mode: 1 = fast INT8/Q16 OPTIN (default), 0 = strict deterministic FP32/FP16 Prefill")
+	cpuWorkers := fs.Int("cpu-workers", 0, "[advanced] physical-core AVX2 miss workers (0 = auto)")
+	auxCPUs := fs.String("aux-cpus", "auto", "[advanced] auxiliary logical CPU set for background threads (auto, off, or list like 12-23)")
 	lazyLoad := fs.Bool("lazy-load", false, "start HTTP server immediately and load model on first request or POST /v1/load")
 	idleUnload := fs.Int("idle-unload", 0, "automatically unload model after N idle seconds (0 = disabled)")
-	elasticVRAMKeep := fs.Uint64("elastic-vram-keep-mib", 0, "declarative target free VRAM headroom in MiB (0 = disabled; typical 1280)")
-	elasticSysRAMKeep := fs.Uint64("elastic-sysram-keep-mib", 0, "declarative target MemAvailable SysRAM headroom in MiB (0 = disabled; typical 4096)")
-	elasticPressureUnload := fs.Int("elastic-pressure-unload-s", 30, "early idle-unload after N seconds of extreme pressure at floor (0 = disabled)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -76,11 +90,7 @@ func runServe(args []string, errOut io.Writer) int {
 		return 2
 	}
 
-	explicitFlags := make(map[string]bool)
-	fs.Visit(func(f *flag.Flag) {
-		explicitFlags[f.Name] = true
-	})
-	if err := validateElasticFlags(explicitFlags, *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload); err != nil {
+	if err := validateMemoryFlags(*elasticPressureUnload, *maxVRAMSegs, *kvCells, *maxCtx, *kvQuant); err != nil {
 		fmt.Fprintf(errOut, "flag error: %v\n", err)
 		return 2
 	}
@@ -99,9 +109,11 @@ func runServe(args []string, errOut io.Writer) int {
 		return 2
 	}
 
-	effKeepVRAM := *keepVRAM
-	if *elasticVRAMKeep > 0 {
-		effKeepVRAM = *elasticVRAMKeep
+	effKeepVRAM := *elasticVRAMKeep
+	if effKeepVRAM == 0 {
+		// When elastic VRAM arbitration is explicitly disabled (-elastic-vram-keep-mib 0),
+		// still reserve safe startup OS headroom (2048 MiB) during initial Tier-1 fill.
+		effKeepVRAM = 2048
 	}
 
 	cvecFirst, cvecLast, err := parseLayerRange(*cvecRange)
@@ -130,8 +142,8 @@ func runServe(args []string, errOut io.Writer) int {
 		PressureUnloadSec: *elasticPressureUnload,
 	}
 
-	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, vram-keep=%d MiB, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, vision=%v, mtp=%v, spec=%v, adapt=%v)",
-		*addr, *lazyLoad, *idleUnload, effKeepVRAM, *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload, *mmproj != "", *mtp != "", !*disableSpec, adaptCfg.Enabled)
+	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, max-ctx=%d, kv-resident=%d, kv-quant=%s, vision=%v, mtp=%v, spec=%v, adapt=%v)",
+		*addr, *lazyLoad, *idleUnload, *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload, *maxCtx, *kvCells, *kvQuant, *mmproj != "", *mtp != "", !*disableSpec, adaptCfg.Enabled)
 
 	mgr, err := lifecycle.NewManager(lifecycle.Config{
 		EngineOpts: engine.Options{
@@ -203,33 +215,45 @@ func runServe(args []string, errOut io.Writer) int {
 	return 0
 }
 
-// validateElasticFlags enforces Section 7.1 #3: declarative elastic flags are strictly mutually exclusive
-// with static memory budget flags (rejecting mixed usage with a clear error).
-func validateElasticFlags(explicit map[string]bool, elasticVRAMKeep, elasticSysRAMKeep uint64, pressureUnloadSec int) error {
-	if pressureUnloadSec < 0 {
-		return fmt.Errorf("--elastic-pressure-unload-s must be >= 0 (got %d)", pressureUnloadSec)
-	}
-	elasticActive := elasticVRAMKeep > 0 || elasticSysRAMKeep > 0 || explicit["elastic-vram-keep-mib"] || explicit["elastic-sysram-keep-mib"]
-	if !elasticActive {
-		return nil
-	}
-	staticFlags := []string{
-		"vram-keep-mib",
-		"vram-reserve-mib",
-		"max-vram-segs",
-		"resident-budget-gib",
-		"ram-experts-gb",
-		"ssd-experts",
-		"kv-grow",
-	}
-	var conflicts []string
-	for _, sf := range staticFlags {
-		if explicit[sf] {
-			conflicts = append(conflicts, "--"+sf)
+func printFlagGroup(w io.Writer, fs *flag.FlagSet, header string, names []string) {
+	fmt.Fprintf(w, "%s\n", header)
+	for _, name := range names {
+		f := fs.Lookup(name)
+		if f == nil {
+			continue
+		}
+		typeName, usage := flag.UnquoteUsage(f)
+		if typeName != "" {
+			fmt.Fprintf(w, "  -%s %s\n", f.Name, typeName)
+		} else {
+			fmt.Fprintf(w, "  -%s\n", f.Name)
+		}
+		if f.DefValue != "" && f.DefValue != "false" {
+			fmt.Fprintf(w, "    \t%s (default %s)\n", usage, f.DefValue)
+		} else {
+			fmt.Fprintf(w, "    \t%s\n", usage)
 		}
 	}
-	if len(conflicts) > 0 {
-		return fmt.Errorf("elastic memory flags (--elastic-vram-keep-mib / --elastic-sysram-keep-mib) cannot be combined with static memory budget flags: %s", strings.Join(conflicts, ", "))
+	fmt.Fprintln(w)
+}
+
+func validateMemoryFlags(pressureUnloadSec, maxVRAMSegs, kvResident, maxCtx int, kvQuant string) error {
+	if pressureUnloadSec < 0 {
+		return fmt.Errorf("-elastic-pressure-unload-s must be >= 0 (got %d)", pressureUnloadSec)
+	}
+	if maxVRAMSegs < 0 {
+		return fmt.Errorf("-max-vram-segs must be >= 0 (got %d)", maxVRAMSegs)
+	}
+	if kvResident <= 0 {
+		return fmt.Errorf("-kv-resident must be > 0 (got %d)", kvResident)
+	}
+	if maxCtx < 2048 {
+		return fmt.Errorf("-max-ctx must be >= 2048 (got %d)", maxCtx)
+	}
+	switch strings.ToLower(strings.TrimSpace(kvQuant)) {
+	case "int8", "k8v4", "q4_0":
+	default:
+		return fmt.Errorf("-kv-quant must be one of int8, k8v4, q4_0 (got %q)", kvQuant)
 	}
 	return nil
 }

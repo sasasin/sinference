@@ -334,7 +334,7 @@ func (e *Engine) ownRegionBytesLocked() uint64 {
 		sum += e.pf.ws.TotalVRAMBytes
 	}
 	if e.pf.ring != nil {
-		sum += uint64(e.pf.ring.NumSlots()) * prefill.RingSlotBytes
+		sum += uint64(e.pf.ring.NumSlots()) * e.pf.ring.SlotBytes()
 	}
 	return sum
 }
@@ -504,6 +504,132 @@ func (e *Engine) ShrinkVRAMSegments(count int, sysRAMKeepMiB uint64) (shrunkSegs
 	return shrunkSegs, spilledExperts, ssdDropped, nil
 }
 
+// dropOldestCheckpoint evicts one lowest-priority Prefix Checkpoint from st (oldest non-16K-aligned first,
+// else oldest) and returns the off-heap mmap bytes reclaimed (0 if none exist).
+func (e *Engine) dropOldestCheckpoint(st *SessionState) uint64 {
+	if st == nil || len(st.checkpoints) == 0 {
+		return 0
+	}
+	evictIdx := 0
+	for i, c := range st.checkpoints {
+		if c.Pos%DefaultCheckpointInterval != 0 {
+			evictIdx = i
+			break
+		}
+	}
+	cp := st.checkpoints[evictIdx]
+	freed := uint64(len(cp.gpuSlab))
+	cp.Close()
+	st.checkpoints = append(st.checkpoints[:evictIdx], st.checkpoints[evictIdx+1:]...)
+	return freed
+}
+
+// ensureSysRAMBudget enforces elasticSysRAMKeepMiB BEFORE runtime dynamic SysRAM allocations
+// (KV GTT 2x doubling, QSA score host staging, Prefix Checkpoint creation).
+// Priority reclamation order (preserving OS/other apps outside keep):
+//   1. Evict oldest Prefix Checkpoints (lowest priority)
+//   2. If allowRAMShrink is true (for essential KV/work buffers), evict coldest Tier-2 Regular RAM segments
+// Returns true if MemAvailable meets elasticSysRAMKeepMiB + needBytes (or if elasticSysRAMKeepMiB == 0).
+func (e *Engine) ensureSysRAMBudget(st *SessionState, needBytes uint64, allowRAMShrink bool) bool {
+	if e.elasticSysRAMKeepMiB == 0 {
+		return true
+	}
+	wantAvail := (e.elasticSysRAMKeepMiB << 20) + needBytes
+	if ReadMemAvailableBytes() >= wantAvail {
+		return true
+	}
+	for ReadMemAvailableBytes() < wantAvail {
+		if e.dropOldestCheckpoint(st) == 0 {
+			break
+		}
+	}
+	if ReadMemAvailableBytes() >= wantAvail || !allowRAMShrink {
+		return ReadMemAvailableBytes() >= wantAvail
+	}
+	e.elasticMu.Lock()
+	shrunk := 0
+	for ReadMemAvailableBytes() < wantAvail {
+		freed, _ := e.shrinkColdestRegularRAMLocked()
+		if freed == 0 {
+			break
+		}
+		shrunk++
+	}
+	if shrunk > 0 {
+		e.refreshTierMetricsLocked()
+	}
+	e.elasticMu.Unlock()
+	return ReadMemAvailableBytes() >= wantAvail
+}
+
+// ensureQSAScoreBuffersWithBudget ensures long-context QSA Block Indexer GPU/host buffers fit cleanly
+// inside elastic VRAM & SysRAM budgets (zero off-book allocations in own_region!).
+func (e *Engine) ensureQSAScoreBuffersWithBudget(st *SessionState, ws *prefill.Workspace, needBlocks int) error {
+	if needBlocks <= ws.QSACapBlocks() && ws.QSAPooledK != nil {
+		return nil
+	}
+	qsaVRAM, qsaSys := prefill.EstimateQSAScoreBytes(needBlocks)
+	e.ensureSysRAMBudget(st, qsaSys, true)
+
+	if e.keepVRAMMiB > 0 && !e.ownRegionShed && qsaVRAM > 0 {
+		keepReserve := e.keepVRAMMiB << 20
+		availVRAM := uint64(0)
+		if budgets, err := e.vkCtx.QueryMemoryBudget(); err == nil && len(budgets) > 1 && budgets[1].Budget > budgets[1].Usage {
+			availVRAM = budgets[1].Budget - budgets[1].Usage
+		}
+		if _, _, sysFree, hasSys := ReadSysfsVRAM(); hasSys && sysFree > availVRAM {
+			availVRAM = sysFree
+		}
+		needAvail := keepReserve + qsaVRAM
+		if availVRAM < needAvail {
+			wantSegs := int((needAvail - availVRAM + SegmentBytes - 1) / SegmentBytes)
+			if wantSegs > 2 {
+				wantSegs = 2
+			}
+			e.elasticMu.Lock()
+			minKeepSegs := int(ceilSegmentBytes(e.vramFloorBytes) / SegmentBytes)
+			if minKeepSegs < 8 {
+				minKeepSegs = 8
+			}
+			if canSpill := len(e.vramSegs) - minKeepSegs; wantSegs > canSpill {
+				wantSegs = canSpill
+			}
+			sysKeepBytes := e.elasticSysRAMKeepMiB << 20
+			ramAvail := ReadMemAvailableBytes()
+			ramSafety := sysKeepBytes + (1 << 30)
+			if ramAvail <= ramSafety {
+				wantSegs = 0
+			} else if maxByRAM := int((ramAvail - ramSafety) / SegmentBytes); wantSegs > maxByRAM {
+				wantSegs = maxByRAM
+			}
+			spilled := 0
+			if wantSegs > 0 {
+				e.prepareElasticOpLocked()
+				for i := 0; i < wantSegs; i++ {
+					_, sd, errSp := e.shrinkTailVRAMSegmentLocked(e.elasticSysRAMKeepMiB)
+					if errSp != nil {
+						break
+					}
+					spilled++
+					if sd > 0 {
+						break
+					}
+				}
+				if spilled > 0 {
+					e.refreshTierMetricsLocked()
+					e.syncAllExpertTable()
+				}
+			}
+			e.elasticMu.Unlock()
+		}
+	}
+
+	e.elasticMu.Lock()
+	err := ws.EnsureQSAScoreBuffers(needBlocks)
+	e.elasticMu.Unlock()
+	return err
+}
+
 func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssdDropped int, err error) {
 	tailIdx := len(e.vramSegs) - 1
 	if tailIdx < 0 {
@@ -545,13 +671,18 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 	sort.Slice(items, func(i, j int) bool { return items[i].vOff < items[j].vOff })
 
 	// Decide whether we can D2H spill into an unpinned 4 KiB RAM segment while honoring sysRAMKeepMiB.
-	// Temperature hierarchy (Spec 7.3): VRAM > Spill RAM > Regular RAM > SSD.
+	// Temperature hierarchy (Spec 7.3): VRAM > Spill RAM > Regular RAM > Checkpoints > SSD.
 	canSpill := false
 	needBytes := (liveBytes + 4095) &^ 4095
 	if len(items) > 0 && needBytes > 0 {
 		sysKeepBytes := sysRAMKeepMiB * (1 << 20)
-		// If SysRAM would drop below keep, demote coldest regular RAM segments to SSD first!
+		// If SysRAM would drop below keep, evict oldest Prefix Checkpoints first, then coldest regular RAM segments!
 		if sysKeepBytes > 0 {
+			for ReadMemAvailableBytes() < sysKeepBytes+needBytes {
+				if e.dropOldestCheckpoint(e.activeSession) == 0 {
+					break
+				}
+			}
 			for ReadMemAvailableBytes() < sysKeepBytes+needBytes {
 				if freed, _ := e.shrinkColdestRegularRAMLocked(); freed == 0 {
 					break

@@ -90,7 +90,7 @@ type MTPDrafter struct {
 	vCache   *vk.Buffer
 	kScale   *vk.Buffer
 	vScale   *vk.Buffer
-	idxKRaw  [][]float32
+	idxKRaw  idxRawTail
 	idxPool  []float32 // flat [nBlocks * IdxKeyDim] contiguous for 12-core AVX2 block scoring!
 	idxDead  []float32
 	scIdxQK  *vk.Buffer // [MaxBatchT * 640] F32 HOST_CACHED (512 Q + 128 K fused indexer projection!)
@@ -752,7 +752,7 @@ func (m *MTPDrafter) Reset() {
 		return
 	}
 	m.kvPos = 0
-	m.idxKRaw = m.idxKRaw[:0]
+	m.idxKRaw.Reset()
 	m.idxPool = m.idxPool[:0]
 	m.pendToks = m.pendToks[:0]
 	m.pendR = m.pendR[:0]
@@ -761,6 +761,12 @@ func (m *MTPDrafter) Reset() {
 
 // Rollback truncates MTP's KV & Block Indexer state back to main-model position pos (MTP holds 0..pos-2).
 func (m *MTPDrafter) Rollback(pos int) {
+	m.RollbackWithTail(pos, nil)
+}
+
+// RollbackWithTail truncates MTP's KV & Block Indexer state back to main-model position pos,
+// restoring the 0..3 unpooled raw K tail rows if provided from a PrefixCheckpoint.
+func (m *MTPDrafter) RollbackWithTail(pos int, tail [][]float32) {
 	if m == nil {
 		return
 	}
@@ -771,10 +777,21 @@ func (m *MTPDrafter) Rollback(pos int) {
 	if m.kvPos > mtpLen {
 		m.kvPos = mtpLen
 	}
-	if len(m.idxKRaw) > mtpLen {
-		m.idxKRaw = m.idxKRaw[:mtpLen]
-	}
 	poolLen := mtpLen / m.eng.Cfg.CompressRatio
+	remStart := poolLen * m.eng.Cfg.CompressRatio
+	if len(tail) > 0 {
+		m.idxKRaw.ResetAt(remStart)
+		for _, row := range tail {
+			if row != nil {
+				m.idxKRaw.Append(append([]float32(nil), row...))
+			} else {
+				m.idxKRaw.Append(nil)
+			}
+		}
+	} else {
+		m.idxKRaw.Truncate(mtpLen)
+		m.idxKRaw.PrunePooled(mtpLen, m.eng.Cfg.CompressRatio, false)
+	}
 	poolFloats := poolLen * m.eng.Cfg.IdxKeyDim
 	if len(m.idxPool) > poolFloats {
 		m.idxPool = m.idxPool[:poolFloats]
@@ -794,14 +811,7 @@ func (m *MTPDrafter) recordIdxK(startPos, bt int) {
 		pos := startPos + t
 		rawK := make([]float32, kd)
 		copy(rawK, m.hIdxQK[t*stride+qDim:t*stride+stride])
-		if pos < len(m.idxKRaw) {
-			m.idxKRaw[pos] = rawK
-		} else {
-			for len(m.idxKRaw) < pos {
-				m.idxKRaw = append(m.idxKRaw, make([]float32, kd))
-			}
-			m.idxKRaw = append(m.idxKRaw, rawK)
-		}
+		m.idxKRaw.Set(pos, rawK)
 		if pos == 0 {
 			rmsNormCPU(m.idxDead, rawK, m.idxKNorm, cfg.RMSNormEps)
 			if m.eng.ropeMScale != 1.0 {
@@ -814,11 +824,19 @@ func (m *MTPDrafter) recordIdxK(startPos, bt int) {
 		if nKV%cfg.CompressRatio == 0 {
 			b := nKV/cfg.CompressRatio - 1
 			var meanK [128]float32
+			ok := true
 			for j := 0; j < cfg.CompressRatio; j++ {
-				src := m.idxKRaw[b*cfg.CompressRatio+j]
+				src := m.idxKRaw.Get(b*cfg.CompressRatio + j)
+				if len(src) < kd {
+					ok = false
+					break
+				}
 				for d := 0; d < kd; d++ {
 					meanK[d] += src[d]
 				}
+			}
+			if !ok {
+				continue
 			}
 			invR := float32(1.0 / float64(cfg.CompressRatio))
 			for d := 0; d < kd; d++ {
@@ -843,6 +861,7 @@ func (m *MTPDrafter) recordIdxK(startPos, bt int) {
 			applyPartialRoPEYaRNCPU(dst, b*cfg.CompressRatio, cfg.RoPEDim, m.eng.ropeInvFreq[:], m.eng.ropeMScale)
 		}
 	}
+	m.idxKRaw.PrunePooled(startPos+bt, cfg.CompressRatio, false)
 }
 
 // recordIdxKFlat ingests count contiguous [count, IdxKeyDim] raw indexer keys starting at startPos
@@ -854,62 +873,64 @@ func (m *MTPDrafter) recordIdxKFlat(startPos int, idxKFlat []float32, count int)
 	cfg := &m.eng.Cfg
 	kd := cfg.IdxKeyDim
 	endPos := startPos + count
-	if len(m.idxKRaw) < endPos {
-		grown := make([][]float32, endPos)
-		copy(grown, m.idxKRaw)
-		m.idxKRaw = grown
-	}
-	// Pre-allocate backing slab for all count rawK slices in 1 alloc instead of count allocs.
 	slab := make([]float32, count*kd)
 	copy(slab, idxKFlat[:count*kd])
 	for t := 0; t < count; t++ {
-		m.idxKRaw[startPos+t] = slab[t*kd : (t+1)*kd]
+		m.idxKRaw.Set(startPos+t, slab[t*kd:(t+1)*kd])
+	}
+	if startPos == 0 && count > 0 {
+		rmsNormCPU(m.idxDead, slab[:kd], m.idxKNorm, cfg.RMSNormEps)
+		if m.eng.ropeMScale != 1.0 {
+			for d := 0; d < cfg.RoPEDim; d++ {
+				m.idxDead[d] *= m.eng.ropeMScale
+			}
+		}
 	}
 
 	firstBlock := startPos / cfg.CompressRatio
 	lastBlock := endPos/cfg.CompressRatio - 1
-	if lastBlock < firstBlock {
-		return
-	}
-	needLen := (lastBlock + 1) * kd
-	if cap(m.idxPool) < needLen {
-		newCap := cap(m.idxPool) * 2
-		if newCap < needLen {
-			newCap = needLen
+	if lastBlock >= firstBlock {
+		needLen := (lastBlock + 1) * kd
+		if cap(m.idxPool) < needLen {
+			newCap := cap(m.idxPool) * 2
+			if newCap < needLen {
+				newCap = needLen
+			}
+			grown := make([]float32, needLen, newCap)
+			copy(grown, m.idxPool)
+			m.idxPool = grown
+		} else if len(m.idxPool) < needLen {
+			oldLen := len(m.idxPool)
+			m.idxPool = m.idxPool[:needLen]
+			clear(m.idxPool[oldLen:needLen])
 		}
-		grown := make([]float32, needLen, newCap)
-		copy(grown, m.idxPool)
-		m.idxPool = grown
-	} else if len(m.idxPool) < needLen {
-		oldLen := len(m.idxPool)
-		m.idxPool = m.idxPool[:needLen]
-		clear(m.idxPool[oldLen:needLen])
-	}
-	invR := float32(1.0 / float64(cfg.CompressRatio))
-	var meanK [128]float32
-	for b := firstBlock; b <= lastBlock; b++ {
-		clear(meanK[:kd])
-		ok := true
-		for j := 0; j < cfg.CompressRatio; j++ {
-			src := m.idxKRaw[b*cfg.CompressRatio+j]
-			if len(src) < kd {
-				ok = false
-				break
+		invR := float32(1.0 / float64(cfg.CompressRatio))
+		var meanK [128]float32
+		for b := firstBlock; b <= lastBlock; b++ {
+			clear(meanK[:kd])
+			ok := true
+			for j := 0; j < cfg.CompressRatio; j++ {
+				src := m.idxKRaw.Get(b*cfg.CompressRatio + j)
+				if len(src) < kd {
+					ok = false
+					break
+				}
+				for d := 0; d < kd; d++ {
+					meanK[d] += src[d]
+				}
+			}
+			if !ok {
+				continue
 			}
 			for d := 0; d < kd; d++ {
-				meanK[d] += src[d]
+				meanK[d] *= invR
 			}
+			dst := m.idxPool[b*kd : (b+1)*kd]
+			rmsNormCPU(dst, meanK[:kd], m.idxKNorm, cfg.RMSNormEps)
+			applyPartialRoPEYaRNCPU(dst, b*cfg.CompressRatio, cfg.RoPEDim, m.eng.ropeInvFreq[:], m.eng.ropeMScale)
 		}
-		if !ok {
-			continue
-		}
-		for d := 0; d < kd; d++ {
-			meanK[d] *= invR
-		}
-		dst := m.idxPool[b*kd : (b+1)*kd]
-		rmsNormCPU(dst, meanK[:kd], m.idxKNorm, cfg.RMSNormEps)
-		applyPartialRoPEYaRNCPU(dst, b*cfg.CompressRatio, cfg.RoPEDim, m.eng.ropeInvFreq[:], m.eng.ropeMScale)
 	}
+	m.idxKRaw.PrunePooled(endPos, cfg.CompressRatio, true)
 }
 
 // EnqueueKV lazily queues committed (tokens, R_48) pairs for MTP KV cache population.

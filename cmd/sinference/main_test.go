@@ -10,28 +10,32 @@ import (
 	"github.com/sasasin/sinference/internal/engine"
 )
 
-func TestValidateElasticFlagsMutualExclusion(t *testing.T) {
-	// Valid: purely static flags
-	if err := validateElasticFlags(map[string]bool{"vram-keep-mib": true, "max-vram-segs": true}, 0, 0, 30); err != nil {
-		t.Fatalf("static-only flags rejected: %v", err)
+func TestValidateMemoryFlags(t *testing.T) {
+	// Valid defaults & manual overrides
+	if err := validateMemoryFlags(30, 0, 32768, 262144, "int8"); err != nil {
+		t.Fatalf("valid defaults rejected: %v", err)
 	}
-	// Valid: purely elastic flags
-	if err := validateElasticFlags(map[string]bool{"elastic-vram-keep-mib": true, "elastic-sysram-keep-mib": true}, 1280, 4096, 30); err != nil {
-		t.Fatalf("elastic-only flags rejected: %v", err)
+	if err := validateMemoryFlags(0, 20, 16384, 1048576, "k8v4"); err != nil {
+		t.Fatalf("valid manual overrides rejected: %v", err)
 	}
-	// Invalid: elastic + --vram-keep-mib
-	err := validateElasticFlags(map[string]bool{"elastic-vram-keep-mib": true, "vram-keep-mib": true}, 1280, 0, 30)
-	if err == nil || !strings.Contains(err.Error(), "--vram-keep-mib") {
-		t.Fatalf("expected mutual exclusion error for --vram-keep-mib, got %v", err)
+	if err := validateMemoryFlags(15, 0, 32768, 262144, "q4_0"); err != nil {
+		t.Fatalf("valid q4_0 rejected: %v", err)
 	}
-	// Invalid: elastic + --max-vram-segs
-	err = validateElasticFlags(map[string]bool{"elastic-sysram-keep-mib": true, "max-vram-segs": true}, 0, 4096, 30)
-	if err == nil || !strings.Contains(err.Error(), "--max-vram-segs") {
-		t.Fatalf("expected mutual exclusion error for --max-vram-segs, got %v", err)
-	}
-	// Invalid: negative pressure unload seconds
-	if err := validateElasticFlags(map[string]bool{}, 0, 0, -1); err == nil {
+	// Invalid values
+	if err := validateMemoryFlags(-1, 0, 32768, 262144, "int8"); err == nil {
 		t.Fatalf("expected error for negative pressure-unload-s")
+	}
+	if err := validateMemoryFlags(30, -1, 32768, 262144, "int8"); err == nil {
+		t.Fatalf("expected error for negative max-vram-segs")
+	}
+	if err := validateMemoryFlags(30, 0, 0, 262144, "int8"); err == nil {
+		t.Fatalf("expected error for kv-resident <= 0")
+	}
+	if err := validateMemoryFlags(30, 0, 32768, 512, "int8"); err == nil {
+		t.Fatalf("expected error for max-ctx < 2048")
+	}
+	if err := validateMemoryFlags(30, 0, 32768, 262144, "fp8"); err == nil {
+		t.Fatalf("expected error for invalid kv-quant")
 	}
 }
 
@@ -111,7 +115,8 @@ func TestSubcommandDispatch(t *testing.T) {
 		{"no args", nil, 2, "Usage: sinference <command>"},
 		{"top help flag", []string{"-h"}, 0, "serve"},
 		{"help cmd", []string{"help"}, 0, "mtpconvert"},
-		{"help serve", []string{"help", "serve"}, 0, "Usage: sinference serve"},
+		{"help serve", []string{"help", "serve"}, 0, "Memory budget flags"},
+		{"serve removed vram-keep-mib", []string{"serve", "-vram-keep-mib", "2048"}, 2, "flag provided but not defined: -vram-keep-mib"},
 		{"help mtpconvert", []string{"help", "mtpconvert"}, 0, "Usage: sinference mtpconvert"},
 		{"help oracle", []string{"help", "oracle"}, 0, "Usage: sinference oracle"},
 		{"help vkprobe", []string{"help", "vkprobe"}, 0, "Usage: sinference vkprobe"},

@@ -241,6 +241,29 @@ func (ks *kvLayerStore) Close(vkCtx *vk.Context) {
 	ks.freeSysBufs(vkCtx)
 }
 
+// EstimateSysGrowBytes returns the peak transient SysRAM bytes required if EnsureSysPages(needPages)
+// needs to allocate a larger GTT backing buffer (0 if already large enough).
+func (ks *kvLayerStore) EstimateSysGrowBytes(needPages int) uint64 {
+	if needPages <= ks.sysCapPages && ks.sysKBuf != nil {
+		return 0
+	}
+	capP := ks.resPages
+	if capP < 4096 {
+		capP = 4096
+	}
+	if ks.sysCapPages > capP {
+		capP = ks.sysCapPages
+	}
+	for capP < needPages {
+		capP *= 2
+	}
+	if capP > ks.maxPages {
+		capP = ks.maxPages
+	}
+	lay := ks.layout
+	return uint64(capP) * (lay.kBytes + lay.vBytes + lay.kScBytes + lay.vScBytes)
+}
+
 // EnsureSysPages ensures the GPU-addressable SysRAM GTT backing store holds at least needPages logical pages.
 func (ks *kvLayerStore) EnsureSysPages(vkCtx *vk.Context, needPages int) error {
 	if needPages <= ks.sysCapPages && ks.sysKBuf != nil {
@@ -812,6 +835,9 @@ func (e *Engine) ensureKVWritePages(st *SessionState, l int, basePos, T int) (pS
 	ks := st.kvLayers[l]
 	pStart = basePos / 4
 	pEnd = (basePos + T - 1) / 4
+	if growBytes := ks.EstimateSysGrowBytes(pEnd + 1); growBytes > 0 {
+		e.ensureSysRAMBudget(st, growBytes, true)
+	}
 	if err := ks.EnsureSysPages(e.vkCtx, pEnd+1); err != nil {
 		return 0, 0, err
 	}

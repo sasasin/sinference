@@ -1466,7 +1466,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			totalB := (basePos + T) / cfg.CompressRatio
 			newB := totalB - firstB
 			if gpuIdxAligned && totalB > 0 {
-				if err := ws.EnsureQSAScoreBuffers(totalB); err != nil {
+				if err := e.ensureQSAScoreBuffersWithBudget(st, ws, totalB); err != nil {
 					return nil, err
 				}
 				// Stage prior prefix pooled K blocks in ONE contiguous SIMD copy into HOST_CACHED staging!
@@ -1723,23 +1723,13 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						st.idxPooled[layerIdx] = append(st.idxPooled[layerIdx], ws.HQSAPooledK[fB*kd:tB*kd]...)
 					}
 					newRawLen := bPos + tokLen
-					if cap(st.idxKRaw[layerIdx]) < newRawLen {
-						newCap := cap(st.idxKRaw[layerIdx]) * 2
-						if newCap < newRawLen {
-							newCap = newRawLen
-						}
-						grown := make([][]float32, newRawLen, newCap)
-						copy(grown, st.idxKRaw[layerIdx])
-						st.idxKRaw[layerIdx] = grown
-					} else {
-						st.idxKRaw[layerIdx] = st.idxKRaw[layerIdx][:newRawLen]
-					}
 					remStart := tB * cfg.CompressRatio
+					st.idxKRaw[layerIdx].ResetAt(remStart)
 					for pos := remStart; pos < newRawLen; pos++ {
 						t := pos - bPos
 						row := make([]float32, kd)
 						copy(row, ws.HHostIdxK[t*kd:(t+1)*kd])
-						st.idxKRaw[layerIdx][pos] = row
+						st.idxKRaw[layerIdx].Append(row)
 					}
 					if e.GPUProf != nil {
 						e.GPUProf.RecordCPU("Prefill/QSA", "IndexerSyncCPU", float64(time.Since(tIdxSync).Microseconds()))
@@ -1794,7 +1784,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						t0 = time.Now()
 					}
 					nBlocks := len(st.idxPooled[l]) / cfg.IdxKeyDim
-					if err := ws.EnsureQSAScoreBuffers(nBlocks); err != nil {
+					if err := e.ensureQSAScoreBuffersWithBudget(st, ws, nBlocks); err != nil {
 						return nil, err
 					}
 					if nBlocks > 0 {
@@ -2294,16 +2284,11 @@ func (e *Engine) recordPrefillFFNPrepShExp(cb *vk.CommandBuffer, ps *prefillStat
 func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws *prefill.Workspace, basePos, T int, normIdxQ bool) {
 	cfg := &e.Cfg
 	kd := cfg.IdxKeyDim
-	// Flat-allocate raw K slab for this chunk (1 alloc instead of T=18,432 tiny heap allocs -> 0 GC pressure!)
+	// Flat-allocate raw K slab for this chunk (reclaimed immediately by PrunePooled detach below!)
 	rawSlab := make([]float32, T*kd)
 	copy(rawSlab, ws.HHostIdxK[:T*kd])
-	if cap(st.idxKRaw[l]) < len(st.idxKRaw[l])+T {
-		grown := make([][]float32, len(st.idxKRaw[l]), len(st.idxKRaw[l])+T)
-		copy(grown, st.idxKRaw[l])
-		st.idxKRaw[l] = grown
-	}
 	for t := 0; t < T; t++ {
-		st.idxKRaw[l] = append(st.idxKRaw[l], rawSlab[t*kd:(t+1)*kd])
+		st.idxKRaw[l].Append(rawSlab[t*kd : (t+1)*kd])
 	}
 	if basePos == 0 && T > 0 {
 		rmsNormCPU(st.idxDead[l], rawSlab[:kd], gl.idxKNorm, cfg.RMSNormEps)
@@ -2353,7 +2338,7 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 						meanK[d] = 0
 					}
 					for j := 0; j < cfg.CompressRatio; j++ {
-						src := st.idxKRaw[l][b*cfg.CompressRatio+j]
+						src := st.idxKRaw[l].Get(b*cfg.CompressRatio + j)
 						for d := 0; d < kd; d++ {
 							meanK[d] += src[d]
 						}
@@ -2369,6 +2354,7 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 		}
 		bwg.Wait()
 	}
+	st.idxKRaw[l].PrunePooled(basePos+T, cfg.CompressRatio, true)
 
 	if !normIdxQ {
 		return
