@@ -51,26 +51,26 @@ type Options struct {
 	CVecLayerLast        int                 // last steered layer inclusive (default 44 when First==0 && Last==0)
 	CVecDir              string              // "per-layer" (default) or "single:L"
 	CVecMode             string              // "project" (default: h -= s*(h.v)*v) or "add" (h += s*v)
-	MTPPath            string          // optional mtp-q2_0.gguf for speculative decoding
-	DraftVocabPath     string          // optional draft_vocab_ja_en_code.bin (58,625 vocab IDs)
-	KeepVRAMMiB         uint64          // VRAM headroom reserved for desktop/OS (default 2048 MiB)
-	ElasticSysRAMKeepMiB uint64         // optional initial SysRAM headroom for Phase 2 RAM load (0 = load all complement RAM)
-	ElasticVRAMFloorMiB uint64          // optional minimum VRAM expert floor in MiB (0 = default 1024 MiB = 2 segs)
-	MaxVRAMSegments     int             // if > 0, caps Tier 1 VRAM 512 MiB expert segments (useful for fixed-slot Gate A/B testing)
-	CopyRAMExperts     bool            // if true, copies complement experts into 512 MiB off-heap mmap segments; if false, uses Shard 2 mmap zero-copy
-	KVResidentCells    int             // VRAM resident KV cells per QSA layer (default 32768)
-	MaxContextLength   int             // max context length (0 = native 262144; 1048576 enables 1M YaRN factor=4)
-	KVQuant              string          // KV quantization mode: ""/"int8" (default), "k8v4", "q4_0"
-	DeterministicPrefill bool            // OPTIN=0: strict deterministic FP32/FP16 Prefill (default false = OPTIN=1 fast)
-	CheckpointInterval   int             // off-heap prefix checkpoint interval in tokens (0 = default 16384; <0 = disable)
-	CPUWorkers           int             // physical-core AVX2 workers (0 = auto 11 on 3900XT)
-	AuxCPUs              string          // auxiliary CPU set for background threads ("auto", "off", or list like "12-23")
-	MTPSpec              int             // optional MTP draft depth override (0 = default 3)
-	MTPCum               float64         // optional MTP cumulative probability cutoff override (0 = default 0.2)
-	VisionGate         <-chan struct{} // optional gate waited on right before sizing Tier 1 VRAM expert segments
-	Adapt                AdaptConfig     // dynamic VRAM expert cache with ADAPT_LAG=2 (default enabled unless AdaptSwaps==0)
-	DisableSpeculative   bool            // if true, forces T=1 non-speculative decode (useful for Gate A A/B verification)
-	CapturePipelineStats bool            // if true (or SINFERENCE_PIPE_STATS=1), captures RADV compiler stats for all pipelines
+	MTPPath              string              // optional mtp-q2_0.gguf for speculative decoding
+	DraftVocabPath       string              // optional draft_vocab_ja_en_code.bin (58,625 vocab IDs)
+	KeepVRAMMiB          uint64              // VRAM headroom reserved for desktop/OS (default 2048 MiB)
+	ElasticSysRAMKeepMiB uint64              // optional initial SysRAM headroom for Phase 2 RAM load (0 = load all complement RAM)
+	ElasticVRAMFloorMiB  uint64              // optional minimum VRAM expert floor in MiB (0 = default 1024 MiB = 2 segs)
+	MaxVRAMSegments      int                 // if > 0, caps Tier 1 VRAM 512 MiB expert segments (useful for fixed-slot Gate A/B testing)
+	CopyRAMExperts       bool                // if true, copies complement experts into 512 MiB off-heap mmap segments; if false, uses Shard 2 mmap zero-copy
+	KVResidentCells      int                 // VRAM resident KV cells per QSA layer (default 32768)
+	MaxContextLength     int                 // max context length (0 = native 262144; 1048576 enables 1M YaRN factor=4)
+	KVQuant              string              // KV quantization mode: ""/"int8" (default), "k8v4", "q4_0"
+	DeterministicPrefill bool                // OPTIN=0: strict deterministic FP32/FP16 Prefill (default false = OPTIN=1 fast)
+	CheckpointInterval   int                 // off-heap prefix checkpoint interval in tokens (0 = default 16384; <0 = disable)
+	CPUWorkers           int                 // physical-core AVX2 workers (0 = auto 11 on 3900XT)
+	AuxCPUs              string              // auxiliary CPU set for background threads ("auto", "off", or list like "12-23")
+	MTPSpec              int                 // optional MTP draft depth override (0 = default 3)
+	MTPCum               float64             // optional MTP cumulative probability cutoff override (0 = default 0.2)
+	VisionGate           <-chan struct{}     // optional gate waited on right before sizing Tier 1 VRAM expert segments
+	Adapt                AdaptConfig         // dynamic VRAM expert cache with ADAPT_LAG=2 (default enabled unless AdaptSwaps==0)
+	DisableSpeculative   bool                // if true, forces T=1 non-speculative decode (useful for Gate A A/B verification)
+	CapturePipelineStats bool                // if true (or SINFERENCE_PIPE_STATS=1), captures RADV compiler stats for all pipelines
 }
 
 type gpuTensor struct {
@@ -118,12 +118,12 @@ type gpuLayer struct {
 	ssmNorm   uint64
 
 	// QSA
-	attnQ      gpuTensor
-	attnK      gpuTensor
-	attnV      gpuTensor
-	attnOutput gpuTensor
-	attnQNorm  uint64
-	attnKNorm  uint64
+	attnQ       gpuTensor
+	attnK       gpuTensor
+	attnV       gpuTensor
+	attnOutput  gpuTensor
+	attnQNorm   uint64
+	attnKNorm   uint64
 	idxQProj    gpuTensor
 	idxKProj    gpuTensor
 	idxQNorm    []float32
@@ -142,27 +142,27 @@ type gpuLayer struct {
 
 // Metrics tracks runtime counters for /metrics and benchmarks.
 type Metrics struct {
-	TotalPromptTokens   atomic.Int64
-	TotalGenTokens      atomic.Int64
-	ExpertVRAMHits      atomic.Int64
-	ExpertRAMMisses     atomic.Int64
-	VRAMExpertCount     int
-	RAMExpertCount      int
-	VRAMExpertSegs      int
-	RAMExpertSegs       int
-	LoadDurationSec     float64
-	VisionGateWaitSec   float64
-	Phase2RAMReady      atomic.Bool
-	LastPrefillTokPerS  float64
-	LastDecodeTokPerS   float64
-	LastPrefillMS       float64
-	LastDecodeMS        float64
-	ActiveRequests      atomic.Int64
-	TotalRequests       atomic.Int64
+	TotalPromptTokens  atomic.Int64
+	TotalGenTokens     atomic.Int64
+	ExpertVRAMHits     atomic.Int64
+	ExpertRAMMisses    atomic.Int64
+	VRAMExpertCount    int
+	RAMExpertCount     int
+	VRAMExpertSegs     int
+	RAMExpertSegs      int
+	LoadDurationSec    float64
+	VisionGateWaitSec  float64
+	Phase2RAMReady     atomic.Bool
+	LastPrefillTokPerS float64
+	LastDecodeTokPerS  float64
+	LastPrefillMS      float64
+	LastDecodeMS       float64
+	ActiveRequests     atomic.Int64
+	TotalRequests      atomic.Int64
 	// Metrics for Phase 4 speculative decoding & adaptive cache
-	SpecWindows         atomic.Int64
-	SpecDraftTokens     atomic.Int64
-	SpecAcceptedTokens  atomic.Int64
+	SpecWindows          atomic.Int64
+	SpecDraftTokens      atomic.Int64
+	SpecAcceptedTokens   atomic.Int64
 	SuffixHits           atomic.Int64
 	AdaptSwaps           atomic.Int64
 	PrefillTailCoalesced atomic.Int64
@@ -262,30 +262,30 @@ type Engine struct {
 	pipeArgmaxTop1S2     *vk.ComputePipeline
 	pipeQ8Coop           *vk.ComputePipeline
 	pipeQ6Coop           *vk.ComputePipeline
-	pipeHCNorm       *vk.ComputePipeline
-	pipeHCNormBatch  *vk.ComputePipeline
-	pipeSiLUDiv4     *vk.ComputePipeline
-	pipeHCMixUp      *vk.ComputePipeline
-	pipeHCMixUpBatch *vk.ComputePipeline
-	pipeSwiGLU       *vk.ComputePipeline
-	pipeVecAdd       *vk.ComputePipeline
-	pipeGDNConv      *vk.ComputePipeline
-	pipeGDNConvBatch *vk.ComputePipeline
-	pipeGDNConvCom   *vk.ComputePipeline
-	pipeGDNL2        *vk.ComputePipeline
-	pipeGDNL2Batch   *vk.ComputePipeline
-	pipeGDNRec       *vk.ComputePipeline
-	pipeGDNRecBatch  *vk.ComputePipeline
-	pipeGDNStateCom  *vk.ComputePipeline
-	pipeQSANorm      *vk.ComputePipeline
-	pipeQSANormBatch *vk.ComputePipeline
-	pipeQSAAttn      *vk.ComputePipeline
-	pipeQSAAttnBatch *vk.ComputePipeline
-	pipeZeroBuf      *vk.ComputePipeline
-	pipeCopyVec4     *vk.ComputePipeline
-	pipeMTPFuseR      *vk.ComputePipeline
-	pipeMTPEmbNorm    *vk.ComputePipeline
-	pipeMatVecQ4SoAT1 *vk.ComputePipeline
+	pipeHCNorm           *vk.ComputePipeline
+	pipeHCNormBatch      *vk.ComputePipeline
+	pipeSiLUDiv4         *vk.ComputePipeline
+	pipeHCMixUp          *vk.ComputePipeline
+	pipeHCMixUpBatch     *vk.ComputePipeline
+	pipeSwiGLU           *vk.ComputePipeline
+	pipeVecAdd           *vk.ComputePipeline
+	pipeGDNConv          *vk.ComputePipeline
+	pipeGDNConvBatch     *vk.ComputePipeline
+	pipeGDNConvCom       *vk.ComputePipeline
+	pipeGDNL2            *vk.ComputePipeline
+	pipeGDNL2Batch       *vk.ComputePipeline
+	pipeGDNRec           *vk.ComputePipeline
+	pipeGDNRecBatch      *vk.ComputePipeline
+	pipeGDNStateCom      *vk.ComputePipeline
+	pipeQSANorm          *vk.ComputePipeline
+	pipeQSANormBatch     *vk.ComputePipeline
+	pipeQSAAttn          *vk.ComputePipeline
+	pipeQSAAttnBatch     *vk.ComputePipeline
+	pipeZeroBuf          *vk.ComputePipeline
+	pipeCopyVec4         *vk.ComputePipeline
+	pipeMTPFuseR         *vk.ComputePipeline
+	pipeMTPEmbNorm       *vk.ComputePipeline
+	pipeMatVecQ4SoAT1    *vk.ComputePipeline
 
 	// Phase 14: SysRAM KV Streaming + Queue 2 Async Prefetch + 1M YaRN + Hadamard Quant KV (INT8/K8V4/Q4_0)
 	pipeKVScatter    *vk.ComputePipeline
@@ -321,7 +321,7 @@ type Engine struct {
 	cpStageBuf       *vk.Buffer // reusable HOST_CACHED staging buffer for off-heap 16K prefix checkpoints (~112 MiB, lazy)
 	hCPStage         []byte
 	checkpointIntv   int
-	optInFast        bool // true = OPTIN=1 (fast INT8/Q16 Prefill); false = OPTIN=0 (deterministic FP32/FP16 Prefill)
+	optInFast        bool  // true = OPTIN=1 (fast INT8/Q16 Prefill); false = OPTIN=0 (deterministic FP32/FP16 Prefill)
 	qsaLayerIdx      []int // layer -> 0..11 index for QSA layers (-1 for GDN)
 
 	// Phase 4 adaptive VRAM cache + speculative drafter + Phase 5 CoopMatrix Prefill + Phase 7 Resident Megakernel
@@ -373,14 +373,14 @@ type Engine struct {
 	phase2WG     sync.WaitGroup
 
 	// LUT BDAs in VRAM
-	lutXXSBDA          uint64
-	lutSBDA            uint64
-	lutSignsBDA        uint64
-	lutIQ4BDA          uint64
-	lutSF16BDA         uint64
-	lutXXSF16BDA       uint64
-	lutSignMaskF16BDA  uint64
-	lutXXSSignF16BDA   uint64
+	lutXXSBDA         uint64
+	lutSBDA           uint64
+	lutSignsBDA       uint64
+	lutIQ4BDA         uint64
+	lutSF16BDA        uint64
+	lutXXSF16BDA      uint64
+	lutSignMaskF16BDA uint64
+	lutXXSSignF16BDA  uint64
 
 	// Non-layer weights
 	tokenEmbdInfo *gguf.TensorInfo
@@ -399,81 +399,81 @@ type Engine struct {
 	espScales  []float32 // [48]
 
 	// Reusable ReBAR scratch buffers (HOST_VISIBLE | DEVICE_LOCAL | HOST_COHERENT)
-	scR        *vk.Buffer
-	scRHost    *vk.Buffer
-	scXN       *vk.Buffer
-	scLo       *vk.Buffer
-	scUp       *vk.Buffer
-	scX        *vk.Buffer
-	scXHost    *vk.Buffer
-	scPrevOut  *vk.Buffer
-	scPrevInj  *vk.Buffer
-	scCPUMiss  *vk.Buffer
-	scQKVIn    *vk.Buffer
-	scQKVOut   *vk.Buffer
-	scZ        *vk.Buffer
-	scAlpha    *vk.Buffer
-	scBeta     *vk.Buffer
-	scGDNOut   *vk.Buffer
-	scQFull    *vk.Buffer
-	scKCur     *vk.Buffer
-	scVCur     *vk.Buffer
-	scQSAOut   *vk.Buffer
-	scIdxQ     *vk.Buffer
-	scIdxKRaw  *vk.Buffer
+	scR           *vk.Buffer
+	scRHost       *vk.Buffer
+	scXN          *vk.Buffer
+	scLo          *vk.Buffer
+	scUp          *vk.Buffer
+	scX           *vk.Buffer
+	scXHost       *vk.Buffer
+	scPrevOut     *vk.Buffer
+	scPrevInj     *vk.Buffer
+	scCPUMiss     *vk.Buffer
+	scQKVIn       *vk.Buffer
+	scQKVOut      *vk.Buffer
+	scZ           *vk.Buffer
+	scAlpha       *vk.Buffer
+	scBeta        *vk.Buffer
+	scGDNOut      *vk.Buffer
+	scQFull       *vk.Buffer
+	scKCur        *vk.Buffer
+	scVCur        *vk.Buffer
+	scQSAOut      *vk.Buffer
+	scIdxQ        *vk.Buffer
+	scIdxKRaw     *vk.Buffer
 	scSel         *vk.Buffer
 	scSelIdent    *vk.Buffer // Read-only [MaxBatchT * QSASelStride] identity 0..QSASelStride-1 for zero-rewrite shortCtx QSA!
 	scLiveBasePos *vk.Buffer // 64 B ReBAR live BasePos for pre-recorded Super47 QSA CBs!
 	scRouter      *vk.Buffer
-	scExpGate  *vk.Buffer
-	scExpUp    *vk.Buffer
-	scExpHid   *vk.Buffer
-	scShGate   *vk.Buffer
-	scShUp     *vk.Buffer
-	scShHid    *vk.Buffer
-	scPLEEmb   *vk.Buffer
-	scPLEKey   *vk.Buffer
-	scPLEVal   *vk.Buffer
-	scLogits     *vk.Buffer
-	scLogitsDev  *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT, VocabSize] F32 for zero-PCIe greedy GPU argmax!
-	scArgmaxPart *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
-	scTop1Out    *vk.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
-	scESPFlag    *vk.Buffer
-	scWidths   *vk.Buffer
-	scPos3D    *vk.Buffer
-	scHitPlan    *vk.Buffer
-	scHitRange   *vk.Buffer
-	scUniqPlan   *vk.Buffer
-	scHitReduce  *vk.Buffer
-	scExpDownTmp *vk.Buffer
-	scShGateDot  *vk.Buffer
-	scGDNWork    *vk.Buffer
-	scGDNLog   [36]*vk.Buffer
-	scGDNQKV   [36]*vk.Buffer
-	scratchAll []*vk.Buffer
+	scExpGate     *vk.Buffer
+	scExpUp       *vk.Buffer
+	scExpHid      *vk.Buffer
+	scShGate      *vk.Buffer
+	scShUp        *vk.Buffer
+	scShHid       *vk.Buffer
+	scPLEEmb      *vk.Buffer
+	scPLEKey      *vk.Buffer
+	scPLEVal      *vk.Buffer
+	scLogits      *vk.Buffer
+	scLogitsDev   *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT, VocabSize] F32 for zero-PCIe greedy GPU argmax!
+	scArgmaxPart  *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
+	scTop1Out     *vk.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
+	scESPFlag     *vk.Buffer
+	scWidths      *vk.Buffer
+	scPos3D       *vk.Buffer
+	scHitPlan     *vk.Buffer
+	scHitRange    *vk.Buffer
+	scUniqPlan    *vk.Buffer
+	scHitReduce   *vk.Buffer
+	scExpDownTmp  *vk.Buffer
+	scShGateDot   *vk.Buffer
+	scGDNWork     *vk.Buffer
+	scGDNLog      [36]*vk.Buffer
+	scGDNQKV      [36]*vk.Buffer
+	scratchAll    []*vk.Buffer
 
 	// Host mapped views of ReBAR scratch
-	hR         []float32
-	hX         []float32
-	hCPUMiss   []float32
-	hIdxQ      []float32
-	hIdxKRaw   []float32
+	hR           []float32
+	hX           []float32
+	hCPUMiss     []float32
+	hIdxQ        []float32
+	hIdxKRaw     []float32
 	hSel         []uint32
 	hLiveBasePos []uint32
 	hWidths      []uint32
-	hPos3D     []uint32
-	hRouter    []float32
-	hHitPlan   []spirv.BatchHitPlanEntry
-	hHitRange  []spirv.BatchTokenRange
-	hUniqPlan  []spirv.UniqueExpertPlanEntry
-	hHitReduce []spirv.HitReduceEntry
-	hShGateDot []float32
-	hESPFlag   []uint32
-	hPLEEmb    []float32
-	hPLEKey    []float32
-	hPLEVal    []float32
-	hLogits    []float32
-	hTop1Out   []uint32
+	hPos3D       []uint32
+	hRouter      []float32
+	hHitPlan     []spirv.BatchHitPlanEntry
+	hHitRange    []spirv.BatchTokenRange
+	hUniqPlan    []spirv.UniqueExpertPlanEntry
+	hHitReduce   []spirv.HitReduceEntry
+	hShGateDot   []float32
+	hESPFlag     []uint32
+	hPLEEmb      []float32
+	hPLEKey      []float32
+	hPLEVal      []float32
+	hLogits      []float32
+	hTop1Out     []uint32
 
 	// Active single session (with prefix cache support)
 	activeSession *SessionState
@@ -997,6 +997,14 @@ func (e *Engine) compilePipelines() error {
 		e.registerPipeline(pu, "UniqGateUpV2_"+gt.String())
 		e.uniqGateUpPipes[gt] = pu
 	}
+	for _, gt := range []gguf.TensorType{gguf.TypeIQ4_NL, gguf.TypeQ8_0} {
+		p, err := e.vkCtx.CreateComputePipeline(spirv.BatchMultiExpertGateUpSwiGLUV2Shader(gt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		if err != nil {
+			return fmt.Errorf("BatchGateUpV2(%s): %w", gt, err)
+		}
+		e.registerPipeline(p, "BatchGateUpV2_"+gt.String())
+		e.batchGateUpPipes[gt] = p
+	}
 	e.batchDownPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
 	e.uniqDownPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
 	for _, dt := range []gguf.TensorType{gguf.TypeIQ4_NL, gguf.TypeQ2_0, gguf.TypeQ5_0} {
@@ -1012,6 +1020,14 @@ func (e *Engine) compilePipelines() error {
 		}
 		e.registerPipeline(pu, "UniqDownV2_"+dt.String())
 		e.uniqDownPipes[dt] = pu
+	}
+	{
+		p, err := e.vkCtx.CreateComputePipeline(spirv.BatchMultiExpertDownAccumV2Shader(gguf.TypeQ8_0), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		if err != nil {
+			return fmt.Errorf("BatchDownV2(Q8_0): %w", err)
+		}
+		e.registerPipeline(p, "BatchDownV2_Q8_0")
+		e.batchDownPipes[gguf.TypeQ8_0] = p
 	}
 	var errPipe error
 	if e.pipeReduceDown, errPipe = e.vkCtx.CreateComputePipeline(spirv.ReduceExpertDownShader(), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32); errPipe != nil {
@@ -1916,9 +1932,9 @@ func (e *Engine) loadExperts3Tier(uploader *StagingUploader, opts Options) error
 
 	// Pre-resolve shard2 slices for all 48 layers' expert tensors
 	type layerExpRaw struct {
-		gType, dType    gguf.TensorType
+		gType, dType     gguf.TensorType
 		gRaw, uRaw, dRaw []byte
-		gSz, uSz, dSz   uint64
+		gSz, uSz, dSz    uint64
 	}
 	lRaw := make([]layerExpRaw, e.Cfg.BlockCount)
 	for l := 0; l < e.Cfg.BlockCount; l++ {
@@ -2470,7 +2486,7 @@ type GenerateRequest struct {
 	Sampling     SamplingParams
 	ESPOn        bool
 	StopTokens   []int32
-	StopStrings  []string // optional stop sequences (UTF-8-safe rolling holdback; stops immediately & omits stop string)
+	StopStrings  []string                          // optional stop sequences (UTF-8-safe rolling holdback; stops immediately & omits stop string)
 	OnToken      func(tok int32, text string) bool // return false to stop early
 }
 

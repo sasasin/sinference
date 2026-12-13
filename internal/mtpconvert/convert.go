@@ -17,12 +17,40 @@ import (
 	"github.com/sasasin/sinference/internal/quant"
 )
 
-// Options configures BF16 -> Q2_0 (Type 42) MTP GGUF conversion.
+// Options configures BF16 -> quantized MTP GGUF conversion.
 type Options struct {
 	InputPath  string
 	OutputPath string
-	Workers    int // <= 0 uses runtime.NumCPU()
+	GateUpType gguf.TensorType // 0 defaults to TypeQ2_0; supported: TypeQ2_0, TypeIQ4_NL, TypeQ8_0
+	DownType   gguf.TensorType // 0 defaults to TypeQ2_0; supported: TypeQ2_0, TypeIQ4_NL, TypeQ8_0
+	Workers    int             // <= 0 uses runtime.NumCPU()
 	Logf       func(format string, args ...any)
+}
+
+// ParseExpertType parses a CLI expert quantization type name ("q2_0", "iq4_nl", "q8_0").
+func ParseExpertType(s string) (gguf.TensorType, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "q2_0":
+		return gguf.TypeQ2_0, nil
+	case "iq4_nl":
+		return gguf.TypeIQ4_NL, nil
+	case "q8_0":
+		return gguf.TypeQ8_0, nil
+	default:
+		return 0, fmt.Errorf("unsupported MTP expert type %q (supported: q2_0, iq4_nl, q8_0)", s)
+	}
+}
+
+func validateExpertType(t gguf.TensorType) (gguf.TensorType, error) {
+	if t == 0 {
+		return gguf.TypeQ2_0, nil
+	}
+	switch t {
+	case gguf.TypeQ2_0, gguf.TypeIQ4_NL, gguf.TypeQ8_0:
+		return t, nil
+	default:
+		return 0, fmt.Errorf("unsupported MTP expert tensor type %s (supported: Q2_0, IQ4_NL, Q8_0)", t)
+	}
 }
 
 // Stats reports conversion metrics.
@@ -110,6 +138,14 @@ func Convert(opts Options) (Stats, error) {
 	if opts.OutputPath == "" {
 		return Stats{}, fmt.Errorf("OutputPath is required")
 	}
+	gateUpType, err := validateExpertType(opts.GateUpType)
+	if err != nil {
+		return Stats{}, fmt.Errorf("GateUpType: %w", err)
+	}
+	downType, err := validateExpertType(opts.DownType)
+	if err != nil {
+		return Stats{}, fmt.Errorf("DownType: %w", err)
+	}
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.NumCPU()
@@ -129,8 +165,8 @@ func Convert(opts Options) (Stats, error) {
 	if err != nil {
 		return Stats{}, err
 	}
-	logf("opened %s (%d tensors, %.2f MiB, prefix=%q, workers=%d)",
-		opts.InputPath, len(gf.Tensors), float64(gf.FileSize)/(1024*1024), prefix, workers)
+	logf("opened %s (%d tensors, %.2f MiB, prefix=%q, gate_up=%s, down=%s, workers=%d)",
+		opts.InputPath, len(gf.Tensors), float64(gf.FileSize)/(1024*1024), prefix, gateUpType, downType, workers)
 
 	// Sort output tensor declarations deterministically by dstName.
 	ordered := append([]outSpec(nil), canonicalOutputs...)
@@ -139,7 +175,7 @@ func Convert(opts Options) (Stats, error) {
 	// Resolve and validate all output tensor specs before writing anything.
 	writeSpecs := make([]gguf.WriteTensorSpec, len(ordered))
 	for i, spec := range ordered {
-		ws, err := resolveOutputSpec(gf, prefix, spec)
+		ws, err := resolveOutputSpec(gf, prefix, spec, gateUpType, downType)
 		if err != nil {
 			return Stats{}, fmt.Errorf("resolve %s: %w", spec.dstName, err)
 		}
@@ -167,7 +203,7 @@ func Convert(opts Options) (Stats, error) {
 		{Key: "general.type", Type: gguf.ValString, Value: "model"},
 		{Key: "general.alignment", Type: gguf.ValUint32, Value: uint32(gguf.DefaultAlignment)},
 		{Key: "general.quantization_version", Type: gguf.ValUint32, Value: uint32(2)},
-		{Key: "general.file_type", Type: gguf.ValUint32, Value: uint32(gguf.TypeQ2_0)},
+		{Key: "general.file_type", Type: gguf.ValUint32, Value: uint32(gateUpType)},
 	}
 	gw, err := gguf.NewWriter(outFile, gguf.DefaultAlignment, kvs, writeSpecs)
 	if err != nil {
@@ -249,22 +285,22 @@ func Convert(opts Options) (Stats, error) {
 			tiGate := gf.TensorMap[prefix+spec.srcA]
 			tiUp := gf.TensorMap[prefix+spec.srcB]
 			tStart := time.Now()
-			nb, err := streamExpertsGateUpQ2(gw, spec.dstName, gf, tiGate, tiUp, workers)
+			nb, err := streamExpertsGateUpQuant(gw, spec.dstName, gf, tiGate, tiUp, gateUpType, workers)
 			if err != nil {
 				return Stats{}, fmt.Errorf("%s: %w", spec.dstName, err)
 			}
 			totalQBlocks += nb
-			logf("quantized %s (%v, %d blocks) in %.2fs", spec.dstName, writeSpecs[i].Dims, nb, time.Since(tStart).Seconds())
+			logf("quantized %s (%s %v, %d blocks) in %.2fs", spec.dstName, gateUpType, writeSpecs[i].Dims, nb, time.Since(tStart).Seconds())
 
 		case kindExpertsDownQ2:
 			tiDown := gf.TensorMap[prefix+spec.srcA]
 			tStart := time.Now()
-			nb, err := streamExpertsDownQ2(gw, spec.dstName, gf, tiDown, workers)
+			nb, err := streamExpertsDownQuant(gw, spec.dstName, gf, tiDown, downType, workers)
 			if err != nil {
 				return Stats{}, fmt.Errorf("%s: %w", spec.dstName, err)
 			}
 			totalQBlocks += nb
-			logf("quantized %s (%v, %d blocks) in %.2fs", spec.dstName, writeSpecs[i].Dims, nb, time.Since(tStart).Seconds())
+			logf("quantized %s (%s %v, %d blocks) in %.2fs", spec.dstName, downType, writeSpecs[i].Dims, nb, time.Since(tStart).Seconds())
 		}
 	}
 
@@ -305,7 +341,7 @@ func detectBlockPrefix(gf *gguf.File) (string, error) {
 	return "", fmt.Errorf("input GGUF does not contain *%s (not a Qwen3.8-Flash-Next BF16 MTP GGUF)", suffix)
 }
 
-func resolveOutputSpec(gf *gguf.File, prefix string, spec outSpec) (gguf.WriteTensorSpec, error) {
+func resolveOutputSpec(gf *gguf.File, prefix string, spec outSpec, gateUpType, downType gguf.TensorType) (gguf.WriteTensorSpec, error) {
 	tiA, ok := gf.TensorMap[prefix+spec.srcA]
 	if !ok {
 		return gguf.WriteTensorSpec{}, fmt.Errorf("missing source tensor %q", prefix+spec.srcA)
@@ -358,23 +394,25 @@ func resolveOutputSpec(gf *gguf.File, prefix string, spec outSpec) (gguf.WriteTe
 			tiA.Dims[0] != tiB.Dims[0] || tiA.Dims[1] != tiB.Dims[1] || tiA.Dims[2] != tiB.Dims[2] {
 			return gguf.WriteTensorSpec{}, fmt.Errorf("gate/up expert shape mismatch: %v vs %v", tiA.Dims, tiB.Dims)
 		}
-		if tiA.Dims[0]%64 != 0 {
-			return gguf.WriteTensorSpec{}, fmt.Errorf("expert inner dim %d not multiple of 64", tiA.Dims[0])
+		qk, _, _ := gateUpType.BlockSpec()
+		if tiA.Dims[0]%qk != 0 {
+			return gguf.WriteTensorSpec{}, fmt.Errorf("expert inner dim %d not multiple of %d for %s", tiA.Dims[0], qk, gateUpType)
 		}
 		return gguf.WriteTensorSpec{
 			Name: spec.dstName,
 			Dims: []uint64{tiA.Dims[0], tiA.Dims[1] * 2, tiA.Dims[2]},
-			Type: gguf.TypeQ2_0,
+			Type: gateUpType,
 		}, nil
 
 	case kindExpertsDownQ2:
-		if len(tiA.Dims) != 3 || tiA.Dims[0]%64 != 0 {
-			return gguf.WriteTensorSpec{}, fmt.Errorf("down expert dims=%v invalid for Q2_0", tiA.Dims)
+		qk, _, _ := downType.BlockSpec()
+		if len(tiA.Dims) != 3 || tiA.Dims[0]%qk != 0 {
+			return gguf.WriteTensorSpec{}, fmt.Errorf("down expert dims=%v invalid for %s", tiA.Dims, downType)
 		}
 		return gguf.WriteTensorSpec{
 			Name: spec.dstName,
 			Dims: append([]uint64(nil), tiA.Dims...),
-			Type: gguf.TypeQ2_0,
+			Type: downType,
 		}, nil
 
 	default:
@@ -440,27 +478,52 @@ func splitEHProjHalf(gf *gguf.File, ti *gguf.TensorInfo, secondHalf bool) ([]byt
 	return out, nil
 }
 
-func quantizeSliceToQ2_0(typ gguf.TensorType, src []byte, dst []byte, nElems int) error {
-	if typ == gguf.TypeBF16 {
-		return quant.QuantizeBF16ToQ2_0(src, dst, nElems, 1)
+func quantizeSlice(srcType, dstType gguf.TensorType, src []byte, dst []byte, nElems int) error {
+	if srcType == gguf.TypeBF16 {
+		switch dstType {
+		case gguf.TypeQ2_0:
+			return quant.QuantizeBF16ToQ2_0(src, dst, nElems, 1)
+		case gguf.TypeIQ4_NL:
+			return quant.QuantizeBF16ToIQ4_NL(src, dst, nElems, 1)
+		case gguf.TypeQ8_0:
+			return quant.QuantizeBF16ToQ8_0(src, dst, nElems, 1)
+		}
 	}
 	// Fallback for F32 / F16 input experts.
 	vals := make([]float32, nElems)
-	if err := quant.DequantizeRow(typ, src, vals); err != nil {
+	if err := quant.DequantizeRow(srcType, src, vals); err != nil {
 		return err
 	}
-	nb := nElems / 64
-	for b := 0; b < nb; b++ {
-		quant.QuantizeQ2_0Block(vals[b*64:(b+1)*64], dst[b*18:b*18+18])
+	switch dstType {
+	case gguf.TypeQ2_0:
+		nb := nElems / 64
+		for b := 0; b < nb; b++ {
+			quant.QuantizeQ2_0Block(vals[b*64:(b+1)*64], dst[b*18:b*18+18])
+		}
+		return nil
+	case gguf.TypeIQ4_NL:
+		nb := nElems / 32
+		for b := 0; b < nb; b++ {
+			quant.QuantizeIQ4_NLBlock(vals[b*32:(b+1)*32], dst[b*18:b*18+18])
+		}
+		return nil
+	case gguf.TypeQ8_0:
+		nb := nElems / 32
+		for b := 0; b < nb; b++ {
+			quant.QuantizeQ8_0Block(vals[b*32:(b+1)*32], dst[b*34:b*34+34])
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported target expert type %s", dstType)
 	}
-	return nil
 }
 
-func streamExpertsGateUpQ2(
+func streamExpertsGateUpQuant(
 	gw *gguf.Writer,
 	dstName string,
 	gf *gguf.File,
 	tiGate, tiUp *gguf.TensorInfo,
+	dstType gguf.TensorType,
 	workers int,
 ) (int64, error) {
 	rawGate, err := gf.RawBytes(tiGate)
@@ -476,10 +539,12 @@ func streamExpertsGateUpQ2(
 		return 0, err
 	}
 
+	qkU64, bbU64, _ := dstType.BlockSpec()
+	qk, bb := int(qkU64), int(bbU64)
 	nExp := int(tiGate.Dims[2])
 	elemsPerHalf := int(tiGate.Dims[0] * tiGate.Dims[1])
-	blocksPerHalf := elemsPerHalf / 64
-	qHalfBytes := blocksPerHalf * 18
+	blocksPerHalf := elemsPerHalf / qk
+	qHalfBytes := blocksPerHalf * bb
 	qExpBytes := qHalfBytes * 2
 	srcGateStride := len(rawGate) / nExp
 	srcUpStride := len(rawUp) / nExp
@@ -488,8 +553,8 @@ func streamExpertsGateUpQ2(
 	if batchExps < 1 {
 		batchExps = 1
 	}
-	if batchExps > 32 {
-		batchExps = 32
+	if batchExps > 16 {
+		batchExps = 16
 	}
 	if batchExps > nExp {
 		batchExps = nExp
@@ -509,11 +574,11 @@ func streamExpertsGateUpQ2(
 			if !isUp {
 				src := rawGate[e*srcGateStride : (e+1)*srcGateStride]
 				dst := buf[localE*qExpBytes : localE*qExpBytes+qHalfBytes]
-				return quantizeSliceToQ2_0(tiGate.Type, src, dst, elemsPerHalf)
+				return quantizeSlice(tiGate.Type, dstType, src, dst, elemsPerHalf)
 			}
 			src := rawUp[e*srcUpStride : (e+1)*srcUpStride]
 			dst := buf[localE*qExpBytes+qHalfBytes : (localE+1)*qExpBytes]
-			return quantizeSliceToQ2_0(tiUp.Type, src, dst, elemsPerHalf)
+			return quantizeSlice(tiUp.Type, dstType, src, dst, elemsPerHalf)
 		}); err != nil {
 			return 0, err
 		}
@@ -532,11 +597,12 @@ func streamExpertsGateUpQ2(
 	return int64(nExp) * int64(blocksPerHalf) * 2, nil
 }
 
-func streamExpertsDownQ2(
+func streamExpertsDownQuant(
 	gw *gguf.Writer,
 	dstName string,
 	gf *gguf.File,
 	tiDown *gguf.TensorInfo,
+	dstType gguf.TensorType,
 	workers int,
 ) (int64, error) {
 	rawDown, err := gf.RawBytes(tiDown)
@@ -548,18 +614,20 @@ func streamExpertsDownQ2(
 		return 0, err
 	}
 
+	qkU64, bbU64, _ := dstType.BlockSpec()
+	qk, bb := int(qkU64), int(bbU64)
 	nExp := int(tiDown.Dims[2])
 	elemsPerExp := int(tiDown.Dims[0] * tiDown.Dims[1])
-	blocksPerExp := elemsPerExp / 64
-	qExpBytes := blocksPerExp * 18
+	blocksPerExp := elemsPerExp / qk
+	qExpBytes := blocksPerExp * bb
 	srcStride := len(rawDown) / nExp
 
 	batchExps := workers
 	if batchExps < 1 {
 		batchExps = 1
 	}
-	if batchExps > 32 {
-		batchExps = 32
+	if batchExps > 16 {
+		batchExps = 16
 	}
 	if batchExps > nExp {
 		batchExps = nExp
@@ -576,7 +644,7 @@ func streamExpertsDownQ2(
 			e := e0 + localE
 			src := rawDown[e*srcStride : (e+1)*srcStride]
 			dst := buf[localE*qExpBytes : (localE+1)*qExpBytes]
-			return quantizeSliceToQ2_0(tiDown.Type, src, dst, elemsPerExp)
+			return quantizeSlice(tiDown.Type, dstType, src, dst, elemsPerExp)
 		}); err != nil {
 			return 0, err
 		}

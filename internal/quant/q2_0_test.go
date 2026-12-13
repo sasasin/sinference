@@ -118,3 +118,56 @@ func TestQuantizeQ2_0ExactCodebookAndGaussian(t *testing.T) {
 		t.Fatalf("cosine similarity too low: %.6f < 0.92", cos)
 	}
 }
+
+func TestQuantizeQ8_0AndIQ4_NL(t *testing.T) {
+	rng := rand.New(rand.NewSource(99))
+	const n = 64 * 1024
+	rawBF16 := make([]byte, n*2)
+	ref := make([]float32, n)
+	for i := 0; i < n; i++ {
+		v := float32(rng.NormFloat64() * 0.05)
+		b := F32ToBF16(v)
+		binary.LittleEndian.PutUint16(rawBF16[i*2:], b)
+		ref[i] = BF16ToF32(b)
+	}
+
+	cosOf := func(a, b []float32) float64 {
+		var dot, na, nb float64
+		for i := range a {
+			dot += float64(a[i]) * float64(b[i])
+			na += float64(a[i]) * float64(a[i])
+			nb += float64(b[i]) * float64(b[i])
+		}
+		return dot / math.Sqrt(na*nb)
+	}
+
+	// Q8_0
+	q8Dst := make([]byte, (n/32)*34)
+	if err := QuantizeBF16ToQ8_0(rawBF16, q8Dst, n, 4); err != nil {
+		t.Fatalf("QuantizeBF16ToQ8_0: %v", err)
+	}
+	dec8 := make([]float32, n)
+	if err := DequantizeRow(gguf.TypeQ8_0, q8Dst, dec8); err != nil {
+		t.Fatalf("DequantizeRow Q8_0: %v", err)
+	}
+	cos8 := cosOf(ref, dec8)
+	t.Logf("Gaussian BF16->Q8_0 (%d elems): cos=%.6f", n, cos8)
+	if cos8 < 0.9999 {
+		t.Fatalf("Q8_0 cosine too low: %.6f", cos8)
+	}
+
+	// IQ4_NL
+	q4Dst := make([]byte, (n/32)*18)
+	if err := QuantizeBF16ToIQ4_NL(rawBF16, q4Dst, n, 4); err != nil {
+		t.Fatalf("QuantizeBF16ToIQ4_NL: %v", err)
+	}
+	dec4 := make([]float32, n)
+	if err := DequantizeRow(gguf.TypeIQ4_NL, q4Dst, dec4); err != nil {
+		t.Fatalf("DequantizeRow IQ4_NL: %v", err)
+	}
+	cos4 := cosOf(ref, dec4)
+	t.Logf("Gaussian BF16->IQ4_NL (%d elems): cos=%.6f", n, cos4)
+	if cos4 < 0.992 {
+		t.Fatalf("IQ4_NL cosine too low: %.6f", cos4)
+	}
+}

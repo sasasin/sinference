@@ -243,3 +243,261 @@ func QuantizeBF16ToQ2_0(srcBF16 []byte, dst []byte, n int, workers int) error {
 	wg.Wait()
 	return nil
 }
+
+// QuantizeQ8_0Block quantizes 32 float32 values into one 34-byte Q8_0 block:
+//
+//	blk[0:2]  = d (IEEE FP16 little-endian)
+//	blk[2:34] = 32 x int8 values, decoded as d * float32(q_i)
+func QuantizeQ8_0Block(x []float32, dst []byte) {
+	var amax float32
+	for i := 0; i < 32; i++ {
+		v := x[i]
+		if v < 0 {
+			v = -v
+		}
+		if v > amax {
+			amax = v
+		}
+	}
+	if amax == 0 {
+		for i := 0; i < 34; i++ {
+			dst[i] = 0
+		}
+		return
+	}
+	d16 := F32ToFP16(amax / 127.0)
+	dq := FP16ToF32(d16)
+	if dq == 0 {
+		for i := 0; i < 34; i++ {
+			dst[i] = 0
+		}
+		return
+	}
+	invD := 1.0 / dq
+	binary.LittleEndian.PutUint16(dst[0:2], d16)
+	for i := 0; i < 32; i++ {
+		q := int32(math.Round(float64(x[i] * invD)))
+		if q < -127 {
+			q = -127
+		} else if q > 127 {
+			q = 127
+		}
+		dst[2+i] = byte(int8(q))
+	}
+}
+
+// QuantizeBF16ToQ8_0 quantizes a contiguous BF16 buffer (n*2 bytes, n multiple of 32)
+// into standard GGML Q8_0 blocks ((n/32)*34 bytes).
+func QuantizeBF16ToQ8_0(srcBF16 []byte, dst []byte, n int, workers int) error {
+	if n%32 != 0 {
+		return fmt.Errorf("QuantizeBF16ToQ8_0: n=%d not multiple of 32", n)
+	}
+	nb := n / 32
+	if len(srcBF16) < n*2 {
+		return fmt.Errorf("QuantizeBF16ToQ8_0: src len %d < %d", len(srcBF16), n*2)
+	}
+	if len(dst) < nb*34 {
+		return fmt.Errorf("QuantizeBF16ToQ8_0: dst len %d < %d", len(dst), nb*34)
+	}
+	if workers <= 0 {
+		workers = runtime.NumCPU()
+	}
+	runRange := func(start, end int) {
+		var buf [32]float32
+		for b := start; b < end; b++ {
+			off := b * 64
+			for i := 0; i < 32; i++ {
+				buf[i] = BF16ToF32(binary.LittleEndian.Uint16(srcBF16[off+i*2:]))
+			}
+			QuantizeQ8_0Block(buf[:], dst[b*34:b*34+34])
+		}
+	}
+	if nb < 256 || workers == 1 {
+		runRange(0, nb)
+		return nil
+	}
+	chunk := (nb + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		b0 := w * chunk
+		if b0 >= nb {
+			break
+		}
+		b1 := b0 + chunk
+		if b1 > nb {
+			b1 = nb
+		}
+		wg.Add(1)
+		go func(s, e int) {
+			defer wg.Done()
+			runRange(s, e)
+		}(b0, b1)
+	}
+	wg.Wait()
+	return nil
+}
+
+// iq4nlMidpoints holds midpoints between consecutive entries of kvaluesIQ4NL for fast nearest lookup.
+var iq4nlMidpoints = [15]float32{
+	-115.5, -93.5, -74.0, -57.0, -42.0, -28.5, -16.0, -4.5,
+	7.0, 19.0, 31.5, 45.5, 61.0, 79.0, 101.0,
+}
+
+func nearestIQ4NL(v float32) uint8 {
+	// Binary search over 15 sorted midpoints (4 comparisons).
+	lo, hi := 0, 15
+	for lo < hi {
+		mid := (lo + hi) >> 1
+		if v >= iq4nlMidpoints[mid] {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return uint8(lo)
+}
+
+// QuantizeIQ4_NLBlock quantizes 32 float32 values into one 18-byte split-half IQ4_NL block:
+//
+//	blk[0:2]  = d (IEEE FP16 little-endian, signed)
+//	blk[2:18] = 16 bytes; low nibble j -> x[j], high nibble j -> x[j+16], decoded as d * kvaluesIQ4NL[q]
+//
+// Evaluates both d > 0 and d < 0 with alternating least-squares refinement and picks the minimum exact MSE.
+func QuantizeIQ4_NLBlock(x []float32, dst []byte) {
+	var minV, maxV float32
+	minV = x[0]
+	maxV = x[0]
+	for i := 1; i < 32; i++ {
+		if x[i] < minV {
+			minV = x[i]
+		}
+		if x[i] > maxV {
+			maxV = x[i]
+		}
+	}
+	if minV == 0 && maxV == 0 {
+		for i := 0; i < 18; i++ {
+			dst[i] = 0
+		}
+		return
+	}
+
+	dPos := maxV / 113.0
+	if -minV/127.0 > dPos {
+		dPos = -minV / 127.0
+	}
+	dNeg := -minV / 113.0
+	if maxV/127.0 > dNeg {
+		dNeg = maxV / 127.0
+	}
+	inits := [2]float32{dPos, -dNeg}
+
+	var bestD16 uint16
+	var bestQ [32]uint8
+	bestErr := float32(math.MaxFloat32)
+
+	var qCur [32]uint8
+	for _, dInit := range inits {
+		d := dInit
+		if d == 0 {
+			continue
+		}
+		for iter := 0; iter < 4; iter++ {
+			invD := 1.0 / d
+			var num, den float32
+			for i := 0; i < 32; i++ {
+				q := nearestIQ4NL(x[i] * invD)
+				c := float32(kvaluesIQ4NL[q])
+				num += x[i] * c
+				den += c * c
+			}
+			if den == 0 {
+				break
+			}
+			dNew := num / den
+			if dNew == 0 {
+				break
+			}
+			if math.Abs(float64(dNew-d)) <= 1e-5*math.Abs(float64(d)) {
+				d = dNew
+				break
+			}
+			d = dNew
+		}
+
+		d16 := F32ToFP16(d)
+		dq := FP16ToF32(d16)
+		if dq == 0 {
+			continue
+		}
+		invDQ := 1.0 / dq
+		var errSum float32
+		for i := 0; i < 32; i++ {
+			q := nearestIQ4NL(x[i] * invDQ)
+			qCur[i] = q
+			diff := x[i] - dq*float32(kvaluesIQ4NL[q])
+			errSum += diff * diff
+		}
+		if errSum < bestErr {
+			bestErr = errSum
+			bestD16 = d16
+			bestQ = qCur
+		}
+	}
+
+	binary.LittleEndian.PutUint16(dst[0:2], bestD16)
+	for j := 0; j < 16; j++ {
+		dst[2+j] = (bestQ[j] & 0x0F) | ((bestQ[j+16] & 0x0F) << 4)
+	}
+}
+
+// QuantizeBF16ToIQ4_NL quantizes a contiguous BF16 buffer (n*2 bytes, n multiple of 32)
+// into split-half IQ4_NL blocks ((n/32)*18 bytes).
+func QuantizeBF16ToIQ4_NL(srcBF16 []byte, dst []byte, n int, workers int) error {
+	if n%32 != 0 {
+		return fmt.Errorf("QuantizeBF16ToIQ4_NL: n=%d not multiple of 32", n)
+	}
+	nb := n / 32
+	if len(srcBF16) < n*2 {
+		return fmt.Errorf("QuantizeBF16ToIQ4_NL: src len %d < %d", len(srcBF16), n*2)
+	}
+	if len(dst) < nb*18 {
+		return fmt.Errorf("QuantizeBF16ToIQ4_NL: dst len %d < %d", len(dst), nb*18)
+	}
+	if workers <= 0 {
+		workers = runtime.NumCPU()
+	}
+	runRange := func(start, end int) {
+		var buf [32]float32
+		for b := start; b < end; b++ {
+			off := b * 64
+			for i := 0; i < 32; i++ {
+				buf[i] = BF16ToF32(binary.LittleEndian.Uint16(srcBF16[off+i*2:]))
+			}
+			QuantizeIQ4_NLBlock(buf[:], dst[b*18:b*18+18])
+		}
+	}
+	if nb < 256 || workers == 1 {
+		runRange(0, nb)
+		return nil
+	}
+	chunk := (nb + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		b0 := w * chunk
+		if b0 >= nb {
+			break
+		}
+		b1 := b0 + chunk
+		if b1 > nb {
+			b1 = nb
+		}
+		wg.Add(1)
+		go func(s, e int) {
+			defer wg.Done()
+			runRange(s, e)
+		}(b0, b1)
+	}
+	wg.Wait()
+	return nil
+}

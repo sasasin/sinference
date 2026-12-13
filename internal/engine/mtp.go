@@ -28,13 +28,13 @@ type MTPDrafter struct {
 	scratchAll []*vk.Buffer
 
 	// Input fusion weights
-	preFcNormEmb    []float32 // [2560] F32 on host for fast ReBAR prep
-	preFcNormEmbGPU uint64    // [2560] F32 in pure DEVICE_LOCAL VRAM (for GPU-loopback step>=1!)
-	preFcNormHid    []float32 // [10240] F32
-	preFcNormHidGPU uint64    // [10240] F32 in pure DEVICE_LOCAL VRAM (for GPU-resident step>=1!)
+	preFcNormEmb    []float32  // [2560] F32 on host for fast ReBAR prep
+	preFcNormEmbGPU uint64     // [2560] F32 in pure DEVICE_LOCAL VRAM (for GPU-loopback step>=1!)
+	preFcNormHid    []float32  // [10240] F32
+	preFcNormHidGPU uint64     // [10240] F32 in pure DEVICE_LOCAL VRAM (for GPU-resident step>=1!)
 	embTableBuf     *vk.Buffer // [nDraftVocab, 1360 B] raw IQ4_XS embeddings in HOST_CACHED GTT (0 MiB VRAM!)
-	fcEmb           gpuTensor // [2560, 2560] BF16/Q8_0
-	fcHid           gpuTensor // [2560, 2560] BF16/Q8_0
+	fcEmb           gpuTensor  // [2560, 2560] BF16/Q8_0
+	fcHid           gpuTensor  // [2560, 2560] BF16/Q8_0
 
 	// 1-layer QSA + MoE weights
 	hcAttnNorm   uint64
@@ -64,13 +64,15 @@ type MTPDrafter struct {
 	ffnUpShexp      gpuTensor // [640, 2560] BF16
 	ffnDownShexp    gpuTensor // [2560, 640] BF16
 
-	// All 512 Q2_0 experts resident in pure DEVICE_LOCAL VRAM (707.8 MiB -> 100% VRAM hit!)
-	expGateUpBDA uint64
-	expDownBDA   uint64
-	expGateBytes uint64 // 640 * 720 = 460,800 B
-	expUpOff     uint64 // 460,800 B
-	expGUStride  uint64 // 921,600 B
-	expDnStride  uint64 // 2560 * 180 = 460,800 B
+	// All 512 MTP experts resident in pure DEVICE_LOCAL VRAM (Q2_0 / IQ4_NL / Q8_0 -> 100% VRAM hit!)
+	expGateUpType gguf.TensorType
+	expDownType   gguf.TensorType
+	expGateUpBDA  uint64
+	expDownBDA    uint64
+	expGateBytes  uint64
+	expUpOff      uint64
+	expGUStride   uint64
+	expDnStride   uint64
 
 	// Output HC collapse
 	outHCNorm uint64
@@ -96,9 +98,9 @@ type MTPDrafter struct {
 	hIdxQK   []float32
 
 	// Reusable scratch for MTP (ReBAR write-only inputs, pure DEVICE_LOCAL logits, 8B HOST_CACHED top1 output!)
-	scEmbIn   *vk.Buffer
-	hEmbIn    []float32
-	scEmbProj *vk.Buffer
+	scEmbIn      *vk.Buffer
+	hEmbIn       []float32
+	scEmbProj    *vk.Buffer
 	scHidIn      *vk.Buffer
 	hHidIn       []float32
 	scHidNormDev *vk.Buffer // [10240] F32 pure DEVICE_LOCAL output of GPU RMSNorm(e.scR) for step>=1!
@@ -384,13 +386,23 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 		return nil, err
 	}
 
-	// Upload all 512 Q2_0 experts into pure DEVICE_LOCAL VRAM (707.8 MiB)
+	// Upload all 512 MTP experts into pure DEVICE_LOCAL VRAM (supports Q2_0, IQ4_NL, Q8_0, etc.)
 	guTi := f.TensorMap["mtp.layers.0.mlp.experts.gate_up_proj"]
 	dnTi := f.TensorMap["mtp.layers.0.mlp.experts.down_proj"]
 	if guTi == nil || dnTi == nil {
 		m.Close()
 		return nil, fmt.Errorf("MTP missing experts tensors")
 	}
+	if eng.batchGateUpPipes[guTi.Type] == nil {
+		m.Close()
+		return nil, fmt.Errorf("MTP unsupported gate_up_proj type %s", guTi.Type)
+	}
+	if eng.batchDownPipes[dnTi.Type] == nil {
+		m.Close()
+		return nil, fmt.Errorf("MTP unsupported down_proj type %s", dnTi.Type)
+	}
+	m.expGateUpType = guTi.Type
+	m.expDownType = dnTi.Type
 	guRaw, err := f.RawBytes(guTi)
 	if err != nil {
 		m.Close()
@@ -893,7 +905,7 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 				RAddr: e.scR.BDA, XNAddr: m.scHidNormDev.BDA, NormWAddr: m.preFcNormHidGPU,
 				PrevOutAddr: e.scPrevOut.BDA, PrevInjAddr: e.scPrevInj.BDA,
 				ESPFlagAddr: e.scESPFlag.BDA,
-				D: uint32(cfg.D), HasPrev: 0, DoNorm: 1,
+				D:           uint32(cfg.D), HasPrev: 0, DoNorm: 1,
 			}
 			e.vkCtx.CmdBindDispatch(m.cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint32(unsafe.Sizeof(pcRN)), 4, 1, 1)
 			e.vkCtx.CmdBarrierCompute(m.cb)
@@ -1099,7 +1111,7 @@ func (m *MTPDrafter) recordStepCB(cb *vk.CommandBuffer, basePos uint32, basePosP
 			RAddr: e.scR.BDA, XNAddr: m.scHidNormDev.BDA, NormWAddr: m.preFcNormHidGPU,
 			PrevOutAddr: e.scPrevOut.BDA, PrevInjAddr: e.scPrevInj.BDA,
 			ESPFlagAddr: e.scESPFlag.BDA,
-			D: uint32(cfg.D), HasPrev: 0, DoNorm: 1,
+			D:           uint32(cfg.D), HasPrev: 0, DoNorm: 1,
 		}
 		e.vkCtx.CmdBindDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint32(unsafe.Sizeof(pcRN)), 4, 1, 1)
 		e.vkCtx.CmdBarrierCompute(cb)
@@ -1139,7 +1151,7 @@ func (m *MTPDrafter) recordStepPostQNormCB(cb *vk.CommandBuffer, selBDA uint64, 
 	e := m.eng
 	cfg := &e.Cfg
 	pcAttn := spirv.QSAAttentionBatchPushConst{
-		QFullAddr: e.scQFull.BDA,
+		QFullAddr:  e.scQFull.BDA,
 		KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
 		KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
 		SelAddr: selBDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
@@ -1174,21 +1186,30 @@ func (m *MTPDrafter) recordStepPostQNormCB(cb *vk.CommandBuffer, selBDA uint64, 
 	e.vkCtx.CmdBindDispatch(cb, e.pipeMTPRouter, unsafe.Pointer(&pcRoute), uint32(unsafe.Sizeof(pcRoute)), 1, 1, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
 
-	// MoE Q2_0 + Shared Down + Output HC + Narrowed Q6_K Draft Head + Parallel 64-WG ArgmaxTop1Prob!
+	// MoE Experts (Q2_0 / IQ4_NL / Q8_0) + Shared Down + Output HC + Narrowed Q6_K Draft Head + Parallel 64-WG ArgmaxTop1Prob!
 	e.cmdMatVecBatch(cb, m.ffnDownShexp, e.scShHid.BDA, e.scPrevOut.BDA, 1, 1.0, 0)
+	var guLut, dnLut uint64
+	if m.expGateUpType == gguf.TypeIQ4_NL {
+		guLut = e.lutIQ4BDA
+	}
+	if m.expDownType == gguf.TypeIQ4_NL {
+		dnLut = e.lutIQ4BDA
+	}
 	pcGU := spirv.BatchMultiExpertPushConst{
 		PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
 		XAddr: e.scX.BDA, OutAddr: e.scExpHid.BDA,
+		LutAddr:   guLut,
 		TotalHits: 10, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.batchGateUpPipes[gguf.TypeQ2_0], unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), 10, 1)
+	e.vkCtx.CmdBindDispatch(cb, e.batchGateUpPipes[m.expGateUpType], unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), 10, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
 	pcDn := spirv.BatchMultiExpertPushConst{
 		PlanAddr: e.scHitPlan.BDA, RangesAddr: e.scHitRange.BDA,
 		XAddr: e.scExpHid.BDA, OutAddr: e.scPrevOut.BDA,
+		LutAddr:   dnLut,
 		TotalHits: 1, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.batchDownPipes[gguf.TypeQ2_0], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), 1, 1)
+	e.vkCtx.CmdBindDispatch(cb, e.batchDownPipes[m.expDownType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), 1, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
 
 	if e.mega != nil {
@@ -1277,10 +1298,10 @@ func (m *MTPDrafter) PopulateKVBatch(tokens []int32, rFlat []float32, startPos i
 		}
 		e.vkCtx.CmdBarrierCompute(m.cb)
 		if e.mega != nil {
-		e.cmdFusedHCRead(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
-	} else {
-		e.recordHCReadBatch(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
-	}
+			e.cmdFusedHCRead(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+		} else {
+			e.recordHCReadBatch(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
+		}
 		// Skip m.attnQ (63 MB BF16): only K, V, and idxQKProj (3.2 MB) are needed to populate KV & Block Indexer!
 		e.cmdMatVecBatch(m.cb, m.attnK, e.scX.BDA, e.scKCur.BDA, bt, 1.0, 0)
 		e.cmdMatVecBatch(m.cb, m.attnV, e.scX.BDA, e.scVCur.BDA, bt, 1.0, 0)

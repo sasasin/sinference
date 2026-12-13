@@ -21,7 +21,7 @@ go run ./cmd/oracle -prompt "日本の首都はどこですか？一文で簡潔
 # Phase 2: 3 階層 Vulkan 推論サーバー（OpenAI / Anthropic 互換 API）
 go run ./cmd/sinference -listen 127.0.0.1:8080 -vram-keep-mib 2048
 
-# Unsloth BF16 MTP GGUF から sinference 互換 mtp-q2_0.gguf を生成
+# Unsloth BF16 MTP GGUF から sinference 互換 MTP GGUF を生成（-expert-type: q2_0 | iq4_nl | q8_0）
 uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf
-go run ./cmd/mtpconvert -in <path/to/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf> -out <path/to/mtp-q2_0.gguf>
+go run ./cmd/mtpconvert -in <path/to/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf> -out <path/to/mtp-iq4_nl.gguf> -expert-type iq4_nl
 ```
