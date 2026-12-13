@@ -18,34 +18,23 @@ import (
 	"github.com/sasasin/sinference/internal/server"
 )
 
-const (
-	defaultShard1  = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"
-	defaultShard2  = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf"
-	defaultShard3  = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf"
-	defaultProfile    = "/home/sasasin/.local/share/strata/components/control/0.1.77.5/data/expert-profile.bin"
-	defaultESP        = "/home/sasasin/.local/share/strata/Strata-data/control/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
-	defaultMMProj     = "/home/sasasin/.local/share/strata/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
-	defaultMTP        = "/home/sasasin/.local/share/strata/Strata-data/mtp/mtp-q2_0.gguf"
-	defaultDraftVocab = "/home/sasasin/.local/share/strata/Strata-data/mtp/draft_vocab_ja_en_code.bin"
-)
-
 func main() {
 	addr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
-	shard1 := flag.String("shard1", defaultShard1, "path to GGUF shard 1")
-	shard2 := flag.String("shard2", defaultShard2, "path to GGUF shard 2")
-	shard3 := flag.String("shard3", defaultShard3, "path to GGUF shard 3 (PLE)")
-	profile := flag.String("profile", defaultProfile, "path to expert-profile.bin")
-	esp := flag.String("esp", defaultESP, "optional path to ESP controlvector GGUF (empty to disable)")
+	shard1 := flag.String("shard1", "", "path to GGUF shard 1 (required)")
+	shard2 := flag.String("shard2", "", "path to GGUF shard 2 (required)")
+	shard3 := flag.String("shard3", "", "path to GGUF shard 3 / PLE (required)")
+	profile := flag.String("profile", "", "optional path to expert-profile.bin (STRP format)")
+	esp := flag.String("esp", "", "optional path to ESP controlvector GGUF (empty to disable)")
 	var cvecScaled cvecScaledFlag
 	flag.Var(&cvecScaled, "control-vector-scaled", "repeatable scaled control vector <path:scale> (summed per layer; overrides --esp)")
 	cvecRange := flag.String("control-vector-layer-range", "4:44", "control vector layer range <first:last> (inclusive)")
 	cvecDir := flag.String("cvec-dir", "per-layer", "control vector direction mode: per-layer or single:L")
 	cvecMode := flag.String("cvec-mode", "project", "control vector application mode: project or add")
-	mmproj := flag.String("mmproj", defaultMMProj, "optional path to Vision mmproj GGUF (empty to disable)")
-	mtp := flag.String("mtp", defaultMTP, "optional path to MTP Q2_0 drafter GGUF (empty to disable)")
+	mmproj := flag.String("mmproj", "", "path to Vision mmproj GGUF (required)")
+	mtp := flag.String("mtp", "", "path to MTP drafter GGUF (required)")
 	mtpSpec := flag.Int("mtp-spec", 0, "optional MTP speculative draft depth (0 = default 3)")
 	mtpCum := flag.Float64("mtp-cum", 0.0, "optional MTP cumulative probability cutoff (0 = default 0.2)")
-	draftVocab := flag.String("draft-vocab", defaultDraftVocab, "optional path to 58,625-word narrowed draft vocab binary")
+	draftVocab := flag.String("draft-vocab", "", "optional path to narrowed draft vocab binary")
 	adaptSwaps := flag.Int("adapt-swaps", 4, "max adaptive VRAM/RAM expert swaps per window (0 = disable adaptive cache)")
 	adaptDecay := flag.Float64("adapt-decay", 0.99, "adaptive cache exponential decay per window")
 	adaptEvery := flag.Int("adapt-every", 16, "adaptive cache evaluation interval in decode windows")
@@ -73,6 +62,19 @@ func main() {
 	})
 	if err := validateElasticFlags(explicitFlags, *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload); err != nil {
 		log.Fatalf("flag error: %v", err)
+	}
+	if err := validateModelFiles(modelFileArgs{
+		Shard1:         *shard1,
+		Shard2:         *shard2,
+		Shard3:         *shard3,
+		MTP:            *mtp,
+		MMProj:         *mmproj,
+		ESP:            *esp,
+		ControlVectors: []engine.ControlVectorSpec(cvecScaled),
+		DraftVocab:     *draftVocab,
+		Profile:        *profile,
+	}); err != nil {
+		log.Fatalf("model file error: %v", err)
 	}
 
 	effKeepVRAM := *keepVRAM
@@ -201,6 +203,75 @@ func validateElasticFlags(explicit map[string]bool, elasticVRAMKeep, elasticSysR
 	}
 	if len(conflicts) > 0 {
 		return fmt.Errorf("elastic memory flags (--elastic-vram-keep-mib / --elastic-sysram-keep-mib) cannot be combined with static memory budget flags: %s", strings.Join(conflicts, ", "))
+	}
+	return nil
+}
+
+type modelFileArgs struct {
+	Shard1         string
+	Shard2         string
+	Shard3         string
+	MTP            string
+	MMProj         string
+	ESP            string
+	ControlVectors []engine.ControlVectorSpec
+	DraftVocab     string
+	Profile        string
+}
+
+func checkRegularFile(flagName, path string) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("%s: %q not accessible: %w", flagName, path, err)
+	}
+	if st.IsDir() {
+		return fmt.Errorf("%s: %q is a directory, expected a file", flagName, path)
+	}
+	return nil
+}
+
+// validateModelFiles enforces that core model files (shard1/2/3, mtp, mmproj) are provided and exist,
+// and that optional files (esp, control-vector-scaled, draft-vocab, profile) exist when non-empty.
+func validateModelFiles(args modelFileArgs) error {
+	required := []struct {
+		flag string
+		path string
+	}{
+		{"-shard1", args.Shard1},
+		{"-shard2", args.Shard2},
+		{"-shard3", args.Shard3},
+		{"-mtp", args.MTP},
+		{"-mmproj", args.MMProj},
+	}
+	for _, r := range required {
+		if strings.TrimSpace(r.path) == "" {
+			return fmt.Errorf("%s is required", r.flag)
+		}
+		if err := checkRegularFile(r.flag, r.path); err != nil {
+			return err
+		}
+	}
+
+	optional := []struct {
+		flag string
+		path string
+	}{
+		{"-esp", args.ESP},
+		{"-draft-vocab", args.DraftVocab},
+		{"-profile", args.Profile},
+	}
+	for _, o := range optional {
+		if strings.TrimSpace(o.path) == "" {
+			continue
+		}
+		if err := checkRegularFile(o.flag, o.path); err != nil {
+			return err
+		}
+	}
+	for _, cv := range args.ControlVectors {
+		if err := checkRegularFile("-control-vector-scaled", cv.Path); err != nil {
+			return err
+		}
 	}
 	return nil
 }
