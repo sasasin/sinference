@@ -1314,9 +1314,10 @@ func (e *Engine) allocScratch() error {
 	if e.scPrevInj, err = allocDevOnly(uint64(T * e.Cfg.HC * 4)); err != nil {
 		return err
 	}
-	// Phase 20: Allocate mid-chain CPU-written buffers (scCPUMiss, scPLEEmb, scLiveBasePos, scWidths, scESPFlag)
-	// in HOST_CACHED PCIe-snoop-coherent WB SysRAM (zero stale RDNA4 GL2 cache lines across SubmitTimeline!).
-	if e.scCPUMiss, e.hCPUMiss, err = allocHostReadF32(T * e.Cfg.D); err != nil {
+	// Allocate per-layer page-aligned scCPUMiss slots [BlockCount][MaxBatchT * D] (48 x 160 KiB = 7.5 MiB)
+	// in HOST_CACHED SysRAM so each layer in single-submit preRecChain47 reads a disjoint slot invalidated
+	// ONCE at Layer 0 start -> zero per-layer 64 MB L2$ flushes AND 100% cache coherency!
+	if e.scCPUMiss, e.hCPUMiss, err = allocHostReadF32(e.Cfg.BlockCount * T * e.Cfg.D); err != nil {
 		return err
 	}
 	if e.scQKVIn, err = allocDevOnly(uint64(T * e.Cfg.HCD * 4)); err != nil {

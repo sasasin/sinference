@@ -165,6 +165,7 @@ void     sinf_vk_destroy_event(sinf_vk_ctx* ctx, VkEvent ev);
 VkResult sinf_vk_set_event(sinf_vk_ctx* ctx, VkEvent ev);
 VkResult sinf_vk_reset_event(sinf_vk_ctx* ctx, VkEvent ev);
 void     sinf_vk_cmd_wait_event_host(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkEvent ev);
+void     sinf_vk_cmd_wait_event_host_noflush(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkEvent ev);
 void     sinf_vk_cmd_copy_buffer(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize size);
 void     sinf_vk_cmd_reset_queries(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkQueryPool qp, uint32_t first, uint32_t count);
 void     sinf_vk_cmd_write_timestamp(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkFlags64 stage, VkQueryPool qp, uint32_t query);
