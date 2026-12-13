@@ -36,6 +36,7 @@ type PrefixCheckpoint struct {
 	idxPoolCount [12]int
 	idxKTail     [12][][]float32 // trailing (Pos % 4) unpooled raw K rows
 	idxKRawLen   int
+	mtpIdxKTail  [][]float32 // trailing unpooled raw K rows for MTP Drafter
 }
 
 func mmapOffHeapBytes(sz uint64) ([]byte, error) {
@@ -164,6 +165,15 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 	}
 
 	slabBytes := e.checkpointGPUSlabBytes(st)
+	needSys := slabBytes
+	if e.cpStageBuf == nil || e.cpStageBuf.Size < slabBytes {
+		needSys += slabBytes
+	}
+	// Honor elastic-sysram-keep: evict older checkpoints first if tight, and NEVER evict Tier-2 RAM
+	// experts just to hoard checkpoints — skip saving cleanly if SysRAM headroom is still below keep!
+	if !e.ensureSysRAMBudget(st, needSys, false) {
+		return nil
+	}
 	if err := e.ensureCheckpointStageBuf(slabBytes); err != nil {
 		return err
 	}
@@ -227,12 +237,27 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 			cp.idxPoolFlat[qi] = flat
 		}
 		remStart := nP * e.Cfg.CompressRatio
-		if remStart < len(st.idxKRaw[l]) {
-			tailN := len(st.idxKRaw[l]) - remStart
+		if remStart < st.idxKRaw[l].Len() {
+			tailN := st.idxKRaw[l].Len() - remStart
 			cp.idxKTail[qi] = make([][]float32, tailN)
 			for j := 0; j < tailN; j++ {
-				if row := st.idxKRaw[l][remStart+j]; row != nil {
+				if row := st.idxKRaw[l].Get(remStart + j); row != nil {
 					cp.idxKTail[qi][j] = append([]float32(nil), row...)
+				}
+			}
+		}
+	}
+	if e.mtp != nil && st.Pos > 1 {
+		mtpLen := st.Pos - 1
+		mRemStart := (mtpLen / e.Cfg.CompressRatio) * e.Cfg.CompressRatio
+		if mRemStart < e.mtp.idxKRaw.Len() {
+			mTailN := mtpLen - mRemStart
+			if mTailN > 0 {
+				cp.mtpIdxKTail = make([][]float32, mTailN)
+				for j := 0; j < mTailN; j++ {
+					if row := e.mtp.idxKRaw.Get(mRemStart + j); row != nil {
+						cp.mtpIdxKTail[j] = append([]float32(nil), row...)
+					}
 				}
 			}
 		}
@@ -332,21 +357,22 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 			st.idxPooled[l] = st.idxPooled[l][:0]
 		}
 
-		raw := make([][]float32, cp.idxKRawLen)
 		remStart := nP * e.Cfg.CompressRatio
-		for j, row := range cp.idxKTail[qi] {
-			if row != nil && remStart+j < len(raw) {
-				raw[remStart+j] = append([]float32(nil), row...)
+		st.idxKRaw[l].ResetAt(remStart)
+		for _, row := range cp.idxKTail[qi] {
+			if row != nil {
+				st.idxKRaw[l].Append(append([]float32(nil), row...))
+			} else {
+				st.idxKRaw[l].Append(nil)
 			}
 		}
-		st.idxKRaw[l] = raw
 		if st.kvLayers[l] != nil {
 			st.kvLayers[l].RollbackToPos(cp.Pos)
 		}
 	}
 
 	if e.mtp != nil {
-		e.mtp.Rollback(cp.Pos)
+		e.mtp.RollbackWithTail(cp.Pos, cp.mtpIdxKTail)
 	}
 
 	// Drop any checkpoints strictly after cp.Pos (they belonged to the diverged suffix!)
