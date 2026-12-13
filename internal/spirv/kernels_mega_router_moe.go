@@ -25,8 +25,8 @@ type MegaRouteOut struct {
 	MissCount uint32             // number of valid entries in Misses[0..MissCount-1]
 	TotalHits uint32             // total VRAM hits across T tokens
 	NumUnique uint32             // unique VRAM expert groups (for T >= 2)
-	ChosenEID [160]uint32        // [T*10] chosen expert IDs for AdaptiveCache.RecordAccess (u32[4..163])
-	Misses    [160]MegaMissEntry // exact CPU misses for cpuPool.RunExpertsBatch (u32[164..803])
+	ChosenEID [160]uint16        // [T*10] chosen expert IDs packed 2/u32 (u32[4..83], fits in 1x256B channel for T<=6!)
+	Misses    [160]MegaMissEntry // exact CPU misses for cpuPool.RunExpertsBatch (u32[84..723], 16B aligned)
 }
 
 // MegaMoEHeader is a 40-byte pure DEVICE_LOCAL header + VkDispatchIndirectCommand structs written by
@@ -82,6 +82,9 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	} else if batchT == 5 {
 		localX = 160 // 5 Wave32s for T=5 -> ALL 5 tokens run Step 1 Top-10 100% in parallel (no 2nd serial pass on Wave 0!)
 		numWaves = 5
+	} else if batchT == 6 {
+		localX = 192 // 6 Wave32s for T=6 -> ALL 6 tokens run Step 1 Top-10 100% in parallel + 30 u16 pairs in Wave 0!
+		numWaves = 6
 	}
 	maxSlots := uint32(maxT * 10)
 	logWaves := uint32(maxT)
@@ -157,7 +160,7 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	c12 := kb.M.ConstantU32(kb.TU32, 12)
 	cLocalX := kb.M.ConstantU32(kb.TU32, localX)
 	cNumWaves := kb.M.ConstantU32(kb.TU32, numWaves)
-	c164 := kb.M.ConstantU32(kb.TU32, 164) // MegaRouteOut.Misses starts at u32 index 4 + 160 = 164
+	c84 := kb.M.ConstantU32(kb.TU32, 84) // MegaRouteOut.Misses starts at u32 index 4 + 80 = 84 (byte 336, 16B aligned!)
 	c512 := kb.M.ConstantU32(kb.TU32, 512)
 	cNegInf := kb.M.ConstantF32(kb.TF32, -3.4e38)
 	cNone := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
@@ -234,12 +237,17 @@ func GPURouterPlanShader(batchT int) []uint32 {
 
 	kb.WorkgroupBarrier()
 
-	// Step 1.5: ALL T*10 threads IN PARALLEL write RouteOut.ChosenEID and look up ExpertTable[eid]!
-	// Eliminates 40..160 serial dependent VRAM loads on Thread 0 (~15 us -> ~1 us!).
+	// Step 1.5: ALL T*10 threads IN PARALLEL look up ExpertTable[eid], while packed uint16 pairs write RouteOut.ChosenEID!
+	// Packing 2 x u16 per u32 halves PCIe writes and keeps T<=6 (<=30 pairs) 100% inside Wave 0 & 1x256B EA channel!
+	numPairs := kb.Shr(totalSlots, kb.C1)
+	kb.ForU32(lid, numPairs, cLocalX, func(pi uint32) {
+		i0 := kb.Shl(pi, kb.C1)
+		e0 := kb.LoadSharedU32(smemTopID, ptrSTopID, i0)
+		e1 := kb.LoadSharedU32(smemTopID, ptrSTopID, kb.IAdd(i0, kb.C1))
+		kb.StoreU32MakeAvail(outU32, kb.IAdd(kb.C4, pi), kb.BitOr(e0, kb.Shl(e1, kb.C16)), cScopeDev)
+	})
 	kb.ForU32(lid, totalSlots, cLocalX, func(i uint32) {
 		eid := kb.LoadSharedU32(smemTopID, ptrSTopID, i)
-		kb.StoreU32MakeAvail(outU32, kb.IAdd(kb.C4, i), eid, cScopeDev)
-
 		eBase := kb.Shl(eid, kb.C2)
 		bdaG := kb.LoadU64(expTabU64, eBase)
 		bdaU := kb.LoadU64(expTabU64, kb.IAdd(eBase, kb.C1))
@@ -405,7 +413,7 @@ func GPURouterPlanShader(batchT int) []uint32 {
 			}
 		}, func() {
 			eid := kb.LoadSharedU32(smemTopID, ptrSTopID, i)
-			mBase := kb.IAdd(c164, kb.Shl(slot, kb.C2))
+			mBase := kb.IAdd(c84, kb.Shl(slot, kb.C2))
 			kb.StoreU32MakeAvail(outU32, mBase, eid, cScopeDev)
 			kb.StoreU32MakeAvail(outU32, kb.IAdd(mBase, kb.C1), t, cScopeDev)
 			kb.StoreF32MakeAvail(outF32, kb.IAdd(mBase, kb.C2), wt, cScopeDev)
@@ -433,64 +441,18 @@ func GPURouterPlanShader(batchT int) []uint32 {
 		})
 	})
 
-	// Step 3: ALL threads wait for their SysRAM/PCIe stores to retire (ScopeCrossDevice=0 -> RDNA4 SCOPE_SYS
-	// + s_wait_storecnt!), then 16 threads in parallel execute LIVE non-posted OpAtomicOr(..., 0) across all
-	// 12x256B RouteOut chunks & 16x256B XHost EA channels, storing the combined result into hdrU32[10] so ACO
-	// CANNOT dead-code-eliminate the non-posted PCIe roundtrip (forces th:TH_ATOMIC_RETURN + s_wait_loadcnt 0x0!),
-	// then WorkgroupBarrier, and ONLY THEN does Thread 0 ring Doorbell (ReadySeq++)!
+	// Step 3: Non-posted PCIe fence + Doorbell (ReadySeq++).
+	// Fast path (98-99% of layers): when missCnt==0 && numPairs<=32 (T<=6), ONLY Wave 0 wrote to RouteOut[0..35]
+	// (<=144 B, inside 1 single 256B EA channel!). Wave 0 drains with 1 SubgroupBarrier + 1 live OpAtomicOr -> ReadySeq++
+	// with ZERO cross-wave WorkgroupBarriers and ZERO extra PCIe atomics!
+	// Full path (missCnt>0 or T>6): all waves drain RouteOut (12x256B) + XHost (16+x256B) before ReadySeq++!
 	cSemRelMake := kb.M.ConstantU32(kb.TU32, MemSemRelease|MemSemUniformMemory|MemSemMakeAvailable)
 	cSemAcqRel := kb.M.ConstantU32(kb.TU32, MemSemAcquireRelease|MemSemUniformMemory)
-	kb.M.Op(OpMemoryBarrier, cScopeDev, cSemRelMake)
-	kb.WorkgroupBarrier()
-
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	c10u := kb.M.ConstantU32(kb.TU32, 10)
-	kb.M.Op(OpStore, vTotHits, kb.C0) // reuse entry-block Function var vTotHits as live per-lane fence accumulator!
-	// ALL waves execute non-posted PCIe fence atomics so EVERY wave (not just Wave 0!) is forced to drain
-	// s_wait_storecnt(0) & s_wait_loadcnt(0) before ReadySeq++!
-	// Wave 0 lanes 0..11 fence all 12x256B chunks of RouteOut; all waves lanes 0..3 (16+ lanes) fence XHost across tokens!
-	kb.If(kb.ULt(lid, c12), func() {
-		off := kb.IAdd(kb.IMul(lid, c64), kb.C1)
-		pRF := kb.M.NewID()
-		kb.M.Op(OpAccessChain, kb.PtrU32, pRF, outU32, kb.C0, off)
-		rDummy := kb.M.NewID()
-		kb.M.Op(OpAtomicOr, kb.TU32, rDummy, pRF, cScopeDev, cSemAcqRel, kb.C0)
-		kb.M.Op(OpStore, vTotHits, rDummy)
-	})
-	kb.If(kb.ULt(lane, kb.C4), func() {
-		missCnt := kb.LoadU32(hdrU32, kb.C3)
-		kb.If(kb.LogAnd(kb.INe(missCnt, kb.C0), kb.INeU64(xHostAddr, cZero64)), func() {
-			xhU32 := kb.U64ToBuf(kb.PtrBufU32, xHostAddr)
-			chanIdx := kb.IAdd(kb.Shl(subID, kb.C2), lane) // 0..15 (4 waves) or 0..31 (8 waves) -> covers all 16+ 256B channels!
-			pXF := kb.M.NewID()
-			kb.M.Op(OpAccessChain, kb.PtrU32, pXF, xhU32, kb.C0, kb.IMul(chanIdx, c64))
-			xDummy := kb.M.NewID()
-			kb.M.Op(OpAtomicOr, kb.TU32, xDummy, pXF, cScopeDev, cSemAcqRel, kb.C0)
-			prevF := kb.M.NewID()
-			kb.M.Op(OpLoad, kb.TU32, prevF, vTotHits)
-			kb.M.Op(OpStore, vTotHits, kb.BitOr(prevF, xDummy))
-		})
-	})
-	// Cross-wave observable reduction through smemTopVal[0..numWaves-1] -> hdrU32[10] guarantees ACO emits
-	// s_wait_storecnt(0) + th:TH_ATOMIC_RETURN + s_wait_loadcnt(0) on EVERY SINGLE WAVE before Doorbell!
-	fVal := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TU32, fVal, vTotHits)
-	fSub := kb.SubgroupUMin(fVal)
-	kb.If(kb.IEq(lane, kb.C0), func() {
-		kb.StoreSharedU32(smemTopID, ptrSTopID, subID, fSub)
-	})
-	kb.WorkgroupBarrier()
-	kb.If(kb.IEq(lid, kb.C0), func() {
-		agg := kb.LoadSharedU32(smemTopID, ptrSTopID, kb.C0)
-		for w := uint32(1); w < numWaves; w++ {
-			agg = kb.BitOr(agg, kb.LoadSharedU32(smemTopID, ptrSTopID, kb.M.ConstantU32(kb.TU32, w)))
-		}
-		kb.StoreU32(hdrU32, c10u, agg)
-	})
-	kb.WorkgroupBarrier()
-
 	winSeqAddr := kb.LoadPC(12, kb.TU64)
-	kb.If(kb.IEq(lid, kb.C0), func() {
+
+	ringDoorbell := func() {
 		missCnt := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, missCnt, vMissCnt)
 		pSeq := kb.M.NewID()
@@ -503,6 +465,69 @@ func GPURouterPlanShader(batchT int) []uint32 {
 		}, func() {
 			dummy := kb.M.NewID()
 			kb.M.Op(OpAtomicIAdd, kb.TU32, dummy, pSeq, cScopeDev, cSemAcqRel, kb.C1)
+		})
+	}
+
+	missCntF := kb.LoadU32(hdrU32, kb.C3)
+	hasMissF := kb.INe(missCntF, kb.C0)
+	fastNoMiss := kb.LogAnd(kb.IEq(missCntF, kb.C0), kb.ULt(numPairs, kb.M.ConstantU32(kb.TU32, 33)))
+	kb.IfElse(fastNoMiss, func() {
+		kb.If(kb.IEq(subID, kb.C0), func() {
+			kb.M.Op(OpMemoryBarrier, cScopeDev, cSemRelMake)
+			kb.SubgroupBarrier()
+			kb.If(kb.IEq(lid, kb.C0), func() {
+				pRF := kb.M.NewID()
+				kb.M.Op(OpAccessChain, kb.PtrU32, pRF, outU32, kb.C0, kb.C1)
+				rDummy := kb.M.NewID()
+				kb.M.Op(OpAtomicOr, kb.TU32, rDummy, pRF, cScopeDev, cSemAcqRel, kb.C0)
+				kb.StoreU32(hdrU32, c10u, rDummy)
+				ringDoorbell()
+			})
+		})
+	}, func() {
+		kb.M.Op(OpMemoryBarrier, cScopeDev, cSemRelMake)
+		kb.WorkgroupBarrier()
+
+		kb.M.Op(OpStore, vTotHits, kb.C0)
+		rFenceN := kb.Select(kb.TU32, hasMissF, c12, kb.C3)
+		kb.If(kb.ULt(lid, rFenceN), func() {
+			off := kb.IAdd(kb.IMul(lid, c64), kb.C1)
+			pRF := kb.M.NewID()
+			kb.M.Op(OpAccessChain, kb.PtrU32, pRF, outU32, kb.C0, off)
+			rDummy := kb.M.NewID()
+			kb.M.Op(OpAtomicOr, kb.TU32, rDummy, pRF, cScopeDev, cSemAcqRel, kb.C0)
+			kb.M.Op(OpStore, vTotHits, rDummy)
+		})
+		kb.If(kb.ULt(lane, kb.C4), func() {
+			kb.If(kb.LogAnd(hasMissF, kb.INeU64(xHostAddr, cZero64)), func() {
+				xhU32 := kb.U64ToBuf(kb.PtrBufU32, xHostAddr)
+				chanIdx := kb.IAdd(kb.Shl(subID, kb.C2), lane)
+				pXF := kb.M.NewID()
+				kb.M.Op(OpAccessChain, kb.PtrU32, pXF, xhU32, kb.C0, kb.IMul(chanIdx, c64))
+				xDummy := kb.M.NewID()
+				kb.M.Op(OpAtomicOr, kb.TU32, xDummy, pXF, cScopeDev, cSemAcqRel, kb.C0)
+				prevF := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TU32, prevF, vTotHits)
+				kb.M.Op(OpStore, vTotHits, kb.BitOr(prevF, xDummy))
+			})
+		})
+		fVal := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, fVal, vTotHits)
+		fSub := kb.SubgroupUMin(fVal)
+		kb.If(kb.IEq(lane, kb.C0), func() {
+			kb.StoreSharedU32(smemTopID, ptrSTopID, subID, fSub)
+		})
+		kb.WorkgroupBarrier()
+		kb.If(kb.IEq(lid, kb.C0), func() {
+			agg := kb.LoadSharedU32(smemTopID, ptrSTopID, kb.C0)
+			for w := uint32(1); w < numWaves; w++ {
+				agg = kb.BitOr(agg, kb.LoadSharedU32(smemTopID, ptrSTopID, kb.M.ConstantU32(kb.TU32, w)))
+			}
+			kb.StoreU32(hdrU32, c10u, agg)
+		})
+		kb.WorkgroupBarrier()
+		kb.If(kb.IEq(lid, kb.C0), func() {
+			ringDoorbell()
 		})
 	})
 

@@ -741,10 +741,11 @@ type HCWriteNormBatchPushConst struct {
 	ESPDirAddr  uint64  // 40: [2560] F32 unit vector
 	ESPFlagAddr uint64  // 48: pointer to uint32 (0=off, 1=project, 2=add) in ReBAR
 	D           uint32  // 56: 2560
-	HasPrev     uint32  // 60: bit 0 = flush PrevOut, bit 1 (2) = also add CPUMissAddr into PrevOut!
+	HasPrev     uint32  // 60: bit 0 = flush PrevOut, bit 1 (2) = add CPUMissAddr, bit 2 (4) = dynamic check MoEHdrAddr[3]!=0!
 	DoNorm      uint32  // 64: 0 or 1
 	ESPScale    float32 // 68
-	CPUMissAddr uint64  // 72: optional [T, 2560] F32 CPU miss buffer in ReBAR (used when HasPrev & 2 != 0)
+	CPUMissAddr uint64  // 72: optional [T, 2560] F32 CPU miss buffer in HOST_CACHED GTT
+	MoEHdrAddr  uint64  // 80: optional [16] u32 MegaMoEHeader in VRAM (used when HasPrev & 4 != 0)
 }
 
 // HCWriteNormBatchShader runs Grid=(4, T, 1), local_size_x=256.
@@ -754,13 +755,18 @@ func HCWriteNormBatchShader() []uint32 {
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32,
-		PCTypeU64,
+		PCTypeU64, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 60, 64, 68, 72}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 60, 64, 68, 72, 80}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
 	smem, ptrSmem := kb.DeclareWorkgroupF32(8)
+	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
 	kb.BeginMain(localX)
+
+	vAddMiss := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vAddMiss, StorageFunction)
+	kb.M.Op(OpStore, vAddMiss, kb.C0)
 
 	c := kb.WGIdX()   // stream 0..3
 	tok := kb.WGIdY() // token 0..T-1
@@ -781,6 +787,7 @@ func HCWriteNormBatchShader() []uint32 {
 	doNorm := kb.LoadPC(9, kb.TU32)
 	espScale := kb.LoadPC(10, kb.TF32)
 	cpuMissAddr := kb.LoadPC(11, kb.TU64)
+	moeHdrAddr := kb.LoadPC(12, kb.TU64)
 
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
 	cf2 := kb.M.ConstantF32(kb.TF32, 2.0)
@@ -812,7 +819,15 @@ func HCWriteNormBatchShader() []uint32 {
 	kb.If(kb.INe(kb.BitAnd(hasPrev, kb.C1), kb.C0), func() {
 		inj := kb.LoadF32(prevInjBuf, tokInjIdx)
 		sc := kb.FMul(cf2, kb.Sigmoid(kb.FMul(inj, kb.CFQuarter)))
-		addMiss := kb.INe(kb.BitAnd(hasPrev, kb.C2), kb.C0)
+		kb.M.Op(OpStore, vAddMiss, kb.Select(kb.TU32, kb.INe(kb.BitAnd(hasPrev, kb.C2), kb.C0), kb.C1, kb.C0))
+		kb.If(kb.INe(kb.BitAnd(hasPrev, kb.C4), kb.C0), func() {
+			hdrU32 := kb.U64ToBuf(kb.PtrBufU32, moeHdrAddr)
+			mc := kb.LoadU32(hdrU32, kb.C3)
+			kb.M.Op(OpStore, vAddMiss, kb.Select(kb.TU32, kb.INe(mc, kb.C0), kb.C1, kb.C0))
+		})
+		addMissU := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, addMissU, vAddMiss)
+		addMiss := kb.INe(addMissU, kb.C0)
 		kb.IfElse(addMiss, func() {
 			cpuMissV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, cpuMissAddr)
 			cScopeDev := kb.M.ConstantU32(kb.TU32, ScopeDevice)

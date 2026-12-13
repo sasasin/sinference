@@ -12,19 +12,22 @@ import (
 	"github.com/sasasin/sinference/internal/vk"
 )
 
-const megaNumWGs uint32 = 192 // 192 resident WGs x 128 threads = 3 WGs/CU on R9700 (64 CUs, 100% deadlock-free!)
+const (
+	megaNumWGs     uint32 = 192  // 192 resident WGs x 128 threads = 3 WGs/CU on R9700 (64 CUs, 100% deadlock-free!)
+	routeOutStride uint64 = 3072 // per-layer MegaRouteOut stride (256B aligned, > sizeof(MegaRouteOut)=2832B)
+)
 
 type megaState struct {
 	pipeQSAHC       [4]*vk.ComputePipeline // T = 1..4 (legacy resident MegaHCRead)
 	pipeQSAFFN      [4]*vk.ComputePipeline // T = 1..4 (legacy resident MegaFFNPrep)
-	pipeHCDownSiLU  [5]*vk.ComputePipeline // T = 1..5 full-grid 320-WG (5 WGs/CU) pure-FP32 hc_down + SiLU!
+	pipeHCDownSiLU  [6]*vk.ComputePipeline // T = 1..6 full-grid 320-WG (5 WGs/CU) pure-FP32 hc_down + SiLU!
 	pipeHCUpMix     [8]*vk.ComputePipeline // T = 1..8 full-grid 640-WG (10 WGs/CU) LDS hc_up + HCMixUp!
 	pipeHCUpMixHost [8]*vk.ComputePipeline // T = 1..8 full-grid 640-WG LDS hc_up + HCMixUp + scXHost!
-	pipeRouterShDot [8]*vk.ComputePipeline // T = 1..8 full-grid 128-WG LDS-tiled Router + ShDot!
-	pipeShGateUp    [5]*vk.ComputePipeline // T = 1..5 full-grid 160-WG pure-FP32 LDS-tiled SharedGate+Up+SwiGLU!
+	pipeRouterShDot [8]*vk.ComputePipeline // T = 1..8 full-grid 512-WG Router + ShDot!
+	pipeShGateUp    [6]*vk.ComputePipeline // T = 1..6 full-grid 160-WG pure-FP32 LDS-tiled SharedGate+Up+SwiGLU!
 	pipeConvL2      *vk.ComputePipeline    // zero-global-barrier fused GDNConv + GDNL2Norm!
-	pipeGPURoute    [5]*vk.ComputePipeline // T = 1..5 GPU Top-10 Router + VRAM Hit/Uniq Plan + Doorbell!
-	pipeGPURouteDyn *vk.ComputePipeline    // Dynamic T = 6..16 GPU Top-10 Router + Doorbell (WideSuffix!)
+	pipeGPURoute    [6]*vk.ComputePipeline // T = 1..6 GPU Top-10 Router + VRAM Hit/Uniq Plan + Doorbell!
+	pipeGPURouteDyn *vk.ComputePipeline    // Dynamic T = 7..16 GPU Top-10 Router + Doorbell (WideSuffix!)
 
 	barBuf        *vk.Buffer // 64 B pure DEVICE_LOCAL zero-initialized once
 	gdnHCDescBuf  *vk.Buffer // 36 GDN layers HC_attn descriptors
@@ -32,13 +35,14 @@ type megaState struct {
 	qsaHCDescBuf  *vk.Buffer // 12 QSA layers + slot 12 = output_hc
 	qsaFFNDescBuf *vk.Buffer // 12 QSA layers FFNPrep descriptors
 
-	// GPU-driven Router + Doorbell buffers
-	expTableBuf *vk.Buffer               // 24,576 x 32 B ReBAR write-only mirror of expertLocs
-	hExpTable   []spirv.ExpertTableEntry // mapped ReBAR slice
-	moeHdrBuf   *vk.Buffer               // 16 B pure DEVICE_LOCAL MegaMoEHeader
-	routeOutBuf *vk.Buffer               // HOST_COHERENT SysRAM MegaRouteOut (GPU->CPU Doorbell!)
-	hRouteOut   *spirv.MegaRouteOut
-	doorbellSeq uint32
+	// GPU-driven Router + Per-Layer Doorbell buffers (48 disjoint slots -> zero inter-layer overwrite in 1-CB chain!)
+	expTableBuf      *vk.Buffer               // 24,576 x 32 B ReBAR write-only mirror of expertLocs
+	hExpTable        []spirv.ExpertTableEntry // mapped ReBAR slice
+	moeHdrBuf        *vk.Buffer               // 64 B pure DEVICE_LOCAL MegaMoEHeader + VkDispatchIndirectCommands
+	routeOutBuf      *vk.Buffer               // 48 x 3072 B HOST_CACHED SysRAM MegaRouteOut (GPU->CPU Doorbell!)
+	hRouteOut        [48]*spirv.MegaRouteOut
+	layerDoorbellSeq [48]uint32
+	layerEv          [48]*vk.Event // Per-layer Vulkan 1.4 VkEvent for single-submit preRecChain47!
 
 	qsaLayerIdx []int // layer -> 0..11 for QSA (-1 for GDN)
 
@@ -53,8 +57,11 @@ type megaState struct {
 	preRecFullQSA    [MaxBatchT][2][12]*vk.CommandBuffer
 	preRecLMHead     [MaxBatchT][2][2]*vk.CommandBuffer
 	preRecQSARec     [MaxBatchT]bool
-	preRecQSASysID   [MaxBatchT]uint64
-	preRecLMHeadRec  [MaxBatchT][2]bool
+	preRecQSASysID     [MaxBatchT]uint64
+	preRecLMHeadRec    [MaxBatchT][2]bool
+	preRecChain47      [MaxBatchT][2][2]*vk.CommandBuffer
+	preRecChain47Rec   [MaxBatchT][2]bool
+	preRecChain47SysID [MaxBatchT][2]uint64
 }
 
 func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) error {
@@ -142,25 +149,25 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 		e.registerPipeline(ms.pipeGPURoute[bt-1], fmt.Sprintf("Mega_GPURouter_T%d", bt))
 	}
 	for bt := 5; bt <= 8; bt++ {
-		if bt == 5 {
-			if ms.pipeHCDownSiLU[4], err = e.vkCtx.CreateComputePipeline(spirv.DecodeHCDownSiLUShader(5), hcDnPcSz, 32); err != nil {
+		if bt <= 6 {
+			if ms.pipeHCDownSiLU[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.DecodeHCDownSiLUShader(bt), hcDnPcSz, 32); err != nil {
 				e.mega = ms
 				e.closeMegakernel()
-				return fmt.Errorf("DecodeHCDownSiLU(T=5): %w", err)
+				return fmt.Errorf("DecodeHCDownSiLU(T=%d): %w", bt, err)
 			}
-			e.registerPipeline(ms.pipeHCDownSiLU[4], "Decode_HCDownSiLU_T5")
-			if ms.pipeShGateUp[4], err = e.vkCtx.CreateComputePipeline(spirv.DecodeSharedGateUpSwiGLUShader(5), shGuPcSz, 32); err != nil {
+			e.registerPipeline(ms.pipeHCDownSiLU[bt-1], fmt.Sprintf("Decode_HCDownSiLU_T%d", bt))
+			if ms.pipeShGateUp[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.DecodeSharedGateUpSwiGLUShader(bt), shGuPcSz, 32); err != nil {
 				e.mega = ms
 				e.closeMegakernel()
-				return fmt.Errorf("DecodeSharedGateUpSwiGLU(T=5): %w", err)
+				return fmt.Errorf("DecodeSharedGateUpSwiGLU(T=%d): %w", bt, err)
 			}
-			e.registerPipeline(ms.pipeShGateUp[4], "Decode_ShGateUpSwi_T5")
-			if ms.pipeGPURoute[4], err = e.vkCtx.CreateComputePipeline(spirv.GPURouterPlanShader(5), rtrPcSz, 32); err != nil {
+			e.registerPipeline(ms.pipeShGateUp[bt-1], fmt.Sprintf("Decode_ShGateUpSwi_T%d", bt))
+			if ms.pipeGPURoute[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.GPURouterPlanShader(bt), rtrPcSz, 32); err != nil {
 				e.mega = ms
 				e.closeMegakernel()
-				return fmt.Errorf("GPURouterPlan(T=5): %w", err)
+				return fmt.Errorf("GPURouterPlan(T=%d): %w", bt, err)
 			}
-			e.registerPipeline(ms.pipeGPURoute[4], "Mega_GPURouter_T5")
+			e.registerPipeline(ms.pipeGPURoute[bt-1], fmt.Sprintf("Mega_GPURouter_T%d", bt))
 		}
 		if ms.pipeHCUpMix[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.DecodeHCUpMixShader(bt, false), hcUpPcSz, 32); err != nil {
 			e.mega = ms
@@ -217,8 +224,8 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 	}
 	ms.hExpTable = unsafe.Slice((*spirv.ExpertTableEntry)(expPtr), totalExps)
 
-	// HOST_COHERENT SysRAM Doorbell & RouteOut buffer
-	outBytes := uint64((int(unsafe.Sizeof(spirv.MegaRouteOut{})) + 63) &^ 63)
+	// HOST_COHERENT SysRAM Per-Layer Doorbell & RouteOut buffer (48 x 3072 B = 144 KiB)
+	outBytes := uint64(e.Cfg.BlockCount) * routeOutStride
 	if ms.routeOutBuf, err = e.vkCtx.CreateBuffer(outBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0); err != nil {
 		e.mega = ms
 		e.closeMegakernel()
@@ -230,8 +237,15 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 		e.closeMegakernel()
 		return fmt.Errorf("map routeOut doorbell: %w", err)
 	}
-	ms.hRouteOut = (*spirv.MegaRouteOut)(outPtr)
-	*ms.hRouteOut = spirv.MegaRouteOut{}
+	for l := 0; l < e.Cfg.BlockCount && l < 48; l++ {
+		ms.hRouteOut[l] = (*spirv.MegaRouteOut)(unsafe.Add(outPtr, uintptr(l)*uintptr(routeOutStride)))
+		*ms.hRouteOut[l] = spirv.MegaRouteOut{}
+		if ms.layerEv[l], err = e.vkCtx.CreateEvent(); err != nil {
+			e.mega = ms
+			e.closeMegakernel()
+			return fmt.Errorf("create layer event %d: %w", l, err)
+		}
+	}
 
 	// Build compact MegaQSAHCDesc tables for all 36 GDN layers (HC_attn & FFNPrep), 12 QSA layers, and output_hc!
 	gdnHCDescs := make([]spirv.MegaQSAHCDesc, 36)
@@ -384,6 +398,171 @@ func (e *Engine) sessSysBDASig(sess *SessionState) uint64 {
 	return sig
 }
 
+// ensurePreRecChain47 lazily pre-records ONE SINGLE SIMULTANEOUS_USE command buffer containing
+// PLE + ALL 47 layers (Layers 1..47: 35 GDN + 12 QSA, using Vulkan 1.4 VkEvent hardware CP WAIT_REG_MEM) + LMHead [+ Argmax]!
+func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error {
+	ms := e.mega
+	if ms == nil || bt < 1 || bt > MaxBatchT || mode < 0 || mode > 1 {
+		return fmt.Errorf("invalid preRecChain47 T=%d mode=%d", bt, mode)
+	}
+	if !ms.preRecRecorded[bt-1] {
+		if err := e.recordPreRecGDNForT(sess, bt); err != nil {
+			return err
+		}
+	}
+	sysSig := e.sessSysBDASig(sess)
+	if sysSig == 0 {
+		return fmt.Errorf("sys KV backing not allocated")
+	}
+	if ms.preRecChain47Rec[bt-1][mode] && ms.preRecChain47SysID[bt-1][mode] == sysSig {
+		return nil
+	}
+	cfg := &e.Cfg
+	commit := (bt == 1)
+	for wmPLE := 0; wmPLE < 2; wmPLE++ {
+		cb := ms.preRecChain47[bt-1][wmPLE][mode]
+		if cb == nil {
+			var err error
+			if cb, err = e.vkCtx.AllocCommandBuffer(e.cmdPool); err != nil {
+				return err
+			}
+		}
+		if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
+			return err
+		}
+		e.vkCtx.CmdBarrierCompute(cb)
+		if cfg.PLELayer < cfg.BlockCount && e.layers[cfg.PLELayer].hasPLE {
+			pl := &e.layers[cfg.PLELayer]
+			hp := uint32(1)
+			if wmPLE == 1 {
+				hp |= 2
+			}
+			pcFlush := spirv.HCWriteNormBatchPushConst{
+				RAddr: e.scR.BDA, XNAddr: e.scXN.BDA, NormWAddr: pl.hcAttnNorm,
+				PrevOutAddr: e.scPrevOut.BDA, PrevInjAddr: e.scPrevInj.BDA,
+				ESPFlagAddr: e.scESPFlag.BDA,
+				D: uint32(cfg.D), HasPrev: hp, DoNorm: 0,
+				CPUMissAddr: e.scCPUMiss.BDA,
+			}
+			e.vkCtx.CmdBindDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcFlush), uint32(unsafe.Sizeof(pcFlush)), 4, uint32(bt), 1)
+			e.cmdMatVecBatch(cb, pl.pleKey, e.scPLEEmb.BDA, e.scPLEKey.BDA, bt, 1.0, 0)
+			e.cmdMatVecBatch(cb, pl.pleValue, e.scPLEEmb.BDA, e.scPLEVal.BDA, bt, 1.0, 0)
+			e.vkCtx.CmdBarrierCompute(cb)
+
+			pcPLE := spirv.PLEBatchPushConst{
+				RAddr: e.scR.BDA, KeyAddr: e.scPLEKey.BDA, ValAddr: e.scPLEVal.BDA,
+				NormKeyAddr: pl.pleNormKeyGPU, NormQAddr: pl.pleNormQueryGPU, NormConvAddr: pl.pleNormConvGPU,
+				ConvWAddr: pl.pleConv1DGPU, HistAddr: sess.pleConvHistBuf.BDA, PendingAddr: sess.plePendingBuf.BDA,
+				BatchT: uint32(bt),
+			}
+			e.vkCtx.CmdBindDispatch(cb, e.pipePLEApply, unsafe.Pointer(&pcPLE), uint32(unsafe.Sizeof(pcPLE)), 4, 1, 1)
+			if commit {
+				e.vkCtx.CmdBarrierCompute(cb)
+				e.vkCtx.CmdBindDispatch(cb, e.pipePLECommit, unsafe.Pointer(&pcPLE), uint32(unsafe.Sizeof(pcPLE)), uint32(cfg.HCD/128), 1, 1)
+			}
+			e.vkCtx.CmdBarrierCompute(cb)
+		}
+		for l := 1; l < cfg.BlockCount; l++ {
+			gl := &e.layers[l]
+			if !gl.isQSA {
+				e.cmdMegaGDNPartADyn(cb, sess, l, bt, commit, l != cfg.PLELayer)
+				e.vkCtx.CmdBarrierCompute(cb)
+				e.cmdGPURouterAndIndirectMoE(cb, l, bt)
+				e.vkCtx.CmdBarrierCompute(cb)
+				e.vkCtx.CmdWaitEventHost(cb, ms.layerEv[l])
+			} else {
+				qIdx := e.qsaLayerIdx[l]
+				ks := sess.kvLayers[l]
+				e.cmdFusedHCRead(cb, bt, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject, true, 5, false, false, false, l-1)
+
+				idxKDst := e.scIdxKRaw.BDA + uint64(qIdx)*uint64(MaxBatchT*cfg.IdxKeyDim*4)
+				e.cmdMatVecBatch(cb, gl.attnQ, e.scX.BDA, e.scQFull.BDA, bt, 1.0, 0)
+				e.cmdMatVecBatch(cb, gl.attnK, e.scX.BDA, e.scKCur.BDA, bt, 1.0, 0)
+				e.cmdMatVecBatch(cb, gl.attnV, e.scX.BDA, e.scVCur.BDA, bt, 1.0, 0)
+				e.cmdMatVecBatch(cb, gl.idxKProj, e.scX.BDA, idxKDst, bt, 1.0, 0)
+				e.vkCtx.CmdBarrierCompute(cb)
+
+				pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+					QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
+					QNormWAddr: gl.attnQNorm, KNormWAddr: gl.attnKNorm,
+					KCacheAddr: sess.qsaKCache[l].BDA, VCacheAddr: sess.qsaVCache[l].BDA,
+					KScaleAddr: sess.qsaKScale[l].BDA, VScaleAddr: sess.qsaVScale[l].BDA,
+					BasePos: 0xFFFFFFFF, ResidentCells: uint32(sess.residentCells),
+					BasePosPtr:      e.scLiveBasePos.BDA,
+					PageToSlotAddr:  ks.pageToSlotBuf.BDA,
+					RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+					RoPEMScale:      e.ropeMScale,
+					KVFlags:         e.kvFlags,
+				}
+				e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1)
+				e.vkCtx.CmdBarrierCompute(cb)
+
+				sysK, sysV, sysKSc, sysVSc := ks.sysBDAs()
+				pcGath := e.kvDirectTransferPC(sess, l, ks.pageToSlotBuf.BDA, 0, 0, bt)
+				pcGath.BasePosPtr = e.scLiveBasePos.BDA
+				e.vkCtx.CmdBindDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), 5, 1, 1)
+
+				pcAttn := spirv.QSAAttentionBatchPushConst{
+					QFullAddr: e.scQFull.BDA,
+					KCacheAddr: sess.qsaKCache[l].BDA, VCacheAddr: sess.qsaVCache[l].BDA,
+					KScaleAddr: sess.qsaKScale[l].BDA, VScaleAddr: sess.qsaVScale[l].BDA,
+					SelAddr: e.scSelIdent.BDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
+					SelStride:      QSASelStride,
+					PageToSlotAddr: ks.pageToSlotBuf.BDA,
+					KVFlags:        e.kvFlags,
+					SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
+				}
+				e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(bt), 1)
+				e.vkCtx.CmdBarrierCompute(cb)
+
+				e.cmdMatVecBatch(cb, gl.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, bt, 1.0, 0)
+				e.vkCtx.CmdBarrierCompute(cb)
+
+				e.cmdFusedFFNPrep(cb, l, bt)
+				e.vkCtx.CmdBarrierCompute(cb)
+				e.cmdGPURouterAndIndirectMoE(cb, l, bt)
+				e.vkCtx.CmdBarrierCompute(cb)
+				e.vkCtx.CmdWaitEventHost(cb, ms.layerEv[l])
+			}
+		}
+		e.cmdFusedHCRead(cb, bt, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, 5, false, false, false, cfg.BlockCount-1)
+		if e.mtp != nil {
+			e.cmdCopyF32(cb, e.scR.BDA, e.scRHost.BDA, bt*cfg.HCD)
+		}
+		if mode == 0 && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil {
+			e.cmdMatVecBatch(cb, e.outputWeight, e.scX.BDA, e.scLogitsDev.BDA, bt, 1.0, 0)
+			e.vkCtx.CmdBarrierCompute(cb)
+			vBytes := uint64(cfg.VocabSize) * 4
+			for t := 0; t < bt; t++ {
+				pcArg1 := spirv.ArgmaxTop1ProbPushConst{
+					LogitsAddr: e.scLogitsDev.BDA + uint64(t)*vBytes,
+					OutAddr:    e.scArgmaxPart.BDA + uint64(t)*64*16,
+					Count:      uint32(cfg.VocabSize),
+				}
+				e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S1, unsafe.Pointer(&pcArg1), uint32(unsafe.Sizeof(pcArg1)), 64, 1, 1)
+			}
+			e.vkCtx.CmdBarrierCompute(cb)
+			for t := 0; t < bt; t++ {
+				pcArg2 := spirv.ArgmaxTop1ProbPushConst{
+					LogitsAddr: e.scArgmaxPart.BDA + uint64(t)*64*16,
+					OutAddr:    e.scTop1Out.BDA + uint64(t)*16,
+					Count:      64,
+				}
+				e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S2, unsafe.Pointer(&pcArg2), uint32(unsafe.Sizeof(pcArg2)), 1, 1, 1)
+			}
+		} else {
+			e.cmdMatVecBatch(cb, e.outputWeight, e.scX.BDA, e.scLogits.BDA, bt, 1.0, 0)
+		}
+		if err := e.vkCtx.EndCmd(cb); err != nil {
+			return err
+		}
+		ms.preRecChain47[bt-1][wmPLE][mode] = cb
+	}
+	ms.preRecChain47Rec[bt-1][mode] = true
+	ms.preRecChain47SysID[bt-1][mode] = sysSig
+	return nil
+}
+
 // ensurePreRecFullChain lazily pre-records PLE + 12 QSA Full-Layer CBs + LMHead CBs for (bt, mode),
 // auto-refreshing QSA CBs if SysRAM KV backing buffers reallocated after a long-context Reset.
 func (e *Engine) ensurePreRecFullChain(sess *SessionState, bt int, mode int) error {
@@ -432,6 +611,8 @@ func (e *Engine) recordPreRecPLEAndQSA(sess *SessionState, bt int, sysSig uint64
 			if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
 				return err
 			}
+			// Cross-CB compute barrier for zero-syncobj Queue-0 FIFO chaining!
+			e.vkCtx.CmdBarrierCompute(cb)
 			hp := uint32(1)
 			if wm == 1 {
 				hp |= 2
@@ -485,6 +666,8 @@ func (e *Engine) recordPreRecPLEAndQSA(sess *SessionState, bt int, sysSig uint64
 			if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
 				return err
 			}
+			// Cross-CB compute barrier for zero-syncobj Queue-0 FIFO chaining!
+			e.vkCtx.CmdBarrierCompute(cb)
 			e.cmdFusedHCRead(cb, bt, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject, true, 1, wm == 1, false, false, l-1)
 
 			idxKDst := e.scIdxKRaw.BDA + uint64(qIdx)*uint64(MaxBatchT*cfg.IdxKeyDim*4)
@@ -558,6 +741,8 @@ func (e *Engine) recordPreRecLMHead(bt int, mode int) error {
 		if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
 			return err
 		}
+		// Cross-CB compute barrier for zero-syncobj Queue-0 FIFO chaining!
+		e.vkCtx.CmdBarrierCompute(cb)
 		e.cmdFusedHCRead(cb, bt, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, 1, wm == 1, false, false, cfg.BlockCount-1)
 		if e.mtp != nil {
 			e.cmdCopyF32(cb, e.scR.BDA, e.scRHost.BDA, bt*cfg.HCD)
@@ -622,6 +807,10 @@ func (e *Engine) recordPreRecGDNForT(sess *SessionState, bt int) error {
 			if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
 				return err
 			}
+			if l > 0 {
+				// Cross-CB compute barrier for zero-syncobj Queue-0 FIFO chaining!
+				e.vkCtx.CmdBarrierCompute(cb)
+			}
 			e.cmdMegaGDNPartA(cb, sess, l, bt, commit, wm == 1)
 			e.vkCtx.CmdBarrierCompute(cb)
 			e.cmdGPURouterAndIndirectMoE(cb, l, bt)
@@ -671,6 +860,11 @@ func (e *Engine) closeMegakernel() {
 			if p != nil {
 				e.vkCtx.DestroyComputePipeline(p)
 			}
+		}
+	}
+	for l := range ms.layerEv {
+		if ms.layerEv[l] != nil {
+			e.vkCtx.DestroyEvent(ms.layerEv[l])
 		}
 	}
 	for _, b := range []*vk.Buffer{ms.barBuf, ms.gdnHCDescBuf, ms.gdnFFNDescBuf, ms.qsaHCDescBuf, ms.qsaFFNDescBuf, ms.expTableBuf, ms.moeHdrBuf, ms.routeOutBuf} {
@@ -745,15 +939,16 @@ func (e *Engine) cmdFusedHCRead(cb *vk.CommandBuffer, T int, normBDA uint64, dow
 		ESPDirAddr: espAddr, ESPFlagAddr: e.scESPFlag.BDA,
 		D: uint32(cfg.D), HasPrev: hp, DoNorm: 1, ESPScale: espSc,
 		CPUMissAddr: e.scCPUMiss.BDA,
+		MoEHdrAddr:  ms.moeHdrBuf.BDA,
 	}
 	e.vkCtx.CmdBindDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcHC), uint32(unsafe.Sizeof(pcHC)), 4, uint32(T), 1)
 	e.vkCtx.CmdBarrierCompute(cb)
 
 	// Parallel: DecodeHCDownSiLU (pure FP32, 320 WGs = 5 WGs/CU) || hcInject (4 WGs)
-	for t0 := 0; t0 < T; t0 += 5 {
+	for t0 := 0; t0 < T; t0 += 6 {
 		bt := T - t0
-		if bt > 5 {
-			bt = 5
+		if bt > 6 {
+			bt = 6
 		}
 		pcDn := spirv.DecodeHCDownSiLUPushConst{
 			WAddr: down.bda,
@@ -817,10 +1012,10 @@ func (e *Engine) cmdFusedFFNPrep(cb *vk.CommandBuffer, l int, T int) {
 		}
 		e.vkCtx.CmdBindDispatch(cb, ms.pipeRouterShDot[bt-1], unsafe.Pointer(&pcRtr), uint32(unsafe.Sizeof(pcRtr)), uint32(cfg.ExpertCount), 1, 1)
 	}
-	for t0 := 0; t0 < T; t0 += 5 {
+	for t0 := 0; t0 < T; t0 += 6 {
 		bt := T - t0
-		if bt > 5 {
-			bt = 5
+		if bt > 6 {
+			bt = 6
 		}
 		xOff := e.scX.BDA + uint64(t0)*uint64(cfg.D)*4
 		pcSh := spirv.DecodeSharedGateUpPushConst{
@@ -841,12 +1036,23 @@ func (e *Engine) cmdFusedFFNPrep(cb *vk.CommandBuffer, l int, T int) {
 //   5. ssmOut
 //   6. Fused FFNPrep (HC_FFN Read + concurrent 128-WG RouterShDot || 160-WG SharedGateUpSwiGLU!)
 func (e *Engine) cmdMegaGDNPartA(cb *vk.CommandBuffer, st *SessionState, l int, T int, commit bool, addCPUMiss bool) {
+	e.cmdMegaGDNPartAEx(cb, st, l, T, commit, addCPUMiss, false)
+}
+
+func (e *Engine) cmdMegaGDNPartADyn(cb *vk.CommandBuffer, st *SessionState, l int, T int, commit bool, dynCPUMiss bool) {
+	e.cmdMegaGDNPartAEx(cb, st, l, T, commit, false, dynCPUMiss)
+}
+
+func (e *Engine) cmdMegaGDNPartAEx(cb *vk.CommandBuffer, st *SessionState, l int, T int, commit bool, addCPUMiss bool, dynCPUMiss bool) {
 	ms := e.mega
 	cfg := &e.Cfg
 	gl := &e.layers[l]
 	gIdx := e.gdnLayerIdx[l]
 
 	hasPrev := uint32(1)
+	if dynCPUMiss {
+		hasPrev = 5
+	}
 	copyR := false
 	espLayer := l - 1
 	if l == 0 {
@@ -925,13 +1131,13 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 		HitReduceAddr: e.scHitReduce.BDA,
 		HitRangeAddr:  e.scHitRange.BDA,
 		MoEHeaderAddr: ms.moeHdrBuf.BDA,
-		RouteOutAddr:  ms.routeOutBuf.BDA,
+		RouteOutAddr:  ms.routeOutBuf.BDA + uint64(l)*routeOutStride,
 		BatchT:        uint32(T),
 		XAddr:         0,             // XHost already written 2 barriers earlier by Decode_HCUpMixHost (StoreF32MakeAvail)!
 		XHostAddr:     e.scXHost.BDA, // Keep non-posted PCIe fence atomics on XHost across all 16 EA channels before Doorbell!
 	}
 	rtrPipe := ms.pipeGPURouteDyn
-	if T <= 5 {
+	if T <= 6 {
 		rtrPipe = ms.pipeGPURoute[T-1]
 	}
 	e.vkCtx.CmdBindDispatch(cb, rtrPipe, unsafe.Pointer(&pcRtr), uint32(unsafe.Sizeof(pcRtr)), 1, 1, 1)
@@ -992,28 +1198,33 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 // and executes any CPU miss experts 100% OVERLAPPED with the GPU's Indirect MoE execution, writing directly into WC ReBAR e.hCPUMiss!
 func (e *Engine) waitDoorbellAndRunCPUMisses(l int, T int, prof *DecodeProfile) (hasMiss bool) {
 	ms := e.mega
-	ms.doorbellSeq++
-	wantSeq := ms.doorbellSeq
+	ms.layerDoorbellSeq[l]++
+	wantSeq := ms.layerDoorbellSeq[l]
+	ro := ms.hRouteOut[l]
 	var tSpin time.Time
 	if e.GPUProf != nil {
 		tSpin = time.Now()
 	}
-	for atomic.LoadUint32(&ms.hRouteOut.ReadySeq) < wantSeq {
+	for atomic.LoadUint32(&ro.ReadySeq) < wantSeq {
 	}
 	if e.GPUProf != nil {
 		e.GPUProf.RecordCPU("Decode/Doorbell", "DoorbellSpinWait", float64(time.Since(tSpin).Microseconds()))
 	}
 
-	missCnt := int(ms.hRouteOut.MissCount)
-	totHits := int64(ms.hRouteOut.TotalHits)
+	missCnt := int(ro.MissCount)
+	totHits := int64(ro.TotalHits)
 	e.Metrics.ExpertVRAMHits.Add(totHits)
 	e.Metrics.ExpertRAMMisses.Add(int64(missCnt))
 
+	// Unblock GPU VkEvent IMMEDIATELY when missCnt == 0 (before CPU-side RecordAccess!) so next layer starts with ~0 stall!
+	if missCnt == 0 && l < len(ms.layerEv) && ms.layerEv[l] != nil {
+		_ = e.vkCtx.SetEvent(ms.layerEv[l])
+	}
 	baseFlat := l * e.Cfg.ExpertCount
 	if e.adapt != nil {
 		nCh := T * 10
 		for i := 0; i < nCh; i++ {
-			e.adapt.RecordAccess(baseFlat + int(ms.hRouteOut.ChosenEID[i]))
+			e.adapt.RecordAccess(baseFlat + int(ro.ChosenEID[i]))
 		}
 	}
 	if missCnt == 0 {
@@ -1028,7 +1239,7 @@ func (e *Engine) waitDoorbellAndRunCPUMisses(l int, T int, prof *DecodeProfile) 
 	misses := missBuf[:missCnt]
 	e.locMu.RLock()
 	for i := 0; i < missCnt; i++ {
-		m := ms.hRouteOut.Misses[i]
+		m := ro.Misses[i]
 		loc := &e.expertLocs[baseFlat+int(m.ExpertID)]
 		misses[i] = cpuexec.MissExpert{
 			GatePtr:  loc.PtrGate,
@@ -1043,6 +1254,9 @@ func (e *Engine) waitDoorbellAndRunCPUMisses(l int, T int, prof *DecodeProfile) 
 	e.locMu.RUnlock()
 
 	e.cpuPool.RunExpertsBatch(misses, e.hX[:T*e.Cfg.D], e.hCPUMiss[:T*e.Cfg.D], T, e.Cfg.D, e.Cfg.ExpertFFNDim)
+	if l < len(ms.layerEv) && ms.layerEv[l] != nil {
+		_ = e.vkCtx.SetEvent(ms.layerEv[l])
+	}
 	if prof != nil {
 		prof.CPUMissMS += float64(time.Since(tCPU).Microseconds()) / 1000.0
 	}

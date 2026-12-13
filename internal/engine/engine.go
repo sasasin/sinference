@@ -244,11 +244,11 @@ type Engine struct {
 	shard2 *gguf.File
 	shard3 *gguf.File
 
-	// Pipelines (Phase 2 fallback + Phase 4/12 optimized pure-FP32 batched T=1..5 kernels)
+	// Pipelines (Phase 2 fallback + Phase 4/22 optimized pure-FP32 batched T=1..6 kernels)
 	matVecPipes          map[gguf.TensorType]*vk.ComputePipeline
-	matVecBatchPipes     [5]map[gguf.TensorType]*vk.ComputePipeline
-	matVecBF16SmallPipes [5]*vk.ComputePipeline
-	matVecQ8SmallPipes   [5]*vk.ComputePipeline
+	matVecBatchPipes     [6]map[gguf.TensorType]*vk.ComputePipeline
+	matVecBF16SmallPipes [6]*vk.ComputePipeline
+	matVecQ8SmallPipes   [6]*vk.ComputePipeline
 	batchGateUpPipes     map[gguf.TensorType]*vk.ComputePipeline
 	batchDownPipes       map[gguf.TensorType]*vk.ComputePipeline
 	uniqGateUpPipes      map[gguf.TensorType]*vk.ComputePipeline
@@ -951,8 +951,8 @@ func (e *Engine) compilePipelines() error {
 		e.registerPipeline(p, "MatVec_"+tt.String())
 		e.matVecPipes[tt] = p
 	}
-	// Phase 4 optimized batched T=1..4 MatVec pipelines (Q8_0 Row-SoA, 600 GB/s Q6_K LDS, coalesced BF16 & F32)
-	for bt := 1; bt <= 5; bt++ {
+	// Phase 4/22 optimized batched T=1..6 MatVec pipelines (Q8_0 Row-SoA, 600 GB/s Q6_K LDS, coalesced BF16 & F32)
+	for bt := 1; bt <= 6; bt++ {
 		m := make(map[gguf.TensorType]*vk.ComputePipeline)
 		var err error
 		if m[gguf.TypeQ8_0], err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_BatchV2Shader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
@@ -2898,20 +2898,17 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				if e.ProfileDecode != nil {
 					e.ProfileDecode.DraftHostMS += float64(time.Since(tDH).Microseconds()) / 1000.0
 				}
-				// 3. MTP Drafter (spec=3, MTP_CUM=0.2, 58,625-vocab narrowed head; skipped on multimodal MRoPE turns)
+				// 3. MTP Drafter (Phase 22: chains pending KV flush + GPU-loopback draft in ONE SubmitPairAndWait!)
 				usedMTPDraft := false
 				if len(drafts) == 0 && e.mtp != nil && st.MRoPEDelta == 0 {
-					if len(e.mtp.pendToks) > 0 {
-						tPop := time.Now()
-						_ = e.mtp.FlushPendingKV()
-						if e.ProfileDecode != nil {
-							e.ProfileDecode.MTPPopKVMS += float64(time.Since(tPop).Microseconds()) / 1000.0
-						}
-					}
 					tMTP := time.Now()
 					specK := MTPDefaultSpec
 					if e.mtpSpecOverride > 0 {
 						specK = e.mtpSpecOverride
+					} else if v := os.Getenv("SINFERENCE_MTP_SPEC"); v != "" {
+						if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 7 {
+							specK = n
+						}
 					}
 					if specK > maxD {
 						specK = maxD
@@ -2919,11 +2916,30 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					minCum := float32(MTPDefaultCum)
 					if e.mtpCumOverride > 0 {
 						minCum = e.mtpCumOverride
+					} else if v := os.Getenv("SINFERENCE_MTP_CUM"); v != "" {
+						if f, err := strconv.ParseFloat(v, 32); err == nil && f >= 0 {
+							minCum = float32(f)
+						}
 					}
 					if md, errMTP := e.mtp.Draft(baseTok, lastR, st.Pos-1, specK, minCum); errMTP == nil {
 						usedMTPDraft = true // step 0 saved (baseTok, lastR) into MTP KV at st.Pos-1!
 						if len(md) > 0 {
 							drafts = md
+							// Phase 22 Hybrid MTP+Suffix Extension: if MTP's drafted tail lands on a high-confidence 6+-gram
+							// from the prompt or prior output, extend for FREE (capped to T<=8 to stay on 1-CB VkEvent Chain47!).
+							// MinOrder=6 prevents noisy 4-gram Prose false positives that would drop off the T<=5 fast path.
+							capExtra := 7 - len(drafts)
+							if capExtra > maxD-len(drafts) {
+								capExtra = maxD - len(drafts)
+							}
+							if capExtra > 0 {
+								var pend [24]int32
+								pend[0] = baseTok
+								nP := 1 + copy(pend[1:], drafts)
+								if ext := suffix.DraftAfter(pend[:nP], 6, capExtra); len(ext) > 0 {
+									drafts = append(drafts, ext...)
+								}
+							}
 						}
 					}
 					if e.ProfileDecode != nil {

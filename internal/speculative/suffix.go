@@ -63,6 +63,71 @@ func (sd *SuffixDrafter) Append(newToks []int32) {
 	}
 }
 
+// DraftAfter proposes continuation tokens given a pending suffix sequence (e.g. [baseTok, mtpDrafts...]),
+// requiring at least minOrder-gram match (default 3) so MTP drafts can be extended for FREE on prompt/context phrases!
+func (sd *SuffixDrafter) DraftAfter(pending []int32, minOrder int, maxExtra int) []int32 {
+	if maxExtra <= 0 || len(pending) == 0 || len(sd.tokens)+len(pending) < minOrder {
+		return nil
+	}
+	if minOrder < 2 {
+		minOrder = 2
+	}
+	tailLen := SuffixMaxOrder
+	if len(sd.tokens)+len(pending) < tailLen {
+		tailLen = len(sd.tokens) + len(pending)
+	}
+	var tail [SuffixMaxOrder]int32
+	if len(pending) >= tailLen {
+		copy(tail[:tailLen], pending[len(pending)-tailLen:])
+	} else {
+		needHist := tailLen - len(pending)
+		copy(tail[:needHist], sd.tokens[len(sd.tokens)-needHist:])
+		copy(tail[needHist:tailLen], pending)
+	}
+	for n := tailLen; n >= minOrder; n-- {
+		h := hashNGram(tail[tailLen-n : tailLen])
+		ring := sd.index[n][h]
+		if len(ring) == 0 {
+			continue
+		}
+		for i := len(ring) - 1; i >= 0; i-- {
+			endPos := ring[i]
+			if endPos+1 >= len(sd.tokens) {
+				continue
+			}
+			startPos := endPos + 1 - n
+			if startPos < 0 {
+				continue
+			}
+			match := true
+			for j := 0; j < n; j++ {
+				if sd.tokens[startPos+j] != tail[tailLen-n+j] {
+					match = false
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+			avail := len(sd.tokens) - (endPos + 1)
+			limit := maxExtra
+			if n < 4 && limit > 4 {
+				limit = 4
+			}
+			if avail < limit {
+				limit = avail
+			}
+			if limit <= 0 {
+				continue
+			}
+			out := make([]int32, limit)
+			copy(out, sd.tokens[endPos+1:endPos+1+limit])
+			return out
+		}
+	}
+	return nil
+}
+
 // Draft proposes up to maxDraft continuation tokens given the current token history (including the pending baseTok).
 // Returns (draftTokens, isWideHit). Wide Suffix (up to 15 tokens) triggers on 4+ gram matches or Shadow hits!
 func (sd *SuffixDrafter) Draft(baseTok int32, maxDraft int) ([]int32, bool) {
