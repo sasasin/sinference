@@ -9,9 +9,11 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/sasasin/sinference/internal/testutil"
 )
 
-const testMMProj = "/home/sasasin/.local/share/strata/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+var testMMProj = testutil.MMProj()
 
 func TestVisionEncoderGPUvsCPUAndSpeed(t *testing.T) {
 	if _, err := os.Stat(testMMProj); err != nil {

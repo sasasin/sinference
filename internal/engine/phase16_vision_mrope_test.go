@@ -9,10 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sasasin/sinference/internal/testutil"
 	"github.com/sasasin/sinference/internal/vision"
 )
 
-const testMMProjPath = "/home/sasasin/.local/share/strata/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+var testMMProjPath = testutil.MMProj()
 
 func makeSolidPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 	t.Helper()

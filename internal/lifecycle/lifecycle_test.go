@@ -7,15 +7,16 @@ import (
 	"time"
 
 	"github.com/sasasin/sinference/internal/engine"
+	"github.com/sasasin/sinference/internal/testutil"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
-const (
-	testShard1  = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"
-	testShard2  = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf"
-	testShard3  = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf"
-	testProfile = "/home/sasasin/.local/share/strata/components/control/0.1.77.5/data/expert-profile.bin"
-	testMMProj  = "/home/sasasin/.local/share/strata/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+var (
+	testShard1  = testutil.Shard1()
+	testShard2  = testutil.Shard2()
+	testShard3  = testutil.Shard3()
+	testProfile = testutil.Profile()
+	testMMProj  = testutil.MMProj()
 )
 
 func TestFullVRAMFastStartupVisionAndLazyUnload(t *testing.T) {

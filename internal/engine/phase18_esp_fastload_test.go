@@ -8,9 +8,10 @@ import (
 	"testing"
 
 	"github.com/sasasin/sinference/internal/iouring"
+	"github.com/sasasin/sinference/internal/testutil"
 )
 
-const testESPPath = "/home/sasasin/.local/share/strata/Strata-data/control/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
+var testESPPath = testutil.ESP()
 
 func TestPhase18AdaptProfileSaveReloadAndIOUringBatch(t *testing.T) {
 	// 1. AdaptiveCache SaveProfile -> LoadExpertProfile round-trip in exact STRP binary format

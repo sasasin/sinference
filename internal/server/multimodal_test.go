@@ -14,14 +14,15 @@ import (
 	"testing"
 
 	"github.com/sasasin/sinference/internal/engine"
+	"github.com/sasasin/sinference/internal/testutil"
 	"github.com/sasasin/sinference/internal/vision"
 )
 
-const (
-	testMMProj = "/home/sasasin/.local/share/strata/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
-	testS1     = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"
-	testS2     = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf"
-	testS3     = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf"
+var (
+	testMMProj = testutil.MMProj()
+	testS1     = testutil.Shard1()
+	testS2     = testutil.Shard2()
+	testS3     = testutil.Shard3()
 )
 
 func TestMultimodalContentParsingErrorsWithoutVision(t *testing.T) {
