@@ -2754,21 +2754,24 @@ func MTPEmbLookupNormShader() []uint32 {
 	normW := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 	embOut := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
 	prevTop1 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(4, kb.TU64))
-	posBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(5, kb.TU64))
-	widthsBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(6, kb.TU64))
+	posBufAddr := kb.LoadPC(5, kb.TU64)
+	widthsAddr := kb.LoadPC(6, kb.TU64)
 	selAddr := kb.LoadPC(7, kb.TU64)
 	D := kb.LoadPC(8, kb.TU32)
 	resCells := kb.LoadPC(9, kb.TU32)
+	cZero64 := kb.M.ConstantU64(kb.TU64, 0)
 
 	kb.If(kb.ULt(lid, kb.C16), func() {
 		kb.StoreSharedF32(smemLut, ptrSLut, lid, kb.LoadS8AsF32(lutS8, lid))
 	})
-	kb.If(kb.IEq(lid, kb.C0), func() {
+	kb.If(kb.LogAnd(kb.IEq(lid, kb.C0), kb.INeU64(posBufAddr, cZero64)), func() {
+		posBuf := kb.U64ToBuf(kb.PtrBufU32, posBufAddr)
+		widthsBuf := kb.U64ToBuf(kb.PtrBufU32, widthsAddr)
 		newPos := kb.IAdd(kb.LoadU32(posBuf, kb.C0), kb.C1)
 		kb.StoreU32(posBuf, kb.C0, newPos)
 		newW := kb.IAdd(kb.LoadU32(widthsBuf, kb.C0), kb.C1)
 		kb.StoreU32(widthsBuf, kb.C0, newW)
-		kb.If(kb.INe(selAddr, kb.U32ToU64(kb.C0)), func() {
+		kb.If(kb.INeU64(selAddr, cZero64), func() {
 			selBuf := kb.U64ToBuf(kb.PtrBufU32, selAddr)
 			kb.StoreU32(selBuf, kb.ISub(newW, kb.C1), kb.UMod(newPos, resCells))
 		})

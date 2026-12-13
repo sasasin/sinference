@@ -702,13 +702,16 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 	if canSpill {
 		e.nextSpillID++
 		spID := e.nextSpillID
+		// Release elasticMu while allocating unpinned SysRAM + running the ~40-250 ms D2H copy
+		// so concurrent ElasticSnapshot() (/metrics, /v1/elastic) never blocks!
+		// Caller holds e.mu.Lock() and already ran prepareElasticOpLocked(), so tailSeg/items cannot mutate.
+		e.elasticMu.Unlock()
 		spSeg, errAlloc := AllocUnpinnedSpillSegment(spID, needBytes)
-		if errAlloc != nil {
-			canSpill = false
-		} else {
+		var d2hErr error
+		contiguous := false
+		if errAlloc == nil {
 			// Check if tail segment is tightly packed (fast contiguous 16 MiB D2H burst -> ~43 ms/seg!)
-			contiguous := liveBytes == tailSeg.Used && tailSeg.Used <= spSeg.Cap
-			var d2hErr error
+			contiguous = liveBytes == tailSeg.Used && tailSeg.Used <= spSeg.Cap
 			if contiguous {
 				d2hErr = e.copyVRAMToHostLocked(tailSeg.Buf.BDA, spSeg.Mem[:tailSeg.Used])
 			} else {
@@ -720,37 +723,40 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 					cur += it.blobSz
 				}
 			}
-			if d2hErr != nil {
-				spSeg.Free()
-				canSpill = false
-			} else {
-				e.locMu.Lock()
-				cur := uint64(0)
-				for _, it := range items {
-					off := cur
-					if contiguous {
-						off = it.vOff
-					}
-					loc := &e.expertLocs[it.flat]
-					loc.Tier = TierSpill
-					loc.SegIdx = spID
-					loc.Offset = off
-					loc.BDAGate, loc.BDAUp, loc.BDADown = 0, 0, 0
-					loc.PtrGate = unsafe.Pointer(&spSeg.Mem[off])
-					loc.PtrUp = unsafe.Pointer(&spSeg.Mem[off+it.aG])
-					loc.PtrDown = unsafe.Pointer(&spSeg.Mem[off+it.aG+it.aU])
-					cur += it.blobSz
+		}
+		e.elasticMu.Lock()
+		if errAlloc != nil {
+			canSpill = false
+		} else if d2hErr != nil {
+			spSeg.Free()
+			canSpill = false
+		} else {
+			e.locMu.Lock()
+			cur := uint64(0)
+			for _, it := range items {
+				off := cur
+				if contiguous {
+					off = it.vOff
 				}
-				e.locMu.Unlock()
-				spSeg.Used = liveBytes
-				spSeg.LiveCount = len(items)
-				spSeg.TotalCount = len(items)
-				if e.spillSegs == nil {
-					e.spillSegs = make(map[int]*SpillSegment)
-				}
-				e.spillSegs[spID] = spSeg
-				spilled = len(items)
+				loc := &e.expertLocs[it.flat]
+				loc.Tier = TierSpill
+				loc.SegIdx = spID
+				loc.Offset = off
+				loc.BDAGate, loc.BDAUp, loc.BDADown = 0, 0, 0
+				loc.PtrGate = unsafe.Pointer(&spSeg.Mem[off])
+				loc.PtrUp = unsafe.Pointer(&spSeg.Mem[off+it.aG])
+				loc.PtrDown = unsafe.Pointer(&spSeg.Mem[off+it.aG+it.aU])
+				cur += it.blobSz
 			}
+			e.locMu.Unlock()
+			spSeg.Used = liveBytes
+			spSeg.LiveCount = len(items)
+			spSeg.TotalCount = len(items)
+			if e.spillSegs == nil {
+				e.spillSegs = make(map[int]*SpillSegment)
+			}
+			e.spillSegs[spID] = spSeg
+			spilled = len(items)
 		}
 	}
 
@@ -1222,6 +1228,9 @@ func (e *Engine) ShrinkRAMSegments(count int) (shrunk int, freedBytes uint64) {
 }
 
 func (e *Engine) shrinkColdestRegularRAMLocked() (uint64, bool) {
+	if e.adapt != nil {
+		e.adapt.FlushPending(e)
+	}
 	e.stopPhase2RAMLocked()
 	for i := len(e.ramSegs) - 1; i >= 0; i-- {
 		seg := e.ramSegs[i]
@@ -1249,6 +1258,9 @@ func (e *Engine) shrinkColdestRegularRAMLocked() (uint64, bool) {
 }
 
 func (e *Engine) shrinkColdestSpillLocked() (uint64, bool) {
+	if e.adapt != nil {
+		e.adapt.FlushPending(e)
+	}
 	if len(e.spillSegs) == 0 {
 		return 0, false
 	}

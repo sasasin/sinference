@@ -261,7 +261,9 @@ type Engine struct {
 	pipeArgmaxTop1S1     *vk.ComputePipeline
 	pipeArgmaxTop1S2     *vk.ComputePipeline
 	pipeQ8Coop           *vk.ComputePipeline
+	pipeQ8CoopV4         *vk.ComputePipeline
 	pipeQ6Coop           *vk.ComputePipeline
+	pipeQ6Coop32         *vk.ComputePipeline
 	pipeHCNorm           *vk.ComputePipeline
 	pipeHCNormBatch      *vk.ComputePipeline
 	pipeSiLUDiv4         *vk.ComputePipeline
@@ -898,7 +900,9 @@ func (e *Engine) Close() {
 		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1S1)
 		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1S2)
 		e.vkCtx.DestroyComputePipeline(e.pipeQ8Coop)
+		e.vkCtx.DestroyComputePipeline(e.pipeQ8CoopV4)
 		e.vkCtx.DestroyComputePipeline(e.pipeQ6Coop)
+		e.vkCtx.DestroyComputePipeline(e.pipeQ6Coop32)
 		e.vkCtx.DestroyComputePipeline(e.pipeHCNorm)
 		e.vkCtx.DestroyComputePipeline(e.pipeHCNormBatch)
 		e.vkCtx.DestroyComputePipeline(e.pipeSiLUDiv4)
@@ -1073,10 +1077,18 @@ func (e *Engine) compilePipelines() error {
 		return fmt.Errorf("MatVecQ8_0_SoA_CoopFP16V3: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeQ8Coop, "MatVecQ8_SoA_CoopFP16V3")
+	if e.pipeQ8CoopV4, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_CoopFP16V4Shader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
+		return fmt.Errorf("MatVecQ8_0_SoA_CoopFP16V4: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeQ8CoopV4, "MatVecQ8_SoA_CoopFP16V4")
 	if e.pipeQ6Coop, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ6_K_CoopFP16V2Shader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
 		return fmt.Errorf("MatVecQ6_K_CoopFP16V2: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeQ6Coop, "MatVecQ6K_CoopFP16V2")
+	if e.pipeQ6Coop32, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ6_K_CoopFP16V2_32RShader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
+		return fmt.Errorf("MatVecQ6_K_CoopFP16V2_32R: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeQ6Coop32, "MatVecQ6K_CoopFP16V2_32R")
 
 	var err error
 	if e.pipeHCNorm, err = e.vkCtx.CreateComputePipeline(spirv.HCWriteNormShader(), uint32(unsafe.Sizeof(spirv.HCWriteNormPushConst{})), 32); err != nil {
@@ -2893,6 +2905,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		var topIDsBuf [MaxBatchT]int32
 		suffixCooldown := 0
 		suffixStreak := 0
+		gpuRValid := false
 
 		for !stoppedEarly && len(gen) < maxTok {
 			if req.Ctx != nil {
@@ -2985,7 +2998,15 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 							minCum = float32(f)
 						}
 					}
-					if md, errMTP := e.mtp.Draft(baseTok, lastR, st.Pos-1, specK, minCum); errMTP == nil {
+					var md []int32
+					var errMTP error
+					if gpuRValid {
+						md, errMTP = e.mtp.DraftFromGPUR(baseTok, lastR, st.Pos-1, specK, minCum)
+					} else {
+						md, errMTP = e.mtp.Draft(baseTok, lastR, st.Pos-1, specK, minCum)
+					}
+					gpuRValid = false
+					if errMTP == nil {
 						usedMTPDraft = true // step 0 saved (baseTok, lastR) into MTP KV at st.Pos-1!
 						if len(md) > 0 {
 							drafts = md
@@ -3013,6 +3034,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				if len(drafts) > 0 && !usedMTPDraft && e.mtp != nil && st.Pos > 0 {
 					// Fix Phase 15 MTP 1-token KV hole: Suffix/Shadow skipped MTP.Draft(step=0), so enqueue (baseTok, lastR) at basePos-1!
 					e.mtp.EnqueueKV([]int32{baseTok}, lastR, st.Pos-1)
+					gpuRValid = false
 				}
 			}
 
@@ -3105,12 +3127,18 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				}
 				if !stoppedEarly {
 					// Lazily queue accepted tokens for MTP KV sync (flushed only if MTP.Draft is actually invoked!)
+					prevPendLen := 0
+					if e.mtp != nil {
+						prevPendLen = len(e.mtp.pendToks)
+					}
 					if e.mtp != nil && vr.CommitCount > 1 {
 						e.mtp.EnqueueKV(win[1:vr.CommitCount], st.LastR[:(vr.CommitCount-1)*e.Cfg.HCD], int(basePos))
 					}
 					copy(lastR, st.LastR[vr.LastRIndex*e.Cfg.HCD:(vr.LastRIndex+1)*e.Cfg.HCD])
 					baseTok = vr.NextBaseTok
 					inThinking = vr.EndThinking
+					// e.scR[0..CommitCount-1] STILL holds exact Layer-47 residuals in pure VRAM (CommitBatch never touches e.scR)!
+					gpuRValid = (e.mtp != nil && prevPendLen == 0 && vr.CommitCount-1 <= 6 && vr.LastRIndex == vr.CommitCount-1)
 				}
 			} else {
 				// Standard T=1 step (fast path!)
@@ -3134,6 +3162,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 						e.mtp.EnqueueKV([]int32{baseTok}, lastR, st.Pos-2)
 					}
 					copy(lastR, st.LastR[:e.Cfg.HCD])
+					gpuRValid = (len(e.mtp.pendToks) == 0)
 				}
 				if isStop(nextID) {
 					finishReason = "stop"

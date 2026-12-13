@@ -100,8 +100,12 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
 
-	// LDS buffers (<= 28 KB even at maxT=16 with 8 waves!)
-	smemLog, ptrSLog := kb.DeclareWorkgroupF32(logWaves * 512)
+	// LDS buffers (<= 4 KB for fixed T=1..6 via register-resident Step 1 + parallel Step 2!)
+	fastFixedT := batchT >= 1 && batchT <= 6
+	var smemLog, ptrSLog uint32
+	if !fastFixedT {
+		smemLog, ptrSLog = kb.DeclareWorkgroupF32(logWaves * 512)
+	}
 	smemTopID, ptrSTopID := kb.DeclareWorkgroupU32(maxSlots)
 	smemTopVal, ptrSTopVal := kb.DeclareWorkgroupF32(maxSlots)
 	smemTopWt, ptrSTopWt := kb.DeclareWorkgroupF32(maxSlots)
@@ -119,14 +123,24 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	var smemUCnt, ptrSUCnt uint32
 	var smemUniqIdx, ptrSUniqIdx uint32
 	var smemSubIdx, ptrSSubIdx uint32
+	var smemHitPref, ptrSHitPref uint32
+	var smemMissPref, ptrSMissPref uint32
+	var smemWaveTot, ptrSWaveTot uint32 // [0..1]=H, [2..3]=M, [4..5]=U
 	if !isSingle {
-		smemSlot, ptrSSlot = kb.DeclareWorkgroupU32(512)
+		if !fastFixedT {
+			smemSlot, ptrSSlot = kb.DeclareWorkgroupU32(512)
+		} else {
+			smemHitPref, ptrSHitPref = kb.DeclareWorkgroupU32(maxSlots + 1)
+			smemMissPref, ptrSMissPref = kb.DeclareWorkgroupU32(maxSlots + 1)
+			smemWaveTot, ptrSWaveTot = kb.DeclareWorkgroupU32(8)
+		}
 		smemUCnt, ptrSUCnt = kb.DeclareWorkgroupU32(maxSlots)
 		smemUniqIdx, ptrSUniqIdx = kb.DeclareWorkgroupU32(maxSlots)
 		smemSubIdx, ptrSSubIdx = kb.DeclareWorkgroupU32(maxSlots)
 	}
 
 	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
+	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
 	kb.BeginMain(localX)
 
 	vTotHits := kb.M.NewID()
@@ -135,6 +149,38 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	kb.M.Op(OpVariable, tPtrFnU32, vNumUniq, StorageFunction)
 	vMissCnt := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vMissCnt, StorageFunction)
+	var vLog [16]uint32
+	if fastFixedT {
+		for e := 0; e < 16; e++ {
+			vLog[e] = kb.M.NewID()
+			kb.M.Op(OpVariable, tPtrFnF32, vLog[e], StorageFunction)
+		}
+	}
+	var vLeader, vSub, vUCntLocal, vIsNew, vHEx, vMEx, vUEx, vMyHit, vMyMiss, vPrevCnt, vUCntTmp uint32
+	if !isSingle && fastFixedT {
+		vLeader = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnU32, vLeader, StorageFunction)
+		vSub = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnU32, vSub, StorageFunction)
+		vUCntLocal = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnU32, vUCntLocal, StorageFunction)
+		vIsNew = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnU32, vIsNew, StorageFunction)
+		vHEx = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnU32, vHEx, StorageFunction)
+		vMEx = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnU32, vMEx, StorageFunction)
+		vUEx = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnU32, vUEx, StorageFunction)
+		vMyHit = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnU32, vMyHit, StorageFunction)
+		vMyMiss = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnU32, vMyMiss, StorageFunction)
+		vPrevCnt = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnU32, vPrevCnt, StorageFunction)
+		vUCntTmp = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnU32, vUCntTmp, StorageFunction)
+	}
 
 	lid := kb.LocalIdx()
 	lane := kb.SubLane()
@@ -175,72 +221,130 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	}
 	totalSlots := kb.IMul(dynT, c10)
 
-	// Initialize smemSlot[0..511] = 0xFFFFFFFF in parallel
-	if !isSingle {
+	// Initialize smemSlot[0..511] = 0xFFFFFFFF in parallel (dynamic path only)
+	if !isSingle && !fastFixedT {
 		kb.ForU32(lid, c512, cLocalX, func(i uint32) {
 			kb.StoreSharedU32(smemSlot, ptrSSlot, i, cNone)
 		})
 	}
 
-	// Step 1: Each wave (subID in 0..numWaves-1) processes tokens t = subID, subID+numWaves, ... < dynT
-	// using its own 512-float LDS slice smemLog[subID*512 .. subID*512+511].
-	waveLogOff := kb.IMul(subID, c512)
+	// Step 1: Top-10 selection + parallel 10-lane softmax per token.
 	routerV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
 	c128 := kb.M.ConstantU32(kb.TU32, 128)
-	kb.ForU32(subID, dynT, cNumWaves, func(t uint32) {
-		rOffV4 := kb.IMul(t, c128)
-		kb.ForU32(lane, c128, kb.C32, func(iv4 uint32) {
-			v4 := kb.LoadVec4F32(routerV4Buf, kb.IAdd(rOffV4, iv4))
-			base := kb.IAdd(waveLogOff, kb.Shl(iv4, kb.C2))
-			kb.StoreSharedF32(smemLog, ptrSLog, base, kb.Extract(kb.TF32, v4, 0))
-			kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(base, kb.C1), kb.Extract(kb.TF32, v4, 1))
-			kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(base, kb.C2), kb.Extract(kb.TF32, v4, 2))
-			kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(base, kb.C3), kb.Extract(kb.TF32, v4, 3))
-		})
-		kb.SubgroupBarrier()
+	if fastFixedT {
+		// Register-resident Step 1 (ZERO smemLog LDS, ZERO SubgroupBarriers in 10-round loop -> ~1.2 us!)
+		kb.If(kb.ULt(subID, dynT), func() {
+			t := subID
+			rOffV4 := kb.IMul(t, c128)
+			var logIdx [16]uint32
+			for g := uint32(0); g < 4; g++ {
+				iv4 := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, g*32))
+				v4 := kb.LoadVec4F32(routerV4Buf, kb.IAdd(rOffV4, iv4))
+				baseIdx := kb.Shl(iv4, kb.C2)
+				for c := uint32(0); c < 4; c++ {
+					e := g*4 + c
+					kb.M.Op(OpStore, vLog[e], kb.Extract(kb.TF32, v4, c))
+					logIdx[e] = kb.IAdd(baseIdx, kb.M.ConstantU32(kb.TU32, c))
+				}
+			}
 
-		tBase10 := kb.IMul(t, c10)
-		// 10 iterations of exact argmax with deterministic lower-eid tie-breaking
-		kb.ForU32DontUnroll(kb.C0, c10, kb.C1, func(k uint32) {
-			bestV, bestID := kb.ForU32AccumPairF32U32(lane, c512, kb.C32, cNegInf, c512, func(i, accV, accID uint32) (uint32, uint32) {
-				v := kb.LoadSharedF32(smemLog, ptrSLog, kb.IAdd(waveLogOff, i))
-				better := kb.FGt(v, accV)
-				return kb.Select(kb.TF32, better, v, accV), kb.Select(kb.TU32, better, i, accID)
-			})
-			maxV := kb.SubgroupFMax(bestV)
-			candID := kb.Select(kb.TU32, kb.FEq(bestV, maxV), bestID, c512)
-			winID := kb.SubgroupUMin(candID)
-			kb.If(kb.IEq(lane, kb.C0), func() {
-				outIdx := kb.IAdd(tBase10, k)
-				kb.StoreSharedU32(smemTopID, ptrSTopID, outIdx, winID)
-				kb.StoreSharedF32(smemTopVal, ptrSTopVal, outIdx, maxV)
-				kb.StoreSharedU32(smemTokIdx, ptrSTokIdx, outIdx, t)
-				kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(waveLogOff, winID), cNegInf)
+			tBase10 := kb.IMul(t, c10)
+			kb.ForU32DontUnroll(kb.C0, c10, kb.C1, func(k uint32) {
+				bestV := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TF32, bestV, vLog[0])
+				bestID := logIdx[0]
+				for e := 1; e < 16; e++ {
+					v := kb.M.NewID()
+					kb.M.Op(OpLoad, kb.TF32, v, vLog[e])
+					better := kb.FGt(v, bestV)
+					bestV = kb.Select(kb.TF32, better, v, bestV)
+					bestID = kb.Select(kb.TU32, better, logIdx[e], bestID)
+				}
+				maxV := kb.SubgroupFMax(bestV)
+				candID := kb.Select(kb.TU32, kb.FEq(bestV, maxV), bestID, c512)
+				winID := kb.SubgroupUMin(candID)
+				kb.If(kb.IEq(lane, kb.C0), func() {
+					outIdx := kb.IAdd(tBase10, k)
+					kb.StoreSharedU32(smemTopID, ptrSTopID, outIdx, winID)
+					kb.StoreSharedF32(smemTopVal, ptrSTopVal, outIdx, maxV)
+					kb.StoreSharedU32(smemTokIdx, ptrSTokIdx, outIdx, t)
+				})
+				for e := 0; e < 16; e++ {
+					cur := kb.M.NewID()
+					kb.M.Op(OpLoad, kb.TF32, cur, vLog[e])
+					kb.M.Op(OpStore, vLog[e], kb.Select(kb.TF32, kb.IEq(logIdx[e], winID), cNegInf, cur))
+				}
 			})
 			kb.SubgroupBarrier()
-		})
 
-		// Parallel 10-lane Softmax over top-10 + SharedScale = sigmoid(scShGateDot[t])
-		maxR := kb.LoadSharedF32(smemTopVal, ptrSTopVal, tBase10)
-		inTop10 := kb.ULt(lane, c10)
-		safeLane := kb.Select(kb.TU32, inTop10, lane, kb.C0)
-		valK := kb.LoadSharedF32(smemTopVal, ptrSTopVal, kb.IAdd(tBase10, safeLane))
-		evK := kb.Select(kb.TF32, inTop10, kb.Exp(kb.FSub(valK, maxR)), kb.CF0)
-		sumExp := kb.SubgroupFAdd(evK)
-		kb.If(inTop10, func() {
-			kb.StoreSharedF32(smemTopWt, ptrSTopWt, kb.IAdd(tBase10, lane), kb.FDiv(evK, sumExp))
+			maxR := kb.LoadSharedF32(smemTopVal, ptrSTopVal, tBase10)
+			inTop10 := kb.ULt(lane, c10)
+			safeLane := kb.Select(kb.TU32, inTop10, lane, kb.C0)
+			valK := kb.LoadSharedF32(smemTopVal, ptrSTopVal, kb.IAdd(tBase10, safeLane))
+			evK := kb.Select(kb.TF32, inTop10, kb.Exp(kb.FSub(valK, maxR)), kb.CF0)
+			sumExp := kb.SubgroupFAdd(evK)
+			kb.If(inTop10, func() {
+				kb.StoreSharedF32(smemTopWt, ptrSTopWt, kb.IAdd(tBase10, lane), kb.FDiv(evK, sumExp))
+			})
+			kb.If(kb.IEq(lane, kb.C0), func() {
+				kb.StoreSharedF32(smemShSc, ptrSShSc, t, kb.Sigmoid(kb.LoadF32(shDotBuf, t)))
+			})
 		})
-		kb.If(kb.IEq(lane, kb.C0), func() {
-			kb.StoreSharedF32(smemShSc, ptrSShSc, t, kb.Sigmoid(kb.LoadF32(shDotBuf, t)))
+	} else {
+		waveLogOff := kb.IMul(subID, c512)
+		kb.ForU32(subID, dynT, cNumWaves, func(t uint32) {
+			rOffV4 := kb.IMul(t, c128)
+			kb.ForU32(lane, c128, kb.C32, func(iv4 uint32) {
+				v4 := kb.LoadVec4F32(routerV4Buf, kb.IAdd(rOffV4, iv4))
+				base := kb.IAdd(waveLogOff, kb.Shl(iv4, kb.C2))
+				kb.StoreSharedF32(smemLog, ptrSLog, base, kb.Extract(kb.TF32, v4, 0))
+				kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(base, kb.C1), kb.Extract(kb.TF32, v4, 1))
+				kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(base, kb.C2), kb.Extract(kb.TF32, v4, 2))
+				kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(base, kb.C3), kb.Extract(kb.TF32, v4, 3))
+			})
+			kb.SubgroupBarrier()
+
+			tBase10 := kb.IMul(t, c10)
+			kb.ForU32DontUnroll(kb.C0, c10, kb.C1, func(k uint32) {
+				bestV, bestID := kb.ForU32AccumPairF32U32(lane, c512, kb.C32, cNegInf, c512, func(i, accV, accID uint32) (uint32, uint32) {
+					v := kb.LoadSharedF32(smemLog, ptrSLog, kb.IAdd(waveLogOff, i))
+					better := kb.FGt(v, accV)
+					return kb.Select(kb.TF32, better, v, accV), kb.Select(kb.TU32, better, i, accID)
+				})
+				maxV := kb.SubgroupFMax(bestV)
+				candID := kb.Select(kb.TU32, kb.FEq(bestV, maxV), bestID, c512)
+				winID := kb.SubgroupUMin(candID)
+				kb.If(kb.IEq(lane, kb.C0), func() {
+					outIdx := kb.IAdd(tBase10, k)
+					kb.StoreSharedU32(smemTopID, ptrSTopID, outIdx, winID)
+					kb.StoreSharedF32(smemTopVal, ptrSTopVal, outIdx, maxV)
+					kb.StoreSharedU32(smemTokIdx, ptrSTokIdx, outIdx, t)
+					kb.StoreSharedF32(smemLog, ptrSLog, kb.IAdd(waveLogOff, winID), cNegInf)
+				})
+				kb.SubgroupBarrier()
+			})
+
+			maxR := kb.LoadSharedF32(smemTopVal, ptrSTopVal, tBase10)
+			inTop10 := kb.ULt(lane, c10)
+			safeLane := kb.Select(kb.TU32, inTop10, lane, kb.C0)
+			valK := kb.LoadSharedF32(smemTopVal, ptrSTopVal, kb.IAdd(tBase10, safeLane))
+			evK := kb.Select(kb.TF32, inTop10, kb.Exp(kb.FSub(valK, maxR)), kb.CF0)
+			sumExp := kb.SubgroupFAdd(evK)
+			kb.If(inTop10, func() {
+				kb.StoreSharedF32(smemTopWt, ptrSTopWt, kb.IAdd(tBase10, lane), kb.FDiv(evK, sumExp))
+			})
+			kb.If(kb.IEq(lane, kb.C0), func() {
+				kb.StoreSharedF32(smemShSc, ptrSShSc, t, kb.Sigmoid(kb.LoadF32(shDotBuf, t)))
+			})
 		})
-	})
+	}
 
 	kb.WorkgroupBarrier()
 
 	kb.M.Op(OpStore, vTotHits, kb.C0)
-	// Step 1.5: ALL T*10 threads IN PARALLEL look up ExpertTable[eid], while packed uint16 pairs write RouteOut.ChosenEID!
-	// Write ChosenEID via returning atomic exchange accumulated into vTotHits (sunk before ringDoorbell) so RDNA4
-	// MUST receive PCIe completion packets from the x86 memory controller before incrementing ReadySeq!
+	// Step 1.5: ALL T*10 threads IN PARALLEL look up ExpertTable[eid], while packed uint16 pairs write RouteOut.ChosenEID
+	// via posted StoreU32MakeAvail (drained by 1 non-posted PCIe fence per 64B cache line in Step 3 -> eliminates 25+ colliding atomics!),
+	// and lid==0 pre-reads ReadySeq in parallel with the 50 ExpTable VRAM loads (hides PCIe RTT completely!).
 	cSemRelMake := kb.M.ConstantU32(kb.TU32, MemSemRelease|MemSemUniformMemory|MemSemMakeAvailable)
 	cSemAcqRel := kb.M.ConstantU32(kb.TU32, MemSemAcquireRelease|MemSemUniformMemory|MemSemMakeAvailable|MemSemMakeVisible)
 	atomicPutWait := func(idx, val uint32) {
@@ -253,11 +357,18 @@ func GPURouterPlanShader(batchT int) []uint32 {
 		kb.M.Op(OpStore, vTotHits, kb.BitOr(prev, old))
 	}
 	numPairs := kb.Shr(totalSlots, kb.C1)
+	kb.If(kb.IEq(lid, kb.C0), func() {
+		pSeq0 := kb.M.NewID()
+		kb.M.Op(OpAccessChain, kb.PtrU32, pSeq0, outU32, kb.C0, kb.C0)
+		curSeq := kb.M.NewID()
+		kb.M.Op(OpAtomicOr, kb.TU32, curSeq, pSeq0, cScopeDev, cSemAcqRel, kb.C0)
+		kb.StoreSharedU32(smemNextSeq, ptrSNextSeq, kb.C0, kb.IAdd(curSeq, kb.C1))
+	})
 	kb.ForU32(lid, numPairs, cLocalX, func(pi uint32) {
 		i0 := kb.Shl(pi, kb.C1)
 		e0 := kb.LoadSharedU32(smemTopID, ptrSTopID, i0)
 		e1 := kb.LoadSharedU32(smemTopID, ptrSTopID, kb.IAdd(i0, kb.C1))
-		atomicPutWait(kb.IAdd(kb.C4, pi), kb.BitOr(e0, kb.Shl(e1, kb.C16)))
+		kb.StoreU32MakeAvail(outU32, kb.IAdd(kb.C4, pi), kb.BitOr(e0, kb.Shl(e1, kb.C16)), cScopeDev)
 	})
 	kb.ForU32(lid, totalSlots, cLocalX, func(i uint32) {
 		eid := kb.LoadSharedU32(smemTopID, ptrSTopID, i)
@@ -275,115 +386,284 @@ func GPURouterPlanShader(batchT int) []uint32 {
 
 	kb.WorkgroupBarrier()
 
-	// Step 2: Thread 0 runs 100% LDS-only deduplication & slot assignment (ZERO VRAM/PCIe reads!).
-	kb.If(kb.IEq(lid, kb.C0), func() {
-		kb.M.Op(OpStore, vTotHits, kb.C0)
-		kb.M.Op(OpStore, vNumUniq, kb.C0)
-		kb.M.Op(OpStore, vMissCnt, kb.C0)
+	// Step 2: Deduplication & slot assignment.
+	if !isSingle && fastFixedT {
+		// 100% Parallel 2-wave prefix-sum + dedup across all T*10 <= 60 slots (eliminates 50-iter serial Thread-0 loop -> ~0.6 us!)
+		kb.M.Op(OpStore, vLeader, kb.C0)
+		kb.M.Op(OpStore, vSub, kb.C0)
+		kb.M.Op(OpStore, vUCntLocal, kb.C1)
+		kb.M.Op(OpStore, vIsNew, kb.C0)
+		kb.M.Op(OpStore, vMyHit, kb.C0)
+		kb.M.Op(OpStore, vMyMiss, kb.C0)
 
-		kb.ForU32DontUnroll(kb.C0, dynT, kb.C1, func(t uint32) {
-			startHit := kb.M.NewID()
-			kb.M.Op(OpLoad, kb.TU32, startHit, vTotHits)
-			startMiss := kb.M.NewID()
-			kb.M.Op(OpLoad, kb.TU32, startMiss, vMissCnt)
-			tBase10 := kb.IMul(t, c10)
+		kb.If(kb.ULt(subID, kb.C2), func() {
+			inSlots := kb.ULt(lid, totalSlots)
+			safeI := kb.Select(kb.TU32, inSlots, lid, kb.C0)
+			hFlag := kb.Select(kb.TU32, inSlots, kb.LoadSharedU32(smemIsHit, ptrSIsHit, safeI), kb.C0)
+			mFlag := kb.Select(kb.TU32, inSlots, kb.ISub(kb.C1, hFlag), kb.C0)
+			kb.M.Op(OpStore, vMyHit, hFlag)
+			kb.M.Op(OpStore, vMyMiss, mFlag)
 
-			kb.ForU32DontUnroll(kb.C0, c10, kb.C1, func(k uint32) {
-				idx10 := kb.IAdd(tBase10, k)
-				isHit := kb.INe(kb.LoadSharedU32(smemIsHit, ptrSIsHit, idx10), kb.C0)
-				kb.IfElse(isHit, func() {
-					hit := kb.M.NewID()
-					kb.M.Op(OpLoad, kb.TU32, hit, vTotHits)
-					kb.StoreSharedU32(smemHitIdx, ptrSHitIdx, idx10, hit)
-					kb.M.Op(OpStore, vTotHits, kb.IAdd(hit, kb.C1))
+			hEx := kb.SubgroupExclusiveAddU32(hFlag)
+			hTot := kb.SubgroupUAdd(hFlag)
+			mEx := kb.SubgroupExclusiveAddU32(mFlag)
+			mTot := kb.SubgroupUAdd(mFlag)
+			kb.M.Op(OpStore, vHEx, hEx)
+			kb.M.Op(OpStore, vMEx, mEx)
 
-					if !isSingle {
-						eid := kb.LoadSharedU32(smemTopID, ptrSTopID, idx10)
-						curSlot := kb.LoadSharedU32(smemSlot, ptrSSlot, eid)
-						kb.If(kb.INe(curSlot, cNone), func() {
-							cnt := kb.LoadSharedU32(smemUCnt, ptrSUCnt, curSlot)
-							kb.If(kb.UGe(cnt, kb.C4), func() {
-								kb.StoreSharedU32(smemSlot, ptrSSlot, eid, cNone)
-							})
+			// Parallel per-slot match scan over [0..lid-1] and [lid+1..totalSlots-1]
+			isHitBool := kb.INe(hFlag, kb.C0)
+			kb.If(isHitBool, func() {
+				myEid := kb.LoadSharedU32(smemTopID, ptrSTopID, safeI)
+				kb.M.Op(OpStore, vPrevCnt, kb.C0)
+				kb.M.Op(OpStore, vLeader, safeI)
+
+				kb.ForU32DontUnroll(kb.C0, safeI, kb.C1, func(j uint32) {
+					jHit := kb.INe(kb.LoadSharedU32(smemIsHit, ptrSIsHit, j), kb.C0)
+					jEq := kb.IEq(kb.LoadSharedU32(smemTopID, ptrSTopID, j), myEid)
+					kb.If(kb.LogAnd(jHit, jEq), func() {
+						pc := kb.M.NewID()
+						kb.M.Op(OpLoad, kb.TU32, pc, vPrevCnt)
+						kb.If(kb.IEq(kb.BitAnd(pc, kb.C3), kb.C0), func() {
+							kb.M.Op(OpStore, vLeader, j)
 						})
-						curSlot2 := kb.LoadSharedU32(smemSlot, ptrSSlot, eid)
-						kb.IfElse(kb.IEq(curSlot2, cNone), func() {
-							u := kb.M.NewID()
-							kb.M.Op(OpLoad, kb.TU32, u, vNumUniq)
-							kb.M.Op(OpStore, vNumUniq, kb.IAdd(u, kb.C1))
-							kb.StoreSharedU32(smemSlot, ptrSSlot, eid, u)
-							kb.StoreSharedU32(smemUCnt, ptrSUCnt, u, kb.C1)
-							kb.StoreSharedU32(smemUniqIdx, ptrSUniqIdx, idx10, u)
-							kb.StoreSharedU32(smemSubIdx, ptrSSubIdx, idx10, kb.C0)
-						}, func() {
-							c := kb.LoadSharedU32(smemUCnt, ptrSUCnt, curSlot2)
-							kb.StoreSharedU32(smemUCnt, ptrSUCnt, curSlot2, kb.IAdd(c, kb.C1))
-							kb.StoreSharedU32(smemUniqIdx, ptrSUniqIdx, idx10, curSlot2)
-							kb.StoreSharedU32(smemSubIdx, ptrSSubIdx, idx10, c)
-						})
-					}
-				}, func() {
-					m := kb.M.NewID()
-					kb.M.Op(OpLoad, kb.TU32, m, vMissCnt)
-					kb.StoreSharedU32(smemHitIdx, ptrSHitIdx, idx10, m)
-					kb.M.Op(OpStore, vMissCnt, kb.IAdd(m, kb.C1))
+						kb.M.Op(OpStore, vPrevCnt, kb.IAdd(pc, kb.C1))
+					})
+				})
+
+				pcF := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TU32, pcF, vPrevCnt)
+				mySub := kb.BitAnd(pcF, kb.C3)
+				kb.M.Op(OpStore, vSub, mySub)
+				kb.If(kb.IEq(mySub, kb.C0), func() {
+					kb.M.Op(OpStore, vIsNew, kb.C1)
+					kb.M.Op(OpStore, vUCntTmp, kb.C1)
+					kb.ForU32DontUnroll(kb.IAdd(safeI, kb.C1), totalSlots, kb.C1, func(k uint32) {
+						kHit := kb.INe(kb.LoadSharedU32(smemIsHit, ptrSIsHit, k), kb.C0)
+						kEq := kb.IEq(kb.LoadSharedU32(smemTopID, ptrSTopID, k), myEid)
+						curC := kb.M.NewID()
+						kb.M.Op(OpLoad, kb.TU32, curC, vUCntTmp)
+						inc := kb.LogAnd(kb.LogAnd(kHit, kEq), kb.ULt(curC, kb.C4))
+						kb.M.Op(OpStore, vUCntTmp, kb.Select(kb.TU32, inc, kb.IAdd(curC, kb.C1), curC))
+					})
+					finC := kb.M.NewID()
+					kb.M.Op(OpLoad, kb.TU32, finC, vUCntTmp)
+					kb.M.Op(OpStore, vUCntLocal, finC)
 				})
 			})
 
-			endHit := kb.M.NewID()
-			kb.M.Op(OpLoad, kb.TU32, endHit, vTotHits)
-			endMiss := kb.M.NewID()
-			kb.M.Op(OpLoad, kb.TU32, endMiss, vMissCnt)
-			kb.StoreSharedU32(smemHasMiss, ptrSHasMiss, t, kb.Select(kb.TU32, kb.UGt(endMiss, startMiss), kb.C1, kb.C0))
-			sg := kb.LoadSharedF32(smemShSc, ptrSShSc, t)
-			rg32 := kb.Shl(t, kb.C2)
+			isNewU := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, isNewU, vIsNew)
+			uEx := kb.SubgroupExclusiveAddU32(isNewU)
+			uTot := kb.SubgroupUAdd(isNewU)
+			kb.M.Op(OpStore, vUEx, uEx)
+
+			kb.If(kb.IEq(lane, kb.C0), func() {
+				kb.StoreSharedU32(smemWaveTot, ptrSWaveTot, subID, hTot)
+				kb.StoreSharedU32(smemWaveTot, ptrSWaveTot, kb.IAdd(kb.C2, subID), mTot)
+				kb.StoreSharedU32(smemWaveTot, ptrSWaveTot, kb.IAdd(kb.C4, subID), uTot)
+			})
+		})
+		kb.WorkgroupBarrier()
+
+		kb.If(kb.IEq(lid, kb.C0), func() {
+			kb.StoreSharedU32(smemHitPref, ptrSHitPref, kb.C0, kb.C0)
+			kb.StoreSharedU32(smemMissPref, ptrSMissPref, kb.C0, kb.C0)
+		})
+		kb.If(kb.ULt(lid, totalSlots), func() {
+			isW1 := kb.IEq(subID, kb.C1)
+			hOff := kb.Select(kb.TU32, isW1, kb.LoadSharedU32(smemWaveTot, ptrSWaveTot, kb.C0), kb.C0)
+			mOff := kb.Select(kb.TU32, isW1, kb.LoadSharedU32(smemWaveTot, ptrSWaveTot, kb.C2), kb.C0)
+			uOff := kb.Select(kb.TU32, isW1, kb.LoadSharedU32(smemWaveTot, ptrSWaveTot, kb.C4), kb.C0)
+			hEx := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, hEx, vHEx)
+			mEx := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, mEx, vMEx)
+			uEx := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, uEx, vUEx)
+			hFlag := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, hFlag, vMyHit)
+			mFlag := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, mFlag, vMyMiss)
+			isNewU := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, isNewU, vIsNew)
+
+			myH := kb.IAdd(hOff, hEx)
+			myM := kb.IAdd(mOff, mEx)
+			myU := kb.IAdd(uOff, uEx)
+			kb.StoreSharedU32(smemHitIdx, ptrSHitIdx, lid, kb.Select(kb.TU32, kb.INe(hFlag, kb.C0), myH, myM))
+			kb.StoreSharedU32(smemHitPref, ptrSHitPref, kb.IAdd(lid, kb.C1), kb.IAdd(myH, hFlag))
+			kb.StoreSharedU32(smemMissPref, ptrSMissPref, kb.IAdd(lid, kb.C1), kb.IAdd(myM, mFlag))
+			kb.If(kb.INe(isNewU, kb.C0), func() {
+				uc := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TU32, uc, vUCntLocal)
+				kb.StoreSharedU32(smemUniqIdx, ptrSUniqIdx, lid, myU)
+				kb.StoreSharedU32(smemUCnt, ptrSUCnt, myU, uc)
+				kb.StoreSharedU32(smemSubIdx, ptrSSubIdx, lid, kb.C0)
+			})
+		})
+		kb.WorkgroupBarrier()
+
+		kb.If(kb.ULt(lid, totalSlots), func() {
+			hFlag := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, hFlag, vMyHit)
+			mySub := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, mySub, vSub)
+			kb.If(kb.LogAnd(kb.INe(hFlag, kb.C0), kb.INe(mySub, kb.C0)), func() {
+				lj := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TU32, lj, vLeader)
+				kb.StoreSharedU32(smemUniqIdx, ptrSUniqIdx, lid, kb.LoadSharedU32(smemUniqIdx, ptrSUniqIdx, lj))
+				kb.StoreSharedU32(smemSubIdx, ptrSSubIdx, lid, mySub)
+			})
+		})
+		kb.If(kb.ULt(lid, dynT), func() {
+			t0 := kb.IMul(lid, c10)
+			t1 := kb.IAdd(t0, c10)
+			startHit := kb.LoadSharedU32(smemHitPref, ptrSHitPref, t0)
+			endHit := kb.LoadSharedU32(smemHitPref, ptrSHitPref, t1)
+			startMiss := kb.LoadSharedU32(smemMissPref, ptrSMissPref, t0)
+			endMiss := kb.LoadSharedU32(smemMissPref, ptrSMissPref, t1)
+			kb.StoreSharedU32(smemHasMiss, ptrSHasMiss, lid, kb.Select(kb.TU32, kb.UGt(endMiss, startMiss), kb.C1, kb.C0))
+			sg := kb.LoadSharedF32(smemShSc, ptrSShSc, lid)
+			rg32 := kb.Shl(lid, kb.C2)
 			kb.StoreU32(rangeU32, rg32, startHit)
 			kb.StoreU32(rangeU32, kb.IAdd(rg32, kb.C1), endHit)
 			kb.StoreF32(rangeF32, kb.IAdd(rg32, kb.C2), sg)
 			kb.StoreU32(rangeU32, kb.IAdd(rg32, kb.C3), kb.C0)
 		})
+		kb.If(kb.IEq(lid, kb.C0), func() {
+			totHits := kb.IAdd(kb.LoadSharedU32(smemWaveTot, ptrSWaveTot, kb.C0), kb.LoadSharedU32(smemWaveTot, ptrSWaveTot, kb.C1))
+			missCnt := kb.IAdd(kb.LoadSharedU32(smemWaveTot, ptrSWaveTot, kb.C2), kb.LoadSharedU32(smemWaveTot, ptrSWaveTot, kb.C3))
+			numUniq := kb.IAdd(kb.LoadSharedU32(smemWaveTot, ptrSWaveTot, kb.C4), kb.LoadSharedU32(smemWaveTot, ptrSWaveTot, kb.C5))
+			kb.M.Op(OpStore, vTotHits, totHits)
+			kb.M.Op(OpStore, vMissCnt, missCnt)
+			kb.M.Op(OpStore, vNumUniq, numUniq)
 
-		totHits := kb.M.NewID()
-		kb.M.Op(OpLoad, kb.TU32, totHits, vTotHits)
-		numUniq := kb.M.NewID()
-		kb.M.Op(OpLoad, kb.TU32, numUniq, vNumUniq)
-		missCnt := kb.M.NewID()
-		kb.M.Op(OpLoad, kb.TU32, missCnt, vMissCnt)
+			kb.StoreU32(hdrU32, kb.C0, totHits)
+			kb.StoreU32(hdrU32, kb.C1, numUniq)
+			kb.StoreU32(hdrU32, kb.C2, dynT)
+			kb.StoreU32(hdrU32, kb.C3, missCnt)
 
-		kb.StoreU32(hdrU32, kb.C0, totHits)
-		kb.StoreU32(hdrU32, kb.C1, numUniq)
-		kb.StoreU32(hdrU32, kb.C2, dynT)
-		kb.StoreU32(hdrU32, kb.C3, missCnt)
+			c160 := kb.M.ConstantU32(kb.TU32, 160)
+			c9 := kb.M.ConstantU32(kb.TU32, 9)
+			kb.StoreU32(hdrU32, kb.C4, c160)
+			kb.StoreU32(hdrU32, kb.C5, numUniq)
+			kb.StoreU32(hdrU32, kb.C6, kb.C1)
+			kb.StoreU32(hdrU32, kb.C7, c160)
+			kb.StoreU32(hdrU32, kb.C8, numUniq)
+			kb.StoreU32(hdrU32, c9, kb.C1)
 
-		// Write VkDispatchIndirectCommand structs directly into MegaMoEHeader[4..9] (ZERO empty WGs!)
-		c160 := kb.M.ConstantU32(kb.TU32, 160)
-		c9 := kb.M.ConstantU32(kb.TU32, 9)
-		gyGU := numUniq
-		if isSingle {
-			gyGU = totHits
-		}
-		kb.StoreU32(hdrU32, kb.C4, c160)
-		kb.StoreU32(hdrU32, kb.C5, gyGU)
-		kb.StoreU32(hdrU32, kb.C6, kb.C1)
-		kb.StoreU32(hdrU32, kb.C7, c160)
-		kb.StoreU32(hdrU32, kb.C8, numUniq)
-		kb.StoreU32(hdrU32, c9, kb.C1)
+			kb.StoreU32MakeAvail(outU32, kb.C1, missCnt, cScopeDev)
+			kb.StoreU32MakeAvail(outU32, kb.C2, totHits, cScopeDev)
+			kb.StoreU32MakeAvail(outU32, kb.C3, numUniq, cScopeDev)
+		})
+	} else {
+		// Step 2 (T==1 or dynamic T>6): Thread 0 runs LDS-only deduplication & slot assignment.
+		kb.If(kb.IEq(lid, kb.C0), func() {
+			kb.M.Op(OpStore, vTotHits, kb.C0)
+			kb.M.Op(OpStore, vNumUniq, kb.C0)
+			kb.M.Op(OpStore, vMissCnt, kb.C0)
 
-		atomicPutWait(kb.C1, missCnt)
-		atomicPutWait(kb.C2, totHits)
-		atomicPutWait(kb.C3, numUniq)
-		// Compute nextSeq = ReadySeq + 1 so Step 2.5 stamps every MegaMissEntry.Pad with exact generation seq!
-		pSeq0 := kb.M.NewID()
-		kb.M.Op(OpAccessChain, kb.PtrU32, pSeq0, outU32, kb.C0, kb.C0)
-		curSeq := kb.M.NewID()
-		kb.M.Op(OpAtomicOr, kb.TU32, curSeq, pSeq0, cScopeDev, cSemAcqRel, kb.C0)
-		kb.StoreSharedU32(smemNextSeq, ptrSNextSeq, kb.C0, kb.IAdd(curSeq, kb.C1))
-	})
+			kb.ForU32DontUnroll(kb.C0, dynT, kb.C1, func(t uint32) {
+				startHit := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TU32, startHit, vTotHits)
+				startMiss := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TU32, startMiss, vMissCnt)
+				tBase10 := kb.IMul(t, c10)
+
+				kb.ForU32DontUnroll(kb.C0, c10, kb.C1, func(k uint32) {
+					idx10 := kb.IAdd(tBase10, k)
+					isHit := kb.INe(kb.LoadSharedU32(smemIsHit, ptrSIsHit, idx10), kb.C0)
+					kb.IfElse(isHit, func() {
+						hit := kb.M.NewID()
+						kb.M.Op(OpLoad, kb.TU32, hit, vTotHits)
+						kb.StoreSharedU32(smemHitIdx, ptrSHitIdx, idx10, hit)
+						kb.M.Op(OpStore, vTotHits, kb.IAdd(hit, kb.C1))
+
+						if !isSingle {
+							eid := kb.LoadSharedU32(smemTopID, ptrSTopID, idx10)
+							curSlot := kb.LoadSharedU32(smemSlot, ptrSSlot, eid)
+							kb.If(kb.INe(curSlot, cNone), func() {
+								cnt := kb.LoadSharedU32(smemUCnt, ptrSUCnt, curSlot)
+								kb.If(kb.UGe(cnt, kb.C4), func() {
+									kb.StoreSharedU32(smemSlot, ptrSSlot, eid, cNone)
+								})
+							})
+							curSlot2 := kb.LoadSharedU32(smemSlot, ptrSSlot, eid)
+							kb.IfElse(kb.IEq(curSlot2, cNone), func() {
+								u := kb.M.NewID()
+								kb.M.Op(OpLoad, kb.TU32, u, vNumUniq)
+								kb.M.Op(OpStore, vNumUniq, kb.IAdd(u, kb.C1))
+								kb.StoreSharedU32(smemSlot, ptrSSlot, eid, u)
+								kb.StoreSharedU32(smemUCnt, ptrSUCnt, u, kb.C1)
+								kb.StoreSharedU32(smemUniqIdx, ptrSUniqIdx, idx10, u)
+								kb.StoreSharedU32(smemSubIdx, ptrSSubIdx, idx10, kb.C0)
+							}, func() {
+								c := kb.LoadSharedU32(smemUCnt, ptrSUCnt, curSlot2)
+								kb.StoreSharedU32(smemUCnt, ptrSUCnt, curSlot2, kb.IAdd(c, kb.C1))
+								kb.StoreSharedU32(smemUniqIdx, ptrSUniqIdx, idx10, curSlot2)
+								kb.StoreSharedU32(smemSubIdx, ptrSSubIdx, idx10, c)
+							})
+						}
+					}, func() {
+						m := kb.M.NewID()
+						kb.M.Op(OpLoad, kb.TU32, m, vMissCnt)
+						kb.StoreSharedU32(smemHitIdx, ptrSHitIdx, idx10, m)
+						kb.M.Op(OpStore, vMissCnt, kb.IAdd(m, kb.C1))
+					})
+				})
+
+				endHit := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TU32, endHit, vTotHits)
+				endMiss := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TU32, endMiss, vMissCnt)
+				kb.StoreSharedU32(smemHasMiss, ptrSHasMiss, t, kb.Select(kb.TU32, kb.UGt(endMiss, startMiss), kb.C1, kb.C0))
+				sg := kb.LoadSharedF32(smemShSc, ptrSShSc, t)
+				rg32 := kb.Shl(t, kb.C2)
+				kb.StoreU32(rangeU32, rg32, startHit)
+				kb.StoreU32(rangeU32, kb.IAdd(rg32, kb.C1), endHit)
+				kb.StoreF32(rangeF32, kb.IAdd(rg32, kb.C2), sg)
+				kb.StoreU32(rangeU32, kb.IAdd(rg32, kb.C3), kb.C0)
+			})
+
+			totHits := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, totHits, vTotHits)
+			numUniq := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, numUniq, vNumUniq)
+			missCnt := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, missCnt, vMissCnt)
+
+			kb.StoreU32(hdrU32, kb.C0, totHits)
+			kb.StoreU32(hdrU32, kb.C1, numUniq)
+			kb.StoreU32(hdrU32, kb.C2, dynT)
+			kb.StoreU32(hdrU32, kb.C3, missCnt)
+
+			c160 := kb.M.ConstantU32(kb.TU32, 160)
+			c9 := kb.M.ConstantU32(kb.TU32, 9)
+			gyGU := numUniq
+			if isSingle {
+				gyGU = totHits
+			}
+			kb.StoreU32(hdrU32, kb.C4, c160)
+			kb.StoreU32(hdrU32, kb.C5, gyGU)
+			kb.StoreU32(hdrU32, kb.C6, kb.C1)
+			kb.StoreU32(hdrU32, kb.C7, c160)
+			kb.StoreU32(hdrU32, kb.C8, numUniq)
+			kb.StoreU32(hdrU32, c9, kb.C1)
+
+			kb.StoreU32MakeAvail(outU32, kb.C1, missCnt, cScopeDev)
+			kb.StoreU32MakeAvail(outU32, kb.C2, totHits, cScopeDev)
+			kb.StoreU32MakeAvail(outU32, kb.C3, numUniq, cScopeDev)
+		})
+	}
 
 	kb.WorkgroupBarrier()
 
 	// Step 2.5: ALL T*10 threads IN PARALLEL scatter HitPlan/UniqPlan, HitReduce, and RouteOut.Misses!
 	nextSeq := kb.LoadSharedU32(smemNextSeq, ptrSNextSeq, kb.C0)
+	kb.If(kb.IEq(lid, kb.C0), func() {
+		kb.StoreU32(hdrU32, kb.M.ConstantU32(kb.TU32, 10), nextSeq)
+	})
 	kb.ForU32(lid, totalSlots, cLocalX, func(i uint32) {
 		isHit := kb.INe(kb.LoadSharedU32(smemIsHit, ptrSIsHit, i), kb.C0)
 		wt := kb.LoadSharedF32(smemTopWt, ptrSTopWt, i)
@@ -434,15 +714,14 @@ func GPURouterPlanShader(batchT int) []uint32 {
 		}, func() {
 			eid := kb.LoadSharedU32(smemTopID, ptrSTopID, i)
 			mBase := kb.IAdd(c84, kb.Shl(slot, kb.C2))
-			// Non-posted returning atomic exchange on Misses fields -> RDNA4 waits for x86 PCIe completion
-			// on every miss entry before WorkgroupBarrier -> ringDoorbell (0/5000 stale doorbell reads!).
+			// All 4 words of MegaMissEntry are 16B-aligned in a single 64B cache line:
+			// posted StoreU32MakeAvail for words 0..2 + Device Release barrier + 1 returning atomic on Pad=nextSeq!
 			wtBits := kb.M.NewID()
 			kb.M.Op(OpBitcast, kb.TU32, wtBits, wt)
-			atomicPutWait(mBase, eid)
-			atomicPutWait(kb.IAdd(mBase, kb.C1), t)
-			atomicPutWait(kb.IAdd(mBase, kb.C2), wtBits)
-			// Stamp Pad = nextSeq LAST so CPU can spin on atomic.LoadUint32(&ro.Misses[i].Pad) == wantSeq,
-			// mathematically eliminating multi-slice GL2->PCIe reordering between ReadySeq (line 0) and Misses[i]!
+			kb.StoreU32MakeAvail(outU32, mBase, eid, cScopeDev)
+			kb.StoreU32MakeAvail(outU32, kb.IAdd(mBase, kb.C1), t, cScopeDev)
+			kb.StoreU32MakeAvail(outU32, kb.IAdd(mBase, kb.C2), wtBits, cScopeDev)
+			kb.M.Op(OpMemoryBarrier, cScopeDev, cSemRelMake)
 			atomicPutWait(kb.IAdd(mBase, kb.C3), nextSeq)
 		})
 	})
@@ -496,10 +775,26 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	// Runtime-dynamic zero that Mesa NIR cannot fold into a plain global_load_b32 (which hits GL2 instead of
 	// issuing a real non-posted PCIe global_atomic_or_b32 round-trip to drain posted SysRAM writes!).
 	zeroDyn := kb.Select(kb.TU32, kb.UGt(missCntF, kb.M.ConstantU32(kb.TU32, 1000000)), kb.C1, kb.C0)
+	// Fence every touched 64B cache line of RouteOut[1..4+numPairs-1] (at most 6 cache lines even at T=16, 2 at T=5!)
+	fenceRouteOutLines := func() {
+		endWords := kb.IAdd(kb.C4, numPairs)
+		nLines := kb.Shr(kb.IAdd(endWords, kb.M.ConstantU32(kb.TU32, 15)), kb.C4)
+		kb.If(kb.ULt(lid, nLines), func() {
+			fIdx := kb.Select(kb.TU32, kb.IEq(lid, kb.C0), kb.C1, kb.Shl(lid, kb.C4))
+			pRF := kb.M.NewID()
+			kb.M.Op(OpAccessChain, kb.PtrU32, pRF, outU32, kb.C0, fIdx)
+			rDummy := kb.M.NewID()
+			kb.M.Op(OpAtomicOr, kb.TU32, rDummy, pRF, cScopeDev, cSemAcqRel, zeroDyn)
+			prevR := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, prevR, vTotHits)
+			kb.M.Op(OpStore, vTotHits, kb.BitOr(prevR, rDummy))
+		})
+	}
 	fastNoMiss := kb.LogAnd(kb.IEq(missCntF, kb.C0), kb.ULt(numPairs, kb.M.ConstantU32(kb.TU32, 33)))
 	kb.IfElse(fastNoMiss, func() {
 		kb.If(kb.IEq(subID, kb.C0), func() {
 			kb.M.Op(OpMemoryBarrier, cScopeDev, cSemRelMake)
+			fenceRouteOutLines()
 			fVal := kb.M.NewID()
 			kb.M.Op(OpLoad, kb.TU32, fVal, vTotHits)
 			fSub := kb.SubgroupUMin(fVal)
@@ -512,6 +807,7 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	}, func() {
 		kb.M.Op(OpMemoryBarrier, cScopeDev, cSemRelMake)
 		kb.WorkgroupBarrier()
+		fenceRouteOutLines()
 
 		// Also fence XHost EA channels when misses are present (XHost was written by Decode_HCUpMixHost).
 		kb.If(kb.ULt(lane, kb.C4), func() {
@@ -547,5 +843,59 @@ func GPURouterPlanShader(batchT int) []uint32 {
 		})
 	})
 
+	return kb.EndMain()
+}
+
+// WaitCPUMissPushConst is the 24-byte push constant for WaitCPUMissShader.
+type WaitCPUMissPushConst struct {
+	MoEHeaderAddr uint64 // MegaMoEHeader in VRAM (u32[3] = MissCount, u32[10] = nextSeq)
+	LayerDoneAddr uint64 // HOST_CACHED uint32 for THIS layer (written by CPU after scCPUMiss / scPLEEmb writes!)
+	AlwaysWait    uint32 // 1 for Layer 0 (also syncs async PLE io_uring + dequant), 0 for Layers 1..47 (skip if MissCount==0!)
+	Pad           uint32
+}
+
+// WaitCPUMissShader replaces 47x vkCmdWaitEvents2 (which flushes the entire 64 MB L2$ even when missCount==0!)
+// with a 1-thread GPU-side conditional spin-wait:
+//   - When MissCount == 0 && AlwaysWait == 0 (~50% of layers at 97% hit): exits immediately with ZERO PCIe read and ZERO L2$ flush!
+//   - Otherwise: polls HOST_CACHED LayerDoneAddr with Acquire|MakeVisible until >= nextSeq!
+// Runs concurrently with ReduceExpertDown so zero extra barriers are needed!
+func WaitCPUMissShader() []uint32 {
+	const localX = 1
+	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
+	pcOffs := []uint32{0, 8, 16, 20}
+	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
+	kb.BeginMain(localX)
+
+	hdrU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+	doneAddr := kb.LoadPC(1, kb.TU64)
+	alwaysWait := kb.LoadPC(2, kb.TU32)
+	mc := kb.LoadU32(hdrU32, kb.C3)
+	kb.If(kb.LogOr(kb.INe(mc, kb.C0), kb.INe(alwaysWait, kb.C0)), func() {
+		c10 := kb.M.ConstantU32(kb.TU32, 10)
+		wantSeq := kb.LoadU32(hdrU32, c10)
+		doneBuf := kb.U64ToBuf(kb.PtrBufU32, doneAddr)
+		pDone := kb.M.NewID()
+		kb.M.Op(OpAccessChain, kb.PtrU32, pDone, doneBuf, kb.C0, kb.C0)
+		cScopeDev := kb.M.ConstantU32(kb.TU32, ScopeDevice)
+		cSemAcqVis := kb.M.ConstantU32(kb.TU32, MemSemAcquire|MemSemUniformMemory|MemSemMakeVisible)
+
+		lblHdr := kb.M.NewID()
+		lblBody := kb.M.NewID()
+		lblCont := kb.M.NewID()
+		lblExit := kb.M.NewID()
+		kb.M.Op(OpBranch, lblHdr)
+		kb.Label(lblHdr)
+		kb.M.Op(OpLoopMerge, lblExit, lblCont, LoopControlNone)
+		kb.M.Op(OpBranch, lblBody)
+		kb.Label(lblBody)
+		cur := kb.M.NewID()
+		kb.M.Op(OpAtomicLoad, kb.TU32, cur, pDone, cScopeDev, cSemAcqVis)
+		stillWait := kb.ULt(cur, wantSeq)
+		kb.M.Op(OpBranchConditional, stillWait, lblCont, lblExit)
+		kb.Label(lblCont)
+		kb.M.Op(OpBranch, lblHdr)
+		kb.Label(lblExit)
+	})
 	return kb.EndMain()
 }
