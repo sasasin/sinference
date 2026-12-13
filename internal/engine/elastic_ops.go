@@ -469,6 +469,8 @@ func (e *Engine) shedPrefillWorkspaceLocked() uint64 {
 			e.pf.ring.Close()
 			e.pf.ring = nil
 		}
+		e.pf.wsCapped = false
+		e.pf.ringAutoUpgraded = false
 	}
 	e.ownRegionShed = true
 	return freed

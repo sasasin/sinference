@@ -433,11 +433,82 @@ struct sinf_cpu_pool {
     float* out;
     int d_model;
     int ffn_dim;
-    int phase;  /* 0 = gate+up+swiglu, 1 = sequential expert-outer down+accum */
+    int phase;  /* 0 = gate+up+swiglu, 1 = sequential expert-outer down+accum, 2 = QSA block scorer */
     float* hid; /* [hid_cap * ffn_dim] */
     int hid_cap;
     atomic_int next_task;
+
+    /* Phase 2 (QSA Block Indexer scoring) parameters */
+    const float* qsa_q;
+    const float* qsa_k;
+    float*       qsa_out;
+    int          qsa_heads;
+    int          qsa_kd;
+    int          qsa_nblocks;
+
+    /* Phase 3 (Parallel Top-K selection) parameters */
+    const float*   topk_scores;
+    int            topk_stride;
+    const int32_t* topk_nblocks;
+    int            topk_offset;
+    int            topk_k;
+    int32_t*       topk_out;
+    int32_t*       topk_counts;
 };
+
+typedef struct qsa_heap_item {
+    int32_t b;
+    float   s;
+} qsa_heap_item;
+
+static inline int qsa_is_worse(qsa_heap_item a, qsa_heap_item b) {
+    return (a.s < b.s) || (a.s == b.s && a.b > b.b);
+}
+
+static inline void qsa_sift_down(qsa_heap_item* h, int top_k, int i) {
+    qsa_heap_item v = h[i];
+    for (;;) {
+        int l = 2 * i + 1;
+        if (l >= top_k) break;
+        int w = l;
+        int r = l + 1;
+        if (r < top_k && qsa_is_worse(h[r], h[l])) w = r;
+        if (!qsa_is_worse(h[w], v)) break;
+        h[i] = h[w];
+        i = w;
+    }
+    h[i] = v;
+}
+
+static void qsa_sort_i32_asc(int32_t* a, int n) {
+    /* Ciura gap Shell sort: ~2.5 us for n=512, zero recursion/alloc */
+    static const int gaps[] = {301, 132, 57, 23, 10, 4, 1};
+    for (int gi = 0; gi < 7; gi++) {
+        int g = gaps[gi];
+        for (int i = g; i < n; i++) {
+            int32_t v = a[i];
+            int j = i;
+            while (j >= g && a[j - g] > v) {
+                a[j] = a[j - g];
+                j -= g;
+            }
+            a[j] = v;
+        }
+    }
+}
+
+static inline float hsum_relu4(__m256 a0, __m256 a1, __m256 a2, __m256 a3, __m128 z128) {
+    __m256 s01 = _mm256_hadd_ps(a0, a1);
+    __m256 s23 = _mm256_hadd_ps(a2, a3);
+    __m256 s0123 = _mm256_hadd_ps(s01, s23);
+    __m128 d03 = _mm_add_ps(_mm256_castps256_ps128(s0123), _mm256_extractf128_ps(s0123, 1));
+    __m128 r03 = _mm_max_ps(d03, z128);
+    __m128 shuf = _mm_movehdup_ps(r03);
+    r03 = _mm_add_ps(r03, shuf);
+    shuf = _mm_movehl_ps(shuf, r03);
+    r03 = _mm_add_ss(r03, shuf);
+    return _mm_cvtss_f32(r03);
+}
 
 typedef struct worker_arg {
     sinf_cpu_pool* pool;
@@ -478,7 +549,7 @@ static void execute_worker_slice(sinf_cpu_pool* p) {
                 }
             }
         }
-    } else {
+    } else if (p->phase == 1) {
         /* Sequential expert-outer, 32-row-inner Down projection: 1 TLB stream per core, 100% DDR4 prefetcher! */
         int d_model = p->d_model;
         int bt = p->batch_t;
@@ -518,6 +589,165 @@ static void execute_worker_slice(sinf_cpu_pool* p) {
                     dst[ri] = acc[ri][t];
                 }
             }
+        }
+    } else if (p->phase == 2) {
+        const float* q_all = p->qsa_q;
+        const float* k_all = p->qsa_k;
+        float* out_sc = p->qsa_out;
+        const int bt = p->batch_t;
+        const int nh = p->qsa_heads;
+        const int kd = p->qsa_kd;
+        const int nb = p->qsa_nblocks;
+        const __m128 z128 = _mm_setzero_ps();
+
+        for (;;) {
+            int b0 = atomic_fetch_add_explicit(&p->next_task, 64, memory_order_relaxed);
+            if (b0 >= nb) break;
+            int b1 = b0 + 64;
+            if (b1 > nb) b1 = nb;
+
+            if (nh == 4 && (kd & 7) == 0) {
+                /* Qwen3.8-Flash-Next fast path (4 heads, kd=128): unroll 2 tokens per K load -> 8 YMM FMAs! */
+                for (int b = b0; b < b1; b++) {
+                    const float* kb = k_all + (size_t)b * (size_t)kd;
+                    if (b + 2 < b1) {
+                        _mm_prefetch((const char*)(kb + 2 * kd), _MM_HINT_T0);
+                    }
+                    int t = 0;
+                    for (; t + 1 < bt; t += 2) {
+                        const float* qa = q_all + (size_t)t * 4 * (size_t)kd;
+                        const float* qb = qa + 4 * (size_t)kd;
+                        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                        __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
+                        __m256 c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+                        for (int d = 0; d < kd; d += 8) {
+                            const __m256 vk = _mm256_loadu_ps(kb + d);
+                            a0 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qa + d), a0);
+                            a1 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qa + kd + d), a1);
+                            a2 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qa + 2 * kd + d), a2);
+                            a3 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qa + 3 * kd + d), a3);
+                            c0 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qb + d), c0);
+                            c1 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qb + kd + d), c1);
+                            c2 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qb + 2 * kd + d), c2);
+                            c3 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qb + 3 * kd + d), c3);
+                        }
+                        out_sc[(size_t)t * (size_t)nb + (size_t)b] = hsum_relu4(a0, a1, a2, a3, z128);
+                        out_sc[(size_t)(t + 1) * (size_t)nb + (size_t)b] = hsum_relu4(c0, c1, c2, c3, z128);
+                    }
+                    if (t < bt) {
+                        const float* qa = q_all + (size_t)t * 4 * (size_t)kd;
+                        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                        for (int d = 0; d < kd; d += 8) {
+                            const __m256 vk = _mm256_loadu_ps(kb + d);
+                            a0 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qa + d), a0);
+                            a1 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qa + kd + d), a1);
+                            a2 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qa + 2 * kd + d), a2);
+                            a3 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qa + 3 * kd + d), a3);
+                        }
+                        out_sc[(size_t)t * (size_t)nb + (size_t)b] = hsum_relu4(a0, a1, a2, a3, z128);
+                    }
+                }
+            } else if (nh == 8 && (kd & 7) == 0) {
+                for (int b = b0; b < b1; b++) {
+                    const float* kb = k_all + (size_t)b * (size_t)kd;
+                    if (b + 2 < b1) {
+                        _mm_prefetch((const char*)(kb + 2 * kd), _MM_HINT_T0);
+                    }
+                    for (int t = 0; t < bt; t++) {
+                        const float* qt = q_all + (size_t)t * 8 * (size_t)kd;
+                        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                        __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
+                        __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+                        for (int d = 0; d < kd; d += 8) {
+                            const __m256 vk = _mm256_loadu_ps(kb + d);
+                            a0 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qt + d), a0);
+                            a1 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qt + kd + d), a1);
+                            a2 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qt + 2 * kd + d), a2);
+                            a3 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qt + 3 * kd + d), a3);
+                            a4 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qt + 4 * kd + d), a4);
+                            a5 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qt + 5 * kd + d), a5);
+                            a6 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qt + 6 * kd + d), a6);
+                            a7 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(qt + 7 * kd + d), a7);
+                        }
+                        out_sc[(size_t)t * (size_t)nb + (size_t)b] =
+                            hsum_relu4(a0, a1, a2, a3, z128) + hsum_relu4(a4, a5, a6, a7, z128);
+                    }
+                }
+            } else {
+                for (int b = b0; b < b1; b++) {
+                    const float* kb = k_all + (size_t)b * (size_t)kd;
+                    for (int t = 0; t < bt; t++) {
+                        float sc = 0.0f;
+                        for (int h = 0; h < nh; h++) {
+                            const float* qh = q_all + ((size_t)t * (size_t)nh + (size_t)h) * (size_t)kd;
+                            __m256 acc = _mm256_setzero_ps();
+                            int d = 0;
+                            for (; d + 7 < kd; d += 8) {
+                                acc = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d), _mm256_loadu_ps(kb + d), acc);
+                            }
+                            float dot = hsum256_ps(acc);
+                            for (; d < kd; d++) dot += qh[d] * kb[d];
+                            if (dot > 0.0f) sc += dot;
+                        }
+                        out_sc[(size_t)t * (size_t)nb + (size_t)b] = sc;
+                    }
+                }
+            }
+        }
+    } else if (p->phase == 3) {
+        const float* scores_all = p->topk_scores;
+        const int stride = p->topk_stride;
+        const int32_t* n_tok = p->topk_nblocks;
+        const int offset = p->topk_offset;
+        const int top_k = p->topk_k;
+        const int bt = p->batch_t;
+        int32_t* out_all = p->topk_out;
+        int32_t* out_cnt = p->topk_counts;
+
+        for (;;) {
+            int t = atomic_fetch_add_explicit(&p->next_task, 1, memory_order_relaxed);
+            if (t >= bt) break;
+            int n = (int)n_tok[t];
+            int32_t* dst = out_all + (size_t)t * (size_t)top_k;
+            if (n <= 0 || top_k <= 0) {
+                out_cnt[t] = 0;
+                continue;
+            }
+            if (top_k >= n) {
+                for (int i = 0; i < n; i++) dst[i] = (int32_t)(offset + i);
+                out_cnt[t] = (int32_t)n;
+                continue;
+            }
+            const float* sc = scores_all + (size_t)t * (size_t)stride;
+            qsa_heap_item stack_h[512];
+            qsa_heap_item* h = (top_k <= 512) ? stack_h : (qsa_heap_item*)malloc((size_t)top_k * sizeof(qsa_heap_item));
+            for (int i = 0; i < top_k; i++) {
+                h[i].b = (int32_t)(offset + i);
+                h[i].s = sc[i];
+            }
+            for (int i = top_k / 2 - 1; i >= 0; i--) {
+                qsa_sift_down(h, top_k, i);
+            }
+            float root_s = h[0].s;
+            int32_t root_b = h[0].b;
+            for (int i = top_k; i < n; i++) {
+                float v = sc[i];
+                if (v < root_s) continue;
+                int32_t blk = (int32_t)(offset + i);
+                if (v == root_s && blk > root_b) continue;
+                h[0].b = blk;
+                h[0].s = v;
+                qsa_sift_down(h, top_k, 0);
+                root_s = h[0].s;
+                root_b = h[0].b;
+            }
+            for (int i = 0; i < top_k; i++) dst[i] = h[i].b;
+            if (h != stack_h) free(h);
+            qsa_sort_i32_asc(dst, top_k);
+            out_cnt[t] = (int32_t)top_k;
         }
     }
 }
@@ -721,4 +951,52 @@ void sinf_cpu_pool_run_experts(
     int ffn_dim
 ) {
     sinf_cpu_pool_run_experts_batch(p, experts, count, x, out, 1, d_model, ffn_dim);
+}
+
+void sinf_cpu_pool_score_qsa_blocks(
+    sinf_cpu_pool* p,
+    const float* q,
+    const float* k_pooled,
+    float* out_scores,
+    int batch_t,
+    int n_heads,
+    int key_dim,
+    int n_blocks
+) {
+    if (!p || batch_t <= 0 || n_heads <= 0 || key_dim <= 0 || n_blocks <= 0) {
+        return;
+    }
+    p->batch_t = batch_t;
+    p->qsa_q = q;
+    p->qsa_k = k_pooled;
+    p->qsa_out = out_scores;
+    p->qsa_heads = n_heads;
+    p->qsa_kd = key_dim;
+    p->qsa_nblocks = n_blocks;
+    dispatch_phase(p, 2);
+}
+
+void sinf_cpu_pool_select_topk_batch(
+    sinf_cpu_pool* p,
+    const float* scores,
+    int score_stride,
+    const int32_t* n_blocks_tok,
+    int block_offset,
+    int top_k,
+    int batch_t,
+    int32_t* out_chosen,
+    int32_t* out_counts
+) {
+    if (!p || batch_t <= 0 || top_k <= 0) {
+        return;
+    }
+    p->batch_t = batch_t;
+    p->topk_scores = scores;
+    p->topk_stride = score_stride;
+    p->topk_nblocks = n_blocks_tok;
+    p->topk_offset = block_offset;
+    p->topk_k = top_k;
+    p->topk_out = out_chosen;
+    p->topk_counts = out_counts;
+    dispatch_phase(p, 3);
 }

@@ -30,10 +30,12 @@ type PrefillProfile struct {
 }
 
 type prefillState struct {
-	ws      *prefill.Workspace
-	ring    *prefill.ReBARExpertRing
-	cbMoE   *vk.CommandBuffer
-	cbShExp [2]*vk.CommandBuffer
+	ws               *prefill.Workspace
+	ring             *prefill.ReBARExpertRing
+	wsCapped         bool // true if ws had to be capped below requested desiredT under VRAM budget
+	ringAutoUpgraded bool // true after attempting 128+ slot ring sizing for >=4K prompts
+	cbMoE            *vk.CommandBuffer
+	cbShExp          [2]*vk.CommandBuffer
 
 	// Phase 10 CoopMatrix & Prefill pipelines (396-TOPS 128x128 S8 Dense + Grouped Fused S8 MoE + WaveReduce!)
 	pConvF16          *vk.ComputePipeline
@@ -164,8 +166,13 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 
 	totalExps := e.Cfg.BlockCount * e.Cfg.ExpertCount
 	needRing := e.Metrics.VRAMExpertCount < totalExps
-	if e.pf != nil && e.pf.ws != nil && e.pf.ws.MaxTokens() >= desiredT && (!needRing || e.pf.ring != nil) {
-		return e.pf, nil
+	wantBigRing := needRing && desiredT >= 4096 && !e.ownRegionShed
+	if e.pf != nil && e.pf.ws != nil {
+		wsOK := e.pf.ws.MaxTokens() >= desiredT || (e.pf.wsCapped && (!wantBigRing || e.pf.ringAutoUpgraded))
+		ringOK := !needRing || (e.pf.ring != nil && (!wantBigRing || e.pf.ring.NumSlots() >= 128 || e.pf.ringAutoUpgraded))
+		if wsOK && ringOK {
+			return e.pf, nil
+		}
 	}
 	ps := e.pf
 	if ps == nil {
@@ -271,33 +278,39 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		e.elasticMu.Unlock()
 	}
 
-	// If resizing an existing smaller workspace, free it first and track its bytes (AMDGPU budget updates can lag one frame).
-	var freedWSBytes uint64
+	// If resizing an existing smaller workspace (or upgrading a 32-slot ring for >=4K prompts),
+	// free it first before querying live VRAM headroom.
 	if ps.ws != nil {
 		e.elasticMu.Lock()
-		freedWSBytes = ps.ws.TotalVRAMBytes
 		ps.ws.Close()
 		ps.ws = nil
+		ps.wsCapped = false
+		e.elasticMu.Unlock()
+	}
+	if ps.ring != nil && wantBigRing && ps.ring.NumSlots() < 128 && !ps.ringAutoUpgraded {
+		e.elasticMu.Lock()
+		ps.ring.Close()
+		ps.ring = nil
 		e.elasticMu.Unlock()
 	}
 
 	// Size Workspace + ReBARExpertRing safely from live Vulkan memory budget!
-	budgets, _ := e.vkCtx.QueryMemoryBudget()
-	availVRAM := uint64(0)
-	if len(budgets) > 1 && budgets[1].Budget > budgets[1].Usage {
-		availVRAM = budgets[1].Budget - budgets[1].Usage
-	}
-	if freedWSBytes > 0 {
-		// Use sysfs VRAM free if it already reflects the freed workspace, otherwise add freedWSBytes safely (capped by total VRAM).
-		_, _, sysFree, hasSys := ReadSysfsVRAM()
-		if hasSys && sysFree > availVRAM {
-			availVRAM = sysFree
+	queryAvailVRAM := func() uint64 {
+		budgets, _ := e.vkCtx.QueryMemoryBudget()
+		av := uint64(0)
+		if len(budgets) > 1 && budgets[1].Budget > budgets[1].Usage {
+			av = budgets[1].Budget - budgets[1].Usage
 		}
+		if _, _, sysFree, hasSys := ReadSysfsVRAM(); hasSys && sysFree > av {
+			av = sysFree
+		}
+		return av
 	}
-	// Allocate 256-slot (128+128 double-buffered, ~640 MiB -> only 2 OffVRAM batches/layer, 100% overlapped with MoE_VRAM!)
-	// ReBAR ring sized to exact max off-VRAM expert bytes, while strictly preserving 1-chunk 20K Workspace!
-	if ps.ring == nil && e.Metrics.VRAMExpertCount < totalExps {
-		var maxSlotBytes uint64 = 2560 << 10 // 2.50 MiB floor (covers IQ2_S+IQ2_S+Q5_0 = 2.49 MiB)
+	availVRAM := queryAvailVRAM()
+
+	// Compute max off-VRAM expert slot bytes once so both auto-headroom sizing and ring allocation agree.
+	var maxSlotBytes uint64 = 2560 << 10 // 2.50 MiB floor (covers IQ2_S+IQ2_S+Q5_0 = 2.49 MiB)
+	if needRing {
 		e.locMu.RLock()
 		for i := range e.expertLocs {
 			loc := &e.expertLocs[i]
@@ -310,16 +323,107 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		}
 		e.locMu.RUnlock()
 		maxSlotBytes = (maxSlotBytes + 4095) &^ 4095
+	}
 
-		// Reserve room for full 20K workspace + 384 MiB safety margin so 256-slot ring never forces 2 chunks!
+	// Auto-headroom for large (>=4K) prompts when elastic keepVRAM left little free VRAM for own_region:
+	// Temporarily spill up to 8 coldest tail VRAM expert segments into TierSpill RAM (never dropping to SSD!)
+	// so own_region fits up to a 16K-token workspace + 128-slot ReBAR ring while still preserving keepVRAM headroom
+	// (preventing elastic controller thrashing and cutting 32K prefill from 16x 2K chunks down to 2x 16K chunks!).
+	didAutoSpill := false
+	keepReserve := uint64(384 << 20)
+	if e.keepVRAMMiB > 384 {
+		keepReserve = e.keepVRAMMiB << 20
+	}
+	spillTargetT := desiredT
+	if spillTargetT > 16384 {
+		spillTargetT = 16384
+	}
+	if desiredT >= 4096 && !e.ownRegionShed {
+		wantRingBytes := uint64(0)
+		if ps.ring == nil && needRing {
+			wantRingBytes = 192 * maxSlotBytes
+		}
+		// Include 256 MiB AMDGPU driver/pipeline slack so 128-192 slot ring + 16K ws fit cleanly!
+		needAvail := prefill.EstimateWorkspaceBytes(spillTargetT) + wantRingBytes + keepReserve + (256 << 20)
+		if availVRAM < needAvail {
+			deficit := needAvail - availVRAM
+			wantSegs := int((deficit + SegmentBytes - 1) / SegmentBytes)
+			if wantSegs > 9 {
+				wantSegs = 9
+			}
+			e.elasticMu.Lock()
+			minKeepSegs := int(ceilSegmentBytes(e.vramFloorBytes) / SegmentBytes)
+			if minKeepSegs < 8 {
+				minKeepSegs = 8
+			}
+			canSpillSegs := len(e.vramSegs) - minKeepSegs
+			if wantSegs > canSpillSegs {
+				wantSegs = canSpillSegs
+			}
+			// Strictly avoid dropping any experts to SSD: require ample SysRAM for every spilled segment.
+			sysKeepBytes := e.elasticSysRAMKeepMiB << 20
+			ramAvail := ReadMemAvailableBytes()
+			ramSafety := sysKeepBytes + (1 << 30)
+			if ramAvail <= ramSafety {
+				wantSegs = 0
+			} else if maxByRAM := int((ramAvail - ramSafety) / SegmentBytes); wantSegs > maxByRAM {
+				wantSegs = maxByRAM
+			}
+			spilledSegs := 0
+			if wantSegs > 0 {
+				e.prepareElasticOpLocked()
+				for i := 0; i < wantSegs; i++ {
+					sp, sd, errSp := e.shrinkTailVRAMSegmentLocked(e.elasticSysRAMKeepMiB)
+					if errSp != nil {
+						break
+					}
+					spilledSegs++
+					_ = sp
+					if sd > 0 {
+						// Stop immediately if SysRAM tightened unexpectedly
+						break
+					}
+				}
+				if spilledSegs > 0 {
+					e.refreshTierMetricsLocked()
+					e.syncAllExpertTable()
+					needRing = e.Metrics.VRAMExpertCount < totalExps
+					didAutoSpill = true
+				}
+			}
+			e.elasticMu.Unlock()
+			if spilledSegs > 0 {
+				availAfter := queryAvailVRAM()
+				if availAfter > availVRAM {
+					availVRAM = availAfter
+				} else {
+					availVRAM += uint64(spilledSegs) * SegmentBytes
+				}
+			}
+		}
+	}
+
+	// Allocate 256-slot (128+128 double-buffered, ~640 MiB -> only 2 OffVRAM batches/layer, 100% overlapped with MoE_VRAM!)
+	// ReBAR ring sized to exact max off-VRAM expert bytes, while strictly preserving Workspace headroom!
+	ringMargin := uint64(384 << 20)
+	if didAutoSpill && keepReserve > ringMargin {
+		ringMargin = keepReserve
+	}
+	if ps.ring == nil && e.Metrics.VRAMExpertCount < totalExps {
+		if wantBigRing {
+			ps.ringAutoUpgraded = true
+		}
+		// Reserve room for workspace + margin so ring never starves workspace!
 		wsReserve := prefill.EstimateWorkspaceBytes(desiredT)
-		if fullWS := prefill.EstimateWorkspaceBytes(prefill.DefaultChunkTokens); !e.ownRegionShed && availVRAM > fullWS+(512<<20) {
+		if didAutoSpill {
+			wsReserve = prefill.EstimateWorkspaceBytes(spillTargetT)
+		} else if fullWS := prefill.EstimateWorkspaceBytes(prefill.DefaultChunkTokens); !e.ownRegionShed && availVRAM > fullWS+(512<<20) {
 			wsReserve = fullWS
 		}
 		ringSlots := 32
 		if !e.ownRegionShed {
 			for _, cand := range []int{256, 192, 128, 64, 32} {
-				if availVRAM >= wsReserve+uint64(cand)*maxSlotBytes+(384<<20) {
+				if availVRAM >= wsReserve+uint64(cand)*maxSlotBytes+ringMargin {
 					ringSlots = cand
 					break
 				}
@@ -347,7 +451,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	targetT := desiredT
 	// Avoid repeated ~140 ms VRAM+pinned workspace reallocations when prompts grow from 2K -> 4K -> 18K:
 	// if full 20K workspace fits comfortably with 512 MiB headroom, allocate it once on first medium/long prefill!
-	if !e.ownRegionShed && targetT >= 2048 && targetT < prefill.DefaultChunkTokens {
+	if !e.ownRegionShed && !didAutoSpill && targetT >= 2048 && targetT < prefill.DefaultChunkTokens {
 		if fullWS := prefill.EstimateWorkspaceBytes(prefill.DefaultChunkTokens); availVRAM > fullWS+(512<<20) {
 			targetT = prefill.DefaultChunkTokens
 		}
@@ -357,8 +461,14 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	if e.ownRegionShed && targetT > 256 {
 		targetT = 256
 	}
+	wsMargin := uint64(256 << 20)
+	if didAutoSpill && keepReserve > wsMargin {
+		wsMargin = keepReserve
+	}
 	safeBudget := uint64(512 << 20)
-	if availVRAM > (512 << 20) {
+	if availVRAM > wsMargin+(256<<20) {
+		safeBudget = availVRAM - wsMargin
+	} else if availVRAM > (512 << 20) {
 		safeBudget = availVRAM - (256 << 20)
 	}
 	for targetT > 256 && prefill.EstimateWorkspaceBytes(targetT) > safeBudget {
@@ -376,6 +486,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	}
 	e.elasticMu.Lock()
 	ps.ws = ws
+	ps.wsCapped = targetT < desiredT
 	e.elasticMu.Unlock()
 	return ps, nil
 }
@@ -1351,40 +1462,16 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			selBDA := ws.Buf10K.BDA
 			widthsBDA := selBDA + align64(uint64(T)*prefill.QSASelStride*4)
 
-			firstB := len(st.idxPooled[l])
+			firstB := len(st.idxPooled[l]) / cfg.IdxKeyDim
 			totalB := (basePos + T) / cfg.CompressRatio
 			newB := totalB - firstB
 			if gpuIdxAligned && totalB > 0 {
 				if err := ws.EnsureQSAScoreBuffers(totalB); err != nil {
 					return nil, err
 				}
-				// Stage prior prefix pooled K blocks in parallel into HOST_CACHED staging (1-pass PCIe copy into pure GDDR6 QSAPooledKDev!)
-				if firstB >= 1024 {
-					var stWG sync.WaitGroup
-					const nW = 8
-					blk := (firstB + nW - 1) / nW
-					for w := 0; w < nW; w++ {
-						s := w * blk
-						if s >= firstB {
-							break
-						}
-						en := s + blk
-						if en > firstB {
-							en = firstB
-						}
-						stWG.Add(1)
-						go func(lo, hi int) {
-							defer stWG.Done()
-							for b := lo; b < hi; b++ {
-								copy(ws.HQSAPooledK[b*cfg.IdxKeyDim:(b+1)*cfg.IdxKeyDim], st.idxPooled[l][b])
-							}
-						}(s, en)
-					}
-					stWG.Wait()
-				} else {
-					for b := 0; b < firstB; b++ {
-						copy(ws.HQSAPooledK[b*cfg.IdxKeyDim:(b+1)*cfg.IdxKeyDim], st.idxPooled[l][b])
-					}
+				// Stage prior prefix pooled K blocks in ONE contiguous SIMD copy into HOST_CACHED staging!
+				if firstB > 0 {
+					copy(ws.HQSAPooledK[:firstB*cfg.IdxKeyDim], st.idxPooled[l][:firstB*cfg.IdxKeyDim])
 				}
 			}
 
@@ -1633,11 +1720,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						}
 					}
 					if nB > 0 {
-						poolSlab := make([]float32, nB*kd)
-						copy(poolSlab, ws.HQSAPooledK[fB*kd:tB*kd])
-						for i := 0; i < nB; i++ {
-							st.idxPooled[layerIdx] = append(st.idxPooled[layerIdx], poolSlab[i*kd:(i+1)*kd])
-						}
+						st.idxPooled[layerIdx] = append(st.idxPooled[layerIdx], ws.HQSAPooledK[fB*kd:tB*kd]...)
 					}
 					newRawLen := bPos + tokLen
 					if cap(st.idxKRaw[layerIdx]) < newRawLen {
@@ -1710,12 +1793,12 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					if prof != nil {
 						t0 = time.Now()
 					}
-					nBlocks := len(st.idxPooled[l])
+					nBlocks := len(st.idxPooled[l]) / cfg.IdxKeyDim
 					if err := ws.EnsureQSAScoreBuffers(nBlocks); err != nil {
 						return nil, err
 					}
-					for b := 0; b < nBlocks; b++ {
-						copy(ws.HQSAPooledK[b*cfg.IdxKeyDim:(b+1)*cfg.IdxKeyDim], st.idxPooled[l][b])
+					if nBlocks > 0 {
+						copy(ws.HQSAPooledK[:nBlocks*cfg.IdxKeyDim], st.idxPooled[l][:nBlocks*cfg.IdxKeyDim])
 					}
 
 					if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
@@ -1819,7 +1902,8 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			e.GPUProf.BeginCB(e.cbA, "Prefill/LMHead", -1)
 		}
 		if needMTP {
-			// Flush all T tokens' Layer 47 PrevOut + ESP(47) into ws.RFull -> copy to HostR for MTP KV population!
+			// Flush all T tokens' Layer 47 PrevOut + ESP(47) into ws.RFull (stays in VRAM for GPU-batched MTP Prefill!)
+			// Copy ONLY the last token (40 KB!) to e.scRHost for st.LastR continuity instead of copying 680 MB D2H!
 			var fl uint32 = 1 // HasPrev=1, DoNorm=0, F32
 			var espAddr uint64
 			var espSc float32
@@ -1837,10 +1921,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			}
 			e.vkCtx.CmdBindDispatch(e.cbA, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFl), uint32(unsafe.Sizeof(pcFl)), uint32(T), 1, 1)
 			e.vkCtx.CmdBarrierCompute(e.cbA)
-			e.cmdCopyBytes(e.cbA, ws.RFull.BDA, ws.HostR.BDA, uint64(T*cfg.HCD*4))
+			lastRByteOff := uint64(T-1) * uint64(cfg.HCD) * 4
+			e.cmdCopyBytes(e.cbA, ws.RFull.BDA+lastRByteOff, e.scRHost.BDA, uint64(cfg.HCD*4))
 			if computeLastLogits {
 				// Copy last token's already-flushed R into e.scR -> run T=1 output_hc collapse + output.weight!
-				lastRByteOff := uint64(T-1) * uint64(cfg.HCD) * 4
 				e.cmdCopyBytes(e.cbA, ws.RFull.BDA+lastRByteOff, e.scR.BDA, uint64(cfg.HCD*4))
 				e.vkCtx.CmdBarrierCompute(e.cbA)
 				e.recordHCReadBatch(e.cbA, 1, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, 0, false, -1)
@@ -1876,18 +1960,19 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		}
 
 		if needMTP {
-			// Populate MTP KV cache for (tokens[t+1], R_48[t]) across this chunk (batched in MaxBatchT slices)
+			var nextLastR [10240]float32
+			copy(nextLastR[:cfg.HCD], e.hR[:cfg.HCD])
+			// Populate chunk-boundary token[0] paired with previous chunk's st.LastR (1 token, ~0.2 ms)
 			if basePos > 0 && len(st.LastR) >= cfg.HCD {
 				_ = e.mtp.PopulateKV(tokens[0], st.LastR[:cfg.HCD], basePos-1)
 			}
-			for tOff := 0; tOff < T-1; tOff += MaxBatchT {
-				bt := (T - 1) - tOff
-				if bt > MaxBatchT {
-					bt = MaxBatchT
+			// GPU-batched CoopMatrix MTP KV + Block Indexer population directly from VRAM ws.RFull[0..T-2]!
+			if T > 1 {
+				if err := e.populateMTPKVPrefill(ps, tokens[1:], basePos); err != nil {
+					return nil, fmt.Errorf("populateMTPKVPrefill: %w", err)
 				}
-				_ = e.mtp.PopulateKVBatch(tokens[tOff+1:tOff+1+bt], ws.HHostR[tOff*cfg.HCD:(tOff+bt)*cfg.HCD], basePos+tOff)
 			}
-			copy(st.LastR[:cfg.HCD], ws.HHostR[(T-1)*cfg.HCD:T*cfg.HCD])
+			copy(st.LastR[:cfg.HCD], nextLastR[:cfg.HCD])
 		} else {
 			copy(st.LastR[:cfg.HCD], e.hR[:cfg.HCD])
 		}
@@ -1902,6 +1987,172 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	out := make([]float32, cfg.VocabSize)
 	copy(out, e.hLogits[:cfg.VocabSize])
 	return out, nil
+}
+
+// populateMTPKVPrefill populates MTP's 1-layer QSA KV cache and Block Indexer for N tokens
+// (nextTokens[0..N-1] paired with Layer-47 R_48[0..N-1] already resident in ws.RFull) using
+// 198-TFLOPS FP16 CoopMatrix GEMMs directly in VRAM (~30-45 ms for 32K tokens vs ~2,060 ms!).
+func (e *Engine) populateMTPKVPrefill(ps *prefillState, nextTokens []int32, startPos int) error {
+	m := e.mtp
+	if m == nil || len(nextTokens) == 0 {
+		return nil
+	}
+	ws := ps.ws
+	cfg := &e.Cfg
+	N := len(nextTokens)
+	embRB, _ := e.tokenEmbdInfo.RowBytes()
+
+	// Process in sub-chunks <= 8192 so every Vulkan dispatch stays strictly below 65535 workgroups.
+	const maxSub = 8192
+	for off := 0; off < N; off += maxSub {
+		subN := N - off
+		if subN > maxSub {
+			subN = maxSub
+		}
+		subToks := nextTokens[off : off+subN]
+
+		// 1. Parallel CPU token embedding dequant + pre_fc_norm_embedding into ws.HostR[0..subN*D-1]
+		nW := 12
+		if subN < nW {
+			nW = subN
+		}
+		var wg sync.WaitGroup
+		var firstErr error
+		var errMu sync.Mutex
+		chunk := (subN + nW - 1) / nW
+		for w := 0; w < nW; w++ {
+			s := w * chunk
+			if s >= subN {
+				break
+			}
+			en := s + chunk
+			if en > subN {
+				en = subN
+			}
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				var emb [2560]float32
+				for t := start; t < end; t++ {
+					embOff := uint64(subToks[t]) * embRB
+					if err := quant.DequantizeRow(e.tokenEmbdInfo.Type, e.tokenEmbdData[embOff:embOff+embRB], emb[:]); err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+						}
+						errMu.Unlock()
+						return
+					}
+					rmsNormCPU(ws.HHostR[t*cfg.D:(t+1)*cfg.D], emb[:], m.preFcNormEmb, cfg.RMSNormEps)
+				}
+			}(s, en)
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return firstErr
+		}
+
+		// 2. Single GPU command buffer for entire subN-token MTP KV + IdxK projection
+		if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
+			return err
+		}
+		// 2a. Convert normed embeddings HostR[subN, D] f32 -> ws.XFP16[subN, D] f16
+		totalEmbV4 := uint32((subN * cfg.D) / 4)
+		pcConvEmb := spirv.QuantPushConst{SrcAddr: ws.HostR.BDA, DstAddr: ws.XFP16.BDA, Rows: uint32(subN), Cols: uint32(cfg.D)}
+		e.vkCtx.CmdBindDispatch(e.cbA, ps.pConvF16, unsafe.Pointer(&pcConvEmb), uint32(unsafe.Sizeof(pcConvEmb)), (totalEmbV4+127)/128, 1, 1)
+
+		// 2b. RMSNorm R_48[off..off+subN-1] with m.preFcNormHidGPU -> ws.Buf10K[subN, 4, D] f16 (= [4*subN, D] f16)
+		rSrcBDA := ws.RFull.BDA + uint64(off)*uint64(cfg.HCD)*4
+		pcNormH := spirv.PrefillHCWriteNormPushConst{
+			RFullAddr:   rSrcBDA,
+			PrevOutAddr: ws.PrevOut.BDA,
+			PrevInjAddr: ws.PrevInj.BDA,
+			NormWAddr:   m.preFcNormHidGPU,
+			XNOutAddr:   ws.Buf10K.BDA,
+			T:           uint32(subN),
+			Flags:       2 | 64, // DoNorm=1, XNOutF16=1, HasPrev=0, F32 RFull
+		}
+		e.vkCtx.CmdBindDispatch(e.cbA, ps.pHCWriteNormQ16, unsafe.Pointer(&pcNormH), uint32(unsafe.Sizeof(pcNormH)), uint32(subN), 1, 1)
+		e.vkCtx.CmdBarrierCompute(e.cbA)
+
+		// 2c. CoopMatrix GEMMs: fcEmb([subN, D]) -> ws.X, fcHid([4*subN, D]) -> ws.RFull[0..subN-1]
+		e.cmdPrefillDenseFP16F16X(e.cbA, ps, m.fcEmb, ws.XFP16.BDA, ws.X.BDA, 0, subN, 0)
+		e.cmdPrefillDenseFP16F16X(e.cbA, ps, m.fcHid, ws.Buf10K.BDA, ws.RFull.BDA, 0, subN*cfg.HC, 0)
+
+		// 2d. Fuse ws.RFull[t, c, d] = ws.X[t, d] + ws.RFull[t, c, d]
+		pcFuse := spirv.ElemPushConst{AAddr: ws.X.BDA, BAddr: ws.RFull.BDA, CAddr: ws.RFull.BDA, Count: uint32(cfg.D)}
+		e.vkCtx.CmdBindDispatch(e.cbA, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), uint32(subN), 1)
+		e.vkCtx.CmdBarrierCompute(e.cbA)
+
+		// 2e. MTP Attention HC Read: collapses ws.RFull[0..subN-1] -> ws.X[subN, D] FP16 (ready for FP16 CoopMatrix!)
+		e.cmdPrefillHCRead(e.cbA, ps, subN, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, gpuTensor{}, false, false, false, false, -1, false, 0)
+
+		// 2f. Project K, V into ws.Buf6K and write S8 KV cache into m.kCache/vCache (ring-mod m.resCells)
+		kvBytes := align64(uint64(subN) * uint64(cfg.NHeadKV*cfg.HeadDim) * 4)
+		kBDA := ws.Buf6K.BDA
+		vBDA := kBDA + kvBytes
+		idxKBDA := vBDA + kvBytes
+		e.cmdPrefillDenseFP16F16X(e.cbA, ps, m.attnK, ws.X.BDA, kBDA, 0, subN, 0)
+		e.cmdPrefillDenseFP16F16X(e.cbA, ps, m.attnV, ws.X.BDA, vBDA, 0, subN, 0)
+
+		pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+			QFullAddr:       ws.Buf12K.BDA,
+			KInAddr:         kBDA,
+			VInAddr:         vBDA,
+			QNormWAddr:      m.attnQNorm,
+			KNormWAddr:      m.attnKNorm,
+			KCacheAddr:      m.kCache.BDA,
+			VCacheAddr:      m.vCache.BDA,
+			KScaleAddr:      m.kScale.BDA,
+			VScaleAddr:      m.vScale.BDA,
+			BasePos:         uint32(startPos + off),
+			ResidentCells:   uint32(m.resCells),
+			RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+			RoPEMScale:      e.ropeMScale,
+		}
+		e.vkCtx.CmdBindDispatch(e.cbA, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(subN), 1)
+
+		// 2g. Project ONLY the K slice (rows [IdxHeads*kd .. IdxHeads*kd+kd-1]) of m.idxQKProj -> ws.HostIdxK!
+		if m.idxQKProj.bda != 0 {
+			gt := m.idxQKProj
+			switch gt.typ {
+			case gguf.TypeF32:
+				totV4 := (gt.rows * gt.cols) / 4
+				pcC := spirv.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.BDA, Rows: gt.rows, Cols: gt.cols}
+				e.vkCtx.CmdBindDispatch(e.cbA, ps.pConvF16, unsafe.Pointer(&pcC), uint32(unsafe.Sizeof(pcC)), (totV4+127)/128, 1, 1)
+			case gguf.TypeBF16:
+				e.cmdDequantBF16F16Safe(e.cbA, ps, gt.bda, ws.WFP16.BDA, int(gt.rows), int(gt.cols))
+			case gguf.TypeQ8_0:
+				pcDQ := spirv.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.BDA, Rows: gt.rows, Cols: gt.cols}
+				e.vkCtx.CmdBindDispatch(e.cbA, ps.pDequantQ8FP16, unsafe.Pointer(&pcDQ), uint32(unsafe.Sizeof(pcDQ)), gt.rows, 1, 1)
+			default:
+				pcDQ := spirv.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.BDA, Rows: gt.rows, Cols: gt.cols}
+				e.vkCtx.CmdBindDispatch(e.cbA, ps.pDequantQ6FP16, unsafe.Pointer(&pcDQ), uint32(unsafe.Sizeof(pcDQ)), gt.cols/256, gt.rows, 1)
+			}
+			e.vkCtx.CmdBarrierCompute(e.cbA)
+			wIdxKBDA := ws.WFP16.BDA + uint64(cfg.IdxHeads*cfg.IdxKeyDim)*uint64(gt.cols)*2
+			pcG := spirv.PrefillGemmF16XPushConst{
+				XAddr: ws.X.BDA, WAddr: wIdxKBDA, YAddr: idxKBDA,
+				M: uint32(subN), N: uint32(cfg.IdxKeyDim), K: gt.cols, GScale: 1.0, Flags: 0,
+			}
+			e.vkCtx.CmdBindDispatch(e.cbA, ps.pGemmFP16F16XFast, unsafe.Pointer(&pcG), uint32(unsafe.Sizeof(pcG)), (uint32(cfg.IdxKeyDim)+127)/128, uint32((subN+127)/128), 1)
+			e.vkCtx.CmdBarrierCompute(e.cbA)
+			e.cmdCopyBytes(e.cbA, idxKBDA, ws.HostIdxK.BDA, uint64(subN*cfg.IdxKeyDim*4))
+		}
+
+		if err := e.vkCtx.EndCmd(e.cbA); err != nil {
+			return err
+		}
+		if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
+			return err
+		}
+
+		if m.idxQKProj.bda != 0 {
+			m.recordIdxKFlat(startPos+off, ws.HHostIdxK[:subN*cfg.IdxKeyDim], subN)
+		}
+		m.kvPos = startPos + off + subN
+	}
+	return nil
 }
 
 func (e *Engine) recordPrefillQSAPart2(cb *vk.CommandBuffer, ps *prefillState, st *SessionState, l int, gl *gpuLayer, T int, selBDA, widthsBDA uint64, useQ16FFN bool) {
@@ -2062,13 +2313,21 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 			}
 		}
 	}
-	firstB := len(st.idxPooled[l])
+	firstB := len(st.idxPooled[l]) / kd
 	totalB := (basePos + T) / cfg.CompressRatio
 	newB := totalB - firstB
 	if newB > 0 {
-		poolSlab := make([]float32, newB*kd)
-		for i := 0; i < newB; i++ {
-			st.idxPooled[l] = append(st.idxPooled[l], poolSlab[i*kd:(i+1)*kd])
+		needLen := totalB * kd
+		if cap(st.idxPooled[l]) < needLen {
+			newCap := cap(st.idxPooled[l]) * 2
+			if newCap < needLen {
+				newCap = needLen
+			}
+			grown := make([]float32, needLen, newCap)
+			copy(grown, st.idxPooled[l])
+			st.idxPooled[l] = grown
+		} else {
+			st.idxPooled[l] = st.idxPooled[l][:needLen]
 		}
 		// Parallel 12-thread mean-pool + RMSNorm + partial RoPE across all new 4-token blocks!
 		const nW = 12
@@ -2102,7 +2361,7 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 					for d := 0; d < kd; d++ {
 						meanK[d] *= invR
 					}
-					dst := st.idxPooled[l][b]
+					dst := st.idxPooled[l][b*kd : (b+1)*kd]
 					rmsNormCPU(dst, meanK[:kd], gl.idxKNorm, cfg.RMSNormEps)
 					applyPartialMRoPEYaRNCPU(dst, st.ropePos3D(b*cfg.CompressRatio), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
 				}

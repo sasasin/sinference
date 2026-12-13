@@ -3,7 +3,6 @@ package engine
 import (
 	"fmt"
 	"math"
-	"sort"
 	"time"
 	"unsafe"
 
@@ -23,6 +22,10 @@ type DecodeProfile struct {
 	GDNPartAMS   float64
 	QSAPart1MS   float64
 	QSAIdxMS     float64
+	QSAIdxPrepMS float64
+	QSAIdxScoMS  float64
+	QSAIdxTopKMS float64
+	QSAIdxSelMS  float64
 	QSAPart2MS   float64
 	RouterMS     float64
 	MoEWallMS    float64
@@ -717,10 +720,10 @@ func (e *Engine) forwardBatchCore(
 						for d := 0; d < cfg.IdxKeyDim; d++ {
 							meanK[d] *= invR
 						}
-						pooled := make([]float32, cfg.IdxKeyDim)
-						rmsNormCPU(pooled, meanK, gl.idxKNorm, cfg.RMSNormEps)
-						applyPartialMRoPEYaRNCPU(pooled, st.ropePos3D(b*cfg.CompressRatio), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
-						st.idxPooled[l] = append(st.idxPooled[l], pooled)
+						var pooled [128]float32
+						rmsNormCPU(pooled[:cfg.IdxKeyDim], meanK, gl.idxKNorm, cfg.RMSNormEps)
+						applyPartialMRoPEYaRNCPU(pooled[:cfg.IdxKeyDim], st.ropePos3D(b*cfg.CompressRatio), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
+						st.idxPooled[l] = append(st.idxPooled[l], pooled[:cfg.IdxKeyDim]...)
 					}
 				}
 			}
@@ -1215,26 +1218,13 @@ func (e *Engine) forwardBatchCore(
 			}
 
 			// Maintain host Block Indexer state seamlessly so transitioning past 2051 tokens is bit-exact!
-			var needPagesSet map[int32]struct{}
-			var needPages []int32
-			if !shortCtx {
-				needPagesSet = make(map[int32]struct{}, 1024)
-				for p := pStart; p <= pEnd; p++ {
-					lp := int32(p)
-					needPagesSet[lp] = struct{}{}
-					needPages = append(needPages, lp)
-				}
-			}
-			addNeedPage := func(lp int32) {
-				if _, ok := needPagesSet[lp]; !ok {
-					needPagesSet[lp] = struct{}{}
-					needPages = append(needPages, lp)
-				}
-			}
+			kd := cfg.IdxKeyDim
+			var meanK [128]float32
+			var pooled [128]float32
 			for t := 0; t < T; t++ {
 				pos := basePos + t
-				rawK := make([]float32, cfg.IdxKeyDim)
-				copy(rawK, e.hIdxKRaw[t*cfg.IdxKeyDim:(t+1)*cfg.IdxKeyDim])
+				rawK := make([]float32, kd)
+				copy(rawK, e.hIdxKRaw[t*kd:(t+1)*kd])
 				st.idxKRaw[l] = append(st.idxKRaw[l], rawK)
 				if pos == 0 {
 					rmsNormCPU(st.idxDead[l], rawK, gl.idxKNorm, cfg.RMSNormEps)
@@ -1247,24 +1237,121 @@ func (e *Engine) forwardBatchCore(
 				nKV := pos + 1
 				if nKV%cfg.CompressRatio == 0 {
 					b := nKV/cfg.CompressRatio - 1
-					meanK := make([]float32, cfg.IdxKeyDim)
+					clear(meanK[:kd])
 					for j := 0; j < cfg.CompressRatio; j++ {
 						src := st.idxKRaw[l][b*cfg.CompressRatio+j]
-						for d := 0; d < cfg.IdxKeyDim; d++ {
+						for d := 0; d < kd; d++ {
 							meanK[d] += src[d]
 						}
 					}
 					invR := float32(1.0 / float64(cfg.CompressRatio))
-					for d := 0; d < cfg.IdxKeyDim; d++ {
+					for d := 0; d < kd; d++ {
 						meanK[d] *= invR
 					}
-					pooled := make([]float32, cfg.IdxKeyDim)
-					rmsNormCPU(pooled, meanK, gl.idxKNorm, cfg.RMSNormEps)
-					applyPartialMRoPEYaRNCPU(pooled, st.ropePos3D(b*cfg.CompressRatio), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
-					st.idxPooled[l] = append(st.idxPooled[l], pooled)
+					rmsNormCPU(pooled[:kd], meanK[:kd], gl.idxKNorm, cfg.RMSNormEps)
+					applyPartialMRoPEYaRNCPU(pooled[:kd], st.ropePos3D(b*cfg.CompressRatio), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
+					st.idxPooled[l] = append(st.idxPooled[l], pooled[:kd]...)
+				}
+			}
+
+			var needPagesSet map[int32]struct{}
+			var needPages []int32
+			// Fast path: when all pages up to pEnd fit in VRAM resident window and are already mapped,
+			// skip per-page map deduplication and only track pages if any miss exists!
+			allResidentFast := pEnd < ks.resPages
+			if allResidentFast {
+				for p := 0; p <= pEnd; p++ {
+					if ks.pageToSlot[p] < 0 {
+						allResidentFast = false
+						break
+					}
+				}
+			}
+			addNeedPage := func(lp int32) {
+				if allResidentFast {
+					return
+				}
+				if needPagesSet == nil {
+					needPagesSet = make(map[int32]struct{}, 1024)
+					for p := pStart; p <= pEnd; p++ {
+						pp := int32(p)
+						needPagesSet[pp] = struct{}{}
+						needPages = append(needPages, pp)
+					}
+				}
+				if _, ok := needPagesSet[lp]; !ok {
+					needPagesSet[lp] = struct{}{}
+					needPages = append(needPages, lp)
+				}
+			}
+
+			if !shortCtx {
+				qDim := cfg.IdxHeads * kd
+				totalBlocks := len(st.idxPooled[l]) / kd
+				// Prepare normalized + Partial MRoPE YaRN queries for all T tokens in one flat buffer
+				var qBuf [MaxBatchT * 8 * 128]float32
+				qSlice := qBuf[:T*qDim]
+				for t := 0; t < T; t++ {
+					pos := basePos + t
+					qOff := t * qDim
+					copy(qSlice[qOff:qOff+qDim], e.hIdxQ[qOff:qOff+qDim])
+					for ih := 0; ih < cfg.IdxHeads; ih++ {
+						iq := qSlice[qOff+ih*kd : qOff+(ih+1)*kd]
+						rmsNormCPU(iq, iq, gl.idxQNorm, cfg.RMSNormEps)
+						applyPartialMRoPEYaRNCPU(iq, st.ropePos3D(pos), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
+					}
+				}
+				// Score ALL T tokens x totalBlocks in ONE 12-core AVX2+FMA parallel dispatch (~0.11 ms at 32K!)
+				var tSub time.Time
+				if prof != nil {
+					tSub = time.Now()
+					prof.QSAIdxPrepMS += float64(tSub.Sub(t0).Microseconds()) / 1000.0
+				}
+				needScores := T * totalBlocks
+				if cap(e.qsaScoreScratch) < needScores {
+					e.qsaScoreScratch = make([]float32, needScores)
+				}
+				scoreBuf := e.qsaScoreScratch[:needScores]
+				if totalBlocks > 0 {
+					e.cpuPool.ScoreQSABlocks(qSlice, st.idxPooled[l][:totalBlocks*kd], scoreBuf, T, cfg.IdxHeads, kd, totalBlocks)
+				}
+				if prof != nil {
+					nowSub := time.Now()
+					prof.QSAIdxScoMS += float64(nowSub.Sub(tSub).Microseconds()) / 1000.0
+					tSub = nowSub
 				}
 
-				if !shortCtx {
+				topBMax := cfg.IdxTopK / cfg.CompressRatio
+				var nBlocksTok [MaxBatchT]int32
+				var chosenFlat [MaxBatchT * 512]int32
+				var chosenCnt [MaxBatchT]int32
+				needParallelTopK := false
+				for t := 0; t < T; t++ {
+					nKV := basePos + t + 1
+					if nKV > cfg.IdxTopK+cfg.CompressRatio-1 {
+						nb := nKV / cfg.CompressRatio
+						if nb > totalBlocks {
+							nb = totalBlocks
+						}
+						nBlocksTok[t] = int32(nb)
+						needParallelTopK = true
+					}
+				}
+				if needParallelTopK && topBMax <= 512 && totalBlocks > 0 {
+					var tTK time.Time
+					if prof != nil {
+						tTK = time.Now()
+					}
+					e.cpuPool.SelectTopKBatch(scoreBuf, totalBlocks, nBlocksTok[:T], 0, topBMax, T, chosenFlat[:T*topBMax], chosenCnt[:T])
+					if prof != nil {
+						prof.QSAIdxTopKMS += float64(time.Since(tTK).Microseconds()) / 1000.0
+					}
+				}
+
+				var chosenBuf [512]int
+				for t := 0; t < T; t++ {
+					pos := basePos + t
+					nKV := pos + 1
 					selBase := t * QSASelStride
 					if nKV <= cfg.IdxTopK+cfg.CompressRatio-1 {
 						e.hWidths[t] = uint32(nKV)
@@ -1275,65 +1362,49 @@ func (e *Engine) forwardBatchCore(
 							addNeedPage(int32(pg))
 						}
 					} else {
-						qOff := t * cfg.IdxHeads * cfg.IdxKeyDim
-						idxQCopy := append([]float32(nil), e.hIdxQ[qOff:qOff+cfg.IdxHeads*cfg.IdxKeyDim]...)
-						for ih := 0; ih < cfg.IdxHeads; ih++ {
-							iq := idxQCopy[ih*cfg.IdxKeyDim : (ih+1)*cfg.IdxKeyDim]
-							rmsNormCPU(iq, iq, gl.idxQNorm, cfg.RMSNormEps)
-							applyPartialMRoPEYaRNCPU(iq, st.ropePos3D(pos), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
+						nBlocksT := int(nBlocksTok[t])
+						var tSel time.Time
+						if prof != nil {
+							tSel = time.Now()
 						}
-						nBlocks := len(st.idxPooled[l])
-						type bSc struct {
-							b int
-							s float32
-						}
-						scores := make([]bSc, nBlocks)
-						for b := 0; b < nBlocks; b++ {
-							pb := st.idxPooled[l][b]
-							var sc float32
-							for ih := 0; ih < cfg.IdxHeads; ih++ {
-								iq := idxQCopy[ih*cfg.IdxKeyDim : (ih+1)*cfg.IdxKeyDim]
-								var dot float32
-								for d := 0; d < cfg.IdxKeyDim; d++ {
-									dot += iq[d] * pb[d]
-								}
-								if dot > 0 {
-									sc += dot
-								}
-							}
-							scores[b] = bSc{b: b, s: sc}
-						}
-						sort.Slice(scores, func(i, j int) bool {
-							if scores[i].s != scores[j].s {
-								return scores[i].s > scores[j].s
-							}
-							return scores[i].b < scores[j].b
-						})
-						topB := cfg.IdxTopK / cfg.CompressRatio
-						if topB > nBlocks {
-							topB = nBlocks
-						}
-						chosen := make([]int, topB)
-						for i := 0; i < topB; i++ {
-							chosen[i] = scores[i].b
-						}
-						sort.Ints(chosen)
 						idx := 0
-						for _, b := range chosen {
-							addNeedPage(int32(b))
-							for j := 0; j < cfg.CompressRatio; j++ {
-								e.hSel[selBase+idx] = uint32(b*cfg.CompressRatio + j) // raw logical cell ID!
-								idx++
+						if topBMax <= 512 && totalBlocks > 0 {
+							cnt := int(chosenCnt[t])
+							cSlice := chosenFlat[t*topBMax : t*topBMax+cnt]
+							for _, b32 := range cSlice {
+								addNeedPage(b32)
+								baseCell := uint32(b32) * uint32(cfg.CompressRatio)
+								for j := 0; j < cfg.CompressRatio; j++ {
+									e.hSel[selBase+idx] = baseCell + uint32(j) // raw logical cell ID!
+									idx++
+								}
+							}
+						} else {
+							topB := topBMax
+							if topB > nBlocksT {
+								topB = nBlocksT
+							}
+							chosen := selectTopKBlocks(scoreBuf[t*totalBlocks:t*totalBlocks+nBlocksT], 0, topB, chosenBuf[:0])
+							for _, b := range chosen {
+								addNeedPage(int32(b))
+								baseCell := uint32(b * cfg.CompressRatio)
+								for j := 0; j < cfg.CompressRatio; j++ {
+									e.hSel[selBase+idx] = baseCell + uint32(j)
+									idx++
+								}
 							}
 						}
-						if nBlocks*cfg.CompressRatio < nKV {
-							addNeedPage(int32(nBlocks))
-							for p := nBlocks * cfg.CompressRatio; p < nKV; p++ {
+						if nBlocksT*cfg.CompressRatio < nKV {
+							addNeedPage(int32(nBlocksT))
+							for p := nBlocksT * cfg.CompressRatio; p < nKV; p++ {
 								e.hSel[selBase+idx] = uint32(p)
 								idx++
 							}
 						}
 						e.hWidths[t] = uint32(idx)
+						if prof != nil {
+							prof.QSAIdxSelMS += float64(time.Since(tSel).Microseconds()) / 1000.0
+						}
 					}
 				}
 			}
@@ -1355,8 +1426,10 @@ func (e *Engine) forwardBatchCore(
 				attnPerTok := len(needPages) > ks.resPages
 				sysK, sysV, sysKSc, sysVSc := ks.sysBDAs()
 				if !attnPerTok {
-					if err := e.ensurePagesResidentForAttn(st, l, needPages); err != nil {
-						return nil, err
+					if len(needPages) > 0 {
+						if err := e.ensurePagesResidentForAttn(st, l, needPages); err != nil {
+							return nil, err
+						}
 					}
 				} else {
 					for ti := 0; ti < T; ti++ {
@@ -1948,8 +2021,8 @@ func (e *Engine) CommitBatch(st *SessionState, acceptedK int) error {
 			if len(st.idxKRaw[l]) > newNKV {
 				st.idxKRaw[l] = st.idxKRaw[l][:newNKV]
 			}
-			if len(st.idxPooled[l]) > newPools {
-				st.idxPooled[l] = st.idxPooled[l][:newPools]
+			if len(st.idxPooled[l]) > newPools*cfg.IdxKeyDim {
+				st.idxPooled[l] = st.idxPooled[l][:newPools*cfg.IdxKeyDim]
 			}
 		}
 	}

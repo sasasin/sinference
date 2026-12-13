@@ -218,6 +218,8 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 	e.Metrics.VisionGateWaitSec = time.Since(tGate).Seconds()
 
 	e.shard2Path = opts.Shard2Path
+	e.keepVRAMMiB = opts.KeepVRAMMiB
+	e.elasticSysRAMKeepMiB = opts.ElasticSysRAMKeepMiB
 	e.spillSegs = make(map[int]*SpillSegment)
 
 	profile, err := LoadExpertProfile(opts.ProfilePath, e.Cfg.BlockCount, e.Cfg.ExpertCount)

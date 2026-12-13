@@ -219,13 +219,11 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 		}
 		qi := e.qsaLayerIdx[l]
 		cp.idxDead[qi] = append([]float32(nil), st.idxDead[l]...)
-		nP := len(st.idxPooled[l])
+		nP := len(st.idxPooled[l]) / kd
 		cp.idxPoolCount[qi] = nP
 		if nP > 0 {
 			flat := make([]float32, nP*kd)
-			for b := 0; b < nP; b++ {
-				copy(flat[b*kd:(b+1)*kd], st.idxPooled[l][b])
-			}
+			copy(flat, st.idxPooled[l][:nP*kd])
 			cp.idxPoolFlat[qi] = flat
 		}
 		remStart := nP * e.Cfg.CompressRatio
@@ -326,15 +324,13 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 		qi := e.qsaLayerIdx[l]
 		copy(st.idxDead[l], cp.idxDead[qi])
 		nP := cp.idxPoolCount[qi]
-		pooled := make([][]float32, nP)
 		if nP > 0 {
-			flat := make([]float32, len(cp.idxPoolFlat[qi]))
-			copy(flat, cp.idxPoolFlat[qi])
-			for b := 0; b < nP; b++ {
-				pooled[b] = flat[b*kd : (b+1)*kd]
-			}
+			flat := make([]float32, nP*kd)
+			copy(flat, cp.idxPoolFlat[qi][:nP*kd])
+			st.idxPooled[l] = flat
+		} else {
+			st.idxPooled[l] = st.idxPooled[l][:0]
 		}
-		st.idxPooled[l] = pooled
 
 		raw := make([][]float32, cp.idxKRawLen)
 		remStart := nP * e.Cfg.CompressRatio

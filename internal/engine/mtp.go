@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
-	"sort"
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/gguf"
@@ -92,7 +91,7 @@ type MTPDrafter struct {
 	kScale   *vk.Buffer
 	vScale   *vk.Buffer
 	idxKRaw  [][]float32
-	idxPool  [][]float32
+	idxPool  []float32 // flat [nBlocks * IdxKeyDim] contiguous for 12-core AVX2 block scoring!
 	idxDead  []float32
 	scIdxQK  *vk.Buffer // [MaxBatchT * 640] F32 HOST_CACHED (512 Q + 128 K fused indexer projection!)
 	hIdxQK   []float32
@@ -776,8 +775,9 @@ func (m *MTPDrafter) Rollback(pos int) {
 		m.idxKRaw = m.idxKRaw[:mtpLen]
 	}
 	poolLen := mtpLen / m.eng.Cfg.CompressRatio
-	if len(m.idxPool) > poolLen {
-		m.idxPool = m.idxPool[:poolLen]
+	poolFloats := poolLen * m.eng.Cfg.IdxKeyDim
+	if len(m.idxPool) > poolFloats {
+		m.idxPool = m.idxPool[:poolFloats]
 	}
 	m.pendToks = m.pendToks[:0]
 	m.pendR = m.pendR[:0]
@@ -813,7 +813,7 @@ func (m *MTPDrafter) recordIdxK(startPos, bt int) {
 		nKV := pos + 1
 		if nKV%cfg.CompressRatio == 0 {
 			b := nKV/cfg.CompressRatio - 1
-			meanK := make([]float32, kd)
+			var meanK [128]float32
 			for j := 0; j < cfg.CompressRatio; j++ {
 				src := m.idxKRaw[b*cfg.CompressRatio+j]
 				for d := 0; d < kd; d++ {
@@ -824,18 +824,91 @@ func (m *MTPDrafter) recordIdxK(startPos, bt int) {
 			for d := 0; d < kd; d++ {
 				meanK[d] *= invR
 			}
-			pooled := make([]float32, kd)
-			rmsNormCPU(pooled, meanK, m.idxKNorm, cfg.RMSNormEps)
-			applyPartialRoPEYaRNCPU(pooled, b*cfg.CompressRatio, cfg.RoPEDim, m.eng.ropeInvFreq[:], m.eng.ropeMScale)
-			if b < len(m.idxPool) {
-				m.idxPool[b] = pooled
-			} else {
-				for len(m.idxPool) < b {
-					m.idxPool = append(m.idxPool, make([]float32, kd))
+			needLen := (b + 1) * kd
+			if cap(m.idxPool) < needLen {
+				newCap := cap(m.idxPool) * 2
+				if newCap < needLen {
+					newCap = needLen
 				}
-				m.idxPool = append(m.idxPool, pooled)
+				grown := make([]float32, needLen, newCap)
+				copy(grown, m.idxPool)
+				m.idxPool = grown
+			} else if len(m.idxPool) < needLen {
+				oldLen := len(m.idxPool)
+				m.idxPool = m.idxPool[:needLen]
+				clear(m.idxPool[oldLen:needLen])
+			}
+			dst := m.idxPool[b*kd : (b+1)*kd]
+			rmsNormCPU(dst, meanK[:kd], m.idxKNorm, cfg.RMSNormEps)
+			applyPartialRoPEYaRNCPU(dst, b*cfg.CompressRatio, cfg.RoPEDim, m.eng.ropeInvFreq[:], m.eng.ropeMScale)
+		}
+	}
+}
+
+// recordIdxKFlat ingests count contiguous [count, IdxKeyDim] raw indexer keys starting at startPos
+// (from GPU-batched Prefill MTP population) and updates m.idxKRaw + flat m.idxPool.
+func (m *MTPDrafter) recordIdxKFlat(startPos int, idxKFlat []float32, count int) {
+	if m == nil || count <= 0 || len(m.idxKNorm) == 0 {
+		return
+	}
+	cfg := &m.eng.Cfg
+	kd := cfg.IdxKeyDim
+	endPos := startPos + count
+	if len(m.idxKRaw) < endPos {
+		grown := make([][]float32, endPos)
+		copy(grown, m.idxKRaw)
+		m.idxKRaw = grown
+	}
+	// Pre-allocate backing slab for all count rawK slices in 1 alloc instead of count allocs.
+	slab := make([]float32, count*kd)
+	copy(slab, idxKFlat[:count*kd])
+	for t := 0; t < count; t++ {
+		m.idxKRaw[startPos+t] = slab[t*kd : (t+1)*kd]
+	}
+
+	firstBlock := startPos / cfg.CompressRatio
+	lastBlock := endPos/cfg.CompressRatio - 1
+	if lastBlock < firstBlock {
+		return
+	}
+	needLen := (lastBlock + 1) * kd
+	if cap(m.idxPool) < needLen {
+		newCap := cap(m.idxPool) * 2
+		if newCap < needLen {
+			newCap = needLen
+		}
+		grown := make([]float32, needLen, newCap)
+		copy(grown, m.idxPool)
+		m.idxPool = grown
+	} else if len(m.idxPool) < needLen {
+		oldLen := len(m.idxPool)
+		m.idxPool = m.idxPool[:needLen]
+		clear(m.idxPool[oldLen:needLen])
+	}
+	invR := float32(1.0 / float64(cfg.CompressRatio))
+	var meanK [128]float32
+	for b := firstBlock; b <= lastBlock; b++ {
+		clear(meanK[:kd])
+		ok := true
+		for j := 0; j < cfg.CompressRatio; j++ {
+			src := m.idxKRaw[b*cfg.CompressRatio+j]
+			if len(src) < kd {
+				ok = false
+				break
+			}
+			for d := 0; d < kd; d++ {
+				meanK[d] += src[d]
 			}
 		}
+		if !ok {
+			continue
+		}
+		for d := 0; d < kd; d++ {
+			meanK[d] *= invR
+		}
+		dst := m.idxPool[b*kd : (b+1)*kd]
+		rmsNormCPU(dst, meanK[:kd], m.idxKNorm, cfg.RMSNormEps)
+		applyPartialRoPEYaRNCPU(dst, b*cfg.CompressRatio, cfg.RoPEDim, m.eng.ropeInvFreq[:], m.eng.ropeMScale)
 	}
 }
 
@@ -892,7 +965,7 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 	}
 
 	// Long-context path (pos > 2051): use MTP's trained Block Indexer (idxQKProj + idxQNorm/idxKNorm + ReLU Top-512)!
-	useMTPIndexer := (pos+1) > (cfg.IdxTopK+cfg.CompressRatio-1) && m.idxQKProj.bda != 0 && len(m.idxPool) >= cfg.IdxTopK/cfg.CompressRatio
+	useMTPIndexer := (pos+1) > (cfg.IdxTopK+cfg.CompressRatio-1) && m.idxQKProj.bda != 0 && len(m.idxPool)/cfg.IdxKeyDim >= cfg.IdxTopK/cfg.CompressRatio
 	if useMTPIndexer {
 		// Part 1: Fuse R + HC_Attn + attnQ/K/V + idxQKProj + QSANormRoPEKV
 		e.hESPFlag[0] = 0
@@ -946,9 +1019,10 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 			m.recordIdxK(pos, 1)
 			m.kvPos = pos + 1
 		}
-		// Score MTP pooled blocks (restrict to resident ring window [pos-resCells+1 .. pos]!)
+		// Score MTP pooled blocks via 12-core AVX2+FMA (restrict to resident ring window [pos-resCells+1 .. pos]!)
 		kd := cfg.IdxKeyDim
-		idxQ := make([]float32, cfg.IdxHeads*kd)
+		var idxQBuf [8 * 128]float32
+		idxQ := idxQBuf[:cfg.IdxHeads*kd]
 		copy(idxQ, m.hIdxQK[:cfg.IdxHeads*kd])
 		for ih := 0; ih < cfg.IdxHeads; ih++ {
 			iq := idxQ[ih*kd : (ih+1)*kd]
@@ -957,48 +1031,27 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 		}
 		nKV := pos + 1
 		nBlocks := nKV / cfg.CompressRatio
-		if nBlocks > len(m.idxPool) {
-			nBlocks = len(m.idxPool)
+		if poolBlocks := len(m.idxPool) / kd; nBlocks > poolBlocks {
+			nBlocks = poolBlocks
 		}
 		minBlk := 0
 		if pos+1 > m.resCells {
 			minBlk = (pos + 1 - m.resCells + cfg.CompressRatio - 1) / cfg.CompressRatio
 		}
-		type bSc struct {
-			b int
-			s float32
+		winBlocks := nBlocks - minBlk
+		if cap(e.qsaScoreScratch) < winBlocks {
+			e.qsaScoreScratch = make([]float32, winBlocks)
 		}
-		scores := make([]bSc, 0, nBlocks-minBlk)
-		for b := minBlk; b < nBlocks; b++ {
-			pb := m.idxPool[b]
-			var sc float32
-			for ih := 0; ih < cfg.IdxHeads; ih++ {
-				iq := idxQ[ih*kd : (ih+1)*kd]
-				var dot float32
-				for d := 0; d < kd; d++ {
-					dot += iq[d] * pb[d]
-				}
-				if dot > 0 {
-					sc += dot
-				}
-			}
-			scores = append(scores, bSc{b: b, s: sc})
+		scoreBuf := e.qsaScoreScratch[:winBlocks]
+		if winBlocks > 0 {
+			e.cpuPool.ScoreQSABlocks(idxQ, m.idxPool[minBlk*kd:nBlocks*kd], scoreBuf, 1, cfg.IdxHeads, kd, winBlocks)
 		}
-		sort.Slice(scores, func(i, j int) bool {
-			if scores[i].s != scores[j].s {
-				return scores[i].s > scores[j].s
-			}
-			return scores[i].b < scores[j].b
-		})
 		topB := cfg.IdxTopK / cfg.CompressRatio
-		if topB > len(scores) {
-			topB = len(scores)
+		if topB > winBlocks {
+			topB = winBlocks
 		}
-		chosen := make([]int, topB)
-		for i := 0; i < topB; i++ {
-			chosen[i] = scores[i].b
-		}
-		sort.Ints(chosen)
+		var chosenBuf [512]int
+		chosen := selectTopKBlocks(scoreBuf, minBlk, topB, chosenBuf[:0])
 		idxCount := 0
 		for _, b := range chosen {
 			for j := 0; j < cfg.CompressRatio; j++ {
