@@ -43,6 +43,18 @@ func readMemAvailableGiB() float64 {
 	return 64.0
 }
 
+func fadviseDontNeedFile(p string) {
+	if p == "" {
+		return
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return
+	}
+	_, _, _ = syscall.Syscall6(sysFadvise64, f.Fd(), 0, 0, posixFadvDontNeed, 0, 0)
+	_ = f.Close()
+}
+
 // ConditionalFadviseDontNeed drops OS page cache for path ONLY when MemAvailable < 10 GiB (Section 4.2 #4),
 // preventing THP compact_stall under memory pressure without slowing down high-headroom runs.
 func ConditionalFadviseDontNeed(paths ...string) {
@@ -51,15 +63,7 @@ func ConditionalFadviseDontNeed(paths ...string) {
 	}
 	go func() {
 		for _, p := range paths {
-			if p == "" {
-				continue
-			}
-			f, err := os.Open(p)
-			if err != nil {
-				continue
-			}
-			_, _, _ = syscall.Syscall6(sysFadvise64, f.Fd(), 0, 0, posixFadvDontNeed, 0, 0)
-			_ = f.Close()
+			fadviseDontNeedFile(p)
 		}
 	}()
 }
@@ -558,6 +562,9 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
 			defer restore()
 		}
+		// Drop Shard 2 OS page cache BEFORE allocating 18+ GiB anonymous ramSegs so Linux swappiness=60
+		// never swaps out our Tier-2 HugePage experts to disk/swap!
+		fadviseDontNeedFile(opts.Shard2Path)
 
 		// Allocate only the initially-loaded Tier 2 512 MiB MADV_HUGEPAGE off-heap mmap segments (lazy fault behind O_DIRECT!).
 		for i := 0; i < initLoadRAMSegs; i++ {

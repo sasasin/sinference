@@ -22,6 +22,7 @@ type KVPageTransferPushConst struct {
 	VScU32PerPage  uint32 // INT8: 8 (32 B), K8V4/Q4_0: 32 (128 B)
 	StageBasePage  uint32 // base page index in Stage* when LogPageMapAddr==0 (0 = contiguous 0..Count-1)
 	LogPageMapAddr uint64 // optional [Count] u32 -> page index in Stage* (overrides StageBasePage+idx when !=0)
+	BasePosPtr     uint64 // optional live uint32 BasePos BDA for pre-recorded Gather (Count=T, SlotMapAddr=pageToSlotBuf!)
 }
 
 func kvPageTransferShader(isScatter bool) []uint32 {
@@ -31,22 +32,39 @@ func kvPageTransferShader(isScatter bool) []uint32 {
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
-		PCTypeU64,
+		PCTypeU64, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 84, 88, 92, 96}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 84, 88, 92, 96, 104}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.BeginMain(localX)
 
 	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
 	vStPage := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vStPage, StorageFunction)
+	vSlotVar := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vSlotVar, StorageFunction)
+	vLim := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vLim, StorageFunction)
 
 	idx := kb.WGIdX()
 	lid := kb.LocalIdx()
 	count := kb.LoadPC(9, kb.TU32)
+	basePosPtr := kb.LoadPC(16, kb.TU64)
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
 
-	kb.If(kb.ULt(idx, count), func() {
+	kb.M.Op(OpStore, vLim, count)
+	kb.If(kb.INeU64(basePosPtr, cU64Zero), func() {
+		bp := kb.LoadU32(kb.U64ToBuf(kb.PtrBufU32, basePosPtr), kb.C0)
+		pStart := kb.Shr(bp, kb.C2)
+		pEnd := kb.Shr(kb.ISub(kb.IAdd(bp, count), kb.C1), kb.C2)
+		nWriteP := kb.IAdd(kb.ISub(pEnd, pStart), kb.C1)
+		kb.M.Op(OpStore, vLim, nWriteP)
+	})
+	lim := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, lim, vLim)
+
+	kb.If(kb.ULt(idx, lim), func() {
 		stageK := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
 		stageV := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
 		stageKSc := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
@@ -63,16 +81,24 @@ func kvPageTransferShader(isScatter bool) []uint32 {
 		vScU32 := kb.LoadPC(13, kb.TU32)
 		stageBasePage := kb.LoadPC(14, kb.TU32)
 		logMapAddr := kb.LoadPC(15, kb.TU64)
-		cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
 
-		kb.M.Op(OpStore, vStPage, kb.IAdd(stageBasePage, idx))
-		kb.If(kb.INeU64(logMapAddr, cU64Zero), func() {
-			logMap := kb.U64ToBuf(kb.PtrBufU32, logMapAddr)
-			kb.M.Op(OpStore, vStPage, kb.LoadU32(logMap, idx))
+		kb.IfElse(kb.INeU64(basePosPtr, cU64Zero), func() {
+			bp := kb.LoadU32(kb.U64ToBuf(kb.PtrBufU32, basePosPtr), kb.C0)
+			lp := kb.IAdd(kb.Shr(bp, kb.C2), idx)
+			kb.M.Op(OpStore, vStPage, lp)
+			kb.M.Op(OpStore, vSlotVar, kb.LoadU32(slotMap, lp))
+		}, func() {
+			kb.M.Op(OpStore, vStPage, kb.IAdd(stageBasePage, idx))
+			kb.If(kb.INeU64(logMapAddr, cU64Zero), func() {
+				logMap := kb.U64ToBuf(kb.PtrBufU32, logMapAddr)
+				kb.M.Op(OpStore, vStPage, kb.LoadU32(logMap, idx))
+			})
+			kb.M.Op(OpStore, vSlotVar, kb.LoadU32(slotMap, idx))
 		})
 		stPage := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, stPage, vStPage)
-		vSlot := kb.LoadU32(slotMap, idx)
+		vSlot := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, vSlot, vSlotVar)
 
 		copyBuf := func(stBuf, caBuf, nU32 uint32) {
 			stBase := kb.IMul(stPage, nU32)

@@ -42,12 +42,19 @@ type megaState struct {
 
 	qsaLayerIdx []int // layer -> 0..11 for QSA (-1 for GDN)
 
-	// Pre-recorded SIMULTANEOUS_USE full-layer command buffers for all 36 GDN layers (T=1..MaxBatchT, withMiss=0..1):
-	// T=1..5 are recorded at startup; T=6..16 Wide Suffix CBs are lazily recorded ONCE on first hit (Spec §6.2 #5: 0 startup cost!).
-	// Each CB runs COMPLETE Part A -> GPURouterPlan (ROUTE_V4=2 miss-only X copy + Doorbell!) -> SharedDown + Indirect MoE
-	// in ONE single vkQueueSubmit2 with ZERO dynamic recording and ZERO PartA->MoE GPU bubble!
-	preRecFullGDN  [MaxBatchT][2][36]*vk.CommandBuffer
-	preRecRecorded [MaxBatchT]bool
+	// Pre-recorded SIMULTANEOUS_USE full-layer command buffers (zero dynamic CB recording across ALL 48 layers + PLE + LMHead!):
+	//   - preRecFullGDN[T-1][wm][gIdx]: 36 GDN layers (T=1..5 at startup, T=6..16 lazily on first hit)
+	//   - preRecPLE[T-1][wm]: Layer 1 PLE (lazily recorded with QSA/LMHead)
+	//   - preRecFullQSA[T-1][wm][qIdx]: 12 shortCtx QSA layers (uses live scLiveBasePos + scSelIdent + scIdxKRaw[qIdx]!)
+	//   - preRecLMHead[T-1][wm][mode]: output_hc + CopyRHost + LMHead [+ ArgmaxS1/S2] (mode 0=greedy, 1=full logits)
+	preRecFullGDN    [MaxBatchT][2][36]*vk.CommandBuffer
+	preRecRecorded   [MaxBatchT]bool
+	preRecPLE        [MaxBatchT][2]*vk.CommandBuffer
+	preRecFullQSA    [MaxBatchT][2][12]*vk.CommandBuffer
+	preRecLMHead     [MaxBatchT][2][2]*vk.CommandBuffer
+	preRecQSARec     [MaxBatchT]bool
+	preRecQSASysID   [MaxBatchT]uint64
+	preRecLMHeadRec  [MaxBatchT][2]bool
 }
 
 func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) error {
@@ -345,13 +352,239 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 	e.mega = ms
 	e.syncAllExpertTable()
 
-	// Pre-record T=1..5 at startup; T=6..16 Wide Suffix CBs are lazily recorded on first hit via ensurePreRecGDN (0 startup cost!).
+	// Pre-record T=1..5 fallback GDN CBs at startup; Super47 & T=6..16 Wide Suffix CBs are lazily recorded on first hit (0 startup cost!).
 	for bt := 1; bt <= 5; bt++ {
 		if err := e.recordPreRecGDNForT(sess, bt); err != nil {
 			e.closeMegakernel()
 			return err
 		}
 	}
+	return nil
+}
+
+func (e *Engine) sessSysBDASig(sess *SessionState) uint64 {
+	var sig uint64 = 1
+	for l := 0; l < e.Cfg.BlockCount; l++ {
+		if !e.layers[l].isQSA {
+			continue
+		}
+		ks := sess.kvLayers[l]
+		if ks == nil || ks.sysKBuf == nil {
+			return 0
+		}
+		sig ^= ks.sysKBuf.BDA ^ (ks.sysVBuf.BDA << 1)
+	}
+	return sig
+}
+
+// ensurePreRecFullChain lazily pre-records PLE + 12 QSA Full-Layer CBs + LMHead CBs for (bt, mode),
+// auto-refreshing QSA CBs if SysRAM KV backing buffers reallocated after a long-context Reset.
+func (e *Engine) ensurePreRecFullChain(sess *SessionState, bt int, mode int) error {
+	ms := e.mega
+	if ms == nil || bt < 1 || bt > MaxBatchT || mode < 0 || mode > 1 {
+		return fmt.Errorf("invalid preRecFullChain T=%d mode=%d", bt, mode)
+	}
+	if !ms.preRecRecorded[bt-1] {
+		if err := e.recordPreRecGDNForT(sess, bt); err != nil {
+			return err
+		}
+	}
+	sysSig := e.sessSysBDASig(sess)
+	if sysSig == 0 {
+		return fmt.Errorf("sys KV backing not allocated")
+	}
+	if !ms.preRecQSARec[bt-1] || ms.preRecQSASysID[bt-1] != sysSig {
+		if err := e.recordPreRecPLEAndQSA(sess, bt, sysSig); err != nil {
+			return err
+		}
+	}
+	if !ms.preRecLMHeadRec[bt-1][mode] {
+		if err := e.recordPreRecLMHead(bt, mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Engine) recordPreRecPLEAndQSA(sess *SessionState, bt int, sysSig uint64) error {
+	ms := e.mega
+	cfg := &e.Cfg
+	commit := (bt == 1)
+
+	// 1. Pre-record PLE CBs (wm=0..1)
+	if cfg.PLELayer < cfg.BlockCount && e.layers[cfg.PLELayer].hasPLE {
+		pl := &e.layers[cfg.PLELayer]
+		for wm := 0; wm < 2; wm++ {
+			cb := ms.preRecPLE[bt-1][wm]
+			if cb == nil {
+				var err error
+				if cb, err = e.vkCtx.AllocCommandBuffer(e.cmdPool); err != nil {
+					return err
+				}
+			}
+			if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
+				return err
+			}
+			hp := uint32(1)
+			if wm == 1 {
+				hp |= 2
+			}
+			pcFlush := spirv.HCWriteNormBatchPushConst{
+				RAddr: e.scR.BDA, XNAddr: e.scXN.BDA, NormWAddr: pl.hcAttnNorm,
+				PrevOutAddr: e.scPrevOut.BDA, PrevInjAddr: e.scPrevInj.BDA,
+				ESPFlagAddr: e.scESPFlag.BDA,
+				D: uint32(cfg.D), HasPrev: hp, DoNorm: 0,
+				CPUMissAddr: e.scCPUMiss.BDA,
+			}
+			e.vkCtx.CmdBindDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcFlush), uint32(unsafe.Sizeof(pcFlush)), 4, uint32(bt), 1)
+			e.cmdMatVecBatch(cb, pl.pleKey, e.scPLEEmb.BDA, e.scPLEKey.BDA, bt, 1.0, 0)
+			e.cmdMatVecBatch(cb, pl.pleValue, e.scPLEEmb.BDA, e.scPLEVal.BDA, bt, 1.0, 0)
+			e.vkCtx.CmdBarrierCompute(cb)
+
+			pcPLE := spirv.PLEBatchPushConst{
+				RAddr: e.scR.BDA, KeyAddr: e.scPLEKey.BDA, ValAddr: e.scPLEVal.BDA,
+				NormKeyAddr: pl.pleNormKeyGPU, NormQAddr: pl.pleNormQueryGPU, NormConvAddr: pl.pleNormConvGPU,
+				ConvWAddr: pl.pleConv1DGPU, HistAddr: sess.pleConvHistBuf.BDA, PendingAddr: sess.plePendingBuf.BDA,
+				BatchT: uint32(bt),
+			}
+			e.vkCtx.CmdBindDispatch(cb, e.pipePLEApply, unsafe.Pointer(&pcPLE), uint32(unsafe.Sizeof(pcPLE)), 4, 1, 1)
+			if commit {
+				e.vkCtx.CmdBarrierCompute(cb)
+				e.vkCtx.CmdBindDispatch(cb, e.pipePLECommit, unsafe.Pointer(&pcPLE), uint32(unsafe.Sizeof(pcPLE)), uint32(cfg.HCD/128), 1, 1)
+			}
+			if err := e.vkCtx.EndCmd(cb); err != nil {
+				return err
+			}
+			ms.preRecPLE[bt-1][wm] = cb
+		}
+	}
+
+	// 2. Pre-record ALL 12 QSA Full-Layer CBs (wm=0..1, qIdx=0..11) for zero-sync shortCtx execution!
+	for wm := 0; wm < 2; wm++ {
+		for l := 0; l < cfg.BlockCount; l++ {
+			if !e.layers[l].isQSA {
+				continue
+			}
+			gl := &e.layers[l]
+			qIdx := e.qsaLayerIdx[l]
+			ks := sess.kvLayers[l]
+			cb := ms.preRecFullQSA[bt-1][wm][qIdx]
+			if cb == nil {
+				var err error
+				if cb, err = e.vkCtx.AllocCommandBuffer(e.cmdPool); err != nil {
+					return err
+				}
+			}
+			if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
+				return err
+			}
+			e.cmdFusedHCRead(cb, bt, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject, true, 1, wm == 1, false, false, l-1)
+
+			idxKDst := e.scIdxKRaw.BDA + uint64(qIdx)*uint64(MaxBatchT*cfg.IdxKeyDim*4)
+			e.cmdMatVecBatch(cb, gl.attnQ, e.scX.BDA, e.scQFull.BDA, bt, 1.0, 0)
+			e.cmdMatVecBatch(cb, gl.attnK, e.scX.BDA, e.scKCur.BDA, bt, 1.0, 0)
+			e.cmdMatVecBatch(cb, gl.attnV, e.scX.BDA, e.scVCur.BDA, bt, 1.0, 0)
+			e.cmdMatVecBatch(cb, gl.idxKProj, e.scX.BDA, idxKDst, bt, 1.0, 0)
+			e.vkCtx.CmdBarrierCompute(cb)
+
+			pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+				QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
+				QNormWAddr: gl.attnQNorm, KNormWAddr: gl.attnKNorm,
+				KCacheAddr: sess.qsaKCache[l].BDA, VCacheAddr: sess.qsaVCache[l].BDA,
+				KScaleAddr: sess.qsaKScale[l].BDA, VScaleAddr: sess.qsaVScale[l].BDA,
+				BasePos: 0xFFFFFFFF, ResidentCells: uint32(sess.residentCells),
+				BasePosPtr:      e.scLiveBasePos.BDA,
+				PageToSlotAddr:  ks.pageToSlotBuf.BDA,
+				RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+				RoPEMScale:      e.ropeMScale,
+				KVFlags:         e.kvFlags,
+			}
+			e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1)
+			e.vkCtx.CmdBarrierCompute(cb)
+
+			sysK, sysV, sysKSc, sysVSc := ks.sysBDAs()
+			pcGath := e.kvDirectTransferPC(sess, l, ks.pageToSlotBuf.BDA, 0, 0, bt)
+			pcGath.BasePosPtr = e.scLiveBasePos.BDA
+			e.vkCtx.CmdBindDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), 5, 1, 1)
+
+			pcAttn := spirv.QSAAttentionBatchPushConst{
+				QFullAddr: e.scQFull.BDA,
+				KCacheAddr: sess.qsaKCache[l].BDA, VCacheAddr: sess.qsaVCache[l].BDA,
+				KScaleAddr: sess.qsaKScale[l].BDA, VScaleAddr: sess.qsaVScale[l].BDA,
+				SelAddr: e.scSelIdent.BDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
+				SelStride:      QSASelStride,
+				PageToSlotAddr: ks.pageToSlotBuf.BDA,
+				KVFlags:        e.kvFlags,
+				SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
+			}
+			e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(bt), 1)
+			e.vkCtx.CmdBarrierCompute(cb)
+
+			e.cmdMatVecBatch(cb, gl.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, bt, 1.0, 0)
+			e.vkCtx.CmdBarrierCompute(cb)
+
+			e.cmdFusedFFNPrep(cb, l, bt)
+			e.vkCtx.CmdBarrierCompute(cb)
+			e.cmdGPURouterAndIndirectMoE(cb, l, bt)
+			if err := e.vkCtx.EndCmd(cb); err != nil {
+				return err
+			}
+			ms.preRecFullQSA[bt-1][wm][qIdx] = cb
+		}
+	}
+	ms.preRecQSARec[bt-1] = true
+	ms.preRecQSASysID[bt-1] = sysSig
+	return nil
+}
+
+func (e *Engine) recordPreRecLMHead(bt int, mode int) error {
+	ms := e.mega
+	cfg := &e.Cfg
+	for wm := 0; wm < 2; wm++ {
+		cb := ms.preRecLMHead[bt-1][wm][mode]
+		if cb == nil {
+			var err error
+			if cb, err = e.vkCtx.AllocCommandBuffer(e.cmdPool); err != nil {
+				return err
+			}
+		}
+		if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
+			return err
+		}
+		e.cmdFusedHCRead(cb, bt, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, 1, wm == 1, false, false, cfg.BlockCount-1)
+		if e.mtp != nil {
+			e.cmdCopyF32(cb, e.scR.BDA, e.scRHost.BDA, bt*cfg.HCD)
+		}
+		if mode == 0 && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil {
+			e.cmdMatVecBatch(cb, e.outputWeight, e.scX.BDA, e.scLogitsDev.BDA, bt, 1.0, 0)
+			e.vkCtx.CmdBarrierCompute(cb)
+			vBytes := uint64(cfg.VocabSize) * 4
+			for t := 0; t < bt; t++ {
+				pcArg1 := spirv.ArgmaxTop1ProbPushConst{
+					LogitsAddr: e.scLogitsDev.BDA + uint64(t)*vBytes,
+					OutAddr:    e.scArgmaxPart.BDA + uint64(t)*64*16,
+					Count:      uint32(cfg.VocabSize),
+				}
+				e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S1, unsafe.Pointer(&pcArg1), uint32(unsafe.Sizeof(pcArg1)), 64, 1, 1)
+			}
+			e.vkCtx.CmdBarrierCompute(cb)
+			for t := 0; t < bt; t++ {
+				pcArg2 := spirv.ArgmaxTop1ProbPushConst{
+					LogitsAddr: e.scArgmaxPart.BDA + uint64(t)*64*16,
+					OutAddr:    e.scTop1Out.BDA + uint64(t)*16,
+					Count:      64,
+				}
+				e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S2, unsafe.Pointer(&pcArg2), uint32(unsafe.Sizeof(pcArg2)), 1, 1, 1)
+			}
+		} else {
+			e.cmdMatVecBatch(cb, e.outputWeight, e.scX.BDA, e.scLogits.BDA, bt, 1.0, 0)
+		}
+		if err := e.vkCtx.EndCmd(cb); err != nil {
+			return err
+		}
+		ms.preRecLMHead[bt-1][wm][mode] = cb
+	}
+	ms.preRecLMHeadRec[bt-1][mode] = true
 	return nil
 }
 
@@ -489,22 +722,22 @@ func (e *Engine) cmdFusedHCRead(cb *vk.CommandBuffer, T int, normBDA uint64, dow
 		e.cmdCopyF32(cb, e.scRHost.BDA, e.scR.BDA, T*cfg.HCD)
 		e.vkCtx.CmdBarrierCompute(cb)
 	}
-	if addCPUMiss {
-		pcAdd := spirv.ElemPushConst{AAddr: e.scCPUMiss.BDA, BAddr: e.scPrevOut.BDA, Count: uint32(T * cfg.D), Scale: 1.0}
-		e.vkCtx.CmdBindDispatch(cb, e.pipeVecAdd, unsafe.Pointer(&pcAdd), uint32(unsafe.Sizeof(pcAdd)), uint32((T*cfg.D+127)/128), 1, 1)
-		e.vkCtx.CmdBarrierCompute(cb)
-	}
 	var espAddr uint64
 	var espSc float32
 	if e.espLoaded && espLayer >= 0 && espLayer < cfg.BlockCount && e.espDirs[espLayer] != 0 {
 		espAddr = e.espDirs[espLayer]
 		espSc = e.espScales[espLayer]
 	}
+	hp := hasPrev
+	if addCPUMiss && hasPrev != 0 {
+		hp |= 2 // fused PrevOut + CPUMiss inside HCWriteNormBatch (eliminates VecAddScaled + barrier!)
+	}
 	pcHC := spirv.HCWriteNormBatchPushConst{
 		RAddr: e.scR.BDA, XNAddr: e.scXN.BDA, NormWAddr: normBDA,
 		PrevOutAddr: e.scPrevOut.BDA, PrevInjAddr: e.scPrevInj.BDA,
 		ESPDirAddr: espAddr, ESPFlagAddr: e.scESPFlag.BDA,
-		D: uint32(cfg.D), HasPrev: hasPrev, DoNorm: 1, ESPScale: espSc,
+		D: uint32(cfg.D), HasPrev: hp, DoNorm: 1, ESPScale: espSc,
+		CPUMissAddr: e.scCPUMiss.BDA,
 	}
 	e.vkCtx.CmdBindDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcHC), uint32(unsafe.Sizeof(pcHC)), 4, uint32(T), 1)
 	e.vkCtx.CmdBarrierCompute(cb)

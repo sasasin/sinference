@@ -2,9 +2,10 @@ package spirv
 
 // SPIR-V 1.6 Vulkan Memory Model constants for GPU-side resident workgroup barriers.
 const (
-	OpMemoryBarrier uint16 = 225
-	OpAtomicLoad    uint16 = 227
-	OpAtomicStore   uint16 = 228
+	OpMemoryBarrier  uint16 = 225
+	OpAtomicLoad     uint16 = 227
+	OpAtomicStore    uint16 = 228
+	OpAtomicExchange uint16 = 229
 
 	ScopeDevice uint32 = 1
 
@@ -15,6 +16,7 @@ const (
 	MemSemMakeVisible   uint32 = 0x4000
 
 	MemAccessMakePointerAvailable uint32 = 0x8
+	MemAccessMakePointerVisible   uint32 = 0x10
 	MemAccessNonPrivatePointer    uint32 = 0x20
 )
 
@@ -41,6 +43,16 @@ func (kb *KernelBuilder) LoadF32NP(bufF32, idx uint32) uint32 {
 	kb.M.Op(OpAccessChain, kb.PtrF32, p, bufF32, kb.C0, idx)
 	v := kb.M.NewID()
 	kb.M.Op(OpLoad, kb.TF32, v, p, MemAccessAligned|MemAccessNonPrivatePointer, 4)
+	return v
+}
+
+// LoadF32MakeVis loads a float32 with Aligned(4) | MakePointerVisible(scope) | NonPrivatePointer
+// so RDNA4 reads bypass stale GL0/GL1 cache lines when reading mid-submit CPU-written HOST_COHERENT SysRAM!
+func (kb *KernelBuilder) LoadF32MakeVis(bufF32, idx, scopeID uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrF32, p, bufF32, kb.C0, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TF32, v, p, MemAccessAligned|MemAccessMakePointerVisible|MemAccessNonPrivatePointer, 4, scopeID)
 	return v
 }
 

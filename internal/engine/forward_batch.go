@@ -490,6 +490,246 @@ func (e *Engine) forwardBatchCore(
 		}
 	}
 
+	// Phase 20 Fast Path: Unified Zero-Sync Pre-Recorded 48-Layer + PLE + LMHead Timeline Chain!
+	// Zero dynamic CB recordings, zero QSA WaitTimeline stalls, zero VecAddScaled dispatches, zero GPU spin-waits!
+	shortCtxAll := (basePos + T) <= (cfg.IdxTopK + cfg.CompressRatio - 1)
+	if useMega && usePreRec && shortCtxAll && batchPos3DAddr == 0 && e.kvQuant == KVQuantINT8 && computeLogits {
+		mode := 1
+		if greedyArgmax && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil {
+			mode = 0
+		}
+		var tChain time.Time
+		if prof != nil {
+			tChain = time.Now()
+		}
+		// 1. Ensure all 12 QSA layers have SysRAM backing & pages [0..pEnd] resident in VRAM BEFORE ensurePreRecFullChain!
+		for l := 0; l < cfg.BlockCount; l++ {
+			if !e.layers[l].isQSA {
+				continue
+			}
+			pStart, pEnd, errKVW := e.ensureKVWritePages(st, l, basePos, T)
+			if errKVW != nil {
+				return nil, errKVW
+			}
+			ks := st.kvLayers[l]
+			var shortMiss []int32
+			for p := 0; p < pStart; p++ {
+				if ks.pageToSlot[p] < 0 {
+					shortMiss = append(shortMiss, int32(p))
+				}
+			}
+			if len(shortMiss) > 0 {
+				var mSlots []uint32
+				for _, lp := range shortMiss {
+					vs, _ := ks.PinOrAlloc(lp)
+					mSlots = append(mSlots, uint32(vs))
+				}
+				if err := e.stageMissPagesToVRAM(st, l, shortMiss, mSlots, false); err != nil {
+					return nil, err
+				}
+			}
+			if pEnd+1 > ks.touchedPages {
+				ks.touchedPages = pEnd + 1
+			}
+		}
+		if err := e.ensurePreRecFullChain(st, T, mode); err == nil {
+			// 2. Write live ReBAR scalars ONCE for all 12 QSA layers!
+			e.hLiveBasePos[0] = uint32(basePos)
+			for t := 0; t < T; t++ {
+				e.hWidths[t] = uint32(basePos + t + 1)
+			}
+			ms := e.mega
+
+			// 3. Submit Layer 0 (chains off any in-flight CommitBatch semaphore; overlaps io_uring PLE + Layer 0 misses!)
+			e.semSeq++
+			curSig := e.semSeq
+			var wSem *vk.TimelineSemaphore
+			wVal := megaChainWait
+			megaChainWait = 0
+			if wVal != 0 {
+				wSem = e.semGPU
+			}
+			if err := e.vkCtx.SubmitTimeline(0, ms.preRecFullGDN[T-1][0][0], wSem, wVal, vk.StageCompute, e.semGPU, curSig, vk.StageAllCommands); err != nil {
+				return nil, err
+			}
+			hasMiss := e.waitDoorbellAndRunCPUMisses(0, T, prof)
+
+			// Join async io_uring PLE read & dequantize into ReBAR e.hPLEEmb, then chain-submit Pre-Recorded PLE + Layer 1!
+			if pleDone != nil {
+				errPLE := <-pleDone
+				pleDone = nil
+				if errPLE != nil {
+					return nil, errPLE
+				}
+				for t := 0; t < T; t++ {
+					for h := 0; h < 16; h++ {
+						srcOff := (t*16 + h) * 90
+						dstOff := t*cfg.D + h*160
+						if err := quant.DequantizeRow(gguf.TypeIQ4_NL, pleRaw[srcOff:srcOff+90], e.hPLEEmb[dstOff:dstOff+160]); err != nil {
+							return nil, err
+						}
+					}
+				}
+				wmPLE := 0
+				if hasMiss {
+					wmPLE = 1
+					hasMiss = false
+				}
+				e.semSeq++
+				pleSig := e.semSeq
+				if err := e.vkCtx.SubmitTimeline(0, ms.preRecPLE[T-1][wmPLE], e.semGPU, curSig, vk.StageCompute, e.semGPU, pleSig, vk.StageAllCommands); err != nil {
+					return nil, err
+				}
+				curSig = pleSig
+			}
+
+			// Chain-submit Layer 1 (GDN) immediately onto PLE!
+			wm1 := 0
+			if hasMiss {
+				wm1 = 1
+			}
+			e.semSeq++
+			nextSig := e.semSeq
+			if err := e.vkCtx.SubmitTimeline(0, ms.preRecFullGDN[T-1][wm1][e.gdnLayerIdx[1]], e.semGPU, curSig, vk.StageCompute, e.semGPU, nextSig, vk.StageAllCommands); err != nil {
+				return nil, err
+			}
+			curSig = nextSig
+			if prof != nil {
+				prof.GDNPartAMS += float64(time.Since(tChain).Microseconds()) / 1000.0
+			}
+
+			// 4. Unified Zero-Bubble Pre-Recorded Chain across Layers 1..47 (ALL 35 GDN + ALL 12 QSA layers!)
+			for l := 1; l < cfg.BlockCount; l++ {
+				var tL time.Time
+				if prof != nil {
+					tL = time.Now()
+				}
+				miss := e.waitDoorbellAndRunCPUMisses(l, T, prof)
+				wm := 0
+				if miss {
+					wm = 1
+				}
+				if l+1 < cfg.BlockCount {
+					var nextCB *vk.CommandBuffer
+					if e.layers[l+1].isQSA {
+						nextCB = ms.preRecFullQSA[T-1][wm][e.qsaLayerIdx[l+1]]
+					} else {
+						nextCB = ms.preRecFullGDN[T-1][wm][e.gdnLayerIdx[l+1]]
+					}
+					e.semSeq++
+					nSig := e.semSeq
+					if err := e.vkCtx.SubmitTimeline(0, nextCB, e.semGPU, curSig, vk.StageCompute, e.semGPU, nSig, vk.StageAllCommands); err != nil {
+						return nil, err
+					}
+					curSig = nSig
+				} else {
+					// Layer 47 -> chain-submit Pre-Recorded LMHead [+ Argmax] directly!
+					e.semSeq++
+					lmSig := e.semSeq
+					if err := e.vkCtx.SubmitTimeline(0, ms.preRecLMHead[T-1][wm][mode], e.semGPU, curSig, vk.StageCompute, e.semGPU, lmSig, vk.StageAllCommands); err != nil {
+						return nil, err
+					}
+					curSig = lmSig
+				}
+				if prof != nil {
+					dtMS := float64(time.Since(tL).Microseconds()) / 1000.0
+					if e.layers[l].isQSA {
+						prof.QSAPart1MS += dtMS
+					} else {
+						prof.GDNPartAMS += dtMS
+					}
+				}
+			}
+
+			// 5. ONE single WaitTimeline at the very end for LMHead + Argmax + all 12 QSA idxKRaw!
+			var tLM time.Time
+			if prof != nil {
+				tLM = time.Now()
+			}
+			if err := e.vkCtx.WaitTimeline(e.semGPU, curSig, math.MaxUint64); err != nil {
+				return nil, err
+			}
+			if prof != nil {
+				prof.LMHeadMS += float64(time.Since(tLM).Microseconds()) / 1000.0
+				_ = tChain
+			}
+
+			// 5. Update host Block Indexer state for all 12 QSA layers in one clean pass (~15 us total!)
+			for l := 0; l < cfg.BlockCount; l++ {
+				if !e.layers[l].isQSA {
+					continue
+				}
+				gl := &e.layers[l]
+				qIdx := e.qsaLayerIdx[l]
+				qBase := qIdx * MaxBatchT * cfg.IdxKeyDim
+				for t := 0; t < T; t++ {
+					pos := basePos + t
+					rawK := make([]float32, cfg.IdxKeyDim)
+					copy(rawK, e.hIdxKRaw[qBase+t*cfg.IdxKeyDim:qBase+(t+1)*cfg.IdxKeyDim])
+					st.idxKRaw[l] = append(st.idxKRaw[l], rawK)
+					if pos == 0 {
+						rmsNormCPU(st.idxDead[l], rawK, gl.idxKNorm, cfg.RMSNormEps)
+						if e.ropeMScale != 1.0 {
+							for d := 0; d < cfg.RoPEDim; d++ {
+								st.idxDead[l][d] *= e.ropeMScale
+							}
+						}
+					}
+					nKV := pos + 1
+					if nKV%cfg.CompressRatio == 0 {
+						b := nKV/cfg.CompressRatio - 1
+						meanK := make([]float32, cfg.IdxKeyDim)
+						for j := 0; j < cfg.CompressRatio; j++ {
+							src := st.idxKRaw[l][b*cfg.CompressRatio+j]
+							for d := 0; d < cfg.IdxKeyDim; d++ {
+								meanK[d] += src[d]
+							}
+						}
+						invR := float32(1.0 / float64(cfg.CompressRatio))
+						for d := 0; d < cfg.IdxKeyDim; d++ {
+							meanK[d] *= invR
+						}
+						pooled := make([]float32, cfg.IdxKeyDim)
+						rmsNormCPU(pooled, meanK, gl.idxKNorm, cfg.RMSNormEps)
+						applyPartialMRoPEYaRNCPU(pooled, st.ropePos3D(b*cfg.CompressRatio), cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
+						st.idxPooled[l] = append(st.idxPooled[l], pooled)
+					}
+				}
+			}
+
+			if commit {
+				st.Pos += T
+				if e.adapt != nil {
+					e.adapt.StepWindow(e)
+					e.Metrics.AdaptSwaps.Store(e.adapt.TotalSwaps())
+				}
+			}
+
+			tCopy := time.Now()
+			if e.mtp != nil {
+				copy(st.LastR[:T*cfg.HCD], e.hR[:T*cfg.HCD])
+			}
+			if mode == 0 {
+				for t := 0; t < T; t++ {
+					outTopIDs[t] = int32(e.hTop1Out[t*4])
+				}
+				if prof != nil {
+					prof.LogitsCopyMS += float64(time.Since(tCopy).Microseconds()) / 1000.0
+				}
+				return nil, nil
+			}
+			if borrowLogits {
+				return e.hLogits[:T*cfg.VocabSize], nil
+			}
+			out := make([]float32, T*cfg.VocabSize)
+			copy(out, e.hLogits[:T*cfg.VocabSize])
+			if prof != nil {
+				prof.LogitsCopyMS += float64(time.Since(tCopy).Microseconds()) / 1000.0
+			}
+			return out, nil
+		}
+	}
+
 	for l := 0; l < cfg.BlockCount; l++ {
 		gl := &e.layers[l]
 
@@ -761,12 +1001,7 @@ func (e *Engine) forwardBatchCore(
 					}
 				}
 				for t := 0; t < T; t++ {
-					nKV := basePos + t + 1
-					selBase := t * QSASelStride
-					e.hWidths[t] = uint32(nKV)
-					for p := 0; p < nKV; p++ {
-						e.hSel[selBase+p] = uint32(p) // raw logical cell ID (resolved via pageToSlotBuf!)
-					}
+					e.hWidths[t] = uint32(basePos + t + 1)
 				}
 			}
 
@@ -837,7 +1072,7 @@ func (e *Engine) forwardBatchCore(
 					QFullAddr: e.scQFull.BDA,
 					KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
 					KScaleAddr: st.qsaKScale[l].BDA, VScaleAddr: st.qsaVScale[l].BDA,
-					SelAddr: e.scSel.BDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
+					SelAddr: e.scSelIdent.BDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
 					SelStride:      QSASelStride,
 					PageToSlotAddr: ks.pageToSlotBuf.BDA,
 					KVFlags:        e.kvFlags,
