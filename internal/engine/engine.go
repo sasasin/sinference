@@ -284,6 +284,7 @@ type Engine struct {
 	pipeZeroBuf      *vk.ComputePipeline
 	pipeCopyVec4     *vk.ComputePipeline
 	pipeMTPFuseR     *vk.ComputePipeline
+	pipeMTPEmbNorm   *vk.ComputePipeline
 
 	// Phase 14: SysRAM KV Streaming + Queue 2 Async Prefetch + 1M YaRN + Hadamard Quant KV (INT8/K8V4/Q4_0)
 	pipeKVScatter    *vk.ComputePipeline
@@ -419,8 +420,10 @@ type Engine struct {
 	scQSAOut   *vk.Buffer
 	scIdxQ     *vk.Buffer
 	scIdxKRaw  *vk.Buffer
-	scSel      *vk.Buffer
-	scRouter   *vk.Buffer
+	scSel         *vk.Buffer
+	scSelIdent    *vk.Buffer // Read-only [MaxBatchT * QSASelStride] identity 0..QSASelStride-1 for zero-rewrite shortCtx QSA!
+	scLiveBasePos *vk.Buffer // 64 B ReBAR live BasePos for pre-recorded Super47 QSA CBs!
+	scRouter      *vk.Buffer
 	scExpGate  *vk.Buffer
 	scExpUp    *vk.Buffer
 	scExpHid   *vk.Buffer
@@ -454,8 +457,9 @@ type Engine struct {
 	hCPUMiss   []float32
 	hIdxQ      []float32
 	hIdxKRaw   []float32
-	hSel       []uint32
-	hWidths    []uint32
+	hSel         []uint32
+	hLiveBasePos []uint32
+	hWidths      []uint32
 	hPos3D     []uint32
 	hRouter    []float32
 	hHitPlan   []spirv.BatchHitPlanEntry
@@ -906,6 +910,7 @@ func (e *Engine) Close() {
 		e.vkCtx.DestroyComputePipeline(e.pipeZeroBuf)
 		e.vkCtx.DestroyComputePipeline(e.pipeCopyVec4)
 		e.vkCtx.DestroyComputePipeline(e.pipeMTPFuseR)
+		e.vkCtx.DestroyComputePipeline(e.pipeMTPEmbNorm)
 		e.vkCtx.DestroySemaphore(e.semGPU)
 		e.vkCtx.DestroyCommandPool(e.cmdPool)
 		e.vkCtx.Close()
@@ -1133,6 +1138,10 @@ func (e *Engine) compilePipelines() error {
 		return err
 	}
 	e.registerPipeline(e.pipeMTPFuseR, "MTPFuseR")
+	if e.pipeMTPEmbNorm, err = e.vkCtx.CreateComputePipeline(spirv.MTPEmbLookupNormShader(), uint32(unsafe.Sizeof(spirv.MTPEmbLookupNormPushConst{})), 32); err != nil {
+		return err
+	}
+	e.registerPipeline(e.pipeMTPEmbNorm, "MTPEmbLookupNorm")
 	return nil
 }
 
@@ -1151,9 +1160,8 @@ func (e *Engine) allocScratch() error {
 		e.scratchAll = append(e.scratchAll, b)
 		return b, unsafe.Slice((*float32)(p), n), nil
 	}
-	// ReBAR WC VRAM (memoryTypes[3]): fast CPU WRITE-ONLY (21.8 GB/s) + GPU read! NEVER read on CPU!
-	allocReBARWriteF32 := func(n int) (*vk.Buffer, []float32, error) {
-		b, err := e.vkCtx.CreateBuffer(uint64(n*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	allocHostReadU32 := func(n int) (*vk.Buffer, []uint32, error) {
+		b, err := e.vkCtx.CreateBuffer(uint64(n*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1163,7 +1171,7 @@ func (e *Engine) allocScratch() error {
 			return nil, nil, err
 		}
 		e.scratchAll = append(e.scratchAll, b)
-		return b, unsafe.Slice((*float32)(p), n), nil
+		return b, unsafe.Slice((*uint32)(p), n), nil
 	}
 	allocReBARWriteU32 := func(n int) (*vk.Buffer, []uint32, error) {
 		b, err := e.vkCtx.CreateBuffer(uint64(n*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
@@ -1220,7 +1228,9 @@ func (e *Engine) allocScratch() error {
 	if e.scPrevInj, err = allocDevOnly(uint64(T * e.Cfg.HC * 4)); err != nil {
 		return err
 	}
-	if e.scCPUMiss, e.hCPUMiss, err = allocReBARWriteF32(T * e.Cfg.D); err != nil {
+	// Phase 20: Allocate mid-chain CPU-written buffers (scCPUMiss, scPLEEmb, scLiveBasePos, scWidths, scESPFlag)
+	// in HOST_CACHED PCIe-snoop-coherent WB SysRAM (zero stale RDNA4 GL2 cache lines across SubmitTimeline!).
+	if e.scCPUMiss, e.hCPUMiss, err = allocHostReadF32(T * e.Cfg.D); err != nil {
 		return err
 	}
 	if e.scQKVIn, err = allocDevOnly(uint64(T * e.Cfg.HCD * 4)); err != nil {
@@ -1256,13 +1266,26 @@ func (e *Engine) allocScratch() error {
 	if e.scIdxQ, e.hIdxQ, err = allocHostReadF32(T * e.Cfg.IdxHeads * e.Cfg.IdxKeyDim); err != nil {
 		return err
 	}
-	if e.scIdxKRaw, e.hIdxKRaw, err = allocHostReadF32(T * e.Cfg.IdxKeyDim); err != nil {
+	if e.scIdxKRaw, e.hIdxKRaw, err = allocHostReadF32(12 * T * e.Cfg.IdxKeyDim); err != nil {
 		return err
 	}
 	if e.scSel, e.hSel, err = allocReBARWriteU32(T * QSASelStride); err != nil {
 		return err
 	}
-	if e.scWidths, e.hWidths, err = allocReBARWriteU32(T); err != nil {
+	var hSelIdent []uint32
+	if e.scSelIdent, hSelIdent, err = allocReBARWriteU32(T * QSASelStride); err != nil {
+		return err
+	}
+	for ti := 0; ti < T; ti++ {
+		base := ti * QSASelStride
+		for p := 0; p < QSASelStride; p++ {
+			hSelIdent[base+p] = uint32(p)
+		}
+	}
+	if e.scLiveBasePos, e.hLiveBasePos, err = allocHostReadU32(16); err != nil {
+		return err
+	}
+	if e.scWidths, e.hWidths, err = allocHostReadU32(T); err != nil {
 		return err
 	}
 	if e.scPos3D, e.hPos3D, err = allocReBARWriteU32(T * 3); err != nil {
@@ -1290,7 +1313,7 @@ func (e *Engine) allocScratch() error {
 	if e.scShHid, err = allocDevOnly(uint64(T * e.Cfg.SharedFFNDim * 4)); err != nil {
 		return err
 	}
-	if e.scPLEEmb, e.hPLEEmb, err = allocReBARWriteF32(T * e.Cfg.D); err != nil {
+	if e.scPLEEmb, e.hPLEEmb, err = allocHostReadF32(T * e.Cfg.D); err != nil {
 		return err
 	}
 	if e.scPLEKey, err = allocDevOnly(uint64(T * e.Cfg.HCD * 4)); err != nil {
@@ -1329,7 +1352,7 @@ func (e *Engine) allocScratch() error {
 	e.scratchAll = append(e.scratchAll, topBuf)
 	e.scTop1Out = topBuf
 	e.hTop1Out = unsafe.Slice((*uint32)(topPtr), T*4)
-	if e.scESPFlag, e.hESPFlag, err = allocReBARWriteU32(4); err != nil {
+	if e.scESPFlag, e.hESPFlag, err = allocHostReadU32(4); err != nil {
 		return err
 	}
 

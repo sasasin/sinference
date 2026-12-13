@@ -737,22 +737,28 @@ type HCWriteNormBatchPushConst struct {
 	XNAddr      uint64 // [T, 4, 2560] F32
 	NormWAddr   uint64 // [4, 2560] F32
 	PrevOutAddr uint64 // [T, 2560] F32
-	PrevInjAddr uint64 // [T, 4] F32
-	ESPDirAddr  uint64 // [2560] F32 unit vector
-	ESPFlagAddr uint64 // pointer to uint32 (0=off, 1=on) in ReBAR!
-	D           uint32 // 2560
-	HasPrev     uint32 // 0 or 1
-	DoNorm      uint32 // 0 or 1
-	ESPScale    float32
+	PrevInjAddr uint64  // 32: [T, 4] F32
+	ESPDirAddr  uint64  // 40: [2560] F32 unit vector
+	ESPFlagAddr uint64  // 48: pointer to uint32 (0=off, 1=project, 2=add) in ReBAR
+	D           uint32  // 56: 2560
+	HasPrev     uint32  // 60: bit 0 = flush PrevOut, bit 1 (2) = also add CPUMissAddr into PrevOut!
+	DoNorm      uint32  // 64: 0 or 1
+	ESPScale    float32 // 68
+	CPUMissAddr uint64  // 72: optional [T, 2560] F32 CPU miss buffer in ReBAR (used when HasPrev & 2 != 0)
 }
 
 // HCWriteNormBatchShader runs Grid=(4, T, 1), local_size_x=256.
-// Fuses residual writeback + dynamic in-register ESP ablation + RMSNorm across all T tokens!
+// Fuses optional CPUMiss add + residual writeback + dynamic in-register ESP ablation + RMSNorm across all T tokens!
 func HCWriteNormBatchShader() []uint32 {
 	const localX = 256
-	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 60, 64, 68}
+	pcTypes := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32,
+		PCTypeU64,
+	}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 60, 64, 68, 72}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
 	smem, ptrSmem := kb.DeclareWorkgroupF32(8)
 	kb.BeginMain(localX)
 
@@ -774,6 +780,7 @@ func HCWriteNormBatchShader() []uint32 {
 	hasPrev := kb.LoadPC(8, kb.TU32)
 	doNorm := kb.LoadPC(9, kb.TU32)
 	espScale := kb.LoadPC(10, kb.TF32)
+	cpuMissAddr := kb.LoadPC(11, kb.TU64)
 
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
 	cf2 := kb.M.ConstantF32(kb.TF32, 2.0)
@@ -796,14 +803,27 @@ func HCWriteNormBatchShader() []uint32 {
 		return tot
 	}
 
-	kb.If(kb.INe(hasPrev, kb.C0), func() {
+	kb.If(kb.INe(kb.BitAnd(hasPrev, kb.C1), kb.C0), func() {
 		inj := kb.LoadF32(prevInjBuf, tokInjIdx)
 		sc := kb.FMul(cf2, kb.Sigmoid(kb.FMul(inj, kb.CFQuarter)))
-		kb.ForU32(lid, D, c256, func(d uint32) {
-			idx := kb.IAdd(tokROff, d)
-			rv := kb.LoadF32(rBuf, idx)
-			pv := kb.LoadF32(prevOutBuf, kb.IAdd(tokPOff, d))
-			kb.StoreF32(rBuf, idx, kb.FMA(pv, sc, rv))
+		addMiss := kb.INe(kb.BitAnd(hasPrev, kb.C2), kb.C0)
+		kb.IfElse(addMiss, func() {
+			cpuMissBuf := kb.U64ToBuf(kb.PtrBufF32, cpuMissAddr)
+			cScopeDev := kb.M.ConstantU32(kb.TU32, ScopeDevice)
+			kb.ForU32(lid, D, c256, func(d uint32) {
+				idx := kb.IAdd(tokROff, d)
+				pIdx := kb.IAdd(tokPOff, d)
+				rv := kb.LoadF32(rBuf, idx)
+				pv := kb.FAdd(kb.LoadF32(prevOutBuf, pIdx), kb.LoadF32MakeVis(cpuMissBuf, pIdx, cScopeDev))
+				kb.StoreF32(rBuf, idx, kb.FMA(pv, sc, rv))
+			})
+		}, func() {
+			kb.ForU32(lid, D, c256, func(d uint32) {
+				idx := kb.IAdd(tokROff, d)
+				rv := kb.LoadF32(rBuf, idx)
+				pv := kb.LoadF32(prevOutBuf, kb.IAdd(tokPOff, d))
+				kb.StoreF32(rBuf, idx, kb.FMA(pv, sc, rv))
+			})
 		})
 	})
 
@@ -2644,5 +2664,121 @@ func PLECommitShader() []uint32 {
 			kb.StoreF32(histBuf, kb.IAdd(kb.IMul(kb.M.ConstantU32(kb.TU32, j), c10240), ch), newH[j])
 		}
 	})
+	return kb.EndMain()
+}
+
+// MTPEmbLookupNormPushConst is for MTPEmbLookupNormShader (80 bytes).
+// Runs between consecutive MTP draft steps inside ONE single pre-recorded VkCommandBuffer:
+// reads prevTop1Out[0] (narrowed vocab idx), dequantizes its IQ4_XS embedding row from SysRAM GTT,
+// applies RMSNorm(emb, preFcNormEmb) -> EmbOutAddr, and advances PosBuf / WidthsBuf / SelBuf!
+type MTPEmbLookupNormPushConst struct {
+	EmbRawAddr   uint64 // [nDraftVocab, 10*136 B] raw IQ4_XS embedding rows (HOST_CACHED GTT, 0 VRAM!)
+	LutAddr      uint64 // [16] int8 IQ4_NL LUT in VRAM
+	NormWAddr    uint64 // [2560] F32 pre_fc_norm_embedding in VRAM
+	EmbOutAddr   uint64 // [2560] F32 -> m.scEmbIn
+	PrevTop1Addr uint64 // [2] u32 -> reads bestIdx at u32[0]
+	PosBufAddr   uint64 // [1] u32 -> increments pos in place
+	WidthsAddr   uint64 // [1] u32 -> increments width in place
+	SelAddr      uint64 // [QSASelStride] u32 -> appends newPos % ResCells at sel[newWidth-1]
+	D            uint32 // 2560
+	ResCells     uint32 // MTP ring size
+}
+
+// MTPEmbLookupNormShader runs Grid=(1, 1, 1), local_size_x=320 (10 Wave32s = 1 wave per 256-elem IQ4_XS block).
+func MTPEmbLookupNormShader() []uint32 {
+	const localX = 320
+	pcTypes := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32,
+	}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68}
+	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	smemLut, ptrSLut := kb.DeclareWorkgroupF32(16)
+	smemSq, ptrSSq := kb.DeclareWorkgroupF32(10)
+	kb.BeginMain(localX)
+
+	lid := kb.LocalIdx()
+	blkIdx := kb.Shr(lid, kb.C5) // 0..9
+	lane := kb.SubLane()         // 0..31
+
+	rawU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+	lutS8 := kb.U64ToBuf(kb.PtrBufS8, kb.LoadPC(1, kb.TU64))
+	normW := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
+	embOut := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	prevTop1 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(4, kb.TU64))
+	posBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(5, kb.TU64))
+	widthsBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(6, kb.TU64))
+	selAddr := kb.LoadPC(7, kb.TU64)
+	D := kb.LoadPC(8, kb.TU32)
+	resCells := kb.LoadPC(9, kb.TU32)
+
+	kb.If(kb.ULt(lid, kb.C16), func() {
+		kb.StoreSharedF32(smemLut, ptrSLut, lid, kb.LoadS8AsF32(lutS8, lid))
+	})
+	kb.If(kb.IEq(lid, kb.C0), func() {
+		newPos := kb.IAdd(kb.LoadU32(posBuf, kb.C0), kb.C1)
+		kb.StoreU32(posBuf, kb.C0, newPos)
+		newW := kb.IAdd(kb.LoadU32(widthsBuf, kb.C0), kb.C1)
+		kb.StoreU32(widthsBuf, kb.C0, newW)
+		kb.If(kb.INe(selAddr, kb.U32ToU64(kb.C0)), func() {
+			selBuf := kb.U64ToBuf(kb.PtrBufU32, selAddr)
+			kb.StoreU32(selBuf, kb.ISub(newW, kb.C1), kb.UMod(newPos, resCells))
+		})
+	})
+	kb.WorkgroupBarrier()
+
+	bestIdx := kb.LoadU32(prevTop1, kb.C0)
+	nBlks := kb.Shr(D, kb.C8) // 10
+	c34 := kb.M.ConstantU32(kb.TU32, 34)
+	c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
+	cf32 := kb.M.ConstantF32(kb.TF32, 32.0)
+	cfEps := kb.M.ConstantF32(kb.TF32, 1e-6)
+
+	bU32Off := kb.IMul(kb.IAdd(kb.IMul(bestIdx, nBlks), blkIdx), c34)
+	w0 := kb.LoadU32(rawU32, bU32Off)
+	d := kb.UnpackFP16Low(w0)
+	scalesH := kb.Shr(w0, kb.C16)
+	w1 := kb.LoadU32(rawU32, kb.IAdd(bU32Off, kb.C1))
+
+	ib := kb.Shr(lane, kb.C2)    // 0..7
+	j4 := kb.BitAnd(lane, kb.C3) // 0..3
+	lo4 := kb.BitAnd(kb.Shr(w1, kb.Shl(ib, kb.C2)), c0F)
+	hi2 := kb.BitAnd(kb.Shr(scalesH, kb.Shl(ib, kb.C1)), kb.C3)
+	ls := kb.BitOr(lo4, kb.Shl(hi2, kb.C4))
+	dl := kb.FMul(d, kb.FSub(kb.U32ToF32(ls), cf32))
+
+	qWord := kb.LoadU32(rawU32, kb.IAdd(bU32Off, kb.IAdd(kb.C2, lane)))
+	var loVals [4]uint32
+	var hiVals [4]uint32
+	sq := kb.CF0
+	for bi := uint32(0); bi < 4; bi++ {
+		qByte := kb.Shr(qWord, kb.M.ConstantU32(kb.TU32, bi*8))
+		lv := kb.FMul(dl, kb.LoadSharedF32(smemLut, ptrSLut, kb.BitAnd(qByte, c0F)))
+		hv := kb.FMul(dl, kb.LoadSharedF32(smemLut, ptrSLut, kb.BitAnd(kb.Shr(qByte, kb.C4), c0F)))
+		loVals[bi] = lv
+		hiVals[bi] = hv
+		sq = kb.FMA(lv, lv, sq)
+		sq = kb.FMA(hv, hv, sq)
+	}
+	wSq := kb.SubgroupFAdd(sq)
+	kb.If(kb.IEq(lane, kb.C0), func() {
+		kb.StoreSharedF32(smemSq, ptrSSq, blkIdx, wSq)
+	})
+	kb.WorkgroupBarrier()
+
+	totSq := kb.LoadSharedF32(smemSq, ptrSSq, kb.C0)
+	for i := uint32(1); i < 10; i++ {
+		totSq = kb.FAdd(totSq, kb.LoadSharedF32(smemSq, ptrSSq, kb.M.ConstantU32(kb.TU32, i)))
+	}
+	rs := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FDiv(totSq, kb.U32ToF32(D)), cfEps)))
+
+	colLoBase := kb.IAdd(kb.Shl(blkIdx, kb.C8), kb.IAdd(kb.Shl(ib, kb.C5), kb.Shl(j4, kb.C2)))
+	colHiBase := kb.IAdd(colLoBase, kb.C16)
+	for bi := uint32(0); bi < 4; bi++ {
+		cLo := kb.IAdd(colLoBase, kb.M.ConstantU32(kb.TU32, bi))
+		cHi := kb.IAdd(colHiBase, kb.M.ConstantU32(kb.TU32, bi))
+		kb.StoreF32(embOut, cLo, kb.FMul(kb.FMul(loVals[bi], kb.LoadF32(normW, cLo)), rs))
+		kb.StoreF32(embOut, cHi, kb.FMul(kb.FMul(hiVals[bi], kb.LoadF32(normW, cHi)), rs))
+	}
 	return kb.EndMain()
 }
