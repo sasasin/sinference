@@ -85,7 +85,8 @@ models/
 # 3 階層 Vulkan 推論サーバー（OpenAI / Anthropic 互換 API）
 sinference serve \
   -listen 127.0.0.1:8080 \
-  -vram-keep-mib 2048 \
+  -elastic-vram-keep-mib 1280 \
+  -elastic-sysram-keep-mib 4096 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
   -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
   -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
@@ -107,7 +108,8 @@ sinference serve \
 ```bash
 sinference serve \
   -listen 127.0.0.1:8080 \
-  -vram-keep-mib 2048 \
+  -elastic-vram-keep-mib 1280 \
+  -elastic-sysram-keep-mib 4096 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
   -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
   -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
@@ -123,7 +125,8 @@ sinference serve \
 ```bash
 sinference serve \
   -listen 127.0.0.1:8080 \
-  -vram-keep-mib 2048 \
+  -elastic-vram-keep-mib 1280 \
+  -elastic-sysram-keep-mib 4096 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
   -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
   -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
@@ -214,7 +217,8 @@ EOF
 ```bash
 sinference serve \
   -listen 127.0.0.1:8080 \
-  -vram-keep-mib 2048 \
+  -elastic-vram-keep-mib 1280 \
+  -elastic-sysram-keep-mib 4096 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
   -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
   -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
