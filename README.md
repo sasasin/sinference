@@ -2,26 +2,221 @@
 
 `Qwen3.8-Flash-Next (qwen4exp) UD-IQ2_XS` 特化 Go + Vulkan 1.4 LLM 推論エンジン（AMD Radeon AI PRO R9700 / Mesa RADV 向け）。
 
+## 前提ツール
+
+- Go（1.23 以降）
+- Vulkan 1.4 対応ドライバ（`libvulkan.so.1` / Mesa RADV）
+- `uv`（`uvx hf download` で Hugging Face からモデルを取得するため）
+
+## セットアップ
+
+```bash
+git clone https://github.com/sasasin/sinference
+cd sinference
+```
+
+以降の例では、モデルファイルをすべて `./models` ディレクトリに配置するものとして記述します（`/models/` は `.gitignore` 対象です）。  
+なお `sinference` や `mtpconvert` 自体は任意のパスにあるモデルファイルをコマンドラインフラグで指定できます。
+
+## モデルファイルの準備
+
+### 1. 本体モデル（UD-IQ2_XS 3 シャード）および Vision Projector のダウンロード
+
+[unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) から、`UD-IQ2_XS` の 3 シャードと Vision 用 `mmproj-BF16.gguf` を `./models` へダウンロードします（合計 約 75.8 GiB）。
+
+```bash
+uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
+  UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
+  UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
+  UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
+  mmproj-BF16.gguf \
+  --local-dir ./models
+```
+
+> **Note:** Hugging Face リポジトリ上の Vision Projector ファイル名は `mmproj-BF16.gguf`（約 908 MB）です。`--local-dir ./models` を指定すると `./models/mmproj-BF16.gguf` に配置されます。
+
+### 2. MTP ドラフトモデルのダウンロードと変換（投機デコード用・推奨）
+
+[unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) から BF16 版 MTP モデル（`MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf`、約 5.2 GB）を取得し、`cmd/mtpconvert` で `sinference` 互換の量子化 MTP GGUF へ変換します。
+
+```bash
+# 1. Unsloth shared-BF16 MTP GGUF を ./models へダウンロード
+uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
+  MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf \
+  --local-dir ./models
+
+# 2. sinference 互換フォーマットへ変換（推奨: iq4_nl）
+go run ./cmd/mtpconvert \
+  -in ./models/MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf \
+  -out ./models/mtp-iq4_nl.gguf \
+  -expert-type iq4_nl
+```
+
+`-expert-type` は用途に応じて選択できます（`cmd/mtpconvert` は `-in` / `-out` に任意のパスを指定可能）。
+
+| `-expert-type` | 生成サイズ | 特徴・推奨用途 |
+|---|---:|---|
+| `iq4_nl`（推奨） | 約 1.49 GiB | 採択率と本体 VRAM 消費のバランスが最良（通常会話・コード生成向け） |
+| `q2_0` | 約 848 MiB | 最小 VRAM（本体 MoE の VRAM 確保や JSON 編集重視向け） |
+| `q8_0` | 約 2.66 GiB | 採択率上限確認・高品質ドラフト向け（VRAM 消費大） |
+
+### `./models` ディレクトリ構成例
+
+上記コマンド実行後、`./models` 配下は以下の構成になります。
+
+```text
+models/
+├── UD-IQ2_XS/
+│   ├── Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf
+│   ├── Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf
+│   └── Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf
+├── MTP/
+│   └── mtp-Qwen3.8-Flash-Next-shared-BF16.gguf
+├── mmproj-BF16.gguf
+└── mtp-iq4_nl.gguf
+```
+
 ## クイックスタート
 
 ```bash
-# 全パッケージのテスト実行（R9700 GPU 実機テスト含む）
-go test -v ./...
+# 3 階層 Vulkan 推論サーバー（OpenAI / Anthropic 互換 API）
+go run ./cmd/sinference \
+  -listen 127.0.0.1:8080 \
+  -vram-keep-mib 2048 \
+  -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
+  -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
+  -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
+  -mmproj ./models/mmproj-BF16.gguf \
+  -mtp ./models/mtp-iq4_nl.gguf
+```
 
-# Phase 0: Vulkan RADV マイクロプローブ
-go run ./cmd/vkprobe -probe 1
-go run ./cmd/vkprobe -probe 2b
-go run ./cmd/vkprobe -probe 3e
-go run ./cmd/vkprobe -probe 4c
-go run ./cmd/vkprobe -probe 5
+## 発展した使い方
 
-# Phase 1: CPU FP32/FP64 参照オラクル
-go run ./cmd/oracle -prompt "日本の首都はどこですか？一文で簡潔に答えてください。"
+### 1. Expert ホットネスプロファイル（`profile`）の生成と利用
 
-# Phase 2: 3 階層 Vulkan 推論サーバー（OpenAI / Anthropic 互換 API）
-go run ./cmd/sinference -listen 127.0.0.1:8080 -vram-keep-mib 2048
+`sinference` は MoE の 512 Expert × 48 層のうち、使用頻度の高い Expert を優先して Tier 1（VRAM）へ配置します。  
+プロファイルファイル（`STRP` バイナリ形式）を事前に生成して `-profile` に指定すると、サーバー起動直後から VRAM ヒット率が高い状態で高速に Decode できます。
 
-# Unsloth BF16 MTP GGUF から sinference 互換 MTP GGUF を生成（-expert-type: q2_0 | iq4_nl | q8_0）
-uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf
-go run ./cmd/mtpconvert -in <path/to/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf> -out <path/to/mtp-iq4_nl.gguf> -expert-type iq4_nl
+#### 生成方法（`-adapt-profile-save`）
+
+`-adapt-profile-save` に出力先パスを指定してサーバーを起動し、普段使うプロンプト（日本語・英語・コードなど）で数回推論を実行します。AdaptiveCache が実際の Expert 発火頻度を学習し、64 デコード窓ごとおよびサーバー終了時に `./models/expert-profile.bin` へ自動保存します。
+
+```bash
+go run ./cmd/sinference \
+  -listen 127.0.0.1:8080 \
+  -vram-keep-mib 2048 \
+  -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
+  -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
+  -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
+  -mmproj ./models/mmproj-BF16.gguf \
+  -mtp ./models/mtp-iq4_nl.gguf \
+  -adapt-profile-save ./models/expert-profile.bin
+```
+
+#### `-profile` への指定例
+
+生成したプロファイルを `-profile` に指定して起動します（`-adapt-profile-save` も同時に指定しておくと、運用しながら最新の発火傾向へ継続更新されます）。
+
+```bash
+go run ./cmd/sinference \
+  -listen 127.0.0.1:8080 \
+  -vram-keep-mib 2048 \
+  -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
+  -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
+  -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
+  -mmproj ./models/mmproj-BF16.gguf \
+  -mtp ./models/mtp-iq4_nl.gguf \
+  -profile ./models/expert-profile.bin \
+  -adapt-profile-save ./models/expert-profile.bin
+```
+
+### 2. 絞り込みドラフト語彙（`draft-vocab`）の生成と利用
+
+MTP の Draft Head（`output.weight`）はデフォルトでは全 248,320 語彙（約 500 MiB）を走査します。  
+よく使う言語・コード・特殊トークンに絞った語彙 ID リスト（ヘッダなしの `uint32` little-endian 配列）を `-draft-vocab` に指定すると、MTP の Draft Head の VRAM 消費と計算時間を約 1/4（約 118 MiB）に削減できます（本体検証は全語彙で行うため推論品質は劣化しません）。
+
+#### 生成例
+
+以下は、Shard 1 の `tokenizer.ggml.tokens` から高頻度トークン・ASCII（英語／コード）・日本語（ひらがな／カタカナ／JIS 漢字／全角記号）・特殊トークン（約 59,000 語）を抽出して `./models/draft_vocab_ja_en_code.bin` を生成する一例です（Python 3 標準ライブラリのみ）。  
+`sinference` が要求するのは「ヘッダなしの `uint32` little-endian トークン ID 配列」のみのため、対象言語や語彙数の選定基準は用途に合わせて自由に変更できます。
+
+```bash
+python3 - <<'EOF'
+import struct
+
+shard1 = "./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"
+out_path = "./models/draft_vocab_ja_en_code.bin"
+
+with open(shard1, "rb") as f:
+    magic, _, _, kvc = struct.unpack("<IIQQ", f.read(24))
+    assert magic == 0x46554747
+    rstr = lambda: f.read(struct.unpack("<Q", f.read(8))[0])
+    sizes = {0:1, 1:1, 2:2, 3:2, 4:4, 5:4, 6:4, 7:1, 10:8, 11:8, 12:8}
+    def skip(vt):
+        if vt in sizes: f.seek(sizes[vt], 1)
+        elif vt == 8: rstr()
+        elif vt == 9:
+            et, cnt = struct.unpack("<IQ", f.read(12))
+            if et in sizes: f.seek(sizes[et] * cnt, 1)
+            else:
+                for _ in range(cnt): skip(et)
+    tokens = []
+    for _ in range(kvc):
+        k = rstr().decode("utf-8")
+        vt = struct.unpack("<I", f.read(4))[0]
+        if k == "tokenizer.ggml.tokens":
+            et, cnt = struct.unpack("<IQ", f.read(12))
+            tokens = [rstr() for _ in range(cnt)]
+            break
+        skip(vt)
+
+bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+cs = list(bs)
+n = 0
+for b in range(256):
+    if b not in bs:
+        bs.append(b); cs.append(256 + n); n += 1
+b2u = {chr(c): b for b, c in zip(bs, cs)}
+
+ids = []
+for tid, raw in enumerate(tokens):
+    if tid < 30000 or tid >= 248040:
+        ids.append(tid)
+        continue
+    try:
+        dec = bytes(b2u[c] for c in raw.decode("utf-8")).decode("utf-8")
+    except Exception:
+        continue
+    if not dec:
+        continue
+    if tid < 50000 and dec.isascii():
+        ids.append(tid)
+    elif any(0x3000 <= ord(c) <= 0x30FF or 0xFF00 <= ord(c) <= 0xFFEF for c in dec):
+        ids.append(tid)
+    elif len(dec) == 1 and 0x4E00 <= ord(dec) <= 0x9FFF:
+        try:
+            dec.encode("cp932")
+            ids.append(tid)
+        except UnicodeEncodeError:
+            pass
+
+with open(out_path, "wb") as f:
+    f.write(struct.pack(f"<{len(ids)}I", *ids))
+print(f"Wrote {len(ids)} token IDs ({len(ids)*4} bytes) -> {out_path}")
+EOF
+```
+
+#### `-draft-vocab` への指定例
+
+```bash
+go run ./cmd/sinference \
+  -listen 127.0.0.1:8080 \
+  -vram-keep-mib 2048 \
+  -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
+  -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
+  -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
+  -mmproj ./models/mmproj-BF16.gguf \
+  -mtp ./models/mtp-iq4_nl.gguf \
+  -profile ./models/expert-profile.bin \
+  -draft-vocab ./models/draft_vocab_ja_en_code.bin
 ```
