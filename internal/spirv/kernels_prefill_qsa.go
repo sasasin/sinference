@@ -20,6 +20,8 @@ type QSAScorerPushConst struct {
 	TopKBlocks       uint32 // 512 (= 2048 tokens / 4)
 	UsedBitsAddr     uint64 // optional BDA to [ceil(totalPages/32)] u32 atomic bitset of selected logical pages
 	ChosenBlocksAddr uint64 // optional BDA to [T, 512] u32 selected logical block IDs (for greedy sub-batch fallback)
+	Flags            uint32 // bit 0 = IdxQAddr is packed FP16 [T, 4, 128] (2x less L2$ traffic & 0 PackHalf2x16 in Scorer!)
+	Pad0             uint32
 }
 
 // QSABlockScorerShader computes causal Block Indexer scores S[t, b] = sum_{h=0..3} max(0, IdxQ[t,h] . PooledK[b])

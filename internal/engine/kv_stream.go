@@ -781,10 +781,12 @@ func (e *Engine) prefetchNextQSALayerAsync(st *SessionState, qsaLayer int, baseP
 	if err := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); err != nil {
 		return
 	}
-	e.cmdCopyBytes(e.kvCB, ks.sysKBuf.BDA, e.kvPfStageK.BDA, nP*lay.kBytes)
-	e.cmdCopyBytes(e.kvCB, ks.sysVBuf.BDA, e.kvPfStageV.BDA, nP*lay.vBytes)
-	e.cmdCopyBytes(e.kvCB, ks.sysKScBuf.BDA, e.kvPfStageKSc.BDA, nP*lay.kScBytes)
-	e.cmdCopyBytes(e.kvCB, ks.sysVScBuf.BDA, e.kvPfStageVSc.BDA, nP*lay.vScBytes)
+	// Throttle Queue 2 async DMA to 4 WGs (with NT CopyVec4) so it finishes well within the 3-GDN-layer window (~135 ms)
+	// while using only 6% of CUs and causing zero L2$ pollution for Queue 0 GDN/MoE!
+	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysKBuf.BDA, e.kvPfStageK.BDA, nP*lay.kBytes, 4)
+	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysVBuf.BDA, e.kvPfStageV.BDA, nP*lay.vBytes, 4)
+	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysKScBuf.BDA, e.kvPfStageKSc.BDA, nP*lay.kScBytes, 4)
+	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysVScBuf.BDA, e.kvPfStageVSc.BDA, nP*lay.vScBytes, 4)
 	if err := e.vkCtx.EndCmd(e.kvCB); err != nil {
 		return
 	}

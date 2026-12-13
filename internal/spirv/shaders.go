@@ -239,10 +239,10 @@ func CopyVec4Shader(localX uint32) []uint32 {
 	peSrc := m.NewID()
 	m.Op(OpAccessChain, tPtrElem, peSrc, srcBuf, c0, phiI)
 	val := m.NewID()
-	m.Op(OpLoad, tVec4U32, val, peSrc, MemAccessAligned, 16)
+	m.Op(OpLoad, tVec4U32, val, peSrc, MemAccessAligned|MemAccessNontemporal, 16)
 	peDst := m.NewID()
 	m.Op(OpAccessChain, tPtrElem, peDst, dstBuf, c0, phiI)
-	m.Op(OpStore, peDst, val, MemAccessAligned, 16)
+	m.Op(OpStore, peDst, val, MemAccessAligned|MemAccessNontemporal, 16)
 	m.Op(OpBranch, lblCont)
 
 	m.Op(OpLabel, lblCont)

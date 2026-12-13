@@ -140,6 +140,20 @@ func (kb *KernelBuilder) LoadVec4F32NT(bufV4, idx uint32) uint32 {
 	return v
 }
 
+// StoreVec4F32NT stores a vec4<f32> with Aligned(16) | Nontemporal (RDNA4 TH_STORE_NT 128-bit streaming write!).
+func (kb *KernelBuilder) StoreVec4F32NT(bufV4, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec4F32, p, bufV4, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNontemporal, 16)
+}
+
+// StoreF32NT stores a float32 with Aligned(4) | Nontemporal (RDNA4 TH_STORE_NT streaming write!).
+func (kb *KernelBuilder) StoreF32NT(bufF32, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrF32, p, bufF32, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNontemporal, 4)
+}
+
 // StoreU32NP stores a uint32 with Aligned(4) | NonPrivatePointer.
 func (kb *KernelBuilder) StoreU32NP(bufU32, idx, val uint32) {
 	p := kb.M.NewID()

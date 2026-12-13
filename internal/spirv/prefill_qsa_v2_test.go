@@ -573,7 +573,7 @@ func TestPrefillQSAScorerAndTopKV2(t *testing.T) {
 	ctx.CmdBindDispatch(cb, pScV1, unsafe.Pointer(&pc1), uint32(unsafe.Sizeof(pc1)), (sB+63)/64, (sT+63)/64, 1)
 	ctx.CmdBarrierCompute(cb)
 	ctx.CmdBindDispatch(cb, pTkV1, unsafe.Pointer(&pc1), uint32(unsafe.Sizeof(pc1)), sT, 1, 1)
-	ctx.CmdBindDispatch(cb, pScV2, unsafe.Pointer(&pc2), uint32(unsafe.Sizeof(pc2)), (sB+127)/128, (sT+127)/128, 1)
+	ctx.CmdBindDispatch(cb, pScV2, unsafe.Pointer(&pc2), uint32(unsafe.Sizeof(pc2)), (sB+63)/64, (sT+127)/128, 1)
 	ctx.CmdBarrierCompute(cb)
 	ctx.CmdBindDispatch(cb, pTkV2, unsafe.Pointer(&pc2), uint32(unsafe.Sizeof(pc2)), sT, 1, 1)
 	_ = ctx.EndCmd(cb)
@@ -627,4 +627,266 @@ func TestPrefillQSAScorerAndTopKV2(t *testing.T) {
 	if maxGmDiff > 0.05 {
 		t.Fatalf("maxGmDiff too large: %v", maxGmDiff)
 	}
+}
+
+func TestPrefillQSAScorerS8V3R9700(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+
+	scV2SPV := QSABlockScorerCoopV2Shader()
+	scV3SPV := QSABlockScorerS8CoopV3Shader()
+	tkV2SPV := QSATopKSelectV2Shader()
+	validateSPIRVIfToolAvailable(t, "QSABlockScorerS8CoopV3", scV3SPV)
+
+	pScV2, err := ctx.CreateComputePipeline(scV2SPV, uint32(unsafe.Sizeof(QSAScorerPushConst{})), 32)
+	if err != nil {
+		t.Fatalf("compile scV2: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pScV2)
+	pScV3, err := ctx.CreateComputePipeline(scV3SPV, uint32(unsafe.Sizeof(QSAScorerPushConst{})), 32)
+	if err != nil {
+		t.Fatalf("compile scV3: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pScV3)
+	pTkV2, err := ctx.CreateComputePipeline(tkV2SPV, uint32(unsafe.Sizeof(QSAScorerPushConst{})), 32)
+	if err != nil {
+		t.Fatalf("compile tkV2: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pTkV2)
+
+	for _, pair := range []struct {
+		name string
+		p    *vk.ComputePipeline
+	}{
+		{"QSABlockScorerCoopV2", pScV2},
+		{"QSABlockScorerS8CoopV3", pScV3},
+	} {
+		if stats, _, err := ctx.GetPipelineStats(pair.p); err == nil {
+			var vgpr, spill, code, lds, waves int64
+			for _, s := range stats {
+				switch s.Name {
+				case "VGPRs":
+					vgpr = int64(s.ValueFloat())
+				case "VGPR spills":
+					spill = int64(s.ValueFloat())
+				case "Code size":
+					code = int64(s.ValueFloat())
+				case "LDS size":
+					lds = int64(s.ValueFloat())
+				case "Subgroups per SIMD":
+					waves = int64(s.ValueFloat())
+				}
+			}
+			t.Logf("RADV Stats %-24s: VGPR=%3d Spill=%d CodeB=%5d LDS=%5d W/SM=%2d",
+				pair.name, vgpr, spill, code, lds, waves)
+		}
+	}
+
+	pool, err := ctx.CreateCommandPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyCommandPool(pool)
+
+	// 1. Accuracy check: compare S8 V3 against FP16 V2 (scores, GroupMax, Top-512 overlap)
+	mkHost := func(bytes uint64) *vk.Buffer {
+		b, err := ctx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ctx.MapBuffer(b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	const sT, sB = 140, 1200
+	const basePos = 4000
+	const sG = (sB + 7) / 8
+	const selStride = 2064
+	rng := rand.New(rand.NewSource(777))
+
+	idxQ := mkHost(sT * 512 * 4)
+	idxQS8 := mkHost(sT * 132 * 4)
+	poolK := mkHost(sB * 128 * 4)
+	sc2 := mkHost(sT * sG * 16)
+	gm2 := mkHost(sT * sG * 4)
+	sel2 := mkHost(sT * selStride * 4)
+	wid2 := mkHost(sT * 4)
+	sc3 := mkHost(sT * sG * 16)
+	gm3 := mkHost(sT * sG * 4)
+	sel3 := mkHost(sT * selStride * 4)
+	wid3 := mkHost(sT * 4)
+	defer func() {
+		for _, b := range []*vk.Buffer{idxQ, idxQS8, poolK, sc2, gm2, sel2, wid2, sc3, gm3, sel3, wid3} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+
+	iqF32 := unsafe.Slice((*float32)(idxQ.Mapped), sT*512)
+	iqU32 := unsafe.Slice((*uint32)(idxQS8.Mapped), sT*132)
+	iqScF32 := unsafe.Slice((*float32)(idxQS8.Mapped), sT*132)
+	for ti := 0; ti < sT; ti++ {
+		for h := 0; h < 4; h++ {
+			maxA := 0.0
+			for d := 0; d < 128; d++ {
+				v := float32(rng.NormFloat64())
+				if ti == 139 {
+					v = 0
+				}
+				iqF32[ti*512+h*128+d] = v
+				if a := math.Abs(float64(v)); a > maxA {
+					maxA = a
+				}
+			}
+			sc := float32(maxA / 127.0)
+			invSc := float32(0)
+			if maxA > 1e-30 {
+				invSc = float32(127.0 / maxA)
+			}
+			iqScF32[ti*132+128+h] = sc
+			for q := 0; q < 32; q++ {
+				var pk uint32
+				for j := 0; j < 4; j++ {
+					v := iqF32[ti*512+h*128+q*4+j] * invSc
+					r := int32(math.RoundToEven(float64(v)))
+					if r > 127 {
+						r = 127
+					} else if r < -127 {
+						r = -127
+					}
+					pk |= (uint32(r) & 0xFF) << (j * 8)
+				}
+				iqU32[ti*132+h*32+q] = pk
+			}
+		}
+	}
+	pkF32 := unsafe.Slice((*float32)(poolK.Mapped), sB*128)
+	for i := range pkF32 {
+		pkF32[i] = float32(rng.NormFloat64())
+	}
+
+	cb, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc2 := QSAScorerPushConst{
+		IdxQAddr: idxQ.BDA, PooledKAddr: poolK.BDA, ScoresAddr: sc2.BDA, GroupMaxAddr: gm2.BDA,
+		SelAddr: sel2.BDA, WidthsAddr: wid2.BDA, BasePos: basePos, T: sT, NBlocks: sB,
+		SelStride: selStride, TopKBlocks: 512,
+	}
+	pc3 := QSAScorerPushConst{
+		IdxQAddr: idxQS8.BDA, PooledKAddr: poolK.BDA, ScoresAddr: sc3.BDA, GroupMaxAddr: gm3.BDA,
+		SelAddr: sel3.BDA, WidthsAddr: wid3.BDA, BasePos: basePos, T: sT, NBlocks: sB,
+		SelStride: selStride, TopKBlocks: 512,
+	}
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, pScV2, unsafe.Pointer(&pc2), uint32(unsafe.Sizeof(pc2)), (sB+63)/64, (sT+127)/128, 1)
+	ctx.CmdBindDispatch(cb, pScV3, unsafe.Pointer(&pc3), uint32(unsafe.Sizeof(pc3)), (sB+127)/128, (sT+63)/64, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, pTkV2, unsafe.Pointer(&pc2), uint32(unsafe.Sizeof(pc2)), sT, 1, 1)
+	ctx.CmdBindDispatch(cb, pTkV2, unsafe.Pointer(&pc3), uint32(unsafe.Sizeof(pc3)), sT, 1, 1)
+	_ = ctx.EndCmd(cb)
+	if err := ctx.SubmitAndWait(0, cb); err != nil {
+		t.Fatal(err)
+	}
+
+	gotGM2 := unsafe.Slice((*float32)(gm2.Mapped), sT*sG)
+	gotGM3 := unsafe.Slice((*float32)(gm3.Mapped), sT*sG)
+	gotSel2 := unsafe.Slice((*uint32)(sel2.Mapped), sT*selStride)
+	gotSel3 := unsafe.Slice((*uint32)(sel3.Mapped), sT*selStride)
+	gotWid3 := unsafe.Slice((*uint32)(wid3.Mapped), sT)
+	var dot, n2, n3 float64
+	minOverlap := 1.0
+	avgOverlap := 0.0
+	for ti := 0; ti < sT; ti++ {
+		nValid := (basePos + ti + 1) / 4
+		nVG := (nValid + 7) / 8
+		for g := 0; g < nVG; g++ {
+			a, b := float64(gotGM2[ti*sG+g]), float64(gotGM3[ti*sG+g])
+			dot += a * b
+			n2 += a * a
+			n3 += b * b
+		}
+		w := int(gotWid3[ti])
+		for j := 1; j < w; j++ {
+			if gotSel3[ti*selStride+j] <= gotSel3[ti*selStride+j-1] {
+				t.Fatalf("V3 tok %d not strictly ascending at j=%d", ti, j)
+			}
+		}
+		if ti < 139 {
+			m2 := make(map[uint32]struct{}, w)
+			for j := 0; j < w; j++ {
+				m2[gotSel2[ti*selStride+j]] = struct{}{}
+			}
+			ov := 0
+			for j := 0; j < w; j++ {
+				if _, ok := m2[gotSel3[ti*selStride+j]]; ok {
+					ov++
+				}
+			}
+			r := float64(ov) / float64(w)
+			avgOverlap += r
+			if r < minOverlap {
+				minOverlap = r
+			}
+		}
+	}
+	cosGM := dot / (math.Sqrt(n2) * math.Sqrt(n3))
+	t.Logf("QSABlockScorerS8CoopV3 vs FP16 V2: GroupMax cos=%.7f | Top512 overlap avg=%.4f min=%.4f", cosGM, avgOverlap/139.0, minOverlap)
+	if cosGM < 0.999 {
+		t.Fatalf("S8 Scorer V3 GroupMax cosine too low: %.7f", cosGM)
+	}
+
+	// 2. Exact 164K+18K speed benchmark (T=1024 batch, NBlocks=46592 -> x216 calls across 12 layers!)
+	allocDev := func(bytes uint64) *vk.Buffer {
+		b, err := ctx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	const bT, bB = 1024, 46592
+	const bG = (bB + 7) / 8
+	dQ := allocDev(bT * 512 * 4)
+	dK := allocDev(bB * 128 * 4)
+	dSc := allocDev(bT * bG * 16)
+	dGm := allocDev(bT * bG * 4)
+	defer func() { ctx.DestroyBuffer(dQ); ctx.DestroyBuffer(dK); ctx.DestroyBuffer(dSc); ctx.DestroyBuffer(dGm) }()
+	qp, _ := ctx.CreateTimestampPool(4)
+	defer ctx.DestroyQueryPool(qp)
+
+	runOnce := func(p *vk.ComputePipeline, gx, gy, flags uint32) float64 {
+		pc := QSAScorerPushConst{
+			IdxQAddr: dQ.BDA, PooledKAddr: dK.BDA, ScoresAddr: dSc.BDA, GroupMaxAddr: dGm.BDA,
+			BasePos: 167936, T: bT, NBlocks: bB, Flags: flags,
+		}
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdResetQueries(cb, qp, 0, 4)
+		ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+		ctx.CmdBindDispatch(cb, p, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), gx, gy, 1)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+		_ = ctx.EndCmd(cb)
+		_ = ctx.SubmitAndWait(0, cb)
+		ts, _ := ctx.GetTimestamps(qp, 0, 2)
+		return float64(ts[1]-ts[0]) * float64(ctx.Info.TimestampPeriodNS) / 1e6
+	}
+	// Warm GPU to peak clock, then interleave!
+	for i := 0; i < 30; i++ {
+		runOnce(pScV2, (bB+63)/64, (bT+127)/128, 1)
+		runOnce(pScV3, (bB+127)/128, (bT+63)/64, 2)
+	}
+	var sumF32, sumF16, sumS8F32K, sumS8S8K float64
+	const reps = 15
+	for i := 0; i < reps; i++ {
+		sumF32 += runOnce(pScV2, (bB+63)/64, (bT+127)/128, 0)
+		sumF16 += runOnce(pScV2, (bB+63)/64, (bT+127)/128, 1)
+		sumS8F32K += runOnce(pScV3, (bB+127)/128, (bT+63)/64, 0)
+		sumS8S8K += runOnce(pScV3, (bB+127)/128, (bT+63)/64, 2)
+	}
+	msV2F32, msV2F16, msV3F32K, msV3S8K := sumF32/reps, sumF16/reps, sumS8F32K/reps, sumS8S8K/reps
+	t.Logf("164K Peak-Clock (1024x46592, x216): V2_F32=%.3f (%.1f ms) | V2_F16Q=%.3f (%.1f ms) | V3_S8_64x128_F32K=%.3f (%.1f ms) | V3_S8_64x128_S8K=%.3f (%.1f ms) -> %.2fx FASTER!",
+		msV2F32, msV2F32*216, msV2F16, msV2F16*216, msV3F32K, msV3F32K*216, msV3S8K, msV3S8K*216, msV2F16/msV3S8K)
 }

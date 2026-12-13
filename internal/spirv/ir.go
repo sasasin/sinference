@@ -43,6 +43,7 @@ const (
 	OpControlBarrier        uint16 = 224
 	OpAtomicIAdd            uint16 = 234
 	OpAtomicOr              uint16 = 241
+	OpGroupNonUniformShuffle    uint16 = 345
 	OpGroupNonUniformShuffleXor uint16 = 346
 	OpGroupNonUniformIAdd       uint16 = 349
 	OpGroupNonUniformFAdd       uint16 = 350
@@ -682,6 +683,12 @@ func (kb *KernelBuilder) SubgroupUMin(v uint32) uint32 {
 func (kb *KernelBuilder) SubgroupShuffleXorF32(v, mask uint32) uint32 {
 	r := kb.M.NewID()
 	kb.M.Op(OpGroupNonUniformShuffleXor, kb.TF32, r, kb.CScopeSub, v, mask)
+	return r
+}
+
+func (kb *KernelBuilder) SubgroupShuffleU32(v, laneIdx uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpGroupNonUniformShuffle, kb.TU32, r, kb.CScopeSub, v, laneIdx)
 	return r
 }
 

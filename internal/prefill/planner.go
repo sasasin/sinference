@@ -322,7 +322,8 @@ type Workspace struct {
 	qsaCapBlocks  int
 	QSAPooledK    *vk.Buffer // [qsaCapBlocks, 128] f32 (HOST_CACHED staging for host<->GPU prefix sync)
 	HQSAPooledK   []float32
-	QSAPooledKDev *vk.Buffer // [qsaCapBlocks, 128] f32 (PURE DEVICE_LOCAL GDDR6 + Infinity Cache for 10x faster QSAScorer!)
+	QSAPooledKDev *vk.Buffer // [qsaCapBlocks, 128] f32 (PURE DEVICE_LOCAL GDDR6)
+	QSAPooledKS8  *vk.Buffer // [qsaCapBlocks, 36 u32] packed S8+scale (144 B/block, PURE DEVICE_LOCAL GDDR6 for 396-TOPS S8 QSAScorerV3!)
 	QSAScores     *vk.Buffer // [QSAScoreBatch, qsaCapBlocks] f32 (pure DEVICE_LOCAL)
 	QSAGroupMax   *vk.Buffer // [QSAScoreBatch, ceil(qsaCapBlocks/8)] f32 (pure DEVICE_LOCAL)
 
@@ -482,6 +483,10 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 		w.vkCtx.DestroyBuffer(w.QSAPooledKDev)
 		w.QSAPooledKDev = nil
 	}
+	if w.QSAPooledKS8 != nil {
+		w.vkCtx.DestroyBuffer(w.QSAPooledKS8)
+		w.QSAPooledKS8 = nil
+	}
 	if w.QSAScores != nil {
 		w.vkCtx.DestroyBuffer(w.QSAScores)
 		w.QSAScores = nil
@@ -505,6 +510,16 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 		pkDev, err = w.vkCtx.CreateBuffer(pkBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
 		if err != nil {
 			w.vkCtx.DestroyBuffer(pk)
+			return err
+		}
+	}
+	pkS8Bytes := align64(uint64(capB * 36 * 4))
+	pkS8, err := w.vkCtx.CreateBuffer(pkS8Bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	if err != nil {
+		pkS8, err = w.vkCtx.CreateBuffer(pkS8Bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			w.vkCtx.DestroyBuffer(pk)
+			w.vkCtx.DestroyBuffer(pkDev)
 			return err
 		}
 	}
@@ -536,6 +551,7 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 	w.QSAPooledK = pk
 	w.HQSAPooledK = unsafe.Slice((*float32)(pPK), capB*128)
 	w.QSAPooledKDev = pkDev
+	w.QSAPooledKS8 = pkS8
 	w.QSAScores = sc
 	w.QSAGroupMax = gm
 	w.qsaCapBlocks = capB
@@ -563,6 +579,10 @@ func (w *Workspace) Close() {
 	if w.QSAPooledKDev != nil {
 		w.vkCtx.DestroyBuffer(w.QSAPooledKDev)
 		w.QSAPooledKDev = nil
+	}
+	if w.QSAPooledKS8 != nil {
+		w.vkCtx.DestroyBuffer(w.QSAPooledKS8)
+		w.QSAPooledKS8 = nil
 	}
 	if w.QSAScores != nil {
 		w.vkCtx.DestroyBuffer(w.QSAScores)
