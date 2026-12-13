@@ -330,6 +330,7 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     LOAD_DEV(CmdDispatchIndirect);
     LOAD_DEV(CmdCopyBuffer);
     LOAD_DEV(CmdPipelineBarrier2);
+    LOAD_DEV(CmdWaitEvents2);
     LOAD_DEV(CmdResetQueryPool);
     LOAD_DEV(CmdWriteTimestamp2);
     LOAD_DEV(CreateFence);
@@ -338,6 +339,10 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     LOAD_DEV(ResetFences);
     LOAD_DEV(CreateSemaphore);
     LOAD_DEV(DestroySemaphore);
+    LOAD_DEV(CreateEvent);
+    LOAD_DEV(DestroyEvent);
+    LOAD_DEV(SetEvent);
+    LOAD_DEV(ResetEvent);
     LOAD_DEV(WaitSemaphores);
     LOAD_DEV(SignalSemaphore);
     LOAD_DEV(GetSemaphoreCounterValue);
@@ -723,6 +728,39 @@ void sinf_vk_cmd_barrier_compute_indirect(sinf_vk_ctx* ctx, VkCommandBuffer cb) 
     di.memoryBarrierCount = 1;
     di.pMemoryBarriers = &mb;
     ctx->CmdPipelineBarrier2(cb, &di);
+}
+
+VkResult sinf_vk_create_event(sinf_vk_ctx* ctx, VkEvent* out_ev) {
+    VkEventCreateInfo eci = {0};
+    eci.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    return ctx->CreateEvent(ctx->device, &eci, NULL, out_ev);
+}
+
+void sinf_vk_destroy_event(sinf_vk_ctx* ctx, VkEvent ev) {
+    if (ev) ctx->DestroyEvent(ctx->device, ev, NULL);
+}
+
+VkResult sinf_vk_set_event(sinf_vk_ctx* ctx, VkEvent ev) {
+    return ctx->SetEvent(ctx->device, ev);
+}
+
+VkResult sinf_vk_reset_event(sinf_vk_ctx* ctx, VkEvent ev) {
+    return ctx->ResetEvent(ctx->device, ev);
+}
+
+void sinf_vk_cmd_wait_event_host(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkEvent ev) {
+    VkMemoryBarrier2 mb = {0};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+
+    VkDependencyInfo di = {0};
+    di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    ctx->CmdWaitEvents2(cb, 1, &ev, &di);
 }
 
 void sinf_vk_cmd_copy_buffer(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize size) {

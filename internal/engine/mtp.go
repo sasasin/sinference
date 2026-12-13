@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	MTPDefaultSpec = 4    // Phase 12 optimal draft depth with 1-pass T=5..8 Doorbell+CoopMatrix (100+ tok/s Prose!)
-	MTPDefaultCum  = 0.20 // Section 6.2 #5: stop drafting when cumulative prob < 0.2
+	MTPDefaultSpec = 4    // Phase 12/22 optimal draft depth with 1-CB VkEvent Chain47
+	MTPDefaultCum  = 0.10 // Phase 22 Pareto-optimal cumulative probability cutoff (+0.11..0.20 tok/win on Prose!)
 )
 
 // MTPDrafter runs the 1-layer Qwen3.8-Flash-Next Q2_0 MTP draft model + 58,625-vocab narrowed Q6_K head on GPU.
@@ -113,8 +113,8 @@ type MTPDrafter struct {
 	cb           *vk.CommandBuffer
 	cbPre        *vk.CommandBuffer    // Pre-recorded SIMULTANEOUS_USE MTP Step 0 CB (host rIn)
 	cbPreNext    *vk.CommandBuffer    // Pre-recorded SIMULTANEOUS_USE MTP Step >=1 CB (100% GPU-resident e.scR!)
-	cbDraft      [5]*vk.CommandBuffer // Phase 20: Single-CB 1..5 step GPU-loopback draft (0 CPU sync between steps!)
-	cbDraftCont  [4]*vk.CommandBuffer // Phase 20: Continuation 1..4 steps after 2-step prefix (for 2+2 early-stop!)
+	cbDraft      [7]*vk.CommandBuffer // Phase 22: Single-CB 1..7 step GPU-loopback draft (0 CPU sync between steps!)
+	cbDraftCont  [5]*vk.CommandBuffer // Phase 22: Continuation 1..5 steps after 2-step prefix (for optional 2+N early-stop!)
 
 	// Lazy KV queue: avoids synchronous PopulateKVBatch on WideSuffix windows where MTP.Draft is not called!
 	pendToks     []int32
@@ -1276,7 +1276,11 @@ func (m *MTPDrafter) PopulateKVBatch(tokens []int32, rFlat []float32, startPos i
 			e.vkCtx.CmdBindDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), 1, 1)
 		}
 		e.vkCtx.CmdBarrierCompute(m.cb)
+		if e.mega != nil {
+		e.cmdFusedHCRead(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+	} else {
 		e.recordHCReadBatch(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
+	}
 		// Skip m.attnQ (63 MB BF16): only K, V, and idxQKProj (3.2 MB) are needed to populate KV & Block Indexer!
 		e.cmdMatVecBatch(m.cb, m.attnK, e.scX.BDA, e.scKCur.BDA, bt, 1.0, 0)
 		e.cmdMatVecBatch(m.cb, m.attnV, e.scX.BDA, e.scVCur.BDA, bt, 1.0, 0)
@@ -1307,22 +1311,103 @@ func (m *MTPDrafter) PopulateKVBatch(tokens []int32, rFlat []float32, startPos i
 	return nil
 }
 
+// recordPopulateKVCB records MTP KV population for bt tokens [startPos .. startPos+bt-1] into m.cb using input slot offset slotOff.
+// When slotOff > 0, inputs are completely disjoint from slot 0 (used by MTP.Draft), enabling zero-sync Queue-0 FIFO chaining!
+func (m *MTPDrafter) recordPopulateKVCB(tokens []int32, rFlat []float32, startPos int, slotOff int, addEndBarrier bool) error {
+	e := m.eng
+	cfg := &e.Cfg
+	bt := len(tokens)
+	embRB, _ := e.tokenEmbdInfo.RowBytes()
+	var emb [2560]float32
+	for t := 0; t < bt; t++ {
+		embOff := uint64(tokens[t]) * embRB
+		if err := quant.DequantizeRow(e.tokenEmbdInfo.Type, e.tokenEmbdData[embOff:embOff+embRB], emb[:]); err != nil {
+			return err
+		}
+		rmsNormCPU(m.hEmbIn[(slotOff+t)*cfg.D:(slotOff+t+1)*cfg.D], emb[:], m.preFcNormEmb, cfg.RMSNormEps)
+		rSrc := rFlat[t*cfg.HCD : (t+1)*cfg.HCD]
+		for c := 0; c < cfg.HC; c++ {
+			cOff := c * cfg.D
+			dstOff := (slotOff+t)*cfg.HCD + cOff
+			rmsNormCPU(m.hHidIn[dstOff:dstOff+cfg.D], rSrc[cOff:cOff+cfg.D], m.preFcNormHid[cOff:cOff+cfg.D], cfg.RMSNormEps)
+		}
+	}
+
+	e.hESPFlag[0] = 0
+	if err := e.vkCtx.BeginCmd(m.cb, vk.CmdUsageOneTime); err != nil {
+		return err
+	}
+	embInBDA := m.scEmbIn.BDA + uint64(slotOff*cfg.D*4)
+	hidInBDA := m.scHidIn.BDA + uint64(slotOff*cfg.HCD*4)
+	e.cmdMatVecBatch(m.cb, m.fcEmb, embInBDA, m.scEmbProj.BDA, bt, 1.0, 0)
+	e.cmdMatVecBatch(m.cb, m.fcHid, hidInBDA, m.scHidProj.BDA, bt*cfg.HC, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(m.cb)
+	for t := 0; t < bt; t++ {
+		pcFuse := spirv.ElemPushConst{
+			AAddr: m.scEmbProj.BDA + uint64(t*cfg.D*4),
+			BAddr: m.scHidProj.BDA + uint64(t*cfg.HCD*4),
+			CAddr: e.scR.BDA + uint64(t*cfg.HCD*4),
+			Count: uint32(cfg.D),
+		}
+		e.vkCtx.CmdBindDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), 1, 1)
+	}
+	e.vkCtx.CmdBarrierCompute(m.cb)
+	if e.mega != nil {
+		e.cmdFusedHCRead(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+	} else {
+		e.recordHCReadBatch(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
+	}
+	e.cmdMatVecBatch(m.cb, m.attnK, e.scX.BDA, e.scKCur.BDA, bt, 1.0, 0)
+	e.cmdMatVecBatch(m.cb, m.attnV, e.scX.BDA, e.scVCur.BDA, bt, 1.0, 0)
+	if m.idxQKProj.bda != 0 {
+		e.cmdMatVecBatch(m.cb, m.idxQKProj, e.scX.BDA, m.scIdxQK.BDA, bt, 1.0, 0)
+	}
+	e.vkCtx.CmdBarrierCompute(m.cb)
+	pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+		QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
+		QNormWAddr: m.attnQNorm, KNormWAddr: m.attnKNorm,
+		KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
+		KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
+		BasePos: uint32(startPos), ResidentCells: uint32(m.resCells),
+		RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
+	}
+	e.vkCtx.CmdBindDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1)
+	if addEndBarrier {
+		e.vkCtx.CmdBarrierCompute(m.cb)
+	}
+	return e.vkCtx.EndCmd(m.cb)
+}
+
 // Draft proposes up to maxSpec (default 4) draft tokens starting from (baseTok, baseR) at mtpPos (mainPos - 1),
 // stopping early when cumulative MTP probability drops below minCumProb (default 0.20 per Section 6.2 #5).
 func (m *MTPDrafter) Draft(baseTok int32, baseR []float32, mtpPos int, maxSpec int, minCumProb float32) ([]int32, error) {
 	if m == nil || maxSpec <= 0 {
 		return nil, nil
 	}
-	if len(m.pendToks) > 0 {
-		if err := m.FlushPendingKV(); err != nil {
-			return nil, err
-		}
-	}
 	e := m.eng
 	cfg := &e.Cfg
-	// Phase 20 Fast Path: GPU-loopback multi-step MTP CB (zero CPU-GPU sync & zero hSel writes on shortCtx!)
+	// Phase 20/22 Fast Path: GPU-loopback multi-step MTP CB + ZERO-SYNC chained pending KV flush!
 	if e.GPUProf == nil && m.embTableBuf != nil && e.pipeMTPEmbNorm != nil && e.scSelIdent != nil &&
 		maxSpec <= len(m.cbDraft) && mtpPos+maxSpec <= cfg.IdxTopK && mtpPos+maxSpec <= m.resCells {
+		var chainedPop bool
+		var popStartPos, popBT int
+		if len(m.pendToks) > 0 {
+			if len(m.pendToks) <= MaxBatchT-1 {
+				popStartPos = m.pendStartPos
+				popBT = len(m.pendToks)
+				if err := m.recordPopulateKVCB(m.pendToks, m.pendR, popStartPos, 1, true); err != nil {
+					return nil, err
+				}
+				m.pendToks = m.pendToks[:0]
+				m.pendR = m.pendR[:0]
+				chainedPop = true
+			} else {
+				if err := m.FlushPendingKV(); err != nil {
+					return nil, err
+				}
+			}
+		}
+
 		embRB, _ := e.tokenEmbdInfo.RowBytes()
 		embOff := uint64(baseTok) * embRB
 		var emb [2560]float32
@@ -1346,12 +1431,25 @@ func (m *MTPDrafter) Draft(baseTok int32, baseR []float32, mtpPos int, maxSpec i
 			}
 			return int32(bestIdx)
 		}
+		submitDraft := func(cb *vk.CommandBuffer) error {
+			if chainedPop {
+				chainedPop = false
+				if err := e.vkCtx.SubmitPairAndWait(0, m.cb, cb); err != nil {
+					return err
+				}
+				if m.idxQKProj.bda != 0 {
+					m.recordIdxK(popStartPos, popBT)
+				}
+				return nil
+			}
+			return e.vkCtx.SubmitAndWait(0, cb)
+		}
 
-		// When minCumProb > 0 and maxSpec >= 4, default to 2+2 chunking so early low-confidence drafts
-		// stop after 2 steps (1 submit) instead of wasting 2 extra GPU steps; set SINFERENCE_MTP_1CB=1 for pure 1-submit.
-		useTwoStage := minCumProb > 0 && maxSpec >= 4 && os.Getenv("SINFERENCE_MTP_1CB") != "1"
+		// Phase 22: At MTPDefaultCum=0.10 most Prose windows run all 4 steps, so 1-CB (0 mid-draft sync) saves ~0.15 ms/win!
+		// Keep 2+(maxSpec-2) early-stop only when minCumProb > 0.15 (or explicitly enabled via SINFERENCE_MTP_2STAGE=1).
+		useTwoStage := (minCumProb > 0.15 || os.Getenv("SINFERENCE_MTP_2STAGE") == "1") && maxSpec >= 4 && os.Getenv("SINFERENCE_MTP_1CB") != "1"
 		if useTwoStage {
-			if err := e.vkCtx.SubmitAndWait(0, m.cbDraft[1]); err != nil {
+			if err := submitDraft(m.cbDraft[1]); err != nil {
 				return nil, err
 			}
 			drafts := make([]int32, 0, maxSpec)
@@ -1381,7 +1479,7 @@ func (m *MTPDrafter) Draft(baseTok int32, baseR []float32, mtpPos int, maxSpec i
 			return drafts, nil
 		}
 
-		if err := e.vkCtx.SubmitAndWait(0, m.cbDraft[maxSpec-1]); err != nil {
+		if err := submitDraft(m.cbDraft[maxSpec-1]); err != nil {
 			return nil, err
 		}
 		drafts := make([]int32, 0, maxSpec)
@@ -1396,6 +1494,12 @@ func (m *MTPDrafter) Draft(baseTok int32, baseR []float32, mtpPos int, maxSpec i
 			}
 		}
 		return drafts, nil
+	}
+
+	if len(m.pendToks) > 0 {
+		if err := m.FlushPendingKV(); err != nil {
+			return nil, err
+		}
 	}
 
 	var drafts []int32

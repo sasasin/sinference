@@ -705,6 +705,46 @@ func (ctx *Context) CmdBarrierComputeIndirect(cb *CommandBuffer) {
 	}
 }
 
+type Event struct {
+	Handle uint64
+}
+
+func (ctx *Context) CreateEvent() (*Event, error) {
+	var ev C.VkEvent
+	r := C.sinf_vk_create_event(ctx.c, &ev)
+	if r != C.VK_SUCCESS {
+		return nil, fmt.Errorf("vkCreateEvent failed: %d", int32(r))
+	}
+	return &Event{Handle: uint64(ev)}, nil
+}
+
+func (ctx *Context) DestroyEvent(ev *Event) {
+	if ev != nil && ev.Handle != 0 {
+		C.sinf_vk_destroy_event(ctx.c, C.VkEvent(ev.Handle))
+		ev.Handle = 0
+	}
+}
+
+func (ctx *Context) SetEvent(ev *Event) error {
+	r := C.sinf_vk_set_event(ctx.c, C.VkEvent(ev.Handle))
+	if r != C.VK_SUCCESS {
+		return fmt.Errorf("vkSetEvent failed: %d", int32(r))
+	}
+	return nil
+}
+
+func (ctx *Context) ResetEvent(ev *Event) error {
+	r := C.sinf_vk_reset_event(ctx.c, C.VkEvent(ev.Handle))
+	if r != C.VK_SUCCESS {
+		return fmt.Errorf("vkResetEvent failed: %d", int32(r))
+	}
+	return nil
+}
+
+func (ctx *Context) CmdWaitEventHost(cb *CommandBuffer, ev *Event) {
+	C.sinf_vk_cmd_wait_event_host(ctx.c, cb.Handle, C.VkEvent(ev.Handle))
+}
+
 func (ctx *Context) CmdCopyBuffer(cb *CommandBuffer, src *Buffer, srcOff uint64, dst *Buffer, dstOff uint64, size uint64) {
 	C.sinf_vk_cmd_copy_buffer(ctx.c, cb.Handle, C.VkBuffer(src.Handle), C.VkDeviceSize(srcOff),
 		C.VkBuffer(dst.Handle), C.VkDeviceSize(dstOff), C.VkDeviceSize(size))

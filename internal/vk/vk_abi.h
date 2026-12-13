@@ -53,6 +53,7 @@ typedef uint64_t VkDescriptorSetLayout;
 typedef uint64_t VkCommandPool;
 typedef uint64_t VkFence;
 typedef uint64_t VkSemaphore;
+typedef uint64_t VkEvent;
 typedef uint64_t VkQueryPool;
 typedef uint64_t VkImage;
 
@@ -74,6 +75,7 @@ typedef uint32_t VkStructureType;
 #define VK_STRUCTURE_TYPE_BIND_SPARSE_INFO 7
 #define VK_STRUCTURE_TYPE_FENCE_CREATE_INFO 8
 #define VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO 9
+#define VK_STRUCTURE_TYPE_EVENT_CREATE_INFO 10
 #define VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO 11
 #define VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO 12
 #define VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO 16
@@ -843,6 +845,12 @@ typedef struct VkSemaphoreCreateInfo {
     const void*     pNext;
     VkFlags         flags;
 } VkSemaphoreCreateInfo;
+
+typedef struct VkEventCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+} VkEventCreateInfo;
 
 typedef struct VkSemaphoreTypeCreateInfo {
     VkStructureType sType;

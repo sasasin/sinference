@@ -90,6 +90,7 @@ typedef struct sinf_vk_ctx {
     void     (*CmdDispatchIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize);
     void     (*CmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*);
     void     (*CmdPipelineBarrier2)(VkCommandBuffer, const VkDependencyInfo*);
+    void     (*CmdWaitEvents2)(VkCommandBuffer, uint32_t, const VkEvent*, const VkDependencyInfo*);
     void     (*CmdResetQueryPool)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
     void     (*CmdWriteTimestamp2)(VkCommandBuffer, VkFlags64, VkQueryPool, uint32_t);
 
@@ -100,6 +101,10 @@ typedef struct sinf_vk_ctx {
 
     VkResult (*CreateSemaphore)(VkDevice, const VkSemaphoreCreateInfo*, const void*, VkSemaphore*);
     void     (*DestroySemaphore)(VkDevice, VkSemaphore, const void*);
+    VkResult (*CreateEvent)(VkDevice, const VkEventCreateInfo*, const void*, VkEvent*);
+    void     (*DestroyEvent)(VkDevice, VkEvent, const void*);
+    VkResult (*SetEvent)(VkDevice, VkEvent);
+    VkResult (*ResetEvent)(VkDevice, VkEvent);
     VkResult (*WaitSemaphores)(VkDevice, const VkSemaphoreWaitInfo*, uint64_t);
     VkResult (*SignalSemaphore)(VkDevice, const VkSemaphoreSignalInfo*);
     VkResult (*GetSemaphoreCounterValue)(VkDevice, VkSemaphore, uint64_t*);
@@ -154,6 +159,11 @@ void     sinf_vk_cmd_bind_dispatch(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkPipel
 void     sinf_vk_cmd_bind_dispatch_indirect(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkPipeline pipe, VkPipelineLayout layout, const void* push_data, uint32_t push_size, VkBuffer indirect_buf, VkDeviceSize offset);
 void     sinf_vk_cmd_barrier_compute(sinf_vk_ctx* ctx, VkCommandBuffer cb);
 void     sinf_vk_cmd_barrier_compute_indirect(sinf_vk_ctx* ctx, VkCommandBuffer cb);
+VkResult sinf_vk_create_event(sinf_vk_ctx* ctx, VkEvent* out_ev);
+void     sinf_vk_destroy_event(sinf_vk_ctx* ctx, VkEvent ev);
+VkResult sinf_vk_set_event(sinf_vk_ctx* ctx, VkEvent ev);
+VkResult sinf_vk_reset_event(sinf_vk_ctx* ctx, VkEvent ev);
+void     sinf_vk_cmd_wait_event_host(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkEvent ev);
 void     sinf_vk_cmd_copy_buffer(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize size);
 void     sinf_vk_cmd_reset_queries(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkQueryPool qp, uint32_t first, uint32_t count);
 void     sinf_vk_cmd_write_timestamp(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkFlags64 stage, VkQueryPool qp, uint32_t query);

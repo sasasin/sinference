@@ -127,11 +127,11 @@ func DecodeHCDownSiLUShader(batchT int) []uint32 {
 			return outAccs
 		})
 	} else {
-		// Low-VGPR 1-block rolled loop for T>=3 (keeps <= 96 VGPR & 16 W/SM!)
+		// Low-VGPR 1-block rolled loop for T>=3 with nontemporal weight streaming (keeps 200 KB X hot in L1$/L2$, 16 W/SM!)
 		partials = kb.ForU32AccumNDontUnroll(bStart, nb, kb.C16, initAccs, func(b uint32, accs []uint32) []uint32 {
 			d := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, b))
 			idx := kb.IAdd(kb.Shl(b, kb.C3), wInBlk)
-			qWord := kb.LoadU32(qsU32Buf, idx)
+			qWord := kb.LoadU32NT(qsU32Buf, idx)
 			q0 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C0, kb.C8))
 			q1 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C8, kb.C8))
 			q2 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C16, kb.C8))
@@ -305,21 +305,21 @@ func DecodeHCUpMixShader(batchT int, writeHostX bool) []uint32 {
 				})
 			}
 		} else {
-			// Low-VGPR rolled loop for T>=3 (keeps 16 W/SM occupancy!)
-			initAccs := make([]uint32, batchT)
-			for t := 0; t < batchT; t++ {
-				initAccs[t] = kb.CF0
-			}
-			partials := kb.ForU32AccumNDontUnroll(bLane, nb, kb.C4, initAccs, func(b uint32, accs []uint32) []uint32 {
-				sc := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, b))
-				idx := kb.IAdd(kb.Shl(b, kb.C3), wInBlk)
-				qWord := kb.LoadU32(qsU32Buf, idx)
-				q0 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C0, kb.C8))
-				q1 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C8, kb.C8))
-				q2 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C16, kb.C8))
-				q3 := kb.S32ToF32(kb.BitFieldSExtract(qWord, c24, kb.C8))
+			// Phase 22: Issue all 3 Q8_0 SoA block loads upfront (3x GDDR6 MLP, 0 inner loop overhead, low VGPR <=96!)
+			// while decoding one block at a time so register pressure stays minimal (16 W/SM!).
+			sc0 := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, bLane))
+			qw0 := kb.LoadU32NT(qsU32Buf, idx0)
+			sc1 := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, b1Lane))
+			qw1 := kb.LoadU32NT(qsU32Buf, idx1)
+			sc2 := kb.Select(kb.TF32, b2Ok, kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, b2Safe)), kb.CF0)
+			qw2 := kb.LoadU32NT(qsU32Buf, idx2)
 
-				outAccs := make([]uint32, batchT)
+			accs := make([]uint32, batchT)
+			evalBlk := func(sc, qw, idx uint32, first bool) {
+				q0 := kb.S32ToF32(kb.BitFieldSExtract(qw, kb.C0, kb.C8))
+				q1 := kb.S32ToF32(kb.BitFieldSExtract(qw, kb.C8, kb.C8))
+				q2 := kb.S32ToF32(kb.BitFieldSExtract(qw, kb.C16, kb.C8))
+				q3 := kb.S32ToF32(kb.BitFieldSExtract(qw, c24, kb.C8))
 				for t := 0; t < batchT; t++ {
 					xIdx := idx
 					if t > 0 {
@@ -330,12 +330,18 @@ func DecodeHCUpMixShader(batchT int, writeHostX bool) []uint32 {
 					bs = kb.FMA(q1, kb.Extract(kb.TF32, xv, 1), bs)
 					bs = kb.FMA(q2, kb.Extract(kb.TF32, xv, 2), bs)
 					bs = kb.FMA(q3, kb.Extract(kb.TF32, xv, 3), bs)
-					outAccs[t] = kb.FMA(sc, bs, accs[t])
+					if first {
+						accs[t] = kb.FMul(sc, bs)
+					} else {
+						accs[t] = kb.FMA(sc, bs, accs[t])
+					}
 				}
-				return outAccs
-			})
+			}
+			evalBlk(sc0, qw0, idx0, true)
+			evalBlk(sc1, qw1, idx1, false)
+			evalBlk(sc2, qw2, idx2, false)
 			for t := 0; t < batchT; t++ {
-				upVal := kb.SubgroupFAdd(partials[t])
+				upVal := kb.SubgroupFAdd(accs[t])
 				kb.If(kb.IEq(lane, kb.C0), func() {
 					xnIdx := kb.IAdd(kb.M.ConstantU32(kb.TU32, uint32(t)*10240), row)
 					xnVal := kb.LoadF32NP(xnBuf, xnIdx)
@@ -367,14 +373,14 @@ func DecodeHCUpMixShader(batchT int, writeHostX bool) []uint32 {
 }
 
 // DecodeRouterShDotShader computes Router (512 x 2560 F32) + SharedGateDot (1 x 2560 F32) at peak GDDR6 bandwidth!
-// Phase 21 upgrade: Grid = (512, 1, 1) -> EXACTLY 8 WGs/CU on R9700, local_size_x = 64 (2 Wave32s/WG = 16 waves/CU!),
-// ZERO LDS K-tiling barriers (50 KB X stays 100% hot in RDNA4 L1$/L2$), 2x-unrolled 128-bit LoadVec4F32 bursts!
+// Grid = (512, 1, 1) -> EXACTLY 8 WGs/CU on R9700, local_size_x = 64 (2 Wave32s/WG = 16 waves/CU!),
+// ZERO LDS K-tiling barriers (50 KB X stays 100% hot in RDNA4 L1$/L2$), 2x-unrolled 128-bit LoadVec4F32NT bursts!
 func DecodeRouterShDotShader(batchT int) []uint32 {
 	if batchT < 1 {
 		batchT = 1
 	}
-	const localX = 64
 	const D = 2560
+	const localX = 64
 	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64}
 	pcOffs := []uint32{0, 8, 16, 24, 32}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
@@ -414,9 +420,9 @@ func DecodeRouterShDotShader(batchT int) []uint32 {
 	}
 	partials := kb.ForU32AccumNDontUnroll(lid, colsV4, c128, initAccs, func(iv0 uint32, accs []uint32) []uint32 {
 		iv1 := kb.IAdd(iv0, c64)
-		// Issue 2 x 128-bit weight loads back-to-back (256B/wave = full GDDR6 burst, 0 LDS barriers!)
-		wv0 := kb.LoadVec4F32NP(wV4Buf, iv0)
-		wv1 := kb.LoadVec4F32NP(wV4Buf, iv1)
+		// Issue 2 x 128-bit nontemporal weight loads back-to-back (keeps 50 KB X hot in L0$/L1$/L2$!)
+		wv0 := kb.LoadVec4F32NT(wV4Buf, iv0)
+		wv1 := kb.LoadVec4F32NT(wV4Buf, iv1)
 		f00, f01, f02, f03 := kb.Extract(kb.TF32, wv0, 0), kb.Extract(kb.TF32, wv0, 1), kb.Extract(kb.TF32, wv0, 2), kb.Extract(kb.TF32, wv0, 3)
 		f10, f11, f12, f13 := kb.Extract(kb.TF32, wv1, 0), kb.Extract(kb.TF32, wv1, 1), kb.Extract(kb.TF32, wv1, 2), kb.Extract(kb.TF32, wv1, 3)
 
