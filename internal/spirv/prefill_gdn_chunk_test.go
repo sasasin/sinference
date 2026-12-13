@@ -79,6 +79,16 @@ func TestPrefillGDNChunkR9700(t *testing.T) {
 	defer ctx.DestroyComputePipeline(pOut)
 	logStats("GDNChunkOutNorm", pOut)
 
+	pPrepF16, _ := ctx.CreateComputePipeline(GDNChunkPrepF16Shader(), uint32(unsafe.Sizeof(GDNChunkPushConst{})), 32)
+	defer ctx.DestroyComputePipeline(pPrepF16)
+	logStats("GDNChunkPrepF16", pPrepF16)
+	pStateF16, _ := ctx.CreateComputePipeline(GDNChunkStateF16Shader(), uint32(unsafe.Sizeof(GDNChunkPushConst{})), 32)
+	defer ctx.DestroyComputePipeline(pStateF16)
+	logStats("GDNChunkStateF16", pStateF16)
+	pOutF16, _ := ctx.CreateComputePipeline(GDNChunkOutNormF16Shader(), uint32(unsafe.Sizeof(GDNChunkPushConst{})), 32)
+	defer ctx.DestroyComputePipeline(pOutF16)
+	logStats("GDNChunkOutNormF16", pOutF16)
+
 	mkHost := func(bytes int) *vk.Buffer {
 		b, err := ctx.CreateBuffer(uint64(bytes), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
 		if err != nil {
@@ -368,4 +378,31 @@ func TestPrefillGDNChunkR9700(t *testing.T) {
 	totMS := prepMS + stMS + outMS
 	t.Logf("Bench GDN 18K (T=%d, 1 layer, incl OutNorm): Ref=%.2f ms (36L=%.0f ms) -> ChunkWY3=%.2f ms (Prep=%.2f + State=%.2f + OutNorm=%.2f, 36L=%.0f ms -> %.2fx FASTER!)",
 		bT, refMS, refMS*36, totMS, prepMS, stMS, outMS, totMS*36, refMS/totMS)
+
+	pcBF16 := pcBChk
+	pcBF16.Pad0 = 3
+	runChkF16 := func() (prepMS, stMS, outMS float64) {
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdResetQueries(cb, qp, 0, 8)
+		ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+		ctx.CmdBindDispatch(cb, pPrepF16, unsafe.Pointer(&pcBF16), uint32(unsafe.Sizeof(pcBF16)), 48, bNC, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+		ctx.CmdBindDispatch(cb, pStateF16, unsafe.Pointer(&pcBF16), uint32(unsafe.Sizeof(pcBF16)), 48, 4, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 2)
+		ctx.CmdBindDispatch(cb, pOutF16, unsafe.Pointer(&pcBF16), uint32(unsafe.Sizeof(pcBF16)), 48, bNC, 1)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 3)
+		_ = ctx.EndCmd(cb)
+		_ = ctx.SubmitAndWait(0, cb)
+		ts, _ := ctx.GetTimestamps(qp, 0, 4)
+		ns := float64(ctx.Info.TimestampPeriodNS) / 1e6
+		return float64(ts[1]-ts[0]) * ns, float64(ts[2]-ts[1]) * ns, float64(ts[3]-ts[2]) * ns
+	}
+	for w := 0; w < 4; w++ {
+		runChkF16()
+	}
+	pF16, sF16, oF16 := runChkF16()
+	t.Logf("Bench GDN 18K F16 (Pad0=3, 1L): %.2f ms (Prep=%.2f + StateF16=%.2f + OutNormF16=%.2f, 36L=%.0f ms)",
+		pF16+sF16+oF16, pF16, sF16, oF16, (pF16+sF16+oF16)*36)
 }

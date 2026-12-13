@@ -466,13 +466,13 @@ func fusedHCUpMixQuant256(outXAsF16, quant256 bool) []uint32 {
 		emitWMMA()
 		kb.WorkgroupBarrier()
 
-		// Stage ALL 32 rows x 256 FP16 of XN into free smemB in ONE 100%-coalesced 128-bit burst pass!
+		// Stage ALL 32 rows x 256 FP16 of XN into free smemB via NT 128-bit burst (keeps 6.5 MB W_up + 11.8 MB Lo hot in 64 MB L2$!)
 		xnColBaseV8 := kb.IAdd(kb.IMul(c, c320), kb.IAdd(dBaseV8, xnLdColV4))
 		for rs := uint32(0); rs < 4; rs++ {
 			rLoc := kb.IAdd(xnLdRow0, kb.M.ConstantU32(kb.TU32, rs*8))
 			mGlob := kb.IAdd(tileMBase, rLoc)
 			mSafe := kb.Select(kb.TU32, kb.ULt(mGlob, T), mGlob, kb.C0)
-			xv := kb.LoadVec4U32(xnV4Buf, kb.IAdd(kb.IMul(mSafe, c1280), xnColBaseV8))
+			xv := kb.LoadVec4U32NT(xnV4Buf, kb.IAdd(kb.IMul(mSafe, c1280), xnColBaseV8))
 			sb := kb.IAdd(kb.IMul(rLoc, c130), xnLdColU32)
 			for wi := uint32(0); wi < 4; wi++ {
 				kb.StoreSharedU32(smemB, ptrSB, kb.IAdd(sb, kb.M.ConstantU32(kb.TU32, wi)), kb.Extract(kb.TU32, xv, wi))
@@ -496,7 +496,6 @@ func fusedHCUpMixQuant256(outXAsF16, quant256 bool) []uint32 {
 				kb.M.Op(OpLoad, kb.TF32, prev, accX[hn][eIdx])
 				kb.M.Op(OpStore, accX[hn][eIdx], kb.FMA(xnF, upF, prev))
 			}
-			kb.SubgroupBarrier()
 		}
 		kb.WorkgroupBarrier()
 	})
