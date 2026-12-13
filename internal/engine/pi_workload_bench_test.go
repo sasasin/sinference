@@ -58,6 +58,11 @@ func TestPiAgentWorkloadProfile(t *testing.T) {
 		t.Fatalf("warmup: %v", err)
 	}
 
+	suiteFilter := os.Getenv("SINFERENCE_PI_SUITE") // "", "1", "2", "3", "1,2", etc.
+	wantSuite := func(id string) bool {
+		return suiteFilter == "" || strings.Contains(suiteFilter, id)
+	}
+
 	// =========================================================================
 	// Suite 1: Decode Prose MTP+Suffix (p1 -> p2) — target > 125 tok/s on p2
 	// =========================================================================
@@ -104,98 +109,117 @@ func TestPiAgentWorkloadProfile(t *testing.T) {
 			tpw = float64(toks-1) / float64(w)
 		}
 		n := float64(max(prof.Steps, 1))
-		t.Logf("[Suite1 %-22s] %3d tok in %6.1f ms -> %6.2f tok/s | hit=%5.1f%% | %.2f tok/win (acc=%4.1f%% suf=%d/%d) | ms/win: GDN=%.2f QSA1=%.2f QIdx=%.2f QSA2=%.2f CPU=%.2f LM=%.2f Com=%.2f Adp=%.2f MTP=%.2f Pop=%.2f",
+		t.Logf("[Suite1 %-22s] %3d tok in %6.1f ms -> %6.2f tok/s | hit=%5.1f%% | %.2f tok/win (acc=%4.1f%% suf=%d/%d) | ms/win: GDN=%.2f QSA1=%.2f QIdx=%.2f QSA2=%.2f CPU=%.2f LM=%.2f Com=%.2f Adp=%.2f MTP=%.2f DH=%.2f Ver=%.2f",
 			label, toks, res.DecodeMS, tps, hitPct, tpw, accPct, sf, w,
 			prof.GDNPartAMS/n, prof.QSAPart1MS/n, prof.QSAIdxMS/n, prof.QSAPart2MS/n,
 			prof.CPUMissMS/n, prof.LMHeadMS/n, prof.CommitMS/n, prof.AdaptSwapMS/n,
-			prof.MTPDraftMS/n, prof.MTPPopKVMS/n)
+			prof.MTPDraftMS/n, prof.DraftHostMS/n, prof.VerifyMS/n)
 		return tps
 	}
-	runProse("Prose MTP+Suffix (p1)")
-	proseP2TPS := runProse("Prose MTP+Suffix (p2)")
 
-	// GPUProf on Prose MTP+Suffix (p2-like warm pass)
 	gp, err := NewGPUProfiler(eng.vkCtx, 65536)
 	if err != nil {
 		t.Fatalf("NewGPUProfiler: %v", err)
 	}
 	defer gp.Close()
 
-	eng.ResetSession(eng.activeSession, false)
-	eng.AttachGPUProfiler(gp)
-	gp.Reset()
-	tGP := time.Now()
-	_, err = eng.Generate(GenerateRequest{PromptTokens: proseToks, MaxTokens: 48, Sampling: greedy})
-	if err != nil {
-		t.Fatalf("GPUProf Prose: %v", err)
+	var proseP2TPS float64
+	if wantSuite("1") {
+		runProse("Prose MTP+Suffix (p1)")
+		proseP2TPS = runProse("Prose MTP+Suffix (p2)")
+
+		// GPUProf on Prose MTP+Suffix (p2-like warm pass)
+		if os.Getenv("SINFERENCE_PI_SKIP_GPUPROF") != "1" {
+			eng.ResetSession(eng.activeSession, false)
+			eng.AttachGPUProfiler(gp)
+			gp.Reset()
+			tGP := time.Now()
+			_, err = eng.Generate(GenerateRequest{PromptTokens: proseToks, MaxTokens: 48, Sampling: greedy})
+			if err != nil {
+				t.Fatalf("GPUProf Prose: %v", err)
+			}
+			gp.SetWallMS(float64(time.Since(tGP).Microseconds()) / 1000.0)
+			eng.AttachGPUProfiler(nil)
+			t.Logf("\n%s", gp.FormatSummary("Suite1: Decode Prose MTP+Suffix (48 tok)", 25))
+		}
 	}
-	gp.SetWallMS(float64(time.Since(tGP).Microseconds()) / 1000.0)
-	eng.AttachGPUProfiler(nil)
-	t.Logf("\n%s", gp.FormatSummary("Suite1: Decode Prose MTP+Suffix (48 tok)", 20))
+
+	if !wantSuite("2") && !wantSuite("3") {
+		return
+	}
 
 	// =========================================================================
 	// Suite 2: Standalone Prefill 16K / 18K / 32K (warm own_region) — target > 6,150 tok/s
 	// =========================================================================
-	baseText := "In modern Vulkan 1.4 inference engines, sparse Mixture-of-Experts routing overlaps GDDR6 resident expert matmuls with ReBAR staged off-VRAM experts and chunked GDN state-space recurrences. "
-	repToks := eng.Tokenizer.Encode(strings.Repeat(baseText, 1200), true)
-	makeToks := func(n int) []int32 {
-		out := make([]int32, 0, n)
-		for len(out) < n {
-			out = append(out, repToks...)
+	var prosePostPF float64
+	if wantSuite("2") {
+		baseText := "In modern Vulkan 1.4 inference engines, sparse Mixture-of-Experts routing overlaps GDDR6 resident expert matmuls with ReBAR staged off-VRAM experts and chunked GDN state-space recurrences. "
+		repToks := eng.Tokenizer.Encode(strings.Repeat(baseText, 1200), true)
+		makeToks := func(n int) []int32 {
+			out := make([]int32, 0, n)
+			for len(out) < n {
+				out = append(out, repToks...)
+			}
+			return out[:n]
 		}
-		return out[:n]
-	}
 
-	// Warm Prefill shader compilation & own_region sizing at 16K once
-	eng.ResetSession(eng.activeSession, false)
-	if _, err := eng.PrefillChunk(eng.activeSession, makeToks(16384), true, false); err != nil {
-		t.Fatalf("warmup prefill 16K: %v", err)
-	}
-	snapPF := eng.ElasticSnapshot()
-	wsMaxT, ringSlots := 0, 0
-	if eng.pf != nil {
-		if eng.pf.ws != nil {
-			wsMaxT = eng.pf.ws.MaxTokens()
-		}
-		if eng.pf.ring != nil {
-			ringSlots = eng.pf.ring.NumSlots()
-		}
-	}
-	t.Logf("[Suite2 Env] vramSegs=%d/%d vramFree=%dMiB ownRegion=%dMiB (wsMaxT=%d ringSlots=%d) spillSegs=%d ssd=%d",
-		snapPF.VRAMSegs, snapPF.VRAMMaxSegs, snapPF.VRAMFreeBytes>>20, snapPF.OwnRegionBytes>>20,
-		wsMaxT, ringSlots, snapPF.SpillSegs, snapPF.SSDExperts)
-
-	for _, nTok := range []int{16384, 18432, 32768} {
-		toks := makeToks(nTok)
+		// Warm Prefill shader compilation & own_region sizing at 16K once
 		eng.ResetSession(eng.activeSession, false)
-		prof := &PrefillProfile{}
-		eng.ProfilePrefill = prof
-		t0 := time.Now()
-		_, err := eng.PrefillChunk(eng.activeSession, toks, true, false)
-		dt := time.Since(t0)
-		eng.ProfilePrefill = nil
-		if err != nil {
-			t.Fatalf("Prefill(%d): %v", nTok, err)
+		if _, err := eng.PrefillChunk(eng.activeSession, makeToks(16384), true, false); err != nil {
+			t.Fatalf("warmup prefill 16K: %v", err)
 		}
-		t.Logf("[Suite2 Prefill %5d tok] %7.1f ms -> %7.1f tok/s (chunks=%d | Emb=%.1f PLE=%.1f GDN=%.1f QSA=%.1f QIdx=%.1f Rtr=%.1f MoE=%.1f LM=%.1f ms)",
-			nTok, float64(dt.Microseconds())/1000.0, float64(nTok)/dt.Seconds(), prof.Chunks,
-			prof.EmbMS, prof.PLEMS, prof.GDNMS, prof.QSAMS, prof.QSAIdxMS, prof.RouterMS, prof.MoEMS, prof.LMHeadMS)
+		snapPF := eng.ElasticSnapshot()
+		wsMaxT, ringSlots := 0, 0
+		if eng.pf != nil {
+			if eng.pf.ws != nil {
+				wsMaxT = eng.pf.ws.MaxTokens()
+			}
+			if eng.pf.ring != nil {
+				ringSlots = eng.pf.ring.NumSlots()
+			}
+		}
+		t.Logf("[Suite2 Env] vramSegs=%d/%d vramFree=%dMiB ownRegion=%dMiB (wsMaxT=%d ringSlots=%d) spillSegs=%d ssd=%d",
+			snapPF.VRAMSegs, snapPF.VRAMMaxSegs, snapPF.VRAMFreeBytes>>20, snapPF.OwnRegionBytes>>20,
+			wsMaxT, ringSlots, snapPF.SpillSegs, snapPF.SSDExperts)
+
+		for _, nTok := range []int{16384, 18432, 32768} {
+			toks := makeToks(nTok)
+			eng.ResetSession(eng.activeSession, false)
+			prof := &PrefillProfile{}
+			eng.ProfilePrefill = prof
+			t0 := time.Now()
+			_, err := eng.PrefillChunk(eng.activeSession, toks, true, false)
+			dt := time.Since(t0)
+			eng.ProfilePrefill = nil
+			if err != nil {
+				t.Fatalf("Prefill(%d): %v", nTok, err)
+			}
+			t.Logf("[Suite2 Prefill %5d tok] %7.1f ms -> %7.1f tok/s (chunks=%d | Emb=%.1f PLE=%.1f GDN=%.1f QSA=%.1f QIdx=%.1f Rtr=%.1f MoE=%.1f LM=%.1f ms)",
+				nTok, float64(dt.Microseconds())/1000.0, float64(nTok)/dt.Seconds(), prof.Chunks,
+				prof.EmbMS, prof.PLEMS, prof.GDNMS, prof.QSAMS, prof.QSAIdxMS, prof.RouterMS, prof.MoEMS, prof.LMHeadMS)
+		}
+
+		// GPUProf on 16K Prefill
+		if os.Getenv("SINFERENCE_PI_SKIP_GPUPROF") != "1" {
+			eng.ResetSession(eng.activeSession, false)
+			eng.AttachGPUProfiler(gp)
+			gp.Reset()
+			tPFGP := time.Now()
+			if _, err := eng.PrefillChunk(eng.activeSession, makeToks(16384), true, false); err != nil {
+				t.Fatalf("GPUProf Prefill 16K: %v", err)
+			}
+			gp.SetWallMS(float64(time.Since(tPFGP).Microseconds()) / 1000.0)
+			eng.AttachGPUProfiler(nil)
+			t.Logf("\n%s", gp.FormatSummary("Suite2: Prefill 16K (16384 tok, with MTP)", 22))
+		}
+
+		// Re-check Prose p2 AFTER own_region is allocated (real pi state after first big prefill!)
+		prosePostPF = runProse("Prose (post-PF ownReg)")
 	}
 
-	// GPUProf on 16K Prefill
-	eng.ResetSession(eng.activeSession, false)
-	eng.AttachGPUProfiler(gp)
-	gp.Reset()
-	tPFGP := time.Now()
-	if _, err := eng.PrefillChunk(eng.activeSession, makeToks(16384), true, false); err != nil {
-		t.Fatalf("GPUProf Prefill 16K: %v", err)
+	if !wantSuite("3") {
+		return
 	}
-	gp.SetWallMS(float64(time.Since(tPFGP).Microseconds()) / 1000.0)
-	eng.AttachGPUProfiler(nil)
-	t.Logf("\n%s", gp.FormatSummary("Suite2: Prefill 16K (16384 tok, with MTP)", 22))
-
-	// Re-check Prose p2 AFTER own_region is allocated (real pi state after first big prefill!)
-	prosePostPF := runProse("Prose (post-PF ownReg)")
 
 	// =========================================================================
 	// Suite 3: Realistic Multi-Turn pi Agent Session (0 -> ~190K context!)
