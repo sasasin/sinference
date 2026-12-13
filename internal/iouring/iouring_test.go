@@ -6,10 +6,11 @@ import (
 	"testing"
 
 	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/testutil"
 )
 
 func TestPLEReaderDirectIO(t *testing.T) {
-	const shard3Path = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf"
+	shard3Path := testutil.Shard3()
 	if _, err := os.Stat(shard3Path); err != nil {
 		t.Skipf("shard3 not present: %v", err)
 	}

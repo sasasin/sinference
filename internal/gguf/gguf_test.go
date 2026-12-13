@@ -4,15 +4,17 @@ import (
 	"os"
 	"sort"
 	"testing"
+
+	"github.com/sasasin/sinference/internal/testutil"
 )
 
-const (
-	shard1Path = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"
-	shard2Path = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf"
-	shard3Path = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf"
-	mtpPath    = "/home/sasasin/.local/share/strata/Strata-data/mtp/mtp-q2_0.gguf"
-	mmprojPath = "/home/sasasin/.local/share/strata/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
-	espPath    = "/home/sasasin/.local/share/strata/Strata-data/control/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
+var (
+	shard1Path = testutil.Shard1()
+	shard2Path = testutil.Shard2()
+	shard3Path = testutil.Shard3()
+	mtpPath    = testutil.MTP()
+	mmprojPath = testutil.MMProj()
+	espPath    = testutil.ESP()
 )
 
 func TestInspectLocalModelFiles(t *testing.T) {
@@ -76,14 +78,16 @@ func TestInspectLocalModelFiles(t *testing.T) {
 		t.Logf("  tensor %-42s dims=%v type=%s bytes=%d fileOff=%d", ti.Name, ti.Dims, ti.Type, ti.SizeBytes, ti.FileOffset)
 	}
 
-	esp, err := Open(espPath, OpenOptions{SkipLargeArrays: true})
-	if err != nil {
-		t.Fatalf("open esp: %v", err)
-	}
-	defer esp.Close()
-	t.Logf("=== ESP (%d tensors) ===", len(esp.Tensors))
-	for k, v := range esp.Metadata {
-		t.Logf("  %s = %v", k, v)
+	if _, err := os.Stat(espPath); err == nil {
+		esp, err := Open(espPath, OpenOptions{SkipLargeArrays: true})
+		if err != nil {
+			t.Fatalf("open esp: %v", err)
+		}
+		defer esp.Close()
+		t.Logf("=== ESP (%d tensors) ===", len(esp.Tensors))
+		for k, v := range esp.Metadata {
+			t.Logf("  %s = %v", k, v)
+		}
 	}
 
 	if _, err := os.Stat(mtpPath); err == nil {

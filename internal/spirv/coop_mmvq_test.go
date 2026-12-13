@@ -9,11 +9,12 @@ import (
 
 	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/quant"
+	"github.com/sasasin/sinference/internal/testutil"
 	"github.com/sasasin/sinference/internal/vk"
 )
 
 func TestCoopMatrixMMVQR9700(t *testing.T) {
-	const shard2Path = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf"
+	shard2Path := testutil.Shard2()
 	if _, err := os.Stat(shard2Path); err != nil {
 		t.Skipf("model shard2 not present: %v", err)
 	}
@@ -445,7 +446,7 @@ func TestCoopMatrixMMVQR9700(t *testing.T) {
 }
 
 func TestCoopMatrixColdGDDR6R9700(t *testing.T) {
-	const shard2Path = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf"
+	shard2Path := testutil.Shard2()
 	if _, err := os.Stat(shard2Path); err != nil {
 		t.Skipf("model shard2 not present: %v", err)
 	}

@@ -5,9 +5,10 @@ import (
 	"testing"
 
 	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/testutil"
 )
 
-const shard1Path = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"
+var shard1Path = testutil.Shard1()
 
 func TestTokenizerRoundTrip(t *testing.T) {
 	if _, err := os.Stat(shard1Path); err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/lifecycle"
+	"github.com/sasasin/sinference/internal/testutil"
 )
 
 func TestParserThinkAndToolCall(t *testing.T) {
@@ -32,12 +33,10 @@ func TestParserThinkAndToolCall(t *testing.T) {
 }
 
 func TestHTTPServerMultiProtocolE2E(t *testing.T) {
-	const (
-		s1   = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"
-		s2   = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf"
-		s3   = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf"
-		prof = "/home/sasasin/.local/share/strata/components/control/0.1.77.5/data/expert-profile.bin"
-	)
+	s1 := testutil.Shard1()
+	s2 := testutil.Shard2()
+	s3 := testutil.Shard3()
+	prof := testutil.Profile()
 	if _, err := os.Stat(s1); err != nil {
 		t.Skipf("model not present: %v", err)
 	}

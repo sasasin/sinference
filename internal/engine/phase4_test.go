@@ -6,19 +6,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sasasin/sinference/internal/testutil"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
 var (
-	testMTP        = "/home/sasasin/.local/share/strata/Strata-data/mtp/mtp-q2_0.gguf"
-	testDraftVocab = "/home/sasasin/.local/share/strata/Strata-data/mtp/draft_vocab_ja_en_code.bin"
+	testMTP        = testutil.MTP()
+	testDraftVocab = testutil.DraftVocab()
 )
-
-func init() {
-	if p := os.Getenv("SINFERENCE_TEST_MTP"); p != "" {
-		testMTP = p
-	}
-}
 
 // TestPhase4MTPAcceptanceAndGateA verifies:
 // 1. MTP drafter (mtp-q2_0.gguf + 58,625-vocab narrowed head) loads and achieves high acceptance rate.

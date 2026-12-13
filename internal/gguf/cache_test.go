@@ -4,10 +4,12 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/sasasin/sinference/internal/testutil"
 )
 
 func TestGGUFMetadataCacheHitAndSpeed(t *testing.T) {
-	const shard1 = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"
+	shard1 := testutil.Shard1()
 	if _, err := os.Stat(shard1); err != nil {
 		t.Skipf("shard1 not present: %v", err)
 	}

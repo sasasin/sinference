@@ -8,6 +8,7 @@ import (
 
 	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/quant"
+	"github.com/sasasin/sinference/internal/testutil"
 	"github.com/sasasin/sinference/internal/vk"
 )
 
@@ -542,7 +543,7 @@ func TestPrefillCoopGemmR9700(t *testing.T) {
 	})
 
 	t.Run("DequantQ6K_And_DequantExpertFP8_RealModelAccuracy", func(t *testing.T) {
-		const shard2Path = "/home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf"
+		shard2Path := testutil.Shard2()
 		f, err := gguf.Open(shard2Path, gguf.OpenOptions{SkipLargeArrays: true, Mmap: true})
 		if err != nil {
 			t.Skipf("model shard2 not available: %v", err)
