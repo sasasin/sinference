@@ -184,6 +184,16 @@ func (kb *KernelBuilder) LoadU64NP(bufU64, idx uint32) uint32 {
 	return v
 }
 
+// LoadU64MakeVis loads a uint64 with Aligned(8) | MakePointerVisible(scope) | NonPrivatePointer
+// so CPU-written HOST_CACHED tables (e.g. ExpertTable) never read stale L0/L1/L2 cache lines.
+func (kb *KernelBuilder) LoadU64MakeVis(bufU64, idx, scopeID uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrU64, p, bufU64, kb.C0, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU64, v, p, MemAccessAligned|MemAccessMakePointerVisible|MemAccessNonPrivatePointer, 8, scopeID)
+	return v
+}
+
 // GlobalBarrierState holds SPIR-V IDs needed for lock-free sense-reversing GPU global barriers
 // across a resident cooperative grid of NumWGs workgroups.
 //

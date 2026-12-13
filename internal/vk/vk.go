@@ -705,6 +705,13 @@ func (ctx *Context) CmdBarrierComputeIndirect(cb *CommandBuffer) {
 	}
 }
 
+func (ctx *Context) CmdBarrierHostToCompute(cb *CommandBuffer) {
+	C.sinf_vk_cmd_barrier_host_to_compute(ctx.c, cb.Handle)
+	if ctx.Hook != nil {
+		ctx.Hook.OnBarrier(cb)
+	}
+}
+
 type Event struct {
 	Handle uint64
 }

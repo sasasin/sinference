@@ -266,15 +266,19 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		if ps.pQSAScorerS8, err = mk(spirv.QSABlockScorerS8CoopV3Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerS8CoopV3"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQSATopK, err = mk(spirv.QSATopKSelectV2Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSATopKV2"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQSAAttn, err = mk(spirv.QSAPrefillAttnV5Shader(), uint32(unsafe.Sizeof(spirv.QSAAttentionBatchPushConst{})), "QSAAttnV5"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		e.elasticMu.Lock()
 		e.pf = ps
+		e.elasticMu.Unlock()
 	}
 
 	// If resizing an existing smaller workspace, free it first and track its bytes (AMDGPU budget updates can lag one frame).
 	var freedWSBytes uint64
 	if ps.ws != nil {
+		e.elasticMu.Lock()
 		freedWSBytes = ps.ws.TotalVRAMBytes
 		ps.ws.Close()
 		ps.ws = nil
+		e.elasticMu.Unlock()
 	}
 
 	// Size Workspace + ReBARExpertRing safely from live Vulkan memory budget!
@@ -331,7 +335,9 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		if err != nil {
 			return nil, fmt.Errorf("alloc prefill ReBAR ring: %w", err)
 		}
+		e.elasticMu.Lock()
 		ps.ring = ring
+		e.elasticMu.Unlock()
 		ringBytes := uint64(ring.NumSlots()) * ring.SlotBytes()
 		if availVRAM > ringBytes {
 			availVRAM -= ringBytes
@@ -368,7 +374,9 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 			return nil, fmt.Errorf("alloc prefill workspace: %w", err)
 		}
 	}
+	e.elasticMu.Lock()
 	ps.ws = ws
+	e.elasticMu.Unlock()
 	return ps, nil
 }
 

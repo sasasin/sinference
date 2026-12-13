@@ -5,6 +5,7 @@ import (
 	"sort"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/spirv"
@@ -193,7 +194,7 @@ func TestGPURouterPlanAndDoorbell(t *testing.T) {
 	defer ctx.DestroyBuffer(redBuf)
 	rangeBuf, rangePtr := allocHost(16 * 16)
 	defer ctx.DestroyBuffer(rangeBuf)
-	hdrBuf, hdrPtr := allocHost(16)
+	hdrBuf, hdrPtr := allocHost(64)
 	defer ctx.DestroyBuffer(hdrBuf)
 	outBuf, outPtr := allocHost(uint64(unsafe.Sizeof(spirv.MegaRouteOut{})))
 	defer ctx.DestroyBuffer(outBuf)
@@ -346,5 +347,277 @@ func TestGPURouterPlanAndDoorbell(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+}
+
+func TestGPURouterExpTableCoherency(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+	pool, err := ctx.CreateCommandPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyCommandPool(pool)
+	cb, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sem, err := ctx.CreateTimelineSemaphore(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroySemaphore(sem)
+
+	allocHost := func(sz uint64) (*vk.Buffer, unsafe.Pointer) {
+		b, err := ctx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := ctx.MapBuffer(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b, p
+	}
+	routerBuf, routerPtr := allocHost(5 * 512 * 4)
+	defer ctx.DestroyBuffer(routerBuf)
+	shDotBuf, _ := allocHost(5 * 4)
+	defer ctx.DestroyBuffer(shDotBuf)
+	expTabBuf, expTabPtr := allocHost(512 * uint64(unsafe.Sizeof(spirv.ExpertTableEntry{})))
+	defer ctx.DestroyBuffer(expTabBuf)
+	planBuf, _ := allocHost(160 * 64)
+	defer ctx.DestroyBuffer(planBuf)
+	redBuf, _ := allocHost(160 * 8)
+	defer ctx.DestroyBuffer(redBuf)
+	rangeBuf, _ := allocHost(16 * 16)
+	defer ctx.DestroyBuffer(rangeBuf)
+	hdrBuf, _ := allocHost(64)
+	defer ctx.DestroyBuffer(hdrBuf)
+	outBuf, outPtr := allocHost(uint64(unsafe.Sizeof(spirv.MegaRouteOut{})))
+	defer ctx.DestroyBuffer(outBuf)
+
+	hRouter := unsafe.Slice((*float32)(routerPtr), 5*512)
+	hExpTab := unsafe.Slice((*spirv.ExpertTableEntry)(expTabPtr), 512)
+	hOut := (*spirv.MegaRouteOut)(outPtr)
+	hOut.ReadySeq = 0
+
+	for tok := 0; tok < 5; tok++ {
+		for e := 0; e < 512; e++ {
+			hRouter[tok*512+e] = float32(e) * 0.001
+		}
+		hRouter[tok*512+214] = 10.0
+	}
+	for e := 0; e < 512; e++ {
+		hExpTab[e] = spirv.ExpertTableEntry{BDAGate: uint64(0x10000 + e*0x100), BDAUp: 1, BDADown: 2}
+	}
+
+	pcSz := uint32(unsafe.Sizeof(spirv.GPURouterPushConst{}))
+	pipe, err := ctx.CreateComputePipeline(spirv.GPURouterPlanShader(5), pcSz, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyComputePipeline(pipe)
+
+	pc := spirv.GPURouterPushConst{
+		RouterAddr:    routerBuf.BDA,
+		ShGateDotAddr: shDotBuf.BDA,
+		ExpTableAddr:  expTabBuf.BDA,
+		HitPlanAddr:   planBuf.BDA,
+		HitReduceAddr: redBuf.BDA,
+		HitRangeAddr:  rangeBuf.BDA,
+		MoEHeaderAddr: hdrBuf.BDA,
+		RouteOutAddr:  outBuf.BDA,
+		BatchT:        5,
+	}
+	if err := ctx.BeginCmd(cb, 0); err != nil {
+		t.Fatal(err)
+	}
+	ctx.CmdBarrierHostToCompute(cb)
+	ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), pcSz, 1, 1, 1)
+	if err := ctx.EndCmd(cb); err != nil {
+		t.Fatal(err)
+	}
+
+	var seq uint32
+	var tlSeq uint64
+	staleHits := 0
+	staleMisses := 0
+	for iter := 0; iter < 500; iter++ {
+		wantMiss := iter%2 == 0
+		if wantMiss {
+			hExpTab[214] = spirv.ExpertTableEntry{}
+		} else {
+			hExpTab[214] = spirv.ExpertTableEntry{BDAGate: 0xffff8007ebfb8800, BDAUp: 0xffff8007ebfb8900, BDADown: 0xffff8007ebfb8a00}
+		}
+		seq++
+		tlSeq++
+		if err := ctx.SubmitTimeline(0, cb, nil, 0, 0, sem, tlSeq, vk.StageAllCommands); err != nil {
+			t.Fatal(err)
+		}
+		for atomic.LoadUint32(&hOut.ReadySeq) < seq {
+		}
+		mc := int(hOut.MissCount)
+		_ = ctx.WaitTimeline(sem, tlSeq, math.MaxUint64)
+		if wantMiss && mc != 5 {
+			staleHits++
+		}
+		if !wantMiss && mc != 0 {
+			staleMisses++
+		}
+	}
+	t.Logf("TestGPURouterExpTableCoherency: 500 iters -> staleHits=%d staleMisses=%d", staleHits, staleMisses)
+	if staleHits > 0 || staleMisses > 0 {
+		t.Fatalf("STALE expTab reads detected! staleHits=%d staleMisses=%d", staleHits, staleMisses)
+	}
+}
+
+func TestGPURouterDoorbellCoherencyStress(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+	pool, err := ctx.CreateCommandPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyCommandPool(pool)
+	cb, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sem, err := ctx.CreateTimelineSemaphore(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroySemaphore(sem)
+
+	allocHost := func(sz uint64) (*vk.Buffer, unsafe.Pointer) {
+		b, err := ctx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := ctx.MapBuffer(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b, p
+	}
+	routerBuf, routerPtr := allocHost(5 * 512 * 4)
+	defer ctx.DestroyBuffer(routerBuf)
+	shDotBuf, _ := allocHost(5 * 4)
+	defer ctx.DestroyBuffer(shDotBuf)
+	expTabBuf, expTabPtr := allocHost(512 * uint64(unsafe.Sizeof(spirv.ExpertTableEntry{})))
+	defer ctx.DestroyBuffer(expTabBuf)
+	planBuf, _ := allocHost(160 * 64)
+	defer ctx.DestroyBuffer(planBuf)
+	redBuf, _ := allocHost(160 * 8)
+	defer ctx.DestroyBuffer(redBuf)
+	rangeBuf, _ := allocHost(16 * 16)
+	defer ctx.DestroyBuffer(rangeBuf)
+	hdrBuf, _ := allocHost(64)
+	defer ctx.DestroyBuffer(hdrBuf)
+	outBuf, outPtr := allocHost(uint64(unsafe.Sizeof(spirv.MegaRouteOut{})))
+	defer ctx.DestroyBuffer(outBuf)
+
+	hRouter := unsafe.Slice((*float32)(routerPtr), 5*512)
+	hExpTab := unsafe.Slice((*spirv.ExpertTableEntry)(expTabPtr), 512)
+	hOut := (*spirv.MegaRouteOut)(outPtr)
+	hOut.ReadySeq = 0
+
+	// Mark half of experts as misses (eid % 2 == 0 -> miss, so ~25 misses per T=5 window, spanning Misses[0..25] across bytes 336..751!)
+	for e := 0; e < 512; e++ {
+		if e%2 == 1 {
+			hExpTab[e] = spirv.ExpertTableEntry{BDAGate: uint64(0x10000 + e*0x100), BDAUp: 1, BDADown: 2}
+		}
+	}
+
+	pcSz := uint32(unsafe.Sizeof(spirv.GPURouterPushConst{}))
+	pipe, err := ctx.CreateComputePipeline(spirv.GPURouterPlanShader(5), pcSz, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyComputePipeline(pipe)
+
+	pc := spirv.GPURouterPushConst{
+		RouterAddr:    routerBuf.BDA,
+		ShGateDotAddr: shDotBuf.BDA,
+		ExpTableAddr:  expTabBuf.BDA,
+		HitPlanAddr:   planBuf.BDA,
+		HitReduceAddr: redBuf.BDA,
+		HitRangeAddr:  rangeBuf.BDA,
+		MoEHeaderAddr: hdrBuf.BDA,
+		RouteOutAddr:  outBuf.BDA,
+		BatchT:        5,
+	}
+	if err := ctx.BeginCmd(cb, 0); err != nil {
+		t.Fatal(err)
+	}
+	ctx.CmdBarrierHostToCompute(cb)
+	ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), pcSz, 1, 1, 1)
+	if err := ctx.EndCmd(cb); err != nil {
+		t.Fatal(err)
+	}
+
+	var seq uint32
+	var tlSeq uint64
+	staleCount := 0
+	for iter := 0; iter < 2000; iter++ {
+		// Alternate completely disjoint sets of 6 missing experts per token (30 misses total -> bytes 336..815!)
+		baseMiss := (iter % 2) * 100
+		for tok := 0; tok < 5; tok++ {
+			for e := 0; e < 512; e++ {
+				hRouter[tok*512+e] = -10.0
+			}
+			for k := 0; k < 6; k++ {
+				eid := baseMiss + tok*12 + k*2 // even -> miss!
+				hRouter[tok*512+eid] = 10.0 - float32(k)*0.1
+			}
+			for k := 0; k < 4; k++ {
+				eid := baseMiss + tok*12 + k*2 + 1 // odd -> hit!
+				hRouter[tok*512+eid] = 5.0 - float32(k)*0.1
+			}
+		}
+		seq++
+		tlSeq++
+		if err := ctx.SubmitTimeline(0, cb, nil, 0, 0, sem, tlSeq, vk.StageAllCommands); err != nil {
+			t.Fatal(err)
+		}
+		// Spin on Doorbell BEFORE WaitTimeline (exact production path!)
+		for atomic.LoadUint32(&hOut.ReadySeq) < seq {
+		}
+		mc := int(hOut.MissCount)
+		if mc != 30 {
+			staleCount++
+			if staleCount <= 5 {
+				t.Errorf("iter %d: MissCount=%d want 30", iter, mc)
+			}
+		} else {
+			for mi := 0; mi < mc; mi++ {
+				for atomic.LoadUint32(&hOut.Misses[mi].Pad) < seq {
+				}
+				m := hOut.Misses[mi]
+				wantTok := uint32(mi / 6)
+				wantEID := uint32(baseMiss) + wantTok*12 + uint32(mi%6)*2
+				if m.ExpertID != wantEID || m.TokenIdx != wantTok {
+					staleCount++
+					if staleCount <= 10 {
+						time.Sleep(1 * time.Millisecond)
+						mAfter := hOut.Misses[mi]
+						t.Errorf("iter %d miss[%d] (byte %d): got (e=%d,t=%d) after1ms=(e=%d,t=%d) want (e=%d,t=%d) | ChosenEID[0]=%d ChosenEID[40]=%d",
+							iter, mi, 336+mi*16, m.ExpertID, m.TokenIdx, mAfter.ExpertID, mAfter.TokenIdx, wantEID, wantTok, hOut.ChosenEID[0], hOut.ChosenEID[40])
+					}
+					break
+				}
+			}
+		}
+		_ = ctx.WaitTimeline(sem, tlSeq, math.MaxUint64)
+	}
+	t.Logf("TestGPURouterDoorbellCoherencyStress: 2000 iters -> staleCount=%d", staleCount)
+	if staleCount > 0 {
+		t.Fatalf("DOORBELL PCIe RACE REPRODUCED: staleCount=%d / 2000!", staleCount)
 	}
 }

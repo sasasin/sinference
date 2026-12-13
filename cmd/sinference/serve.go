@@ -71,6 +71,10 @@ func runServe(args []string, errOut io.Writer) int {
 		}
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "flag error: unexpected positional arguments %v (for boolean flags, use -flag or -flag=true)\n", fs.Args())
+		return 2
+	}
 
 	explicitFlags := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) {

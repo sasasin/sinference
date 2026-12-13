@@ -730,6 +730,21 @@ void sinf_vk_cmd_barrier_compute_indirect(sinf_vk_ctx* ctx, VkCommandBuffer cb) 
     ctx->CmdPipelineBarrier2(cb, &di);
 }
 
+void sinf_vk_cmd_barrier_host_to_compute(sinf_vk_ctx* ctx, VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {0};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+
+    VkDependencyInfo di = {0};
+    di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    ctx->CmdPipelineBarrier2(cb, &di);
+}
+
 VkResult sinf_vk_create_event(sinf_vk_ctx* ctx, VkEvent* out_ev) {
     VkEventCreateInfo eci = {0};
     eci.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;

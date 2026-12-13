@@ -339,7 +339,7 @@ func (e *Engine) ownRegionBytesLocked() uint64 {
 	return sum
 }
 
-func (e *Engine) refreshTierMetricsLocked() (vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs int) {
+func (e *Engine) countTierMetricsLocked() (vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs int) {
 	e.locMu.RLock()
 	for i := range e.expertLocs {
 		switch e.expertLocs[i].Tier {
@@ -353,12 +353,17 @@ func (e *Engine) refreshTierMetricsLocked() (vramCnt, ramCnt, spillCnt, ssdCnt, 
 			ssdCnt++
 		}
 	}
-	e.locMu.RUnlock()
 	for _, s := range e.ramSegs {
 		if s != nil && s.Mem != nil {
 			ramLoadedSegs++
 		}
 	}
+	e.locMu.RUnlock()
+	return vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs
+}
+
+func (e *Engine) refreshTierMetricsLocked() (vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs int) {
+	vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs = e.countTierMetricsLocked()
 	e.Metrics.VRAMExpertCount = vramCnt
 	e.Metrics.RAMExpertCount = ramCnt + spillCnt
 	e.Metrics.VRAMExpertSegs = len(e.vramSegs)
@@ -366,10 +371,10 @@ func (e *Engine) refreshTierMetricsLocked() (vramCnt, ramCnt, spillCnt, ssdCnt, 
 	return vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs
 }
 
-// ElasticSnapshot captures live VRAM/SysRAM/Spill/own_region telemetry safely without modifying state.
+// ElasticSnapshot captures live VRAM/SysRAM/Spill/own_region telemetry safely without blocking active Generate calls.
 func (e *Engine) ElasticSnapshot() ElasticStats {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.elasticMu.RLock()
+	defer e.elasticMu.RUnlock()
 	return e.elasticSnapshotLocked()
 }
 
@@ -377,7 +382,7 @@ func (e *Engine) elasticSnapshotLocked() ElasticStats {
 	vTot, vFree := e.QueryVRAMFreeBytes()
 	ramAvail := ReadMemAvailableBytes()
 
-	vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs := e.refreshTierMetricsLocked()
+	vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs := e.countTierMetricsLocked()
 
 	vramMapped := uint64(len(e.vramSegs)) * SegmentBytes
 	vramFloorSeg := ceilSegmentBytes(e.vramFloorBytes)
@@ -433,6 +438,8 @@ func (e *Engine) elasticSnapshotLocked() ElasticStats {
 func (e *Engine) SetVRAMFloorMiB(floorMiB uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.elasticMu.Lock()
+	defer e.elasticMu.Unlock()
 	fb := floorMiB * (1 << 20)
 	if maxB := uint64(e.vramMaxSegs) * SegmentBytes; fb > maxB {
 		fb = maxB
@@ -445,6 +452,8 @@ func (e *Engine) SetVRAMFloorMiB(floorMiB uint64) {
 func (e *Engine) ShedPrefillWorkspace() uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.elasticMu.Lock()
+	defer e.elasticMu.Unlock()
 	return e.shedPrefillWorkspaceLocked()
 }
 
@@ -474,6 +483,8 @@ func (e *Engine) ShrinkVRAMSegments(count int, sysRAMKeepMiB uint64) (shrunkSegs
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.elasticMu.Lock()
+	defer e.elasticMu.Unlock()
 	e.prepareElasticOpLocked()
 
 	floorSegs := int(ceilSegmentBytes(e.vramFloorBytes) / SegmentBytes)
@@ -640,6 +651,8 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 func (e *Engine) GrowVRAMOneSegment() (restored int, compactedSegs int, reclaimedBytes uint64, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.elasticMu.Lock()
+	defer e.elasticMu.Unlock()
 	e.prepareElasticOpLocked()
 
 	if len(e.vramSegs) >= e.vramMaxSegs {
@@ -894,6 +907,8 @@ func (e *Engine) freeEmptySpillLocked() uint64 {
 func (e *Engine) CompactSpillSegments() (compactedSegs int, reclaimedBytes uint64, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.elasticMu.Lock()
+	defer e.elasticMu.Unlock()
 	e.prepareElasticOpLocked()
 	freedEmpty := e.freeEmptySpillLocked()
 	c, rec, err := e.compactSpillLocked()
@@ -1048,6 +1063,8 @@ func (e *Engine) ShrinkRAMSegments(count int) (shrunk int, freedBytes uint64) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.elasticMu.Lock()
+	defer e.elasticMu.Unlock()
 	e.prepareElasticOpLocked()
 	e.stopPhase2RAMLocked()
 
@@ -1091,8 +1108,8 @@ func (e *Engine) shrinkColdestRegularRAMLocked() (uint64, bool) {
 				loc.PtrGate, loc.PtrUp, loc.PtrDown = pG, pU, pD
 			}
 		}
-		e.locMu.Unlock()
 		seg.Free()
+		e.locMu.Unlock()
 		return SegmentBytes, true
 	}
 	return 0, false
@@ -1139,6 +1156,8 @@ func (e *Engine) shrinkColdestSpillLocked() (uint64, bool) {
 func (e *Engine) GrowRAMOneSegment() (loadedExperts int, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.elasticMu.Lock()
+	defer e.elasticMu.Unlock()
 	if !e.Metrics.Phase2RAMReady.Load() {
 		return 0, nil
 	}
@@ -1214,8 +1233,8 @@ func (e *Engine) GrowRAMOneSegment() (loadedExperts int, err error) {
 		return 0, v.(error)
 	}
 
-	segMeta.Mem = newSeg.Mem
 	e.locMu.Lock()
+	segMeta.Mem = newSeg.Mem
 	for _, ent := range plan {
 		loc := &e.expertLocs[ent.flat]
 		if loc.Tier == TierSSD {

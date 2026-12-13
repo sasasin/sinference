@@ -368,6 +368,7 @@ type Engine struct {
 	spillReclaimedBytes int64
 
 	// Phase 2 background RAM expansion coordination (cleanly cancelled on Close)
+	elasticMu    sync.RWMutex // guards vramSegs, ramSegs, spillSegs, pf.ws/ring, vramFloorBytes, ownRegionShed (lock order: mu -> elasticMu -> locMu)
 	locMu        sync.RWMutex
 	phase2Cancel atomic.Bool
 	phase2WG     sync.WaitGroup
@@ -832,6 +833,7 @@ func (e *Engine) Close() {
 		e.DestroySession(e.activeSession)
 		e.activeSession = nil
 	}
+	e.elasticMu.Lock()
 	for _, s := range e.ramSegs {
 		s.Free()
 	}
@@ -918,6 +920,7 @@ func (e *Engine) Close() {
 		e.vkCtx.Close()
 		e.vkCtx = nil
 	}
+	e.elasticMu.Unlock()
 	if e.cpuPool != nil {
 		e.cpuPool.Close()
 		e.cpuPool = nil

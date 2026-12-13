@@ -211,7 +211,9 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 	// ReBAR write-only expert BDA table (24,576 x 32 B = 768 KB)
 	totalExps := e.Cfg.BlockCount * e.Cfg.ExpertCount
 	expBytes := uint64(totalExps) * uint64(unsafe.Sizeof(spirv.ExpertTableEntry{}))
-	if ms.expTableBuf, err = e.vkCtx.CreateBuffer(expBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0); err != nil {
+	// Allocate in HOST_CACHED PCIe-snoop-coherent WB SysRAM (not ReBAR VRAM!) so CPU updates from
+	// AdaptiveCache / ElasticOps never hit stale RDNA4 GL2 cache lines in pre-recorded GPURouterPlan CBs!
+	if ms.expTableBuf, err = e.vkCtx.CreateBuffer(expBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0); err != nil {
 		e.mega = ms
 		e.closeMegakernel()
 		return fmt.Errorf("alloc expert table: %w", err)
@@ -430,6 +432,7 @@ func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error
 		if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
 			return err
 		}
+		e.vkCtx.CmdBarrierHostToCompute(cb)
 		e.vkCtx.CmdBarrierCompute(cb)
 		if cfg.PLELayer < cfg.BlockCount && e.layers[cfg.PLELayer].hasPLE {
 			pl := &e.layers[cfg.PLELayer]
@@ -807,7 +810,10 @@ func (e *Engine) recordPreRecGDNForT(sess *SessionState, bt int) error {
 			if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
 				return err
 			}
-			if l > 0 {
+			if l == 0 {
+				// Ensure CPU-written HOST_CACHED tables (expTableBuf, scLiveBasePos, scWidths) are visible to pre-recorded CBs.
+				e.vkCtx.CmdBarrierHostToCompute(cb)
+			} else {
 				// Cross-CB compute barrier for zero-syncobj Queue-0 FIFO chaining!
 				e.vkCtx.CmdBarrierCompute(cb)
 			}
@@ -1237,10 +1243,26 @@ func (e *Engine) waitDoorbellAndRunCPUMisses(l int, T int, prof *DecodeProfile) 
 	}
 	var missBuf [MaxBatchT * 10]cpuexec.MissExpert
 	misses := missBuf[:missCnt]
+	// Wait for every MegaMissEntry's 64B PCIe cache line to land in CPU-coherent SysRAM
+	// (immune to RDNA4 multi-slice GL2->PCIe reordering between ReadySeq line 0 and Misses[i]!).
+	for i := 0; i < missCnt; i++ {
+		for atomic.LoadUint32(&ro.Misses[i].Pad) < wantSeq {
+		}
+	}
 	e.locMu.RLock()
 	for i := 0; i < missCnt; i++ {
 		m := ro.Misses[i]
-		loc := &e.expertLocs[baseFlat+int(m.ExpertID)]
+		flat := baseFlat + int(m.ExpertID)
+		loc := &e.expertLocs[flat]
+		if loc.PtrGate == nil {
+			var tabG uint64
+			if e.mega != nil && flat < len(e.mega.hExpTable) {
+				tabG = e.mega.hExpTable[flat].BDAGate
+			}
+			e.locMu.RUnlock()
+			panic(fmt.Sprintf("BUG: CPU miss[%d/%d] on expert flat=%d (layer=%d eid=%d T=%d tok=%d ReadySeq=%d wantSeq=%d) with nil PtrGate: Tier=%d SegIdx=%d BDAGate=%#x hExpTable.BDAGate=%#x",
+				i, missCnt, flat, l, m.ExpertID, T, m.TokenIdx, atomic.LoadUint32(&ro.ReadySeq), wantSeq, loc.Tier, loc.SegIdx, loc.BDAGate, tabG))
+		}
 		misses[i] = cpuexec.MissExpert{
 			GatePtr:  loc.PtrGate,
 			UpPtr:    loc.PtrUp,
