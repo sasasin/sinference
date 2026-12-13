@@ -778,15 +778,15 @@ void sinf_vk_cmd_wait_event_host(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkEvent e
     ctx->CmdWaitEvents2(cb, 1, &ev, &di);
 }
 
-// Execution-only CP WAIT_REG_MEM host event wait (srcAccessMask=0, dstAccessMask=0 -> ZERO 64 MB L2$ flush!).
+// Merged CP WAIT_REG_MEM host event wait + compute->compute memory barrier (ZERO 64 MB L2$ host-write flush!).
 // Safe when each layer reads a disjoint page-aligned slot of scCPUMiss invalidated ONCE at Layer 0 start.
 void sinf_vk_cmd_wait_event_host_noflush(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkEvent ev) {
     VkMemoryBarrier2 mb = {0};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-    mb.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-    mb.srcAccessMask = 0;
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
     mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    mb.dstAccessMask = 0;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 
     VkDependencyInfo di = {0};
     di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
