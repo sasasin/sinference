@@ -751,7 +751,7 @@ func GPURouterPlanShader(batchT int) []uint32 {
 	// completions into vTotHits; reduce vTotHits across all waves before ringDoorbell so the GPU hardware
 	// strictly waits for every PCIe completion packet before incrementing ReadySeq!
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
-	c10u := kb.M.ConstantU32(kb.TU32, 10)
+	c11u := kb.M.ConstantU32(kb.TU32, 11) // Sink slot in 64B moeHdrBuf (u32[10] holds nextSeq for WaitCPUMiss!)
 	winSeqAddr := kb.LoadPC(12, kb.TU64)
 
 	ringDoorbell := func() {
@@ -800,7 +800,7 @@ func GPURouterPlanShader(batchT int) []uint32 {
 			fSub := kb.SubgroupUMin(fVal)
 			kb.SubgroupBarrier()
 			kb.If(kb.IEq(lid, kb.C0), func() {
-				kb.StoreU32(hdrU32, c10u, fSub)
+				kb.StoreU32(hdrU32, c11u, fSub)
 				ringDoorbell()
 			})
 		})
@@ -835,7 +835,7 @@ func GPURouterPlanShader(batchT int) []uint32 {
 			for w := uint32(1); w < numWaves; w++ {
 				agg = kb.BitOr(agg, kb.LoadSharedU32(smemTopID, ptrSTopID, kb.M.ConstantU32(kb.TU32, w)))
 			}
-			kb.StoreU32(hdrU32, c10u, agg)
+			kb.StoreU32(hdrU32, c11u, agg)
 		})
 		kb.WorkgroupBarrier()
 		kb.If(kb.IEq(lid, kb.C0), func() {
@@ -843,59 +843,5 @@ func GPURouterPlanShader(batchT int) []uint32 {
 		})
 	})
 
-	return kb.EndMain()
-}
-
-// WaitCPUMissPushConst is the 24-byte push constant for WaitCPUMissShader.
-type WaitCPUMissPushConst struct {
-	MoEHeaderAddr uint64 // MegaMoEHeader in VRAM (u32[3] = MissCount, u32[10] = nextSeq)
-	LayerDoneAddr uint64 // HOST_CACHED uint32 for THIS layer (written by CPU after scCPUMiss / scPLEEmb writes!)
-	AlwaysWait    uint32 // 1 for Layer 0 (also syncs async PLE io_uring + dequant), 0 for Layers 1..47 (skip if MissCount==0!)
-	Pad           uint32
-}
-
-// WaitCPUMissShader replaces 47x vkCmdWaitEvents2 (which flushes the entire 64 MB L2$ even when missCount==0!)
-// with a 1-thread GPU-side conditional spin-wait:
-//   - When MissCount == 0 && AlwaysWait == 0 (~50% of layers at 97% hit): exits immediately with ZERO PCIe read and ZERO L2$ flush!
-//   - Otherwise: polls HOST_CACHED LayerDoneAddr with Acquire|MakeVisible until >= nextSeq!
-// Runs concurrently with ReduceExpertDown so zero extra barriers are needed!
-func WaitCPUMissShader() []uint32 {
-	const localX = 1
-	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
-	pcOffs := []uint32{0, 8, 16, 20}
-	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
-	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
-	kb.BeginMain(localX)
-
-	hdrU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
-	doneAddr := kb.LoadPC(1, kb.TU64)
-	alwaysWait := kb.LoadPC(2, kb.TU32)
-	mc := kb.LoadU32(hdrU32, kb.C3)
-	kb.If(kb.LogOr(kb.INe(mc, kb.C0), kb.INe(alwaysWait, kb.C0)), func() {
-		c10 := kb.M.ConstantU32(kb.TU32, 10)
-		wantSeq := kb.LoadU32(hdrU32, c10)
-		doneBuf := kb.U64ToBuf(kb.PtrBufU32, doneAddr)
-		pDone := kb.M.NewID()
-		kb.M.Op(OpAccessChain, kb.PtrU32, pDone, doneBuf, kb.C0, kb.C0)
-		cScopeDev := kb.M.ConstantU32(kb.TU32, ScopeDevice)
-		cSemAcqVis := kb.M.ConstantU32(kb.TU32, MemSemAcquire|MemSemUniformMemory|MemSemMakeVisible)
-
-		lblHdr := kb.M.NewID()
-		lblBody := kb.M.NewID()
-		lblCont := kb.M.NewID()
-		lblExit := kb.M.NewID()
-		kb.M.Op(OpBranch, lblHdr)
-		kb.Label(lblHdr)
-		kb.M.Op(OpLoopMerge, lblExit, lblCont, LoopControlNone)
-		kb.M.Op(OpBranch, lblBody)
-		kb.Label(lblBody)
-		cur := kb.M.NewID()
-		kb.M.Op(OpAtomicLoad, kb.TU32, cur, pDone, cScopeDev, cSemAcqVis)
-		stillWait := kb.ULt(cur, wantSeq)
-		kb.M.Op(OpBranchConditional, stillWait, lblCont, lblExit)
-		kb.Label(lblCont)
-		kb.M.Op(OpBranch, lblHdr)
-		kb.Label(lblExit)
-	})
 	return kb.EndMain()
 }

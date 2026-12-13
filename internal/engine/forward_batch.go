@@ -187,7 +187,7 @@ func (e *Engine) cmdMatVecBatch(cb *vk.CommandBuffer, gt gpuTensor, xBDA, yBDA u
 func (e *Engine) recordHCReadBatch(cb *vk.CommandBuffer, T int, normBDA uint64, down, up, inj gpuTensor, withInj bool, hasPrev uint32, addCPUMiss bool, espLayer int) {
 	cfg := &e.Cfg
 	if addCPUMiss {
-		pcAdd := spirv.ElemPushConst{AAddr: e.scCPUMiss.BDA, BAddr: e.scPrevOut.BDA, Count: uint32(T * cfg.D), Scale: 1.0}
+		pcAdd := spirv.ElemPushConst{AAddr: e.cpuMissLayerBDA(espLayer), BAddr: e.scPrevOut.BDA, Count: uint32(T * cfg.D), Scale: 1.0}
 		e.vkCtx.CmdBindDispatch(cb, e.pipeVecAdd, unsafe.Pointer(&pcAdd), uint32(unsafe.Sizeof(pcAdd)), uint32((T*cfg.D+127)/128), 1, 1)
 		e.vkCtx.CmdBarrierCompute(cb)
 	}
@@ -571,13 +571,16 @@ func (e *Engine) forwardBatchCore(
 			}
 			var curSig uint64
 			if useSingleCB {
+				for l := 0; l < cfg.BlockCount; l++ {
+					_ = e.vkCtx.ResetEvent(ms.layerEv[l])
+				}
 				e.semSeq++
 				curSig = e.semSeq
 				if err := e.vkCtx.SubmitTimeline(0, ms.preRecChain47[T-1][0][mode], wSem, wVal, vk.StageCompute, e.semGPU, curSig, vk.StageAllCommands); err != nil {
 					return nil, err
 				}
-				_, wantSeq0 := e.waitDoorbellAndRunCPUMissesEx(0, T, prof, true)
-				// Join async io_uring PLE read & dequantize into e.hPLEEmb, then release GPU's Layer-0 WaitCPUMiss(alwaysWait=1)!
+				_, _ = e.waitDoorbellAndRunCPUMissesEx(0, T, prof, true)
+				// Join async io_uring PLE read & dequantize into e.hPLEEmb, then release GPU's Layer-0 VkEvent!
 				if pleDone != nil {
 					errPLE := <-pleDone
 					pleDone = nil
@@ -594,7 +597,7 @@ func (e *Engine) forwardBatchCore(
 						}
 					}
 				}
-				e.signalLayerDone(0, wantSeq0)
+				e.signalLayerDone(0)
 				if prof != nil {
 					prof.GDNPartAMS += float64(time.Since(tChain).Microseconds()) / 1000.0
 				}
@@ -1886,7 +1889,7 @@ func (e *Engine) forwardBatchCore(
 			if prof != nil || e.GPUProf != nil {
 				tCPU = time.Now()
 			}
-			e.cpuPool.RunExpertsBatch(misses, e.hX[:T*cfg.D], e.hCPUMiss[:T*cfg.D], T, cfg.D, cfg.ExpertFFNDim)
+			e.cpuPool.RunExpertsBatch(misses, e.hX[:T*cfg.D], e.cpuMissLayerSlice(l, T), T, cfg.D, cfg.ExpertFFNDim)
 			if prof != nil {
 				prof.CPUMissMS += float64(time.Since(tCPU).Microseconds()) / 1000.0
 			}
@@ -1935,7 +1938,7 @@ func (e *Engine) forwardBatchCore(
 				return nil, err
 			}
 			if pendingCPUMiss {
-				pcAdd := spirv.ElemPushConst{AAddr: e.scCPUMiss.BDA, BAddr: e.scPrevOut.BDA, Count: uint32(T * cfg.D), Scale: 1.0}
+				pcAdd := spirv.ElemPushConst{AAddr: e.cpuMissLayerBDA(cfg.BlockCount - 1), BAddr: e.scPrevOut.BDA, Count: uint32(T * cfg.D), Scale: 1.0}
 				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeVecAdd, unsafe.Pointer(&pcAdd), uint32(unsafe.Sizeof(pcAdd)), uint32((T*cfg.D+127)/128), 1, 1)
 				e.vkCtx.CmdBarrierCompute(e.cbA)
 			}

@@ -752,6 +752,10 @@ func (ctx *Context) CmdWaitEventHost(cb *CommandBuffer, ev *Event) {
 	C.sinf_vk_cmd_wait_event_host(ctx.c, cb.Handle, C.VkEvent(ev.Handle))
 }
 
+func (ctx *Context) CmdWaitEventHostNoFlush(cb *CommandBuffer, ev *Event) {
+	C.sinf_vk_cmd_wait_event_host_noflush(ctx.c, cb.Handle, C.VkEvent(ev.Handle))
+}
+
 func (ctx *Context) CmdCopyBuffer(cb *CommandBuffer, src *Buffer, srcOff uint64, dst *Buffer, dstOff uint64, size uint64) {
 	C.sinf_vk_cmd_copy_buffer(ctx.c, cb.Handle, C.VkBuffer(src.Handle), C.VkDeviceSize(srcOff),
 		C.VkBuffer(dst.Handle), C.VkDeviceSize(dstOff), C.VkDeviceSize(size))
