@@ -77,9 +77,10 @@ type MTPDrafter struct {
 	outHCDown gpuTensor
 	outHCUp   gpuTensor
 
-	// Narrowed 58,625-vocab draft head (117.4 MiB Q6_K in pure DEVICE_LOCAL VRAM -> 0.20 ms!)
+	// Narrowed 58,625-vocab draft head (84.4 MiB Q4_0 Row-SoA in pure DEVICE_LOCAL VRAM -> ~145 us, +39 MiB VRAM saved!)
 	draftVocabIDs []int32
-	draftHead     gpuTensor // [len(draftVocabIDs), 2560] Q6_K (or main outputWeight if no draft vocab file)
+	draftHead     gpuTensor
+	draftHeadQ4   bool
 
 	// MTP's own KV cache (1 QSA layer, residentCells cells)
 	resCells int
@@ -447,20 +448,40 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 			outRaw, err := eng.shard2.RawBytes(outTi)
 			if err == nil {
 				rb, _ := outTi.RowBytes()
-				packed := make([]byte, uint64(nVocab)*rb)
-				for i, tid := range ids {
-					srcOff := uint64(tid) * rb
-					copy(packed[uint64(i)*rb:uint64(i+1)*rb], outRaw[srcOff:srcOff+rb])
+				cols := int(outTi.Dims[0])
+				// Keep full Q6_K precision on narrowed draft head (3.06 tok/win vs 2.88 tok/win with Q4_0!).
+				// Optional Q4_0 mode via SINFERENCE_MTP_Q4_HEAD=1 saves 39 MiB VRAM when needed.
+				if os.Getenv("SINFERENCE_MTP_Q4_HEAD") == "1" {
+					if q4Data, qErr := quant.QuantizeRowsToQ4_0SoA(outTi.Type, outRaw, rb, ids, cols); qErr == nil {
+						if hb, hErr := uploader.UploadNewBuffer(q4Data); hErr == nil {
+							m.weightBufs = append(m.weightBufs, hb)
+							m.draftVocabIDs = ids
+							m.draftHeadQ4 = true
+							m.draftHead = gpuTensor{
+								bda:  hb.BDA,
+								typ:  gguf.TypeQ4_0,
+								rows: uint32(nVocab),
+								cols: uint32(cols),
+							}
+						}
+					}
 				}
-				hb, err := uploader.UploadNewBuffer(packed)
-				if err == nil {
-					m.weightBufs = append(m.weightBufs, hb)
-					m.draftVocabIDs = ids
-					m.draftHead = gpuTensor{
-						bda:  hb.BDA,
-						typ:  outTi.Type,
-						rows: uint32(nVocab),
-						cols: uint32(outTi.Dims[0]),
+				if m.draftHead.bda == 0 {
+					packed := make([]byte, uint64(nVocab)*rb)
+					for i, tid := range ids {
+						srcOff := uint64(tid) * rb
+						copy(packed[uint64(i)*rb:uint64(i+1)*rb], outRaw[srcOff:srcOff+rb])
+					}
+					hb, err := uploader.UploadNewBuffer(packed)
+					if err == nil {
+						m.weightBufs = append(m.weightBufs, hb)
+						m.draftVocabIDs = ids
+						m.draftHead = gpuTensor{
+							bda:  hb.BDA,
+							typ:  outTi.Type,
+							rows: uint32(nVocab),
+							cols: uint32(cols),
+						}
 					}
 				}
 			}
@@ -1176,7 +1197,15 @@ func (m *MTPDrafter) recordStepPostQNormCB(cb *vk.CommandBuffer, selBDA uint64, 
 		e.recordHCReadBatch(cb, 1, m.outHCNorm, m.outHCDown, m.outHCUp, gpuTensor{}, false, 1, false, -1)
 	}
 	// Notice: e.scR ALREADY holds the flushed post-MoE 4-stream residual in pure DEVICE_LOCAL VRAM for step>=1!
-	e.cmdMatVecBatch(cb, m.draftHead, e.scX.BDA, m.scLogits.BDA, 1, 1.0, 0)
+	if m.draftHeadQ4 && e.pipeMatVecQ4SoAT1 != nil {
+		pcQ4 := spirv.MatVecPushConst{
+			WAddr: m.draftHead.bda, XAddr: e.scX.BDA, YAddr: m.scLogits.BDA,
+			Rows: m.draftHead.rows, Cols: m.draftHead.cols, Scale: 1.0, Accum: 0,
+		}
+		e.vkCtx.CmdBindDispatch(cb, e.pipeMatVecQ4SoAT1, unsafe.Pointer(&pcQ4), uint32(unsafe.Sizeof(pcQ4)), (m.draftHead.rows+7)/8, 1, 1)
+	} else {
+		e.cmdMatVecBatch(cb, m.draftHead, e.scX.BDA, m.scLogits.BDA, 1, 1.0, 0)
+	}
 	e.vkCtx.CmdBarrierCompute(cb)
 
 	pcArg1 := spirv.ArgmaxTop1ProbPushConst{

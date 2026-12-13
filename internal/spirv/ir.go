@@ -961,6 +961,30 @@ func (kb *KernelBuilder) LoadSharedVec4F32(smemVar, ptrElemT, idx uint32) uint32
 	return v
 }
 
+func (kb *KernelBuilder) DeclareWorkgroupVec4U32(n uint32) (uint32, uint32) {
+	cLen := kb.M.ConstantU32(kb.TU32, n)
+	tArr := kb.M.TypeArray(kb.TVec4U32, cLen)
+	tPtrArr := kb.M.TypePointer(StorageWorkgroup, tArr)
+	tPtrElem := kb.M.TypePointer(StorageWorkgroup, kb.TVec4U32)
+	v := kb.M.GlobalVar(tPtrArr, StorageWorkgroup)
+	kb.IfaceVars = append(kb.IfaceVars, v)
+	return v, tPtrElem
+}
+
+func (kb *KernelBuilder) StoreSharedVec4U32(smemVar, ptrElemT, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	kb.M.Op(OpStore, p, val)
+}
+
+func (kb *KernelBuilder) LoadSharedVec4U32(smemVar, ptrElemT, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TVec4U32, v, p)
+	return v
+}
+
 func (kb *KernelBuilder) AtomicAddSharedU32(smemVar, ptrElemT, idx, val uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)

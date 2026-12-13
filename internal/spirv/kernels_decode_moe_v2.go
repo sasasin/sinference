@@ -284,10 +284,46 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) []uint32 {
 					gU32 := kb.U64ToBuf(kb.PtrBufU32, kb.IAddU64(gBaseAddr, kb.IMulU64(row64, rowBytes)))
 					uU32 := kb.U64ToBuf(kb.PtrBufU32, kb.IAddU64(uBaseAddr, kb.IMulU64(row64, rowBytes)))
 
-					decodeMeta := func(smemBase, bOff uint32) (uint32, uint32, uint32) {
-						d := kb.UnpackFP16Low(smemU16At(smemBase, bOff))
+					// Precompute loop-invariant IQ2_S smem word & bit offsets for both blocks (bOff=0 and bOff=82)
+					// BEFORE the pair loop -> eliminates ~80 VALU ops per pair!
+					var sQsW [2]uint32
+					var sQsB [2]uint32
+					var sSnW [2]uint32
+					var sSnB [2]uint32
+					var sQhW [2]uint32
+					var sQhB [2]uint32
+					var sScW [2]uint32
+					var sScB [2]uint32
+					var sDW [2]uint32
+					var sDB [2]uint32
+					var sQhShift, sIsHiHalf, sC0F, sC300 uint32
+					if gateType == gguf.TypeIQ2_S {
+						sC0F = kb.M.ConstantU32(kb.TU32, 0x0F)
+						sC300 = kb.M.ConstantU32(kb.TU32, 0x300)
+						sIsHiHalf = kb.INe(kb.BitAnd(l, kb.C2), kb.C0)
+						sQhShift = kb.ISub(kb.C8, kb.Shl(l, kb.C1))
+						for bi, bo := range [2]uint32{0, 82} {
+							sDW[bi] = kb.M.ConstantU32(kb.TU32, bo>>2)
+							sDB[bi] = kb.M.ConstantU32(kb.TU32, (bo&2)<<3)
+							qsOff := kb.IAdd(kb.M.ConstantU32(kb.TU32, bo+2), lane)
+							sQsW[bi] = kb.Shr(qsOff, kb.C2)
+							sQsB[bi] = kb.Shl(kb.BitAnd(qsOff, kb.C3), kb.C3)
+							snOff := kb.IAdd(kb.M.ConstantU32(kb.TU32, bo+34), lane)
+							sSnW[bi] = kb.Shr(snOff, kb.C2)
+							sSnB[bi] = kb.Shl(kb.BitAnd(snOff, kb.C3), kb.C3)
+							qhOff := kb.IAdd(kb.M.ConstantU32(kb.TU32, bo+66), ib32)
+							sQhW[bi] = kb.Shr(qhOff, kb.C2)
+							sQhB[bi] = kb.Shl(kb.BitAnd(qhOff, kb.C3), kb.C3)
+							scOff := kb.IAdd(kb.M.ConstantU32(kb.TU32, bo+74), ib32)
+							sScW[bi] = kb.Shr(scOff, kb.C2)
+							sScB[bi] = kb.Shl(kb.BitAnd(scOff, kb.C3), kb.C3)
+						}
+					}
+
+					decodeMeta := func(smemBase, bOff uint32, bi int) (uint32, uint32, uint32) {
 						var db, gIdx, sIdx uint32
 						if gateType == gguf.TypeIQ2_XXS {
+							d := kb.UnpackFP16Low(smemU16At(smemBase, bOff))
 							c28 := kb.M.ConstantU32(kb.TU32, 28)
 							c127 := kb.M.ConstantU32(kb.TU32, 127)
 							subOff := kb.IAdd(bOff, kb.IAdd(kb.C2, kb.Shl(ib32, kb.C3)))
@@ -296,29 +332,23 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) []uint32 {
 							db = kb.FMul(kb.FMul(d, kb.FAdd(kb.CFHalf, kb.U32ToF32(kb.Shr(aux1, c28)))), kb.CFQuarter)
 							sIdx = kb.BitAnd(kb.Shr(aux1, kb.IMul(l, kb.C7)), c127)
 						} else {
-							c34 := kb.M.ConstantU32(kb.TU32, 34)
-							c66 := kb.M.ConstantU32(kb.TU32, 66)
-							c74 := kb.M.ConstantU32(kb.TU32, 74)
-							c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
-							c300 := kb.M.ConstantU32(kb.TU32, 0x300)
-							qsB := smemU8At(smemBase, kb.IAdd(bOff, kb.IAdd(kb.C2, lane)))
-							sIdx = smemU8At(smemBase, kb.IAdd(bOff, kb.IAdd(c34, lane)))
-							qhB := smemU8At(smemBase, kb.IAdd(bOff, kb.IAdd(c66, ib32)))
-							scB := smemU8At(smemBase, kb.IAdd(bOff, kb.IAdd(c74, ib32)))
-							isHiHalf := kb.INe(kb.BitAnd(l, kb.C2), kb.C0)
-							scNib := kb.Select(kb.TU32, isHiHalf, kb.Shr(scB, kb.C4), kb.BitAnd(scB, c0F))
+							dW := kb.LoadSharedU32(smemW, ptrSmemW, kb.IAdd(smemBase, sDW[bi]))
+							d := kb.UnpackFP16Low(kb.BitFieldUExtract(dW, sDB[bi], kb.C16))
+							qsB := kb.BitFieldUExtract(kb.LoadSharedU32(smemW, ptrSmemW, kb.IAdd(smemBase, sQsW[bi])), sQsB[bi], kb.C8)
+							sIdx = kb.BitFieldUExtract(kb.LoadSharedU32(smemW, ptrSmemW, kb.IAdd(smemBase, sSnW[bi])), sSnB[bi], kb.C8)
+							qhB := kb.BitFieldUExtract(kb.LoadSharedU32(smemW, ptrSmemW, kb.IAdd(smemBase, sQhW[bi])), sQhB[bi], kb.C8)
+							scB := kb.BitFieldUExtract(kb.LoadSharedU32(smemW, ptrSmemW, kb.IAdd(smemBase, sScW[bi])), sScB[bi], kb.C8)
+							scNib := kb.Select(kb.TU32, sIsHiHalf, kb.Shr(scB, kb.C4), kb.BitAnd(scB, sC0F))
 							db = kb.FMul(kb.FMul(d, kb.FAdd(kb.CFHalf, kb.U32ToF32(scNib))), kb.CFQuarter)
-							qhShift := kb.ISub(kb.C8, kb.Shl(l, kb.C1))
-							gIdx = kb.BitOr(qsB, kb.BitAnd(kb.Shl(qhB, qhShift), c300))
+							gIdx = kb.BitOr(qsB, kb.BitAnd(kb.Shl(qhB, sQhShift), sC300))
 						}
 						return db, gIdx, sIdx
 					}
 
-					// Shared-X fused Gate+Up block evaluation: issue ALL 4 LUT loads + X[0] loads in parallel!
-					evalPairBlock := func(bOff, xIdx uint32) {
-						dbG, gIdxG, sIdxG := decodeMeta(subBaseG, bOff)
-						dbU, gIdxU, sIdxU := decodeMeta(subBaseU, bOff)
-						// Issue all 6 128-bit loads back-to-back for maximum L0/L1 memory parallelism!
+					// Shared-X fused Gate+Up block evaluation: loads X[t] ONCE for both Gate & Up!
+					evalPairBlock := func(bOff, xIdx uint32, bi int) {
+						dbG, gIdxG, sIdxG := decodeMeta(subBaseG, bOff, bi)
+						dbU, gIdxU, sIdxU := decodeMeta(subBaseU, bOff, bi)
 						g4G := kb.LoadVec4U32(gridF16V4, gIdxG)
 						sm4G := kb.LoadVec4U32(signMaskV4, sIdxG)
 						g4U := kb.LoadVec4U32(gridF16V4, gIdxU)
@@ -423,8 +453,8 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) []uint32 {
 						b0 := kb.Shl(p, kb.C1)
 						x0Idx := kb.IAdd(kb.Shl(b0, kb.C6), xLaneV4)
 						x1Idx := kb.IAdd(x0Idx, c64)
-						evalPairBlock(kb.C0, x0Idx)
-						evalPairBlock(cBlkB, x1Idx)
+						evalPairBlock(kb.C0, x0Idx, 0)
+						evalPairBlock(cBlkB, x1Idx, 1)
 					})
 				}
 
@@ -477,6 +507,9 @@ func BatchUniqueExpertDownV2Shader(downType gguf.TensorType) []uint32 {
 	var smemLut, ptrSmemLut uint32
 	if downType == gguf.TypeIQ4_NL {
 		smemLut, ptrSmemLut = kb.DeclareWorkgroupF32(16)
+	} else if downType == gguf.TypeQ2_0 {
+		// 64-byte packed FP16 LUT for Q2_0: 16 nibbles -> exact FP16 pair (q0-1, q1-1) -> UnpackHalf2x16!
+		smemLut, ptrSmemLut = kb.DeclareWorkgroupU32(16)
 	}
 	kb.BeginMain(localX)
 
@@ -511,6 +544,22 @@ func BatchUniqueExpertDownV2Shader(downType gguf.TensorType) []uint32 {
 			lutS8 := kb.U64ToBuf(kb.PtrBufS8, kb.LoadPC(4, kb.TU64))
 			kb.If(kb.ULt(lid, kb.C16), func() {
 				kb.StoreSharedF32(smemLut, ptrSmemLut, lid, kb.LoadS8AsF32(lutS8, lid))
+			})
+			kb.WorkgroupBarrier()
+		} else if downType == gguf.TypeQ2_0 {
+			kb.If(kb.ULt(lid, kb.C16), func() {
+				// Map 2-bit code {0,1,2,3} -> exact FP16 {-1.0=0xBC00, 0.0=0x0000, 1.0=0x3C00, 2.0=0x4000}
+				cBC00 := kb.M.ConstantU32(kb.TU32, 0xBC00)
+				c3C00 := kb.M.ConstantU32(kb.TU32, 0x3C00)
+				c4000 := kb.M.ConstantU32(kb.TU32, 0x4000)
+				q2f16 := func(q uint32) uint32 {
+					v01 := kb.Select(kb.TU32, kb.IEq(q, kb.C0), cBC00, kb.C0)
+					v23 := kb.Select(kb.TU32, kb.IEq(q, kb.C2), c3C00, c4000)
+					return kb.Select(kb.TU32, kb.ULt(q, kb.C2), v01, v23)
+				}
+				lo := q2f16(kb.BitAnd(lid, kb.C3))
+				hi := q2f16(kb.Shr(lid, kb.C2))
+				kb.StoreSharedU32(smemLut, ptrSmemLut, lid, kb.BitOr(lo, kb.Shl(hi, kb.C16)))
 			})
 			kb.WorkgroupBarrier()
 		}
@@ -575,38 +624,52 @@ func BatchUniqueExpertDownV2Shader(downType gguf.TensorType) []uint32 {
 			isHalfLeader := kb.IEq(lane16, kb.C0)
 			rHalfByteOff := kb.IMul(rHalf, rowBytesU32)
 
-			// Preload pair 0 (rows 0..1) into 6 VGPRs, then pipeline pair 1 (rows 2..3) while computing pair 0!
+			// Preload pair 0 (rows 0..1 = 720 B = 45 vec4u32!) using ONLY 2 x 128-bit LoadVec4U32 bursts,
+			// then pipeline pair 1 (rows 2..3) while computing pair 0!
 			pair0Addr := kb.IAddU64(dAddr, kb.IMulU64(kb.U32ToU64(rowWaveBase), kb.U32ToU64(rowBytesU32)))
 			pair1Addr := kb.IAddU64(pair0Addr, kb.U32ToU64(kb.Shl(rowBytesU32, kb.C1)))
-			w0U32 := kb.U64ToBuf(kb.PtrBufU32, pair0Addr)
-			w1U32 := kb.U64ToBuf(kb.PtrBufU32, pair1Addr)
-
-			// Issue pair 0 coalesced burst (180 u32s = 5*32 + 20)
-			var p0W [6]uint32
-			for wi := uint32(0); wi < 5; wi++ {
-				p0W[wi] = kb.LoadU32(w0U32, kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, wi*32)))
-			}
-			p0W[5] = kb.CF0
+			w0V4 := kb.U64ToBuf(kb.PtrBufVec4U32, pair0Addr)
+			w1V4 := kb.U64ToBuf(kb.PtrBufVec4U32, pair1Addr)
+			pairV4 := kb.Shr(pairWords, kb.C2) // 45 for cols=640
+			remV4 := kb.ISub(pairV4, kb.C32)   // 13
+			tPtrFnV4U32 := kb.M.TypePointer(StorageFunction, kb.TVec4U32)
 			vLast0 := kb.M.NewID()
-			kb.M.Op(OpVariable, tPtrFnU32, vLast0, StorageFunction)
-			kb.If(kb.ULt(kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, 160)), pairWords), func() {
-				kb.M.Op(OpStore, vLast0, kb.LoadU32(w0U32, kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, 160))))
+			kb.M.Op(OpVariable, tPtrFnV4U32, vLast0, StorageFunction)
+
+			p0V4 := kb.LoadVec4U32NT(w0V4, lane)
+			kb.If(kb.ULt(lane, remV4), func() {
+				kb.M.Op(OpStore, vLast0, kb.LoadVec4U32NT(w0V4, kb.IAdd(lane, kb.C32)))
 			})
+
+			storeV4Burst := func(v0, vLastPtr uint32) {
+				b0 := kb.IAdd(subBase, kb.Shl(lane, kb.C2))
+				kb.StoreSharedU32(smemW, ptrSmemW, b0, kb.Extract(kb.TU32, v0, 0))
+				kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(b0, kb.C1), kb.Extract(kb.TU32, v0, 1))
+				kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(b0, kb.C2), kb.Extract(kb.TU32, v0, 2))
+				kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(b0, kb.C3), kb.Extract(kb.TU32, v0, 3))
+				kb.If(kb.ULt(lane, remV4), func() {
+					vl := kb.M.NewID()
+					kb.M.Op(OpLoad, kb.TVec4U32, vl, vLastPtr)
+					b1 := kb.IAdd(subBase, kb.Shl(kb.IAdd(lane, kb.C32), kb.C2))
+					kb.StoreSharedU32(smemW, ptrSmemW, b1, kb.Extract(kb.TU32, vl, 0))
+					kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(b1, kb.C1), kb.Extract(kb.TU32, vl, 1))
+					kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(b1, kb.C2), kb.Extract(kb.TU32, vl, 2))
+					kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(b1, kb.C3), kb.Extract(kb.TU32, vl, 3))
+				})
+				kb.SubgroupBarrier()
+			}
 
 			evalPair := func(pairIdx uint32, doPrefetchNext bool) {
 				for k := 0; k < 4; k++ {
 					kb.M.Op(OpStore, vAcc[k], kb.CF0)
 				}
-				// Start prefetching pair 1 BEFORE ALU if pairIdx==0 (overlaps 720B GDDR6 load with pair 0 compute!)
-				var p1W [5]uint32
+				var p1V4 uint32
 				vLast1 := kb.M.NewID()
 				if doPrefetchNext {
-					kb.M.Op(OpVariable, tPtrFnU32, vLast1, StorageFunction)
-					for wi := uint32(0); wi < 5; wi++ {
-						p1W[wi] = kb.LoadU32(w1U32, kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, wi*32)))
-					}
-					kb.If(kb.ULt(kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, 160)), pairWords), func() {
-						kb.M.Op(OpStore, vLast1, kb.LoadU32(w1U32, kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, 160))))
+					kb.M.Op(OpVariable, tPtrFnV4U32, vLast1, StorageFunction)
+					p1V4 = kb.LoadVec4U32NT(w1V4, lane)
+					kb.If(kb.ULt(lane, remV4), func() {
+						kb.M.Op(OpStore, vLast1, kb.LoadVec4U32NT(w1V4, kb.IAdd(lane, kb.C32)))
 					})
 				}
 
@@ -669,28 +732,12 @@ func BatchUniqueExpertDownV2Shader(downType gguf.TensorType) []uint32 {
 
 				// Store prefetched pair 1 into smemW for the second half!
 				if doPrefetchNext {
-					for wi := uint32(0); wi < 5; wi++ {
-						kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(subBase, kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, wi*32))), p1W[wi])
-					}
-					kb.If(kb.ULt(kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, 160)), pairWords), func() {
-						v1 := kb.M.NewID()
-						kb.M.Op(OpLoad, kb.TU32, v1, vLast1)
-						kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(subBase, kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, 160))), v1)
-					})
-					kb.SubgroupBarrier()
+					storeV4Burst(p1V4, vLast1)
 				}
 			}
 
 			// Store pair 0 into smemW -> compute pair 0 (overlapping pair 1 prefetch!) -> compute pair 1!
-			for wi := uint32(0); wi < 5; wi++ {
-				kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(subBase, kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, wi*32))), p0W[wi])
-			}
-			kb.If(kb.ULt(kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, 160)), pairWords), func() {
-				v0 := kb.M.NewID()
-				kb.M.Op(OpLoad, kb.TU32, v0, vLast0)
-				kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(subBase, kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, 160))), v0)
-			})
-			kb.SubgroupBarrier()
+			storeV4Burst(p0V4, vLast0)
 			evalPair(0, true)
 			evalPair(1, false)
 
@@ -699,7 +746,7 @@ func BatchUniqueExpertDownV2Shader(downType gguf.TensorType) []uint32 {
 			c18 := kb.M.ConstantU32(kb.TU32, 18)
 			nb := kb.Shr(cols, kb.C6)             // 10 for cols=640
 			rowBytesU32 := kb.IMul(nb, c18)       // 180 B
-			quadWords := rowBytesU32              // 4 * 180 / 4 = 180 u32s!
+			quadWords := rowBytesU32              // 4 * 180 / 4 = 180 u32s = 45 vec4u32!
 			nChunks := kb.Shl(nb, kb.C2)          // 40 chunks/row
 
 			rQuad := kb.Shr(lane, kb.C3)        // 0..3
@@ -708,35 +755,45 @@ func BatchUniqueExpertDownV2Shader(downType gguf.TensorType) []uint32 {
 			rQuadByteOff := kb.IMul(rQuad, rowBytesU32)
 
 			quadAddr := kb.IAddU64(dAddr, kb.IMulU64(kb.U32ToU64(rowWaveBase), kb.U32ToU64(rowBytesU32)))
-			wU32 := kb.U64ToBuf(kb.PtrBufU32, quadAddr)
+			wV4 := kb.U64ToBuf(kb.PtrBufVec4U32, quadAddr)
+			quadV4 := kb.Shr(quadWords, kb.C2) // 45
+			remQ4 := kb.ISub(quadV4, kb.C32)   // 13
 
-			// Coalesced 180-u32 (720 B) load of all 4 rows in ONE burst!
-			for wi := uint32(0); wi < 5; wi++ {
-				idx := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, wi*32))
-				kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(subBase, idx), kb.LoadU32(wU32, idx))
-			}
-			kb.If(kb.ULt(kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, 160)), quadWords), func() {
-				idx := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, 160))
-				kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(subBase, idx), kb.LoadU32(wU32, idx))
+			// 2 x 128-bit Nontemporal LoadVec4U32NT bursts (512B + 208B = 720B) -> keeps X pinned in L0$!
+			qv0 := kb.LoadVec4U32NT(wV4, lane)
+			qb0 := kb.IAdd(subBase, kb.Shl(lane, kb.C2))
+			kb.StoreSharedU32(smemW, ptrSmemW, qb0, kb.Extract(kb.TU32, qv0, 0))
+			kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(qb0, kb.C1), kb.Extract(kb.TU32, qv0, 1))
+			kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(qb0, kb.C2), kb.Extract(kb.TU32, qv0, 2))
+			kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(qb0, kb.C3), kb.Extract(kb.TU32, qv0, 3))
+			kb.If(kb.ULt(lane, remQ4), func() {
+				qv1 := kb.LoadVec4U32NT(wV4, kb.IAdd(lane, kb.C32))
+				qb1 := kb.IAdd(subBase, kb.Shl(kb.IAdd(lane, kb.C32), kb.C2))
+				kb.StoreSharedU32(smemW, ptrSmemW, qb1, kb.Extract(kb.TU32, qv1, 0))
+				kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(qb1, kb.C1), kb.Extract(kb.TU32, qv1, 1))
+				kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(qb1, kb.C2), kb.Extract(kb.TU32, qv1, 2))
+				kb.StoreSharedU32(smemW, ptrSmemW, kb.IAdd(qb1, kb.C3), kb.Extract(kb.TU32, qv1, 3))
 			})
 			kb.SubgroupBarrier()
 
 			for k := 0; k < 4; k++ {
 				kb.M.Op(OpStore, vAcc[k], kb.CF0)
 			}
+			c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
 			kb.ForU32DontUnroll(lane8, nChunks, kb.C8, func(c uint32) {
 				b := kb.Shr(c, kb.C2)
 				q4 := kb.BitAnd(c, kb.C3)
 				bOff := kb.IAdd(rQuadByteOff, kb.IMul(b, c18))
 				d := kb.UnpackFP16Low(smemU16(bOff))
 				qsW := smemU32Unaligned2(kb.IAdd(bOff, kb.IAdd(kb.C2, kb.Shl(q4, kb.C2))))
+				// Decode 16 Q2_0 weights via 64B packed FP16 LDS LUT (8 UnpackHalf2x16 instead of 64 ALU ops!)
 				var wVals [16]uint32
-				for k := uint32(0); k < 4; k++ {
-					qb := kb.BitFieldUExtract(qsW, kb.M.ConstantU32(kb.TU32, k*8), kb.C8)
-					wVals[k*4+0] = kb.FSub(kb.U32ToF32(kb.BitAnd(qb, kb.C3)), kb.CF1)
-					wVals[k*4+1] = kb.FSub(kb.U32ToF32(kb.BitAnd(kb.Shr(qb, kb.C2), kb.C3)), kb.CF1)
-					wVals[k*4+2] = kb.FSub(kb.U32ToF32(kb.BitAnd(kb.Shr(qb, kb.C4), kb.C3)), kb.CF1)
-					wVals[k*4+3] = kb.FSub(kb.U32ToF32(kb.BitAnd(kb.Shr(qb, kb.C6), kb.C3)), kb.CF1)
+				for k := uint32(0); k < 8; k++ {
+					nib := kb.BitAnd(kb.Shr(qsW, kb.M.ConstantU32(kb.TU32, k*4)), c0F)
+					p2 := kb.M.NewID()
+					kb.M.Op(OpExtInst, kb.TVec2F32, p2, kb.GLSL, GLSLUnpackHalf2x16, kb.LoadSharedU32(smemLut, ptrSmemLut, nib))
+					wVals[k*2+0] = kb.Extract(kb.TF32, p2, 0)
+					wVals[k*2+1] = kb.Extract(kb.TF32, p2, 1)
 				}
 				xBaseV4 := kb.IAdd(kb.Shl(b, kb.C4), kb.Shl(q4, kb.C2))
 				for t := uint32(0); t < 4; t++ {
@@ -897,6 +954,9 @@ func BatchMultiExpertDownAccumV2Shader(downType gguf.TensorType) []uint32 {
 	var smemLut, ptrSmemLut uint32
 	if downType == gguf.TypeIQ4_NL {
 		smemLut, ptrSmemLut = kb.DeclareWorkgroupF32(16)
+	} else if downType == gguf.TypeQ2_0 {
+		// 64-byte packed FP16 LUT for Q2_0: 16 nibbles -> exact FP16 pair (q0-1, q1-1) -> UnpackHalf2x16!
+		smemLut, ptrSmemLut = kb.DeclareWorkgroupU32(16)
 	}
 	kb.BeginMain(localX)
 

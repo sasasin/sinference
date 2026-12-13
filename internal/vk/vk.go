@@ -22,6 +22,7 @@ const (
 	BufUsageTransferSrc uint32 = C.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
 	BufUsageTransferDst uint32 = C.VK_BUFFER_USAGE_TRANSFER_DST_BIT
 	BufUsageStorage     uint32 = C.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+	BufUsageIndirect    uint32 = C.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
 	BufUsageBDA         uint32 = C.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
 
 	BufCreateSparseBinding   uint32 = C.VK_BUFFER_CREATE_SPARSE_BINDING_BIT
@@ -679,8 +680,26 @@ func (ctx *Context) CmdBindDispatch(cb *CommandBuffer, pipe *ComputePipeline, pu
 	}
 }
 
+func (ctx *Context) CmdBindDispatchIndirect(cb *CommandBuffer, pipe *ComputePipeline, pushData unsafe.Pointer, pushSize uint32, indirectBuf *Buffer, offset uint64, approxGX, approxGY, approxGZ uint32) {
+	if ctx.Hook != nil {
+		ctx.Hook.BeforeDispatch(cb, pipe, approxGX, approxGY, approxGZ)
+	}
+	C.sinf_vk_cmd_bind_dispatch_indirect(ctx.c, cb.Handle, C.VkPipeline(pipe.Handle), C.VkPipelineLayout(pipe.Layout),
+		pushData, C.uint32_t(pushSize), C.VkBuffer(indirectBuf.Handle), C.VkDeviceSize(offset))
+	if ctx.Hook != nil {
+		ctx.Hook.AfterDispatch(cb, pipe, approxGX, approxGY, approxGZ)
+	}
+}
+
 func (ctx *Context) CmdBarrierCompute(cb *CommandBuffer) {
 	C.sinf_vk_cmd_barrier_compute(ctx.c, cb.Handle)
+	if ctx.Hook != nil {
+		ctx.Hook.OnBarrier(cb)
+	}
+}
+
+func (ctx *Context) CmdBarrierComputeIndirect(cb *CommandBuffer) {
+	C.sinf_vk_cmd_barrier_compute_indirect(ctx.c, cb.Handle)
 	if ctx.Hook != nil {
 		ctx.Hook.OnBarrier(cb)
 	}

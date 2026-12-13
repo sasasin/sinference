@@ -327,6 +327,7 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     LOAD_DEV(CmdBindPipeline);
     LOAD_DEV(CmdPushConstants);
     LOAD_DEV(CmdDispatch);
+    LOAD_DEV(CmdDispatchIndirect);
     LOAD_DEV(CmdCopyBuffer);
     LOAD_DEV(CmdPipelineBarrier2);
     LOAD_DEV(CmdResetQueryPool);
@@ -686,6 +687,14 @@ void sinf_vk_cmd_bind_dispatch(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkPipeline 
     ctx->CmdDispatch(cb, gx, gy, gz);
 }
 
+void sinf_vk_cmd_bind_dispatch_indirect(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkPipeline pipe, VkPipelineLayout layout, const void* push_data, uint32_t push_size, VkBuffer indirect_buf, VkDeviceSize offset) {
+    ctx->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    if (push_data && push_size > 0) {
+        ctx->CmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push_data);
+    }
+    ctx->CmdDispatchIndirect(cb, indirect_buf, offset);
+}
+
 void sinf_vk_cmd_barrier_compute(sinf_vk_ctx* ctx, VkCommandBuffer cb) {
     VkMemoryBarrier2 mb = {0};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -693,6 +702,21 @@ void sinf_vk_cmd_barrier_compute(sinf_vk_ctx* ctx, VkCommandBuffer cb) {
     mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
     mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+
+    VkDependencyInfo di = {0};
+    di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    ctx->CmdPipelineBarrier2(cb, &di);
+}
+
+void sinf_vk_cmd_barrier_compute_indirect(sinf_vk_ctx* ctx, VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {0};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
 
     VkDependencyInfo di = {0};
     di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
