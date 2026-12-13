@@ -33,34 +33,45 @@ func DefaultAdaptConfig() AdaptConfig {
 }
 
 type pendingSwapItem struct {
-	hotFlat  int
-	coldFlat int
-	vramSeg  int
-	vramOff  uint64
-	bdaGate  uint64
-	bdaUp    uint64
-	bdaDown  uint64
-	ramSeg   int
-	ramOff   uint64
-	ptrGate  unsafe.Pointer
-	ptrUp    unsafe.Pointer
-	ptrDown  unsafe.Pointer
-	stageOff uint64
-	hPtrG    unsafe.Pointer
-	hPtrU    unsafe.Pointer
-	hPtrD    unsafe.Pointer
-	gSz      uint64
-	uSz      uint64
-	dSz      uint64
-	aG       uint64
-	aU       uint64
+	hotFlat    int
+	coldFlat   int
+	vramSeg    int
+	vramOff    uint64
+	bdaGate    uint64
+	bdaUp      uint64
+	bdaDown    uint64
+	hasRAMSlot bool
+	srcTier    ExpertTier
+	srcSeg     int
+	srcOff     uint64
+	cAG        uint64
+	cAU        uint64
+	cBDAG      uint64
+	cBDAU      uint64
+	cBDAD      uint64
+	stageOff   uint64
+	hPtrG      unsafe.Pointer
+	hPtrU      unsafe.Pointer
+	hPtrD      unsafe.Pointer
+	gSz        uint64
+	uSz        uint64
+	dSz        uint64
+	aG         uint64
+	aU         uint64
+	blobSz     uint64
 }
 
+const (
+	adaptStageIdle = 0
+	adaptStageD2H  = 1 // Phase 1 (W -> W+1): hot RAM->stageMem, cold VRAM->d2hBuf (cold stays in TierVRAM; 0 NVMe faults!)
+	adaptStageH2D  = 2 // Phase 2 (W+1 -> W+2): cold points to pinned d2hMem (0 NVMe faults!), stageBuf->VRAM (H2D)
+)
+
 type pendingAdaptBatch struct {
-	active  bool
+	stage   int // adaptStageIdle, adaptStageD2H, adaptStageH2D
 	sigVal  uint64
 	items   []pendingSwapItem
-	waitWin int           // window index at which we commit (submitWin + LagWindows)
+	waitWin int           // window index at which current stage matures
 	doneCh  chan struct{} // closed by background staging+DMA submit goroutine once Queue 3 submit completes
 	subErr  bool
 }
@@ -89,6 +100,8 @@ type AdaptiveCache struct {
 	cbs      [2]*vk.CommandBuffer
 	stageBuf [2]*vk.Buffer
 	stageMem [2][]byte
+	d2hBuf   [2]*vk.Buffer
+	d2hMem   [2][]byte
 	copyPipe *vk.ComputePipeline
 	sem      *vk.TimelineSemaphore
 	semSeq   uint64
@@ -169,6 +182,20 @@ func NewAdaptiveCache(vkCtx *vk.Context, totalExperts int, cfg AdaptConfig) (*Ad
 		}
 		ac.stageBuf[i] = b
 		ac.stageMem[i] = unsafe.Slice((*byte)(p), adaptStageBytes)
+
+		db, err := vkCtx.CreateBuffer(adaptStageBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			ac.Close()
+			return nil, err
+		}
+		dp, err := vkCtx.MapBuffer(db)
+		if err != nil {
+			vkCtx.DestroyBuffer(db)
+			ac.Close()
+			return nil, err
+		}
+		ac.d2hBuf[i] = db
+		ac.d2hMem[i] = unsafe.Slice((*byte)(dp), adaptStageBytes)
 	}
 	return ac, nil
 }
@@ -185,6 +212,12 @@ func (ac *AdaptiveCache) Close() {
 		if ac.stageBuf[i] != nil {
 			ac.vkCtx.DestroyBuffer(ac.stageBuf[i])
 			ac.stageBuf[i] = nil
+			ac.stageMem[i] = nil
+		}
+		if ac.d2hBuf[i] != nil {
+			ac.vkCtx.DestroyBuffer(ac.d2hBuf[i])
+			ac.d2hBuf[i] = nil
+			ac.d2hMem[i] = nil
 		}
 	}
 	if ac.sem != nil {
@@ -225,7 +258,7 @@ func (ac *AdaptiveCache) TotalSwaps() int64 {
 	return ac.swaps
 }
 
-// FlushPending waits for any in-flight ADAPT_LAG=2 uploads and commits them if e != nil.
+// FlushPending waits for any in-flight ADAPT_LAG=2 swaps (advancing D2H -> H2D -> commit) if e != nil.
 func (ac *AdaptiveCache) FlushPending(e *Engine) {
 	if ac == nil || !ac.cfg.Enabled {
 		return
@@ -233,24 +266,171 @@ func (ac *AdaptiveCache) FlushPending(e *Engine) {
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
 	for i := 0; i < 2; i++ {
-		if ac.pending[i].active {
-			if ac.pending[i].doneCh != nil {
-				<-ac.pending[i].doneCh
+		if ac.pending[i].stage == adaptStageD2H {
+			ac.waitBatchLocked(&ac.pending[i])
+			if e != nil && !ac.pending[i].subErr {
+				ac.advanceD2HToH2DLocked(e, i, &ac.pending[i], 0)
+			} else {
+				ac.clearBatchLocked(&ac.pending[i])
 			}
-			if !ac.pending[i].subErr {
-				_ = ac.vkCtx.WaitTimeline(ac.sem, ac.pending[i].sigVal, math.MaxUint64)
-				if e != nil {
-					ac.commitLocked(e, &ac.pending[i])
+		}
+		if ac.pending[i].stage == adaptStageH2D {
+			ac.waitBatchLocked(&ac.pending[i])
+			if e != nil {
+				if !ac.pending[i].subErr {
+					ac.commitLocked(e, i, &ac.pending[i])
+				} else {
+					ac.rollbackLocked(e, &ac.pending[i])
 				}
 			}
-			ac.pending[i].active = false
-			ac.pending[i].items = nil
-			ac.pending[i].doneCh = nil
+			ac.clearBatchLocked(&ac.pending[i])
 		}
 	}
 }
 
-func (ac *AdaptiveCache) commitLocked(e *Engine, b *pendingAdaptBatch) {
+func (ac *AdaptiveCache) waitBatchLocked(b *pendingAdaptBatch) {
+	if b.doneCh != nil {
+		<-b.doneCh
+		b.doneCh = nil
+	}
+	if !b.subErr && b.sigVal != 0 {
+		_ = ac.vkCtx.WaitTimeline(ac.sem, b.sigVal, math.MaxUint64)
+		b.sigVal = 0
+	}
+}
+
+func (ac *AdaptiveCache) clearBatchLocked(b *pendingAdaptBatch) {
+	b.stage = adaptStageIdle
+	b.sigVal = 0
+	b.items = nil
+	b.waitWin = 0
+	b.doneCh = nil
+	b.subErr = false
+}
+
+// advanceD2HToH2DLocked transitions a completed Phase-1 D2H batch into Phase-2 H2D:
+// cold victims now live in pinned HOST_CACHED d2hMem[sl] (zero NVMe page faults if hit during W+1!),
+// and Queue 3 uploads hot experts from stageBuf[sl] into the freed VRAM slots.
+func (ac *AdaptiveCache) advanceD2HToH2DLocked(e *Engine, sl int, b *pendingAdaptBatch, lagH2D int) {
+	if len(b.items) == 0 {
+		ac.clearBatchLocked(b)
+		return
+	}
+	h2dItems := make([]pendingSwapItem, 0, len(b.items))
+	e.locMu.Lock()
+	for _, it := range b.items {
+		if it.vramSeg < 0 || it.vramSeg >= len(e.vramSegs) {
+			continue
+		}
+		hot := &e.expertLocs[it.hotFlat]
+		cold := &e.expertLocs[it.coldFlat]
+		if hot.Tier == TierVRAM || cold.Tier != TierVRAM || cold.SegIdx != it.vramSeg || cold.Offset != it.vramOff {
+			continue
+		}
+		if it.hasRAMSlot && len(ac.d2hMem[sl]) >= int(it.stageOff+it.blobSz) {
+			// Point cold directly at pinned HOST_CACHED d2hMem[sl] until commitLocked copies it to hot's freed RAM slot!
+			d2hSlice := ac.d2hMem[sl][it.stageOff : it.stageOff+it.blobSz]
+			cold.Tier = TierRAM
+			cold.SegIdx = -1 // temporary d2hMem backing during 1-window H2D lag
+			cold.Offset = 0
+			cold.BDAGate, cold.BDAUp, cold.BDADown = 0, 0, 0
+			cold.PtrGate = unsafe.Pointer(&d2hSlice[0])
+			cold.PtrUp = unsafe.Pointer(&d2hSlice[it.cAG])
+			cold.PtrDown = unsafe.Pointer(&d2hSlice[it.cAG+it.cAU])
+		} else {
+			cLayer := it.coldFlat / e.Cfg.ExpertCount
+			cExp := uint64(it.coldFlat % e.Cfg.ExpertCount)
+			cPtrG, cPtrU, cPtrD := e.shard2ExpertPtrs(cLayer, cExp)
+			if cPtrG == nil {
+				continue
+			}
+			if it.srcTier == TierRAM && it.srcSeg < 0 {
+				cold.Tier = TierRAM
+			} else {
+				cold.Tier = TierSSD
+			}
+			cold.SegIdx = -1
+			cold.Offset = 0
+			cold.BDAGate, cold.BDAUp, cold.BDADown = 0, 0, 0
+			cold.PtrGate = cPtrG
+			cold.PtrUp = cPtrU
+			cold.PtrDown = cPtrD
+		}
+		e.syncExpertTableEntry(it.coldFlat)
+		h2dItems = append(h2dItems, it)
+	}
+	e.locMu.Unlock()
+
+	if len(h2dItems) == 0 {
+		ac.clearBatchLocked(b)
+		return
+	}
+
+	ac.semSeq++
+	sig := ac.semSeq
+	doneCh := make(chan struct{})
+	b.stage = adaptStageH2D
+	b.sigVal = sig
+	b.items = h2dItems
+	b.waitWin = ac.windows + lagH2D
+	b.doneCh = doneCh
+	b.subErr = false
+
+	go func(slot int, batchItems []pendingSwapItem, sigVal uint64, done chan struct{}) {
+		defer close(done)
+		ac.q3Mu.Lock()
+		defer ac.q3Mu.Unlock()
+		cb := ac.cbs[slot]
+		if err := ac.vkCtx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
+			ac.pending[slot].subErr = true
+			return
+		}
+		for _, it := range batchItems {
+			pc := spirv.CopyVec4PushConst{
+				SrcAddr: ac.stageBuf[slot].BDA + it.stageOff,
+				DstAddr: it.bdaGate,
+				Count:   uint32(it.blobSz / 16),
+				Stride:  128 * 256,
+			}
+			ac.vkCtx.CmdBindDispatch(cb, ac.copyPipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 128, 1, 1)
+		}
+		if err := ac.vkCtx.EndCmd(cb); err != nil {
+			ac.pending[slot].subErr = true
+			return
+		}
+		if err := ac.vkCtx.SubmitTimeline(ac.queueIdx, cb, nil, 0, 0, ac.sem, sigVal, vk.StageAllCommands); err != nil {
+			ac.pending[slot].subErr = true
+			return
+		}
+	}(sl, h2dItems, sig, doneCh)
+}
+
+func (ac *AdaptiveCache) rollbackLocked(e *Engine, b *pendingAdaptBatch) {
+	if len(b.items) == 0 {
+		return
+	}
+	e.locMu.Lock()
+	defer e.locMu.Unlock()
+	for _, it := range b.items {
+		if it.vramSeg < 0 || it.vramSeg >= len(e.vramSegs) {
+			continue
+		}
+		cold := &e.expertLocs[it.coldFlat]
+		if cold.Tier == TierVRAM {
+			continue
+		}
+		cold.Tier = TierVRAM
+		cold.SegIdx = it.vramSeg
+		cold.Offset = it.vramOff
+		cold.BDAGate = it.cBDAG
+		cold.BDAUp = it.cBDAU
+		cold.BDADown = it.cBDAD
+		cold.PtrGate, cold.PtrUp, cold.PtrDown = nil, nil, nil
+		e.syncExpertTableEntry(it.coldFlat)
+	}
+}
+
+func (ac *AdaptiveCache) commitLocked(e *Engine, sl int, b *pendingAdaptBatch) {
 	if len(b.items) == 0 {
 		return
 	}
@@ -258,17 +438,39 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, b *pendingAdaptBatch) {
 	defer e.locMu.Unlock()
 	for _, it := range b.items {
 		hot := &e.expertLocs[it.hotFlat]
-		// Cold victim was already safely demoted to TierSSD BEFORE Queue 3 DMA started (zero torn-read race!).
+		// Cold victim was already safely demoted out of TierVRAM BEFORE Queue 3 DMA started (zero torn-read race!).
 		// Only promote hot if it hasn't already been placed in VRAM and the target VRAM segment still exists.
 		if hot.Tier == TierVRAM || it.vramSeg < 0 || it.vramSeg >= len(e.vramSegs) {
 			continue
 		}
-		// If hot came from an unpinned D2H SpillSegment, decrement that spill segment's live count!
-		if hot.Tier == TierSpill {
+
+		// Check if hot still owns its writable Tier-2 RAM (or Spill) slot so cold can move directly into it
+		// instead of being exiled to TierSSD (zero NVMe page faults!).
+		canWriteColdToRAM := false
+		var ramDst []byte
+		if it.hasRAMSlot && hot.Tier == it.srcTier && hot.SegIdx == it.srcSeg && hot.Offset == it.srcOff && len(ac.d2hMem[sl]) >= int(it.stageOff+it.blobSz) {
+			switch it.srcTier {
+			case TierRAM:
+				if it.srcSeg >= 0 && it.srcSeg < len(e.ramSegs) && e.ramSegs[it.srcSeg] != nil && e.ramSegs[it.srcSeg].Mem != nil && it.srcOff+it.blobSz <= uint64(len(e.ramSegs[it.srcSeg].Mem)) {
+					ramDst = e.ramSegs[it.srcSeg].Mem[it.srcOff : it.srcOff+it.blobSz]
+					canWriteColdToRAM = true
+				}
+			case TierSpill:
+				if sp, ok := e.spillSegs[it.srcSeg]; ok && sp != nil && sp.Mem != nil && it.srcOff+it.blobSz <= uint64(len(sp.Mem)) {
+					ramDst = sp.Mem[it.srcOff : it.srcOff+it.blobSz]
+					canWriteColdToRAM = true
+				}
+			}
+		}
+
+		// If hot came from an unpinned D2H SpillSegment and cold is NOT taking over its slot, decrement LiveCount.
+		// When canWriteColdToRAM is true, cold moves into hot's exact SpillSegment slot so LiveCount is unchanged!
+		if hot.Tier == TierSpill && !canWriteColdToRAM {
 			if sp, ok := e.spillSegs[hot.SegIdx]; ok && sp.LiveCount > 0 {
 				sp.LiveCount--
 			}
 		}
+
 		// Promote hot expert to the newly uploaded VRAM slot!
 		hot.Tier = TierVRAM
 		hot.SegIdx = it.vramSeg
@@ -276,13 +478,70 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, b *pendingAdaptBatch) {
 		hot.BDAGate = it.bdaGate
 		hot.BDAUp = it.bdaUp
 		hot.BDADown = it.bdaDown
+		hot.PtrGate, hot.PtrUp, hot.PtrDown = nil, nil, nil
 		e.syncExpertTableEntry(it.hotFlat)
+
+		// Move cold victim from D2H staging directly into hot's freed Tier-2 RAM/Spill slot!
+		if canWriteColdToRAM {
+			copy(ramDst, ac.d2hMem[sl][it.stageOff:it.stageOff+it.blobSz])
+			cold := &e.expertLocs[it.coldFlat]
+			if cold.Tier != TierVRAM {
+				cold.Tier = it.srcTier
+				cold.SegIdx = it.srcSeg
+				cold.Offset = it.srcOff
+				cold.BDAGate, cold.BDAUp, cold.BDADown = 0, 0, 0
+				cold.PtrGate = unsafe.Pointer(&ramDst[0])
+				cold.PtrUp = unsafe.Pointer(&ramDst[it.cAG])
+				cold.PtrDown = unsafe.Pointer(&ramDst[it.cAG+it.cAU])
+			}
+			// Keep RAMSegment.Plan in sync with the swapped resident so ShrinkRAM -> GrowRAM reloads cold cleanly.
+			if it.srcTier == TierRAM && it.srcSeg >= 0 && it.srcSeg < len(e.ramSegs) && it.coldFlat < len(e.expertMeta) {
+				seg := e.ramSegs[it.srcSeg]
+				cm := &e.expertMeta[it.coldFlat]
+				for pi := range seg.Plan {
+					if seg.Plan[pi].segOff == it.srcOff {
+						seg.Plan[pi] = expertPlanEntry{
+							flat:      it.coldFlat,
+							layer:     cm.layer,
+							expert:    cm.expert,
+							segIdx:    it.srcSeg,
+							segOff:    it.srcOff,
+							fileOrder: cm.fileOrder,
+							gFileOff:  cm.gFileOff,
+							uFileOff:  cm.uFileOff,
+							dFileOff:  cm.dFileOff,
+							gSz:       cm.gSz,
+							uSz:       cm.uSz,
+							dSz:       cm.dSz,
+							aG:        cm.aG,
+							aU:        cm.aU,
+							blobSz:    cm.blobSz,
+						}
+						break
+					}
+				}
+			}
+		} else if it.hasRAMSlot {
+			// Defensive fallback so cold never retains a pointer into ac.d2hMem[sl] once slot sl is reused.
+			cold := &e.expertLocs[it.coldFlat]
+			if cold.Tier != TierVRAM {
+				cLayer := it.coldFlat / e.Cfg.ExpertCount
+				cExp := uint64(it.coldFlat % e.Cfg.ExpertCount)
+				cPtrG, cPtrU, cPtrD := e.shard2ExpertPtrs(cLayer, cExp)
+				cold.Tier = TierSSD
+				cold.SegIdx = -1
+				cold.Offset = 0
+				cold.BDAGate, cold.BDAUp, cold.BDADown = 0, 0, 0
+				cold.PtrGate, cold.PtrUp, cold.PtrDown = cPtrG, cPtrU, cPtrD
+			}
+		}
+
 		ac.swaps++
 	}
 }
 
-// StepWindow is called after each decode window: commits any batch whose ADAPT_LAG=2 elapsed,
-// decays scores, and schedules a new non-blocking async upload every cfg.Every windows.
+// StepWindow is called after each decode window: advances Phase-1 D2H -> Phase-2 H2D, commits matured Phase-2 batches,
+// decays scores, and schedules a new non-blocking async swap every cfg.Every windows.
 func (ac *AdaptiveCache) StepWindow(e *Engine) {
 	if ac == nil || !ac.cfg.Enabled || len(e.vramSegs) == 0 {
 		return
@@ -292,19 +551,27 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 
 	ac.windows++
 
-	// 1. Commit any pending batch that has matured (ADAPT_LAG=2 windows ago!)
+	// 1. Advance matured pending batches (Phase 2 H2D -> commit, Phase 1 D2H -> Phase 2 H2D).
 	for i := 0; i < 2; i++ {
-		if ac.pending[i].active && ac.windows >= ac.pending[i].waitWin {
-			if ac.pending[i].doneCh != nil {
-				<-ac.pending[i].doneCh
-			}
+		if ac.pending[i].stage == adaptStageH2D && ac.windows >= ac.pending[i].waitWin {
+			ac.waitBatchLocked(&ac.pending[i])
 			if !ac.pending[i].subErr {
-				_ = ac.vkCtx.WaitTimeline(ac.sem, ac.pending[i].sigVal, math.MaxUint64)
-				ac.commitLocked(e, &ac.pending[i])
+				ac.commitLocked(e, i, &ac.pending[i])
+			} else {
+				ac.rollbackLocked(e, &ac.pending[i])
 			}
-			ac.pending[i].active = false
-			ac.pending[i].items = nil
-			ac.pending[i].doneCh = nil
+			ac.clearBatchLocked(&ac.pending[i])
+		} else if ac.pending[i].stage == adaptStageD2H && ac.windows >= ac.pending[i].waitWin {
+			ac.waitBatchLocked(&ac.pending[i])
+			if !ac.pending[i].subErr {
+				lagH2D := ac.cfg.LagWindows - 1
+				if lagH2D < 1 {
+					lagH2D = 1
+				}
+				ac.advanceD2HToH2DLocked(e, i, &ac.pending[i], lagH2D)
+			} else {
+				ac.clearBatchLocked(&ac.pending[i])
+			}
 		}
 	}
 
@@ -389,7 +656,7 @@ func (ac *AdaptiveCache) WarmFromPrefill(e *Engine) {
 func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWindows int, minHotScore float32) {
 	// Pick free lag slot
 	slot := ac.slotCur
-	if ac.pending[slot].active {
+	if ac.pending[slot].stage != adaptStageIdle {
 		return // still in flight
 	}
 
@@ -422,12 +689,17 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 		return bi
 	}
 
+	phase2Ready := e.Metrics.Phase2RAMReady.Load()
 	e.locMu.RLock()
 	locs := e.expertLocs
 	meta := e.expertMeta
 	for flat, sc := range ac.scores {
 		loc := &locs[flat]
 		if loc.Tier != TierVRAM {
+			// Avoid promoting TierSSD experts while Stage-2 background O_DIRECT is still populating Tier-2 RAM.
+			if loc.Tier == TierSSD && !phase2Ready {
+				continue
+			}
 			if sc > minHotScore && loc.PtrGate != nil {
 				blob := align64(loc.GateSize) + align64(loc.UpSize) + align64(loc.DownSize)
 				ac.hotBuf = append(ac.hotBuf, adaptCand{flat: flat, score: sc, blob: blob})
@@ -476,14 +748,19 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 		sort.Slice(bucket, func(i, j int) bool { return isColder(bucket[i], bucket[j]) })
 	}
 
-	// Small stack array of experts already in flight in the other lag slot so we never double-promote (0 heap allocs!).
-	var inFlight [64]int
+	// Small stack array of experts already in flight in the other lag slot (both hot and cold!)
+	// so we never double-promote or touch a cold victim waiting for its D2H/H2D swap (0 heap allocs!).
+	var inFlight [128]int
 	nInFlight := 0
 	for i := 0; i < 2; i++ {
-		if ac.pending[i].active {
+		if ac.pending[i].stage != adaptStageIdle {
 			for _, pi := range ac.pending[i].items {
 				if nInFlight < len(inFlight) {
 					inFlight[nInFlight] = pi.hotFlat
+					nInFlight++
+				}
+				if nInFlight < len(inFlight) {
+					inFlight[nInFlight] = pi.coldFlat
 					nInFlight++
 				}
 			}
@@ -500,10 +777,11 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 
 	items := make([]pendingSwapItem, 0, effMaxSwaps)
 	stageOff := uint64(0)
+	anyD2H := false
 
-	// Lock locMu exclusively to atomically demote cold victims BEFORE Queue 3 DMA overwrites their VRAM slots!
-	// This guarantees strict disjoint ownership: Queue 0 never reads a VRAM slot while Queue 3 is writing it.
-	e.locMu.Lock()
+	// Phase 1 is 100% read-only on both TierVRAM (cold) and TierRAM (hot):
+	// cold stays in TierVRAM during D2H so zero NVMe page faults can EVER occur!
+	e.locMu.RLock()
 	for _, hr := range ac.hotBuf {
 		if len(items) >= effMaxSwaps {
 			break
@@ -513,6 +791,9 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 		}
 		hLoc := &e.expertLocs[hr.flat]
 		if hLoc.Tier == TierVRAM || hLoc.PtrGate == nil {
+			continue
+		}
+		if hLoc.Tier == TierSSD && !phase2Ready {
 			continue
 		}
 		aG := align64(hLoc.GateSize)
@@ -542,76 +823,95 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 			continue
 		}
 		ac.coldCursor[bi] = ci + 1
+		if isInFlight(cv.flat) {
+			continue
+		}
 		cLoc := &e.expertLocs[cv.flat]
 		if cLoc.Tier != TierVRAM {
 			continue
 		}
 
-		// Resolve cold expert's Shard 2 mmap pointers so demoting it never loses its weights!
-		cLayer := cv.flat / e.Cfg.ExpertCount
-		cExp := uint64(cv.flat % e.Cfg.ExpertCount)
-		cPtrG, cPtrU, cPtrD := e.shard2ExpertPtrs(cLayer, cExp)
-		if cPtrG == nil {
-			continue
+		// Determine if hot owns a writable Tier-2 RAM/Spill slot that cold can move into on commitLocked!
+		hasRAMSlot := false
+		srcTier := hLoc.Tier
+		srcSeg := hLoc.SegIdx
+		srcOff := hLoc.Offset
+		switch hLoc.Tier {
+		case TierRAM:
+			if hLoc.SegIdx >= 0 && hLoc.SegIdx < len(e.ramSegs) && e.ramSegs[hLoc.SegIdx] != nil && e.ramSegs[hLoc.SegIdx].Mem != nil && hLoc.Offset+blobSz <= uint64(len(e.ramSegs[hLoc.SegIdx].Mem)) {
+				hasRAMSlot = true
+			}
+		case TierSpill:
+			if sp, ok := e.spillSegs[hLoc.SegIdx]; ok && sp != nil && sp.Mem != nil && hLoc.Offset+blobSz <= uint64(len(sp.Mem)) {
+				hasRAMSlot = true
+			}
+		}
+		if hasRAMSlot {
+			anyD2H = true
 		}
 
-		// Capture VRAM slot before demoting cold victim immediately!
 		vSeg := cLoc.SegIdx
 		vOff := cLoc.Offset
 		vBDAG := cLoc.BDAGate
-		cLoc.Tier = TierSSD
-		cLoc.SegIdx = -1
-		cLoc.BDAGate, cLoc.BDAUp, cLoc.BDADown = 0, 0, 0
-		cLoc.PtrGate = cPtrG
-		cLoc.PtrUp = cPtrU
-		cLoc.PtrDown = cPtrD
-		e.syncExpertTableEntry(cv.flat)
+		cBDAU := cLoc.BDAUp
+		cBDAD := cLoc.BDADown
+		cAG := align64(cLoc.GateSize)
+		cAU := align64(cLoc.UpSize)
 
-		// Record staging slice offsets; async single-thread memcpy happens outside Lock right below!
 		items = append(items, pendingSwapItem{
-			hotFlat:  hr.flat,
-			coldFlat: cv.flat,
-			vramSeg:  vSeg,
-			vramOff:  vOff,
-			bdaGate:  vBDAG,
-			bdaUp:    vBDAG + aG,
-			bdaDown:  vBDAG + aG + aU,
-			ptrGate:  cPtrG,
-			ptrUp:    cPtrU,
-			ptrDown:  cPtrD,
-			stageOff: stageOff,
-			hPtrG:    hLoc.PtrGate,
-			hPtrU:    hLoc.PtrUp,
-			hPtrD:    hLoc.PtrDown,
-			gSz:      hLoc.GateSize,
-			uSz:      hLoc.UpSize,
-			dSz:      hLoc.DownSize,
-			aG:       aG,
-			aU:       aU,
+			hotFlat:    hr.flat,
+			coldFlat:   cv.flat,
+			vramSeg:    vSeg,
+			vramOff:    vOff,
+			bdaGate:    vBDAG,
+			bdaUp:      vBDAG + aG,
+			bdaDown:    vBDAG + aG + aU,
+			hasRAMSlot: hasRAMSlot,
+			srcTier:    srcTier,
+			srcSeg:     srcSeg,
+			srcOff:     srcOff,
+			cAG:        cAG,
+			cAU:        cAU,
+			cBDAG:      vBDAG,
+			cBDAU:      cBDAU,
+			cBDAD:      cBDAD,
+			stageOff:   stageOff,
+			hPtrG:      hLoc.PtrGate,
+			hPtrU:      hLoc.PtrUp,
+			hPtrD:      hLoc.PtrDown,
+			gSz:        hLoc.GateSize,
+			uSz:        hLoc.UpSize,
+			dSz:        hLoc.DownSize,
+			aG:         aG,
+			aU:         aU,
+			blobSz:     blobSz,
 		})
 		stageOff += blobSz
 	}
-	e.locMu.Unlock()
+	e.locMu.RUnlock()
 
 	if len(items) == 0 {
 		return
 	}
 
-	// Offload 20-48 MB memcpy + Queue 3 CB recording + SubmitTimeline to a background goroutine
-	// so main decode thread pays ZERO stall (~0.02 ms instead of 2.5 ms)!
-	ac.semSeq++
-	sig := ac.semSeq
+	// Offload Phase 1 (hot RAM -> stageMem[sl] + Queue 3 D2H cold VRAM -> d2hBuf[sl]) to a background goroutine.
+	// Matures at window W+1 -> advanceD2HToH2DLocked demotes cold to pinned d2hMem[sl] and submits Phase 2 H2D!
+	var sig uint64
+	if anyD2H {
+		ac.semSeq++
+		sig = ac.semSeq
+	}
 	doneCh := make(chan struct{})
 	ac.pending[slot] = pendingAdaptBatch{
-		active:  true,
+		stage:   adaptStageD2H,
 		sigVal:  sig,
 		items:   items,
-		waitWin: ac.windows + lagWindows,
+		waitWin: ac.windows + 1,
 		doneCh:  doneCh,
 	}
 	ac.slotCur = 1 - slot
 
-	go func(sl int, batchItems []pendingSwapItem, sigVal uint64, done chan struct{}) {
+	go func(sl int, batchItems []pendingSwapItem, sigVal uint64, runD2H bool, done chan struct{}) {
 		defer close(done)
 		// Single background memcpy goroutine into pinned HOST_CACHED staging buffer:
 		// avoids saturating DDR4 bandwidth while main decode thread runs CPUMiss_AVX2!
@@ -621,7 +921,9 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 			copy(ac.stageMem[sl][it.stageOff+it.aG:it.stageOff+it.aG+it.uSz], unsafe.Slice((*byte)(it.hPtrU), it.uSz))
 			copy(ac.stageMem[sl][it.stageOff+it.aG+it.aU:it.stageOff+it.aG+it.aU+it.dSz], unsafe.Slice((*byte)(it.hPtrD), it.dSz))
 		}
-
+		if !runD2H {
+			return
+		}
 		ac.q3Mu.Lock()
 		defer ac.q3Mu.Unlock()
 		cb := ac.cbs[sl]
@@ -629,17 +931,17 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 			ac.pending[sl].subErr = true
 			return
 		}
-		curOff := uint64(0)
 		for _, it := range batchItems {
-			blobSz := it.aG + it.aU + align64(it.dSz)
+			if !it.hasRAMSlot {
+				continue
+			}
 			pc := spirv.CopyVec4PushConst{
-				SrcAddr: ac.stageBuf[sl].BDA + curOff,
-				DstAddr: it.bdaGate,
-				Count:   uint32(blobSz / 16),
+				SrcAddr: it.bdaGate,
+				DstAddr: ac.d2hBuf[sl].BDA + it.stageOff,
+				Count:   uint32(it.blobSz / 16),
 				Stride:  128 * 256,
 			}
 			ac.vkCtx.CmdBindDispatch(cb, ac.copyPipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 128, 1, 1)
-			curOff += blobSz
 		}
 		if err := ac.vkCtx.EndCmd(cb); err != nil {
 			ac.pending[sl].subErr = true
@@ -649,7 +951,7 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 			ac.pending[sl].subErr = true
 			return
 		}
-	}(slot, items, sig, doneCh)
+	}(slot, items, sig, anyD2H, doneCh)
 }
 
 // SaveProfile snapshots the current live adaptive expert hotness ranking into an atomic STRP binary profile.

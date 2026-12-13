@@ -117,6 +117,7 @@ func TestSubcommandDispatch(t *testing.T) {
 		{"help vkprobe", []string{"help", "vkprobe"}, 0, "Usage: sinference vkprobe"},
 		{"unknown cmd", []string{"bogus"}, 2, `unknown command "bogus"`},
 		{"serve missing required", []string{"serve"}, 2, "-shard1 is required"},
+		{"serve bool space arg", []string{"serve", "-lazy-load", "true", "-idle-unload", "600"}, 2, "unexpected positional arguments"},
 		{"mtpconvert missing required", []string{"mtpconvert"}, 2, "Usage: sinference mtpconvert"},
 		{"oracle missing required", []string{"oracle"}, 2, "-shard1 is required"},
 	}

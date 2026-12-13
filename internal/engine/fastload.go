@@ -575,7 +575,9 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			if err != nil {
 				return
 			}
+			e.locMu.Lock()
 			e.ramSegs[i].Mem = seg.Mem
+			e.locMu.Unlock()
 		}
 
 		// 4 parallel io_uring 64-blob async O_DIRECT workers reading cold complement experts into Tier 2 HugePage segments
