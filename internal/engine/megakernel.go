@@ -188,10 +188,17 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 		e.closeMegakernel()
 		return fmt.Errorf("alloc mega barrier buf: %w", err)
 	}
-	if ms.moeHdrBuf, err = uploader.UploadNewBuffer(zeros[:16]); err != nil {
+	if ms.moeHdrBuf, err = e.vkCtx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageIndirect|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible); err != nil {
+		if ms.moeHdrBuf, err = e.vkCtx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageIndirect|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+			e.mega = ms
+			e.closeMegakernel()
+			return fmt.Errorf("alloc mega MoE header buf: %w", err)
+		}
+	}
+	if err = uploader.Upload(ms.moeHdrBuf, 0, zeros); err != nil {
 		e.mega = ms
 		e.closeMegakernel()
-		return fmt.Errorf("alloc mega MoE header buf: %w", err)
+		return fmt.Errorf("init mega MoE header buf: %w", err)
 	}
 
 	// ReBAR write-only expert BDA table (24,576 x 32 B = 768 KB)
@@ -790,7 +797,9 @@ func (e *Engine) cmdFusedFFNPrep(cb *vk.CommandBuffer, l int, T int) {
 	ms := e.mega
 	cfg := &e.Cfg
 	gl := &e.layers[l]
-	e.cmdFusedHCRead(cb, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, 1, false, false, false, -1)
+	// Write scXHost during Decode_HCUpMixHost (2 full CmdBarrierComputes before GPURouterPlan Doorbell ->
+	// 100% eliminates RDNA4 same-dispatch PCIe ordering race on 40 KB XHost while saving ~3 us/layer in GPURouterPlan!).
+	e.cmdFusedHCRead(cb, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, 1, false, false, true, -1)
 
 	// Concurrent: 1..2-pass LDS-tiled Router+ShDot (T=1..8 in 1 pass!) || pure-FP32 LDS-tiled SharedGateUpSwiGLU!
 	for t0 := 0; t0 < T; t0 += 8 {
@@ -806,7 +815,7 @@ func (e *Engine) cmdFusedFFNPrep(cb *vk.CommandBuffer, l int, T int) {
 			WShDotAddr:    gl.ffnGateInpShexpGPU.bda,
 			ShDotOutAddr:  e.scShGateDot.BDA + uint64(t0)*4,
 		}
-		e.vkCtx.CmdBindDispatch(cb, ms.pipeRouterShDot[bt-1], unsafe.Pointer(&pcRtr), uint32(unsafe.Sizeof(pcRtr)), uint32(cfg.ExpertCount/4), 1, 1)
+		e.vkCtx.CmdBindDispatch(cb, ms.pipeRouterShDot[bt-1], unsafe.Pointer(&pcRtr), uint32(unsafe.Sizeof(pcRtr)), uint32(cfg.ExpertCount), 1, 1)
 	}
 	for t0 := 0; t0 < T; t0 += 5 {
 		bt := T - t0
@@ -918,17 +927,17 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 		MoEHeaderAddr: ms.moeHdrBuf.BDA,
 		RouteOutAddr:  ms.routeOutBuf.BDA,
 		BatchT:        uint32(T),
-		XAddr:         e.scX.BDA,
-		XHostAddr:     e.scXHost.BDA,
+		XAddr:         0,             // XHost already written 2 barriers earlier by Decode_HCUpMixHost (StoreF32MakeAvail)!
+		XHostAddr:     e.scXHost.BDA, // Keep non-posted PCIe fence atomics on XHost across all 16 EA channels before Doorbell!
 	}
 	rtrPipe := ms.pipeGPURouteDyn
 	if T <= 5 {
 		rtrPipe = ms.pipeGPURoute[T-1]
 	}
 	e.vkCtx.CmdBindDispatch(cb, rtrPipe, unsafe.Pointer(&pcRtr), uint32(unsafe.Sizeof(pcRtr)), 1, 1, 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	e.vkCtx.CmdBarrierComputeIndirect(cb)
 
-	// Shared Expert Down + Indirect VRAM Routed Experts (reading live TotalHits/NumUnique from ms.moeHdrBuf!)
+	// Shared Expert Down + True Hardware vkCmdDispatchIndirect VRAM Routed Experts (ZERO wasted empty WGs!)
 	e.cmdMatVecBatch(cb, gl.ffnDownShexp, e.scShHid.BDA, e.scPrevOut.BDA, T, 1.0, 0)
 	gU1, gU2 := e.lutForUniqGateUp(layerGateType)
 	dL1, dL2 := e.lutFor(layerDownType)
@@ -941,7 +950,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 			LutAddr: gU1, Lut2Addr: gU2,
 			TotalHits: 0xFFFFFFFF, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 		}
-		e.vkCtx.CmdBindDispatch(cb, e.uniqGateUpPipes[layerGateType], unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), maxSlots, 1)
+		e.vkCtx.CmdBindDispatchIndirect(cb, e.uniqGateUpPipes[layerGateType], unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), ms.moeHdrBuf, 16, uint32(cfg.ExpertFFNDim/4), maxSlots, 1)
 		e.vkCtx.CmdBarrierCompute(cb)
 
 		pcDn := spirv.BatchMultiExpertPushConst{
@@ -950,7 +959,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 			LutAddr: dL1, Lut2Addr: dL2,
 			TotalHits: 0xFFFFFFFF, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 		}
-		e.vkCtx.CmdBindDispatch(cb, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), maxSlots, 1)
+		e.vkCtx.CmdBindDispatchIndirect(cb, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), ms.moeHdrBuf, 28, uint32(cfg.D/16), maxSlots, 1)
 		e.vkCtx.CmdBarrierCompute(cb)
 
 		pcRed := spirv.BatchMultiExpertPushConst{
@@ -966,7 +975,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoE(cb *vk.CommandBuffer, l int, T int) 
 			LutAddr: gU1, Lut2Addr: gU2,
 			TotalHits: 0xFFFFFFFF, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 		}
-		e.vkCtx.CmdBindDispatch(cb, e.batchGateUpPipes[layerGateType], unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), maxSlots, 1)
+		e.vkCtx.CmdBindDispatchIndirect(cb, e.batchGateUpPipes[layerGateType], unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), ms.moeHdrBuf, 16, uint32(cfg.ExpertFFNDim/4), maxSlots, 1)
 		e.vkCtx.CmdBarrierCompute(cb)
 
 		pcDn := spirv.BatchMultiExpertPushConst{

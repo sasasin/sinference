@@ -283,8 +283,9 @@ type Engine struct {
 	pipeQSAAttnBatch *vk.ComputePipeline
 	pipeZeroBuf      *vk.ComputePipeline
 	pipeCopyVec4     *vk.ComputePipeline
-	pipeMTPFuseR     *vk.ComputePipeline
-	pipeMTPEmbNorm   *vk.ComputePipeline
+	pipeMTPFuseR      *vk.ComputePipeline
+	pipeMTPEmbNorm    *vk.ComputePipeline
+	pipeMatVecQ4SoAT1 *vk.ComputePipeline
 
 	// Phase 14: SysRAM KV Streaming + Queue 2 Async Prefetch + 1M YaRN + Hadamard Quant KV (INT8/K8V4/Q4_0)
 	pipeKVScatter    *vk.ComputePipeline
@@ -911,6 +912,7 @@ func (e *Engine) Close() {
 		e.vkCtx.DestroyComputePipeline(e.pipeCopyVec4)
 		e.vkCtx.DestroyComputePipeline(e.pipeMTPFuseR)
 		e.vkCtx.DestroyComputePipeline(e.pipeMTPEmbNorm)
+		e.vkCtx.DestroyComputePipeline(e.pipeMatVecQ4SoAT1)
 		e.vkCtx.DestroySemaphore(e.semGPU)
 		e.vkCtx.DestroyCommandPool(e.cmdPool)
 		e.vkCtx.Close()
@@ -1142,6 +1144,10 @@ func (e *Engine) compilePipelines() error {
 		return err
 	}
 	e.registerPipeline(e.pipeMTPEmbNorm, "MTPEmbLookupNorm")
+	if e.pipeMatVecQ4SoAT1, err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ4_0_SoA_T1Shader(), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+		return err
+	}
+	e.registerPipeline(e.pipeMatVecQ4SoAT1, "MatVecQ4_0_SoA_T1")
 	return nil
 }
 

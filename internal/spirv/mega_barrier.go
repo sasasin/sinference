@@ -15,6 +15,7 @@ const (
 	MemSemMakeAvailable uint32 = 0x2000
 	MemSemMakeVisible   uint32 = 0x4000
 
+	MemAccessNontemporal          uint32 = 0x4
 	MemAccessMakePointerAvailable uint32 = 0x8
 	MemAccessMakePointerVisible   uint32 = 0x10
 	MemAccessNonPrivatePointer    uint32 = 0x20
@@ -72,6 +73,15 @@ func (kb *KernelBuilder) LoadVec4F32NP(bufV4, idx uint32) uint32 {
 	return v
 }
 
+// LoadVec4F32MakeVis loads a vec4<f32> with Aligned(16) | MakePointerVisible(scope) | NonPrivatePointer.
+func (kb *KernelBuilder) LoadVec4F32MakeVis(bufV4, idx, scopeID uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec4F32, p, bufV4, kb.C0, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TVec4F32, v, p, MemAccessAligned|MemAccessMakePointerVisible|MemAccessNonPrivatePointer, 16, scopeID)
+	return v
+}
+
 // StoreVec4F32NP stores a vec4<f32> with Aligned(16) | NonPrivatePointer.
 func (kb *KernelBuilder) StoreVec4F32NP(bufV4, idx, val uint32) {
 	p := kb.M.NewID()
@@ -93,6 +103,24 @@ func (kb *KernelBuilder) LoadU32NP(bufU32, idx uint32) uint32 {
 	kb.M.Op(OpAccessChain, kb.PtrU32, p, bufU32, kb.C0, idx)
 	v := kb.M.NewID()
 	kb.M.Op(OpLoad, kb.TU32, v, p, MemAccessAligned|MemAccessNonPrivatePointer, 4)
+	return v
+}
+
+// LoadU32NT loads a uint32 with Aligned(4) | Nontemporal (RDNA4 TH_LOAD_NT: streams weights without evicting LUT/X from L0$!).
+func (kb *KernelBuilder) LoadU32NT(bufU32, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrU32, p, bufU32, kb.C0, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, v, p, MemAccessAligned|MemAccessNontemporal, 4)
+	return v
+}
+
+// LoadVec4U32NT loads a vec4<u32> with Aligned(16) | Nontemporal (RDNA4 TH_LOAD_NT 128-bit streaming burst!).
+func (kb *KernelBuilder) LoadVec4U32NT(bufV4, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec4U32, p, bufV4, kb.C0, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TVec4U32, v, p, MemAccessAligned|MemAccessNontemporal, 16)
 	return v
 }
 

@@ -768,12 +768,12 @@ func HCWriteNormBatchShader() []uint32 {
 	lane := kb.SubLane()
 	subID := kb.Shr(lid, kb.C5)
 
-	rBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
-	xnBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
-	nwBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
-	prevOutBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	rV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	xnV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
+	nwV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64))
+	prevOutV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(3, kb.TU64))
 	prevInjBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(4, kb.TU64))
-	espBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(5, kb.TU64))
+	espV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(5, kb.TU64))
 	espFlagAddr := kb.LoadPC(6, kb.TU64)
 
 	D := kb.LoadPC(7, kb.TU32)
@@ -785,10 +785,11 @@ func HCWriteNormBatchShader() []uint32 {
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
 	cf2 := kb.M.ConstantF32(kb.TF32, 2.0)
 	cfEps := kb.M.ConstantF32(kb.TF32, 1e-6)
-	hcd := kb.Shl(D, kb.C2) // 4 * D
-	nwOff := kb.IMul(c, D)
-	tokROff := kb.IAdd(kb.IMul(tok, hcd), nwOff)
-	tokPOff := kb.IMul(tok, D)
+	dV4 := kb.Shr(D, kb.C2)      // 640
+	hcdV4 := kb.Shl(dV4, kb.C2)  // 2560
+	nwOffV4 := kb.IMul(c, dV4)
+	tokROffV4 := kb.IAdd(kb.IMul(tok, hcdV4), nwOffV4)
+	tokPOffV4 := kb.IMul(tok, dV4)
 	tokInjIdx := kb.IAdd(kb.Shl(tok, kb.C2), c)
 
 	wgSum := func(val uint32) uint32 {
@@ -802,27 +803,41 @@ func HCWriteNormBatchShader() []uint32 {
 		kb.WorkgroupBarrier()
 		return tot
 	}
+	v4Comp := func(a, b, c, d uint32) uint32 {
+		v := kb.M.NewID()
+		kb.M.Op(OpCompositeConstruct, kb.TVec4F32, v, a, b, c, d)
+		return v
+	}
 
 	kb.If(kb.INe(kb.BitAnd(hasPrev, kb.C1), kb.C0), func() {
 		inj := kb.LoadF32(prevInjBuf, tokInjIdx)
 		sc := kb.FMul(cf2, kb.Sigmoid(kb.FMul(inj, kb.CFQuarter)))
 		addMiss := kb.INe(kb.BitAnd(hasPrev, kb.C2), kb.C0)
 		kb.IfElse(addMiss, func() {
-			cpuMissBuf := kb.U64ToBuf(kb.PtrBufF32, cpuMissAddr)
+			cpuMissV4Buf := kb.U64ToBuf(kb.PtrBufVec4F32, cpuMissAddr)
 			cScopeDev := kb.M.ConstantU32(kb.TU32, ScopeDevice)
-			kb.ForU32(lid, D, c256, func(d uint32) {
-				idx := kb.IAdd(tokROff, d)
-				pIdx := kb.IAdd(tokPOff, d)
-				rv := kb.LoadF32(rBuf, idx)
-				pv := kb.FAdd(kb.LoadF32(prevOutBuf, pIdx), kb.LoadF32MakeVis(cpuMissBuf, pIdx, cScopeDev))
-				kb.StoreF32(rBuf, idx, kb.FMA(pv, sc, rv))
+			kb.ForU32(lid, dV4, c256, func(d uint32) {
+				idx := kb.IAdd(tokROffV4, d)
+				pIdx := kb.IAdd(tokPOffV4, d)
+				rv := kb.LoadVec4F32(rV4Buf, idx)
+				pv0 := kb.LoadVec4F32(prevOutV4Buf, pIdx)
+				mv := kb.LoadVec4F32MakeVis(cpuMissV4Buf, pIdx, cScopeDev)
+				o0 := kb.FMA(kb.FAdd(kb.Extract(kb.TF32, pv0, 0), kb.Extract(kb.TF32, mv, 0)), sc, kb.Extract(kb.TF32, rv, 0))
+				o1 := kb.FMA(kb.FAdd(kb.Extract(kb.TF32, pv0, 1), kb.Extract(kb.TF32, mv, 1)), sc, kb.Extract(kb.TF32, rv, 1))
+				o2 := kb.FMA(kb.FAdd(kb.Extract(kb.TF32, pv0, 2), kb.Extract(kb.TF32, mv, 2)), sc, kb.Extract(kb.TF32, rv, 2))
+				o3 := kb.FMA(kb.FAdd(kb.Extract(kb.TF32, pv0, 3), kb.Extract(kb.TF32, mv, 3)), sc, kb.Extract(kb.TF32, rv, 3))
+				kb.StoreVec4F32(rV4Buf, idx, v4Comp(o0, o1, o2, o3))
 			})
 		}, func() {
-			kb.ForU32(lid, D, c256, func(d uint32) {
-				idx := kb.IAdd(tokROff, d)
-				rv := kb.LoadF32(rBuf, idx)
-				pv := kb.LoadF32(prevOutBuf, kb.IAdd(tokPOff, d))
-				kb.StoreF32(rBuf, idx, kb.FMA(pv, sc, rv))
+			kb.ForU32(lid, dV4, c256, func(d uint32) {
+				idx := kb.IAdd(tokROffV4, d)
+				rv := kb.LoadVec4F32(rV4Buf, idx)
+				pv := kb.LoadVec4F32(prevOutV4Buf, kb.IAdd(tokPOffV4, d))
+				o0 := kb.FMA(kb.Extract(kb.TF32, pv, 0), sc, kb.Extract(kb.TF32, rv, 0))
+				o1 := kb.FMA(kb.Extract(kb.TF32, pv, 1), sc, kb.Extract(kb.TF32, rv, 1))
+				o2 := kb.FMA(kb.Extract(kb.TF32, pv, 2), sc, kb.Extract(kb.TF32, rv, 2))
+				o3 := kb.FMA(kb.Extract(kb.TF32, pv, 3), sc, kb.Extract(kb.TF32, rv, 3))
+				kb.StoreVec4F32(rV4Buf, idx, v4Comp(o0, o1, o2, o3))
 			})
 		})
 	})
@@ -830,36 +845,54 @@ func HCWriteNormBatchShader() []uint32 {
 	kb.If(kb.INe(kb.F32ToU32Bits(espScale), kb.C0), func() {
 		espFlag := kb.LoadU32(kb.U64ToBuf(kb.PtrBufU32, espFlagAddr), kb.C0)
 		kb.If(kb.INe(espFlag, kb.C0), func() {
-			partDot := kb.ForU32Accum(lid, D, c256, kb.CF0, func(d, acc uint32) uint32 {
-				rv := kb.LoadF32(rBuf, kb.IAdd(tokROff, d))
-				vv := kb.LoadF32(espBuf, d)
-				return kb.FMA(rv, vv, acc)
+			partDot := kb.ForU32Accum(lid, dV4, c256, kb.CF0, func(d, acc uint32) uint32 {
+				rv := kb.LoadVec4F32(rV4Buf, kb.IAdd(tokROffV4, d))
+				vv := kb.LoadVec4F32(espV4Buf, d)
+				a := kb.FMA(kb.Extract(kb.TF32, rv, 0), kb.Extract(kb.TF32, vv, 0), acc)
+				a = kb.FMA(kb.Extract(kb.TF32, rv, 1), kb.Extract(kb.TF32, vv, 1), a)
+				a = kb.FMA(kb.Extract(kb.TF32, rv, 2), kb.Extract(kb.TF32, vv, 2), a)
+				return kb.FMA(kb.Extract(kb.TF32, rv, 3), kb.Extract(kb.TF32, vv, 3), a)
 			})
 			dot := wgSum(partDot)
 			projCoeff := kb.FMul(espScale, dot)
 			addCoeff := kb.FSub(kb.CF0, espScale)
 			coeff := kb.Select(kb.TF32, kb.IEq(espFlag, kb.C2), addCoeff, projCoeff)
-			kb.ForU32(lid, D, c256, func(d uint32) {
-				idx := kb.IAdd(tokROff, d)
-				rv := kb.LoadF32(rBuf, idx)
-				vv := kb.LoadF32(espBuf, d)
-				kb.StoreF32(rBuf, idx, kb.FSub(rv, kb.FMul(coeff, vv)))
+			kb.ForU32(lid, dV4, c256, func(d uint32) {
+				idx := kb.IAdd(tokROffV4, d)
+				rv := kb.LoadVec4F32(rV4Buf, idx)
+				vv := kb.LoadVec4F32(espV4Buf, d)
+				o0 := kb.FSub(kb.Extract(kb.TF32, rv, 0), kb.FMul(coeff, kb.Extract(kb.TF32, vv, 0)))
+				o1 := kb.FSub(kb.Extract(kb.TF32, rv, 1), kb.FMul(coeff, kb.Extract(kb.TF32, vv, 1)))
+				o2 := kb.FSub(kb.Extract(kb.TF32, rv, 2), kb.FMul(coeff, kb.Extract(kb.TF32, vv, 2)))
+				o3 := kb.FSub(kb.Extract(kb.TF32, rv, 3), kb.FMul(coeff, kb.Extract(kb.TF32, vv, 3)))
+				kb.StoreVec4F32(rV4Buf, idx, v4Comp(o0, o1, o2, o3))
 			})
 		})
 	})
 
 	kb.If(kb.INe(doNorm, kb.C0), func() {
-		partSq := kb.ForU32Accum(lid, D, c256, kb.CF0, func(d, acc uint32) uint32 {
-			rv := kb.LoadF32(rBuf, kb.IAdd(tokROff, d))
-			return kb.FMA(rv, rv, acc)
+		partSq := kb.ForU32Accum(lid, dV4, c256, kb.CF0, func(d, acc uint32) uint32 {
+			rv := kb.LoadVec4F32(rV4Buf, kb.IAdd(tokROffV4, d))
+			x0 := kb.Extract(kb.TF32, rv, 0)
+			x1 := kb.Extract(kb.TF32, rv, 1)
+			x2 := kb.Extract(kb.TF32, rv, 2)
+			x3 := kb.Extract(kb.TF32, rv, 3)
+			a := kb.FMA(x0, x0, acc)
+			a = kb.FMA(x1, x1, a)
+			a = kb.FMA(x2, x2, a)
+			return kb.FMA(x3, x3, a)
 		})
 		sumSq := wgSum(partSq)
 		rs := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FDiv(sumSq, kb.U32ToF32(D)), cfEps)))
-		kb.ForU32(lid, D, c256, func(d uint32) {
-			idx := kb.IAdd(tokROff, d)
-			rv := kb.LoadF32(rBuf, idx)
-			wv := kb.LoadF32(nwBuf, kb.IAdd(nwOff, d))
-			kb.StoreF32(xnBuf, idx, kb.FMul(kb.FMul(rv, wv), rs))
+		kb.ForU32(lid, dV4, c256, func(d uint32) {
+			idx := kb.IAdd(tokROffV4, d)
+			rv := kb.LoadVec4F32(rV4Buf, idx)
+			wv := kb.LoadVec4F32(nwV4Buf, kb.IAdd(nwOffV4, d))
+			o0 := kb.FMul(kb.FMul(kb.Extract(kb.TF32, rv, 0), kb.Extract(kb.TF32, wv, 0)), rs)
+			o1 := kb.FMul(kb.FMul(kb.Extract(kb.TF32, rv, 1), kb.Extract(kb.TF32, wv, 1)), rs)
+			o2 := kb.FMul(kb.FMul(kb.Extract(kb.TF32, rv, 2), kb.Extract(kb.TF32, wv, 2)), rs)
+			o3 := kb.FMul(kb.FMul(kb.Extract(kb.TF32, rv, 3), kb.Extract(kb.TF32, wv, 3)), rs)
+			kb.StoreVec4F32(xnV4Buf, idx, v4Comp(o0, o1, o2, o3))
 		})
 	})
 

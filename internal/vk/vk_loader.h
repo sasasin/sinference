@@ -87,6 +87,7 @@ typedef struct sinf_vk_ctx {
     void     (*CmdBindPipeline)(VkCommandBuffer, uint32_t, VkPipeline);
     void     (*CmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void*);
     void     (*CmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+    void     (*CmdDispatchIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize);
     void     (*CmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*);
     void     (*CmdPipelineBarrier2)(VkCommandBuffer, const VkDependencyInfo*);
     void     (*CmdResetQueryPool)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
@@ -150,7 +151,9 @@ void     sinf_vk_free_command_buffer(sinf_vk_ctx* ctx, VkCommandPool pool, VkCom
 VkResult sinf_vk_begin_cmd(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkFlags usage_flags);
 VkResult sinf_vk_end_cmd(sinf_vk_ctx* ctx, VkCommandBuffer cb);
 void     sinf_vk_cmd_bind_dispatch(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkPipeline pipe, VkPipelineLayout layout, const void* push_data, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz);
+void     sinf_vk_cmd_bind_dispatch_indirect(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkPipeline pipe, VkPipelineLayout layout, const void* push_data, uint32_t push_size, VkBuffer indirect_buf, VkDeviceSize offset);
 void     sinf_vk_cmd_barrier_compute(sinf_vk_ctx* ctx, VkCommandBuffer cb);
+void     sinf_vk_cmd_barrier_compute_indirect(sinf_vk_ctx* ctx, VkCommandBuffer cb);
 void     sinf_vk_cmd_copy_buffer(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize size);
 void     sinf_vk_cmd_reset_queries(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkQueryPool qp, uint32_t first, uint32_t count);
 void     sinf_vk_cmd_write_timestamp(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkFlags64 stage, VkQueryPool qp, uint32_t query);
