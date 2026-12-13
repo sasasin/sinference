@@ -22,6 +22,17 @@ func TestSuffixV2AndWideSuffix(t *testing.T) {
 	if !reflect.DeepEqual(drafts, want) {
 		t.Fatalf("got %v, want %v", drafts, want)
 	}
+
+	// DraftWithMinOrder(minOrder=5) must ignore a 4-gram match and only fire on >=5-gram matches!
+	d5, ord5, _ := sd.DraftWithMinOrder(40, 5, WideSuffixMaxK)
+	if len(d5) != 0 || ord5 != 0 {
+		t.Fatalf("expected no match for 4-gram when minOrder=5, got order=%d drafts=%v", ord5, d5)
+	}
+	sd.Append([]int32{40})
+	d5b, ord5b, wide5b := sd.DraftWithMinOrder(50, 5, WideSuffixMaxK)
+	if ord5b != 5 || !wide5b || len(d5b) != WideSuffixMaxK {
+		t.Fatalf("expected 5-gram wide match, got order=%d wide=%v len=%d", ord5b, wide5b, len(d5b))
+	}
 }
 
 func TestShadowAutomatonJSONAndDiff(t *testing.T) {

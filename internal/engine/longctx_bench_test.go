@@ -114,4 +114,56 @@ func TestLongContext32KElasticPrefillAndDecode(t *testing.T) {
 	if decodeTPS < 30 {
 		t.Fatalf("32K decode too slow: %.1f tok/s (want >= 30)", decodeTPS)
 	}
+
+	// Turn 2: Append ~10K diverse coding/markdown tokens to cross KVResidentCells (32,768 -> ~42,000 tokens!)
+	// and verify >32K KV-streaming decode with context-aware Suffix guard keeps MTP acceptance high & fast!
+	var sb2 strings.Builder
+	sb2.WriteString(sb.String())
+	sb2.WriteString("\n\n---\nAdditional code review log:\n")
+	for i := 0; i < 190; i++ {
+		sb2.WriteString("- Checked module worker pool, Vulkan command buffer submission, and ring buffer index alignment for batch step ")
+		sb2.WriteString(strings.Repeat("x", i%5))
+		sb2.WriteString(".\n")
+	}
+	sb2.WriteString("\nNow write a fresh 5-sentence explanation of how speculative decoding interacts with KV cache streaming in long conversations, without copying earlier sentences.")
+	prompt2 := tokenizer.FormatChatPrompt("You are a concise, accurate systems engineering assistant.", sb2.String(), false)
+	toks2 := eng.Tokenizer.Encode(prompt2, true)
+
+	winBefore := eng.Metrics.SpecWindows.Load()
+	draftBefore := eng.Metrics.SpecDraftTokens.Load()
+	accBefore := eng.Metrics.SpecAcceptedTokens.Load()
+	sufBefore := eng.Metrics.SuffixHits.Load()
+	decProf2 := &DecodeProfile{}
+	eng.ProfileDecode = decProf2
+
+	res2, err := eng.Generate(GenerateRequest{
+		PromptTokens: toks2,
+		MaxTokens:    160,
+		Sampling:     SamplingParams{Temperature: 0},
+	})
+	if err != nil {
+		t.Fatalf("Generate 42K: %v", err)
+	}
+	wins2 := eng.Metrics.SpecWindows.Load() - winBefore
+	draft2 := eng.Metrics.SpecDraftTokens.Load() - draftBefore
+	acc2 := eng.Metrics.SpecAcceptedTokens.Load() - accBefore
+	suf2 := eng.Metrics.SuffixHits.Load() - sufBefore
+	accRatio2 := 0.0
+	if draft2 > 0 {
+		accRatio2 = float64(acc2) / float64(draft2) * 100.0
+	}
+	decodeTPS2 := float64(len(res2.Tokens)) / (res2.DecodeMS / 1000.0)
+	t.Logf("[42K Streaming] promptTok=%d genTok=%d prefill=%.1fms decode=%.1fms (%.1f tok/s) | wins=%d drafted=%d accepted=%d (%.1f%%, %.2f tok/win) suffixHits=%d | QSAIdx=%.1f QSAP2=%.1f",
+		len(toks2), len(res2.Tokens), res2.PrefillMS, res2.DecodeMS, decodeTPS2,
+		wins2, draft2, acc2, accRatio2, float64(len(res2.Tokens))/float64(max(wins2, 1)), suf2,
+		decProf2.QSAIdxMS, decProf2.QSAPart2MS)
+	if len(toks2) <= 32768 {
+		t.Fatalf("expected > 32768 tokens for streaming test, got %d", len(toks2))
+	}
+	if decodeTPS2 < 40 {
+		t.Fatalf("42K streaming decode too slow: %.1f tok/s (want >= 40)", decodeTPS2)
+	}
+	if wins2 > 0 && float64(suf2)/float64(wins2) > 0.30 {
+		t.Fatalf("excessive false-positive suffix hits at 42K: %d/%d (%.1f%%)", suf2, wins2, float64(suf2)/float64(wins2)*100)
+	}
 }

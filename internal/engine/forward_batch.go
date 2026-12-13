@@ -1254,10 +1254,9 @@ func (e *Engine) forwardBatchCore(
 				}
 			}
 
-			var needPagesSet map[int32]struct{}
 			var needPages []int32
 			// Fast path: when all pages up to pEnd fit in VRAM resident window and are already mapped,
-			// skip per-page map deduplication and only track pages if any miss exists!
+			// skip page deduplication completely; otherwise use O(1) generation-stamped array (0 map allocs!).
 			allResidentFast := pEnd < ks.resPages
 			if allResidentFast {
 				for p := 0; p <= pEnd; p++ {
@@ -1267,20 +1266,39 @@ func (e *Engine) forwardBatchCore(
 					}
 				}
 			}
+			var needGen uint32
+			if !allResidentFast {
+				if len(e.qsaNeedGen) <= pEnd {
+					newSz := pEnd + 1024
+					if newSz < len(e.qsaNeedGen)*2 {
+						newSz = len(e.qsaNeedGen) * 2
+					}
+					e.qsaNeedGen = make([]uint32, newSz)
+				}
+				e.qsaNeedCur++
+				if e.qsaNeedCur == 0 {
+					clear(e.qsaNeedGen)
+					e.qsaNeedCur = 1
+				}
+				needGen = e.qsaNeedCur
+				needPages = e.qsaNeedPages[:0]
+				for p := pStart; p <= pEnd; p++ {
+					e.qsaNeedGen[p] = needGen
+					needPages = append(needPages, int32(p))
+				}
+			}
 			addNeedPage := func(lp int32) {
 				if allResidentFast {
 					return
 				}
-				if needPagesSet == nil {
-					needPagesSet = make(map[int32]struct{}, 1024)
-					for p := pStart; p <= pEnd; p++ {
-						pp := int32(p)
-						needPagesSet[pp] = struct{}{}
-						needPages = append(needPages, pp)
-					}
+				p := int(lp)
+				if p >= len(e.qsaNeedGen) {
+					grown := make([]uint32, p+1024)
+					copy(grown, e.qsaNeedGen)
+					e.qsaNeedGen = grown
 				}
-				if _, ok := needPagesSet[lp]; !ok {
-					needPagesSet[lp] = struct{}{}
+				if e.qsaNeedGen[p] != needGen {
+					e.qsaNeedGen[p] = needGen
 					needPages = append(needPages, lp)
 				}
 			}
@@ -1420,15 +1438,22 @@ func (e *Engine) forwardBatchCore(
 				hasPrev = 1
 				continue
 			}
+			if !allResidentFast {
+				e.qsaNeedPages = needPages
+			}
 			if !shortCtx {
-				// Stage any missing selected KV pages from SysRAM into VRAM window before Attention!
+				// Stage any missing selected KV pages from SysRAM into VRAM window directly fused into QSA_Part2 CB!
+				// (Eliminates up to 12 synchronous GPU submit+wait roundtrips/step when Pos > KVResidentCells!)
 				// If extreme small residentPages cannot hold all T tokens' union at once, run attention per token safely.
 				attnPerTok := len(needPages) > ks.resPages
 				sysK, sysV, sysKSc, sysVSc := ks.sysBDAs()
+				kvMissCnt := 0
 				if !attnPerTok {
 					if len(needPages) > 0 {
-						if err := e.ensurePagesResidentForAttn(st, l, needPages); err != nil {
-							return nil, err
+						var errKV error
+						kvMissCnt, errKV = e.prepareMissPagesForAttn(st, l, needPages)
+						if errKV != nil {
+							return nil, errKV
 						}
 					}
 				} else {
@@ -1484,6 +1509,11 @@ func (e *Engine) forwardBatchCore(
 					e.GPUProf.BeginCB(e.cbA, "Decode/QSA_Part2", l)
 				}
 				if !attnPerTok {
+					if kvMissCnt > 0 {
+						pcSc := e.kvDirectTransferPC(st, l, e.kvSlotMapBuf.BDA, e.kvLogMapBuf.BDA, 0, kvMissCnt)
+						e.vkCtx.CmdBindDispatch(e.cbA, e.pipeKVScatter, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), uint32(kvMissCnt), 1, 1)
+						e.vkCtx.CmdBarrierCompute(e.cbA)
+					}
 					pcAttn := spirv.QSAAttentionBatchPushConst{
 						QFullAddr: e.scQFull.BDA,
 						KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,

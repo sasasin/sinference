@@ -131,8 +131,22 @@ func (sd *SuffixDrafter) DraftAfter(pending []int32, minOrder int, maxExtra int)
 // Draft proposes up to maxDraft continuation tokens given the current token history (including the pending baseTok).
 // Returns (draftTokens, isWideHit). Wide Suffix (up to 15 tokens) triggers on 4+ gram matches or Shadow hits!
 func (sd *SuffixDrafter) Draft(baseTok int32, maxDraft int) ([]int32, bool) {
-	if maxDraft <= 0 || len(sd.tokens) < 2 {
-		return nil, false
+	out, _, isWide := sd.DraftWithMinOrder(baseTok, 2, maxDraft)
+	return out, isWide
+}
+
+// DraftWithMinOrder proposes up to maxDraft continuation tokens requiring at least a minOrder-gram match.
+// Returns (draftTokens, matchedOrder, isWideHit). Raising minOrder on long contexts (e.g. 5-6 at >=4K/16K tokens
+// when MTP is active) prevents noisy 2/3/4-gram collisions from hijacking MTP with low-acceptance WideSuffix bursts.
+func (sd *SuffixDrafter) DraftWithMinOrder(baseTok int32, minOrder int, maxDraft int) ([]int32, int, bool) {
+	if minOrder < 2 {
+		minOrder = 2
+	}
+	if minOrder > SuffixMaxOrder {
+		minOrder = SuffixMaxOrder
+	}
+	if maxDraft <= 0 || len(sd.tokens)+1 < minOrder {
+		return nil, 0, false
 	}
 	if maxDraft > WideSuffixMaxK {
 		maxDraft = WideSuffixMaxK
@@ -148,8 +162,8 @@ func (sd *SuffixDrafter) Draft(baseTok int32, maxDraft int) ([]int32, bool) {
 	copy(tail[:prevCount], sd.tokens[len(sd.tokens)-prevCount:])
 	tail[prevCount] = baseTok
 
-	// Search longest n-gram match first (6 -> 5 -> 4 -> 3 -> 2)
-	for n := tailLen; n >= 2; n-- {
+	// Search longest n-gram match first (tailLen .. minOrder)
+	for n := tailLen; n >= minOrder; n-- {
 		h := hashNGram(tail[tailLen-n : tailLen])
 		ring := sd.index[n][h]
 		if len(ring) == 0 {
@@ -191,11 +205,11 @@ func (sd *SuffixDrafter) Draft(baseTok int32, maxDraft int) ([]int32, bool) {
 			if avail >= 1 {
 				out := make([]int32, avail)
 				copy(out, sd.tokens[endPos+1:endPos+1+avail])
-				return out, isWide
+				return out, n, isWide
 			}
 		}
 	}
-	return nil, false
+	return nil, 0, false
 }
 
 // ShadowAutomaton predicts deterministic escaped JSON / unified diff continuations from source text in the prompt!
