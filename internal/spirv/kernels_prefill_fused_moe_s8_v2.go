@@ -487,7 +487,7 @@ func groupedFusedMoEGateUpS8V2(gType gguf.TensorType, quantBlk int, mTile int) [
 				sc := kb.Select(kb.TF32, scMOk, kb.LoadF32(xScBuf, kb.IAdd(scRowBase, b256)), kb.CF0)
 				kb.StoreSharedF32(smemXSc, ptrSXSc, lid, sc)
 			})
-			var iq2sBlkU32, iq2sIsOdd, iq2sQh0, iq2sQh1, iq2sSc0, iq2sSc1 uint32
+			var iq2sBlkU32, iq2sIsOdd, iq2sQh0, iq2sQh1, iq2sSc0, iq2sSc1, m256BOff16, m256Qh16, m256Sc16 uint32
 			if gType == gguf.TypeIQ2_S && !isM256 {
 				// 164-byte pair of IQ2_S blocks is 4-byte aligned (rowBytes=820=205*4):
 				// hoist d, qh[0..7], scales[0..7] ONCE per K=256 block via 32-bit LoadU32 + 2 shuffles!
@@ -527,11 +527,17 @@ func groupedFusedMoEGateUpS8V2(gType gguf.TensorType, quantBlk int, mTile int) [
 					kb.StoreSharedF32(smemD, ptrSD, wRowMerged, kb.Select(kb.TF32, wRowOk, dVal, kb.CF0))
 				})
 			} else {
+				if gType == gguf.TypeIQ2_S && isM256 {
+					// 4 threads/row (wSub4=0..3): each thread loads 1 u16 of qh & 1 u16 of scales ONCE per K=256 block (4x fewer loads!)
+					m256BOff16 = kb.IMul(b256, c41)
+					m256Qh16 = kb.LoadU16AsU32(wU16, kb.IAdd(m256BOff16, kb.IAdd(c33, wSub4)))
+					m256Sc16 = kb.LoadU16AsU32(wU16, kb.IAdd(m256BOff16, kb.IAdd(kb.M.ConstantU32(kb.TU32, 37), wSub4)))
+				}
 				kb.If(isScW, func() {
 					var dVal uint32
 					switch gType {
 					case gguf.TypeIQ2_S:
-						dVal = kb.FMul(kb.UnpackFP16Low(kb.LoadU16AsU32(wU16, kb.IMul(b256, c41))), cfFourThirds)
+						dVal = kb.FMul(kb.UnpackFP16Low(kb.LoadU16AsU32(wU16, m256BOff16)), cfFourThirds)
 					case gguf.TypeIQ2_XXS:
 						dVal = kb.FMul(kb.UnpackFP16Low(kb.LoadU16AsU32(wU16, kb.IMul(b256, c33))), cfFourThirds)
 					case gguf.TypeQ2_0:
@@ -556,17 +562,17 @@ func groupedFusedMoEGateUpS8V2(gType gguf.TensorType, quantBlk int, mTile int) [
 					subIdx := kb.Shr(subOff, kb.C6) // 0..3 (pair of 32-elem sub-blocks!)
 					ib32 := kb.IAdd(kb.Shl(subIdx, kb.C1), wHalf)
 					if isM256 {
-						bOff16 := kb.IMul(b256, c41)
-						qhB := kb.BitFieldUExtract(kb.LoadU16AsU32(wU16, kb.IAdd(bOff16, kb.IAdd(c33, subIdx))), wHalfShift, kb.C8)
-						scB := kb.BitFieldUExtract(kb.LoadU16AsU32(wU16, kb.IAdd(bOff16, kb.IAdd(kb.M.ConstantU32(kb.TU32, 37), subIdx))), wHalfShift, kb.C8)
+						srcLane := kb.BitOr(kb.BitAnd(lane, kb.M.ConstantU32(kb.TU32, 0xFFFFFFFC)), subIdx)
+						qhB := kb.BitFieldUExtract(kb.SubgroupShuffleU32(m256Qh16, srcLane), wHalfShift, kb.C8)
+						scB := kb.BitFieldUExtract(kb.SubgroupShuffleU32(m256Sc16, srcLane), wHalfShift, kb.C8)
 						// 4 threads/row: 16 elems/thread = 1 LoadU16 qs, 1 LoadU16 signs, 2 ds_read_b64, 4 emitSWAR4 (HALF the work!)
 						wQuad4 := kb.Shl(wQuad, kb.C2) // 0 or 4
 						scNib := kb.BitFieldUExtract(scB, wQuad4, kb.C4)
 						sc2p1 := kb.IAdd(kb.Shl(scNib, kb.C1), kb.C1)
 						sc3 := kb.IAdd(sc2p1, kb.Shl(sc2p1, kb.C1))
 						qh4 := kb.Shr(qhB, wQuad4)
-						qs16 := kb.LoadU16AsU32(wU16, kb.IAdd(bOff16, kb.IAdd(kb.C1, kb.IAdd(kb.Shl(ib32, kb.C1), wQuad))))
-						sg16 := kb.LoadU16AsU32(wU16, kb.IAdd(bOff16, kb.IAdd(kb.M.ConstantU32(kb.TU32, 17), kb.IAdd(kb.Shl(ib32, kb.C1), wQuad))))
+						qs16 := kb.LoadU16AsU32(wU16, kb.IAdd(m256BOff16, kb.IAdd(kb.C1, kb.IAdd(kb.Shl(ib32, kb.C1), wQuad))))
+						sg16 := kb.LoadU16AsU32(wU16, kb.IAdd(m256BOff16, kb.IAdd(kb.M.ConstantU32(kb.TU32, 17), kb.IAdd(kb.Shl(ib32, kb.C1), wQuad))))
 						var gv2s [2]uint32
 						for grp := uint32(0); grp < 2; grp++ {
 							qsB := kb.BitFieldUExtract(qs16, kb.M.ConstantU32(kb.TU32, grp*8), kb.C8)

@@ -192,6 +192,30 @@ func (r *ReBARExpertRing) SlotBytes() uint64 { return r.slotSize }
 
 func align64(n uint64) uint64 { return (n + 63) &^ 63 }
 
+// PredictBatchSlots computes the exact deterministic RingSlotInfo BDA addresses that StreamBatchParallel
+// will populate for sources starting at slotStart, allowing CPU reduce-table & CB recording to overlap
+// concurrently with PCIe ReBAR streaming.
+func (r *ReBARExpertRing) PredictBatchSlots(sources []ExpertSource, slotStart int) []RingSlotInfo {
+	n := len(sources)
+	if n == 0 {
+		return nil
+	}
+	out := make([]RingSlotInfo, n)
+	for i, src := range sources {
+		slot := (slotStart + i) % r.numSlots
+		slotOff := uint64(slot) * r.slotSize
+		aG := align64(src.GateSize)
+		aU := align64(src.UpSize)
+		out[i] = RingSlotInfo{
+			ExpertID: src.ExpertID,
+			BDAGate:  r.baseBDA + slotOff,
+			BDAUp:    r.baseBDA + slotOff + aG,
+			BDADown:  r.baseBDA + slotOff + aG + aU,
+		}
+	}
+	return out
+}
+
 // StreamBatchParallel copies len(sources) experts into ring slots [slotStart .. slotStart+len-1] (mod numSlots)
 // in parallel across nWorkers CPU threads (21.8 GB/s write-combining burst, 0 GPU CU usage!).
 // Returns the GPU BDA descriptors for each copied expert.

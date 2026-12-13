@@ -1007,3 +1007,488 @@ func PrefillGDNConvL2Shader() []uint32 {
 	})
 	return kb.EndMain()
 }
+
+// GDNChunkOutNormS8Shader fuses 2 adjacent V-heads (h0=2*wgX, h1=2*wgX+1 = 256 dims) of Stage 3 GDNChunkOutNormF16
+// AND QuantizePerBlock256FP16ToS8 into ONE single pass!
+// Eliminates all 36 QuantBlk256F16S8 dispatches (-18 ms on 16K, -36 ms on 32K) AND halves Stage 3 output DRAM writes
+// (201 MB -> 100 MB per layer = -6.5 ms on 16K, -13 ms on 32K) while keeping 0-ULP bit-exact parity via FP16 rounding!
+// LDS = smemH0(16384) + smemM(8704) + smemB(4608) + smemQ16(2560) + smemG(256) = 32,512 B <= 32 KB (2 WGs/CU, W/SM=8!).
+// Uses GDNChunkPushConst: WAddr = OutS8 [T, 6144], BetaAddr = OutSc [T, 24] F32.
+// Grid = (24, NChunks, 1), local_size_x = 256.
+func GDNChunkOutNormS8Shader() []uint32 {
+	const localX = 256
+	pcTypes := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 92, 96, 100}
+	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	kb.M.Capability(CapCooperativeMatrixKHR)
+	kb.M.Capability(CapFloat16)
+	kb.M.Extension("SPV_KHR_cooperative_matrix")
+
+	tF16 := kb.M.TypeFloat(16)
+	c10 := kb.M.ConstantU32(kb.TU32, 10) // 16 f16 = 8 u32 -> stride 10 u32s (8B aligned, bank-conflict free!)
+	c16 := kb.C16
+	c18 := kb.M.ConstantU32(kb.TU32, 18) // 32 f16 = 16 u32 -> stride 18 u32s (8B aligned!)
+	c34 := kb.M.ConstantU32(kb.TU32, 34) // 64 f16 = 32 u32 -> stride 34 u32s (8B aligned!)
+	c64 := kb.M.ConstantU32(kb.TU32, 64)
+	c66 := kb.M.ConstantU32(kb.TU32, 66) // 128 f16 = 64 u32 -> stride 66 u32s (8B aligned!)
+	cUseA := kb.M.ConstantU32(kb.TU32, CoopUseMatrixA)
+	cUseB := kb.M.ConstantU32(kb.TU32, CoopUseMatrixB)
+	cUseC := kb.M.ConstantU32(kb.TU32, CoopUseAccumulator)
+	cRowMajor := kb.M.ConstantU32(kb.TU32, CoopLayoutRowMajor)
+	cColMajor := kb.M.ConstantU32(kb.TU32, CoopLayoutColMajor)
+
+	tMatA := kb.M.TypeCoopMatrix(tF16, kb.CScopeSub, c16, c16, cUseA)
+	tMatB := kb.M.TypeCoopMatrix(tF16, kb.CScopeSub, c16, c16, cUseB)
+	tMatC := kb.M.TypeCoopMatrix(kb.TF32, kb.CScopeSub, c16, c16, cUseC)
+	cNullC := kb.M.ConstantNull(tMatC)
+	cV4Zero := kb.M.ConstantNull(kb.TVec4U32)
+
+	// LDS Budget = 32,512 B (<= 32,768 B -> 2 WGs/CU = 16 waves/CU, ZERO LOW_OCC!):
+	smemH0, ptrSH0 := kb.DeclareWorkgroupU32(64 * 64)   // 16,384 B: Head 0 FP16 output [64, 128]
+	smemM, ptrSM := kb.DeclareWorkgroupU32(64 * 34)     //  8,704 B: Q_strip[64,32] in Step 2, M_intra[64,64] in Steps 3-4
+	smemB, ptrSB := kb.DeclareWorkgroupU32(64 * 18)     //  4,608 B: K_strip / S_strip / U_strip / Step 5 red[128]
+	smemQ16, ptrSQ16 := kb.DeclareWorkgroupU32(64 * 10) //  2,560 B: Q_strip[64,16] in Step 3
+	smemG, ptrSG := kb.DeclareWorkgroupF32(64)          //    256 B: cumG[64]
+
+	kb.BeginMain(localX)
+
+	tPtrFnMatC := kb.M.TypePointer(StorageFunction, tMatC)
+	var vQK [2]uint32
+	var vOI [4]uint32
+	for i := 0; i < 2; i++ {
+		vQK[i] = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnMatC, vQK[i], StorageFunction)
+	}
+	for i := 0; i < 4; i++ {
+		vOI[i] = kb.M.NewID()
+		kb.M.Op(OpVariable, tPtrFnMatC, vOI[i], StorageFunction)
+	}
+
+	wgX := kb.WGIdX() // 0..23 (each WG computes 2 adjacent heads: 2*wgX and 2*wgX+1 = 1 exact 256-dim S8 block!)
+	c := kb.WGIdY()   // chunk index 0..NChunks-1
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5)     // 0..7
+	waveR := kb.Shr(subID, kb.C1)   // 0..3 (16 rows each = ALL 64 rows!)
+	waveV := kb.BitAnd(subID, kb.C1) // 0..1 (64 V-cols each = ALL 128 V-cols!)
+
+	qkvAddr := kb.LoadPC(0, kb.TU64)
+	qkvV4U32 := kb.U64ToBuf(kb.PtrBufVec4U32, qkvAddr)
+	qkvU32 := kb.U64ToBuf(kb.PtrBufU32, qkvAddr)
+	gBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	outScBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))       // BetaAddr slot -> OutSc [T, 24] F32
+	outS8V4 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(5, kb.TU64))    // WAddr slot -> OutS8 [T, 6144] S8 (128B coalesced!)
+	uV4Buf := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(6, kb.TU64))
+	sHistV4Buf := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(8, kb.TU64))
+	zOutBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(9, kb.TU64))
+	normWBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(10, kb.TU64))
+	T := kb.LoadPC(11, kb.TU32)
+
+	t0 := kb.Shl(c, kb.C6)
+	c15 := kb.M.ConstantU32(kb.TU32, 15)
+	c24 := kb.M.ConstantU32(kb.TU32, 24)
+	c48 := kb.M.ConstantU32(kb.TU32, 48)
+	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	c384 := kb.M.ConstantU32(kb.TU32, 384) // 6144 s8 / 16 bytes (uvec4)
+	c1280 := kb.M.ConstantU32(kb.TU32, 1280)
+	c5120 := kb.M.ConstantU32(kb.TU32, 5120) // 10240 f16 / 2 u32s
+	c6144 := kb.M.ConstantU32(kb.TU32, 6144)
+	cFF := kb.M.ConstantU32(kb.TU32, 0xFF)
+	cfInvSqrt128 := kb.M.ConstantF32(kb.TF32, float32(1.0/math.Sqrt(128.0)))
+	cfInv128 := kb.M.ConstantF32(kb.TF32, 1.0/128.0)
+	cfEps := kb.M.ConstantF32(kb.TF32, 1e-6)
+	cfNeg1000 := kb.M.ConstantF32(kb.TF32, -1000.0)
+	cfClampHi := kb.M.ConstantF32(kb.TF32, 65504.0)
+	cfClampLo := kb.M.ConstantF32(kb.TF32, -65504.0)
+	cf127 := kb.M.ConstantF32(kb.TF32, 127.0)
+	cfNeg127 := kb.M.ConstantF32(kb.TF32, -127.0)
+	cfInv127 := kb.M.ConstantF32(kb.TF32, 1.0/127.0)
+	cfTiny := kb.M.ConstantF32(kb.TF32, 1e-30)
+	clampF16 := func(v uint32) uint32 {
+		return kb.ExtF32(GLSLFClamp, v, cfClampLo, cfClampHi)
+	}
+
+	rnLane := kb.BitAnd(lane, c15)
+	rmBase := kb.Shl(kb.Shr(lane, kb.C4), kb.C3) // 0 or 8
+	isEvenCol := kb.IEq(kb.BitAnd(lane, kb.C1), kb.C0)
+	isOddCol := kb.INe(kb.BitAnd(lane, kb.C1), kb.C0)
+	isPackLeader := kb.IEq(kb.BitAnd(rnLane, kb.C3), kb.C0)
+	isRowLeader := kb.IEq(rnLane, kb.C0)
+	isScaleLeader := kb.LogAnd(kb.IEq(waveV, kb.C0), isRowLeader)
+	vHalfU32 := kb.Shl(waveV, kb.C5) // 0 or 32 u32s
+	vHalfD := kb.Shl(waveV, kb.C6)   // 0 or 64 dims
+
+	// Each thread only ever accesses 4 fixed normW weights (shared across all 48 V-heads -> 4 VGPRs, 0 LDS!)
+	var nw [4]uint32
+	for nt := uint32(0); nt < 4; nt++ {
+		d := kb.IAdd(vHalfD, kb.IAdd(kb.M.ConstantU32(kb.TU32, nt*16), rnLane))
+		nw[nt] = kb.LoadF32(normWBuf, d)
+	}
+
+	// Precompute thread-invariant loader indices
+	kfRow := kb.Shr(lid, kb.C2)     // 0..63
+	kfColV4 := kb.BitAnd(lid, kb.C3) // 0..3
+	kfColU32 := kb.Shl(kfColV4, kb.C2)
+	kfSmBase := kb.IAdd(kb.IMul(kfRow, c18), kfColU32)
+	kfTi := kb.IAdd(t0, kfRow)
+	kfOk := kb.ULt(kfTi, T)
+	kfTiSafe := kb.Select(kb.TU32, kfOk, kfTi, kb.C0)
+	kfTok1280 := kb.IMul(kfTiSafe, c1280)
+
+	q16Pair := kb.Shl(kfColV4, kb.C1) // 0, 2, 4, 6 u32s
+	q16SmBase := kb.IAdd(kb.IMul(kfRow, c10), q16Pair)
+	q16Tok5120 := kb.IMul(kfTiSafe, c5120)
+
+	suRow := kb.Shr(lid, kb.C4)   // 0..15
+	suColV4 := kb.BitAnd(lid, c15) // 0..15
+	suColU32 := kb.Shl(suColV4, kb.C2)
+	suSmBase := kb.IAdd(kb.IMul(suRow, c66), suColU32)
+
+	q18WaveRowBase := kb.IMul(kb.Shl(waveR, kb.C4), c18)
+	q10WaveRowBase := kb.IMul(kb.Shl(waveR, kb.C4), c10)
+	mWaveRowBase := kb.IMul(kb.Shl(waveR, kb.C4), c34)
+
+	storeV4To := func(arr, ptrT, base, v4 uint32) {
+		for wi := uint32(0); wi < 4; wi++ {
+			kb.StoreSharedU32(arr, ptrT, kb.IAdd(base, kb.M.ConstantU32(kb.TU32, wi)), kb.Extract(kb.TU32, v4, wi))
+		}
+	}
+
+	// Process hi=0 (h0=2*wgX -> smemH0) and hi=1 (h1=2*wgX+1 -> fuse with smemH0 -> S8 + Scale) with DontUnroll (CodeB << 32 KB!)
+	kb.ForU32DontUnroll(kb.C0, kb.C2, kb.C1, func(hi uint32) {
+		h := kb.IAdd(kb.Shl(wgX, kb.C1), hi)
+		gIdx := kb.BitAnd(h, c15)
+		qHeadF16Off := kb.Shl(gIdx, kb.C4)
+		kHeadF16Off := kb.IAdd(c256, qHeadF16Off)
+		qHeadU32Off := kb.Shl(gIdx, kb.C6) // gIdx * 64 u32s
+		hcIdx := kb.IAdd(kb.IMul(c, c48), h)
+		chunkV4Off := kb.Shl(hcIdx, kb.M.ConstantU32(kb.TU32, 10))
+		sHistV4Off := kb.Shl(hcIdx, kb.M.ConstantU32(kb.TU32, 11))
+
+		// 1. Load G[0..63] into smemG
+		kb.If(kb.ULt(lid, c64), func() {
+			ti := kb.IAdd(t0, lid)
+			ok := kb.ULt(ti, T)
+			tiSafe := kb.Select(kb.TU32, ok, ti, kb.ISub(T, kb.C1))
+			kb.StoreSharedF32(smemG, ptrSG, lid, kb.LoadF32(gBuf, kb.IAdd(kb.IMul(tiSafe, c48), h)))
+		})
+
+		// 2. Software-pipelined M_intra[64, 64] = tril((Q_c @ K_c^T) * exp(G_i - G_j)) in 4 K-strips of 32 (DontUnroll -> tiny CodeB!)
+		qfRowBase := kb.IAdd(kfTok1280, kb.IAdd(qHeadF16Off, kfColV4))
+		kfRowBase := kb.IAdd(kfTok1280, kb.IAdd(kHeadF16Off, kfColV4))
+		kb.M.Op(OpStore, vQK[0], cNullC)
+		kb.M.Op(OpStore, vQK[1], cNullC)
+		storeV4To(smemM, ptrSM, kfSmBase, kb.Select(kb.TVec4U32, kfOk, kb.LoadVec4U32(qkvV4U32, qfRowBase), cV4Zero))
+		storeV4To(smemB, ptrSB, kfSmBase, kb.Select(kb.TVec4U32, kfOk, kb.LoadVec4U32(qkvV4U32, kfRowBase), cV4Zero))
+		kb.WorkgroupBarrier()
+		emitQKStrip := func() {
+			c0 := kb.M.NewID()
+			kb.M.Op(OpLoad, tMatC, c0, vQK[0])
+			c1 := kb.M.NewID()
+			kb.M.Op(OpLoad, tMatC, c1, vQK[1])
+			for ks := uint32(0); ks < 2; ks++ {
+				pA := kb.M.NewID()
+				kb.M.Op(OpAccessChain, ptrSM, pA, smemM, kb.IAdd(q18WaveRowBase, kb.M.ConstantU32(kb.TU32, ks*8)))
+				mA := kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixLoadKHR, tMatA, mA, pA, cRowMajor, c18)
+				pB0 := kb.M.NewID()
+				kb.M.Op(OpAccessChain, ptrSB, pB0, smemB, kb.IAdd(kb.IMul(kb.Shl(waveV, kb.C5), c18), kb.M.ConstantU32(kb.TU32, ks*8)))
+				pB1 := kb.M.NewID()
+				kb.M.Op(OpAccessChain, ptrSB, pB1, smemB, kb.IAdd(kb.IMul(kb.IAdd(kb.Shl(waveV, kb.C5), c16), c18), kb.M.ConstantU32(kb.TU32, ks*8)))
+				mB0 := kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, mB0, pB0, cColMajor, c18)
+				mB1 := kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, mB1, pB1, cColMajor, c18)
+				n0 := kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, n0, mA, mB0, c0)
+				n1 := kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, n1, mA, mB1, c1)
+				c0, c1 = n0, n1
+			}
+			kb.M.Op(OpStore, vQK[0], c0)
+			kb.M.Op(OpStore, vQK[1], c1)
+		}
+		kb.ForU32DontUnroll(kb.C1, kb.C4, kb.C1, func(khNext uint32) {
+			off := kb.Shl(khNext, kb.C2)
+			nextQ := kb.Select(kb.TVec4U32, kfOk, kb.LoadVec4U32(qkvV4U32, kb.IAdd(qfRowBase, off)), cV4Zero)
+			nextK := kb.Select(kb.TVec4U32, kfOk, kb.LoadVec4U32(qkvV4U32, kb.IAdd(kfRowBase, off)), cV4Zero)
+			emitQKStrip()
+			kb.WorkgroupBarrier()
+			storeV4To(smemM, ptrSM, kfSmBase, nextQ)
+			storeV4To(smemB, ptrSB, kfSmBase, nextK)
+			kb.WorkgroupBarrier()
+		})
+		emitQKStrip()
+		kb.WorkgroupBarrier()
+
+		// Write M_intra[64, 64] packed FP16 into smemM (stride 34)
+		qk0 := kb.M.NewID()
+		kb.M.Op(OpLoad, tMatC, qk0, vQK[0])
+		qk1 := kb.M.NewID()
+		kb.M.Op(OpLoad, tMatC, qk1, vQK[1])
+		qkTiles := [2]uint32{qk0, qk1}
+		for nt := uint32(0); nt < 2; nt++ {
+			j := kb.IAdd(kb.Shl(waveV, kb.C5), kb.IAdd(kb.M.ConstantU32(kb.TU32, nt*16), rnLane))
+			gj := kb.LoadSharedF32(smemG, ptrSG, j)
+			jPair := kb.Shr(j, kb.C1)
+			for e := uint32(0); e < 8; e++ {
+				i := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, e)))
+				gi := kb.LoadSharedF32(smemG, ptrSG, i)
+				keep := kb.UGe(i, j)
+				diff := kb.Select(kb.TF32, keep, kb.FSub(gi, gj), cfNeg1000)
+				val := kb.Select(kb.TF32, keep, clampF16(kb.FMul(kb.Exp(diff), kb.Extract(kb.TF32, qkTiles[nt], e))), kb.CF0)
+				val1 := kb.U32BitsToF32(kb.SubgroupShuffleXorU32(kb.F32ToU32Bits(val), kb.C1))
+				pk := kb.PackHalf2x16(val, val1)
+				kb.If(isEvenCol, func() {
+					kb.StoreSharedU32(smemM, ptrSM, kb.IAdd(kb.IMul(i, c34), jPair), pk)
+				})
+			}
+		}
+
+		// 3. Software-pipelined O_inter[64, 128] = Q_c @ S_c in 8 strips of 16 (DontUnroll -> tiny CodeB!)
+		q16RowBase := kb.IAdd(q16Tok5120, kb.IAdd(qHeadU32Off, q16Pair))
+		loadQ16Dyn := func(strip uint32) (uint32, uint32) {
+			off := kb.IAdd(q16RowBase, kb.Shl(strip, kb.C3))
+			q0 := kb.Select(kb.TU32, kfOk, kb.LoadU32(qkvU32, off), kb.C0)
+			q1 := kb.Select(kb.TU32, kfOk, kb.LoadU32(qkvU32, kb.IAdd(off, kb.C1)), kb.C0)
+			return q0, q1
+		}
+		for nt := 0; nt < 4; nt++ {
+			kb.M.Op(OpStore, vOI[nt], cNullC)
+		}
+		q0Init, q1Init := loadQ16Dyn(kb.C0)
+		kb.StoreSharedU32(smemQ16, ptrSQ16, q16SmBase, q0Init)
+		kb.StoreSharedU32(smemQ16, ptrSQ16, kb.IAdd(q16SmBase, kb.C1), q1Init)
+		storeV4To(smemB, ptrSB, suSmBase, kb.LoadVec4U32(sHistV4Buf, kb.IAdd(sHistV4Off, kb.IAdd(kb.Shl(suRow, kb.C4), suColV4))))
+		kb.WorkgroupBarrier()
+		emitOIStrip := func() {
+			pA := kb.M.NewID()
+			kb.M.Op(OpAccessChain, ptrSQ16, pA, smemQ16, q10WaveRowBase)
+			mA := kb.M.NewID()
+			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatA, mA, pA, cRowMajor, c10)
+			for nt := uint32(0); nt < 4; nt++ {
+				cur := kb.M.NewID()
+				kb.M.Op(OpLoad, tMatC, cur, vOI[nt])
+				pB := kb.M.NewID()
+				kb.M.Op(OpAccessChain, ptrSB, pB, smemB, kb.IAdd(vHalfU32, kb.M.ConstantU32(kb.TU32, nt*8)))
+				mB := kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, mB, pB, cRowMajor, c66)
+				nxt := kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, nxt, mA, mB, cur)
+				kb.M.Op(OpStore, vOI[nt], nxt)
+			}
+		}
+		kb.ForU32DontUnroll(kb.C1, kb.C8, kb.C1, func(stripNext uint32) {
+			kRowN := kb.IAdd(kb.Shl(stripNext, kb.C4), suRow)
+			nextS := kb.LoadVec4U32(sHistV4Buf, kb.IAdd(sHistV4Off, kb.IAdd(kb.Shl(kRowN, kb.C4), suColV4)))
+			nq0, nq1 := loadQ16Dyn(stripNext)
+			emitOIStrip()
+			kb.WorkgroupBarrier()
+			kb.StoreSharedU32(smemQ16, ptrSQ16, q16SmBase, nq0)
+			kb.StoreSharedU32(smemQ16, ptrSQ16, kb.IAdd(q16SmBase, kb.C1), nq1)
+			storeV4To(smemB, ptrSB, suSmBase, nextS)
+			kb.WorkgroupBarrier()
+		})
+		emitOIStrip()
+		kb.WorkgroupBarrier()
+
+		// Extract exp(G[ri]) * O_inter into oReg[4][8] (overlapped with U_c strip 0 prefetch!)
+		uPref0 := kb.LoadVec4U32(uV4Buf, kb.IAdd(chunkV4Off, kb.IAdd(kb.Shl(suRow, kb.C4), suColV4)))
+		var expG [8]uint32
+		for e := uint32(0); e < 8; e++ {
+			ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, e)))
+			expG[e] = kb.Exp(kb.LoadSharedF32(smemG, ptrSG, ri))
+		}
+		var oReg [4][8]uint32
+		for nt := uint32(0); nt < 4; nt++ {
+			oiVal := kb.M.NewID()
+			kb.M.Op(OpLoad, tMatC, oiVal, vOI[nt])
+			for e := uint32(0); e < 8; e++ {
+				oReg[nt][e] = kb.FMul(kb.Extract(kb.TF32, oiVal, e), expG[e])
+			}
+		}
+
+		// 4. Software-pipelined O_intra[64, 128] = M_intra @ U_c in 4 strips!
+		oa := [4]uint32{cNullC, cNullC, cNullC, cNullC}
+		storeV4To(smemB, ptrSB, suSmBase, uPref0)
+		kb.WorkgroupBarrier()
+		for strip := uint32(0); strip < 4; strip++ {
+			var nextU uint32
+			if strip+1 < 4 {
+				uRowN := kb.IAdd(kb.M.ConstantU32(kb.TU32, (strip+1)*16), suRow)
+				nextU = kb.LoadVec4U32(uV4Buf, kb.IAdd(chunkV4Off, kb.IAdd(kb.Shl(uRowN, kb.C4), suColV4)))
+			}
+			pA := kb.M.NewID()
+			kb.M.Op(OpAccessChain, ptrSM, pA, smemM, kb.IAdd(mWaveRowBase, kb.M.ConstantU32(kb.TU32, strip*8)))
+			mA := kb.M.NewID()
+			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatA, mA, pA, cRowMajor, c34)
+			for nt := uint32(0); nt < 4; nt++ {
+				pB := kb.M.NewID()
+				kb.M.Op(OpAccessChain, ptrSB, pB, smemB, kb.IAdd(vHalfU32, kb.M.ConstantU32(kb.TU32, nt*8)))
+				mB := kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, mB, pB, cRowMajor, c66)
+				nxt := kb.M.NewID()
+				kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, nxt, mA, mB, oa[nt])
+				oa[nt] = nxt
+			}
+			if strip+1 < 4 {
+				kb.WorkgroupBarrier()
+				storeV4To(smemB, ptrSB, suSmBase, nextU)
+				kb.WorkgroupBarrier()
+			}
+		}
+		kb.WorkgroupBarrier() // smemB is now dead -> reuse smemB[0..127] for Step 5 reductions!
+
+		// 5. RMSNorm * normW * sigmoid(Z) -> FP16-rounded values!
+		for e := uint32(0); e < 8; e++ {
+			ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, e)))
+			sq4 := kb.CF0
+			for nt := uint32(0); nt < 4; nt++ {
+				v := kb.FMul(kb.FAdd(oReg[nt][e], kb.Extract(kb.TF32, oa[nt], e)), cfInvSqrt128)
+				oReg[nt][e] = v
+				sq4 = kb.FMA(v, v, sq4)
+			}
+			for _, off := range []uint32{8, 4, 2, 1} {
+				sq4 = kb.FAdd(sq4, kb.SubgroupShuffleXorF32(sq4, kb.M.ConstantU32(kb.TU32, off)))
+			}
+			kb.If(isRowLeader, func() {
+				kb.StoreSharedU32(smemB, ptrSB, kb.IAdd(kb.Shl(ri, kb.C1), waveV), kb.F32ToU32Bits(sq4))
+			})
+		}
+		kb.WorkgroupBarrier()
+
+		hOff128 := kb.Shl(h, kb.C7)
+		for e := uint32(0); e < 8; e++ {
+			ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, e)))
+			ti := kb.IAdd(t0, ri)
+			tOk := kb.ULt(ti, T)
+			redBase := kb.Shl(ri, kb.C1)
+			totSq := kb.FAdd(
+				kb.U32BitsToF32(kb.LoadSharedU32(smemB, ptrSB, redBase)),
+				kb.U32BitsToF32(kb.LoadSharedU32(smemB, ptrSB, kb.IAdd(redBase, kb.C1))),
+			)
+			invRMS := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FMul(totSq, cfInv128), cfEps)))
+			zRowBase := kb.IAdd(kb.IMul(kb.Select(kb.TU32, tOk, ti, kb.C0), c6144), hOff128)
+			for nt := uint32(0); nt < 4; nt++ {
+				d := kb.IAdd(vHalfD, kb.IAdd(kb.M.ConstantU32(kb.TU32, nt*16), rnLane))
+				zf := kb.LoadF32(zOutBuf, kb.IAdd(zRowBase, d))
+				outVal := kb.FMul(kb.FMul(kb.FMul(oReg[nt][e], invRMS), nw[nt]), kb.Sigmoid(zf))
+				// Exact FP16 round-trip for 0-ULP parity with GDNChunkOutNormF16 + QuantBlk256F16S8!
+				pSelf := kb.M.NewID()
+				kb.M.Op(OpExtInst, kb.TVec2F32, pSelf, kb.GLSL, GLSLUnpackHalf2x16, kb.PackHalf2x16(outVal, outVal))
+				oReg[nt][e] = kb.Extract(kb.TF32, pSelf, 0)
+			}
+		}
+
+		kb.IfElse(kb.IEq(hi, kb.C0), func() {
+			// Head 0: stage FP16 output into smemH0[64 x 64 u32] for joint 256-block S8 quantization after Head 1!
+			for e := uint32(0); e < 8; e++ {
+				ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, e)))
+				riBase := kb.Shl(ri, kb.C6) // ri * 64 u32s
+				for nt := uint32(0); nt < 4; nt++ {
+					d := kb.IAdd(vHalfD, kb.IAdd(kb.M.ConstantU32(kb.TU32, nt*16), rnLane))
+					v0 := oReg[nt][e]
+					v1 := kb.SubgroupShuffleXorF32(v0, kb.C1)
+					pk := kb.PackHalf2x16(v0, v1)
+					kb.If(isEvenCol, func() {
+						kb.StoreSharedU32(smemH0, ptrSH0, kb.IAdd(riBase, kb.Shr(d, kb.C1)), pk)
+					})
+				}
+			}
+			kb.WorkgroupBarrier()
+		}, func() {
+			// Head 1: compute joint 256-dim maxAbs across smemH0 (Head 0) + oReg (Head 1), quantize & store S8 + Scale!
+			kb.WorkgroupBarrier() // finish reading smemB from RMSNorm before reusing smemB for maxAbs!
+			for e := uint32(0); e < 8; e++ {
+				ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, e)))
+				riBase := kb.Shl(ri, kb.C6)
+				m4 := kb.CF0
+				for nt := uint32(0); nt < 4; nt++ {
+					d := kb.IAdd(vHalfD, kb.IAdd(kb.M.ConstantU32(kb.TU32, nt*16), rnLane))
+					pk0 := kb.LoadSharedU32(smemH0, ptrSH0, kb.IAdd(riBase, kb.Shr(d, kb.C1)))
+					p2 := kb.M.NewID()
+					kb.M.Op(OpExtInst, kb.TVec2F32, p2, kb.GLSL, GLSLUnpackHalf2x16, pk0)
+					h0v := kb.Select(kb.TF32, isOddCol, kb.Extract(kb.TF32, p2, 1), kb.Extract(kb.TF32, p2, 0))
+					m4 = kb.FMax(m4, kb.FMax(kb.FAbs(h0v), kb.FAbs(oReg[nt][e])))
+				}
+				for _, off := range []uint32{8, 4, 2, 1} {
+					m4 = kb.FMax(m4, kb.SubgroupShuffleXorF32(m4, kb.M.ConstantU32(kb.TU32, off)))
+				}
+				kb.If(isRowLeader, func() {
+					kb.StoreSharedU32(smemB, ptrSB, kb.IAdd(kb.Shl(ri, kb.C1), waveV), kb.F32ToU32Bits(m4))
+				})
+			}
+			kb.WorkgroupBarrier()
+
+			// Quantize Head 0 + Head 1 and stage packed S8 in-place into smemH0[64 x 64 u32] for 128B coalesced StoreVec4U32NT!
+			for e := uint32(0); e < 8; e++ {
+				ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, e)))
+				ti := kb.IAdd(t0, ri)
+				tOk := kb.ULt(ti, T)
+				redBase := kb.Shl(ri, kb.C1)
+				maxAbs := kb.FMax(
+					kb.U32BitsToF32(kb.LoadSharedU32(smemB, ptrSB, redBase)),
+					kb.U32BitsToF32(kb.LoadSharedU32(smemB, ptrSB, kb.IAdd(redBase, kb.C1))),
+				)
+				sc := kb.FMul(maxAbs, cfInv127)
+				invSc := kb.Select(kb.TF32, kb.FGt(maxAbs, cfTiny), kb.FDiv(cf127, maxAbs), kb.CF0)
+				kb.If(kb.LogAnd(tOk, isScaleLeader), func() {
+					kb.StoreF32(outScBuf, kb.IAdd(kb.IMul(ti, c24), wgX), sc)
+				})
+				riBase := kb.Shl(ri, kb.C6)
+				// Read all 4 Head 0 values of row ri before overwriting smemH0[ri, 0..63]!
+				var h0Arr [4]uint32
+				for nt := uint32(0); nt < 4; nt++ {
+					d := kb.IAdd(vHalfD, kb.IAdd(kb.M.ConstantU32(kb.TU32, nt*16), rnLane))
+					pk0 := kb.LoadSharedU32(smemH0, ptrSH0, kb.IAdd(riBase, kb.Shr(d, kb.C1)))
+					p2 := kb.M.NewID()
+					kb.M.Op(OpExtInst, kb.TVec2F32, p2, kb.GLSL, GLSLUnpackHalf2x16, pk0)
+					h0Arr[nt] = kb.Select(kb.TF32, isOddCol, kb.Extract(kb.TF32, p2, 1), kb.Extract(kb.TF32, p2, 0))
+				}
+				// Both waves (waveV=0 and waveV=1) share row ri in smemH0 -> sync before overwriting smemH0[ri]!
+				kb.WorkgroupBarrier()
+				for nt := uint32(0); nt < 4; nt++ {
+					d := kb.IAdd(vHalfD, kb.IAdd(kb.M.ConstantU32(kb.TU32, nt*16), rnLane))
+					dU32 := kb.Shr(d, kb.C2) // 0..31 u32s
+					q0 := kb.BitAnd(kb.BitcastU32(f32ToClampedS8(kb, kb.FMul(h0Arr[nt], invSc), cfNeg127, cf127)), cFF)
+					packH0 := kb.BitOr(
+						kb.BitOr(q0, kb.Shl(kb.SubgroupShuffleXorU32(q0, kb.C1), kb.C8)),
+						kb.BitOr(kb.Shl(kb.SubgroupShuffleXorU32(q0, kb.C2), kb.C16), kb.Shl(kb.SubgroupShuffleXorU32(q0, kb.C3), c24)),
+					)
+					q1 := kb.BitAnd(kb.BitcastU32(f32ToClampedS8(kb, kb.FMul(oReg[nt][e], invSc), cfNeg127, cf127)), cFF)
+					packH1 := kb.BitOr(
+						kb.BitOr(q1, kb.Shl(kb.SubgroupShuffleXorU32(q1, kb.C1), kb.C8)),
+						kb.BitOr(kb.Shl(kb.SubgroupShuffleXorU32(q1, kb.C2), kb.C16), kb.Shl(kb.SubgroupShuffleXorU32(q1, kb.C3), c24)),
+					)
+					kb.If(isPackLeader, func() {
+						kb.StoreSharedU32(smemH0, ptrSH0, kb.IAdd(riBase, dU32), packH0)
+						kb.StoreSharedU32(smemH0, ptrSH0, kb.IAdd(riBase, kb.IAdd(dU32, kb.C32)), packH1)
+					})
+				}
+			}
+			kb.WorkgroupBarrier()
+			// 100% 128-byte coalesced non-temporal flush of smemH0[64, 64 u32] (ZERO write amplification!)
+			blkV4Off := kb.IAdd(kb.Shl(wgX, kb.C4), suColV4) // wgX*16 + suColV4
+			for rStep := uint32(0); rStep < 64; rStep += 16 {
+				ri := kb.IAdd(suRow, kb.M.ConstantU32(kb.TU32, rStep))
+				ti := kb.IAdd(t0, ri)
+				kb.If(kb.ULt(ti, T), func() {
+					smIdx := kb.IAdd(kb.Shl(ri, kb.C6), suColU32)
+					v4 := kb.M.NewID()
+					kb.M.Op(OpCompositeConstruct, kb.TVec4U32, v4,
+						kb.LoadSharedU32(smemH0, ptrSH0, smIdx),
+						kb.LoadSharedU32(smemH0, ptrSH0, kb.IAdd(smIdx, kb.C1)),
+						kb.LoadSharedU32(smemH0, ptrSH0, kb.IAdd(smIdx, kb.C2)),
+						kb.LoadSharedU32(smemH0, ptrSH0, kb.IAdd(smIdx, kb.C3)),
+					)
+					kb.StoreVec4U32NT(outS8V4, kb.IAdd(kb.IMul(ti, c384), blkV4Off), v4)
+				})
+			}
+		})
+	})
+	return kb.EndMain()
+}

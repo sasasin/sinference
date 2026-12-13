@@ -1,6 +1,7 @@
 package spirv
 
 import (
+	"encoding/binary"
 	"math"
 	"math/rand"
 	"testing"
@@ -813,6 +814,386 @@ func TestPrefillMoEV2R9700(t *testing.T) {
 	if maxQDiff > 1e-4 || kMism > 8 {
 		t.Fatalf("PrefillQSANormRoPEKV MISMATCH: maxQDiff=%.2e kvByteMism=%d", maxQDiff, kMism)
 	}
+}
+
+func TestPrefillMoEV2TailR9700(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+	ctx.SetCapturePipelineStats(true)
+
+	pool, _ := ctx.CreateCommandPool()
+	defer ctx.DestroyCommandPool(pool)
+	cb, _ := ctx.AllocCommandBuffer(pool)
+
+	logStats := func(name string, p *vk.ComputePipeline) {
+		if stats, _, err := ctx.GetPipelineStats(p); err == nil {
+			var vgpr, spill, code, lds, waves int64
+			for _, s := range stats {
+				switch s.Name {
+				case "VGPRs":
+					vgpr = int64(s.ValueFloat())
+				case "Spilled VGPRs":
+					spill = int64(s.ValueFloat())
+				case "Code size":
+					code = int64(s.ValueFloat())
+				case "LDS size":
+					lds = int64(s.ValueFloat())
+				case "Subgroups per SIMD":
+					waves = int64(s.ValueFloat())
+				}
+			}
+			t.Logf("RADV Stats %-28s: VGPR=%3d Spill=%d CodeB=%5d LDS=%5d W/SM=%2d", name, vgpr, spill, code, lds, waves)
+			if spill > 0 {
+				t.Errorf("%s has %d VGPR spills!", name, spill)
+			}
+			if code > 32768 {
+				t.Errorf("%s CodeB=%d > 32768!", name, code)
+			}
+			if waves < 8 {
+				t.Errorf("%s W/SM=%d < 8!", name, waves)
+			}
+		}
+	}
+
+	pcSz := uint32(unsafe.Sizeof(GroupedFusedMoEV2PushConst{}))
+	pGuRef := make(map[string]*vk.ComputePipeline)
+	pGuTail := make(map[string]*vk.ComputePipeline)
+	for _, tc := range []struct {
+		name string
+		typ  gguf.TensorType
+		q    int
+	}{
+		{"IQ2_S_32", gguf.TypeIQ2_S, 32},
+		{"IQ2_S_64", gguf.TypeIQ2_S, 64},
+		{"IQ2_XXS_32", gguf.TypeIQ2_XXS, 32},
+		{"IQ2_XXS_64", gguf.TypeIQ2_XXS, 64},
+		{"Q2_0_32", gguf.TypeQ2_0, 32},
+		{"Q2_0_64", gguf.TypeQ2_0, 64},
+	} {
+		spvR := GroupedFusedMoEGateUpS8V2Shader(tc.typ, tc.q)
+		pR, err := ctx.CreateComputePipeline(spvR, pcSz, 32)
+		if err != nil {
+			t.Fatalf("compile ref %s: %v", tc.name, err)
+		}
+		defer ctx.DestroyComputePipeline(pR)
+		pGuRef[tc.name] = pR
+
+		spvT := GroupedFusedMoEGateUpS8V2TailShader(tc.typ, tc.q)
+		validateSPIRVIfToolAvailable(t, "FusedMoEGuTail_"+tc.name, spvT)
+		pT, err := ctx.CreateComputePipeline(spvT, pcSz, 32)
+		if err != nil {
+			t.Fatalf("compile tail %s: %v", tc.name, err)
+		}
+		defer ctx.DestroyComputePipeline(pT)
+		logStats("FusedMoEGuTail_"+tc.name, pT)
+		pGuTail[tc.name] = pT
+	}
+
+	pDnRef := make(map[gguf.TensorType]*vk.ComputePipeline)
+	pDnTail := make(map[gguf.TensorType]*vk.ComputePipeline)
+	for _, tc := range []struct {
+		name string
+		typ  gguf.TensorType
+	}{
+		{"IQ4_NL", gguf.TypeIQ4_NL},
+		{"Q2_0", gguf.TypeQ2_0},
+		{"Q5_0", gguf.TypeQ5_0},
+	} {
+		pR, err := ctx.CreateComputePipeline(GroupedFusedMoEDownS8V2Shader(tc.typ), pcSz, 32)
+		if err != nil {
+			t.Fatalf("compile dn ref %s: %v", tc.name, err)
+		}
+		defer ctx.DestroyComputePipeline(pR)
+		pDnRef[tc.typ] = pR
+
+		spvT := GroupedFusedMoEDownS8V2TailShader(tc.typ)
+		validateSPIRVIfToolAvailable(t, "FusedMoEDnTail_"+tc.name, spvT)
+		pT, err := ctx.CreateComputePipeline(spvT, pcSz, 32)
+		if err != nil {
+			t.Fatalf("compile dn tail %s: %v", tc.name, err)
+		}
+		defer ctx.DestroyComputePipeline(pT)
+		logStats("FusedMoEDnTail_"+tc.name, pT)
+		pDnTail[tc.typ] = pT
+	}
+
+	mkHost := func(n int) *vk.Buffer {
+		b, err := ctx.CreateBuffer(uint64(n), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = ctx.MapBuffer(b)
+		return b
+	}
+	rng := rand.New(rand.NewSource(123))
+	const D, F = 2560, 640
+	const T = 53 // non-multiple of 16, <= 64!
+
+	lutIQ2S := mkHost(1024 * 8)
+	lutIQ2XXS := mkHost(256 * 8)
+	lutSgn := mkHost(128)
+	lutIQ4 := mkHost(16)
+	defer func() {
+		for _, b := range []*vk.Buffer{lutIQ2S, lutIQ2XXS, lutSgn, lutIQ4} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+	for i, v := range quant.IQ2SGrid() {
+		binary.LittleEndian.PutUint64(unsafe.Slice((*byte)(lutIQ2S.Mapped), 1024*8)[i*8:], v)
+	}
+	for i, v := range quant.IQ2XXSGrid() {
+		binary.LittleEndian.PutUint64(unsafe.Slice((*byte)(lutIQ2XXS.Mapped), 256*8)[i*8:], v)
+	}
+	copy(unsafe.Slice((*byte)(lutSgn.Mapped), 128), quant.KSignsIQ2XS()[:])
+	for i, v := range quant.KValuesIQ4NL() {
+		unsafe.Slice((*int8)(lutIQ4.Mapped), 16)[i] = v
+	}
+
+	xS8 := mkHost(T * D)
+	xSc := mkHost(T * (D / 256) * 4)
+	bkt := mkHost(T * 4)
+	jobsB := mkHost(48)
+	tilesB := mkHost(8)
+	wG := mkHost(F * 820)
+	wU := mkHost(F * 820)
+	wD := mkHost(D * 440)
+	hidRef := mkHost(T * F)
+	hidTail := mkHost(T * F)
+	scRef := mkHost(T * (F / 32) * 4)
+	scTail := mkHost(T * (F / 32) * 4)
+	outRef := mkHost(T * D * 2)
+	outTail := mkHost(T * D * 2)
+	defer func() {
+		for _, b := range []*vk.Buffer{xS8, xSc, bkt, jobsB, tilesB, wG, wU, wD, hidRef, hidTail, scRef, scTail, outRef, outTail} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+	for i := range unsafe.Slice((*byte)(xS8.Mapped), T*D) {
+		unsafe.Slice((*byte)(xS8.Mapped), T*D)[i] = byte(rng.Intn(256))
+	}
+	for i := range unsafe.Slice((*float32)(xSc.Mapped), T*(D/256)) {
+		unsafe.Slice((*float32)(xSc.Mapped), T*(D/256))[i] = 0.01 + float32(rng.Float64()*0.05)
+	}
+	for i := 0; i < T; i++ {
+		unsafe.Slice((*uint32)(bkt.Mapped), T)[i] = uint32(T - 1 - i)
+	}
+	for i := range unsafe.Slice((*byte)(wG.Mapped), F*820) {
+		unsafe.Slice((*byte)(wG.Mapped), F*820)[i] = byte(rng.Intn(256))
+		unsafe.Slice((*byte)(wU.Mapped), F*820)[i] = byte(rng.Intn(256))
+	}
+	// Set clean FP16 scales in wG/wU/wD so no NaN/Inf
+	for r := 0; r < F; r++ {
+		for b := 0; b < 10; b++ {
+			binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(wG.Mapped), F*820)[r*820+b*82:], 0x3400)
+			binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(wU.Mapped), F*820)[r*820+b*82:], 0x3400)
+			binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(wG.Mapped), F*820)[r*660+b*66:], 0x3400)
+			binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(wU.Mapped), F*820)[r*660+b*66:], 0x3400)
+		}
+		for b := 0; b < 40; b++ {
+			binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(wG.Mapped), F*820)[r*720+b*18:], 0x3400)
+			binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(wU.Mapped), F*820)[r*720+b*18:], 0x3400)
+		}
+	}
+	for i := range unsafe.Slice((*byte)(wD.Mapped), D*440) {
+		unsafe.Slice((*byte)(wD.Mapped), D*440)[i] = byte(rng.Intn(256))
+	}
+	for r := 0; r < D; r++ {
+		for b := 0; b < 20; b++ {
+			binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(wD.Mapped), D*440)[r*360+b*18:], 0x3400)
+			binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(wD.Mapped), D*440)[r*440+b*22:], 0x3400)
+		}
+		for b := 0; b < 10; b++ {
+			binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(wD.Mapped), D*440)[r*180+b*18:], 0x3400)
+		}
+	}
+	unsafe.Slice((*MoEGroupJob)(jobsB.Mapped), 1)[0] = MoEGroupJob{
+		BDAGate: wG.BDA, BDAUp: wU.BDA, BDADown: wD.BDA,
+		TokOff: 0, TokCnt: T, OutOff: 0,
+	}
+	unsafe.Slice((*uint32)(tilesB.Mapped), 2)[0] = 0
+	unsafe.Slice((*uint32)(tilesB.Mapped), 2)[1] = 0
+
+	// 1. Verify bit-exact GateUp Tail vs Ref across all 6 variants
+	for _, tc := range []struct {
+		name      string
+		l1, l2    uint64
+		q         int
+	}{
+		{"IQ2_S_32", lutIQ2S.BDA, 0, 32},
+		{"IQ2_S_64", lutIQ2S.BDA, 0, 64},
+		{"IQ2_XXS_32", lutIQ2XXS.BDA, lutSgn.BDA, 32},
+		{"IQ2_XXS_64", lutIQ2XXS.BDA, lutSgn.BDA, 64},
+		{"Q2_0_32", 0, 0, 32},
+		{"Q2_0_64", 0, 0, 64},
+	} {
+		pcR := GroupedFusedMoEV2PushConst{
+			JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XS8Addr: xS8.BDA, XScAddr: xSc.BDA,
+			BucketIdx: bkt.BDA, OutAddr: hidRef.BDA, OutScAddr: scRef.BDA, LUTAddr: tc.l1, LUT2Addr: tc.l2,
+			N: F, K: D, TotalMTiles: 1,
+		}
+		pcT := pcR
+		pcT.OutAddr = hidTail.BDA
+		pcT.OutScAddr = scTail.BDA
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pGuRef[tc.name], unsafe.Pointer(&pcR), pcSz, F/64, 1, 1)
+		ctx.CmdBindDispatch(cb, pGuTail[tc.name], unsafe.Pointer(&pcT), pcSz, F/128, 1, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+		s1 := unsafe.Slice((*int8)(hidRef.Mapped), T*F)
+		s2 := unsafe.Slice((*int8)(hidTail.Mapped), T*F)
+		mism := 0
+		for i := range s1 {
+			if s1[i] != s2[i] {
+				mism++
+			}
+		}
+		nSc := T * (F / tc.q)
+		sc1 := unsafe.Slice((*float32)(scRef.Mapped), nSc)
+		sc2 := unsafe.Slice((*float32)(scTail.Mapped), nSc)
+		scMism := 0
+		for i := 0; i < nSc; i++ {
+			if math.Abs(float64(sc1[i]-sc2[i])) > 1e-6 {
+				scMism++
+			}
+		}
+		t.Logf("GateUpTail %-10s vs M128 (T=%d): s8Mism=%d/%d scMism=%d/%d", tc.name, T, mism, T*F, scMism, nSc)
+		if mism > 0 || scMism > 0 {
+			t.Fatalf("GateUpTail %s MISMATCH!", tc.name)
+		}
+	}
+
+	// 2. Verify bit-exact Down Tail vs Ref across all 3 variants
+	for _, tc := range []struct {
+		name string
+		typ  gguf.TensorType
+		l1   uint64
+		q    int
+	}{
+		{"IQ4_NL", gguf.TypeIQ4_NL, lutIQ4.BDA, 32},
+		{"Q2_0", gguf.TypeQ2_0, 0, 64},
+		{"Q5_0", gguf.TypeQ5_0, 0, 32},
+	} {
+		// Populate hidRef + scRef with valid random S8 & scales
+		for i := range unsafe.Slice((*byte)(hidRef.Mapped), T*F) {
+			unsafe.Slice((*byte)(hidRef.Mapped), T*F)[i] = byte(rng.Intn(256))
+		}
+		for i := range unsafe.Slice((*float32)(scRef.Mapped), T*(F/tc.q)) {
+			unsafe.Slice((*float32)(scRef.Mapped), T*(F/tc.q))[i] = 0.01 + float32(rng.Float64()*0.05)
+		}
+		pcR := GroupedFusedMoEV2PushConst{
+			JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XS8Addr: hidRef.BDA, XScAddr: scRef.BDA,
+			OutAddr: outRef.BDA, LUTAddr: tc.l1, N: D, K: F, TotalMTiles: 1,
+		}
+		pcT := pcR
+		pcT.OutAddr = outTail.BDA
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pDnRef[tc.typ], unsafe.Pointer(&pcR), pcSz, D/128, 1, 1)
+		ctx.CmdBindDispatch(cb, pDnTail[tc.typ], unsafe.Pointer(&pcT), pcSz, D/MoEDownTailNTile(tc.typ), 1, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+		o1 := unsafe.Slice((*uint16)(outRef.Mapped), T*D)
+		o2 := unsafe.Slice((*uint16)(outTail.Mapped), T*D)
+		mism := 0
+		for i := range o1 {
+			if o1[i] != o2[i] {
+				mism++
+			}
+		}
+		t.Logf("DownTail %-6s vs M128 (T=%d): exactDiff=%d/%d", tc.name, T, mism, T*D)
+		if mism > 0 {
+			t.Fatalf("DownTail %s MISMATCH!", tc.name)
+		}
+	}
+
+	// 3. Interleaved speed benchmark: 256 tail experts x 48 tokens (realistic 16K prefill tail workload!)
+	allocDev := func(n uint64) *vk.Buffer {
+		b, err := ctx.CreateBuffer(n, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	const nExp, tokPerExp = 256, 48
+	const totTok = nExp * tokPerExp
+	dX := allocDev(16384 * D)
+	dXSc := allocDev(16384 * 10 * 4)
+	dW := allocDev(nExp * F * 820)
+	dWD := allocDev(nExp * D * 360)
+	dHid := allocDev(totTok * F)
+	dHidSc := allocDev(totTok * (F / 32) * 4)
+	dOut := allocDev(totTok * D * 2)
+	bktB := mkHost(totTok * 4)
+	jB := mkHost(nExp * 48)
+	tB := mkHost(nExp * 8)
+	defer func() {
+		for _, b := range []*vk.Buffer{dX, dXSc, dW, dWD, dHid, dHidSc, dOut, bktB, jB, tB} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+	for i := 0; i < totTok; i++ {
+		unsafe.Slice((*uint32)(bktB.Mapped), totTok)[i] = uint32((i * 131) % 16384)
+	}
+	js := unsafe.Slice((*MoEGroupJob)(jB.Mapped), nExp)
+	ts := unsafe.Slice((*uint32)(tB.Mapped), nExp*2)
+	for e := 0; e < nExp; e++ {
+		js[e] = MoEGroupJob{
+			BDAGate: dW.BDA + uint64(e)*F*820,
+			BDAUp:   dW.BDA + uint64((e+1)%nExp)*F*820,
+			BDADown: dWD.BDA + uint64(e)*D*360,
+			TokOff:  uint32(e * tokPerExp),
+			TokCnt:  tokPerExp,
+			OutOff:  uint32(e * tokPerExp),
+		}
+		ts[e*2+0] = uint32(e)
+		ts[e*2+1] = 0
+	}
+	qp, _ := ctx.CreateTimestampPool(4)
+	defer ctx.DestroyQueryPool(qp)
+	bench := func(p *vk.ComputePipeline, pc GroupedFusedMoEV2PushConst, gx, gy uint32) float64 {
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdResetQueries(cb, qp, 0, 2)
+		ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+		ctx.CmdBindDispatch(cb, p, unsafe.Pointer(&pc), pcSz, gx, gy, 1)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+		_ = ctx.EndCmd(cb)
+		_ = ctx.SubmitAndWait(0, cb)
+		qv, _ := ctx.GetTimestamps(qp, 0, 2)
+		return float64(qv[1]-qv[0]) * float64(ctx.Info.TimestampPeriodNS) / 1e6
+	}
+	pcGU := GroupedFusedMoEV2PushConst{
+		JobsAddr: jB.BDA, TileMapAddr: tB.BDA, XS8Addr: dX.BDA, XScAddr: dXSc.BDA,
+		BucketIdx: bktB.BDA, OutAddr: dHid.BDA, OutScAddr: dHidSc.BDA, LUTAddr: lutIQ2S.BDA,
+		N: F, K: D, TotalMTiles: nExp,
+	}
+	pcDn := GroupedFusedMoEV2PushConst{
+		JobsAddr: jB.BDA, TileMapAddr: tB.BDA, XS8Addr: dHid.BDA, XScAddr: dHidSc.BDA,
+		OutAddr: dOut.BDA, LUTAddr: lutIQ4.BDA, N: D, K: F, TotalMTiles: nExp,
+	}
+	var guR, guT, dnIR, dnIT, dnQR, dnQT float64
+	const iters = 6
+	for i := 0; i < iters+2; i++ {
+		a := bench(pGuRef["IQ2_S_32"], pcGU, F/64, nExp)
+		b := bench(pGuTail["IQ2_S_32"], pcGU, F/128, nExp)
+		c := bench(pDnRef[gguf.TypeIQ4_NL], pcDn, D/128, nExp)
+		d := bench(pDnTail[gguf.TypeIQ4_NL], pcDn, D/MoEDownTailNTile(gguf.TypeIQ4_NL), nExp)
+		e := bench(pDnRef[gguf.TypeQ2_0], pcDn, D/128, nExp)
+		f := bench(pDnTail[gguf.TypeQ2_0], pcDn, D/MoEDownTailNTile(gguf.TypeQ2_0), nExp)
+		if i >= 2 {
+			guR += a; guT += b; dnIR += c; dnIT += d; dnQR += e; dnQT += f
+		}
+	}
+	t.Logf("Bench 256 tail exp x %d tok (avg %d): GU_IQ2S %.3f -> %.3f ms (%.2fx!) | Dn_IQ4NL %.3f -> %.3f ms (%.2fx!) | Dn_Q2_0 %.3f -> %.3f ms (%.2fx!)",
+		tokPerExp, iters,
+		guR/iters, guT/iters, guR/guT,
+		dnIR/iters, dnIT/iters, dnIR/dnIT,
+		dnQR/iters, dnQT/iters, dnQR/dnQT)
 }
 
 func TestPrefillPLER9700(t *testing.T) {

@@ -356,6 +356,67 @@ func TestPrefillQSAv2R9700(t *testing.T) {
 	if cosA < 0.9999 || cosA3 < 0.9995 || cosA4 < 0.9995 || cosA5 < 0.9995 {
 		t.Fatalf("QSAPrefillAttn mismatch: v2=%.7f v3=%.7f v4=%.7f v5=%.7f", cosA, cosA3, cosA4, cosA5)
 	}
+	// Verify V5 Pad=2 fused per-256 S8 output matches V5 Pad=1 + QuantizePerBlock256FP16ToS8 bit-for-bit (within FP16 rounding)!
+	pQuantF16S8, err := ctx.CreateComputePipeline(QuantizePerBlock256FP16ToS8Shader(), uint32(unsafe.Sizeof(QuantPushConst{})), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyComputePipeline(pQuantF16S8)
+	out5F16 := mkHost(aT * 6144 * 2)
+	out5RefS8 := mkHost(aT * 6144)
+	out5RefSc := mkHost(aT * 24 * 4)
+	out5S8 := mkHost(aT*6144 + aT*24*4 + 64)
+	defer func() {
+		ctx.DestroyBuffer(out5F16)
+		ctx.DestroyBuffer(out5RefS8)
+		ctx.DestroyBuffer(out5RefSc)
+		ctx.DestroyBuffer(out5S8)
+	}()
+	pcA5F16 := pcA1
+	pcA5F16.OutAddr = out5F16.BDA
+	pcA5F16.Pad = 1
+	pcQ := QuantPushConst{SrcAddr: out5F16.BDA, DstAddr: out5RefS8.BDA, ScaleAddr: out5RefSc.BDA, Rows: aT, Cols: 6144}
+	pcA5S8 := pcA1
+	pcA5S8.OutAddr = out5S8.BDA
+	pcA5S8.OutScaleAddr = out5S8.BDA + aT*6144
+	pcA5S8.Pad = 2
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, pAttV5, unsafe.Pointer(&pcA5F16), uint32(unsafe.Sizeof(pcA5F16)), 2, aT, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, pQuantF16S8, unsafe.Pointer(&pcQ), uint32(unsafe.Sizeof(pcQ)), 24, aT, 1)
+	ctx.CmdBindDispatch(cb, pAttV5, unsafe.Pointer(&pcA5S8), uint32(unsafe.Sizeof(pcA5S8)), 2, aT, 1)
+	_ = ctx.EndCmd(cb)
+	if err := ctx.SubmitAndWait(0, cb); err != nil {
+		t.Fatal(err)
+	}
+	s8Out := unsafe.Slice((*int8)(out5S8.Mapped), aT*6144)
+	scOut := unsafe.Slice((*float32)(unsafe.Add(out5S8.Mapped, aT*6144)), aT*24)
+	s8Ref := unsafe.Slice((*int8)(out5RefS8.Mapped), aT*6144)
+	scRef := unsafe.Slice((*float32)(out5RefSc.Mapped), aT*24)
+	maxScDiffS8 := float32(0)
+	maxS8Diff := 0
+	for i := range scOut {
+		d := scOut[i] - scRef[i]
+		if d < 0 {
+			d = -d
+		}
+		if d > maxScDiffS8 {
+			maxScDiffS8 = d
+		}
+	}
+	for i := range s8Out {
+		d := int(s8Out[i]) - int(s8Ref[i])
+		if d < 0 {
+			d = -d
+		}
+		if d > maxS8Diff {
+			maxS8Diff = d
+		}
+	}
+	t.Logf("QSAPrefillAttnV5 Pad=2 vs Pad=1+Quant: maxScDiff=%g maxS8Diff=%d", maxScDiffS8, maxS8Diff)
+	if maxScDiffS8 > 1e-4 || maxS8Diff > 1 {
+		t.Fatalf("QSAPrefillAttnV5 Pad=2 mismatch: maxScDiff=%g maxS8Diff=%d", maxScDiffS8, maxS8Diff)
+	}
 
 	// 4. Speed benchmark at 18K (12 layers extrapolated!): Scorer (T=2048, NBlocks=4608) & Attn (T=18432, width=2048)!
 	allocDev := func(bytes uint64) *vk.Buffer {
