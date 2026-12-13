@@ -210,7 +210,7 @@ type SessionState struct {
 	qsaVScale []*vk.Buffer // [resPages * lay.vScBytes]
 	kvLayers  []*kvLayerStore
 	idxKRaw   [][][]float32
-	idxPooled [][][]float32
+	idxPooled [][]float32 // flat [nBlocks * IdxKeyDim] contiguous per QSA layer (L3-resident for 12-core AVX2 scoring!)
 	idxDead   [][]float32
 
 	residentCells int
@@ -353,11 +353,13 @@ type Engine struct {
 	expertLocs []ExpertLoc // [48 * 512]
 
 	// Phase 6 Elastic Memory state (D2H unpinned spill pool, reusable 16 MiB bounce buffer, O_DIRECT reload metadata)
-	shard2Path          string
-	expertMeta          []expertFileMeta // [48 * 512] static file offsets & profile rank
-	vramMaxSegs         int              // full-capacity upper bound for VRAM grow (even if started under pressure)
-	vramFloorBytes      uint64           // unrounded floor bytes; floor_seg_bytes = ceilSeg(vramFloorBytes)
-	ownRegionShed       bool             // true after Stage-2 own_region shed until VRAM expert cache fully recovers
+	shard2Path           string
+	expertMeta           []expertFileMeta // [48 * 512] static file offsets & profile rank
+	vramMaxSegs          int              // full-capacity upper bound for VRAM grow (even if started under pressure)
+	vramFloorBytes       uint64           // unrounded floor bytes; floor_seg_bytes = ceilSeg(vramFloorBytes)
+	keepVRAMMiB          uint64           // configured VRAM headroom in MiB (from Options.KeepVRAMMiB)
+	elasticSysRAMKeepMiB uint64           // configured SysRAM headroom in MiB (from Options.ElasticSysRAMKeepMiB)
+	ownRegionShed        bool             // true after Stage-2 own_region shed until VRAM expert cache fully recovers
 	spillSegs           map[int]*SpillSegment
 	nextSpillID         int
 	elasticBounceBuf    *vk.Buffer
@@ -477,7 +479,8 @@ type Engine struct {
 	hTop1Out     []uint32
 
 	// Active single session (with prefix cache support)
-	activeSession *SessionState
+	activeSession   *SessionState
+	qsaScoreScratch []float32 // reusable [T * nBlocks] scratch for 12-core AVX2 QSA block scoring (0 heap allocs!)
 	kvResCells    int
 }
 
@@ -2117,7 +2120,7 @@ func (e *Engine) NewSession() (*SessionState, error) {
 		qsaVScale:         make([]*vk.Buffer, e.Cfg.BlockCount),
 		kvLayers:          make([]*kvLayerStore, e.Cfg.BlockCount),
 		idxKRaw:           make([][][]float32, e.Cfg.BlockCount),
-		idxPooled:         make([][][]float32, e.Cfg.BlockCount),
+		idxPooled:         make([][]float32, e.Cfg.BlockCount),
 		idxDead:           make([][]float32, e.Cfg.BlockCount),
 		residentCells:     e.kvResCells,
 		residentPages:     e.kvResCells / 4,

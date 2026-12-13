@@ -336,13 +336,14 @@ func TestPhase15MTPNoKVHoleAndLongCtxIndexer(t *testing.T) {
 	}
 	baseOut := eng.Tokenizer.Decode(baseRes.Tokens, true)
 	specOut := eng.Tokenizer.Decode(specRes.Tokens, true)
+	idxBlocks := len(eng.mtp.idxPool) / eng.Cfg.IdxKeyDim
 	t.Logf("MTP LongCtx (%d tok): idxPool=%d blocks, kvPos=%d, base=%q, spec=%q",
-		len(toks), len(eng.mtp.idxPool), eng.mtp.kvPos, baseOut, specOut)
+		len(toks), idxBlocks, eng.mtp.kvPos, baseOut, specOut)
 	if baseOut != specOut {
 		t.Fatalf("MTP LongCtx Gate A mismatch:\n  base=%q\n  spec=%q", baseOut, specOut)
 	}
-	if len(eng.mtp.idxPool) < 512 {
-		t.Fatalf("expected MTP Block Indexer pool >= 512 blocks, got %d", len(eng.mtp.idxPool))
+	if idxBlocks < 512 {
+		t.Fatalf("expected MTP Block Indexer pool >= 512 blocks, got %d", idxBlocks)
 	}
 
 	// Test B: Suffix + MTP interleaved JSON prompt — flush pending KV and verify NO 1-token hole!

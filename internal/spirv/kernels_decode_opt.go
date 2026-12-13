@@ -1066,13 +1066,15 @@ func ZeroBufShader() []uint32 {
 	return kb.EndMain()
 }
 
-// MTPFuseRShader computes C[c*D + d] = A[d] + B[c*D + d] for c in 0..3, d in 0..D-1 (ElemPushConst: A=embProj, B=hidProj, C=R, Count=D).
-// Grid = (ceil(4*D/128), 1, 1), local_size_x = 128.
+// MTPFuseRShader computes C[tok*4*D + c*D + d] = A[tok*D + d] + B[tok*4*D + c*D + d] for c in 0..3, d in 0..D-1
+// (ElemPushConst: A=embProj, B=hidProj, C=R, Count=D).
+// Grid = (ceil(4*D/128), T, 1), local_size_x = 128.
 func MTPFuseRShader() []uint32 {
 	const localX = 128
 	kb := NewKernelBuilder(localX, []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeF32}, []uint32{0, 8, 16, 24, 28}, false)
 	kb.BeginMain(localX)
 	idx := kb.GIdX()
+	tok := kb.WGIdY()
 	D := kb.LoadPC(3, kb.TU32)
 	hcd := kb.Shl(D, kb.C2)
 	kb.If(kb.ULt(idx, hcd), func() {
@@ -1080,7 +1082,9 @@ func MTPFuseRShader() []uint32 {
 		hidBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
 		rBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 		d := kb.UMod(idx, D)
-		kb.StoreF32(rBuf, idx, kb.FAdd(kb.LoadF32(embBuf, d), kb.LoadF32(hidBuf, idx)))
+		embIdx := kb.IAdd(kb.IMul(tok, D), d)
+		rIdx := kb.IAdd(kb.IMul(tok, hcd), idx)
+		kb.StoreF32(rBuf, rIdx, kb.FAdd(kb.LoadF32(embBuf, embIdx), kb.LoadF32(hidBuf, rIdx)))
 	})
 	return kb.EndMain()
 }

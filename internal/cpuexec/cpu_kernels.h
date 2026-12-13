@@ -54,6 +54,35 @@ void sinf_cpu_pool_run_experts_batch(
     int ffn_dim
 );
 
+/* 12-core AVX2+FMA QSA Block Indexer scoring:
+ * Computes out_scores[t * n_blocks + b] = sum_{h=0..n_heads-1} max(0, dot(q[(t*n_heads+h)*key_dim], k_pooled[b*key_dim])) */
+void sinf_cpu_pool_score_qsa_blocks(
+    sinf_cpu_pool* pool,
+    const float* q,         /* [batch_t * n_heads * key_dim] */
+    const float* k_pooled,  /* [n_blocks * key_dim] */
+    float* out_scores,      /* [batch_t * n_blocks] */
+    int batch_t,
+    int n_heads,
+    int key_dim,
+    int n_blocks
+);
+
+/* Parallel C O(N) Top-K block selection across all batch_t tokens (1 physical core per token).
+ * For each token t in 0..batch_t-1: picks top_k blocks from scores[t*stride .. t*stride + n_blocks_per_tok[t] - 1]
+ * with block IDs offset by block_offset, tie-breaking descending score then ascending block ID,
+ * and writes them sorted in ascending block ID order into out_chosen[t*top_k ..] with actual count in out_counts[t]. */
+void sinf_cpu_pool_select_topk_batch(
+    sinf_cpu_pool* pool,
+    const float* scores,          /* [batch_t * score_stride] */
+    int score_stride,
+    const int32_t* n_blocks_tok,  /* [batch_t] causal block count per token (<= 0 skips token) */
+    int block_offset,
+    int top_k,
+    int batch_t,
+    int32_t* out_chosen,          /* [batch_t * top_k] */
+    int32_t* out_counts           /* [batch_t] */
+);
+
 #ifdef __cplusplus
 }
 #endif

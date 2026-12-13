@@ -132,3 +132,43 @@ func (p *Pool) RunExpertsBatch(experts []MissExpert, x []float32, out []float32,
 		C.int(ffnDim),
 	)
 }
+
+// ScoreQSABlocks computes ReLU-summed multi-head block indexer scores across all batchT tokens
+// and nBlocks contiguous pooled keys in parallel across all physical cores using AVX2+FMA.
+//   q:         [batchT * nHeads * keyDim]
+//   kPooled:   [nBlocks * keyDim]
+//   outScores: [batchT * nBlocks]
+func (p *Pool) ScoreQSABlocks(q, kPooled, outScores []float32, batchT, nHeads, keyDim, nBlocks int) {
+	if p == nil || p.c == nil || batchT <= 0 || nHeads <= 0 || keyDim <= 0 || nBlocks <= 0 {
+		return
+	}
+	C.sinf_cpu_pool_score_qsa_blocks(
+		p.c,
+		(*C.float)(unsafe.Pointer(&q[0])),
+		(*C.float)(unsafe.Pointer(&kPooled[0])),
+		(*C.float)(unsafe.Pointer(&outScores[0])),
+		C.int(batchT),
+		C.int(nHeads),
+		C.int(keyDim),
+		C.int(nBlocks),
+	)
+}
+
+// SelectTopKBatch runs parallel C O(N) Top-K block selection across all batchT tokens
+// (1 pinned physical core per token), returning ascending block IDs in outChosen[t*topK : t*topK+outCounts[t]].
+func (p *Pool) SelectTopKBatch(scores []float32, scoreStride int, nBlocksPerTok []int32, blockOffset, topK, batchT int, outChosen, outCounts []int32) {
+	if p == nil || p.c == nil || batchT <= 0 || topK <= 0 || len(scores) == 0 {
+		return
+	}
+	C.sinf_cpu_pool_select_topk_batch(
+		p.c,
+		(*C.float)(unsafe.Pointer(&scores[0])),
+		C.int(scoreStride),
+		(*C.int32_t)(unsafe.Pointer(&nBlocksPerTok[0])),
+		C.int(blockOffset),
+		C.int(topK),
+		C.int(batchT),
+		(*C.int32_t)(unsafe.Pointer(&outChosen[0])),
+		(*C.int32_t)(unsafe.Pointer(&outCounts[0])),
+	)
+}
