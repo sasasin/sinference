@@ -208,10 +208,10 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	if desiredT >= 8192 {
 		wantRingSlots = 384
 	}
+	// Never tear down a >=16K workspace (or >=15K when elastic keepVRAM is active) just to chase 18K-20K!
 	if e.pf != nil && e.pf.ws != nil {
-		// Never tear down a >=16K workspace just to chase 18K-20K when doing so would spill extra VRAM segments!
 		wsLargeEnough := e.pf.ws.MaxTokens() >= desiredT ||
-			(e.pf.ws.MaxTokens() >= 16384 && e.keepVRAMMiB > 0) ||
+			(e.pf.ws.MaxTokens() >= 15360 && e.keepVRAMMiB > 0) ||
 			(e.pf.wsCapped && (!wantBigRing || e.pf.ringAutoUpgraded))
 		ringOK := !needRing || (e.pf.ring != nil && (!wantBigRing || e.pf.ring.NumSlots() >= wantRingSlots || e.pf.ringAutoUpgraded))
 		if wsLargeEnough && ringOK {
@@ -554,6 +554,14 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	}
 
 	targetT := desiredT
+	if didAutoSpill && targetT > spillTargetT {
+		targetT = spillTargetT
+	}
+	// Avoid repeated ~140 ms VRAM+pinned workspace reallocations when prompts grow from 8K..16K -> 24K+:
+	// snap 12K..16K requests to 16384 so Turn 2 (16068 tok) allocates 16384 once and never tears down on Turn 3!
+	if !e.ownRegionShed && e.keepVRAMMiB > 0 && targetT >= 12288 && targetT < 16384 {
+		targetT = 16384
+	}
 	// Avoid repeated ~140 ms VRAM+pinned workspace reallocations when prompts grow from 2K -> 4K -> 18K:
 	// if full 20K workspace fits comfortably with 512 MiB headroom, allocate it once on first medium/long prefill!
 	if !e.ownRegionShed && !didAutoSpill && targetT >= 2048 && targetT < prefill.DefaultChunkTokens {
@@ -584,7 +592,17 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	}
 	ws, err := prefill.NewWorkspace(e.vkCtx, targetT)
 	if err != nil {
-		ws, err = prefill.NewWorkspace(e.vkCtx, 256)
+		// Step down gracefully (12K -> 8K -> 4K -> 2K -> 1K -> 256) instead of collapsing straight to 256!
+		for _, fb := range []int{12288, 8192, 4096, 2048, 1024, 256} {
+			if fb >= targetT {
+				continue
+			}
+			ws, err = prefill.NewWorkspace(e.vkCtx, fb)
+			if err == nil {
+				targetT = fb
+				break
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("alloc prefill workspace: %w", err)
 		}
@@ -1871,6 +1889,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					}
 					if nB > 0 {
 						st.idxPooled[layerIdx] = append(st.idxPooled[layerIdx], ws.HQSAPooledK[fB*kd:tB*kd]...)
+						if e.optInFast {
+							st.syncIdxPooledS8(layerIdx, kd)
+						}
 					}
 					newRawLen := bPos + tokLen
 					remStart := tB * cfg.CompressRatio
@@ -2672,6 +2693,9 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 			}(s, en)
 		}
 		bwg.Wait()
+		if e.optInFast {
+			st.syncIdxPooledS8(l, kd)
+		}
 	}
 	st.idxKRaw[l].PrunePooled(basePos+T, cfg.CompressRatio, true)
 

@@ -1358,7 +1358,12 @@ func (e *Engine) forwardBatchCore(
 				}
 				scoreBuf := e.qsaScoreScratch[:needScores]
 				if totalBlocks > 0 {
-					e.cpuPool.ScoreQSABlocks(qSlice, st.idxPooled[l][:totalBlocks*kd], scoreBuf, T, cfg.IdxHeads, kd, totalBlocks)
+					if e.optInFast {
+						st.syncIdxPooledS8(l, kd)
+						e.cpuPool.ScoreQSABlocksS8(qSlice, st.idxPooledS8[l][:totalBlocks*kd], st.idxPooledSc[l][:totalBlocks], scoreBuf, T, cfg.IdxHeads, kd, totalBlocks)
+					} else {
+						e.cpuPool.ScoreQSABlocks(qSlice, st.idxPooled[l][:totalBlocks*kd], scoreBuf, T, cfg.IdxHeads, kd, totalBlocks)
+					}
 				}
 				if prof != nil {
 					nowSub := time.Now()
@@ -2079,6 +2084,12 @@ func (e *Engine) CommitBatch(st *SessionState, acceptedK int) error {
 			st.idxKRaw[l].PrunePooled(newNKV, cfg.CompressRatio, false)
 			if len(st.idxPooled[l]) > newPools*cfg.IdxKeyDim {
 				st.idxPooled[l] = st.idxPooled[l][:newPools*cfg.IdxKeyDim]
+			}
+			if len(st.idxPooledS8[l]) > newPools*cfg.IdxKeyDim {
+				st.idxPooledS8[l] = st.idxPooledS8[l][:newPools*cfg.IdxKeyDim]
+			}
+			if len(st.idxPooledSc[l]) > newPools {
+				st.idxPooledSc[l] = st.idxPooledSc[l][:newPools]
 			}
 		}
 	}
