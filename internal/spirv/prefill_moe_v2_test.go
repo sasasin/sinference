@@ -416,6 +416,255 @@ func TestPrefillMoEV2R9700(t *testing.T) {
 	t.Logf("Bench 64-exp MoE (24,576 tok): GateUp+Quant %.2f -> %.2f ms (%.2fx!) | Down_IQ4NL %.2f -> %.2f ms (%.2fx!) | Down_Q2_0=%.2f ms | Total %.2f -> %.2f ms (%.2fx FASTER!)",
 		g1, g2, g1/g2, d1, d2, d1/d2, dq2, g1+d1, g2+d2, (g1+d1)/(g2+d2))
 
+	// 3b. Verify & Benchmark M_tile=256 (localX=512, 4 threads/weight-row) GateUpS8V2 & DownS8V2!
+	for _, gSpec := range []struct {
+		name  string
+		gType gguf.TensorType
+		qBlk  int
+	}{
+		{"FusedMoEGuS8V2M256_IQ2_S_32", gguf.TypeIQ2_S, 32},
+		{"FusedMoEGuS8V2M256_IQ2_S_64", gguf.TypeIQ2_S, 64},
+		{"FusedMoEGuS8V2M256_IQ2_XXS_32", gguf.TypeIQ2_XXS, 32},
+		{"FusedMoEGuS8V2M256_IQ2_XXS_64", gguf.TypeIQ2_XXS, 64},
+		{"FusedMoEGuS8V2M256_Q2_0_32", gguf.TypeQ2_0, 32},
+		{"FusedMoEGuS8V2M256_Q2_0_64", gguf.TypeQ2_0, 64},
+	} {
+		spv := GroupedFusedMoEGateUpS8V2M256Shader(gSpec.gType, gSpec.qBlk)
+		validateSPIRVIfToolAvailable(t, gSpec.name, spv)
+		pp, err := ctx.CreateComputePipeline(spv, v2Sz, 32)
+		if err != nil {
+			t.Fatalf("compile %s: %v", gSpec.name, err)
+		}
+		logStats(gSpec.name, pp)
+		ctx.DestroyComputePipeline(pp)
+	}
+	guM256SPV := GroupedFusedMoEGateUpS8V2M256Shader(gguf.TypeIQ2_S, 32)
+	guM256, err := ctx.CreateComputePipeline(guM256SPV, v2Sz, 32)
+	if err != nil {
+		t.Fatalf("compile FusedMoEGuS8V2M256: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(guM256)
+
+	dnNLM256SPV := GroupedFusedMoEDownS8V2M256Shader(gguf.TypeIQ4_NL)
+	validateSPIRVIfToolAvailable(t, "FusedMoEDnS8V2M256_IQ4_NL", dnNLM256SPV)
+	dnNLM256, err := ctx.CreateComputePipeline(dnNLM256SPV, v2Sz, 32)
+	if err != nil {
+		t.Fatalf("compile FusedMoEDnS8V2M256_IQ4_NL: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(dnNLM256)
+	logStats("FusedMoEDnS8V2M256_IQ4_NL", dnNLM256)
+
+	dnQ2M256SPV := GroupedFusedMoEDownS8V2M256Shader(gguf.TypeQ2_0)
+	validateSPIRVIfToolAvailable(t, "FusedMoEDnS8V2M256_Q2_0", dnQ2M256SPV)
+	dnQ2M256, err := ctx.CreateComputePipeline(dnQ2M256SPV, v2Sz, 32)
+	if err != nil {
+		t.Fatalf("compile FusedMoEDnS8V2M256_Q2_0: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(dnQ2M256)
+	logStats("FusedMoEDnS8V2M256_Q2_0", dnQ2M256)
+
+	// Accuracy check on M=160 tokens (1 partial M256 tile!) for GateUp, Down_IQ4_NL, and Down_Q2_0!
+	tmM256Acc := mkHost(2 * 4)
+	defer ctx.DestroyBuffer(tmM256Acc)
+	unsafe.Slice((*uint32)(tmM256Acc.Mapped), 2)[0] = 0
+	unsafe.Slice((*uint32)(tmM256Acc.Mapped), 2)[1] = 0
+	hidS8M256B := mkHost(M * N)
+	hidScM256B := mkHost(M * (N / 32) * 4)
+	outNLM256B := mkHost(M * D * 2)
+	outQ2RefB := mkHost(M * D * 2)
+	outQ2M256B := mkHost(M * D * 2)
+	defer func() {
+		for _, b := range []*vk.Buffer{hidS8M256B, hidScM256B, outNLM256B, outQ2RefB, outQ2M256B} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+	pcGM256 := GroupedFusedMoEV2PushConst{JobsAddr: jobsB.BDA, TileMapAddr: tmM256Acc.BDA, XS8Addr: xS8B.BDA, XScAddr: xScB.BDA, BucketIdx: bktB.BDA, OutAddr: hidS8M256B.BDA, OutScAddr: hidScM256B.BDA, LUTAddr: lutGridB.BDA, N: N, K: K, TotalMTiles: 1}
+	pcDNLM256 := GroupedFusedMoEV2PushConst{JobsAddr: jobsB.BDA, TileMapAddr: tmM256Acc.BDA, XS8Addr: hidS8V2B.BDA, XScAddr: hidScV2B.BDA, OutAddr: outNLM256B.BDA, LUTAddr: lutNLB.BDA, N: D, K: N, TotalMTiles: 1}
+	pcDQ2Ref := GroupedFusedMoEV2PushConst{JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XS8Addr: hidS8V2B.BDA, XScAddr: hidScV2B.BDA, OutAddr: outQ2RefB.BDA, N: D, K: N, TotalMTiles: 2}
+	pcDQ2M256 := GroupedFusedMoEV2PushConst{JobsAddr: jobsB.BDA, TileMapAddr: tmM256Acc.BDA, XS8Addr: hidS8V2B.BDA, XScAddr: hidScV2B.BDA, OutAddr: outQ2M256B.BDA, N: D, K: N, TotalMTiles: 1}
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, guM256, unsafe.Pointer(&pcGM256), v2Sz, N/64, 1, 1)
+	ctx.CmdBindDispatch(cb, dnNLM256, unsafe.Pointer(&pcDNLM256), v2Sz, D/128, 1, 1)
+	ctx.CmdBindDispatch(cb, dnQ2V2, unsafe.Pointer(&pcDQ2Ref), v2Sz, D/128, 2, 1)
+	ctx.CmdBindDispatch(cb, dnQ2M256, unsafe.Pointer(&pcDQ2M256), v2Sz, D/128, 1, 1)
+	_ = ctx.EndCmd(cb)
+	if err := ctx.SubmitAndWait(0, cb); err != nil {
+		t.Fatal(err)
+	}
+	s8Ref := unsafe.Slice((*int8)(hidS8V2B.Mapped), M*N)
+	s8New := unsafe.Slice((*int8)(hidS8M256B.Mapped), M*N)
+	scRef := unsafe.Slice((*float32)(hidScV2B.Mapped), M*(N/32))
+	scNew := unsafe.Slice((*float32)(hidScM256B.Mapped), M*(N/32))
+	var dotM, n1M, n2M float64
+	for r := 0; r < M; r++ {
+		for c := 0; c < N; c++ {
+			a := float64(s8Ref[r*N+c]) * float64(scRef[r*(N/32)+c/32])
+			b := float64(s8New[r*N+c]) * float64(scNew[r*(N/32)+c/32])
+			dotM += a * b
+			n1M += a * a
+			n2M += b * b
+		}
+	}
+	cosM256 := dotM / (math.Sqrt(n1M) * math.Sqrt(n2M))
+	t.Logf("GateUpV2 M256 vs M128 (T=%d): cos=%.7f", M, cosM256)
+	if cosM256 < 0.999999 {
+		t.Fatalf("GateUpV2 M256 mismatch: cos=%.7f", cosM256)
+	}
+	checkF16Exact := func(label string, refB, newB *vk.Buffer) {
+		rS := unsafe.Slice((*uint16)(refB.Mapped), M*D)
+		nS := unsafe.Slice((*uint16)(newB.Mapped), M*D)
+		mism := 0
+		for i := range rS {
+			if rS[i] != nS[i] {
+				mism++
+			}
+		}
+		t.Logf("%s M256 vs M128 (T=%d): exactDiff=%d/%d", label, M, mism, len(rS))
+		if mism > 0 {
+			t.Fatalf("%s M256 mismatch: %d/%d", label, mism, len(rS))
+		}
+	}
+	checkF16Exact("Down_IQ4_NL", outV2F16B, outNLM256B)
+	checkF16Exact("Down_Q2_0", outQ2RefB, outQ2M256B)
+
+	// Speed check on 64 experts x 512 tok/exp = 32,768 tok (256 M128 tiles vs 128 M256 tiles!)
+	const m256TokPerExp = 512
+	const m256TotTok = nExp * m256TokPerExp
+	dJobs512 := mkHost(nExp * 48)
+	dTm128 := mkHost(nExp * (m256TokPerExp / 128) * 8)
+	dTm256 := mkHost(nExp * (m256TokPerExp / 256) * 8)
+	dBkt512 := mkHost(m256TotTok * 4)
+	dHidS8512 := allocDev(m256TotTok * N)
+	dHidSc512 := allocDev(m256TotTok * (N / 32) * 4)
+	dOut512 := allocDev(m256TotTok * D * 2)
+	defer func() {
+		for _, b := range []*vk.Buffer{dJobs512, dTm128, dTm256, dBkt512, dHidS8512, dHidSc512, dOut512} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+	bk512 := unsafe.Slice((*uint32)(dBkt512.Mapped), m256TotTok)
+	for i := range bk512 {
+		bk512[i] = uint32((i * 13) % 18432)
+	}
+	jb512 := unsafe.Slice((*MoEGroupJob)(dJobs512.Mapped), nExp)
+	t128S := unsafe.Slice((*uint32)(dTm128.Mapped), nExp*(m256TokPerExp/128)*2)
+	t256S := unsafe.Slice((*uint32)(dTm256.Mapped), nExp*(m256TokPerExp/256)*2)
+	i128, i256 := 0, 0
+	for e := 0; e < nExp; e++ {
+		jb512[e] = MoEGroupJob{
+			BDAGate: dGate.BDA + uint64(e*N*(K/256)*82),
+			BDAUp:   dUp.BDA + uint64(e*N*(K/256)*82),
+			BDADown: dDown.BDA + uint64(e*D*(N/32)*18),
+			TokOff:  uint32(e * m256TokPerExp), TokCnt: m256TokPerExp, OutOff: uint32(e * m256TokPerExp),
+		}
+		for m := 0; m < m256TokPerExp; m += 128 {
+			t128S[i128*2], t128S[i128*2+1] = uint32(e), uint32(m)
+			i128++
+		}
+		for m := 0; m < m256TokPerExp; m += 256 {
+			t256S[i256*2], t256S[i256*2+1] = uint32(e), uint32(m)
+			i256++
+		}
+	}
+	pcB128 := GroupedFusedMoEV2PushConst{JobsAddr: dJobs512.BDA, TileMapAddr: dTm128.BDA, XS8Addr: dXS8.BDA, XScAddr: dXSc.BDA, BucketIdx: dBkt512.BDA, OutAddr: dHidS8512.BDA, OutScAddr: dHidSc512.BDA, LUTAddr: lutGridB.BDA, N: N, K: K, TotalMTiles: uint32(i128)}
+	pcB256 := GroupedFusedMoEV2PushConst{JobsAddr: dJobs512.BDA, TileMapAddr: dTm256.BDA, XS8Addr: dXS8.BDA, XScAddr: dXSc.BDA, BucketIdx: dBkt512.BDA, OutAddr: dHidS8512.BDA, OutScAddr: dHidSc512.BDA, LUTAddr: lutGridB.BDA, N: N, K: K, TotalMTiles: uint32(i256)}
+	pcD128 := GroupedFusedMoEV2PushConst{JobsAddr: dJobs512.BDA, TileMapAddr: dTm128.BDA, XS8Addr: dHidS8512.BDA, XScAddr: dHidSc512.BDA, OutAddr: dOut512.BDA, LUTAddr: lutNLB.BDA, N: D, K: N, TotalMTiles: uint32(i128)}
+	pcD256 := GroupedFusedMoEV2PushConst{JobsAddr: dJobs512.BDA, TileMapAddr: dTm256.BDA, XS8Addr: dHidS8512.BDA, XScAddr: dHidSc512.BDA, OutAddr: dOut512.BDA, LUTAddr: lutNLB.BDA, N: D, K: N, TotalMTiles: uint32(i256)}
+	runKernel := func(p *vk.ComputePipeline, pc *GroupedFusedMoEV2PushConst, gx uint32) float64 {
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdResetQueries(cb, qp, 0, 2)
+		ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+		ctx.CmdBindDispatch(cb, p, unsafe.Pointer(pc), v2Sz, gx, pc.TotalMTiles, 1)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+		_ = ctx.EndCmd(cb)
+		_ = ctx.SubmitAndWait(0, cb)
+		ts, _ := ctx.GetTimestamps(qp, 0, 2)
+		return float64(ts[1]-ts[0]) * float64(ctx.Info.TimestampPeriodNS) / 1e6
+	}
+	for i := 0; i < 4; i++ {
+		runKernel(guV2, &pcB128, N/64)
+		runKernel(guM256, &pcB256, N/64)
+		runKernel(dnV2, &pcD128, D/128)
+		runKernel(dnNLM256, &pcD256, D/128)
+		runKernel(dnQ2V2, &pcD128, D/128)
+		runKernel(dnQ2M256, &pcD256, D/128)
+	}
+	msGU128, msGU256 := runKernel(guV2, &pcB128, N/64), runKernel(guM256, &pcB256, N/64)
+	msNL128, msNL256 := runKernel(dnV2, &pcD128, D/128), runKernel(dnNLM256, &pcD256, D/128)
+	msQ2128, msQ2256 := runKernel(dnQ2V2, &pcD128, D/128), runKernel(dnQ2M256, &pcD256, D/128)
+	t.Logf("Bench 64-exp (32,768 tok): GateUp %.2f -> %.2f ms (%.2fx) | Down_IQ4NL %.2f -> %.2f ms (%.2fx) | Down_Q2_0 %.2f -> %.2f ms (%.2fx)",
+		msGU128, msGU256, msGU128/msGU256, msNL128, msNL256, msNL128/msNL256, msQ2128, msQ2256, msQ2128/msQ2256)
+
+	// 3c. Verify & Benchmark Common-Scale 64-elem Down_IQ4_NL (v_mad_u32_u24 SWAR, 1 flush/64 instead of 2)!
+	gu64SPV := GroupedFusedMoEGateUpS8V2Shader(gguf.TypeIQ2_S, 64)
+	gu64P, err := ctx.CreateComputePipeline(gu64SPV, v2Sz, 32)
+	if err != nil {
+		t.Fatalf("compile gu64: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(gu64P)
+	dnNL64SPV := GroupedFusedMoEDownS8V2IQ4NL64Shader()
+	validateSPIRVIfToolAvailable(t, "FusedMoEDnS8V2_IQ4_NL_64", dnNL64SPV)
+	dnNL64P, err := ctx.CreateComputePipeline(dnNL64SPV, v2Sz, 32)
+	if err != nil {
+		t.Fatalf("compile FusedMoEDnS8V2_IQ4_NL_64: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(dnNL64P)
+	logStats("FusedMoEDnS8V2_IQ4_NL_64", dnNL64P)
+
+	hidS8NL64B := mkHost(M * N)
+	hidScNL64B := mkHost(M * (N / 64) * 4)
+	outNL64B := mkHost(M * D * 2)
+	wrDst64B := mkHost(M * D * 4)
+	defer func() {
+		for _, b := range []*vk.Buffer{hidS8NL64B, hidScNL64B, outNL64B, wrDst64B} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+	pcG64 := GroupedFusedMoEV2PushConst{JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XS8Addr: xS8B.BDA, XScAddr: xScB.BDA, BucketIdx: bktB.BDA, OutAddr: hidS8NL64B.BDA, OutScAddr: hidScNL64B.BDA, LUTAddr: lutGridB.BDA, N: N, K: K, TotalMTiles: 2}
+	pcD64 := GroupedFusedMoEV2PushConst{JobsAddr: jobsB.BDA, TileMapAddr: tilesB.BDA, XS8Addr: hidS8NL64B.BDA, XScAddr: hidScNL64B.BDA, OutAddr: outNL64B.BDA, LUTAddr: lutNLB.BDA, N: D, K: N, TotalMTiles: 2}
+	pcWR64 := MoEWaveReducePushConst{SrcAddr: outNL64B.BDA, DstAddr: wrDst64B.BDA, TokOffAddr: wrTokB.BDA, RowAddr: wrRowB.BDA, WtAddr: wrWtB.BDA, UCount: M, Cols: D}
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, gu64P, unsafe.Pointer(&pcG64), v2Sz, N/64, 2, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, dnNL64P, unsafe.Pointer(&pcD64), v2Sz, D/128, 2, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, pWRF16, unsafe.Pointer(&pcWR64), uint32(unsafe.Sizeof(pcWR64)), (D+1023)/1024, M, 1)
+	_ = ctx.EndCmd(cb)
+	if err := ctx.SubmitAndWait(0, cb); err != nil {
+		t.Fatal(err)
+	}
+	o64 := unsafe.Slice((*float32)(wrDst64B.Mapped), M*D)
+	var dot64, n164, n264 float64
+	for i := range o1 {
+		a, b := float64(o1[i]), float64(o64[i])
+		dot64 += a * b
+		n164 += a * a
+		n264 += b * b
+	}
+	cosNL64 := dot64 / (math.Sqrt(n164) * math.Sqrt(n264))
+	t.Logf("MoE V2 IQ4_NL_64 (GateUp64 + Down_IQ4NL_64 common-scale) vs V1: cos=%.7f", cosNL64)
+	if cosNL64 < 0.999 {
+		t.Fatalf("IQ4_NL_64 accuracy too low: cos=%.7f", cosNL64)
+	}
+	for i := 0; i < 12; i++ {
+		runKernel(guV2, &pcB128, N/64)
+		runKernel(gu64P, &pcB128, N/64)
+		runKernel(dnV2, &pcD128, D/128)
+		runKernel(dnNL64P, &pcD128, D/128)
+		runKernel(dnQ2V2, &pcD128, D/128)
+	}
+	var sumGU32, sumGU64, sumNL32, sumNL64, sumQ2 float64
+	const reps = 8
+	for i := 0; i < reps; i++ {
+		sumGU32 += runKernel(guV2, &pcB128, N/64)
+		sumGU64 += runKernel(gu64P, &pcB128, N/64)
+		sumNL32 += runKernel(dnV2, &pcD128, D/128)
+		sumNL64 += runKernel(dnNL64P, &pcD128, D/128)
+		sumQ2 += runKernel(dnQ2V2, &pcD128, D/128)
+	}
+	t.Logf("Bench 64-exp interleaved (32,768 tok): GateUp32=%.2f -> GateUp64=%.2f ms (%.2fx) | Down_IQ4NL32=%.2f -> Down_IQ4NL64=%.2f ms (%.2fx FASTER!) | Down_Q2_0=%.2f ms",
+		sumGU32/reps, sumGU64/reps, sumGU32/sumGU64, sumNL32/reps, sumNL64/reps, sumNL32/sumNL64, sumQ2/reps)
+
 	// 4. Verify DownV2(Q2_0) vs DownV1(Q2_0), DownV2(Q5_0) vs DownV1(Q5_0), GateUpV2(IQ2_XXS) vs GateUpV1(IQ2_XXS),
 	//    PrefillQSANormRoPEKV vs QSANormRoPEKVBatch, and QuantizePerRowFP16ToS8 vs QuantizePerRowS8Fast!
 	_ = dnQ2V1

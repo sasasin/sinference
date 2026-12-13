@@ -124,6 +124,13 @@ func (kb *KernelBuilder) LoadVec4U32NT(bufV4, idx uint32) uint32 {
 	return v
 }
 
+// StoreVec4U32NT stores a vec4<u32> with Aligned(16) | Nontemporal (RDNA4 TH_STORE_NT 128-bit streaming write!).
+func (kb *KernelBuilder) StoreVec4U32NT(bufV4, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec4U32, p, bufV4, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNontemporal, 16)
+}
+
 // LoadVec4F32NT loads a vec4<f32> with Aligned(16) | Nontemporal (RDNA4 TH_LOAD_NT 128-bit streaming burst!).
 func (kb *KernelBuilder) LoadVec4F32NT(bufV4, idx uint32) uint32 {
 	p := kb.M.NewID()
