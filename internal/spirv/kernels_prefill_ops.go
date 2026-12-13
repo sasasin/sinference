@@ -124,6 +124,111 @@ func CompressQ16Shader() []uint32 {
 	return kb.EndMain()
 }
 
+// PrefillMTPEmbNormPushConst is for PrefillMTPEmbNormF16Shader (40 bytes).
+// Decodes compact raw IQ4_XS token embedding rows [T, D/256 * 136 B] directly on GPU,
+// applies RMSNorm(emb, preFcNormEmb), and stores packed FP16 [T, D] to OutF16Addr!
+type PrefillMTPEmbNormPushConst struct {
+	RawAddr    uint64 // [T, 10*136 B] raw IQ4_XS embedding rows in HOST_CACHED ws.HostR
+	LutAddr    uint64 // [16] int8 IQ4_NL LUT in VRAM
+	NormWAddr  uint64 // [D] F32 pre_fc_norm_embedding in VRAM
+	OutF16Addr uint64 // [T, D] packed FP16 -> ws.XFP16
+	T          uint32
+	D          uint32 // 2560
+}
+
+// PrefillMTPEmbNormF16Shader runs Grid=(T, 1, 1), local_size_x=320 (10 Wave32s = 1 wave per 256-elem IQ4_XS block).
+func PrefillMTPEmbNormF16Shader() []uint32 {
+	const localX = 320
+	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 36}
+	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	smemLut, ptrSLut := kb.DeclareWorkgroupF32(16)
+	smemSq, ptrSSq := kb.DeclareWorkgroupF32(10)
+	kb.BeginMain(localX)
+
+	tok := kb.WGIdX()
+	lid := kb.LocalIdx()
+	blkIdx := kb.Shr(lid, kb.C5) // 0..9
+	lane := kb.SubLane()         // 0..31
+	T := kb.LoadPC(4, kb.TU32)
+	D := kb.LoadPC(5, kb.TU32)
+
+	kb.If(kb.ULt(tok, T), func() {
+		rawU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+		lutS8 := kb.U64ToBuf(kb.PtrBufS8, kb.LoadPC(1, kb.TU64))
+		normWV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64))
+		outU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(3, kb.TU64))
+
+		kb.If(kb.ULt(lid, kb.C16), func() {
+			kb.StoreSharedF32(smemLut, ptrSLut, lid, kb.LoadS8AsF32(lutS8, lid))
+		})
+		kb.WorkgroupBarrier()
+
+		nBlks := kb.Shr(D, kb.C8) // 10
+		c34 := kb.M.ConstantU32(kb.TU32, 34)
+		c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
+		cf32 := kb.M.ConstantF32(kb.TF32, 32.0)
+		cfEps := kb.M.ConstantF32(kb.TF32, 1e-6)
+
+		bU32Off := kb.IMul(kb.IAdd(kb.IMul(tok, nBlks), blkIdx), c34)
+		w0 := kb.LoadU32(rawU32, bU32Off)
+		d := kb.UnpackFP16Low(w0)
+		scalesH := kb.Shr(w0, kb.C16)
+		w1 := kb.LoadU32(rawU32, kb.IAdd(bU32Off, kb.C1))
+
+		ib := kb.Shr(lane, kb.C2)    // 0..7
+		j4 := kb.BitAnd(lane, kb.C3) // 0..3
+		lo4 := kb.BitAnd(kb.Shr(w1, kb.Shl(ib, kb.C2)), c0F)
+		hi2 := kb.BitAnd(kb.Shr(scalesH, kb.Shl(ib, kb.C1)), kb.C3)
+		ls := kb.BitOr(lo4, kb.Shl(hi2, kb.C4))
+		dl := kb.FMul(d, kb.FSub(kb.U32ToF32(ls), cf32))
+
+		qWord := kb.LoadU32(rawU32, kb.IAdd(bU32Off, kb.IAdd(kb.C2, lane)))
+		var loVals [4]uint32
+		var hiVals [4]uint32
+		sq := kb.CF0
+		for bi := uint32(0); bi < 4; bi++ {
+			qByte := kb.Shr(qWord, kb.M.ConstantU32(kb.TU32, bi*8))
+			lv := kb.FMul(dl, kb.LoadSharedF32(smemLut, ptrSLut, kb.BitAnd(qByte, c0F)))
+			hv := kb.FMul(dl, kb.LoadSharedF32(smemLut, ptrSLut, kb.BitAnd(kb.Shr(qByte, kb.C4), c0F)))
+			loVals[bi] = lv
+			hiVals[bi] = hv
+			sq = kb.FMA(lv, lv, sq)
+			sq = kb.FMA(hv, hv, sq)
+		}
+		wSq := kb.SubgroupFAdd(sq)
+		kb.If(kb.IEq(lane, kb.C0), func() {
+			kb.StoreSharedF32(smemSq, ptrSSq, blkIdx, wSq)
+		})
+		kb.WorkgroupBarrier()
+
+		totSq := kb.LoadSharedF32(smemSq, ptrSSq, kb.C0)
+		for i := uint32(1); i < 10; i++ {
+			totSq = kb.FAdd(totSq, kb.LoadSharedF32(smemSq, ptrSSq, kb.M.ConstantU32(kb.TU32, i)))
+		}
+		rs := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FDiv(totSq, kb.U32ToF32(D)), cfEps)))
+
+		colLoV4 := kb.IAdd(kb.Shl(blkIdx, kb.C6), kb.IAdd(kb.Shl(ib, kb.C3), j4)) // colLoBase / 4
+		colHiV4 := kb.IAdd(colLoV4, kb.C4)                                       // colHiBase / 4
+		nwLo := kb.LoadVec4F32(normWV4, colLoV4)
+		nwHi := kb.LoadVec4F32(normWV4, colHiV4)
+		outTokBase := kb.IMul(tok, kb.Shr(D, kb.C1))
+		outLoOff := kb.IAdd(outTokBase, kb.Shl(colLoV4, kb.C1))
+		outHiOff := kb.IAdd(outTokBase, kb.Shl(colHiV4, kb.C1))
+		var oLo [4]uint32
+		var oHi [4]uint32
+		for bi := uint32(0); bi < 4; bi++ {
+			oLo[bi] = kb.FMul(kb.FMul(loVals[bi], kb.Extract(kb.TF32, nwLo, bi)), rs)
+			oHi[bi] = kb.FMul(kb.FMul(hiVals[bi], kb.Extract(kb.TF32, nwHi, bi)), rs)
+		}
+		kb.StoreU32(outU32, outLoOff, kb.PackHalf2x16(oLo[0], oLo[1]))
+		kb.StoreU32(outU32, kb.IAdd(outLoOff, kb.C1), kb.PackHalf2x16(oLo[2], oLo[3]))
+		kb.StoreU32(outU32, outHiOff, kb.PackHalf2x16(oHi[0], oHi[1]))
+		kb.StoreU32(outU32, kb.IAdd(outHiOff, kb.C1), kb.PackHalf2x16(oHi[2], oHi[3]))
+	})
+	return kb.EndMain()
+}
+
 // PrefillHCWriteNormPushConst is the push constant block for PrefillHCWriteNormQ16Shader:
 // Fuses (1) Q16/F32 residual load, (2) Q16/F32 prevOut * 2*sigmoid(inj/4) update,
 // (3) IN-REGISTER ESP steering h -= s * (h . v) * v (0 extra VRAM traffic, compatible with Q16!),
@@ -362,6 +467,9 @@ func PrefillHCWriteNormQ16Shader() []uint32 {
 			})
 
 			// Step 3: Write back updated R via 128-bit StoreVec4 while accumulating sumSq!
+			// Skip identity writeback when !hasPrev && !espOn && useQ16In == useQ16Out (saves 671 MB GDDR6 on L0 & MTP!).
+			q16FormatDiff := kb.INe(kb.BitAnd(flags, kb.C4), kb.Shr(kb.BitAnd(flags, kb.C8), kb.C1))
+			needWriteBack := kb.LogOr(hasPrev, kb.LogOr(espOn, q16FormatDiff))
 			sumSqPart := kb.CF0
 			for it := 0; it < 2; it++ {
 				var hv [8]uint32
@@ -370,37 +478,39 @@ func PrefillHCWriteNormQ16Shader() []uint32 {
 					kb.M.Op(OpLoad, kb.TF32, hv[j], regH[it][j])
 					sumSqPart = kb.FMA(hv[j], hv[j], sumSqPart)
 				}
-				kb.IfElse(useQ16Out, func() {
-					m0 := kb.FMax(kb.FMax(kb.FAbs(hv[0]), kb.FAbs(hv[1])), kb.FMax(kb.FAbs(hv[2]), kb.FAbs(hv[3])))
-					m1 := kb.FMax(kb.FMax(kb.FAbs(hv[4]), kb.FAbs(hv[5])), kb.FMax(kb.FAbs(hv[6]), kb.FAbs(hv[7])))
-					maxAbs := kb.FMax(m0, m1)
-					maxAbs = kb.FMax(maxAbs, kb.SubgroupShuffleXorF32(maxAbs, kb.C1))
-					maxAbs = kb.FMax(maxAbs, kb.SubgroupShuffleXorF32(maxAbs, kb.C2))
-					sc := kb.FMul(maxAbs, cfInv15)
-					invSc := kb.Select(kb.TF32, kb.FGt(maxAbs, cfTiny), kb.FDiv(cfMax15, maxAbs), kb.CF0)
-					kb.If(isGrpLeader, func() {
-						kb.StoreF32(rQ16ScBuf, kb.IAdd(tcGrpBase, grp[it]), sc)
+				kb.If(needWriteBack, func() {
+					kb.IfElse(useQ16Out, func() {
+						m0 := kb.FMax(kb.FMax(kb.FAbs(hv[0]), kb.FAbs(hv[1])), kb.FMax(kb.FAbs(hv[2]), kb.FAbs(hv[3])))
+						m1 := kb.FMax(kb.FMax(kb.FAbs(hv[4]), kb.FAbs(hv[5])), kb.FMax(kb.FAbs(hv[6]), kb.FAbs(hv[7])))
+						maxAbs := kb.FMax(m0, m1)
+						maxAbs = kb.FMax(maxAbs, kb.SubgroupShuffleXorF32(maxAbs, kb.C1))
+						maxAbs = kb.FMax(maxAbs, kb.SubgroupShuffleXorF32(maxAbs, kb.C2))
+						sc := kb.FMul(maxAbs, cfInv15)
+						invSc := kb.Select(kb.TF32, kb.FGt(maxAbs, cfTiny), kb.FDiv(cfMax15, maxAbs), kb.CF0)
+						kb.If(isGrpLeader, func() {
+							kb.StoreF32(rQ16ScBuf, kb.IAdd(tcGrpBase, grp[it]), sc)
+						})
+						var pk [4]uint32
+						for wi := 0; wi < 4; wi++ {
+							qf0 := kb.ExtF32(GLSLFClamp, kb.ExtF32(GLSLRoundEven, kb.FMul(hv[wi*2+0], invSc)), cfMin15, cfMax15)
+							qf1 := kb.ExtF32(GLSLFClamp, kb.ExtF32(GLSLRoundEven, kb.FMul(hv[wi*2+1], invSc)), cfMin15, cfMax15)
+							q0 := kb.M.NewID()
+							kb.M.Op(OpConvertFToS, kb.TS32, q0, qf0)
+							q1 := kb.M.NewID()
+							kb.M.Op(OpConvertFToS, kb.TS32, q1, qf1)
+							pk[wi] = kb.BitOr(kb.BitAnd(kb.BitcastU32(q0), cFFFF), kb.Shl(kb.BitAnd(kb.BitcastU32(q1), cFFFF), kb.C16))
+						}
+						v4 := kb.M.NewID()
+						kb.M.Op(OpCompositeConstruct, kb.TVec4U32, v4, pk[0], pk[1], pk[2], pk[3])
+						kb.StoreVec4U32NT(rQ16V4, kb.IAdd(tcV8Base, blk8[it]), v4)
+					}, func() {
+						v0 := kb.M.NewID()
+						kb.M.Op(OpCompositeConstruct, kb.TVec4F32, v0, hv[0], hv[1], hv[2], hv[3])
+						v1 := kb.M.NewID()
+						kb.M.Op(OpCompositeConstruct, kb.TVec4F32, v1, hv[4], hv[5], hv[6], hv[7])
+						kb.StoreVec4F32(rFullV4, kb.IAdd(tcV4Base, dV4[it]), v0)
+						kb.StoreVec4F32(rFullV4, kb.IAdd(tcV4Base, kb.IAdd(dV4[it], kb.C1)), v1)
 					})
-					var pk [4]uint32
-					for wi := 0; wi < 4; wi++ {
-						qf0 := kb.ExtF32(GLSLFClamp, kb.ExtF32(GLSLRoundEven, kb.FMul(hv[wi*2+0], invSc)), cfMin15, cfMax15)
-						qf1 := kb.ExtF32(GLSLFClamp, kb.ExtF32(GLSLRoundEven, kb.FMul(hv[wi*2+1], invSc)), cfMin15, cfMax15)
-						q0 := kb.M.NewID()
-						kb.M.Op(OpConvertFToS, kb.TS32, q0, qf0)
-						q1 := kb.M.NewID()
-						kb.M.Op(OpConvertFToS, kb.TS32, q1, qf1)
-						pk[wi] = kb.BitOr(kb.BitAnd(kb.BitcastU32(q0), cFFFF), kb.Shl(kb.BitAnd(kb.BitcastU32(q1), cFFFF), kb.C16))
-					}
-					v4 := kb.M.NewID()
-					kb.M.Op(OpCompositeConstruct, kb.TVec4U32, v4, pk[0], pk[1], pk[2], pk[3])
-					kb.StoreVec4U32NT(rQ16V4, kb.IAdd(tcV8Base, blk8[it]), v4)
-				}, func() {
-					v0 := kb.M.NewID()
-					kb.M.Op(OpCompositeConstruct, kb.TVec4F32, v0, hv[0], hv[1], hv[2], hv[3])
-					v1 := kb.M.NewID()
-					kb.M.Op(OpCompositeConstruct, kb.TVec4F32, v1, hv[4], hv[5], hv[6], hv[7])
-					kb.StoreVec4F32(rFullV4, kb.IAdd(tcV4Base, dV4[it]), v0)
-					kb.StoreVec4F32(rFullV4, kb.IAdd(tcV4Base, kb.IAdd(dV4[it], kb.C1)), v1)
 				})
 			}
 

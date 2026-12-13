@@ -1582,7 +1582,7 @@ func QSANormRoPEKVBatchShader() []uint32 {
 	return kb.EndMain()
 }
 
-// QSAAttentionBatchPushConst is for QSAAttentionBatchShader / QSAPrefillAttnV5 / QSAAttentionQuant (120 bytes <= 128 B).
+// QSAAttentionBatchPushConst is for QSAAttentionBatchShader / QSAPrefillAttnV5 / QSAAttentionQuant (128 bytes <= 128 B).
 type QSAAttentionBatchPushConst struct {
 	QFullAddr      uint64 // [T, 24 * 512] F32
 	KCacheAddr     uint64 // [maxCells * 2 * 256] int8 (or Q4_0) in VRAM
@@ -1591,9 +1591,9 @@ type QSAAttentionBatchPushConst struct {
 	VScaleAddr     uint64 // [maxCells * 2] F32 (or Q4_0 packed FP16) in VRAM
 	SelAddr        uint64 // [T, SelStride] uint32 selected KV cell slots (physical or logical when PageToSlotAddr!=0)
 	WidthsAddr     uint64 // [T] uint32 width per token
-	OutAddr        uint64 // [T, 24 * 256] F32 (or FP16 when Pad=1)
+	OutAddr        uint64 // [T, 24 * 256] F32 (Pad=0), FP16 (Pad=1), or per-256 S8 (Pad=2)
 	SelStride      uint32 // stride in uint32 elements between token t and t+1 in SelAddr (e.g. 2064)
-	Pad            uint32 // 1 = write packed FP16 directly (Prefill)
+	Pad            uint32 // 0=F32, 1=packed FP16, 2=fused per-256 S8 + OutScaleAddr (Prefill QSA)
 	PageToSlotAddr uint64 // optional BDA to [maxPages] u32 logicalPage -> VRAM vPage slot (0 = direct slot)
 	KVFlags        uint32 // bit 0: paged [vPage][kvh][4][256] layout; bits 1..2: quant mode (0=INT8, 1=K8V4, 2=Q4_0)
 	Pad2           uint32
@@ -1601,6 +1601,7 @@ type QSAAttentionBatchPushConst struct {
 	SysVCacheAddr  uint64
 	SysKScaleAddr  uint64
 	SysVScaleAddr  uint64
+	OutScaleAddr   uint64 // [T, 24] F32 per-256-block scales when Pad==2 (fused S8 output in QSAPrefillAttnV5)
 }
 
 // QSAAttentionBatchShader computes causal GQA attention across all T tokens in ONE dispatch!

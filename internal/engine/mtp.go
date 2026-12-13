@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"sync"
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/gguf"
@@ -1050,21 +1051,18 @@ func (m *MTPDrafter) recordIdxK(startPos, bt int) {
 }
 
 // recordIdxKFlat ingests count contiguous [count, IdxKeyDim] raw indexer keys starting at startPos
-// (from GPU-batched Prefill MTP population) and updates m.idxKRaw + flat m.idxPool.
+// (from GPU-batched Prefill MTP population) and updates m.idxKRaw + flat m.idxPool in parallel.
 func (m *MTPDrafter) recordIdxKFlat(startPos int, idxKFlat []float32, count int) {
 	if m == nil || count <= 0 || len(m.idxKNorm) == 0 {
 		return
 	}
 	cfg := &m.eng.Cfg
 	kd := cfg.IdxKeyDim
+	cr := cfg.CompressRatio
 	endPos := startPos + count
-	slab := make([]float32, count*kd)
-	copy(slab, idxKFlat[:count*kd])
-	for t := 0; t < count; t++ {
-		m.idxKRaw.Set(startPos+t, slab[t*kd:(t+1)*kd])
-	}
+
 	if startPos == 0 && count > 0 {
-		rmsNormCPU(m.idxDead, slab[:kd], m.idxKNorm, cfg.RMSNormEps)
+		rmsNormCPU(m.idxDead, idxKFlat[:kd], m.idxKNorm, cfg.RMSNormEps)
 		if m.eng.ropeMScale != 1.0 {
 			for d := 0; d < cfg.RoPEDim; d++ {
 				m.idxDead[d] *= m.eng.ropeMScale
@@ -1072,8 +1070,35 @@ func (m *MTPDrafter) recordIdxKFlat(startPos int, idxKFlat []float32, count int)
 		}
 	}
 
-	firstBlock := startPos / cfg.CompressRatio
-	lastBlock := endPos/cfg.CompressRatio - 1
+	firstBlock := startPos / cr
+	lastBlock := endPos/cr - 1
+
+	// Store only unpooled boundary tokens (<= cr-1 head tokens if startPos%cr != 0, and <= cr-1 tail tokens)
+	// into m.idxKRaw, instead of allocating & inserting all 16K tokens only to immediately prune them!
+	headUnalignedEnd := startPos
+	if startPos%cr != 0 {
+		headUnalignedEnd = (firstBlock + 1) * cr
+		if headUnalignedEnd > endPos {
+			headUnalignedEnd = endPos
+		}
+		for pos := startPos; pos < headUnalignedEnd; pos++ {
+			t := pos - startPos
+			row := make([]float32, kd)
+			copy(row, idxKFlat[t*kd:(t+1)*kd])
+			m.idxKRaw.Set(pos, row)
+		}
+	}
+	tailStart := (endPos / cr) * cr
+	if tailStart < headUnalignedEnd {
+		tailStart = headUnalignedEnd
+	}
+	for pos := tailStart; pos < endPos; pos++ {
+		t := pos - startPos
+		row := make([]float32, kd)
+		copy(row, idxKFlat[t*kd:(t+1)*kd])
+		m.idxKRaw.Set(pos, row)
+	}
+
 	if lastBlock >= firstBlock {
 		needLen := (lastBlock + 1) * kd
 		if cap(m.idxPool) < needLen {
@@ -1089,33 +1114,68 @@ func (m *MTPDrafter) recordIdxKFlat(startPos int, idxKFlat []float32, count int)
 			m.idxPool = m.idxPool[:needLen]
 			clear(m.idxPool[oldLen:needLen])
 		}
-		invR := float32(1.0 / float64(cfg.CompressRatio))
-		var meanK [128]float32
-		for b := firstBlock; b <= lastBlock; b++ {
+		invR := float32(1.0 / float64(cr))
+		poolBlock := func(b int, meanK []float32) {
 			clear(meanK[:kd])
-			ok := true
-			for j := 0; j < cfg.CompressRatio; j++ {
-				src := m.idxKRaw.Get(b*cfg.CompressRatio + j)
-				if len(src) < kd {
-					ok = false
-					break
+			bStart := b * cr
+			if bStart >= startPos && bStart+cr <= endPos {
+				baseOff := (bStart - startPos) * kd
+				for j := 0; j < cr; j++ {
+					src := idxKFlat[baseOff+j*kd : baseOff+(j+1)*kd]
+					for d := 0; d < kd; d++ {
+						meanK[d] += src[d]
+					}
 				}
-				for d := 0; d < kd; d++ {
-					meanK[d] += src[d]
+			} else {
+				for j := 0; j < cr; j++ {
+					src := m.idxKRaw.Get(bStart + j)
+					if len(src) < kd {
+						return
+					}
+					for d := 0; d < kd; d++ {
+						meanK[d] += src[d]
+					}
 				}
-			}
-			if !ok {
-				continue
 			}
 			for d := 0; d < kd; d++ {
 				meanK[d] *= invR
 			}
 			dst := m.idxPool[b*kd : (b+1)*kd]
 			rmsNormCPU(dst, meanK[:kd], m.idxKNorm, cfg.RMSNormEps)
-			applyPartialRoPEYaRNCPU(dst, b*cfg.CompressRatio, cfg.RoPEDim, m.eng.ropeInvFreq[:], m.eng.ropeMScale)
+			applyPartialRoPEYaRNCPU(dst, bStart, cfg.RoPEDim, m.eng.ropeInvFreq[:], m.eng.ropeMScale)
+		}
+		nBlks := lastBlock - firstBlock + 1
+		if nBlks < 64 {
+			var meanK [128]float32
+			for b := firstBlock; b <= lastBlock; b++ {
+				poolBlock(b, meanK[:])
+			}
+		} else {
+			const nW = 12
+			var wg sync.WaitGroup
+			chunk := (nBlks + nW - 1) / nW
+			for w := 0; w < nW; w++ {
+				s := firstBlock + w*chunk
+				if s > lastBlock {
+					break
+				}
+				en := s + chunk - 1
+				if en > lastBlock {
+					en = lastBlock
+				}
+				wg.Add(1)
+				go func(bs, be int) {
+					defer wg.Done()
+					var meanK [128]float32
+					for b := bs; b <= be; b++ {
+						poolBlock(b, meanK[:])
+					}
+				}(s, en)
+			}
+			wg.Wait()
 		}
 	}
-	m.idxKRaw.PrunePooled(endPos, cfg.CompressRatio, true)
+	m.idxKRaw.PrunePooled(endPos, cr, true)
 }
 
 // EnqueueKV lazily queues committed (tokens, R_48) pairs for MTP KV cache population.

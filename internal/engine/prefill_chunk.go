@@ -41,15 +41,25 @@ type prefillState struct {
 	pConvF16          *vk.ComputePipeline
 	pQuantBlk256S8    *vk.ComputePipeline
 	pQuantBlk256F16S8 *vk.ComputePipeline
+	pQuantRowF16S8    *vk.ComputePipeline
 	pDequantBF16F16   *vk.ComputePipeline
+	pDequantBF16S8    *vk.ComputePipeline
+	pDequantBF16S8256 *vk.ComputePipeline
 	pDequantQ8FP16    *vk.ComputePipeline
 	pDequantQ6FP16    *vk.ComputePipeline
+	pDequantQ8S8Row   *vk.ComputePipeline
 	pDequantQ8S8256   *vk.ComputePipeline
 	pDequantQ6S8256   *vk.ComputePipeline
 	pFusedMoEGu32     map[gguf.TensorType]*vk.ComputePipeline
 	pFusedMoEGu64     map[gguf.TensorType]*vk.ComputePipeline
+	pFusedMoEGu32M256 map[gguf.TensorType]*vk.ComputePipeline
+	pFusedMoEGu64M256 map[gguf.TensorType]*vk.ComputePipeline
 	pFusedMoEDn       map[gguf.TensorType]*vk.ComputePipeline
+	pFusedMoEGu32Tail map[gguf.TensorType]*vk.ComputePipeline
+	pFusedMoEGu64Tail map[gguf.TensorType]*vk.ComputePipeline
+	pFusedMoEDnTail   map[gguf.TensorType]*vk.ComputePipeline
 
+	pGemmS8Row        *vk.ComputePipeline
 	pGemmS8256        *vk.ComputePipeline
 	pGemmFP16F16X     *vk.ComputePipeline
 	pGemmFP16F16XFast *vk.ComputePipeline
@@ -67,6 +77,7 @@ type prefillState struct {
 	pPLEConvAdd        *vk.ComputePipeline
 	pBroadcastEmb      *vk.ComputePipeline
 	pBroadcastEmbIQ4XS *vk.ComputePipeline
+	pMTPEmbNormF16     *vk.ComputePipeline
 	pCompressQ16       *vk.ComputePipeline
 	pHCWriteNormQ16    *vk.ComputePipeline
 	pGDNConv        *vk.ComputePipeline
@@ -77,6 +88,7 @@ type prefillState struct {
 	pGDNChunkStateF16 *vk.ComputePipeline
 	pGDNChunkOut      *vk.ComputePipeline
 	pGDNChunkOutF16   *vk.ComputePipeline
+	pGDNChunkOutS8    *vk.ComputePipeline
 	pQSAIdxPoolK    *vk.ComputePipeline
 	pQSAIdxNormQ    *vk.ComputePipeline
 	pQSAQuantPoolK  *vk.ComputePipeline
@@ -119,12 +131,12 @@ func (e *Engine) closePrefill() {
 	}
 	if e.vkCtx != nil {
 		for _, p := range []*vk.ComputePipeline{
-			ps.pConvF16, ps.pQuantBlk256S8, ps.pQuantBlk256F16S8,
-			ps.pDequantBF16F16, ps.pDequantQ8FP16, ps.pDequantQ6FP16, ps.pDequantQ8S8256, ps.pDequantQ6S8256,
-			ps.pGemmS8256, ps.pGemmFP16F16X, ps.pGemmFP16F16XFast, ps.pGemmFP16F32W, ps.pHCDownInj, ps.pHCUpMixQ256,
+			ps.pConvF16, ps.pQuantBlk256S8, ps.pQuantBlk256F16S8, ps.pQuantRowF16S8,
+			ps.pDequantBF16F16, ps.pDequantBF16S8, ps.pDequantBF16S8256, ps.pDequantQ8FP16, ps.pDequantQ6FP16, ps.pDequantQ8S8Row, ps.pDequantQ8S8256, ps.pDequantQ6S8256,
+			ps.pGemmS8Row, ps.pGemmS8256, ps.pGemmFP16F16X, ps.pGemmFP16F16XFast, ps.pGemmFP16F32W, ps.pHCDownInj, ps.pHCUpMixQ256,
 			ps.pSwiGLUF16, ps.pWaveReduce, ps.pRouterTop10, ps.pDotRowF32,
-			ps.pPLEDecode, ps.pPLEPrep, ps.pPLEConvAdd, ps.pBroadcastEmb, ps.pBroadcastEmbIQ4XS, ps.pCompressQ16, ps.pHCWriteNormQ16,
-			ps.pGDNConv, ps.pGDNConvHist, ps.pGDNChunkPrep, ps.pGDNChunkPrepF16, ps.pGDNChunkState, ps.pGDNChunkStateF16, ps.pGDNChunkOut, ps.pGDNChunkOutF16,
+			ps.pPLEDecode, ps.pPLEPrep, ps.pPLEConvAdd, ps.pBroadcastEmb, ps.pBroadcastEmbIQ4XS, ps.pMTPEmbNormF16, ps.pCompressQ16, ps.pHCWriteNormQ16,
+			ps.pGDNConv, ps.pGDNConvHist, ps.pGDNChunkPrep, ps.pGDNChunkPrepF16, ps.pGDNChunkState, ps.pGDNChunkStateF16, ps.pGDNChunkOut, ps.pGDNChunkOutF16, ps.pGDNChunkOutS8,
 			ps.pQSAIdxPoolK, ps.pQSAIdxNormQ, ps.pQSAQuantPoolK, ps.pPrefillQSANorm, ps.pQSAScorer, ps.pQSAScorerS8, ps.pQSATopK, ps.pQSAAttn,
 		} {
 			if p != nil {
@@ -141,7 +153,32 @@ func (e *Engine) closePrefill() {
 				e.vkCtx.DestroyComputePipeline(p)
 			}
 		}
+		for _, p := range ps.pFusedMoEGu32M256 {
+			if p != nil {
+				e.vkCtx.DestroyComputePipeline(p)
+			}
+		}
+		for _, p := range ps.pFusedMoEGu64M256 {
+			if p != nil {
+				e.vkCtx.DestroyComputePipeline(p)
+			}
+		}
 		for _, p := range ps.pFusedMoEDn {
+			if p != nil {
+				e.vkCtx.DestroyComputePipeline(p)
+			}
+		}
+		for _, p := range ps.pFusedMoEGu32Tail {
+			if p != nil {
+				e.vkCtx.DestroyComputePipeline(p)
+			}
+		}
+		for _, p := range ps.pFusedMoEGu64Tail {
+			if p != nil {
+				e.vkCtx.DestroyComputePipeline(p)
+			}
+		}
+		for _, p := range ps.pFusedMoEDnTail {
 			if p != nil {
 				e.vkCtx.DestroyComputePipeline(p)
 			}
@@ -167,12 +204,16 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	totalExps := e.Cfg.BlockCount * e.Cfg.ExpertCount
 	needRing := e.Metrics.VRAMExpertCount < totalExps
 	wantBigRing := needRing && desiredT >= 4096 && !e.ownRegionShed
+	wantRingSlots := 128
+	if desiredT >= 8192 {
+		wantRingSlots = 384
+	}
 	if e.pf != nil && e.pf.ws != nil {
 		// Never tear down a >=16K workspace just to chase 18K-20K when doing so would spill extra VRAM segments!
 		wsLargeEnough := e.pf.ws.MaxTokens() >= desiredT ||
 			(e.pf.ws.MaxTokens() >= 16384 && e.keepVRAMMiB > 0) ||
 			(e.pf.wsCapped && (!wantBigRing || e.pf.ringAutoUpgraded))
-		ringOK := !needRing || (e.pf.ring != nil && (!wantBigRing || e.pf.ring.NumSlots() >= 128 || e.pf.ringAutoUpgraded))
+		ringOK := !needRing || (e.pf.ring != nil && (!wantBigRing || e.pf.ring.NumSlots() >= wantRingSlots || e.pf.ringAutoUpgraded))
 		if wsLargeEnough && ringOK {
 			return e.pf, nil
 		}
@@ -180,9 +221,14 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	ps := e.pf
 	if ps == nil {
 		ps = &prefillState{
-			pFusedMoEGu32: make(map[gguf.TensorType]*vk.ComputePipeline),
-			pFusedMoEGu64: make(map[gguf.TensorType]*vk.ComputePipeline),
-			pFusedMoEDn:   make(map[gguf.TensorType]*vk.ComputePipeline),
+			pFusedMoEGu32:     make(map[gguf.TensorType]*vk.ComputePipeline),
+			pFusedMoEGu64:     make(map[gguf.TensorType]*vk.ComputePipeline),
+			pFusedMoEGu32M256: make(map[gguf.TensorType]*vk.ComputePipeline),
+			pFusedMoEGu64M256: make(map[gguf.TensorType]*vk.ComputePipeline),
+			pFusedMoEDn:       make(map[gguf.TensorType]*vk.ComputePipeline),
+			pFusedMoEGu32Tail: make(map[gguf.TensorType]*vk.ComputePipeline),
+			pFusedMoEGu64Tail: make(map[gguf.TensorType]*vk.ComputePipeline),
+			pFusedMoEDnTail:   make(map[gguf.TensorType]*vk.ComputePipeline),
 		}
 		var err error
 		if ps.cbMoE, err = e.vkCtx.AllocCommandBuffer(e.cmdPool); err != nil {
@@ -209,9 +255,13 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		if ps.pConvF16, err = mk(spirv.ConvertF32ToFP16Shader(), qSz, "ConvertF32ToFP16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQuantBlk256S8, err = mk(spirv.QuantizePerBlock256S8Shader(), qSz, "QuantBlk256S8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQuantBlk256F16S8, err = mk(spirv.QuantizePerBlock256FP16ToS8Shader(), qSz, "QuantBlk256F16S8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pQuantRowF16S8, err = mk(spirv.QuantizePerRowFP16ToS8Shader(), qSz, "QuantRowF16S8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pDequantBF16F16, err = mk(spirv.DequantBF16ToFP16Shader(), qSz, "DequantBF16ToFP16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pDequantBF16S8, err = mk(spirv.DequantBF16ToInt8Shader(), qSz, "DequantBF16S8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pDequantBF16S8256, err = mk(spirv.DequantBF16ToInt8Block256Shader(), qSz, "DequantBF16S8256"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pDequantQ8FP16, err = mk(spirv.DequantQ8_0SoAToFP16Shader(), qSz, "DequantQ8FP16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pDequantQ6FP16, err = mk(spirv.DequantQ6_KToFP16Shader(), qSz, "DequantQ6FP16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pDequantQ8S8Row, err = mk(spirv.DequantQ8_0SoAToInt8Shader(false), qSz, "DequantQ8S8Row"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pDequantQ8S8256, err = mk(spirv.DequantQ8_0SoAToInt8Shader(true), qSz, "DequantQ8S8256"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pDequantQ6S8256, err = mk(spirv.DequantQ6_KToInt8Shader(true), qSz, "DequantQ6S8256"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		for _, typ := range []gguf.TensorType{gguf.TypeIQ2_S, gguf.TypeIQ2_XXS, gguf.TypeQ2_0} {
@@ -229,6 +279,34 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 				return nil, err
 			}
 			ps.pFusedMoEGu64[typ] = p64
+			p32M256, err := mk(spirv.GroupedFusedMoEGateUpS8V2M256Shader(typ, 32), fmV2Sz, "FusedMoEGuS8V2M256_"+typ.String()+"_q32")
+			if err != nil {
+				e.pf = ps
+				e.closePrefill()
+				return nil, err
+			}
+			ps.pFusedMoEGu32M256[typ] = p32M256
+			p64M256, err := mk(spirv.GroupedFusedMoEGateUpS8V2M256Shader(typ, 64), fmV2Sz, "FusedMoEGuS8V2M256_"+typ.String()+"_q64")
+			if err != nil {
+				e.pf = ps
+				e.closePrefill()
+				return nil, err
+			}
+			ps.pFusedMoEGu64M256[typ] = p64M256
+			p32T, err := mk(spirv.GroupedFusedMoEGateUpS8V2TailShader(typ, 32), fmV2Sz, "FusedMoEGuS8V2Tail_"+typ.String()+"_q32")
+			if err != nil {
+				e.pf = ps
+				e.closePrefill()
+				return nil, err
+			}
+			ps.pFusedMoEGu32Tail[typ] = p32T
+			p64T, err := mk(spirv.GroupedFusedMoEGateUpS8V2TailShader(typ, 64), fmV2Sz, "FusedMoEGuS8V2Tail_"+typ.String()+"_q64")
+			if err != nil {
+				e.pf = ps
+				e.closePrefill()
+				return nil, err
+			}
+			ps.pFusedMoEGu64Tail[typ] = p64T
 		}
 		for _, typ := range []gguf.TensorType{gguf.TypeIQ4_NL, gguf.TypeQ2_0, gguf.TypeQ5_0} {
 			p, err := mk(spirv.GroupedFusedMoEDownS8V2Shader(typ), fmV2Sz, "FusedMoEDnS8V2_"+typ.String())
@@ -238,7 +316,15 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 				return nil, err
 			}
 			ps.pFusedMoEDn[typ] = p
+			pT, err := mk(spirv.GroupedFusedMoEDownS8V2TailShader(typ), fmV2Sz, "FusedMoEDnS8V2Tail_"+typ.String())
+			if err != nil {
+				e.pf = ps
+				e.closePrefill()
+				return nil, err
+			}
+			ps.pFusedMoEDnTail[typ] = pT
 		}
+		if ps.pGemmS8Row, err = mk(spirv.GemmS8Coop128x128Shader(false), gSz, "GemmS8_128x128_Row"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pGemmS8256, err = mk(spirv.GemmS8Coop128x128Shader(true), gSz, "GemmS8_128x128_256"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pGemmFP16F16X, err = mk(spirv.GemmFP16Coop128x128Shader(false), gSz, "GemmFP16_128x128"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pGemmFP16F16XFast, err = mk(spirv.GemmFP16F16XF32OutShader(), uint32(unsafe.Sizeof(spirv.PrefillGemmF16XPushConst{})), "GemmFP16_F16X_128x128"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
@@ -257,6 +343,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		if ps.pPLEConvAdd, err = mk(spirv.PrefillPLEConvAddShader(), pleSz, "PLEConvAdd"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pBroadcastEmb, err = mk(spirv.PrefillBroadcastEmbShader(), uint32(unsafe.Sizeof(spirv.PrefillBroadcastEmbPushConst{})), "BroadcastEmb"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pBroadcastEmbIQ4XS, err = mk(spirv.PrefillBroadcastEmbIQ4XSShader(), uint32(unsafe.Sizeof(spirv.PrefillBroadcastEmbIQ4XSPushConst{})), "BroadcastEmbIQ4XS"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pMTPEmbNormF16, err = mk(spirv.PrefillMTPEmbNormF16Shader(), uint32(unsafe.Sizeof(spirv.PrefillMTPEmbNormPushConst{})), "MTPEmbNormF16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pCompressQ16, err = mk(spirv.CompressQ16Shader(), uint32(unsafe.Sizeof(spirv.Q16PushConst{})), "CompressQ16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pHCWriteNormQ16, err = mk(spirv.PrefillHCWriteNormQ16Shader(), uint32(unsafe.Sizeof(spirv.PrefillHCWriteNormPushConst{})), "HCWriteNormQ16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pGDNConv, err = mk(spirv.PrefillGDNConvL2Shader(), uint32(unsafe.Sizeof(spirv.PrefillGDNConvPushConst{})), "GDNConvL2"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
@@ -268,6 +355,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		if ps.pGDNChunkStateF16, err = mk(spirv.GDNChunkStateF16Shader(), gdnChkSz, "GDNChunkStateF16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pGDNChunkOut, err = mk(spirv.GDNChunkOutNormShader(), gdnChkSz, "GDNChunkOutNorm"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pGDNChunkOutF16, err = mk(spirv.GDNChunkOutNormF16Shader(), gdnChkSz, "GDNChunkOutNormF16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pGDNChunkOutS8, err = mk(spirv.GDNChunkOutNormS8Shader(), gdnChkSz, "GDNChunkOutNormS8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQSAIdxPoolK, err = mk(spirv.QSAIdxPoolKShader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolPushConst{})), "QSAIdxPoolK"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQSAIdxNormQ, err = mk(spirv.QSAIdxNormQShader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolPushConst{})), "QSAIdxNormQ"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQSAQuantPoolK, err = mk(spirv.QSAQuantPoolKS8Shader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolPushConst{})), "QSAQuantPoolKS8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
@@ -307,7 +395,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		ps.wsCapped = false
 		e.elasticMu.Unlock()
 	}
-	if ps.ring != nil && wantBigRing && ps.ring.NumSlots() < 128 && !ps.ringAutoUpgraded {
+	if ps.ring != nil && wantBigRing && ps.ring.NumSlots() < wantRingSlots && !ps.ringAutoUpgraded {
 		_ = e.vkCtx.DeviceWaitIdle()
 		e.elasticMu.Lock()
 		freedBytes += uint64(ps.ring.NumSlots()) * ps.ring.SlotBytes()
@@ -354,7 +442,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		wantRingBytes := uint64(0)
 		if ps.ring == nil && needRing {
 			if desiredT >= 8192 {
-				wantRingBytes = 256 * maxSlotBytes
+				wantRingBytes = 384 * maxSlotBytes
 			} else {
 				wantRingBytes = 128 * maxSlotBytes
 			}
@@ -410,10 +498,11 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 			e.elasticMu.Unlock()
 			if spilledSegs > 0 {
 				availAfter := queryAvailVRAM()
-				if availAfter > availVRAM {
+				availEst := availVRAM + uint64(spilledSegs)*SegmentBytes
+				if availAfter > availEst {
 					availVRAM = availAfter
 				} else {
-					availVRAM += uint64(spilledSegs) * SegmentBytes
+					availVRAM = availEst
 				}
 			}
 		}
@@ -438,7 +527,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		}
 		ringSlots := 32
 		if !e.ownRegionShed {
-			for _, cand := range []int{256, 192, 128, 64, 32} {
+			for _, cand := range []int{384, 320, 256, 192, 128, 64, 32} {
 				if availVRAM >= wsReserve+uint64(cand)*maxSlotBytes+ringMargin {
 					ringSlots = cand
 					break
@@ -928,6 +1017,11 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	}
 
 	// 1. Launch async deduplicated 4-ring O_DIRECT io_uring PLE Shard 3 read IMMEDIATELY (hashing + I/O overlapped with Emb + Layer 0!)
+	needMTP := (e.mtp != nil && !e.disableSpeculative)
+	// Populate chunk-boundary token[0] paired with previous chunk's st.LastR while GPU is idle (avoids sync bubble after Layer 47!)
+	if needMTP && basePos > 0 && len(st.LastR) >= cfg.HCD {
+		_ = e.mtp.PopulateKV(tokens[0], st.LastR[:cfg.HCD], basePos-1)
+	}
 	type pleCompactRes struct {
 		uniqRaw   []byte
 		mapIdx    []uint32
@@ -1244,8 +1338,36 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			e.vkCtx.CmdBindDispatch(cb, ps.pPLEDecode, unsafe.Pointer(&pcDec), uint32(unsafe.Sizeof(pcDec)), uint32(T), 1, 1)
 			e.vkCtx.CmdBarrierCompute(cb)
 
-			// Convert PLE decoded embedding ws.X [T, 2560] F32 -> FP16 in ws.XFP16 -> software-pipelined FP16-X pleKey & pleValue!
-			if gl.pleKey.typ == gguf.TypeBF16 && gl.pleValue.typ == gguf.TypeBF16 {
+			// Project PLE decoded embedding ws.X [T, 2560] F32 -> pleKey [T, 10240] & pleValue [T, 2560].
+			// With optInFast, run BF16 pleKey & pleValue via per-256-block S8 CoopMatrix (~2x faster, preserves Gate B KL!).
+			if e.optInFast && gl.pleKey.typ == gguf.TypeBF16 && gl.pleValue.typ == gguf.TypeBF16 && ps.pGemmS8256 != nil && ps.pDequantBF16S8256 != nil {
+				nBlk := uint32(cfg.D / 256)
+				pleXS8BDA := ws.XFP16.BDA
+				pleXScBDA := pleXS8BDA + align64(uint64(T)*uint64(cfg.D))
+				wKeyS8BDA := ws.WFP16.BDA
+				wKeyScBDA := wKeyS8BDA + align64(uint64(gl.pleKey.rows)*uint64(gl.pleKey.cols))
+				wValS8BDA := wKeyScBDA + align64(uint64(gl.pleKey.rows)*uint64(nBlk)*4)
+				wValScBDA := wValS8BDA + align64(uint64(gl.pleValue.rows)*uint64(gl.pleValue.cols))
+
+				e.cmdQuantBlk256S8(cb, ps, ws.X.BDA, pleXS8BDA, pleXScBDA, T, cfg.D)
+				pcWK := spirv.QuantPushConst{SrcAddr: gl.pleKey.bda, DstAddr: wKeyS8BDA, ScaleAddr: wKeyScBDA, Rows: gl.pleKey.rows, Cols: gl.pleKey.cols}
+				e.vkCtx.CmdBindDispatch(cb, ps.pDequantBF16S8256, unsafe.Pointer(&pcWK), uint32(unsafe.Sizeof(pcWK)), nBlk, gl.pleKey.rows, 1)
+				pcWV := spirv.QuantPushConst{SrcAddr: gl.pleValue.bda, DstAddr: wValS8BDA, ScaleAddr: wValScBDA, Rows: gl.pleValue.rows, Cols: gl.pleValue.cols}
+				e.vkCtx.CmdBindDispatch(cb, ps.pDequantBF16S8256, unsafe.Pointer(&pcWV), uint32(unsafe.Sizeof(pcWV)), nBlk, gl.pleValue.rows, 1)
+				e.vkCtx.CmdBarrierCompute(cb)
+
+				pcGK := spirv.PrefillGemmPushConst{
+					XAddr: pleXS8BDA, WAddr: wKeyS8BDA, XScaleAddr: pleXScBDA, WScaleAddr: wKeyScBDA, YAddr: ws.Buf12K.BDA,
+					M: uint32(T), N: gl.pleKey.rows, K: gl.pleKey.cols, Scale: 1.0,
+				}
+				e.vkCtx.CmdBindDispatch(cb, ps.pGemmS8256, unsafe.Pointer(&pcGK), uint32(unsafe.Sizeof(pcGK)), (gl.pleKey.rows+127)/128, uint32((T+127)/128), 1)
+				pcGV := spirv.PrefillGemmPushConst{
+					XAddr: pleXS8BDA, WAddr: wValS8BDA, XScaleAddr: pleXScBDA, WScaleAddr: wValScBDA, YAddr: ws.PrevOut.BDA,
+					M: uint32(T), N: gl.pleValue.rows, K: gl.pleValue.cols, Scale: 1.0,
+				}
+				e.vkCtx.CmdBindDispatch(cb, ps.pGemmS8256, unsafe.Pointer(&pcGV), uint32(unsafe.Sizeof(pcGV)), (gl.pleValue.rows+127)/128, uint32((T+127)/128), 1)
+				e.vkCtx.CmdBarrierCompute(cb)
+			} else if gl.pleKey.typ == gguf.TypeBF16 && gl.pleValue.typ == gguf.TypeBF16 {
 				totalV4 := uint32(T * cfg.D / 4)
 				pcC := spirv.QuantPushConst{SrcAddr: ws.X.BDA, DstAddr: ws.XFP16.BDA, Rows: uint32(T), Cols: uint32(cfg.D)}
 				e.vkCtx.CmdBindDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcC), uint32(unsafe.Sizeof(pcC)), (totalV4+127)/128, 1, 1)
@@ -1308,14 +1430,14 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 
 		// Determine Q16 flags for this layer's Attn & FFN HC passes (disabled when OPTIN=0 for FP32 determinism!)
 		hasPrevAttn := (l > 0 && !gl.hasPLE)
-		useQ16InAttn := e.optInFast && (l >= 2 && l <= 40)
-		useQ16OutAttn := e.optInFast && (l >= 1 && l <= 39)
-		prevIsQ16Attn := e.optInFast && (l >= 2 && l <= 40)
+		useQ16InAttn := e.optInFast && (l >= 2 && l <= 47)
+		useQ16OutAttn := e.optInFast && (l >= 1 && l <= 46)
+		prevIsQ16Attn := e.optInFast && (l >= 2 && l <= 47)
 		espLayerAttn := l - 1
 		if !hasPrevAttn {
 			espLayerAttn = -1
 		}
-		useQ16FFN := e.optInFast && (l >= 1 && l <= 39)
+		useQ16FFN := e.optInFast && (l >= 1 && l <= 46)
 
 		// --- Mixer (GDN or QSA) + HC_FFN + Router + Shared Expert ---
 		if !gl.isQSA {
@@ -1415,19 +1537,31 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			e.vkCtx.CmdBarrierCompute(e.cbA)
 			e.vkCtx.CmdBindDispatch(e.cbA, pState, unsafe.Pointer(&pcChk), uint32(unsafe.Sizeof(pcChk)), uint32(cfg.SSMTimeRank), 4, 1)
 			e.vkCtx.CmdBarrierCompute(e.cbA)
-			e.vkCtx.CmdBindDispatch(e.cbA, pOut, unsafe.Pointer(&pcChk), uint32(unsafe.Sizeof(pcChk)), uint32(cfg.SSMTimeRank), uint32(nChunks), 1)
+			useFusedGDNS8 := e.optInFast && chkPad == 3 && (gl.ssmOut.typ == gguf.TypeQ8_0 || gl.ssmOut.typ == gguf.TypeQ6_K)
+			outS8BDA := wChunkBDA
+			outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.ssmOut.cols))
+			if useFusedGDNS8 {
+				pcChkS8 := pcChk
+				pcChkS8.WAddr = outS8BDA
+				pcChkS8.BetaAddr = outScBDA
+				e.vkCtx.CmdBindDispatch(e.cbA, ps.pGDNChunkOutS8, unsafe.Pointer(&pcChkS8), uint32(unsafe.Sizeof(pcChkS8)), uint32(cfg.SSMTimeRank/2), uint32(nChunks), 1)
+			} else {
+				e.vkCtx.CmdBindDispatch(e.cbA, pOut, unsafe.Pointer(&pcChk), uint32(unsafe.Sizeof(pcChk)), uint32(cfg.SSMTimeRank), uint32(nChunks), 1)
+			}
 			e.vkCtx.CmdBarrierCompute(e.cbA)
 
-			// 5. ssmOut: quantize FP16 GDNOut -> per-256 S8 in dead ws.Buf10K -> 396-TOPS S8 GEMM!
+			// 5. ssmOut: fused 2-head per-256 S8 directly from GDNChunkOutNormS8 (0 QuantBlk256F16S8!) -> 396-TOPS S8 GEMM!
 			if e.GPUProf != nil {
 				e.GPUProf.SetScope("Prefill/GDN_SSMOut", l)
 			}
-			if e.optInFast && (gl.ssmOut.typ == gguf.TypeQ8_0 || gl.ssmOut.typ == gguf.TypeQ6_K) {
-				outS8BDA := ws.Buf10K.BDA
-				outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.ssmOut.cols))
-				e.cmdQuantBlk256F16ToS8(e.cbA, ps, wChunkBDA, outS8BDA, outScBDA, T, int(gl.ssmOut.cols))
-				e.vkCtx.CmdBarrierCompute(e.cbA)
+			if useFusedGDNS8 {
 				e.cmdPrefillDenseS8(e.cbA, ps, gl.ssmOut, 0, outS8BDA, outScBDA, ws.PrevOut.BDA, T, 0, 256)
+			} else if e.optInFast && (gl.ssmOut.typ == gguf.TypeQ8_0 || gl.ssmOut.typ == gguf.TypeQ6_K) {
+				qS8BDA := ws.Buf10K.BDA
+				qScBDA := qS8BDA + align64(uint64(T)*uint64(gl.ssmOut.cols))
+				e.cmdQuantBlk256F16ToS8(e.cbA, ps, wChunkBDA, qS8BDA, qScBDA, T, int(gl.ssmOut.cols))
+				e.vkCtx.CmdBarrierCompute(e.cbA)
+				e.cmdPrefillDenseS8(e.cbA, ps, gl.ssmOut, 0, qS8BDA, qScBDA, ws.PrevOut.BDA, T, 0, 256)
 			} else {
 				e.cmdPrefillDenseFP16F16X(e.cbA, ps, gl.ssmOut, wChunkBDA, ws.PrevOut.BDA, 0, T, 0)
 			}
@@ -1877,10 +2011,53 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			preSlots = res.slots
 			preSlotByID = &res.slotByID
 		}
+		// Launch async compact IQ4_XS embedding staging for MTP tokens[1:] during Layer 47 MoE (~1 ms hidden behind ~15 ms GPU!)
+		// Safe because ws.HostR is untouched after Layer 1 PLE finishes.
+		var mtpEmbStageDone chan struct{}
+		if l == cfg.BlockCount-1 && needMTP && T > 1 && e.tokenEmbdInfo.Type == gguf.TypeIQ4_XS && cfg.D%256 == 0 && e.mtp.preFcNormEmbGPU != 0 && ps.pMTPEmbNormF16 != nil {
+			mtpEmbStageDone = make(chan struct{})
+			subToks := tokens[1:]
+			rb := int(embRB)
+			go func() {
+				defer close(mtpEmbStageDone)
+				nSub := len(subToks)
+				nW := 12
+				if nSub < nW {
+					nW = nSub
+				}
+				var wg sync.WaitGroup
+				ch := (nSub + nW - 1) / nW
+				for w := 0; w < nW; w++ {
+					s := w * ch
+					if s >= nSub {
+						break
+					}
+					en := s + ch
+					if en > nSub {
+						en = nSub
+					}
+					wg.Add(1)
+					go func(start, end int) {
+						defer wg.Done()
+						for t := start; t < end; t++ {
+							embOff := uint64(subToks[t]) * embRB
+							copy(ws.HHostRBytes[t*rb:(t+1)*rb], e.tokenEmbdData[embOff:embOff+embRB])
+						}
+					}(s, en)
+				}
+				wg.Wait()
+			}()
+		}
 		var moeErr error
 		pendingSem, prevPreHalfFreeSem, lastMoEHalf, moeErr = e.runPrefillMoELayer(ps, l, T, useQ16FFN, shExpSig, preHalf, preSlots, preSlotByID)
 		if moeErr != nil {
+			if mtpEmbStageDone != nil {
+				<-mtpEmbStageDone
+			}
 			return nil, fmt.Errorf("layer %d MoE: %w", l, moeErr)
+		}
+		if mtpEmbStageDone != nil {
+			<-mtpEmbStageDone
 		}
 	}
 
@@ -1890,7 +2067,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	if prof != nil {
 		t0 = time.Now()
 	}
-	needMTP := (e.mtp != nil && !e.disableSpeculative)
+	fusedMTP := needMTP && T > 1 && e.tokenEmbdInfo.Type == gguf.TypeIQ4_XS && cfg.D%256 == 0 && e.mtp.preFcNormEmbGPU != 0 && ps.pMTPEmbNormF16 != nil && (T-1) <= ws.MaxTokens()
 	if !computeLastLogits && !needMTP && pendingSem > 0 {
 		if err := e.vkCtx.WaitTimeline(e.semGPU, pendingSem, math.MaxUint64); err != nil {
 			return nil, err
@@ -1908,9 +2085,16 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			e.GPUProf.BeginCB(e.cbA, "Prefill/LMHead", -1)
 		}
 		if needMTP {
-			// Flush all T tokens' Layer 47 PrevOut + ESP(47) into ws.RFull (stays in VRAM for GPU-batched MTP Prefill!)
-			// Copy ONLY the last token (40 KB!) to e.scRHost for st.LastR continuity instead of copying 680 MB D2H!
-			var fl uint32 = 1 // HasPrev=1, DoNorm=0, F32
+			// Flush all T tokens' Layer 47 PrevOut + ESP(47) into ws.RFull.
+			// When fusedMTP is active, ALSO fuse m.preFcNormHidGPU RMSNorm -> ws.Buf10K FP16 in the SAME pass
+			// (saves 1.68 GB GDDR6 + eliminates the separate MTPKV CB & CPU/GPU bubble!).
+			var fl uint32 = 1 // HasPrev=1, F32
+			var normWAddr, xnOutAddr uint64
+			if fusedMTP {
+				fl |= 2 | 64 // DoNorm=1, XNOutF16=1 -> ws.Buf10K ready for fcHid!
+				normWAddr = e.mtp.preFcNormHidGPU
+				xnOutAddr = ws.Buf10K.BDA
+			}
 			var espAddr uint64
 			var espSc float32
 			if espOn && e.espLoaded && e.espDirs[cfg.BlockCount-1] != 0 {
@@ -1923,6 +2107,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			}
 			pcFl := spirv.PrefillHCWriteNormPushConst{
 				RFullAddr: ws.RFull.BDA, PrevOutAddr: ws.PrevOut.BDA, PrevInjAddr: ws.PrevInj.BDA,
+				NormWAddr: normWAddr, XNOutAddr: xnOutAddr,
 				ESPDirAddr: espAddr, ESPScale: espSc, T: uint32(T), Flags: fl,
 			}
 			e.vkCtx.CmdBindDispatch(e.cbA, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFl), uint32(unsafe.Sizeof(pcFl)), uint32(T), 1, 1)
@@ -1935,6 +2120,12 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				e.vkCtx.CmdBarrierCompute(e.cbA)
 				e.recordHCReadBatch(e.cbA, 1, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, 0, false, -1)
 				e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.BDA, e.scLogits.BDA, 1, 1.0, 0)
+			}
+			if fusedMTP {
+				if e.GPUProf != nil {
+					e.GPUProf.SetScope("Prefill/MTPKV", -1)
+				}
+				e.recordMTPKVPrefillBody(e.cbA, ps, T-1, 0, basePos, true, true)
 			}
 		} else {
 			// Fast path (no MTP): copy ONLY last token's (RFull, PrevOut, PrevInj) -> e.scR/scPrevOut/scPrevInj + T=1 output!
@@ -1966,19 +2157,22 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		}
 
 		if needMTP {
-			var nextLastR [10240]float32
-			copy(nextLastR[:cfg.HCD], e.hR[:cfg.HCD])
-			// Populate chunk-boundary token[0] paired with previous chunk's st.LastR (1 token, ~0.2 ms)
-			if basePos > 0 && len(st.LastR) >= cfg.HCD {
-				_ = e.mtp.PopulateKV(tokens[0], st.LastR[:cfg.HCD], basePos-1)
-			}
-			// GPU-batched CoopMatrix MTP KV + Block Indexer population directly from VRAM ws.RFull[0..T-2]!
-			if T > 1 {
-				if err := e.populateMTPKVPrefill(ps, tokens[1:], basePos); err != nil {
-					return nil, fmt.Errorf("populateMTPKVPrefill: %w", err)
+			if fusedMTP {
+				if e.mtp.idxQKProj.bda != 0 {
+					e.mtp.recordIdxKFlat(basePos, ws.HHostIdxK[:(T-1)*cfg.IdxKeyDim], T-1)
 				}
+				e.mtp.kvPos = basePos + (T - 1)
+				copy(st.LastR[:cfg.HCD], e.hR[:cfg.HCD])
+			} else {
+				var nextLastR [10240]float32
+				copy(nextLastR[:cfg.HCD], e.hR[:cfg.HCD])
+				if T > 1 {
+					if err := e.populateMTPKVPrefill(ps, tokens[1:], basePos); err != nil {
+						return nil, fmt.Errorf("populateMTPKVPrefill: %w", err)
+					}
+				}
+				copy(st.LastR[:cfg.HCD], nextLastR[:cfg.HCD])
 			}
-			copy(st.LastR[:cfg.HCD], nextLastR[:cfg.HCD])
 		} else {
 			copy(st.LastR[:cfg.HCD], e.hR[:cfg.HCD])
 		}
@@ -2008,8 +2202,13 @@ func (e *Engine) populateMTPKVPrefill(ps *prefillState, nextTokens []int32, star
 	N := len(nextTokens)
 	embRB, _ := e.tokenEmbdInfo.RowBytes()
 
-	// Process in sub-chunks <= 8192 so every Vulkan dispatch stays strictly below 65535 workgroups.
-	const maxSub = 8192
+	// Process in one single GPU pass for all N <= ws.MaxTokens() when using GPU IQ4_XS emb+norm
+	// (22 MB raw IQ4_XS vs 168 MB FP32 -> 0 CPU dequant, 7.5x less PCIe, 1 single SubmitAndWait!).
+	useGPUIQ4XS := e.tokenEmbdInfo.Type == gguf.TypeIQ4_XS && cfg.D%256 == 0 && m.preFcNormEmbGPU != 0 && ps.pMTPEmbNormF16 != nil
+	maxSub := 8192
+	if useGPUIQ4XS && ws.MaxTokens() > maxSub {
+		maxSub = ws.MaxTokens()
+	}
 	for off := 0; off < N; off += maxSub {
 		subN := N - off
 		if subN > maxSub {
@@ -2017,8 +2216,8 @@ func (e *Engine) populateMTPKVPrefill(ps *prefillState, nextTokens []int32, star
 		}
 		subToks := nextTokens[off : off+subN]
 
-		// 1. Parallel CPU token embedding dequant + pre_fc_norm_embedding into ws.HostR[0..subN*D-1]
-		nW := 12
+		// 1. Parallel CPU staging into ws.HostR: compact raw IQ4_XS (~1 ms) or fallback F32 dequant+RMSNorm
+		nW := 16
 		if subN < nW {
 			nW = subN
 		}
@@ -2038,6 +2237,14 @@ func (e *Engine) populateMTPKVPrefill(ps *prefillState, nextTokens []int32, star
 			wg.Add(1)
 			go func(start, end int) {
 				defer wg.Done()
+				if useGPUIQ4XS {
+					rb := int(embRB)
+					for t := start; t < end; t++ {
+						embOff := uint64(subToks[t]) * embRB
+						copy(ws.HHostRBytes[t*rb:(t+1)*rb], e.tokenEmbdData[embOff:embOff+embRB])
+					}
+					return
+				}
 				var emb [2560]float32
 				for t := start; t < end; t++ {
 					embOff := uint64(subToks[t]) * embRB
@@ -2062,95 +2269,21 @@ func (e *Engine) populateMTPKVPrefill(ps *prefillState, nextTokens []int32, star
 		if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
 			return err
 		}
-		// 2a. Convert normed embeddings HostR[subN, D] f32 -> ws.XFP16[subN, D] f16
-		totalEmbV4 := uint32((subN * cfg.D) / 4)
-		pcConvEmb := spirv.QuantPushConst{SrcAddr: ws.HostR.BDA, DstAddr: ws.XFP16.BDA, Rows: uint32(subN), Cols: uint32(cfg.D)}
-		e.vkCtx.CmdBindDispatch(e.cbA, ps.pConvF16, unsafe.Pointer(&pcConvEmb), uint32(unsafe.Sizeof(pcConvEmb)), (totalEmbV4+127)/128, 1, 1)
-
-		// 2b. RMSNorm R_48[off..off+subN-1] with m.preFcNormHidGPU -> ws.Buf10K[subN, 4, D] f16 (= [4*subN, D] f16)
-		rSrcBDA := ws.RFull.BDA + uint64(off)*uint64(cfg.HCD)*4
-		pcNormH := spirv.PrefillHCWriteNormPushConst{
-			RFullAddr:   rSrcBDA,
-			PrevOutAddr: ws.PrevOut.BDA,
-			PrevInjAddr: ws.PrevInj.BDA,
-			NormWAddr:   m.preFcNormHidGPU,
-			XNOutAddr:   ws.Buf10K.BDA,
-			T:           uint32(subN),
-			Flags:       2 | 64, // DoNorm=1, XNOutF16=1, HasPrev=0, F32 RFull
+		if e.GPUProf != nil {
+			e.GPUProf.BeginCB(e.cbA, "Prefill/MTPKV", -1)
 		}
-		e.vkCtx.CmdBindDispatch(e.cbA, ps.pHCWriteNormQ16, unsafe.Pointer(&pcNormH), uint32(unsafe.Sizeof(pcNormH)), uint32(subN), 1, 1)
-		e.vkCtx.CmdBarrierCompute(e.cbA)
-
-		// 2c. CoopMatrix GEMMs: fcEmb([subN, D]) -> ws.X, fcHid([4*subN, D]) -> ws.RFull[0..subN-1]
-		e.cmdPrefillDenseFP16F16X(e.cbA, ps, m.fcEmb, ws.XFP16.BDA, ws.X.BDA, 0, subN, 0)
-		e.cmdPrefillDenseFP16F16X(e.cbA, ps, m.fcHid, ws.Buf10K.BDA, ws.RFull.BDA, 0, subN*cfg.HC, 0)
-
-		// 2d. Fuse ws.RFull[t, c, d] = ws.X[t, d] + ws.RFull[t, c, d]
-		pcFuse := spirv.ElemPushConst{AAddr: ws.X.BDA, BAddr: ws.RFull.BDA, CAddr: ws.RFull.BDA, Count: uint32(cfg.D)}
-		e.vkCtx.CmdBindDispatch(e.cbA, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), uint32(subN), 1)
-		e.vkCtx.CmdBarrierCompute(e.cbA)
-
-		// 2e. MTP Attention HC Read: collapses ws.RFull[0..subN-1] -> ws.X[subN, D] FP16 (ready for FP16 CoopMatrix!)
-		e.cmdPrefillHCRead(e.cbA, ps, subN, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, gpuTensor{}, false, false, false, false, -1, false, 0)
-
-		// 2f. Project K, V into ws.Buf6K and write S8 KV cache into m.kCache/vCache (ring-mod m.resCells)
-		kvBytes := align64(uint64(subN) * uint64(cfg.NHeadKV*cfg.HeadDim) * 4)
-		kBDA := ws.Buf6K.BDA
-		vBDA := kBDA + kvBytes
-		idxKBDA := vBDA + kvBytes
-		e.cmdPrefillDenseFP16F16X(e.cbA, ps, m.attnK, ws.X.BDA, kBDA, 0, subN, 0)
-		e.cmdPrefillDenseFP16F16X(e.cbA, ps, m.attnV, ws.X.BDA, vBDA, 0, subN, 0)
-
-		pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
-			QFullAddr:       ws.Buf12K.BDA,
-			KInAddr:         kBDA,
-			VInAddr:         vBDA,
-			QNormWAddr:      m.attnQNorm,
-			KNormWAddr:      m.attnKNorm,
-			KCacheAddr:      m.kCache.BDA,
-			VCacheAddr:      m.vCache.BDA,
-			KScaleAddr:      m.kScale.BDA,
-			VScaleAddr:      m.vScale.BDA,
-			BasePos:         uint32(startPos + off),
-			ResidentCells:   uint32(m.resCells),
-			RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
-			RoPEMScale:      e.ropeMScale,
+		e.recordMTPKVPrefillBody(e.cbA, ps, subN, off, startPos+off, useGPUIQ4XS, false)
+		if e.GPUProf != nil {
+			e.GPUProf.EndCB(e.cbA)
 		}
-		e.vkCtx.CmdBindDispatch(e.cbA, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(subN), 1)
-
-		// 2g. Project ONLY the K slice (rows [IdxHeads*kd .. IdxHeads*kd+kd-1]) of m.idxQKProj -> ws.HostIdxK!
-		if m.idxQKProj.bda != 0 {
-			gt := m.idxQKProj
-			switch gt.typ {
-			case gguf.TypeF32:
-				totV4 := (gt.rows * gt.cols) / 4
-				pcC := spirv.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.BDA, Rows: gt.rows, Cols: gt.cols}
-				e.vkCtx.CmdBindDispatch(e.cbA, ps.pConvF16, unsafe.Pointer(&pcC), uint32(unsafe.Sizeof(pcC)), (totV4+127)/128, 1, 1)
-			case gguf.TypeBF16:
-				e.cmdDequantBF16F16Safe(e.cbA, ps, gt.bda, ws.WFP16.BDA, int(gt.rows), int(gt.cols))
-			case gguf.TypeQ8_0:
-				pcDQ := spirv.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.BDA, Rows: gt.rows, Cols: gt.cols}
-				e.vkCtx.CmdBindDispatch(e.cbA, ps.pDequantQ8FP16, unsafe.Pointer(&pcDQ), uint32(unsafe.Sizeof(pcDQ)), gt.rows, 1, 1)
-			default:
-				pcDQ := spirv.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.BDA, Rows: gt.rows, Cols: gt.cols}
-				e.vkCtx.CmdBindDispatch(e.cbA, ps.pDequantQ6FP16, unsafe.Pointer(&pcDQ), uint32(unsafe.Sizeof(pcDQ)), gt.cols/256, gt.rows, 1)
-			}
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-			wIdxKBDA := ws.WFP16.BDA + uint64(cfg.IdxHeads*cfg.IdxKeyDim)*uint64(gt.cols)*2
-			pcG := spirv.PrefillGemmF16XPushConst{
-				XAddr: ws.X.BDA, WAddr: wIdxKBDA, YAddr: idxKBDA,
-				M: uint32(subN), N: uint32(cfg.IdxKeyDim), K: gt.cols, GScale: 1.0, Flags: 0,
-			}
-			e.vkCtx.CmdBindDispatch(e.cbA, ps.pGemmFP16F16XFast, unsafe.Pointer(&pcG), uint32(unsafe.Sizeof(pcG)), (uint32(cfg.IdxKeyDim)+127)/128, uint32((subN+127)/128), 1)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-			e.cmdCopyBytes(e.cbA, idxKBDA, ws.HostIdxK.BDA, uint64(subN*cfg.IdxKeyDim*4))
-		}
-
 		if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 			return err
 		}
 		if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
 			return err
+		}
+		if e.GPUProf != nil {
+			_ = e.GPUProf.Flush()
 		}
 
 		if m.idxQKProj.bda != 0 {
@@ -2161,12 +2294,168 @@ func (e *Engine) populateMTPKVPrefill(ps *prefillState, nextTokens []int32, star
 	return nil
 }
 
+// recordMTPKVPrefillBody records the GPU-batched MTP KV + Block Indexer projection into cb.
+// When hidAlreadyNormed is true, ws.Buf10K already contains preFcNormHidGPU(R_48[0..subN-1]) in FP16
+// (fused into Layer 47's final pHCWriteNormQ16 flush!).
+func (e *Engine) recordMTPKVPrefillBody(cb *vk.CommandBuffer, ps *prefillState, subN, rOff, startPos int, useGPUIQ4XS, hidAlreadyNormed bool) {
+	m := e.mtp
+	ws := ps.ws
+	cfg := &e.Cfg
+
+	// 2a. Decode raw IQ4_XS + RMSNorm -> ws.XFP16[subN, D] f16 (or convert F32 HostR -> ws.XFP16)
+	if useGPUIQ4XS {
+		pcME := spirv.PrefillMTPEmbNormPushConst{
+			RawAddr:    ws.HostR.BDA,
+			LutAddr:    e.lutIQ4BDA,
+			NormWAddr:  m.preFcNormEmbGPU,
+			OutF16Addr: ws.XFP16.BDA,
+			T:          uint32(subN),
+			D:          uint32(cfg.D),
+		}
+		e.vkCtx.CmdBindDispatch(cb, ps.pMTPEmbNormF16, unsafe.Pointer(&pcME), uint32(unsafe.Sizeof(pcME)), uint32(subN), 1, 1)
+	} else {
+		totalEmbV4 := uint32((subN * cfg.D) / 4)
+		pcConvEmb := spirv.QuantPushConst{SrcAddr: ws.HostR.BDA, DstAddr: ws.XFP16.BDA, Rows: uint32(subN), Cols: uint32(cfg.D)}
+		e.vkCtx.CmdBindDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcConvEmb), uint32(unsafe.Sizeof(pcConvEmb)), (totalEmbV4+127)/128, 1, 1)
+	}
+
+	// 2b. Optional RMSNorm R_48[rOff..rOff+subN-1] with m.preFcNormHidGPU -> ws.Buf10K[subN, 4, D] f16
+	if !hidAlreadyNormed {
+		rSrcBDA := ws.RFull.BDA + uint64(rOff)*uint64(cfg.HCD)*4
+		pcNormH := spirv.PrefillHCWriteNormPushConst{
+			RFullAddr:   rSrcBDA,
+			PrevOutAddr: ws.PrevOut.BDA,
+			PrevInjAddr: ws.PrevInj.BDA,
+			NormWAddr:   m.preFcNormHidGPU,
+			XNOutAddr:   ws.Buf10K.BDA,
+			T:           uint32(subN),
+			Flags:       2 | 64, // DoNorm=1, XNOutF16=1, HasPrev=0, F32 RFull
+		}
+		e.vkCtx.CmdBindDispatch(cb, ps.pHCWriteNormQ16, unsafe.Pointer(&pcNormH), uint32(unsafe.Sizeof(pcNormH)), uint32(subN), 1, 1)
+	}
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	// 2c. CoopMatrix GEMMs: fcEmb([subN, D]) -> ws.X, fcHid([4*subN, D]) -> ws.RFull[0..subN-1]
+	// For large prefill chunks (subN >= 256), run Q8_0 or BF16 fcEmb & fcHid via 301-TOPS per-row S8 CoopMatrix (~2.5x faster!).
+	if e.optInFast && subN >= 256 && ((m.fcEmb.typ == gguf.TypeQ8_0 && m.fcHid.typ == gguf.TypeQ8_0 && ps.pDequantQ8S8Row != nil) || (m.fcEmb.typ == gguf.TypeBF16 && m.fcHid.typ == gguf.TypeBF16 && ps.pDequantBF16S8 != nil)) && ps.pGemmS8Row != nil && ps.pQuantRowF16S8 != nil {
+		hidRows := subN * cfg.HC
+		embS8BDA := ws.Buf12K.BDA
+		embScBDA := embS8BDA + align64(uint64(subN)*uint64(cfg.D))
+		hidS8BDA := embScBDA + align64(uint64(subN)*4)
+		hidScBDA := hidS8BDA + align64(uint64(hidRows)*uint64(cfg.D))
+
+		wEmbS8BDA := ws.WFP16.BDA
+		wEmbScBDA := wEmbS8BDA + align64(uint64(m.fcEmb.rows)*uint64(m.fcEmb.cols))
+		wHidS8BDA := wEmbScBDA + align64(uint64(m.fcEmb.rows)*4)
+		wHidScBDA := wHidS8BDA + align64(uint64(m.fcHid.rows)*uint64(m.fcHid.cols))
+
+		qRowDispatch := func(srcBDA, dstBDA, scBDA uint64, rows, cols int) {
+			pc := spirv.QuantPushConst{SrcAddr: srcBDA, DstAddr: dstBDA, ScaleAddr: scBDA, Rows: uint32(rows), Cols: uint32(cols)}
+			gx := uint32(rows)
+			gy := uint32(1)
+			if rows > 32768 {
+				gx = 32768
+				gy = uint32((rows + 32767) / 32768)
+			}
+			e.vkCtx.CmdBindDispatch(cb, ps.pQuantRowF16S8, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), gx, gy, 1)
+		}
+		qRowDispatch(ws.XFP16.BDA, embS8BDA, embScBDA, subN, cfg.D)
+		qRowDispatch(ws.Buf10K.BDA, hidS8BDA, hidScBDA, hidRows, cfg.D)
+		pDq := ps.pDequantBF16S8
+		if m.fcEmb.typ == gguf.TypeQ8_0 {
+			pDq = ps.pDequantQ8S8Row
+		}
+		pcWE := spirv.QuantPushConst{SrcAddr: m.fcEmb.bda, DstAddr: wEmbS8BDA, ScaleAddr: wEmbScBDA, Rows: m.fcEmb.rows, Cols: m.fcEmb.cols}
+		e.vkCtx.CmdBindDispatch(cb, pDq, unsafe.Pointer(&pcWE), uint32(unsafe.Sizeof(pcWE)), m.fcEmb.rows, 1, 1)
+		pcWH := spirv.QuantPushConst{SrcAddr: m.fcHid.bda, DstAddr: wHidS8BDA, ScaleAddr: wHidScBDA, Rows: m.fcHid.rows, Cols: m.fcHid.cols}
+		e.vkCtx.CmdBindDispatch(cb, pDq, unsafe.Pointer(&pcWH), uint32(unsafe.Sizeof(pcWH)), m.fcHid.rows, 1, 1)
+		e.vkCtx.CmdBarrierCompute(cb)
+
+		pcGE := spirv.PrefillGemmPushConst{
+			XAddr: embS8BDA, WAddr: wEmbS8BDA, XScaleAddr: embScBDA, WScaleAddr: wEmbScBDA, YAddr: ws.X.BDA,
+			M: uint32(subN), N: m.fcEmb.rows, K: m.fcEmb.cols, Scale: 1.0,
+		}
+		e.vkCtx.CmdBindDispatch(cb, ps.pGemmS8Row, unsafe.Pointer(&pcGE), uint32(unsafe.Sizeof(pcGE)), (m.fcEmb.rows+127)/128, uint32((subN+127)/128), 1)
+		pcGH := spirv.PrefillGemmPushConst{
+			XAddr: hidS8BDA, WAddr: wHidS8BDA, XScaleAddr: hidScBDA, WScaleAddr: wHidScBDA, YAddr: ws.RFull.BDA,
+			M: uint32(hidRows), N: m.fcHid.rows, K: m.fcHid.cols, Scale: 1.0,
+		}
+		e.vkCtx.CmdBindDispatch(cb, ps.pGemmS8Row, unsafe.Pointer(&pcGH), uint32(unsafe.Sizeof(pcGH)), (m.fcHid.rows+127)/128, uint32((hidRows+127)/128), 1)
+		e.vkCtx.CmdBarrierCompute(cb)
+	} else {
+		e.cmdPrefillDenseFP16F16X(cb, ps, m.fcEmb, ws.XFP16.BDA, ws.X.BDA, 0, subN, 0)
+		e.cmdPrefillDenseFP16F16X(cb, ps, m.fcHid, ws.Buf10K.BDA, ws.RFull.BDA, 0, subN*cfg.HC, 0)
+	}
+
+	// 2d. Fuse ws.RFull[t, c, d] = ws.X[t, d] + ws.RFull[t, c, d]
+	pcFuse := spirv.ElemPushConst{AAddr: ws.X.BDA, BAddr: ws.RFull.BDA, CAddr: ws.RFull.BDA, Count: uint32(cfg.D)}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), uint32(subN), 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	// 2e. MTP Attention HC Read: collapses ws.RFull[0..subN-1] -> ws.X[subN, D] FP16 (ready for FP16 CoopMatrix!)
+	e.cmdPrefillHCRead(cb, ps, subN, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, gpuTensor{}, false, false, false, false, -1, false, 0)
+
+	// 2f. Project K, V into ws.Buf6K and write S8 KV cache into m.kCache/vCache (ring-mod m.resCells)
+	kvBytes := align64(uint64(subN) * uint64(cfg.NHeadKV*cfg.HeadDim) * 4)
+	kBDA := ws.Buf6K.BDA
+	vBDA := kBDA + kvBytes
+	idxKBDA := vBDA + kvBytes
+	e.cmdPrefillDenseFP16F16X(cb, ps, m.attnK, ws.X.BDA, kBDA, 0, subN, 0)
+	e.cmdPrefillDenseFP16F16X(cb, ps, m.attnV, ws.X.BDA, vBDA, 0, subN, 0)
+
+	pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+		QFullAddr:       ws.Buf12K.BDA,
+		KInAddr:         kBDA,
+		VInAddr:         vBDA,
+		QNormWAddr:      m.attnQNorm,
+		KNormWAddr:      m.attnKNorm,
+		KCacheAddr:      m.kCache.BDA,
+		VCacheAddr:      m.vCache.BDA,
+		KScaleAddr:      m.kScale.BDA,
+		VScaleAddr:      m.vScale.BDA,
+		BasePos:         uint32(startPos),
+		ResidentCells:   uint32(m.resCells),
+		RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+		RoPEMScale:      e.ropeMScale,
+		KVFlags:         2, // skipQ=1: MTPKV only populates K & V (skips 24 unused Q heads = -1.6 GB!)
+	}
+	e.vkCtx.CmdBindDispatch(cb, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), 1, uint32(subN), 1)
+
+	// 2g. Project ONLY the K slice (rows [IdxHeads*kd .. IdxHeads*kd+kd-1]) of m.idxQKProj -> ws.HostIdxK!
+	if m.idxQKProj.bda != 0 {
+		gt := m.idxQKProj
+		switch gt.typ {
+		case gguf.TypeF32:
+			totV4 := (gt.rows * gt.cols) / 4
+			pcC := spirv.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.BDA, Rows: gt.rows, Cols: gt.cols}
+			e.vkCtx.CmdBindDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcC), uint32(unsafe.Sizeof(pcC)), (totV4+127)/128, 1, 1)
+		case gguf.TypeBF16:
+			e.cmdDequantBF16F16Safe(cb, ps, gt.bda, ws.WFP16.BDA, int(gt.rows), int(gt.cols))
+		case gguf.TypeQ8_0:
+			pcDQ := spirv.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.BDA, Rows: gt.rows, Cols: gt.cols}
+			e.vkCtx.CmdBindDispatch(cb, ps.pDequantQ8FP16, unsafe.Pointer(&pcDQ), uint32(unsafe.Sizeof(pcDQ)), gt.rows, 1, 1)
+		default:
+			pcDQ := spirv.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.BDA, Rows: gt.rows, Cols: gt.cols}
+			e.vkCtx.CmdBindDispatch(cb, ps.pDequantQ6FP16, unsafe.Pointer(&pcDQ), uint32(unsafe.Sizeof(pcDQ)), gt.cols/256, gt.rows, 1)
+		}
+		e.vkCtx.CmdBarrierCompute(cb)
+		wIdxKBDA := ws.WFP16.BDA + uint64(cfg.IdxHeads*cfg.IdxKeyDim)*uint64(gt.cols)*2
+		pcG := spirv.PrefillGemmF16XPushConst{
+			XAddr: ws.X.BDA, WAddr: wIdxKBDA, YAddr: idxKBDA,
+			M: uint32(subN), N: uint32(cfg.IdxKeyDim), K: gt.cols, GScale: 1.0, Flags: 0,
+		}
+		e.vkCtx.CmdBindDispatch(cb, ps.pGemmFP16F16XFast, unsafe.Pointer(&pcG), uint32(unsafe.Sizeof(pcG)), (uint32(cfg.IdxKeyDim)+127)/128, uint32((subN+127)/128), 1)
+		e.vkCtx.CmdBarrierCompute(cb)
+		e.cmdCopyBytes(cb, idxKBDA, ws.HostIdxK.BDA, uint64(subN*cfg.IdxKeyDim*4))
+	}
+}
+
 func (e *Engine) recordPrefillQSAPart2(cb *vk.CommandBuffer, ps *prefillState, st *SessionState, l int, gl *gpuLayer, T int, selBDA, widthsBDA uint64, useQ16FFN bool) {
 	e.recordPrefillQSAPart2Router(cb, ps, st, l, gl, T, selBDA, widthsBDA, useQ16FFN)
 	e.recordPrefillFFNPrepShExp(cb, ps, gl, T)
 }
 
-func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState, st *SessionState, l int, tOff, subT int, selBDA, widthsBDA uint64) {
+func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState, st *SessionState, l int, gl *gpuLayer, tOff, subT, totalT int, selBDA, widthsBDA uint64) {
 	cfg := &e.Cfg
 	ws := ps.ws
 	ks := st.kvLayers[l]
@@ -2177,12 +2466,18 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState
 		sysK, sysV, sysKSc, sysVSc = e.kvPfStageK.BDA, e.kvPfStageV.BDA, e.kvPfStageKSc.BDA, e.kvPfStageVSc.BDA
 	}
 	useExactFP32Attn := !e.optInFast && e.kvQuant == KVQuantINT8
+	useFusedS8 := e.optInFast && e.kvQuant == KVQuantINT8 && (gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K)
 	outStrideElem := uint64(cfg.NHead * cfg.HeadDim)
 	outAddr := ws.Buf6K.BDA + uint64(tOff)*outStrideElem*2 // Pad=1 packed FP16!
+	outScAddr := uint64(0)
 	padFlag := uint32(1)
 	if useExactFP32Attn {
 		outAddr = ws.Buf6K.BDA + uint64(tOff)*outStrideElem*4 // OPTIN=0: exact FP32 output!
 		padFlag = 0
+	} else if useFusedS8 {
+		outAddr = ws.Buf6K.BDA + uint64(tOff)*outStrideElem
+		outScAddr = ws.Buf6K.BDA + align64(uint64(totalT)*outStrideElem) + uint64(tOff)*uint64(cfg.NHead)*4
+		padFlag = 2 // Pad=2: fused per-256 S8 + scales (eliminates QuantBlk256F16S8!)
 	}
 	pcAttn := spirv.QSAAttentionBatchPushConst{
 		QFullAddr:      ws.Buf12K.BDA + uint64(tOff)*uint64(cfg.NHead*2*cfg.HeadDim)*4,
@@ -2201,6 +2496,7 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState
 		SysVCacheAddr:  sysV,
 		SysKScaleAddr:  sysKSc,
 		SysVScaleAddr:  sysVSc,
+		OutScaleAddr:   outScAddr,
 	}
 	if useExactFP32Attn {
 		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(subT), 1)
@@ -2218,11 +2514,18 @@ func (e *Engine) recordPrefillQSAPostAttn(cb *vk.CommandBuffer, ps *prefillState
 		// OPTIN=0: ws.Buf6K holds exact FP32 QSAOut -> FP16 CoopMatrix without S8 quantization!
 		e.cmdPrefillDenseFP16(cb, ps, gl.attnOutput, ws.Buf6K.BDA, ws.PrevOut.BDA, T, 0)
 	} else if gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K {
-		outS8BDA := ws.Buf10K.BDA
-		outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.attnOutput.cols))
-		e.cmdQuantBlk256F16ToS8(cb, ps, ws.Buf6K.BDA, outS8BDA, outScBDA, T, int(gl.attnOutput.cols))
-		e.vkCtx.CmdBarrierCompute(cb)
-		e.cmdPrefillDenseS8(cb, ps, gl.attnOutput, 0, outS8BDA, outScBDA, ws.PrevOut.BDA, T, 0, 256)
+		if e.optInFast && e.kvQuant == KVQuantINT8 {
+			// Fused S8 + scales already written directly into ws.Buf6K by QSAPrefillAttnV5 (Pad=2)!
+			outS8BDA := ws.Buf6K.BDA
+			outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.attnOutput.cols))
+			e.cmdPrefillDenseS8(cb, ps, gl.attnOutput, 0, outS8BDA, outScBDA, ws.PrevOut.BDA, T, 0, 256)
+		} else {
+			outS8BDA := ws.Buf10K.BDA
+			outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.attnOutput.cols))
+			e.cmdQuantBlk256F16ToS8(cb, ps, ws.Buf6K.BDA, outS8BDA, outScBDA, T, int(gl.attnOutput.cols))
+			e.vkCtx.CmdBarrierCompute(cb)
+			e.cmdPrefillDenseS8(cb, ps, gl.attnOutput, 0, outS8BDA, outScBDA, ws.PrevOut.BDA, T, 0, 256)
+		}
 	} else {
 		e.cmdPrefillDenseFP16F16X(cb, ps, gl.attnOutput, ws.Buf6K.BDA, ws.PrevOut.BDA, 0, T, 0)
 	}
@@ -2232,7 +2535,7 @@ func (e *Engine) recordPrefillQSAPostAttn(cb *vk.CommandBuffer, ps *prefillState
 }
 
 func (e *Engine) recordPrefillQSAPart2Router(cb *vk.CommandBuffer, ps *prefillState, st *SessionState, l int, gl *gpuLayer, T int, selBDA, widthsBDA uint64, useQ16FFN bool) {
-	e.recordPrefillQSAAttnOnly(cb, ps, st, l, 0, T, selBDA, widthsBDA)
+	e.recordPrefillQSAAttnOnly(cb, ps, st, l, gl, 0, T, T, selBDA, widthsBDA)
 	e.recordPrefillQSAPostAttn(cb, ps, gl, T, useQ16FFN)
 }
 
@@ -2683,8 +2986,16 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 	type preparedCompute struct {
 		gType, dType gguf.TensorType
 		jobs         []spirv.MoEGroupJob
+		guM256Tiles  []uint32
+		nGuM256Tiles int
+		guM128Tiles  []uint32
+		nGuM128Tiles int
+		guTailTiles  []uint32
+		nGuTailTiles int
 		tiles        []uint32
 		nTiles       int
+		tailTiles    []uint32
+		nTailTiles   int
 	}
 	type preparedReduce struct {
 		totTok   int
@@ -2907,8 +3218,13 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 
 	makeComputeOp := func(gType, dType gguf.TensorType, sjs []moeSubJob) preparedOp {
 		jobs := make([]spirv.MoEGroupJob, len(sjs))
+		guM256Tiles := make([]uint32, 0, len(sjs)*4)
+		guM128Tiles := make([]uint32, 0, len(sjs)*4)
+		guTailTiles := make([]uint32, 0, len(sjs)*2)
 		tiles := make([]uint32, 0, len(sjs)*8)
-		nTiles := 0
+		tailTiles := make([]uint32, 0, len(sjs)*2)
+		nGuM256Tiles, nGuM128Tiles, nGuTailTiles := 0, 0, 0
+		nTiles, nTailTiles := 0, 0
 		for i, sj := range sjs {
 			jobs[i] = spirv.MoEGroupJob{
 				BDAGate: sj.item.bdaG,
@@ -2918,14 +3234,42 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 				TokCnt:  uint32(sj.sc),
 				OutOff:  uint32(sj.outOff),
 			}
+			// GateUp: M256 for >192 remaining rows (half W loads & dequant ALU, exact min padded rows!), then M128 + M64 tail.
+			gm := 0
+			for sj.sc-gm > 192 {
+				guM256Tiles = append(guM256Tiles, uint32(i), uint32(gm))
+				nGuM256Tiles++
+				gm += 256
+			}
+			for ; gm < sj.sc; gm += 128 {
+				if sj.sc-gm <= 64 {
+					guTailTiles = append(guTailTiles, uint32(i), uint32(gm))
+					nGuTailTiles++
+				} else {
+					guM128Tiles = append(guM128Tiles, uint32(i), uint32(gm))
+					nGuM128Tiles++
+				}
+			}
+			// Down: M128 + M64 tail (M128 is faster than M256 for Down).
 			for m := 0; m < sj.sc; m += 128 {
-				tiles = append(tiles, uint32(i), uint32(m))
-				nTiles++
+				if sj.sc-m <= 64 {
+					tailTiles = append(tailTiles, uint32(i), uint32(m))
+					nTailTiles++
+				} else {
+					tiles = append(tiles, uint32(i), uint32(m))
+					nTiles++
+				}
 			}
 		}
 		return preparedOp{
 			isReduce: false,
-			comp:     preparedCompute{gType: gType, dType: dType, jobs: jobs, tiles: tiles, nTiles: nTiles},
+			comp: preparedCompute{
+				gType: gType, dType: dType, jobs: jobs,
+				guM256Tiles: guM256Tiles, nGuM256Tiles: nGuM256Tiles,
+				guM128Tiles: guM128Tiles, nGuM128Tiles: nGuM128Tiles,
+				guTailTiles: guTailTiles, nGuTailTiles: nGuTailTiles,
+				tiles: tiles, nTiles: nTiles, tailTiles: tailTiles, nTailTiles: nTailTiles,
+			},
 		}
 	}
 
@@ -2991,40 +3335,116 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			if !op.isReduce {
 				g := op.comp
 				jStart := jobBase
-				tStart := tileBase
 				copy(jobsReBAR[jStart:jStart+len(g.jobs)], g.jobs)
-				copy(ws.HMoETilesU32[tStart*2:(tStart+g.nTiles)*2], g.tiles)
 				jobBase += len(g.jobs)
-				tileBase += g.nTiles
+
+				tGu256Start := tileBase
+				if g.nGuM256Tiles > 0 {
+					copy(ws.HMoETilesU32[tileBase*2:(tileBase+g.nGuM256Tiles)*2], g.guM256Tiles)
+					tileBase += g.nGuM256Tiles
+				}
+				tGu128Start := tileBase
+				if g.nGuM128Tiles > 0 {
+					copy(ws.HMoETilesU32[tileBase*2:(tileBase+g.nGuM128Tiles)*2], g.guM128Tiles)
+					tileBase += g.nGuM128Tiles
+				}
+				tGuTailStart := tileBase
+				if g.nGuTailTiles > 0 {
+					copy(ws.HMoETilesU32[tileBase*2:(tileBase+g.nGuTailTiles)*2], g.guTailTiles)
+					tileBase += g.nGuTailTiles
+				}
+				tDnStart := tGu128Start
+				tDnTailStart := tGuTailStart
+				if g.nGuM256Tiles > 0 {
+					tDnStart = tileBase
+					if g.nTiles > 0 {
+						copy(ws.HMoETilesU32[tileBase*2:(tileBase+g.nTiles)*2], g.tiles)
+						tileBase += g.nTiles
+					}
+					tDnTailStart = tileBase
+					if g.nTailTiles > 0 {
+						copy(ws.HMoETilesU32[tileBase*2:(tileBase+g.nTailTiles)*2], g.tailTiles)
+						tileBase += g.nTailTiles
+					}
+				}
 
 				jobsBDA := ws.MoEJobsBuf.BDA + uint64(jStart)*48
-				tilesBDA := ws.MoETilesBuf.BDA + uint64(tStart)*8
+				gu256TilesBDA := ws.MoETilesBuf.BDA + uint64(tGu256Start)*8
+				gu128TilesBDA := ws.MoETilesBuf.BDA + uint64(tGu128Start)*8
+				guTailTilesBDA := ws.MoETilesBuf.BDA + uint64(tGuTailStart)*8
+				tilesBDA := ws.MoETilesBuf.BDA + uint64(tDnStart)*8
+				tailTilesBDA := ws.MoETilesBuf.BDA + uint64(tDnTailStart)*8
 				gL1, gL2 := e.lutFor(g.gType)
 				dL1, _ := e.lutFor(g.dType)
 
-				pGU := ps.pFusedMoEGu32[g.gType]
-				if g.dType == gguf.TypeQ2_0 {
-					pGU = ps.pFusedMoEGu64[g.gType]
+				// M256, M128, and M64-tail GateUp write disjoint rows -> execute concurrently before a single barrier!
+				if g.nGuM256Tiles > 0 {
+					pGU256 := ps.pFusedMoEGu32M256[g.gType]
+					if g.dType == gguf.TypeQ2_0 {
+						pGU256 = ps.pFusedMoEGu64M256[g.gType]
+					}
+					pcGU256 := spirv.GroupedFusedMoEV2PushConst{
+						JobsAddr: jobsBDA, TileMapAddr: gu256TilesBDA,
+						XS8Addr: xS8BDA, XScAddr: xS8ScBDA,
+						BucketIdx: ws.MoEBucketIdx.BDA, OutAddr: hidS8BDA, OutScAddr: hidScBDA,
+						LUTAddr: gL1, LUT2Addr: gL2,
+						N: uint32(cfg.ExpertFFNDim), K: uint32(cfg.D),
+						TotalMTiles: uint32(g.nGuM256Tiles),
+					}
+					e.vkCtx.CmdBindDispatch(cb, pGU256, unsafe.Pointer(&pcGU256), uint32(unsafe.Sizeof(pcGU256)), uint32(cfg.ExpertFFNDim/64), uint32(g.nGuM256Tiles), 1)
 				}
-				pcGU := spirv.GroupedFusedMoEV2PushConst{
-					JobsAddr: jobsBDA, TileMapAddr: tilesBDA,
-					XS8Addr: xS8BDA, XScAddr: xS8ScBDA,
-					BucketIdx: ws.MoEBucketIdx.BDA, OutAddr: hidS8BDA, OutScAddr: hidScBDA,
-					LUTAddr: gL1, LUT2Addr: gL2,
-					N: uint32(cfg.ExpertFFNDim), K: uint32(cfg.D),
-					TotalMTiles: uint32(g.nTiles),
+				if g.nGuM128Tiles > 0 {
+					pGU := ps.pFusedMoEGu32[g.gType]
+					if g.dType == gguf.TypeQ2_0 {
+						pGU = ps.pFusedMoEGu64[g.gType]
+					}
+					pcGU := spirv.GroupedFusedMoEV2PushConst{
+						JobsAddr: jobsBDA, TileMapAddr: gu128TilesBDA,
+						XS8Addr: xS8BDA, XScAddr: xS8ScBDA,
+						BucketIdx: ws.MoEBucketIdx.BDA, OutAddr: hidS8BDA, OutScAddr: hidScBDA,
+						LUTAddr: gL1, LUT2Addr: gL2,
+						N: uint32(cfg.ExpertFFNDim), K: uint32(cfg.D),
+						TotalMTiles: uint32(g.nGuM128Tiles),
+					}
+					e.vkCtx.CmdBindDispatch(cb, pGU, unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/64), uint32(g.nGuM128Tiles), 1)
 				}
-				e.vkCtx.CmdBindDispatch(cb, pGU, unsafe.Pointer(&pcGU), uint32(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/64), uint32(g.nTiles), 1)
+				if g.nGuTailTiles > 0 {
+					pGUT := ps.pFusedMoEGu32Tail[g.gType]
+					if g.dType == gguf.TypeQ2_0 {
+						pGUT = ps.pFusedMoEGu64Tail[g.gType]
+					}
+					pcGUT := spirv.GroupedFusedMoEV2PushConst{
+						JobsAddr: jobsBDA, TileMapAddr: guTailTilesBDA,
+						XS8Addr: xS8BDA, XScAddr: xS8ScBDA,
+						BucketIdx: ws.MoEBucketIdx.BDA, OutAddr: hidS8BDA, OutScAddr: hidScBDA,
+						LUTAddr: gL1, LUT2Addr: gL2,
+						N: uint32(cfg.ExpertFFNDim), K: uint32(cfg.D),
+						TotalMTiles: uint32(g.nGuTailTiles),
+					}
+					e.vkCtx.CmdBindDispatch(cb, pGUT, unsafe.Pointer(&pcGUT), uint32(unsafe.Sizeof(pcGUT)), uint32(cfg.ExpertFFNDim/128), uint32(g.nGuTailTiles), 1)
+				}
 				e.vkCtx.CmdBarrierCompute(cb)
 
-				pcDn := spirv.GroupedFusedMoEV2PushConst{
-					JobsAddr: jobsBDA, TileMapAddr: tilesBDA,
-					XS8Addr: hidS8BDA, XScAddr: hidScBDA,
-					OutAddr: moeOutF16BDA, LUTAddr: dL1,
-					N: uint32(cfg.D), K: uint32(cfg.ExpertFFNDim),
-					TotalMTiles: uint32(g.nTiles),
+				if g.nTiles > 0 {
+					pcDn := spirv.GroupedFusedMoEV2PushConst{
+						JobsAddr: jobsBDA, TileMapAddr: tilesBDA,
+						XS8Addr: hidS8BDA, XScAddr: hidScBDA,
+						OutAddr: moeOutF16BDA, LUTAddr: dL1,
+						N: uint32(cfg.D), K: uint32(cfg.ExpertFFNDim),
+						TotalMTiles: uint32(g.nTiles),
+					}
+					e.vkCtx.CmdBindDispatch(cb, ps.pFusedMoEDn[g.dType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/128), uint32(g.nTiles), 1)
 				}
-				e.vkCtx.CmdBindDispatch(cb, ps.pFusedMoEDn[g.dType], unsafe.Pointer(&pcDn), uint32(unsafe.Sizeof(pcDn)), uint32(cfg.D/128), uint32(g.nTiles), 1)
+				if g.nTailTiles > 0 {
+					pcDnT := spirv.GroupedFusedMoEV2PushConst{
+						JobsAddr: jobsBDA, TileMapAddr: tailTilesBDA,
+						XS8Addr: hidS8BDA, XScAddr: hidScBDA,
+						OutAddr: moeOutF16BDA, LUTAddr: dL1,
+						N: uint32(cfg.D), K: uint32(cfg.ExpertFFNDim),
+						TotalMTiles: uint32(g.nTailTiles),
+					}
+					e.vkCtx.CmdBindDispatch(cb, ps.pFusedMoEDnTail[g.dType], unsafe.Pointer(&pcDnT), uint32(unsafe.Sizeof(pcDnT)), uint32(cfg.D)/spirv.MoEDownTailNTile(g.dType), uint32(g.nTailTiles), 1)
+				}
 				e.vkCtx.CmdBarrierCompute(cb)
 			} else {
 				r := op.red
@@ -3091,6 +3511,19 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 	hasOff := len(offSrcs) > 0
 	var firstRingSlots []prefill.RingSlotInfo
 	var firstOffOps []preparedOp
+	var firstStreamDone chan struct{}
+	var firstStreamUS float64
+	waitFirstStream := func() {
+		if firstStreamDone != nil {
+			<-firstStreamDone
+			firstStreamDone = nil
+			if e.GPUProf != nil && firstStreamUS > 0 {
+				e.GPUProf.RecordCPU("Prefill/MoE", "ReBAR_Stream16t", firstStreamUS)
+			}
+			firstStreamUS = 0
+		}
+	}
+	defer waitFirstStream()
 	var cb1Sig uint64 = shExpWaitSem
 	halfRing := 0
 	if ps.ring != nil {
@@ -3151,15 +3584,21 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			if firstCnt > halfRing {
 				firstCnt = halfRing
 			}
-			var tStr time.Time
-			if e.GPUProf != nil {
-				tStr = time.Now()
-			}
-			firstRingSlots = ps.ring.StreamBatchParallel(offSrcs[:firstCnt], remStartHalf*halfRing, 16)
-			if e.GPUProf != nil {
-				e.GPUProf.RecordCPU("Prefill/MoE", "ReBAR_Stream16t", float64(time.Since(tStr).Microseconds()))
-			}
-			// Build OffVRAM batch 0 + ONE single final WaveReduce (100% hidden behind 16 ms CB 1!)
+			// Overlap 16-thread PCIe ReBAR streaming concurrently with WaveRedTableCPU + OffVRAM CB recording!
+			firstRingSlots = ps.ring.PredictBatchSlots(offSrcs[:firstCnt], remStartHalf*halfRing)
+			firstStreamDone = make(chan struct{})
+			go func(srcs []prefill.ExpertSource, slotStart int) {
+				var tStr time.Time
+				if e.GPUProf != nil {
+					tStr = time.Now()
+				}
+				ps.ring.StreamBatchParallel(srcs, slotStart, 12)
+				if e.GPUProf != nil {
+					firstStreamUS = float64(time.Since(tStr).Microseconds())
+				}
+				close(firstStreamDone)
+			}(offSrcs[:firstCnt], remStartHalf*halfRing)
+			// Build OffVRAM batch 0 + ONE single final WaveReduce concurrently with ReBAR_Stream16t!
 			firstOffOps = buildOffOps(0, firstRingSlots, firstCnt >= len(offSrcs))
 			if hasInternalVRed {
 				if err := e.vkCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
@@ -3247,6 +3686,8 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			if err := e.vkCtx.EndCmd(cb); err != nil {
 				return 0, 0, lastRingHalf, err
 			}
+			// Ensure async ReBAR streaming of batch 0 experts finished before GPU reads the ring slots!
+			waitFirstStream()
 
 			waitS := e.semGPU
 			waitV := cb1BusySig

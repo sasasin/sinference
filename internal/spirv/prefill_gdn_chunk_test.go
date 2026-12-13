@@ -406,3 +406,213 @@ func TestPrefillGDNChunkR9700(t *testing.T) {
 	t.Logf("Bench GDN 18K F16 (Pad0=3, 1L): %.2f ms (Prep=%.2f + StateF16=%.2f + OutNormF16=%.2f, 36L=%.0f ms)",
 		pF16+sF16+oF16, pF16, sF16, oF16, (pF16+sF16+oF16)*36)
 }
+
+func TestPrefillGDNOutNormS8R9700(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+	ctx.SetCapturePipelineStats(true)
+	pool, _ := ctx.CreateCommandPool()
+	defer ctx.DestroyCommandPool(pool)
+	cb, _ := ctx.AllocCommandBuffer(pool)
+
+	logStats := func(name string, p *vk.ComputePipeline) {
+		if stats, _, err := ctx.GetPipelineStats(p); err == nil {
+			var vgpr, spill, code, lds, waves int64
+			for _, s := range stats {
+				switch s.Name {
+				case "VGPRs":
+					vgpr = int64(s.ValueFloat())
+				case "Spilled VGPRs":
+					spill = int64(s.ValueFloat())
+				case "Code size":
+					code = int64(s.ValueFloat())
+				case "LDS size":
+					lds = int64(s.ValueFloat())
+				case "Subgroups per SIMD":
+					waves = int64(s.ValueFloat())
+				}
+			}
+			t.Logf("RADV Stats %-22s: VGPR=%3d Spill=%d CodeB=%5d LDS=%5d W/SM=%2d", name, vgpr, spill, code, lds, waves)
+		}
+	}
+
+	s8SPV := GDNChunkOutNormS8Shader()
+	validateSPIRVIfToolAvailable(t, "GDNChunkOutNormS8", s8SPV)
+	pOutS8, err := ctx.CreateComputePipeline(s8SPV, uint32(unsafe.Sizeof(GDNChunkPushConst{})), 32)
+	if err != nil {
+		t.Fatalf("compile GDNChunkOutNormS8: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pOutS8)
+	logStats("GDNChunkOutNormS8", pOutS8)
+
+	pOutF16, err := ctx.CreateComputePipeline(GDNChunkOutNormF16Shader(), uint32(unsafe.Sizeof(GDNChunkPushConst{})), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyComputePipeline(pOutF16)
+	logStats("GDNChunkOutNormF16", pOutF16)
+
+	pQuantF16S8, err := ctx.CreateComputePipeline(QuantizePerBlock256FP16ToS8Shader(), uint32(unsafe.Sizeof(QuantPushConst{})), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyComputePipeline(pQuantF16S8)
+
+	mkHost := func(bytes int) *vk.Buffer {
+		b, err := ctx.CreateBuffer(uint64(bytes), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = ctx.MapBuffer(b)
+		return b
+	}
+
+	// 1. Bit-exact parity test on T=150 (3 chunks, non-aligned tail!)
+	const T = 150
+	const nChunks = (T + 63) / 64
+	rng := rand.New(rand.NewSource(42))
+	qkvB := mkHost(T * 10240 * 2)
+	gB := mkHost(T * 48 * 4)
+	uB := mkHost(nChunks * 48 * 64 * 128 * 2)
+	sHistB := mkHost(nChunks * 48 * 128 * 128 * 2)
+	zB := mkHost(T * 6144 * 4)
+	nwB := mkHost(128 * 4)
+	outF16B := mkHost(T * 6144 * 2)
+	refS8B := mkHost(T * 6144)
+	refScB := mkHost(T * 24 * 4)
+	outS8B := mkHost(T * 6144)
+	outScB := mkHost(T * 24 * 4)
+	defer func() {
+		for _, b := range []*vk.Buffer{qkvB, gB, uB, sHistB, zB, nwB, outF16B, refS8B, refScB, outS8B, outScB} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+	for i, s := 0, unsafe.Slice((*uint16)(qkvB.Mapped), T*10240); i < len(s); i++ {
+		s[i] = f32ToF16Bits(float32(rng.NormFloat64() * 0.25))
+	}
+	for i, s := 0, unsafe.Slice((*float32)(gB.Mapped), T*48); i < len(s); i++ {
+		s[i] = -float32(i%64) * 0.02
+	}
+	for i, s := 0, unsafe.Slice((*uint16)(uB.Mapped), nChunks*48*64*128); i < len(s); i++ {
+		s[i] = f32ToF16Bits(float32(rng.NormFloat64() * 0.25))
+	}
+	for i, s := 0, unsafe.Slice((*uint16)(sHistB.Mapped), nChunks*48*128*128); i < len(s); i++ {
+		s[i] = f32ToF16Bits(float32(rng.NormFloat64() * 0.15))
+	}
+	for i, s := 0, unsafe.Slice((*float32)(zB.Mapped), T*6144); i < len(s); i++ {
+		s[i] = float32(rng.NormFloat64() * 1.5)
+	}
+	for i, s := 0, unsafe.Slice((*float32)(nwB.Mapped), 128); i < len(s); i++ {
+		s[i] = 0.8 + float32(rng.Float64()*0.4)
+	}
+
+	pcRef := GDNChunkPushConst{
+		QKVAddr: qkvB.BDA, AlphaAddr: gB.BDA, WAddr: outF16B.BDA, UAddr: uB.BDA,
+		StateHistAddr: sHistB.BDA, ZOutAddr: zB.BDA, NormWAddr: nwB.BDA,
+		T: T, NChunks: nChunks, Pad0: 3,
+	}
+	pcQ := QuantPushConst{SrcAddr: outF16B.BDA, DstAddr: refS8B.BDA, ScaleAddr: refScB.BDA, Rows: T, Cols: 6144}
+	pcS8 := GDNChunkPushConst{
+		QKVAddr: qkvB.BDA, AlphaAddr: gB.BDA, BetaAddr: outScB.BDA, WAddr: outS8B.BDA, UAddr: uB.BDA,
+		StateHistAddr: sHistB.BDA, ZOutAddr: zB.BDA, NormWAddr: nwB.BDA,
+		T: T, NChunks: nChunks, Pad0: 3,
+	}
+	_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+	ctx.CmdBindDispatch(cb, pOutF16, unsafe.Pointer(&pcRef), uint32(unsafe.Sizeof(pcRef)), 48, nChunks, 1)
+	ctx.CmdBarrierCompute(cb)
+	ctx.CmdBindDispatch(cb, pQuantF16S8, unsafe.Pointer(&pcQ), uint32(unsafe.Sizeof(pcQ)), 24, T, 1)
+	ctx.CmdBindDispatch(cb, pOutS8, unsafe.Pointer(&pcS8), uint32(unsafe.Sizeof(pcS8)), 24, nChunks, 1)
+	_ = ctx.EndCmd(cb)
+	if err := ctx.SubmitAndWait(0, cb); err != nil {
+		t.Fatal(err)
+	}
+	refS8 := unsafe.Slice((*int8)(refS8B.Mapped), T*6144)
+	refSc := unsafe.Slice((*float32)(refScB.Mapped), T*24)
+	gotS8 := unsafe.Slice((*int8)(outS8B.Mapped), T*6144)
+	gotSc := unsafe.Slice((*float32)(outScB.Mapped), T*24)
+	maxScDiff := float32(0)
+	maxS8Diff := 0
+	nDiff := 0
+	for i := range refSc {
+		d := gotSc[i] - refSc[i]
+		if d < 0 {
+			d = -d
+		}
+		if d > maxScDiff {
+			maxScDiff = d
+		}
+	}
+	for i := range refS8 {
+		d := int(gotS8[i]) - int(refS8[i])
+		if d < 0 {
+			d = -d
+		}
+		if d > 0 {
+			nDiff++
+		}
+		if d > maxS8Diff {
+			maxS8Diff = d
+		}
+	}
+	t.Logf("GDNChunkOutNormS8 vs OutNormF16+Quant (T=%d): maxScDiff=%g maxS8Diff=%d diffs=%d/%d", T, maxScDiff, maxS8Diff, nDiff, len(refS8))
+	if maxScDiff > 1e-6 || maxS8Diff > 0 {
+		t.Fatalf("GDNChunkOutNormS8 mismatch: maxScDiff=%g maxS8Diff=%d diffs=%d", maxScDiff, maxS8Diff, nDiff)
+	}
+
+	// 2. Speed benchmark at T=16384 (16K x 36 layers!)
+	allocDev := func(bytes uint64) *vk.Buffer {
+		b, err := ctx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	const bT = 16384
+	const bNC = bT / 64
+	dQKV := allocDev(bT * 10240 * 2)
+	dG := allocDev(bT * 48 * 4)
+	dU := allocDev(bNC * 48 * 64 * 128 * 2)
+	dSH := allocDev(bNC * 48 * 128 * 128 * 2)
+	dZ := allocDev(bT * 6144 * 4)
+	dNW := allocDev(128 * 4)
+	dOutF16 := allocDev(bT * 6144 * 2)
+	dOutS8 := allocDev(bT * 6144)
+	dOutSc := allocDev(bT * 24 * 4)
+	defer func() {
+		for _, b := range []*vk.Buffer{dQKV, dG, dU, dSH, dZ, dNW, dOutF16, dOutS8, dOutSc} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+	qp, _ := ctx.CreateTimestampPool(6)
+	defer ctx.DestroyQueryPool(qp)
+	pcBRef := GDNChunkPushConst{QKVAddr: dQKV.BDA, AlphaAddr: dG.BDA, WAddr: dOutF16.BDA, UAddr: dU.BDA, StateHistAddr: dSH.BDA, ZOutAddr: dZ.BDA, NormWAddr: dNW.BDA, T: bT, NChunks: bNC, Pad0: 3}
+	pcBQ := QuantPushConst{SrcAddr: dOutF16.BDA, DstAddr: dOutS8.BDA, ScaleAddr: dOutSc.BDA, Rows: bT, Cols: 6144}
+	pcBS8 := GDNChunkPushConst{QKVAddr: dQKV.BDA, AlphaAddr: dG.BDA, BetaAddr: dOutSc.BDA, WAddr: dOutS8.BDA, UAddr: dU.BDA, StateHistAddr: dSH.BDA, ZOutAddr: dZ.BDA, NormWAddr: dNW.BDA, T: bT, NChunks: bNC, Pad0: 3}
+	runPair := func() (refMS, s8MS float64) {
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdResetQueries(cb, qp, 0, 6)
+		ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+		ctx.CmdBindDispatch(cb, pOutF16, unsafe.Pointer(&pcBRef), uint32(unsafe.Sizeof(pcBRef)), 48, bNC, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdBindDispatch(cb, pQuantF16S8, unsafe.Pointer(&pcBQ), uint32(unsafe.Sizeof(pcBQ)), 24, bT, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+		ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 2)
+		ctx.CmdBindDispatch(cb, pOutS8, unsafe.Pointer(&pcBS8), uint32(unsafe.Sizeof(pcBS8)), 24, bNC, 1)
+		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 3)
+		_ = ctx.EndCmd(cb)
+		_ = ctx.SubmitAndWait(0, cb)
+		ts, _ := ctx.GetTimestamps(qp, 0, 4)
+		ns := float64(ctx.Info.TimestampPeriodNS) / 1e6
+		return float64(ts[1]-ts[0]) * ns, float64(ts[3]-ts[2]) * ns
+	}
+	for w := 0; w < 3; w++ {
+		runPair()
+	}
+	refMS, s8MS := runPair()
+	t.Logf("Bench GDN OutNorm+Quant 16K (1L -> 36L): OutF16+Quant=%.2f ms (36L=%.1f ms) -> FusedS8=%.2f ms (36L=%.1f ms) | SAVED=%.1f ms (%.2fx)!",
+		refMS, refMS*36, s8MS, s8MS*36, (refMS-s8MS)*36, refMS/s8MS)
+}
