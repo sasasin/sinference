@@ -438,7 +438,6 @@ func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error
 	e.vkCtx.CmdBarrierCompute(cb)
 	e.cmdGPURouterAndIndirectMoE(cb, 0, bt)
 	e.vkCtx.CmdWaitEventHostNoFlush(cb, ms.layerEv[0])
-	e.vkCtx.CmdBarrierCompute(cb)
 	if cfg.PLELayer < cfg.BlockCount && e.layers[cfg.PLELayer].hasPLE {
 		pl := &e.layers[cfg.PLELayer]
 		pcFlush := spirv.HCWriteNormBatchPushConst{
@@ -474,7 +473,6 @@ func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error
 			e.vkCtx.CmdBarrierCompute(cb)
 			e.cmdGPURouterAndIndirectMoE(cb, l, bt)
 			e.vkCtx.CmdWaitEventHostNoFlush(cb, ms.layerEv[l])
-			e.vkCtx.CmdBarrierCompute(cb)
 		} else {
 			qIdx := e.qsaLayerIdx[l]
 			ks := sess.kvLayers[l]
@@ -527,7 +525,6 @@ func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error
 			e.vkCtx.CmdBarrierCompute(cb)
 			e.cmdGPURouterAndIndirectMoE(cb, l, bt)
 			e.vkCtx.CmdWaitEventHostNoFlush(cb, ms.layerEv[l])
-			e.vkCtx.CmdBarrierCompute(cb)
 		}
 	}
 	e.cmdFusedHCRead(cb, bt, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, 5, false, false, false, cfg.BlockCount-1)
