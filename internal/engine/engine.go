@@ -215,6 +215,15 @@ type SessionState struct {
 	idxPooledSc [][]float32 // [nBlocks] per-block INT8 scale shadow
 	idxDead     [][]float32
 
+	// GPU-visible packed S8+scale Block Indexer buffers [capB, 36 u32] (144 B/block; ReBAR VRAM or GTT fallback)
+	idxPoolS8Buf    []*vk.Buffer
+	hIdxPoolS8U32   [][]uint32
+	hIdxPoolS8F32   [][]float32
+	idxPoolS8Cap    []int
+	idxPoolS8Synced []int
+	idxPoolS8VRAM   []bool
+	idxPoolS8Gen    uint64
+
 	residentCells int
 	residentPages int
 }
@@ -493,6 +502,22 @@ type Engine struct {
 	scArgmaxPart     *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
 	scTop1Out        *vk.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
 	scTopKPart       *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 4096 * 8] B Stage-1 Top-K partials
+
+	// GPU Decode QSA Block Indexer (Issue #18: zero-sync 2K..1M Decode indexing)
+	disableGPUDecodeIdx bool
+	pipeDecIdxNormQ     *vk.ComputePipeline
+	pipeDecIdxPoolTail  *vk.ComputePipeline
+	pipeDecIdxScorer    *vk.ComputePipeline
+	pipeDecIdxTopK      *vk.ComputePipeline
+	scDecIdxQDev        *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 128] f32 (32 KiB)
+	scDecIdxTailK       *vk.Buffer // ReBAR/HOST_CACHED [12, 3, 128] f32 (18 KiB)
+	hDecIdxTailK        []float32
+	scDecIdxChosen      *vk.Buffer // HOST_CACHED [12, MaxBatchT, 512] u32 (384 KiB)
+	hDecIdxChosen       []uint32
+	scDecIdxScores      *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] Vec4U32 (lazily grown, max 8 MiB at 1M)
+	scDecIdxGroupMax    *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] f32 (lazily grown, max 2 MiB at 1M)
+	decIdxCapBlocks     int
+	decIdxBufGen        uint64
 	scSampleParam    *vk.Buffer // HOST_COHERENT 256 B GPUSampleParam for zero-rerecord CBs
 	scPenaltyEntries *vk.Buffer // HOST_COHERENT [GPUSampleMaxPenalties * 8] B (tokID, baseCnt) pairs
 	scSampleOut      *vk.Buffer // HOST_CACHED 128 B GPUSampleOut
@@ -867,6 +892,10 @@ func Load(opts Options) (*Engine, error) {
 		e.Close()
 		return nil, fmt.Errorf("init DGC commit: %w", err)
 	}
+	if err := e.initGPUDecodeIdx(); err != nil {
+		e.Close()
+		return nil, fmt.Errorf("init GPU Decode QSA indexer: %w", err)
+	}
 	if e.mtp != nil {
 		if err := e.mtp.RebuildPreRecCB(); err != nil {
 			e.Close()
@@ -917,6 +946,7 @@ func (e *Engine) Close() {
 	if e.vkCtx != nil {
 		e.closeCheckpointResources()
 		e.closeKVStreamingResources()
+		e.closeGPUDecodeIdx()
 		e.closeDGCCommit()
 		e.closeMegakernel()
 		e.closeElasticBounce()
@@ -2273,6 +2303,12 @@ func (e *Engine) NewSession() (*SessionState, error) {
 		idxPooledS8:       make([][]int8, e.Cfg.BlockCount),
 		idxPooledSc:       make([][]float32, e.Cfg.BlockCount),
 		idxDead:           make([][]float32, e.Cfg.BlockCount),
+		idxPoolS8Buf:      make([]*vk.Buffer, e.Cfg.BlockCount),
+		hIdxPoolS8U32:     make([][]uint32, e.Cfg.BlockCount),
+		hIdxPoolS8F32:     make([][]float32, e.Cfg.BlockCount),
+		idxPoolS8Cap:      make([]int, e.Cfg.BlockCount),
+		idxPoolS8Synced:   make([]int, e.Cfg.BlockCount),
+		idxPoolS8VRAM:     make([]bool, e.Cfg.BlockCount),
 		residentCells:     e.kvResCells,
 		residentPages:     e.kvResCells / 4,
 	}
@@ -2363,6 +2399,7 @@ func (e *Engine) DestroySession(st *SessionState) {
 		return
 	}
 	_ = e.waitKVPrefetch()
+	e.closeSessionIdxPoolS8(st)
 	clearSessionCheckpoints(st)
 	e.kvPfStageLayer = -1
 	e.kvPfStageReadyP = 0
@@ -2396,6 +2433,7 @@ func (e *Engine) waitPendingCommit() error {
 func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 	_ = e.waitPendingCommit()
 	_ = e.waitKVPrefetch()
+	e.resetSessionIdxPoolS8(st)
 	clearSessionCheckpoints(st)
 	e.kvPfStageLayer = -1
 	e.kvPfStageReadyP = 0

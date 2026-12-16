@@ -827,7 +827,7 @@ func (e *Engine) prefetchNextQSALayerAsync(st *SessionState, qsaLayer int, baseP
 // ensureKVWritePages ensures SysRAM GTT capacity, allocates & pins VRAM slots for logical pages [pStart..pEnd].
 // If basePos%4 != 0 and pStart was evicted, loads pStart from SysRAM GTT into VRAM first so cells [0..basePos%4-1] are preserved!
 func (e *Engine) ensureKVWritePages(st *SessionState, l int, basePos, T int) (pStart, pEnd int, err error) {
-	if e.kvPrefetchLayer == l {
+	if e.kvPrefetchLayer == l || e.kvPrefetchLayer == -2 {
 		if err := e.waitKVPrefetch(); err != nil {
 			return 0, 0, err
 		}
@@ -888,7 +888,7 @@ func (e *Engine) ensurePagesResidentForAttn(st *SessionState, l int, uniquePages
 // for any cache misses (zero heap allocs), and returns the miss count so the caller can either fuse
 // e.pipeKVScatter directly into QSA_Part2 CB (0 extra submits!) or submit via stageMissPagesToVRAM.
 func (e *Engine) prepareMissPagesForAttn(st *SessionState, l int, uniquePages []int32) (int, error) {
-	if e.kvPrefetchLayer == l {
+	if e.kvPrefetchLayer == l || e.kvPrefetchLayer == -2 {
 		if err := e.waitKVPrefetch(); err != nil {
 			return 0, err
 		}

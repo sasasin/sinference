@@ -50,8 +50,9 @@ type MTPDrafter struct {
 	attnQNorm  uint64
 	attnKNorm  uint64
 	idxQKProj  gpuTensor // [640, 2560] BF16 (512 Q + 128 K)
-	idxQNorm   []float32
-	idxKNorm   []float32
+	idxQNorm    []float32
+	idxKNorm    []float32
+	idxQNormGPU uint64
 
 	hcFFNNorm   uint64
 	hcFFNDown   gpuTensor
@@ -98,6 +99,11 @@ type MTPDrafter struct {
 	idxPoolS8 []int8    // symmetric INT8 shadow for 3.88x smaller DDR4 footprint at 190K context
 	idxPoolSc []float32
 	idxDead   []float32
+	// GPU-visible packed S8+scale ring buffer [resCells/4, 36 u32] (~1.125 MiB) for 1-CB MTP long-context indexing!
+	idxPoolS8Buf    *vk.Buffer
+	hIdxPoolS8U32   []uint32
+	hIdxPoolS8F32   []float32
+	idxPoolS8Synced int
 	scIdxQK  *vk.Buffer // [MaxBatchT * 640] F32 HOST_CACHED (512 Q + 128 K fused indexer projection!)
 	hIdxQK   []float32
 
@@ -357,6 +363,11 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 		m.Close()
 		return nil, err
 	}
+	if gt, err = uploadNormPlus1("mtp.layers.0.self_attn.indexer.q_layernorm.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.idxQNormGPU = gt.bda
 	if m.idxKNorm, err = decodeNormPlus1("mtp.layers.0.self_attn.indexer.k_layernorm.weight"); err != nil {
 		m.Close()
 		return nil, err
@@ -683,6 +694,33 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 	}
 	m.hIdxQK = unsafe.Slice((*float32)(p), MaxBatchT*(eng.Cfg.IdxHeads+1)*eng.Cfg.IdxKeyDim)
 	m.idxDead = make([]float32, eng.Cfg.IdxKeyDim)
+	{
+		ringB := m.resCells / eng.Cfg.CompressRatio
+		if ringB > 0 {
+			sz := align64(uint64(ringB) * 36 * 4)
+			var b *vk.Buffer
+			var bp unsafe.Pointer
+			if rb, bErr := eng.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0); bErr == nil {
+				if mp, mErr := eng.vkCtx.MapBuffer(rb); mErr == nil {
+					b, bp = rb, mp
+				} else {
+					eng.vkCtx.DestroyBuffer(rb)
+				}
+			}
+			if b == nil {
+				if hb, hp, hErr := allocHostCached(sz); hErr == nil {
+					b, bp = hb, hp
+				}
+			} else {
+				m.scratchAll = append(m.scratchAll, b)
+			}
+			if b != nil {
+				m.idxPoolS8Buf = b
+				m.hIdxPoolS8U32 = unsafe.Slice((*uint32)(bp), ringB*36)
+				m.hIdxPoolS8F32 = unsafe.Slice((*float32)(bp), ringB*36)
+			}
+		}
+	}
 
 	if m.cb, err = eng.vkCtx.AllocCommandBuffer(eng.cmdPool); err != nil {
 		m.Close()
@@ -1016,6 +1054,7 @@ func (m *MTPDrafter) Reset() {
 	m.idxPool = m.idxPool[:0]
 	m.idxPoolS8 = m.idxPoolS8[:0]
 	m.idxPoolSc = m.idxPoolSc[:0]
+	m.idxPoolS8Synced = 0
 	m.pendToks = m.pendToks[:0]
 	m.pendR = m.pendR[:0]
 	m.lastSelLen = 0
@@ -1063,6 +1102,9 @@ func (m *MTPDrafter) RollbackWithTail(pos int, tail [][]float32) {
 	}
 	if len(m.idxPoolSc) > poolLen {
 		m.idxPoolSc = m.idxPoolSc[:poolLen]
+	}
+	if m.idxPoolS8Synced > poolLen {
+		m.idxPoolS8Synced = poolLen
 	}
 	m.pendToks = m.pendToks[:0]
 	m.pendR = m.pendR[:0]
@@ -1300,6 +1342,38 @@ func (m *MTPDrafter) syncIdxPoolS8(kd int) {
 	cpuexec.QuantizeBlocksS8(m.idxPool[curBlocks*kd:], m.idxPoolS8[curBlocks*kd:], m.idxPoolSc[curBlocks:], totalBlocks-curBlocks, kd)
 }
 
+func (m *MTPDrafter) syncGPUIdxPoolS8(kd int) int {
+	if m.idxPoolS8Buf == nil {
+		return 0
+	}
+	totalBlocks := len(m.idxPool) / kd
+	ringB := m.resCells / m.eng.Cfg.CompressRatio
+	if ringB <= 0 || totalBlocks <= 0 {
+		return 0
+	}
+	if m.idxPoolS8Synced > totalBlocks {
+		m.idxPoolS8Synced = totalBlocks
+	}
+	cur := m.idxPoolS8Synced
+	if cur < totalBlocks {
+		m.syncIdxPoolS8(kd)
+		// Only need to sync the latest ringB blocks if jump > ringB
+		if totalBlocks-cur > ringB {
+			cur = totalBlocks - ringB
+		}
+		for b := cur; b < totalBlocks; b++ {
+			slot := b % ringB
+			sBase := b * 128
+			dBase := slot * 36
+			srcU32 := unsafe.Slice((*uint32)(unsafe.Pointer(&m.idxPoolS8[sBase])), 32)
+			copy(m.hIdxPoolS8U32[dBase:dBase+32], srcU32)
+			m.hIdxPoolS8F32[dBase+32] = m.idxPoolSc[b]
+		}
+		m.idxPoolS8Synced = totalBlocks
+	}
+	return totalBlocks
+}
+
 // EnqueueKV lazily queues committed (tokens, R_48) pairs for MTP KV cache population.
 // Flushed automatically before Draft() runs, skipping redundant GPU work during WideSuffix bursts!
 func (m *MTPDrafter) EnqueueKV(tokens []int32, rFlat []float32, startPos int) {
@@ -1397,6 +1471,79 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 			RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
 		}
 		e.vkCtx.CmdBindDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
+
+		// Issue #18 Fast Path: Fuse GPU Block Indexer (NormQ + ScorerS8 + TopKV2) + Part 2 directly into ONE CB!
+		// Eliminates the mid-step GPU stall + 12-core CPU scoring + second SubmitAndWait on every long-ctx MTP draft step!
+		kd := cfg.IdxKeyDim
+		nKV := pos + 1
+		nBlocksNeed := nKV / cfg.CompressRatio
+		poolBlocks := len(m.idxPool) / kd
+		useMTPGPUIdx := e.gpuDecodeIdxEnabled() && m.idxQNormGPU != 0 && m.idxPoolS8Buf != nil &&
+			nKV <= m.resCells && poolBlocks >= nBlocksNeed &&
+			e.ensureGPUDecodeIdxScoreBufs(nBlocksNeed+4) == nil
+		if useMTPGPUIdx {
+			m.syncGPUIdxPoolS8(kd)
+			e.vkCtx.CmdBarrierCompute(m.cb)
+			e.cmdCopyF32(m.cb, m.scIdxQK.BDA, e.scDecIdxQDev.BDA, cfg.IdxHeads*kd)
+			e.vkCtx.CmdBarrierCompute(m.cb)
+			pcNQ := spirv.QSADecodeIdxNormQPushConst{
+				QAddr:           e.scDecIdxQDev.BDA,
+				NormWAddr:       m.idxQNormGPU,
+				RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+				BasePos:         uint32(pos),
+				T:               1,
+				Eps:             float32(cfg.RMSNormEps),
+				RoPEMScale:      e.ropeMScale,
+			}
+			e.vkCtx.CmdBindDispatch(m.cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint32(unsafe.Sizeof(pcNQ)), 1, 1, 1)
+			e.vkCtx.CmdBarrierCompute(m.cb)
+			pcSc := spirv.QSADecodeScorerS8PushConst{
+				IdxQAddr:     e.scDecIdxQDev.BDA,
+				PoolS8Addr:   m.idxPoolS8Buf.BDA,
+				ScoresAddr:   e.scDecIdxScores.BDA,
+				GroupMaxAddr: e.scDecIdxGroupMax.BDA,
+				BasePos:      uint32(pos),
+				T:            1,
+				NBlocks:      uint32(nBlocksNeed),
+				GridStride:   128,
+			}
+			e.vkCtx.CmdBindDispatch(m.cb, e.pipeDecIdxScorer, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), 128, 1, 1)
+			e.vkCtx.CmdBarrierCompute(m.cb)
+			pcTK := spirv.QSAScorerPushConst{
+				ScoresAddr:    e.scDecIdxScores.BDA,
+				GroupMaxAddr:  e.scDecIdxGroupMax.BDA,
+				SelAddr:       e.scSel.BDA,
+				WidthsAddr:    e.scWidths.BDA,
+				BasePos:       uint32(pos),
+				T:             1,
+				NBlocks:       uint32(nBlocksNeed),
+				ResidentCells: uint32(m.resCells),
+				SelStride:     QSASelStride,
+				TopKBlocks:    uint32(cfg.IdxTopK / cfg.CompressRatio),
+			}
+			e.vkCtx.CmdBindDispatch(m.cb, e.pipeDecIdxTopK, unsafe.Pointer(&pcTK), uint32(unsafe.Sizeof(pcTK)), 1, 1, 1)
+			e.vkCtx.CmdBarrierCompute(m.cb)
+			m.recordStepPostQNormCB(m.cb, e.scSel.BDA, 0)
+			if err := e.vkCtx.EndCmd(m.cb); err != nil {
+				return 0, 0, nil, err
+			}
+			if err := e.vkCtx.SubmitAndWait(0, m.cb); err != nil {
+				return 0, 0, nil, err
+			}
+			if saveKV {
+				m.recordIdxK(pos, 1)
+				m.kvPos = pos + 1
+			}
+			m.lastSelLen = 0
+			bestIdx := int(m.hTop1U32[0])
+			topProb := m.hTop1F32[1]
+			predTok := int32(bestIdx)
+			if len(m.draftVocabIDs) > 0 && bestIdx < len(m.draftVocabIDs) {
+				predTok = m.draftVocabIDs[bestIdx]
+			}
+			return predTok, topProb, nil, nil
+		}
+
 		if err := e.vkCtx.EndCmd(m.cb); err != nil {
 			return 0, 0, nil, err
 		}
@@ -1408,7 +1555,6 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 			m.kvPos = pos + 1
 		}
 		// Score MTP pooled blocks via 12-core AVX2+FMA (restrict to resident ring window [pos-resCells+1 .. pos]!)
-		kd := cfg.IdxKeyDim
 		var idxQBuf [8 * 128]float32
 		idxQ := idxQBuf[:cfg.IdxHeads*kd]
 		copy(idxQ, m.hIdxQK[:cfg.IdxHeads*kd])
@@ -1417,7 +1563,6 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 			rmsNormCPU(iq, iq, m.idxQNorm, cfg.RMSNormEps)
 			applyPartialRoPEYaRNCPU(iq, pos, cfg.RoPEDim, e.ropeInvFreq[:], e.ropeMScale)
 		}
-		nKV := pos + 1
 		nBlocks := nKV / cfg.CompressRatio
 		if poolBlocks := len(m.idxPool) / kd; nBlocks > poolBlocks {
 			nBlocks = poolBlocks
