@@ -1621,12 +1621,23 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			firstB := len(st.idxPooled[l]) / cfg.IdxKeyDim
 			totalB := (basePos + T) / cfg.CompressRatio
 			newB := totalB - firstB
+			useDiffIdxS8 := false
+			diffIdxHostWrote := false
 			if gpuIdxAligned && totalB > 0 {
 				if err := e.ensureQSAScoreBuffersWithBudget(st, ws, totalB); err != nil {
 					return nil, err
 				}
-				// Stage prior prefix pooled K blocks in ONE contiguous SIMD copy into HOST_CACHED staging!
-				if firstB > 0 {
+				// Issue #17: Differential S8 Block Indexer cache shared with Decode (st.idxPoolS8Buf[l])!
+				// Eliminates per-layer 128 MiB CPU copy + PCIe transfer + full prefix QSAQuantPoolKS8 re-quantization!
+				if e.optInFast && !shortCtx && len(st.idxPoolS8Buf) > l {
+					prevSynced := st.idxPoolS8Synced[l]
+					if err := e.syncSessionIdxPoolS8(st, l, totalB); err == nil && st.idxPoolS8Buf[l] != nil {
+						useDiffIdxS8 = true
+						diffIdxHostWrote = (st.idxPoolS8Synced[l] != prevSynced)
+					}
+				}
+				if !useDiffIdxS8 && firstB > 0 {
+					// Fallback: stage prior prefix pooled K blocks in ONE contiguous SIMD copy into HOST_CACHED staging!
 					copy(ws.HQSAPooledK[:firstB*cfg.IdxKeyDim], st.idxPooled[l][:firstB*cfg.IdxKeyDim])
 				}
 			}
@@ -1765,23 +1776,48 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						offB := uint64(firstB) * uint64(cfg.IdxKeyDim) * 4
 						e.cmdCopyBytes(e.cbA, ws.QSAPooledKDev.BDA+offB, ws.QSAPooledK.BDA+offB, uint64(newB)*uint64(cfg.IdxKeyDim)*4)
 					}
-					if firstB > 0 {
-						// Fused PCIe GTT -> GDDR6 S8 quantization directly from HOST_CACHED QSAPooledK (eliminates 258 MB FP32 CopyVec4!)
-						pcQKPre := spirv.QSAIdxPoolPushConst{
-							SrcAddr: ws.QSAPooledK.BDA, DstAddr: ws.QSAPooledKS8.BDA, Count: uint32(firstB),
+					pooledS8BDA := ws.QSAPooledKS8.BDA
+					if useDiffIdxS8 {
+						if diffIdxHostWrote {
+							e.vkCtx.CmdBarrierHostToCompute(e.cbA)
 						}
-						e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAQuantPoolK, unsafe.Pointer(&pcQKPre), uint32(unsafe.Sizeof(pcQKPre)), uint32(firstB), 1, 1)
-					}
-					if newB > 0 {
-						pcQKNew := spirv.QSAIdxPoolPushConst{
-							SrcAddr: ws.QSAPooledKDev.BDA + uint64(firstB)*uint64(cfg.IdxKeyDim)*4,
-							DstAddr: ws.QSAPooledKS8.BDA + uint64(firstB)*36*4,
-							Count:   uint32(newB),
+						// Append ONLY the newly computed newB blocks directly into session's persistent S8 pool!
+						if newB > 0 {
+							pcQKNew := spirv.QSAIdxPoolPushConst{
+								SrcAddr: ws.QSAPooledKDev.BDA + uint64(firstB)*uint64(cfg.IdxKeyDim)*4,
+								DstAddr: st.idxPoolS8Buf[l].BDA + uint64(firstB)*36*4,
+								Count:   uint32(newB),
+							}
+							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAQuantPoolK, unsafe.Pointer(&pcQKNew), uint32(unsafe.Sizeof(pcQKNew)), uint32(newB), 1, 1)
+							e.vkCtx.CmdBarrierCompute(e.cbA)
 						}
-						e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAQuantPoolK, unsafe.Pointer(&pcQKNew), uint32(unsafe.Sizeof(pcQKNew)), uint32(newB), 1, 1)
-					}
-					if totalB > 0 {
-						e.vkCtx.CmdBarrierCompute(e.cbA)
+						if st.idxPoolS8VRAM[l] {
+							// Already in 640 GB/s GDDR6 ReBAR VRAM -> zero copy!
+							pooledS8BDA = st.idxPoolS8Buf[l].BDA
+						} else {
+							// GTT fallback layer: copy compact S8 (3.56x smaller than F32!) once into GDDR6 ws.QSAPooledKS8
+							e.cmdCopyBytes(e.cbA, st.idxPoolS8Buf[l].BDA, ws.QSAPooledKS8.BDA, uint64(totalB)*36*4)
+							e.vkCtx.CmdBarrierCompute(e.cbA)
+						}
+					} else {
+						if firstB > 0 {
+							// Fused PCIe GTT -> GDDR6 S8 quantization directly from HOST_CACHED QSAPooledK (eliminates 258 MB FP32 CopyVec4!)
+							pcQKPre := spirv.QSAIdxPoolPushConst{
+								SrcAddr: ws.QSAPooledK.BDA, DstAddr: ws.QSAPooledKS8.BDA, Count: uint32(firstB),
+							}
+							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAQuantPoolK, unsafe.Pointer(&pcQKPre), uint32(unsafe.Sizeof(pcQKPre)), uint32(firstB), 1, 1)
+						}
+						if newB > 0 {
+							pcQKNew := spirv.QSAIdxPoolPushConst{
+								SrcAddr: ws.QSAPooledKDev.BDA + uint64(firstB)*uint64(cfg.IdxKeyDim)*4,
+								DstAddr: ws.QSAPooledKS8.BDA + uint64(firstB)*36*4,
+								Count:   uint32(newB),
+							}
+							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAQuantPoolK, unsafe.Pointer(&pcQKNew), uint32(unsafe.Sizeof(pcQKNew)), uint32(newB), 1, 1)
+						}
+						if totalB > 0 {
+							e.vkCtx.CmdBarrierCompute(e.cbA)
+						}
 					}
 
 					batchT := ws.QSAScoreBatchTokens()
@@ -1792,7 +1828,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						}
 						pcSc := spirv.QSAScorerPushConst{
 							IdxQAddr:      idxQF16BDA + uint64(tOff)*132*4,
-							PooledKAddr:   ws.QSAPooledKS8.BDA,
+							PooledKAddr:   pooledS8BDA,
 							ScoresAddr:    ws.QSAScores.BDA,
 							GroupMaxAddr:  ws.QSAGroupMax.BDA,
 							SelAddr:       selBDA + uint64(tOff)*prefill.QSASelStride*4,
@@ -1857,6 +1893,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				preCh, shExpSig, subErr = submitWaitCBAWithPre(l, shCB)
 				if subErr != nil {
 					return nil, subErr
+				}
+				if useDiffIdxS8 {
+					// GPU pQSAQuantPoolK already appended [firstB..totalB-1] into st.idxPoolS8Buf[l]!
+					st.idxPoolS8Synced[l] = totalB
 				}
 				// Async host indexer state sync overlapped with MoE & next 3 GDN layers (0 ms critical path)!
 				kd := cfg.IdxKeyDim

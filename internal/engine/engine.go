@@ -2403,6 +2403,10 @@ func (e *Engine) DestroySession(st *SessionState) {
 	clearSessionCheckpoints(st)
 	e.kvPfStageLayer = -1
 	e.kvPfStageReadyP = 0
+	if e.kvPfStageCapP > 65536 {
+		// Reclaim oversized (>256K, up to 1 GiB) Prefill staging VRAM immediately after long 1M sessions!
+		e.freeKVPrefillStage()
+	}
 	e.vkCtx.DestroyBuffer(st.pleConvHistBuf)
 	e.vkCtx.DestroyBuffer(st.plePendingBuf)
 	for l := 0; l < len(st.gdnStateBufs); l++ {
@@ -2437,6 +2441,10 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 	clearSessionCheckpoints(st)
 	e.kvPfStageLayer = -1
 	e.kvPfStageReadyP = 0
+	if e.kvPfStageCapP > 65536 {
+		// Reclaim oversized (>256K, up to 1 GiB) Prefill staging VRAM immediately after long 1M sessions!
+		e.freeKVPrefillStage()
+	}
 	if e.mtp != nil {
 		e.mtp.Reset()
 	}

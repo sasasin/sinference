@@ -616,18 +616,17 @@ func (e *Engine) freeKVPrefillStage() {
 	e.kvPfStageLayer = -1
 }
 
-// ensureKVPrefillStage ensures the single shared DEVICE_LOCAL GDDR6 prefix staging buffer holds needPages (capped at 65536 = 256K cells ~260 MiB).
-// Returns false (without error) if needPages > 65536 or VRAM allocation fails, letting caller fall back seamlessly to SysRAM GTT.
+// ensureKVPrefillStage ensures the single shared DEVICE_LOCAL GDDR6 prefix staging buffer holds needPages
+// (up to 262,144 pages = 1M cells ~1,040 MiB INT8, dynamically bounded by live free VRAM!).
+// Returns false (without error) if needPages exceeds maxStagePages or live VRAM headroom, letting caller fall back seamlessly to SysRAM GTT.
 func (e *Engine) ensureKVPrefillStage(needPages int) bool {
-	const maxStagePages = 65536 // 256K cells = 260 MiB INT8 (reused across all 12 QSA layers!)
+	const maxStagePages = 262144 // up to 1M cells = 1,040 MiB INT8 (reused across all 12 QSA layers!)
 	if needPages <= 0 || needPages > maxStagePages {
 		return false
 	}
 	if needPages <= e.kvPfStageCapP && e.kvPfStageK != nil {
 		return true
 	}
-	_ = e.waitKVPrefetch()
-	e.freeKVPrefillStage()
 	capP := 16384 // 64K cells = 65 MiB initial
 	for capP < needPages {
 		capP *= 2
@@ -636,6 +635,17 @@ func (e *Engine) ensureKVPrefillStage(needPages int) bool {
 		capP = maxStagePages
 	}
 	lay := e.kvQuant.pageLayout()
+	pageBytes := lay.kBytes + lay.vBytes + lay.kScBytes + lay.vScBytes
+	needBytes := uint64(capP) * pageBytes
+	oldBytes := uint64(e.kvPfStageCapP) * pageBytes
+	_, freeVRAM := e.QueryVRAMFreeBytes()
+	// Require >= 512 MiB headroom above live free VRAM (accounting for old stage freed before realloc)
+	// so Prefill workspace / experts never starve or OOM.
+	if freeVRAM+oldBytes < needBytes+(512<<20) {
+		return false
+	}
+	_ = e.waitKVPrefetch()
+	e.freeKVPrefillStage()
 	mkDev := func(sz uint64) (*vk.Buffer, error) {
 		return e.vkCtx.CreateBuffer(align64(sz), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
 	}
@@ -804,12 +814,17 @@ func (e *Engine) prefetchNextQSALayerAsync(st *SessionState, qsaLayer int, baseP
 	if err := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); err != nil {
 		return
 	}
-	// Throttle Queue 2 async DMA to 4 WGs (with NT CopyVec4) so it finishes well within the 3-GDN-layer window (~135 ms)
-	// while using only 6% of CUs and causing zero L2$ pollution for Queue 0 GDN/MoE!
-	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysKBuf.BDA, e.kvPfStageK.BDA, nP*lay.kBytes, 4)
-	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysVBuf.BDA, e.kvPfStageV.BDA, nP*lay.vBytes, 4)
-	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysKScBuf.BDA, e.kvPfStageKSc.BDA, nP*lay.kScBytes, 4)
-	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysVScBuf.BDA, e.kvPfStageVSc.BDA, nP*lay.vScBytes, 4)
+	// Throttle Queue 2 async DMA with NT CopyVec4 so it finishes well within the 3-GDN-layer window (~135 ms)
+	// with zero L2$ pollution for Queue 0 GDN/MoE: 4 WGs up to 256K (~6% of CUs), 8 WGs above 256K (~12.5% of CUs)
+	// so 512K..1M (~520..1040 MiB) stays 100% overlapped!
+	copyWGs := uint32(4)
+	if pStart > 65536 {
+		copyWGs = 8
+	}
+	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysKBuf.BDA, e.kvPfStageK.BDA, nP*lay.kBytes, copyWGs)
+	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysVBuf.BDA, e.kvPfStageV.BDA, nP*lay.vBytes, copyWGs)
+	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysKScBuf.BDA, e.kvPfStageKSc.BDA, nP*lay.kScBytes, copyWGs)
+	e.cmdCopyBytesMaxWGs(e.kvCB, ks.sysVScBuf.BDA, e.kvPfStageVSc.BDA, nP*lay.vScBytes, copyWGs)
 	if err := e.vkCtx.EndCmd(e.kvCB); err != nil {
 		return
 	}
