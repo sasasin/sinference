@@ -96,7 +96,7 @@ func TestPhase18ESPAddModeSingleLayerAndMultiVector(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path: testShard1,
 		Shard2Path: testShard2,
-		Shard3Path: testShard3,
+		PLEPath: testPLE,
 		ControlVectors: []ControlVectorSpec{
 			{Path: testESPPath, Scale: 0.01},
 			{Path: testESPPath, Scale: 0.01},

@@ -70,7 +70,7 @@ func TestPhase5GateBQualityAndESP(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
-		Shard3Path:         testShard3,
+		PLEPath:         testPLE,
 		ProfilePath:        testProfile,
 		ESPPath:            testESP,
 		MaxVRAMSegments:    16, // fast load while exercising both Tier 1 VRAM hits & Tier 2 ReBAR streaming ring overlap!
@@ -198,7 +198,7 @@ func TestPhase5PrefillBenchmark(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
-		Shard3Path:         testShard3,
+		PLEPath:         testPLE,
 		ProfilePath:        testProfile,
 		ESPPath:            testESP,
 		KeepVRAMMiB:        5120,

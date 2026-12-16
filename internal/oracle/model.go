@@ -140,9 +140,9 @@ type Model struct {
 	Tokenizer *tokenizer.Tokenizer
 	ESP       ESPConfig
 
-	shard1 *gguf.File
-	shard2 *gguf.File
-	shard3 *gguf.File
+	shard1  *gguf.File
+	shard2  *gguf.File
+	pleFile *gguf.File
 
 	tokenEmbd    tensorView
 	outputWeight tensorView
@@ -151,13 +151,14 @@ type Model struct {
 	outputHCUp   tensorView
 
 	pleTableInfo *gguf.TensorInfo
+	pleRowBytes  uint64
 	layers       []layerWeights
 }
 
 type LoadPaths struct {
 	Shard1 string
 	Shard2 string
-	Shard3 string
+	PLE    string
 	ESP    string // optional
 }
 
@@ -171,18 +172,26 @@ func LoadModel(paths LoadPaths) (*Model, error) {
 		s1.Close()
 		return nil, fmt.Errorf("open shard2: %w", err)
 	}
-	s3, err := gguf.Open(paths.Shard3, gguf.OpenOptions{SkipLargeArrays: true, Mmap: false})
+	pleFile, err := gguf.Open(paths.PLE, gguf.OpenOptions{SkipLargeArrays: true, Mmap: false})
 	if err != nil {
 		s1.Close()
 		s2.Close()
-		return nil, fmt.Errorf("open shard3: %w", err)
+		return nil, fmt.Errorf("open ple: %w", err)
+	}
+	pleInfo := pleFile.TensorMap["per_layer_token_embd.weight"]
+	pleRowBytes, err := gguf.ValidatePLETensor(pleInfo)
+	if err != nil {
+		s1.Close()
+		s2.Close()
+		pleFile.Close()
+		return nil, err
 	}
 
 	tok, err := tokenizer.LoadFromGGUF(s1)
 	if err != nil {
 		s1.Close()
 		s2.Close()
-		s3.Close()
+		pleFile.Close()
 		return nil, fmt.Errorf("load tokenizer: %w", err)
 	}
 
@@ -252,12 +261,14 @@ func LoadModel(paths LoadPaths) (*Model, error) {
 	cfg.HCD = cfg.HC * cfg.D
 
 	m := &Model{
-		Cfg:       cfg,
-		Tokenizer: tok,
-		shard1:    s1,
-		shard2:    s2,
-		shard3:    s3,
-		layers:    make([]layerWeights, cfg.BlockCount),
+		Cfg:          cfg,
+		Tokenizer:    tok,
+		shard1:       s1,
+		shard2:       s2,
+		pleFile:      pleFile,
+		pleTableInfo: pleInfo,
+		pleRowBytes:  pleRowBytes,
+		layers:       make([]layerWeights, cfg.BlockCount),
 	}
 
 	getTV := func(name string) (tensorView, error) {
@@ -304,13 +315,6 @@ func LoadModel(paths LoadPaths) (*Model, error) {
 		m.Close()
 		return nil, errLoad
 	}
-
-	pleInfo, ok := s3.TensorMap["per_layer_token_embd.weight"]
-	if !ok {
-		m.Close()
-		return nil, fmt.Errorf("missing per_layer_token_embd.weight in shard3")
-	}
-	m.pleTableInfo = pleInfo
 
 	for l := 0; l < cfg.BlockCount; l++ {
 		p := fmt.Sprintf("blk.%d.", l)
@@ -564,8 +568,8 @@ func (m *Model) Close() {
 		_ = m.shard2.Close()
 		m.shard2 = nil
 	}
-	if m.shard3 != nil {
-		_ = m.shard3.Close()
-		m.shard3 = nil
+	if m.pleFile != nil {
+		_ = m.pleFile.Close()
+		m.pleFile = nil
 	}
 }

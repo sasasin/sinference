@@ -18,7 +18,7 @@ func TestProfileLayer0GPU(t *testing.T) {
 		t.Skipf("local model not present: %v", err)
 	}
 	eng, err := Load(Options{
-		Shard1Path: testShard1, Shard2Path: testShard2, Shard3Path: testShard3,
+		Shard1Path: testShard1, Shard2Path: testShard2, PLEPath: testPLE,
 		ProfilePath: testProfile, MaxVRAMSegments: 1, CopyRAMExperts: false, KVResidentCells: 512,
 	})
 	if err != nil {
@@ -153,7 +153,7 @@ func TestPhase4FullVRAMDecodeBenchmark(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:      testShard1,
 		Shard2Path:      testShard2,
-		Shard3Path:      testShard3,
+		PLEPath:      testPLE,
 		ProfilePath:     testProfile,
 		ESPPath:         testESP,
 		MTPPath:         testMTP,

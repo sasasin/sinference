@@ -18,7 +18,7 @@ func TestPhase8PipelineStaticStats(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
 		Shard2Path:           testShard2,
-		Shard3Path:           testShard3,
+		PLEPath:           testPLE,
 		ProfilePath:          testProfile,
 		ESPPath:              testESP,
 		MaxVRAMSegments:      2,
@@ -56,7 +56,7 @@ func TestPhase8PrefillProfile(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
-		Shard3Path:         testShard3,
+		PLEPath:         testPLE,
 		ProfilePath:        testProfile,
 		ESPPath:            testESP,
 		KeepVRAMMiB:        5120,
@@ -149,7 +149,7 @@ func TestPhase8DecodeProfile(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:      testShard1,
 		Shard2Path:      testShard2,
-		Shard3Path:      testShard3,
+		PLEPath:      testPLE,
 		ProfilePath:     testProfile,
 		ESPPath:         testESP,
 		MTPPath:         testMTP,

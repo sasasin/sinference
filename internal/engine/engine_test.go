@@ -12,7 +12,7 @@ import (
 var (
 	testShard1  = testutil.Shard1()
 	testShard2  = testutil.Shard2()
-	testShard3  = testutil.Shard3()
+	testPLE  = testutil.PLE()
 	testProfile = testutil.Profile()
 	testESP     = testutil.ESP()
 )
@@ -26,7 +26,7 @@ func TestVulkan3TierEngineE2E(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:      testShard1,
 		Shard2Path:      testShard2,
-		Shard3Path:      testShard3,
+		PLEPath:      testPLE,
 		ProfilePath:     testProfile,
 		ESPPath:         testESP,
 		KeepVRAMMiB:     2048,

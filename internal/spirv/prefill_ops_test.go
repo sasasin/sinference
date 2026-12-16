@@ -98,6 +98,140 @@ func TestPrefillOpsQ16ESPAndGDNR9700(t *testing.T) {
 		t.Logf("PLEDecodeIQ4NL (T=%d, uniq=%d): maxDiff=%.2e (0-ULP!)", T, uniqCount, maxDiff)
 	})
 
+	t.Run("PLEDecodeQ8_0_MatchesCPU", func(t *testing.T) {
+		pPLE, err := ctx.CreateComputePipeline(PLEDecodeQ8_0Shader(), uint32(unsafe.Sizeof(PLEDecodePushConst{})), 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctx.DestroyComputePipeline(pPLE)
+
+		const T = 8
+		const uniqCount = 24
+		const rowBytes = 170
+		rawB, rawP := allocHost(uniqCount * rowBytes)
+		defer ctx.DestroyBuffer(rawB)
+		rawBytes := unsafe.Slice((*byte)(rawP), uniqCount*rowBytes)
+		for r := 0; r < uniqCount; r++ {
+			for b := 0; b < 5; b++ {
+				off := r*rowBytes + b*34
+				// fp16 0.125 (0x3000) or -0.25 (0xB400)
+				rawBytes[off] = 0x00
+				if (r+b)&1 == 0 {
+					rawBytes[off+1] = 0x30
+				} else {
+					rawBytes[off+1] = 0xB4
+				}
+				for j := 0; j < 32; j++ {
+					rawBytes[off+2+j] = byte(int8((r*13+b*7+j*9)%251 - 125))
+				}
+			}
+		}
+		mapB, mapP := allocHost(T * 16 * 4)
+		defer ctx.DestroyBuffer(mapB)
+		mapU32 := unsafe.Slice((*uint32)(mapP), T*16)
+		for i := range mapU32 {
+			mapU32[i] = uint32((i*5 + 3) % uniqCount)
+		}
+		outB, outP := allocHost(T * 2560 * 4)
+		defer ctx.DestroyBuffer(outB)
+		outH := unsafe.Slice((*float32)(outP), T*2560)
+
+		pc := PLEDecodePushConst{UniqRawAddr: rawB.BDA, MapIdxAddr: mapB.BDA, OutAddr: outB.BDA, T: T}
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pPLE, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), T, 1, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+
+		maxDiff := 0.0
+		var ref [160]float32
+		for tok := 0; tok < T; tok++ {
+			for h := 0; h < 16; h++ {
+				u := int(mapU32[tok*16+h])
+				if err := quant.DequantizeRow(gguf.TypeQ8_0, rawBytes[u*rowBytes:(u+1)*rowBytes], ref[:]); err != nil {
+					t.Fatal(err)
+				}
+				for d := 0; d < 160; d++ {
+					got := outH[tok*2560+h*160+d]
+					if math.Float32bits(got) != math.Float32bits(ref[d]) {
+						if diff := math.Abs(float64(got - ref[d])); diff > maxDiff {
+							maxDiff = diff
+						}
+					}
+				}
+			}
+		}
+		if maxDiff > 0 {
+			t.Fatalf("PLEDecodeQ8_0 non-zero diff=%e", maxDiff)
+		}
+		t.Logf("PLEDecodeQ8_0 (T=%d, uniq=%d): maxDiff=%.2e (0-ULP!)", T, uniqCount, maxDiff)
+	})
+
+	t.Run("PLEDecodeBF16_MatchesCPU", func(t *testing.T) {
+		pPLE, err := ctx.CreateComputePipeline(PLEDecodeBF16Shader(), uint32(unsafe.Sizeof(PLEDecodePushConst{})), 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctx.DestroyComputePipeline(pPLE)
+
+		const T = 8
+		const uniqCount = 24
+		const rowBytes = 320
+		rawB, rawP := allocHost(uniqCount * rowBytes)
+		defer ctx.DestroyBuffer(rawB)
+		rawBytes := unsafe.Slice((*byte)(rawP), uniqCount*rowBytes)
+		for r := 0; r < uniqCount; r++ {
+			for d := 0; d < 160; d++ {
+				val := float32(((r*17+d*11)%200)-100) * 0.03125
+				bf := uint16(math.Float32bits(val) >> 16)
+				off := r*rowBytes + d*2
+				rawBytes[off] = byte(bf)
+				rawBytes[off+1] = byte(bf >> 8)
+			}
+		}
+		mapB, mapP := allocHost(T * 16 * 4)
+		defer ctx.DestroyBuffer(mapB)
+		mapU32 := unsafe.Slice((*uint32)(mapP), T*16)
+		for i := range mapU32 {
+			mapU32[i] = uint32((i*7 + 1) % uniqCount)
+		}
+		outB, outP := allocHost(T * 2560 * 4)
+		defer ctx.DestroyBuffer(outB)
+		outH := unsafe.Slice((*float32)(outP), T*2560)
+
+		pc := PLEDecodePushConst{UniqRawAddr: rawB.BDA, MapIdxAddr: mapB.BDA, OutAddr: outB.BDA, T: T}
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pPLE, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), T, 1, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+
+		maxDiff := 0.0
+		var ref [160]float32
+		for tok := 0; tok < T; tok++ {
+			for h := 0; h < 16; h++ {
+				u := int(mapU32[tok*16+h])
+				if err := quant.DequantizeRow(gguf.TypeBF16, rawBytes[u*rowBytes:(u+1)*rowBytes], ref[:]); err != nil {
+					t.Fatal(err)
+				}
+				for d := 0; d < 160; d++ {
+					got := outH[tok*2560+h*160+d]
+					if math.Float32bits(got) != math.Float32bits(ref[d]) {
+						if diff := math.Abs(float64(got - ref[d])); diff > maxDiff {
+							maxDiff = diff
+						}
+					}
+				}
+			}
+		}
+		if maxDiff > 0 {
+			t.Fatalf("PLEDecodeBF16 non-zero diff=%e", maxDiff)
+		}
+		t.Logf("PLEDecodeBF16 (T=%d, uniq=%d): maxDiff=%.2e (0-ULP!)", T, uniqCount, maxDiff)
+	})
+
 	t.Run("BroadcastEmbIQ4XS_MatchesCPU", func(t *testing.T) {
 		pEmb, err := ctx.CreateComputePipeline(PrefillBroadcastEmbIQ4XSShader(), uint32(unsafe.Sizeof(PrefillBroadcastEmbIQ4XSPushConst{})), 32)
 		if err != nil {

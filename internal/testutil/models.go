@@ -33,8 +33,23 @@ func Shard2() string {
 	return ModelPath(filepath.Join("UD-IQ2_XS", "Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf"))
 }
 
-func Shard3() string {
+// PLE returns SINFERENCE_TEST_PLE if set, otherwise ./models/engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file
+// if present, falling back to the legacy ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf.
+func PLE() string {
+	if p := os.Getenv("SINFERENCE_TEST_PLE"); p != "" {
+		return p
+	}
+	engramIQ4 := PLEForQuant("IQ4_NL")
+	if _, err := os.Stat(engramIQ4); err == nil {
+		return engramIQ4
+	}
 	return ModelPath(filepath.Join("UD-IQ2_XS", "Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf"))
+}
+
+// PLEForQuant returns the path to ./models/engram/Qwen3.8-Flash-Next-engram-<quant>.gguf_file
+// where quant is one of "IQ4_NL", "Q8_0", or "BF16".
+func PLEForQuant(quant string) string {
+	return ModelPath(filepath.Join("engram", "Qwen3.8-Flash-Next-engram-"+quant+".gguf_file"))
 }
 
 func MMProj() string {

@@ -2,11 +2,11 @@ package spirv
 
 import "math"
 
-// PLEDecodePushConst is the push constant block for PLEDecodeIQ4NLShader (compact PCIe -> GPU IQ4_NL decode, Section 5.3 #4).
+// PLEDecodePushConst is the push constant block for PLEDecode{IQ4NL,Q8_0,BF16}Shader (compact PCIe -> GPU PLE decode, Section 5.3 #4).
 type PLEDecodePushConst struct {
-	UniqRawAddr uint64 // [uniqCount * 90] raw IQ4_NL bytes (90 B/row = 5 blocks x 18 B = 160 elems)
+	UniqRawAddr uint64 // [uniqCount * rowBytes] raw bytes (IQ4_NL: 90 B, Q8_0: 170 B, BF16: 320 B)
 	MapIdxAddr  uint64 // [T * 16] uint32 mapping (t, head) -> unique row index
-	LutAddr     uint64 // [16] s8 kvalues_iq4nl
+	LutAddr     uint64 // [16] s8 kvalues_iq4nl (used by IQ4_NL only)
 	OutAddr     uint64 // [T, 2560] f32 pleEmb
 	T           uint32
 	Pad         uint32
@@ -56,6 +56,87 @@ func PLEDecodeIQ4NLShader() []uint32 {
 			bOut := kb.IAdd(outHeadBase, kb.M.ConstantU32(kb.TU32, b*32))
 			kb.StoreF32(outBuf, kb.IAdd(bOut, el16), vLo)
 			kb.StoreF32(outBuf, kb.IAdd(bOut, kb.IAdd(el16, kb.C16)), vHi)
+		}
+	})
+	return kb.EndMain()
+}
+
+// PLEDecodeQ8_0Shader decodes compact deduplicated raw Q8_0 rows (170 B/row = 5 blocks x 34 B) directly into pleEmb[T, 2560] on GPU.
+// Zero LDS, zero barriers. Grid = (T, 1, 1), local_size_x = 256 (16 heads x 16 threads/head).
+func PLEDecodeQ8_0Shader() []uint32 {
+	const localX = 256
+	kb := NewKernelBuilder(localX, []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}, []uint32{0, 8, 16, 24, 32, 36}, false)
+	kb.BeginMain(localX)
+
+	t := kb.WGIdX()
+	lid := kb.LocalIdx()
+	T := kb.LoadPC(4, kb.TU32)
+
+	kb.If(kb.ULt(t, T), func() {
+		rawAddr := kb.LoadPC(0, kb.TU64)
+		rawU8 := kb.U64ToBuf(kb.PtrBufU8, rawAddr)
+		rawS8 := kb.U64ToBuf(kb.PtrBufS8, rawAddr)
+		mapU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+		outBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+
+		head := kb.Shr(lid, kb.C4)                            // 0..15
+		el16 := kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, 15)) // 0..15
+		c18 := kb.M.ConstantU32(kb.TU32, 18)
+		c170 := kb.M.ConstantU32(kb.TU32, 170)
+		c160 := kb.M.ConstantU32(kb.TU32, 160)
+		c2560 := kb.M.ConstantU32(kb.TU32, 2560)
+
+		uIdx := kb.LoadU32(mapU32, kb.IAdd(kb.Shl(t, kb.C4), head))
+		rowByteOff := kb.IMul(uIdx, c170)
+		outHeadBase := kb.IAdd(kb.IMul(t, c2560), kb.IMul(head, c160))
+
+		for b := uint32(0); b < 5; b++ {
+			bOff := kb.IAdd(rowByteOff, kb.M.ConstantU32(kb.TU32, b*34))
+			d := kb.UnpackFP16Low(kb.LoadUnalignedU16AsU32(rawU8, bOff))
+			qLo := kb.LoadS8AsF32(rawS8, kb.IAdd(bOff, kb.IAdd(kb.C2, el16)))
+			qHi := kb.LoadS8AsF32(rawS8, kb.IAdd(bOff, kb.IAdd(c18, el16)))
+			bOut := kb.IAdd(outHeadBase, kb.M.ConstantU32(kb.TU32, b*32))
+			kb.StoreF32(outBuf, kb.IAdd(bOut, el16), kb.FMul(d, qLo))
+			kb.StoreF32(outBuf, kb.IAdd(bOut, kb.IAdd(el16, kb.C16)), kb.FMul(d, qHi))
+		}
+	})
+	return kb.EndMain()
+}
+
+// PLEDecodeBF16Shader decodes compact deduplicated raw BF16 rows (320 B/row = 80 u32 pairs) directly into pleEmb[T, 2560] on GPU.
+// Zero LDS, zero barriers. Grid = (T, 1, 1), local_size_x = 256 (16 heads x 16 threads/head).
+func PLEDecodeBF16Shader() []uint32 {
+	const localX = 256
+	kb := NewKernelBuilder(localX, []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}, []uint32{0, 8, 16, 24, 32, 36}, false)
+	kb.BeginMain(localX)
+
+	t := kb.WGIdX()
+	lid := kb.LocalIdx()
+	T := kb.LoadPC(4, kb.TU32)
+
+	kb.If(kb.ULt(t, T), func() {
+		rawU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+		mapU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+		outBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+
+		head := kb.Shr(lid, kb.C4)                            // 0..15
+		el16 := kb.BitAnd(lid, kb.M.ConstantU32(kb.TU32, 15)) // 0..15 (each thread unpacks 5 pairs = 10 elems)
+		c80 := kb.M.ConstantU32(kb.TU32, 80)
+		c160 := kb.M.ConstantU32(kb.TU32, 160)
+		c2560 := kb.M.ConstantU32(kb.TU32, 2560)
+
+		uIdx := kb.LoadU32(mapU32, kb.IAdd(kb.Shl(t, kb.C4), head))
+		rowU32Off := kb.IMul(uIdx, c80)
+		outHeadBase := kb.IAdd(kb.IMul(t, c2560), kb.IMul(head, c160))
+		el16x2 := kb.Shl(el16, kb.C1)
+
+		for b := uint32(0); b < 5; b++ {
+			w := kb.LoadU32(rawU32, kb.IAdd(rowU32Off, kb.IAdd(kb.M.ConstantU32(kb.TU32, b*16), el16)))
+			v0 := kb.UnpackBF16Low(w)
+			v1 := kb.UnpackBF16Low(kb.Shr(w, kb.C16))
+			pairOut := kb.IAdd(outHeadBase, kb.IAdd(kb.M.ConstantU32(kb.TU32, b*32), el16x2))
+			kb.StoreF32(outBuf, pairOut, v0)
+			kb.StoreF32(outBuf, kb.IAdd(pairOut, kb.C1), v1)
 		}
 	})
 	return kb.EndMain()

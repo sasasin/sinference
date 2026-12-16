@@ -108,7 +108,7 @@ func TestPhase15CheckpointSaveRestoreExact(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
-		Shard3Path:         testShard3,
+		PLEPath:         testPLE,
 		ProfilePath:        testProfile,
 		ESPPath:            testESP,
 		MaxVRAMSegments:    16,
@@ -212,7 +212,7 @@ func TestPhase15OPTIN0DeterministicPrefill(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
 		Shard2Path:           testShard2,
-		Shard3Path:           testShard3,
+		PLEPath:           testPLE,
 		ProfilePath:          testProfile,
 		ESPPath:              testESP,
 		MaxVRAMSegments:      16,
@@ -293,7 +293,7 @@ func TestPhase15MTPNoKVHoleAndLongCtxIndexer(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:      testShard1,
 		Shard2Path:      testShard2,
-		Shard3Path:      testShard3,
+		PLEPath:      testPLE,
 		ProfilePath:     testProfile,
 		ESPPath:         testESP,
 		MTPPath:         testMTP,

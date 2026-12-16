@@ -43,7 +43,7 @@ type ControlVectorSpec struct {
 type Options struct {
 	Shard1Path           string
 	Shard2Path           string
-	Shard3Path           string
+	PLEPath              string
 	ProfilePath          string
 	ESPPath              string              // legacy single ESP controlvector GGUF (scale=1.0)
 	ControlVectors       []ControlVectorSpec // repeatable scaled control vectors summed per layer
@@ -280,10 +280,12 @@ type Engine struct {
 	auxCPUs      []int
 	pinHostCore0 bool
 	pleReader    *iouring.PLEReader
+	pleType      gguf.TensorType
+	pleRowBytes  uint64
 
-	shard1 *gguf.File
-	shard2 *gguf.File
-	shard3 *gguf.File
+	shard1  *gguf.File
+	shard2  *gguf.File
+	pleFile *gguf.File
 
 	// Pipelines (Phase 2 fallback + Phase 4/22 optimized pure-FP32 batched T=1..6 kernels)
 	matVecPipes          map[gguf.TensorType]*vk.ComputePipeline
@@ -550,17 +552,25 @@ func Load(opts Options) (*Engine, error) {
 		s1.Close()
 		return nil, fmt.Errorf("open shard2: %w", err)
 	}
-	s3, err := gguf.Open(opts.Shard3Path, gguf.OpenOptions{SkipLargeArrays: true, Mmap: false})
+	pleFile, err := gguf.Open(opts.PLEPath, gguf.OpenOptions{SkipLargeArrays: true, Mmap: false})
 	if err != nil {
 		s1.Close()
 		s2.Close()
-		return nil, fmt.Errorf("open shard3: %w", err)
+		return nil, fmt.Errorf("open ple: %w", err)
+	}
+	pleInfo := pleFile.TensorMap["per_layer_token_embd.weight"]
+	pleRowBytes, err := gguf.ValidatePLETensor(pleInfo)
+	if err != nil {
+		s1.Close()
+		s2.Close()
+		pleFile.Close()
+		return nil, err
 	}
 	tok, err := tokenizer.LoadFromGGUF(s1)
 	if err != nil {
 		s1.Close()
 		s2.Close()
-		s3.Close()
+		pleFile.Close()
 		return nil, err
 	}
 
@@ -613,27 +623,19 @@ func Load(opts Options) (*Engine, error) {
 	if err != nil {
 		s1.Close()
 		s2.Close()
-		s3.Close()
+		pleFile.Close()
 		return nil, fmt.Errorf("vk init: %w", err)
 	}
 	if opts.CapturePipelineStats || os.Getenv("SINFERENCE_PIPE_STATS") == "1" {
 		vkCtx.SetCapturePipelineStats(true)
 	}
 
-	pleInfo := s3.TensorMap["per_layer_token_embd.weight"]
-	if pleInfo == nil {
-		vkCtx.Close()
-		s1.Close()
-		s2.Close()
-		s3.Close()
-		return nil, fmt.Errorf("missing per_layer_token_embd.weight")
-	}
-	pleReader, err := iouring.NewPLEReader(opts.Shard3Path, pleInfo.FileOffset, 90, 64)
+	pleReader, err := iouring.NewPLEReader(opts.PLEPath, pleInfo.FileOffset, pleRowBytes, 64)
 	if err != nil {
 		vkCtx.Close()
 		s1.Close()
 		s2.Close()
-		s3.Close()
+		pleFile.Close()
 		return nil, fmt.Errorf("io_uring PLE init: %w", err)
 	}
 
@@ -733,9 +735,11 @@ func Load(opts Options) (*Engine, error) {
 		auxCPUs:            auxCPUs,
 		pinHostCore0:       len(auxCPUs) > 0,
 		pleReader:          pleReader,
+		pleType:            pleInfo.Type,
+		pleRowBytes:        pleRowBytes,
 		shard1:             s1,
 		shard2:             s2,
-		shard3:             s3,
+		pleFile:            pleFile,
 		layers:             make([]gpuLayer, cfg.BlockCount),
 		expertLocs:         make([]ExpertLoc, cfg.BlockCount*cfg.ExpertCount),
 		gdnLayerIdx:        make([]int, cfg.BlockCount),
@@ -988,9 +992,19 @@ func (e *Engine) Close() {
 	if e.shard2 != nil {
 		_ = e.shard2.Close()
 	}
-	if e.shard3 != nil {
-		_ = e.shard3.Close()
+	if e.pleFile != nil {
+		_ = e.pleFile.Close()
 	}
+}
+
+// PLEType returns the detected quantization type of per_layer_token_embd.weight (IQ4_NL, Q8_0, or BF16).
+func (e *Engine) PLEType() gguf.TensorType {
+	return e.pleType
+}
+
+// PLERowBytes returns the byte stride of one 160-element PLE row (90, 170, or 320).
+func (e *Engine) PLERowBytes() uint64 {
+	return e.pleRowBytes
 }
 
 func (e *Engine) compilePipelines() error {

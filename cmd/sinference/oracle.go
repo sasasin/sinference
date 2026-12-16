@@ -16,14 +16,14 @@ func runOracle(args []string, errOut io.Writer) int {
 	fs := flag.NewFlagSet("sinference oracle", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.Usage = func() {
-		fmt.Fprintf(errOut, "Usage: sinference oracle -shard1 <s1.gguf> -shard2 <s2.gguf> -shard3 <s3.gguf> [flags]\n\n")
+		fmt.Fprintf(errOut, "Usage: sinference oracle -shard1 <s1.gguf> -shard2 <s2.gguf> -ple <ple.gguf> [flags]\n\n")
 		fmt.Fprintf(errOut, "Runs the CPU FP32/FP64 reference forward oracle.\n\n")
 		fs.PrintDefaults()
 	}
 
 	shard1 := fs.String("shard1", "", "path to GGUF shard 1 (required)")
 	shard2 := fs.String("shard2", "", "path to GGUF shard 2 (required)")
-	shard3 := fs.String("shard3", "", "path to GGUF shard 3 / PLE (required)")
+	ple := fs.String("ple", "", "path to PLE (n-gram table) GGUF: IQ4_NL, Q8_0, or BF16 (required)")
 	espPath := fs.String("esp", "", "optional path to ESP control vector GGUF (empty to disable)")
 	prompt := fs.String("prompt", "What is the capital of Japan? Answer in one short sentence.", "user prompt")
 	maxTok := fs.Int("max-tokens", 24, "maximum tokens to generate")
@@ -39,7 +39,7 @@ func runOracle(args []string, errOut io.Writer) int {
 	for _, r := range []struct{ flag, path string }{
 		{"-shard1", *shard1},
 		{"-shard2", *shard2},
-		{"-shard3", *shard3},
+		{"-ple", *ple},
 	} {
 		if strings.TrimSpace(r.path) == "" {
 			fmt.Fprintf(errOut, "model file error: %s is required\n", r.flag)
@@ -62,7 +62,7 @@ func runOracle(args []string, errOut io.Writer) int {
 	paths := oracle.LoadPaths{
 		Shard1: *shard1,
 		Shard2: *shard2,
-		Shard3: *shard3,
+		PLE:    *ple,
 		ESP:    *espPath,
 	}
 	m, err := oracle.LoadModel(paths)

@@ -72,7 +72,9 @@ type prefillState struct {
 	pRouterTop10 *vk.ComputePipeline
 	pDotRowF32   *vk.ComputePipeline
 
-	pPLEDecode         *vk.ComputePipeline
+	pPLEDecodeIQ4NL    *vk.ComputePipeline
+	pPLEDecodeQ8_0     *vk.ComputePipeline
+	pPLEDecodeBF16     *vk.ComputePipeline
 	pPLEPrep           *vk.ComputePipeline
 	pPLEConvAdd        *vk.ComputePipeline
 	pBroadcastEmb      *vk.ComputePipeline
@@ -135,7 +137,7 @@ func (e *Engine) closePrefill() {
 			ps.pDequantBF16F16, ps.pDequantBF16S8, ps.pDequantBF16S8256, ps.pDequantQ8FP16, ps.pDequantQ6FP16, ps.pDequantQ8S8Row, ps.pDequantQ8S8256, ps.pDequantQ6S8256,
 			ps.pGemmS8Row, ps.pGemmS8256, ps.pGemmFP16F16X, ps.pGemmFP16F16XFast, ps.pGemmFP16F32W, ps.pHCDownInj, ps.pHCUpMixQ256,
 			ps.pSwiGLUF16, ps.pWaveReduce, ps.pRouterTop10, ps.pDotRowF32,
-			ps.pPLEDecode, ps.pPLEPrep, ps.pPLEConvAdd, ps.pBroadcastEmb, ps.pBroadcastEmbIQ4XS, ps.pMTPEmbNormF16, ps.pCompressQ16, ps.pHCWriteNormQ16,
+			ps.pPLEDecodeIQ4NL, ps.pPLEDecodeQ8_0, ps.pPLEDecodeBF16, ps.pPLEPrep, ps.pPLEConvAdd, ps.pBroadcastEmb, ps.pBroadcastEmbIQ4XS, ps.pMTPEmbNormF16, ps.pCompressQ16, ps.pHCWriteNormQ16,
 			ps.pGDNConv, ps.pGDNConvHist, ps.pGDNChunkPrep, ps.pGDNChunkPrepF16, ps.pGDNChunkState, ps.pGDNChunkStateF16, ps.pGDNChunkOut, ps.pGDNChunkOutF16, ps.pGDNChunkOutS8,
 			ps.pQSAIdxPoolK, ps.pQSAIdxNormQ, ps.pQSAQuantPoolK, ps.pPrefillQSANorm, ps.pQSAScorer, ps.pQSAScorerS8, ps.pQSATopK, ps.pQSAAttn,
 		} {
@@ -337,7 +339,10 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		if ps.pRouterTop10, err = mk(spirv.PrefillRouterTop10Shader(), uint32(unsafe.Sizeof(spirv.PrefillRouterTop10PushConst{})), "RouterTop10"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pDotRowF32, err = mk(spirv.PrefillDotRowF16XSigmoidShader(), mSz, "DotRowF16X"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 
-		if ps.pPLEDecode, err = mk(spirv.PLEDecodeIQ4NLShader(), uint32(unsafe.Sizeof(spirv.PLEDecodePushConst{})), "PLEDecode"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		pleDecSz := uint32(unsafe.Sizeof(spirv.PLEDecodePushConst{}))
+		if ps.pPLEDecodeIQ4NL, err = mk(spirv.PLEDecodeIQ4NLShader(), pleDecSz, "PLEDecodeIQ4NL"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pPLEDecodeQ8_0, err = mk(spirv.PLEDecodeQ8_0Shader(), pleDecSz, "PLEDecodeQ8_0"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pPLEDecodeBF16, err = mk(spirv.PLEDecodeBF16Shader(), pleDecSz, "PLEDecodeBF16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		pleSz := uint32(unsafe.Sizeof(spirv.PLEBatchPushConst{}))
 		if ps.pPLEPrep, err = mk(spirv.PrefillPLEPrepShader(), pleSz, "PLEPrep"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pPLEConvAdd, err = mk(spirv.PrefillPLEConvAddShader(), pleSz, "PLEConvAdd"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
@@ -1329,7 +1334,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			if res.err != nil {
 				return nil, fmt.Errorf("PLE compact read: %w", res.err)
 			}
-			// Stage compact raw IQ4_NL + mapIdx into ws.HostR (40 KB/tok >> 1.5 KB/tok -> 0 extra VRAM!)
+			// Stage compact raw PLE rows (IQ4_NL / Q8_0 / BF16) + mapIdx into ws.HostR (40 KB/tok >> max 5.2 KB/tok BF16 -> 0 extra VRAM!)
 			pleRawBytes = align64(uint64(len(res.uniqRaw)))
 			copy(ws.HHostRBytes[:len(res.uniqRaw)], res.uniqRaw)
 			mapDst := unsafe.Slice((*uint32)(unsafe.Pointer(&ws.HHostRBytes[pleRawBytes])), len(res.mapIdx))
@@ -1345,7 +1350,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				T: uint32(T), Flags: 1, // HasPrev=1, DoNorm=0, F32
 			}
 			e.vkCtx.CmdBindDispatch(cb, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFlush), uint32(unsafe.Sizeof(pcFlush)), uint32(T), 1, 1)
-			// Decode compact IQ4_NL -> ws.X [T, 2560] directly on GPU!
+			// Decode compact PLE rows (IQ4_NL / Q8_0 / BF16) -> ws.X [T, 2560] directly on GPU!
 			pcDec := spirv.PLEDecodePushConst{
 				UniqRawAddr: ws.HostR.BDA,
 				MapIdxAddr:  ws.HostR.BDA + pleRawBytes,
@@ -1353,39 +1358,22 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				OutAddr:     ws.X.BDA,
 				T:           uint32(T),
 			}
-			e.vkCtx.CmdBindDispatch(cb, ps.pPLEDecode, unsafe.Pointer(&pcDec), uint32(unsafe.Sizeof(pcDec)), uint32(T), 1, 1)
+			var plePipe *vk.ComputePipeline
+			switch e.pleType {
+			case gguf.TypeIQ4_NL:
+				plePipe = ps.pPLEDecodeIQ4NL
+			case gguf.TypeQ8_0:
+				plePipe = ps.pPLEDecodeQ8_0
+			case gguf.TypeBF16:
+				plePipe = ps.pPLEDecodeBF16
+			}
+			e.vkCtx.CmdBindDispatch(cb, plePipe, unsafe.Pointer(&pcDec), uint32(unsafe.Sizeof(pcDec)), uint32(T), 1, 1)
 			e.vkCtx.CmdBarrierCompute(cb)
 
 			// Project PLE decoded embedding ws.X [T, 2560] F32 -> pleKey [T, 10240] & pleValue [T, 2560].
-			// With optInFast, run BF16 pleKey & pleValue via per-256-block S8 CoopMatrix (~2x faster, preserves Gate B KL!).
-			if e.optInFast && gl.pleKey.typ == gguf.TypeBF16 && gl.pleValue.typ == gguf.TypeBF16 && ps.pGemmS8256 != nil && ps.pDequantBF16S8256 != nil {
-				nBlk := uint32(cfg.D / 256)
-				pleXS8BDA := ws.XFP16.BDA
-				pleXScBDA := pleXS8BDA + align64(uint64(T)*uint64(cfg.D))
-				wKeyS8BDA := ws.WFP16.BDA
-				wKeyScBDA := wKeyS8BDA + align64(uint64(gl.pleKey.rows)*uint64(gl.pleKey.cols))
-				wValS8BDA := wKeyScBDA + align64(uint64(gl.pleKey.rows)*uint64(nBlk)*4)
-				wValScBDA := wValS8BDA + align64(uint64(gl.pleValue.rows)*uint64(gl.pleValue.cols))
-
-				e.cmdQuantBlk256S8(cb, ps, ws.X.BDA, pleXS8BDA, pleXScBDA, T, cfg.D)
-				pcWK := spirv.QuantPushConst{SrcAddr: gl.pleKey.bda, DstAddr: wKeyS8BDA, ScaleAddr: wKeyScBDA, Rows: gl.pleKey.rows, Cols: gl.pleKey.cols}
-				e.vkCtx.CmdBindDispatch(cb, ps.pDequantBF16S8256, unsafe.Pointer(&pcWK), uint32(unsafe.Sizeof(pcWK)), nBlk, gl.pleKey.rows, 1)
-				pcWV := spirv.QuantPushConst{SrcAddr: gl.pleValue.bda, DstAddr: wValS8BDA, ScaleAddr: wValScBDA, Rows: gl.pleValue.rows, Cols: gl.pleValue.cols}
-				e.vkCtx.CmdBindDispatch(cb, ps.pDequantBF16S8256, unsafe.Pointer(&pcWV), uint32(unsafe.Sizeof(pcWV)), nBlk, gl.pleValue.rows, 1)
-				e.vkCtx.CmdBarrierCompute(cb)
-
-				pcGK := spirv.PrefillGemmPushConst{
-					XAddr: pleXS8BDA, WAddr: wKeyS8BDA, XScaleAddr: pleXScBDA, WScaleAddr: wKeyScBDA, YAddr: ws.Buf12K.BDA,
-					M: uint32(T), N: gl.pleKey.rows, K: gl.pleKey.cols, Scale: 1.0,
-				}
-				e.vkCtx.CmdBindDispatch(cb, ps.pGemmS8256, unsafe.Pointer(&pcGK), uint32(unsafe.Sizeof(pcGK)), (gl.pleKey.rows+127)/128, uint32((T+127)/128), 1)
-				pcGV := spirv.PrefillGemmPushConst{
-					XAddr: pleXS8BDA, WAddr: wValS8BDA, XScaleAddr: pleXScBDA, WScaleAddr: wValScBDA, YAddr: ws.PrevOut.BDA,
-					M: uint32(T), N: gl.pleValue.rows, K: gl.pleValue.cols, Scale: 1.0,
-				}
-				e.vkCtx.CmdBindDispatch(cb, ps.pGemmS8256, unsafe.Pointer(&pcGV), uint32(unsafe.Sizeof(pcGV)), (gl.pleValue.rows+127)/128, uint32((T+127)/128), 1)
-				e.vkCtx.CmdBarrierCompute(cb)
-			} else if gl.pleKey.typ == gguf.TypeBF16 && gl.pleValue.typ == gguf.TypeBF16 {
+			// Use FP16 CoopMatrix GEMM (rather than per-256 S8) so high-precision Q8_0/BF16 PLE tables
+			// preserve exact per-head dynamic range across the 16x160 head boundaries (1 layer of 48 -> ~1 ms at 16K).
+			if gl.pleKey.typ == gguf.TypeBF16 && gl.pleValue.typ == gguf.TypeBF16 {
 				totalV4 := uint32(T * cfg.D / 4)
 				pcC := spirv.QuantPushConst{SrcAddr: ws.X.BDA, DstAddr: ws.XFP16.BDA, Rows: uint32(T), Cols: uint32(cfg.D)}
 				e.vkCtx.CmdBindDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcC), uint32(unsafe.Sizeof(pcC)), (totalV4+127)/128, 1, 1)
