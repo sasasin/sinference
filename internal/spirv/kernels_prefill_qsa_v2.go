@@ -3283,10 +3283,103 @@ func QSATopKSelectV2Shader() []uint32 {
 			})
 			kb.WorkgroupBarrier()
 
-			// Pass 1: GroupMax-pruned vectorized 8-block FP16 histogram (NT scV4Buf keeps 21.5 MB gmBuf hot in L2$!)
+			// Pass 0 (Issue #17): Exact 0-ULP GroupMax Lower-Bound Pruning!
+			// When nFullGroups >= topKB (>16K ctx), build a histogram of GroupMax (8x smaller gmBuf, L2$-resident!)
+			// to find gmFloorBkt such that >= topKB full groups have gmBkt >= gmFloorBkt.
+			// Since every such group contains at least one block with bkt == gmBkt >= gmFloorBkt,
+			// the true Top-K threshold satisfies threshBkt >= gmFloorBkt, so ALL groups with gmBkt < gmFloorBkt
+			// (~98.3% at 1M!) can skip loading scV4Buf in Pass 1 with 100% mathematical equivalence!
+			nFullGroups := kb.Shr(nValid, kb.C3) // nValid / 8 (groups with all 8 blocks < nValid)
+			c5 := kb.C5
+			kb.If(kb.UGe(nFullGroups, topKB), func() {
+				kb.ForU32(lid, nFullGroups, c256, func(g uint32) {
+					gmBkt := scoreToBkt(kb.LoadF32(gmBuf, kb.IAdd(gmBase, g)))
+					kb.If(kb.UGt(gmBkt, kb.C0), func() {
+						kb.AtomicAddSharedU32(smemHist, ptrHist, gmBkt, kb.C1)
+					})
+				})
+				kb.WorkgroupBarrier()
+
+				revBase0 := kb.Shl(lid, kb.C3)
+				cSum0 := kb.C0
+				for k := uint32(0); k < 8; k++ {
+					bkt := kb.ISub(c2047, kb.IAdd(revBase0, kb.M.ConstantU32(kb.TU32, k)))
+					cSum0 = kb.IAdd(cSum0, kb.LoadSharedU32(smemHist, ptrHist, bkt))
+				}
+				kb.StoreSharedU32(smemChosen, ptrChosen, lid, cSum0)
+				wSum0 := kb.SubgroupUAdd(cSum0)
+				kb.If(kb.IEq(lane, kb.C0), func() {
+					kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.IAdd(kb.C8, subID), wSum0)
+				})
+				kb.WorkgroupBarrier()
+
+				kb.If(kb.IEq(lid, kb.C0), func() {
+					kb.M.Op(OpStore, vAcc, kb.C0)
+					kb.M.Op(OpStore, vFound, kb.C0)
+					kb.StoreSharedU32(smemCtrl, ptrCtrl, c5, kb.C0)
+					kb.ForU32(kb.C0, kb.C8, kb.C1, func(w uint32) {
+						found := kb.M.NewID()
+						kb.M.Op(OpLoad, kb.TU32, found, vFound)
+						kb.If(kb.IEq(found, kb.C0), func() {
+							ws := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.IAdd(kb.C8, w))
+							cur := kb.M.NewID()
+							kb.M.Op(OpLoad, kb.TU32, cur, vAcc)
+							nxt := kb.IAdd(cur, ws)
+							kb.IfElse(kb.UGe(nxt, topKB), func() {
+								wBase := kb.Shl(w, kb.C5)
+								kb.ForU32(kb.C0, kb.C32, kb.C1, func(ci uint32) {
+									f2 := kb.M.NewID()
+									kb.M.Op(OpLoad, kb.TU32, f2, vFound)
+									kb.If(kb.IEq(f2, kb.C0), func() {
+										chIdx := kb.IAdd(wBase, ci)
+										cs := kb.LoadSharedU32(smemChosen, ptrChosen, chIdx)
+										cCur := kb.M.NewID()
+										kb.M.Op(OpLoad, kb.TU32, cCur, vAcc)
+										cNxt := kb.IAdd(cCur, cs)
+										kb.IfElse(kb.UGe(cNxt, topKB), func() {
+											chRevBase := kb.Shl(chIdx, kb.C3)
+											kb.ForU32(kb.C0, kb.C8, kb.C1, func(k uint32) {
+												f3 := kb.M.NewID()
+												kb.M.Op(OpLoad, kb.TU32, f3, vFound)
+												kb.If(kb.IEq(f3, kb.C0), func() {
+													bkt := kb.ISub(c2047, kb.IAdd(chRevBase, k))
+													cnt := kb.LoadSharedU32(smemHist, ptrHist, bkt)
+													bCur := kb.M.NewID()
+													kb.M.Op(OpLoad, kb.TU32, bCur, vAcc)
+													bNxt := kb.IAdd(bCur, cnt)
+													kb.If(kb.UGe(bNxt, topKB), func() {
+														kb.StoreSharedU32(smemCtrl, ptrCtrl, c5, bkt)
+														kb.M.Op(OpStore, vFound, kb.C1)
+													})
+													kb.M.Op(OpStore, vAcc, bNxt)
+												})
+											})
+										}, func() {
+											kb.M.Op(OpStore, vAcc, cNxt)
+										})
+									})
+								})
+							}, func() {
+								kb.M.Op(OpStore, vAcc, nxt)
+							})
+						})
+					})
+				})
+				// Wait for Thread 0 to finish scanning smemHist before zeroing it for Pass 1!
+				kb.WorkgroupBarrier()
+				// Reset smemHist to zero for Pass 1!
+				kb.ForU32(lid, c2048, c256, func(i uint32) {
+					kb.StoreSharedU32(smemHist, ptrHist, i, kb.C0)
+				})
+				kb.WorkgroupBarrier()
+			})
+			gmFloorBkt := kb.LoadSharedU32(smemCtrl, ptrCtrl, c5)
+
+			// Pass 1: GroupMax-pruned vectorized 8-block FP16 histogram (skips ~98% of scV4Buf loads at 1M!)
 			kb.ForU32(lid, nValidGroups, c256, func(g uint32) {
 				gmBkt := scoreToBkt(kb.LoadF32(gmBuf, kb.IAdd(gmBase, g)))
-				kb.If(kb.UGt(gmBkt, kb.C0), func() {
+				pass1Hit := kb.LogOr(kb.LogAnd(kb.UGt(gmBkt, kb.C0), kb.UGe(gmBkt, gmFloorBkt)), kb.IEq(g, nFullGroups))
+				kb.If(pass1Hit, func() {
 					sv4 := kb.LoadVec4U32NT(scV4Buf, kb.IAdd(gmBase, g))
 					bStart := kb.Shl(g, kb.C3)
 					for wi := uint32(0); wi < 4; wi++ {
@@ -3296,7 +3389,7 @@ func QSATopKSelectV2Shader() []uint32 {
 							b := kb.IAdd(bStart, kb.M.ConstantU32(kb.TU32, wi*2+pair))
 							kb.If(kb.ULt(b, nValid), func() {
 								bkt := scoreToBkt(kb.Extract(kb.TF32, p, pair))
-								kb.If(kb.UGt(bkt, kb.C0), func() {
+								kb.If(kb.LogAnd(kb.UGt(bkt, kb.C0), kb.UGe(bkt, gmFloorBkt)), func() {
 									kb.AtomicAddSharedU32(smemHist, ptrHist, bkt, kb.C1)
 								})
 							})
