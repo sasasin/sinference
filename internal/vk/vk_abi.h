@@ -971,6 +971,181 @@ typedef struct VkPipelineExecutableStatisticKHR {
     VkPipelineExecutableStatisticValueKHR value;
 } VkPipelineExecutableStatisticKHR;
 
+/* --- VK_KHR_maintenance5 / Vulkan 1.4 & VK_EXT_device_generated_commands --- */
+typedef uint64_t VkIndirectExecutionSetEXT;
+typedef uint64_t VkIndirectCommandsLayoutEXT;
+
+#define VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2                                     ((VkStructureType)1000146003)
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES                    ((VkStructureType)1000470000)
+#define VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO                       ((VkStructureType)1000470005)
+#define VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO                          ((VkStructureType)1000470006)
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT    ((VkStructureType)1000572000)
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT  ((VkStructureType)1000572001)
+#define VK_STRUCTURE_TYPE_GENERATED_COMMANDS_MEMORY_REQUIREMENTS_INFO_EXT           ((VkStructureType)1000572002)
+#define VK_STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_CREATE_INFO_EXT                    ((VkStructureType)1000572003)
+#define VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT                               ((VkStructureType)1000572004)
+#define VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT                  ((VkStructureType)1000572006)
+#define VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT                        ((VkStructureType)1000572007)
+#define VK_STRUCTURE_TYPE_WRITE_INDIRECT_EXECUTION_SET_PIPELINE_EXT                 ((VkStructureType)1000572008)
+#define VK_STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_PIPELINE_INFO_EXT                  ((VkStructureType)1000572010)
+#define VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT                      ((VkStructureType)1000572013)
+
+#define VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT   ((VkFlags64)0x00020000ULL)
+#define VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT      ((VkFlags64)0x00020000ULL)
+#define VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT     ((VkFlags64)0x00040000ULL)
+#define VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT      ((VkFlags64)0x80000000ULL)
+#define VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT   ((VkFlags64)0x4000000000ULL)
+
+#define VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT         0U
+#define VK_INDIRECT_EXECUTION_SET_INFO_TYPE_SHADER_OBJECTS_EXT    1U
+
+#define VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT         0U
+#define VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT         1U
+#define VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT        2U
+#define VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT              9U
+
+#define VK_INDIRECT_COMMANDS_LAYOUT_USAGE_EXPLICIT_PREPROCESS_BIT_EXT  0x00000001U
+#define VK_INDIRECT_COMMANDS_LAYOUT_USAGE_UNORDERED_SEQUENCES_BIT_EXT  0x00000002U
+
+typedef struct VkMemoryRequirements2 {
+    VkStructureType      sType;
+    void*                pNext;
+    VkMemoryRequirements memoryRequirements;
+} VkMemoryRequirements2;
+
+typedef struct VkPhysicalDeviceMaintenance5Features {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        maintenance5;
+} VkPhysicalDeviceMaintenance5Features;
+
+typedef struct VkPipelineCreateFlags2CreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags64       flags;
+} VkPipelineCreateFlags2CreateInfo;
+
+typedef struct VkBufferUsageFlags2CreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags64       usage;
+} VkBufferUsageFlags2CreateInfo;
+
+typedef struct VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        deviceGeneratedCommands;
+    VkBool32        dynamicGeneratedPipelineLayout;
+} VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT;
+
+typedef struct VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT {
+    VkStructureType sType;
+    void*           pNext;
+    uint32_t        maxIndirectPipelineCount;
+    uint32_t        maxIndirectShaderObjectCount;
+    uint32_t        maxIndirectSequenceCount;
+    uint32_t        maxIndirectCommandsTokenCount;
+    uint32_t        maxIndirectCommandsTokenOffset;
+    uint32_t        maxIndirectCommandsIndirectStride;
+    VkFlags         supportedIndirectCommandsInputModes;
+    VkFlags         supportedIndirectCommandsShaderStages;
+    VkFlags         supportedIndirectCommandsShaderStagesPipelineBinding;
+    VkFlags         supportedIndirectCommandsShaderStagesShaderBinding;
+    VkBool32        deviceGeneratedCommandsTransformFeedback;
+    VkBool32        deviceGeneratedCommandsMultiDrawIndirectCount;
+} VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT;
+
+typedef struct VkGeneratedCommandsMemoryRequirementsInfoEXT {
+    VkStructureType             sType;
+    const void*                 pNext;
+    VkIndirectExecutionSetEXT   indirectExecutionSet;
+    VkIndirectCommandsLayoutEXT indirectCommandsLayout;
+    uint32_t                    maxSequenceCount;
+    uint32_t                    maxDrawCount;
+} VkGeneratedCommandsMemoryRequirementsInfoEXT;
+
+typedef struct VkIndirectExecutionSetPipelineInfoEXT {
+    VkStructureType sType;
+    const void*     pNext;
+    VkPipeline      initialPipeline;
+    uint32_t        maxPipelineCount;
+} VkIndirectExecutionSetPipelineInfoEXT;
+
+typedef union VkIndirectExecutionSetInfoEXT {
+    const VkIndirectExecutionSetPipelineInfoEXT* pPipelineInfo;
+    const void*                                  pShaderInfo;
+} VkIndirectExecutionSetInfoEXT;
+
+typedef struct VkIndirectExecutionSetCreateInfoEXT {
+    VkStructureType               sType;
+    const void*                   pNext;
+    uint32_t                      type;
+    VkIndirectExecutionSetInfoEXT info;
+} VkIndirectExecutionSetCreateInfoEXT;
+
+typedef struct VkWriteIndirectExecutionSetPipelineEXT {
+    VkStructureType sType;
+    const void*     pNext;
+    uint32_t        index;
+    VkPipeline      pipeline;
+} VkWriteIndirectExecutionSetPipelineEXT;
+
+typedef struct VkIndirectCommandsPushConstantTokenEXT {
+    VkPushConstantRange updateRange;
+} VkIndirectCommandsPushConstantTokenEXT;
+
+typedef struct VkIndirectCommandsExecutionSetTokenEXT {
+    uint32_t type;
+    VkFlags  shaderStages;
+} VkIndirectCommandsExecutionSetTokenEXT;
+
+typedef union VkIndirectCommandsTokenDataEXT {
+    const VkIndirectCommandsPushConstantTokenEXT* pPushConstant;
+    const void*                                   pVertexBuffer;
+    const void*                                   pIndexBuffer;
+    const VkIndirectCommandsExecutionSetTokenEXT* pExecutionSet;
+} VkIndirectCommandsTokenDataEXT;
+
+typedef struct VkIndirectCommandsLayoutTokenEXT {
+    VkStructureType                sType;
+    const void*                    pNext;
+    uint32_t                       type;
+    VkIndirectCommandsTokenDataEXT data;
+    uint32_t                       offset;
+} VkIndirectCommandsLayoutTokenEXT;
+
+typedef struct VkIndirectCommandsLayoutCreateInfoEXT {
+    VkStructureType                         sType;
+    const void*                             pNext;
+    VkFlags                                 flags;
+    VkFlags                                 shaderStages;
+    uint32_t                                indirectStride;
+    VkPipelineLayout                        pipelineLayout;
+    uint32_t                                tokenCount;
+    const VkIndirectCommandsLayoutTokenEXT* pTokens;
+} VkIndirectCommandsLayoutCreateInfoEXT;
+
+typedef struct VkGeneratedCommandsPipelineInfoEXT {
+    VkStructureType sType;
+    void*           pNext;
+    VkPipeline      pipeline;
+} VkGeneratedCommandsPipelineInfoEXT;
+
+typedef struct VkGeneratedCommandsInfoEXT {
+    VkStructureType             sType;
+    const void*                 pNext;
+    VkFlags                     shaderStages;
+    VkIndirectExecutionSetEXT   indirectExecutionSet;
+    VkIndirectCommandsLayoutEXT indirectCommandsLayout;
+    VkDeviceAddress             indirectAddress;
+    VkDeviceSize                indirectAddressSize;
+    VkDeviceAddress             preprocessAddress;
+    VkDeviceSize                preprocessSize;
+    uint32_t                    maxSequenceCount;
+    VkDeviceAddress             sequenceCountAddress;
+    uint32_t                    maxDrawCount;
+} VkGeneratedCommandsInfoEXT;
+
 #ifdef __cplusplus
 }
 #endif

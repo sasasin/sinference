@@ -151,6 +151,8 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     int ext_host = has_ext(exts, ext_count, "VK_EXT_external_memory_host");
     int ext_wmel = has_ext(exts, ext_count, "VK_KHR_workgroup_memory_explicit_layout");
     int ext_pexec = has_ext(exts, ext_count, "VK_KHR_pipeline_executable_properties");
+    int ext_m5 = has_ext(exts, ext_count, "VK_KHR_maintenance5");
+    int ext_dgc = has_ext(exts, ext_count, "VK_EXT_device_generated_commands");
 
     if (ext_coop) { enabled_exts[enabled_ext_count++] = "VK_KHR_cooperative_matrix"; }
     if (ext_f8)   { enabled_exts[enabled_ext_count++] = "VK_EXT_shader_float8"; }
@@ -159,7 +161,27 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     if (ext_host) { enabled_exts[enabled_ext_count++] = "VK_EXT_external_memory_host"; ctx->has_ext_mem_host = 1; }
     if (ext_wmel) { enabled_exts[enabled_ext_count++] = "VK_KHR_workgroup_memory_explicit_layout"; }
     if (ext_pexec) { enabled_exts[enabled_ext_count++] = "VK_KHR_pipeline_executable_properties"; }
+    if (ext_dgc) {
+        if (ext_m5 && ctx->props.apiVersion < VK_API_VERSION_1_4) {
+            enabled_exts[enabled_ext_count++] = "VK_KHR_maintenance5";
+        }
+        enabled_exts[enabled_ext_count++] = "VK_EXT_device_generated_commands";
+    }
     free(exts);
+
+    if (ext_dgc) {
+        VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT dgc_props = {0};
+        dgc_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2dgc = {0};
+        p2dgc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2dgc.pNext = &dgc_props;
+        ctx->GetPhysicalDeviceProperties2(ctx->phys, &p2dgc);
+        ctx->dgc_max_indirect_pipelines = dgc_props.maxIndirectPipelineCount;
+        ctx->dgc_max_indirect_sequences = dgc_props.maxIndirectSequenceCount;
+        ctx->dgc_max_indirect_tokens = dgc_props.maxIndirectCommandsTokenCount;
+        ctx->dgc_max_indirect_stride = dgc_props.maxIndirectCommandsIndirectStride;
+        ctx->dgc_pipeline_bind_compute = (dgc_props.supportedIndirectCommandsShaderStagesPipelineBinding & VK_SHADER_STAGE_COMPUTE_BIT) ? 1 : 0;
+    }
 
     /* Query supported features via pNext chain */
     VkPhysicalDevice8BitStorageFeatures f_8bit = {0};
@@ -201,6 +223,12 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR f_pexec = {0};
     f_pexec.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
 
+    VkPhysicalDeviceMaintenance5Features f_m5 = {0};
+    f_m5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES;
+
+    VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT f_dgc = {0};
+    f_dgc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT;
+
     void** tail = NULL;
     VkPhysicalDeviceFeatures2 f2 = {0};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -218,6 +246,12 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     if (ext_f8)    { *tail = &f_f8;    tail = &f_f8.pNext; }
     if (ext_bf16)  { *tail = &f_bf16;  tail = &f_bf16.pNext; }
     if (ext_pexec) { *tail = &f_pexec; tail = &f_pexec.pNext; }
+    if (ext_dgc) {
+        if (ext_m5 || ctx->props.apiVersion >= VK_API_VERSION_1_4) {
+            *tail = &f_m5; tail = &f_m5.pNext;
+        }
+        *tail = &f_dgc; tail = &f_dgc.pNext;
+    }
 
     ctx->GetPhysicalDeviceFeatures2(ctx->phys, &f2);
 
@@ -229,6 +263,8 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     ctx->has_sparse_residency = (f2.features.sparseBinding && f2.features.sparseResidencyBuffer) ? 1 : 0;
     ctx->has_subgroup_size_control = (f_sg.subgroupSizeControl && f_sg.computeFullSubgroups) ? 1 : 0;
     ctx->has_pipeline_exec_props = (ext_pexec && f_pexec.pipelineExecutableInfo) ? 1 : 0;
+    ctx->has_dgc = (ext_dgc && f_dgc.deviceGeneratedCommands && f_m5.maintenance5) ? 1 : 0;
+    ctx->has_dgc_dynamic_layout = (ctx->has_dgc && f_dgc.dynamicGeneratedPipelineLayout) ? 1 : 0;
 
     /* Find best compute+transfer+sparse queue family (prefer dedicated async compute family with >=4 queues) */
     uint32_t qf_count = 0;
@@ -364,6 +400,27 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
             ctx->has_pipeline_exec_props = 0;
         }
     }
+    if (ctx->has_dgc) {
+        ctx->GetGeneratedCommandsMemoryRequirementsEXT = ctx->GetDeviceProcAddr(ctx->device, "vkGetGeneratedCommandsMemoryRequirementsEXT");
+        ctx->CmdPreprocessGeneratedCommandsEXT = ctx->GetDeviceProcAddr(ctx->device, "vkCmdPreprocessGeneratedCommandsEXT");
+        ctx->CmdExecuteGeneratedCommandsEXT = ctx->GetDeviceProcAddr(ctx->device, "vkCmdExecuteGeneratedCommandsEXT");
+        ctx->CreateIndirectCommandsLayoutEXT = ctx->GetDeviceProcAddr(ctx->device, "vkCreateIndirectCommandsLayoutEXT");
+        ctx->DestroyIndirectCommandsLayoutEXT = ctx->GetDeviceProcAddr(ctx->device, "vkDestroyIndirectCommandsLayoutEXT");
+        ctx->CreateIndirectExecutionSetEXT = ctx->GetDeviceProcAddr(ctx->device, "vkCreateIndirectExecutionSetEXT");
+        ctx->DestroyIndirectExecutionSetEXT = ctx->GetDeviceProcAddr(ctx->device, "vkDestroyIndirectExecutionSetEXT");
+        ctx->UpdateIndirectExecutionSetPipelineEXT = ctx->GetDeviceProcAddr(ctx->device, "vkUpdateIndirectExecutionSetPipelineEXT");
+        if (!ctx->GetGeneratedCommandsMemoryRequirementsEXT ||
+            !ctx->CmdPreprocessGeneratedCommandsEXT ||
+            !ctx->CmdExecuteGeneratedCommandsEXT ||
+            !ctx->CreateIndirectCommandsLayoutEXT ||
+            !ctx->DestroyIndirectCommandsLayoutEXT ||
+            !ctx->CreateIndirectExecutionSetEXT ||
+            !ctx->DestroyIndirectExecutionSetEXT ||
+            !ctx->UpdateIndirectExecutionSetPipelineEXT) {
+            ctx->has_dgc = 0;
+            ctx->has_dgc_dynamic_layout = 0;
+        }
+    }
 
     for (uint32_t i = 0; i < ctx->queue_count; i++) {
         ctx->GetDeviceQueue(ctx->device, ctx->queue_family, i, &ctx->queues[i]);
@@ -445,12 +502,27 @@ VkResult sinf_vk_create_buffer(sinf_vk_ctx* ctx, VkDeviceSize size, VkFlags usag
     ext_bi.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
     ext_bi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
 
+    VkBufferUsageFlags2CreateInfo usage2 = {0};
+    usage2.sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO;
+    usage2.usage = (VkFlags64)usage;
+
     VkBufferCreateInfo bi = {0};
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bi.pNext = ext_host_mem ? &ext_bi : NULL;
+    const void* pnext = NULL;
+    if (ext_host_mem) {
+        ext_bi.pNext = pnext;
+        pnext = &ext_bi;
+    }
+    if ((usage & (VkFlags)VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT) != 0) {
+        usage2.pNext = pnext;
+        pnext = &usage2;
+        bi.usage = usage & ~(VkFlags)VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT;
+    } else {
+        bi.usage = usage;
+    }
+    bi.pNext = pnext;
     bi.flags = flags;
     bi.size = size;
-    bi.usage = usage;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
     VkResult r = ctx->CreateBuffer(ctx->device, &bi, NULL, out_buf);
@@ -583,6 +655,10 @@ VkResult sinf_vk_bind_sparse_buffer(sinf_vk_ctx* ctx, uint32_t queue_idx, VkBuff
 }
 
 VkResult sinf_vk_create_compute_pipeline(sinf_vk_ctx* ctx, const uint32_t* spirv, size_t spirv_bytes, uint32_t push_const_size, uint32_t req_subgroup_size, VkShaderModule* out_mod, VkPipelineLayout* out_layout, VkPipeline* out_pipe) {
+    return sinf_vk_create_compute_pipeline_ex(ctx, spirv, spirv_bytes, push_const_size, req_subgroup_size, 0, out_mod, out_layout, out_pipe);
+}
+
+VkResult sinf_vk_create_compute_pipeline_ex(sinf_vk_ctx* ctx, const uint32_t* spirv, size_t spirv_bytes, uint32_t push_const_size, uint32_t req_subgroup_size, uint32_t indirect_bindable, VkShaderModule* out_mod, VkPipelineLayout* out_layout, VkPipeline* out_pipe) {
     VkShaderModuleCreateInfo smci = {0};
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     smci.codeSize = spirv_bytes;
@@ -614,10 +690,23 @@ VkResult sinf_vk_create_compute_pipeline(sinf_vk_ctx* ctx, const uint32_t* spirv
     sgci.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
     sgci.requiredSubgroupSize = req_subgroup_size;
 
+    VkPipelineCreateFlags2CreateInfo flags2 = {0};
+    flags2.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO;
+    VkFlags64 pflags = 0;
+    if (ctx->capture_pipe_stats && ctx->has_pipeline_exec_props) {
+        pflags |= (VkFlags64)VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+    }
+    if (indirect_bindable && ctx->has_dgc) {
+        pflags |= VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT;
+    }
+
     VkComputePipelineCreateInfo cpci = {0};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    if (ctx->capture_pipe_stats && ctx->has_pipeline_exec_props) {
-        cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+    if (indirect_bindable && ctx->has_dgc) {
+        flags2.flags = pflags;
+        cpci.pNext = &flags2;
+    } else {
+        cpci.flags = (VkFlags)pflags;
     }
     cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -638,6 +727,182 @@ VkResult sinf_vk_create_compute_pipeline(sinf_vk_ctx* ctx, const uint32_t* spirv
         return r;
     }
     return VK_SUCCESS;
+}
+
+VkResult sinf_vk_create_indirect_execution_set(sinf_vk_ctx* ctx, VkPipeline initial_pipe, uint32_t max_pipelines, VkIndirectExecutionSetEXT* out_set) {
+    if (!ctx->has_dgc || !ctx->CreateIndirectExecutionSetEXT) return -1;
+    VkIndirectExecutionSetPipelineInfoEXT pinfo = {0};
+    pinfo.sType = VK_STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_PIPELINE_INFO_EXT;
+    pinfo.initialPipeline = initial_pipe;
+    pinfo.maxPipelineCount = max_pipelines;
+
+    VkIndirectExecutionSetCreateInfoEXT ci = {0};
+    ci.sType = VK_STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_CREATE_INFO_EXT;
+    ci.type = VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT;
+    ci.info.pPipelineInfo = &pinfo;
+    return ctx->CreateIndirectExecutionSetEXT(ctx->device, &ci, NULL, out_set);
+}
+
+void sinf_vk_update_indirect_execution_set_pipelines(sinf_vk_ctx* ctx, VkIndirectExecutionSetEXT set, uint32_t count, const uint32_t* indices, const VkPipeline* pipes) {
+    if (!ctx->has_dgc || !ctx->UpdateIndirectExecutionSetPipelineEXT || count == 0) return;
+    VkWriteIndirectExecutionSetPipelineEXT stack_w[32];
+    VkWriteIndirectExecutionSetPipelineEXT* ws = (count <= 32) ? stack_w : calloc(count, sizeof(*ws));
+    for (uint32_t i = 0; i < count; i++) {
+        ws[i].sType = VK_STRUCTURE_TYPE_WRITE_INDIRECT_EXECUTION_SET_PIPELINE_EXT;
+        ws[i].pNext = NULL;
+        ws[i].index = indices[i];
+        ws[i].pipeline = pipes[i];
+    }
+    ctx->UpdateIndirectExecutionSetPipelineEXT(ctx->device, set, count, ws);
+    if (ws != stack_w) free(ws);
+}
+
+void sinf_vk_destroy_indirect_execution_set(sinf_vk_ctx* ctx, VkIndirectExecutionSetEXT set) {
+    if (set && ctx->DestroyIndirectExecutionSetEXT) {
+        ctx->DestroyIndirectExecutionSetEXT(ctx->device, set, NULL);
+    }
+}
+
+VkResult sinf_vk_create_indirect_commands_layout(sinf_vk_ctx* ctx, VkFlags usage_flags, uint32_t stride, VkPipelineLayout pipe_layout, uint32_t token_count, const sinf_dgc_token_desc* tokens, VkIndirectCommandsLayoutEXT* out_layout) {
+    if (!ctx->has_dgc || !ctx->CreateIndirectCommandsLayoutEXT || token_count == 0 || token_count > 16) return -1;
+    VkIndirectCommandsLayoutTokenEXT toks[16];
+    VkIndirectCommandsPushConstantTokenEXT pc_toks[16];
+    VkIndirectCommandsExecutionSetTokenEXT es_toks[16];
+    memset(toks, 0, sizeof(toks));
+    memset(pc_toks, 0, sizeof(pc_toks));
+    memset(es_toks, 0, sizeof(es_toks));
+    for (uint32_t i = 0; i < token_count; i++) {
+        toks[i].sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT;
+        toks[i].type = tokens[i].type;
+        toks[i].offset = tokens[i].offset;
+        if (tokens[i].type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT) {
+            es_toks[i].type = VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT;
+            es_toks[i].shaderStages = VK_SHADER_STAGE_COMPUTE_BIT;
+            toks[i].data.pExecutionSet = &es_toks[i];
+        } else if (tokens[i].type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT ||
+                   tokens[i].type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT) {
+            pc_toks[i].updateRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            pc_toks[i].updateRange.offset = tokens[i].pc_offset;
+            pc_toks[i].updateRange.size = tokens[i].pc_size;
+            toks[i].data.pPushConstant = &pc_toks[i];
+        }
+    }
+    VkIndirectCommandsLayoutCreateInfoEXT ci = {0};
+    ci.sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT;
+    ci.flags = usage_flags;
+    ci.shaderStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.indirectStride = stride;
+    ci.pipelineLayout = pipe_layout;
+    ci.tokenCount = token_count;
+    ci.pTokens = toks;
+    return ctx->CreateIndirectCommandsLayoutEXT(ctx->device, &ci, NULL, out_layout);
+}
+
+void sinf_vk_destroy_indirect_commands_layout(sinf_vk_ctx* ctx, VkIndirectCommandsLayoutEXT layout) {
+    if (layout && ctx->DestroyIndirectCommandsLayoutEXT) {
+        ctx->DestroyIndirectCommandsLayoutEXT(ctx->device, layout, NULL);
+    }
+}
+
+void sinf_vk_get_generated_commands_mem_req(sinf_vk_ctx* ctx, VkIndirectExecutionSetEXT exec_set, VkPipeline fixed_pipe, VkIndirectCommandsLayoutEXT cmd_layout, uint32_t max_seq_count, VkMemoryRequirements* out_req) {
+    memset(out_req, 0, sizeof(*out_req));
+    if (!ctx->has_dgc || !ctx->GetGeneratedCommandsMemoryRequirementsEXT) return;
+    VkGeneratedCommandsPipelineInfoEXT pinfo = {0};
+    pinfo.sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT;
+    pinfo.pipeline = fixed_pipe;
+
+    VkGeneratedCommandsMemoryRequirementsInfoEXT ri = {0};
+    ri.sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_MEMORY_REQUIREMENTS_INFO_EXT;
+    if (exec_set == VK_NULL_HANDLE && fixed_pipe != VK_NULL_HANDLE) {
+        ri.pNext = &pinfo;
+    }
+    ri.indirectExecutionSet = exec_set;
+    ri.indirectCommandsLayout = cmd_layout;
+    ri.maxSequenceCount = max_seq_count;
+    ri.maxDrawCount = 0;
+
+    VkMemoryRequirements2 mr2 = {0};
+    mr2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    ctx->GetGeneratedCommandsMemoryRequirementsEXT(ctx->device, &ri, &mr2);
+    *out_req = mr2.memoryRequirements;
+}
+
+void sinf_vk_cmd_preprocess_generated_commands(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkCommandBuffer state_cb, VkIndirectExecutionSetEXT exec_set, VkPipeline fixed_pipe, VkIndirectCommandsLayoutEXT cmd_layout, VkDeviceAddress indirect_addr, VkDeviceSize indirect_size, VkDeviceAddress preprocess_addr, VkDeviceSize preprocess_size, uint32_t max_seq_count, VkDeviceAddress seq_count_addr) {
+    if (!ctx->has_dgc || !ctx->CmdPreprocessGeneratedCommandsEXT) return;
+    VkGeneratedCommandsPipelineInfoEXT pinfo = {0};
+    pinfo.sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT;
+    pinfo.pipeline = fixed_pipe;
+
+    VkGeneratedCommandsInfoEXT gci = {0};
+    gci.sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT;
+    if (exec_set == VK_NULL_HANDLE && fixed_pipe != VK_NULL_HANDLE) {
+        gci.pNext = &pinfo;
+    }
+    gci.shaderStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    gci.indirectExecutionSet = exec_set;
+    gci.indirectCommandsLayout = cmd_layout;
+    gci.indirectAddress = indirect_addr;
+    gci.indirectAddressSize = indirect_size;
+    gci.preprocessAddress = preprocess_addr;
+    gci.preprocessSize = preprocess_size;
+    gci.maxSequenceCount = max_seq_count;
+    gci.sequenceCountAddress = seq_count_addr;
+    gci.maxDrawCount = 0;
+    ctx->CmdPreprocessGeneratedCommandsEXT(cb, &gci, state_cb);
+}
+
+void sinf_vk_cmd_execute_generated_commands(sinf_vk_ctx* ctx, VkCommandBuffer cb, uint32_t is_preprocessed, VkIndirectExecutionSetEXT exec_set, VkPipeline fixed_pipe, VkIndirectCommandsLayoutEXT cmd_layout, VkDeviceAddress indirect_addr, VkDeviceSize indirect_size, VkDeviceAddress preprocess_addr, VkDeviceSize preprocess_size, uint32_t max_seq_count, VkDeviceAddress seq_count_addr) {
+    if (!ctx->has_dgc || !ctx->CmdExecuteGeneratedCommandsEXT) return;
+    VkGeneratedCommandsPipelineInfoEXT pinfo = {0};
+    pinfo.sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT;
+    pinfo.pipeline = fixed_pipe;
+
+    VkGeneratedCommandsInfoEXT gci = {0};
+    gci.sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT;
+    if (exec_set == VK_NULL_HANDLE && fixed_pipe != VK_NULL_HANDLE) {
+        gci.pNext = &pinfo;
+    }
+    gci.shaderStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    gci.indirectExecutionSet = exec_set;
+    gci.indirectCommandsLayout = cmd_layout;
+    gci.indirectAddress = indirect_addr;
+    gci.indirectAddressSize = indirect_size;
+    gci.preprocessAddress = preprocess_addr;
+    gci.preprocessSize = preprocess_size;
+    gci.maxSequenceCount = max_seq_count;
+    gci.sequenceCountAddress = seq_count_addr;
+    gci.maxDrawCount = 0;
+    ctx->CmdExecuteGeneratedCommandsEXT(cb, is_preprocessed ? VK_TRUE : VK_FALSE, &gci);
+}
+
+void sinf_vk_cmd_barrier_compute_to_dgc(sinf_vk_ctx* ctx, VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {0};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+
+    VkDependencyInfo di = {0};
+    di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    ctx->CmdPipelineBarrier2(cb, &di);
+}
+
+void sinf_vk_cmd_barrier_dgc_preprocess_to_execute(sinf_vk_ctx* ctx, VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {0};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+    mb.srcAccessMask = VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+    mb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+
+    VkDependencyInfo di = {0};
+    di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    ctx->CmdPipelineBarrier2(cb, &di);
 }
 
 void sinf_vk_destroy_compute_pipeline(sinf_vk_ctx* ctx, VkShaderModule mod, VkPipelineLayout layout, VkPipeline pipe) {

@@ -378,6 +378,7 @@ type Engine struct {
 	mtp                *MTPDrafter
 	pf                 *prefillState
 	mega               *megaState
+	dgcCommit          *dgcCommitState
 	disableSpeculative bool
 	disableGPUSampling bool
 	disableMegakernel  bool
@@ -862,6 +863,10 @@ func Load(opts Options) (*Engine, error) {
 		e.Close()
 		return nil, fmt.Errorf("init Phase 7 megakernel: %w", err)
 	}
+	if err := e.initDGCCommit(); err != nil {
+		e.Close()
+		return nil, fmt.Errorf("init DGC commit: %w", err)
+	}
 	if e.mtp != nil {
 		if err := e.mtp.RebuildPreRecCB(); err != nil {
 			e.Close()
@@ -912,6 +917,7 @@ func (e *Engine) Close() {
 	if e.vkCtx != nil {
 		e.closeCheckpointResources()
 		e.closeKVStreamingResources()
+		e.closeDGCCommit()
 		e.closeMegakernel()
 		e.closeElasticBounce()
 		e.closePrefill()
