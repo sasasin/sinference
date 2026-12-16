@@ -1533,6 +1533,142 @@ func ArgmaxTop1ProbStage2Shader() []uint32 {
 	return kb.EndMain()
 }
 
+// ArgmaxTop1GatePushConst is for ArgmaxTop1ProbStage2GateShader (48 bytes).
+// Merges 64 Stage-1 partials into (bestIdx, top1Prob), tracks cumulative MTP probability on GPU,
+// records activeSteps/cumProb in OutHdrAddr, and writes {gx,gy,gz} or {0,0,0} into CtrlAddr's
+// VkDispatchIndirectCommand table so subsequent MTP draft steps early-stop on GPU with zero CPU sync!
+type ArgmaxTop1GatePushConst struct {
+	PartAddr   uint64 // [64 * 4 u32] Stage-1 partials
+	OutAddr    uint64 // [2 u32] scTop1Out + step*8: [0]=bestIdx(u32), [1]=top1Prob(f32)
+	OutHdrAddr uint64 // [2 u32] scTop1Out + 56: [0]=activeSteps(u32), [1]=cumProb(f32)
+	CtrlAddr   uint64 // scDraftCtrl (DEVICE_LOCAL): u32[0]=cumProb(f32), u32[1]=activeSteps, u32[2]=stopped, u32[4+slot*3..+2]=indirect {gx,gy,gz}
+	CfgAddr    uint64 // scDraftCfg (HOST_CACHED): f32[0]=minCumProb, u32[1]=numSlots, u32[4+slot*3..+2]=template {gx,gy,gz}
+	StepIdx    uint32 // 0 .. 6
+	IsLast     uint32 // 1 if final step in CB (no indirect slot update needed)
+}
+
+// ArgmaxTop1ProbStage2GateShader is the fused Stage-2 Argmax + GPU MTP early-stop gate controller.
+// Grid = (1, 1, 1) (direct for Step 0, indirect-gated for Step >= 1), local_size_x = 64.
+// Supports up to 64 unique indirect dispatch slots (32 slots used in practice).
+func ArgmaxTop1ProbStage2GateShader() []uint32 {
+	const localX = 64
+	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 44}
+	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	smemV, ptrV := kb.DeclareWorkgroupF32(64)
+	smemI, ptrI := kb.DeclareWorkgroupU32(64)
+	smemSum, ptrSum := kb.DeclareWorkgroupF32(2)
+	smemStop, ptrStop := kb.DeclareWorkgroupU32(1)
+	kb.BeginMain(localX)
+
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5)
+
+	partAddr := kb.LoadPC(0, kb.TU64)
+	partF32 := kb.U64ToBuf(kb.PtrBufF32, partAddr)
+	partU32 := kb.U64ToBuf(kb.PtrBufU32, partAddr)
+	outAddr := kb.LoadPC(1, kb.TU64)
+	outHdrAddr := kb.LoadPC(2, kb.TU64)
+	ctrlAddr := kb.LoadPC(3, kb.TU64)
+	cfgAddr := kb.LoadPC(4, kb.TU64)
+	stepIdx := kb.LoadPC(5, kb.TU32)
+	isLast := kb.LoadPC(6, kb.TU32)
+	cNeg20 := kb.M.ConstantF32(kb.TF32, -20.0)
+
+	base := kb.Shl(lid, kb.C2)
+	myMax := kb.LoadF32(partF32, base)
+	myIdx := kb.LoadU32(partU32, kb.IAdd(base, kb.C1))
+	mySum := kb.LoadF32(partF32, kb.IAdd(base, kb.C2))
+
+	kb.StoreSharedF32(smemV, ptrV, lid, myMax)
+	kb.StoreSharedU32(smemI, ptrI, lid, myIdx)
+	kb.WorkgroupBarrier()
+
+	for stride := uint32(32); stride >= 1; stride >>= 1 {
+		cS := kb.M.ConstantU32(kb.TU32, stride)
+		kb.If(kb.ULt(lid, cS), func() {
+			aV := kb.LoadSharedF32(smemV, ptrV, lid)
+			aI := kb.LoadSharedU32(smemI, ptrI, lid)
+			oIdx := kb.IAdd(lid, cS)
+			bV := kb.LoadSharedF32(smemV, ptrV, oIdx)
+			bI := kb.LoadSharedU32(smemI, ptrI, oIdx)
+			bWins := kb.LogOr(kb.FGt(bV, aV), kb.LogAnd(kb.FEq(bV, aV), kb.ULt(bI, aI)))
+			kb.StoreSharedF32(smemV, ptrV, lid, kb.Select(kb.TF32, bWins, bV, aV))
+			kb.StoreSharedU32(smemI, ptrI, lid, kb.Select(kb.TU32, bWins, bI, aI))
+		})
+		kb.WorkgroupBarrier()
+	}
+
+	gMax := kb.LoadSharedF32(smemV, ptrV, kb.C0)
+	diff := kb.FSub(myMax, gMax)
+	scaled := kb.Select(kb.TF32, kb.LogAnd(kb.FGt(mySum, kb.CF0), kb.FGt(diff, cNeg20)), kb.FMul(mySum, kb.Exp(diff)), kb.CF0)
+	subS := kb.SubgroupFAdd(scaled)
+	kb.If(kb.IEq(lane, kb.C0), func() {
+		kb.StoreSharedF32(smemSum, ptrSum, subID, subS)
+	})
+	kb.WorkgroupBarrier()
+
+	ctrlU32 := kb.U64ToBuf(kb.PtrBufU32, ctrlAddr)
+	ctrlF32 := kb.U64ToBuf(kb.PtrBufF32, ctrlAddr)
+	cfgU32 := kb.U64ToBuf(kb.PtrBufU32, cfgAddr)
+	cfgF32 := kb.U64ToBuf(kb.PtrBufF32, cfgAddr)
+
+	kb.If(kb.IEq(lid, kb.C0), func() {
+		tot := kb.FAdd(kb.LoadSharedF32(smemSum, ptrSum, kb.C0), kb.LoadSharedF32(smemSum, ptrSum, kb.C1))
+		topProb := kb.FDiv(kb.CF1, tot)
+		bestIdx := kb.LoadSharedU32(smemI, ptrI, kb.C0)
+
+		outU32 := kb.U64ToBuf(kb.PtrBufU32, outAddr)
+		outF32 := kb.U64ToBuf(kb.PtrBufF32, outAddr)
+		kb.StoreU32(outU32, kb.C0, bestIdx)
+		kb.StoreF32(outF32, kb.C1, topProb)
+
+		prevCum := kb.Select(kb.TF32, kb.IEq(stepIdx, kb.C0), kb.CF1, kb.LoadF32(ctrlF32, kb.C0))
+		newCum := kb.FMul(prevCum, topProb)
+		minCum := kb.LoadF32(cfgF32, kb.C0)
+		stopBool := kb.FLt(newCum, minCum)
+		stopU32 := kb.Select(kb.TU32, stopBool, kb.C1, kb.C0)
+		activeSteps := kb.IAdd(stepIdx, kb.C1)
+
+		kb.StoreF32(ctrlF32, kb.C0, newCum)
+		kb.StoreU32(ctrlU32, kb.C1, activeSteps)
+		kb.StoreU32(ctrlU32, kb.C2, stopU32)
+
+		outHdrU32 := kb.U64ToBuf(kb.PtrBufU32, outHdrAddr)
+		outHdrF32 := kb.U64ToBuf(kb.PtrBufF32, outHdrAddr)
+		kb.StoreU32(outHdrU32, kb.C0, activeSteps)
+		kb.StoreF32(outHdrF32, kb.C1, newCum)
+
+		kb.StoreSharedU32(smemStop, ptrStop, kb.C0, stopU32)
+	})
+	kb.WorkgroupBarrier()
+
+	// Parallel indirect slot update (1 thread per unique dispatch grid slot, up to 64 slots):
+	// - Step 0: always initialize every slot to either template {gx,gy,gz} (continue) or {0,0,0} (early-stop).
+	// - Step >= 1 (non-last): only zero out slots when stopFlag != 0 (continue leaves active slots untouched!).
+	kb.If(kb.IEq(isLast, kb.C0), func() {
+		numSlots := kb.LoadU32(cfgU32, kb.C1)
+		stopFlag := kb.LoadSharedU32(smemStop, ptrStop, kb.C0)
+		kb.If(kb.ULt(lid, numSlots), func() {
+			slotOff := kb.IAdd(kb.C4, kb.IMul(lid, kb.C3))
+			isStep0 := kb.IEq(stepIdx, kb.C0)
+			doZero := kb.INe(stopFlag, kb.C0)
+			kb.If(doZero, func() {
+				kb.StoreU32(ctrlU32, slotOff, kb.C0)
+				kb.StoreU32(ctrlU32, kb.IAdd(slotOff, kb.C1), kb.C0)
+				kb.StoreU32(ctrlU32, kb.IAdd(slotOff, kb.C2), kb.C0)
+			})
+			kb.If(kb.LogAnd(isStep0, kb.IEq(stopFlag, kb.C0)), func() {
+				kb.StoreU32(ctrlU32, slotOff, kb.LoadU32(cfgU32, slotOff))
+				kb.StoreU32(ctrlU32, kb.IAdd(slotOff, kb.C1), kb.LoadU32(cfgU32, kb.IAdd(slotOff, kb.C1)))
+				kb.StoreU32(ctrlU32, kb.IAdd(slotOff, kb.C2), kb.LoadU32(cfgU32, kb.IAdd(slotOff, kb.C2)))
+			})
+		})
+	})
+	return kb.EndMain()
+}
+
 // MatVecQ4_0_SoA_T1Shader computes y = scale * (W_q4_0_soa * x) for T=1 (used by MTP 58,625-vocab draftHead!).
 // Row layout: [nb*2 B fp16 scales] + [nb*16 B contiguous packed nibbles (q0=lo, q1=hi, value = q - 8)].
 // Grid = (ceil(Rows/8), 1, 1), local_size_x = 128 (4 Wave32s x 2 rows/wave = 8 rows/WG, 1 KB LDS, 16 W/SM!).

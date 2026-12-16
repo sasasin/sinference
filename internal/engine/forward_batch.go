@@ -34,8 +34,11 @@ type DecodeProfile struct {
 	LogitsCopyMS float64
 	CommitMS     float64
 	AdaptSwapMS  float64
-	VerifyMS     float64
-	MTPDraftMS   float64
+	VerifyMS       float64
+	MTPDraftMS     float64
+	MTPDraftCalls  int
+	MTPActiveSteps int
+	MTPGPUExecSteps int
 	MTPPopKVMS   float64
 	DraftHostMS  float64
 }
