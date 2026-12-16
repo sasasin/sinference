@@ -42,11 +42,11 @@ uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
 [unsloth/Qwen3.8-Flash-Next-GGUF/engram](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/engram) から、`-ple` に指定する Per-Layer Embedding（Engram）テーブルを 1 つ選んで `./models` へダウンロードします。  
 `sinference` は指定された GGUF ヘッダから量子化形式を自動判別し、NVMe SSD から直接 `O_DIRECT` で読み込むため、どの形式を選んでも VRAM 消費は増えません。
 
-| 形式 | ファイル名 | サイズ（目安） | 1 行（160 要素） | 対応状況 |
+| 形式 | ファイル名 | サイズ（目安） | 1 行（160 要素） | 特徴・選び方 |
 |---|---|---:|---:|---|
-| `IQ4_NL` | `engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file` | 約 28.8 GB（26.8 GiB） | 90 B | 対応（最小ディスク容量） |
-| `Q8_0` | `engram/Qwen3.8-Flash-Next-engram-Q8_0.gguf_file` | 約 54.4 GB（50.7 GiB） | 170 B | 対応（高精度・バランス） |
-| `BF16` | `engram/Qwen3.8-Flash-Next-engram-BF16.gguf_file` | 約 102.4 GB（95.4 GiB） | 320 B | 対応（無劣化） |
+| `IQ4_NL` | `engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file` | 約 28.8 GB（26.8 GiB） | 90 B | **標準推奨**（最小ディスク容量。`UD-IQ2_XS` 本体では QA / Tool / Code 正答率は上位形式と同等） |
+| `Q8_0` | `engram/Qwen3.8-Flash-Next-engram-Q8_0.gguf_file` | 約 54.4 GB（50.7 GiB） | 170 B | 高精度バランス（コード・英語 PPL で `BF16` 改善幅の約 8〜10 割を半分の容量で回収、速度低下なし） |
+| `BF16` | `engram/Qwen3.8-Flash-Next-engram-BF16.gguf_file` | 約 102.4 GB（95.4 GiB） | 320 B | 無劣化リファレンス（検証用途向け。速度低下なし） |
 
 > **Note:** 5-bit 系（`Q5_0` / `Q5_1`）は非対応です。未対応形式のファイルを `-ple` に渡した場合は起動時にエラーで終了します。
 
