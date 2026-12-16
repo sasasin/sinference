@@ -5,9 +5,11 @@ const (
 	OpMemoryBarrier  uint16 = 225
 	OpAtomicLoad     uint16 = 227
 	OpAtomicStore    uint16 = 228
-	OpAtomicExchange uint16 = 229
+	OpAtomicExchange        uint16 = 229
+	OpAtomicCompareExchange uint16 = 230
 
-	ScopeDevice uint32 = 1
+	ScopeCrossDevice uint32 = 0
+	ScopeDevice      uint32 = 1
 
 	MemSemAcquire       uint32 = 0x2
 	MemSemRelease       uint32 = 0x4
@@ -15,6 +17,7 @@ const (
 	MemSemMakeAvailable uint32 = 0x2000
 	MemSemMakeVisible   uint32 = 0x4000
 
+	MemAccessVolatile             uint32 = 0x1
 	MemAccessNontemporal          uint32 = 0x4
 	MemAccessMakePointerAvailable uint32 = 0x8
 	MemAccessMakePointerVisible   uint32 = 0x10
@@ -78,7 +81,7 @@ func (kb *KernelBuilder) LoadVec4F32MakeVis(bufV4, idx, scopeID uint32) uint32 {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrVec4F32, p, bufV4, kb.C0, idx)
 	v := kb.M.NewID()
-	kb.M.Op(OpLoad, kb.TVec4F32, v, p, MemAccessAligned|MemAccessMakePointerVisible|MemAccessNonPrivatePointer, 16, scopeID)
+	kb.M.Op(OpLoad, kb.TVec4F32, v, p, MemAccessVolatile|MemAccessAligned|MemAccessMakePointerVisible|MemAccessNonPrivatePointer, 16, scopeID)
 	return v
 }
 
@@ -191,6 +194,16 @@ func (kb *KernelBuilder) LoadU64MakeVis(bufU64, idx, scopeID uint32) uint32 {
 	kb.M.Op(OpAccessChain, kb.PtrU64, p, bufU64, kb.C0, idx)
 	v := kb.M.NewID()
 	kb.M.Op(OpLoad, kb.TU64, v, p, MemAccessAligned|MemAccessMakePointerVisible|MemAccessNonPrivatePointer, 8, scopeID)
+	return v
+}
+
+// LoadU32MakeVis loads a uint32 with Volatile | Aligned(4) | MakePointerVisible(scope) | NonPrivatePointer
+// for read-only GPU spin-polling on CPU-written HOST_CACHED flags without LICM hoisting or RMW clobbering.
+func (kb *KernelBuilder) LoadU32MakeVis(bufU32, idx, scopeID uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrU32, p, bufU32, kb.C0, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, v, p, MemAccessVolatile|MemAccessAligned|MemAccessNontemporal|MemAccessMakePointerVisible|MemAccessNonPrivatePointer, 4, scopeID)
 	return v
 }
 

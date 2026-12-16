@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"math"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -576,16 +577,47 @@ func (e *Engine) forwardBatchCore(
 				wSem = e.semGPU
 			}
 			var curSig uint64
+			var deferredPostWaitMode int = -1
 			if useSingleCB {
-				for l := 0; l < cfg.BlockCount; l++ {
-					_ = e.vkCtx.ResetEvent(ms.layerEv[l])
+				syncMode := e.currentSyncMode()
+				var curWinSeq uint32
+				if syncMode == syncModeEvent || syncMode == syncModeFast {
+					for l := 0; l < cfg.BlockCount; l++ {
+						_ = e.vkCtx.ResetEvent(ms.layerEv[l])
+					}
+					if syncMode == syncModeFast {
+						ms.winSeq++
+						curWinSeq = ms.winSeq
+						ms.hWinSeq[0] = curWinSeq
+					}
+				} else {
+					_ = e.vkCtx.ResetEvent(ms.layerEv[0]) // Only Layer 0 uses VkEvent (PLE + L0 miss barrier)!
+					ms.winSeq++
+					curWinSeq = ms.winSeq
+					ms.hWinSeq[0] = curWinSeq
 				}
 				e.semSeq++
 				curSig = e.semSeq
 				if err := e.vkCtx.SubmitTimeline(0, ms.preRecChain47[T-1][0][mode], wSem, wVal, vk.StageCompute, e.semGPU, curSig, vk.StageAllCommands); err != nil {
 					return nil, err
 				}
-				_, _ = e.waitDoorbellAndRunCPUMissesEx(0, T, prof, true)
+				// TDR / hang safety valve: if PLE read or anything panics/returns early, unblock all waiting GPU layers immediately!
+				chainCompleted := false
+				defer func() {
+					if !chainCompleted {
+						e.signalLayerDone(0)
+						if syncMode == syncModeEvent || syncMode == syncModeFast {
+							for dl := 1; dl < cfg.BlockCount; dl++ {
+								e.signalLayerDone(dl)
+							}
+						} else {
+							for dl := 0; dl < cfg.BlockCount; dl++ {
+								atomic.StoreUint32(&ms.hCPUDoneSeq[dl*32], 0xFFFFFFFF)
+							}
+						}
+					}
+				}()
+				_, _ = e.waitDoorbellAndRunCPUMissesFull(0, T, prof, true, syncMode != syncModeEvent)
 				// Join async io_uring PLE read & dequantize into e.hPLEEmb, then release GPU's Layer-0 VkEvent!
 				if pleDone != nil {
 					errPLE := <-pleDone
@@ -601,21 +633,63 @@ func (e *Engine) forwardBatchCore(
 				if prof != nil {
 					prof.GDNPartAMS += float64(time.Since(tChain).Microseconds()) / 1000.0
 				}
-				for l := 1; l < cfg.BlockCount; l++ {
-					var tL time.Time
-					if prof != nil {
-						tL = time.Now()
-					}
-					_ = e.waitDoorbellAndRunCPUMisses(l, T, prof)
-					if prof != nil {
-						dtMS := float64(time.Since(tL).Microseconds()) / 1000.0
-						if e.layers[l].isQSA {
-							prof.QSAPart1MS += dtMS
-						} else {
-							prof.GDNPartAMS += dtMS
+				switch syncMode {
+				case syncModeFast:
+					for l := 1; l < cfg.BlockCount; l++ {
+						var tL time.Time
+						if prof != nil {
+							tL = time.Now()
+						}
+						e.waitDoorbellAndRunCPUMissesFast(l, T, curWinSeq, prof)
+						if prof != nil {
+							dtMS := float64(time.Since(tL).Microseconds()) / 1000.0
+							if e.layers[l].isQSA {
+								prof.QSAPart1MS += dtMS
+							} else {
+								prof.GDNPartAMS += dtMS
+							}
 						}
 					}
+					deferredPostWaitMode = syncModeFast
+				case syncModeEvent:
+					for l := 1; l < cfg.BlockCount; l++ {
+						var tL time.Time
+						if prof != nil {
+							tL = time.Now()
+						}
+						_ = e.waitDoorbellAndRunCPUMisses(l, T, prof)
+						if prof != nil {
+							dtMS := float64(time.Since(tL).Microseconds()) / 1000.0
+							if e.layers[l].isQSA {
+								prof.QSAPart1MS += dtMS
+							} else {
+								prof.GDNPartAMS += dtMS
+							}
+						}
+					}
+				case syncModeIndirect:
+					for l := 1; l < cfg.BlockCount; l++ {
+						var tL time.Time
+						if prof != nil {
+							tL = time.Now()
+						}
+						e.waitDoorbellAndRunCPUMissesIndirect(l, T, curWinSeq, prof)
+						if prof != nil {
+							dtMS := float64(time.Since(tL).Microseconds()) / 1000.0
+							if e.layers[l].isQSA {
+								prof.QSAPart1MS += dtMS
+							} else {
+								prof.GDNPartAMS += dtMS
+							}
+						}
+					}
+					// All 48 layers' ChosenEID lines are already fenced: overlap RecordAccess with GPU LMHead!
+					e.recordDeferredAdaptAndMetrics(T, false)
+				default: // syncModeSparse
+					e.runSparseCPUMissLoop(T, curWinSeq, prof)
+					deferredPostWaitMode = syncModeSparse
 				}
+				chainCompleted = true
 			} else {
 				if err := e.vkCtx.SubmitTimeline(0, ms.preRecFullGDN[T-1][0][0], wSem, wVal, vk.StageCompute, nil, 0, 0); err != nil {
 					return nil, err
@@ -697,6 +771,10 @@ func (e *Engine) forwardBatchCore(
 			}
 			if err := e.vkCtx.WaitTimeline(e.semGPU, curSig, math.MaxUint64); err != nil {
 				return nil, err
+			}
+			if deferredPostWaitMode == syncModeSparse || deferredPostWaitMode == syncModeFast {
+				// WaitTimeline guarantees visibility of all 48 layers' posted ChosenEID / TotalHits / MissCount writes!
+				e.recordDeferredAdaptAndMetrics(T, true)
 			}
 			if prof != nil {
 				prof.LMHeadMS += float64(time.Since(tLM).Microseconds()) / 1000.0
