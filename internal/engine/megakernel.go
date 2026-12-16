@@ -50,18 +50,18 @@ type megaState struct {
 	//   - preRecFullGDN[T-1][wm][gIdx]: 36 GDN layers (T=1..5 at startup, T=6..16 lazily on first hit)
 	//   - preRecPLE[T-1][wm]: Layer 1 PLE (lazily recorded with QSA/LMHead)
 	//   - preRecFullQSA[T-1][wm][qIdx]: 12 shortCtx QSA layers (uses live scLiveBasePos + scSelIdent + scIdxKRaw[qIdx]!)
-	//   - preRecLMHead[T-1][wm][mode]: output_hc + CopyRHost + LMHead [+ ArgmaxS1/S2] (mode 0=greedy, 1=full logits)
+	//   - preRecLMHead[T-1][wm][mode]: output_hc + CopyRHost + LMHead [+ ArgmaxS1/S2 | GPUSampleVerify] (mode 0=greedy, 1=full logits, 2=gpu sample/verify)
 	preRecFullGDN    [MaxBatchT][2][36]*vk.CommandBuffer
 	preRecRecorded   [MaxBatchT]bool
 	preRecPLE        [MaxBatchT][2]*vk.CommandBuffer
 	preRecFullQSA    [MaxBatchT][2][12]*vk.CommandBuffer
-	preRecLMHead     [MaxBatchT][2][2]*vk.CommandBuffer
+	preRecLMHead     [MaxBatchT][2][3]*vk.CommandBuffer
 	preRecQSARec     [MaxBatchT]bool
 	preRecQSASysID     [MaxBatchT]uint64
-	preRecLMHeadRec    [MaxBatchT][2]bool
-	preRecChain47      [MaxBatchT][2][2]*vk.CommandBuffer
-	preRecChain47Rec   [MaxBatchT][2]bool
-	preRecChain47SysID [MaxBatchT][2]uint64
+	preRecLMHeadRec    [MaxBatchT][3]bool
+	preRecChain47      [MaxBatchT][2][3]*vk.CommandBuffer
+	preRecChain47Rec   [MaxBatchT][3]bool
+	preRecChain47SysID [MaxBatchT][3]uint64
 }
 
 func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) error {
@@ -404,7 +404,7 @@ func (e *Engine) sessSysBDASig(sess *SessionState) uint64 {
 // PLE + ALL 47 layers (Layers 1..47: 35 GDN + 12 QSA, using Vulkan 1.4 VkEvent hardware CP WAIT_REG_MEM) + LMHead [+ Argmax]!
 func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error {
 	ms := e.mega
-	if ms == nil || bt < 1 || bt > MaxBatchT || mode < 0 || mode > 1 {
+	if ms == nil || bt < 1 || bt > MaxBatchT || mode < 0 || mode > 2 {
 		return fmt.Errorf("invalid preRecChain47 T=%d mode=%d", bt, mode)
 	}
 	if !ms.preRecRecorded[bt-1] {
@@ -552,6 +552,8 @@ func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error
 			}
 			e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S2, unsafe.Pointer(&pcArg2), uint32(unsafe.Sizeof(pcArg2)), 1, 1, 1)
 		}
+	} else if mode == 2 && e.scLogitsDev != nil && e.pipeSamplePenalty != nil && e.pipeSampleTopKS1 != nil && e.pipeSampleVerifyS2 != nil {
+		e.cmdGPUSampleVerify(cb, bt)
 	} else {
 		e.cmdMatVecBatch(cb, e.outputWeight, e.scX.BDA, e.scLogits.BDA, bt, 1.0, 0)
 	}
@@ -568,7 +570,7 @@ func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error
 // auto-refreshing QSA CBs if SysRAM KV backing buffers reallocated after a long-context Reset.
 func (e *Engine) ensurePreRecFullChain(sess *SessionState, bt int, mode int) error {
 	ms := e.mega
-	if ms == nil || bt < 1 || bt > MaxBatchT || mode < 0 || mode > 1 {
+	if ms == nil || bt < 1 || bt > MaxBatchT || mode < 0 || mode > 2 {
 		return fmt.Errorf("invalid preRecFullChain T=%d mode=%d", bt, mode)
 	}
 	if !ms.preRecRecorded[bt-1] {
@@ -769,6 +771,8 @@ func (e *Engine) recordPreRecLMHead(bt int, mode int) error {
 				}
 				e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S2, unsafe.Pointer(&pcArg2), uint32(unsafe.Sizeof(pcArg2)), 1, 1, 1)
 			}
+		} else if mode == 2 && e.scLogitsDev != nil && e.pipeSamplePenalty != nil && e.pipeSampleTopKS1 != nil && e.pipeSampleVerifyS2 != nil {
+			e.cmdGPUSampleVerify(cb, bt)
 		} else {
 			e.cmdMatVecBatch(cb, e.outputWeight, e.scX.BDA, e.scLogits.BDA, bt, 1.0, 0)
 		}

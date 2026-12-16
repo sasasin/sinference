@@ -23,6 +23,7 @@ const (
 	OpUMod                  uint16 = 137
 	OpLogicalOr             uint16 = 166
 	OpLogicalAnd            uint16 = 167
+	OpLogicalNot            uint16 = 168
 	OpSelect                uint16 = 169
 	OpIEqual                uint16 = 170
 	OpINotEqual             uint16 = 171
@@ -31,8 +32,11 @@ const (
 	OpUGreaterThanEqual     uint16 = 174
 	OpSLessThan             uint16 = 177
 	OpFOrdEqual             uint16 = 180
+	OpFOrdNotEqual          uint16 = 182
 	OpFOrdLessThan          uint16 = 184
 	OpFOrdGreaterThan       uint16 = 186
+	OpFOrdLessThanEqual     uint16 = 188
+	OpFOrdGreaterThanEqual  uint16 = 190
 	OpShiftRightLogical     uint16 = 194
 	OpShiftRightArithmetic  uint16 = 195
 	OpShiftLeftLogical      uint16 = 196
@@ -50,6 +54,7 @@ const (
 	OpGroupNonUniformUMin       uint16 = 354
 	OpGroupNonUniformFMax       uint16 = 358
 
+	CapFloat64                   uint32 = 10
 	CapGroupNonUniform           uint32 = 61
 	CapGroupNonUniformArithmetic uint32 = 63
 	CapGroupNonUniformBallot     uint32 = 64
@@ -116,6 +121,13 @@ func (m *Module) ConstantU64(typeID uint32, val uint64) uint32 {
 	return id
 }
 
+func (m *Module) ConstantF64(typeID uint32, val float64) uint32 {
+	bits := math.Float64bits(val)
+	id := m.NewID()
+	emit(&m.typesConsts, OpConstant, typeID, id, uint32(bits), uint32(bits>>32))
+	return id
+}
+
 // KernelBuilder provides ergonomic SSA construction for Wave32 BDA compute shaders.
 type KernelBuilder struct {
 	M    *Module
@@ -124,7 +136,7 @@ type KernelBuilder struct {
 	TVoid, TBool             uint32
 	TU32, TS32, TU64         uint32
 	TU8, TS8, TU16           uint32
-	TF32, TVec2F32, TVec3U32, TVec4F32, TVec4U32 uint32
+	TF32, TF64, TVec2F32, TVec3U32, TVec4F32, TVec4U32 uint32
 
 	C0, C1, C2, C3, C4, C5, C6, C7, C8, C16, C32 uint32
 	CF0, CF1, CFHalf, CFQuarter                  uint32
@@ -139,6 +151,7 @@ type KernelBuilder struct {
 	PtrBufU8, PtrU8     uint32
 	PtrBufS8, PtrS8     uint32
 	PtrBufU64, PtrU64   uint32
+	PtrBufF64, PtrF64   uint32
 
 	// Push constants
 	VPC       uint32
@@ -561,12 +574,14 @@ func (kb *KernelBuilder) U64ToU32(a uint32) uint32 {
 	return r
 }
 
-func (kb *KernelBuilder) Shl(a, b uint32) uint32  { return kb.BinOp(OpShiftLeftLogical, kb.TU32, a, b) }
-func (kb *KernelBuilder) Shr(a, b uint32) uint32  { return kb.BinOp(OpShiftRightLogical, kb.TU32, a, b) }
-func (kb *KernelBuilder) ShrU64(a, b uint32) uint32 { return kb.BinOp(OpShiftRightLogical, kb.TU64, a, b) }
-func (kb *KernelBuilder) BitAnd(a, b uint32) uint32 { return kb.BinOp(OpBitwiseAnd, kb.TU32, a, b) }
-func (kb *KernelBuilder) BitOr(a, b uint32) uint32  { return kb.BinOp(OpBitwiseOr, kb.TU32, a, b) }
-func (kb *KernelBuilder) BitXor(a, b uint32) uint32 { return kb.BinOp(OpBitwiseXor, kb.TU32, a, b) }
+func (kb *KernelBuilder) Shl(a, b uint32) uint32     { return kb.BinOp(OpShiftLeftLogical, kb.TU32, a, b) }
+func (kb *KernelBuilder) Shr(a, b uint32) uint32     { return kb.BinOp(OpShiftRightLogical, kb.TU32, a, b) }
+func (kb *KernelBuilder) ShlU64(a, b uint32) uint32  { return kb.BinOp(OpShiftLeftLogical, kb.TU64, a, b) }
+func (kb *KernelBuilder) ShrU64(a, b uint32) uint32  { return kb.BinOp(OpShiftRightLogical, kb.TU64, a, b) }
+func (kb *KernelBuilder) BitXorU64(a, b uint32) uint32 { return kb.BinOp(OpBitwiseXor, kb.TU64, a, b) }
+func (kb *KernelBuilder) BitAnd(a, b uint32) uint32  { return kb.BinOp(OpBitwiseAnd, kb.TU32, a, b) }
+func (kb *KernelBuilder) BitOr(a, b uint32) uint32   { return kb.BinOp(OpBitwiseOr, kb.TU32, a, b) }
+func (kb *KernelBuilder) BitXor(a, b uint32) uint32  { return kb.BinOp(OpBitwiseXor, kb.TU32, a, b) }
 
 func (kb *KernelBuilder) F32ToU32Bits(a uint32) uint32 {
 	r := kb.M.NewID()
@@ -731,10 +746,142 @@ func (kb *KernelBuilder) IEq(a, b uint32) uint32    { return kb.BinOp(OpIEqual, 
 func (kb *KernelBuilder) INe(a, b uint32) uint32    { return kb.BinOp(OpINotEqual, kb.TBool, a, b) }
 func (kb *KernelBuilder) INeU64(a, b uint32) uint32 { return kb.BinOp(OpINotEqual, kb.TBool, a, b) }
 func (kb *KernelBuilder) FEq(a, b uint32) uint32    { return kb.BinOp(OpFOrdEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) FNe(a, b uint32) uint32    { return kb.BinOp(OpFOrdNotEqual, kb.TBool, a, b) }
 func (kb *KernelBuilder) FGt(a, b uint32) uint32    { return kb.BinOp(OpFOrdGreaterThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) FGe(a, b uint32) uint32    { return kb.BinOp(OpFOrdGreaterThanEqual, kb.TBool, a, b) }
 func (kb *KernelBuilder) FLt(a, b uint32) uint32    { return kb.BinOp(OpFOrdLessThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) FLe(a, b uint32) uint32    { return kb.BinOp(OpFOrdLessThanEqual, kb.TBool, a, b) }
 func (kb *KernelBuilder) LogOr(a, b uint32) uint32  { return kb.BinOp(OpLogicalOr, kb.TBool, a, b) }
 func (kb *KernelBuilder) LogAnd(a, b uint32) uint32 { return kb.BinOp(OpLogicalAnd, kb.TBool, a, b) }
+func (kb *KernelBuilder) LogNot(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpLogicalNot, kb.TBool, r, a)
+	return r
+}
+
+// EnableFloat64 enables OpCapability Float64 and registers F64 / BDA pointer types on this KernelBuilder.
+func (kb *KernelBuilder) EnableFloat64() {
+	if kb.TF64 != 0 {
+		return
+	}
+	kb.M.Capability(CapFloat64)
+	kb.TF64 = kb.M.TypeFloat(64)
+	arr := kb.M.TypeRuntimeArray(kb.TF64, 8)
+	st := kb.M.TypeStruct(arr)
+	kb.M.Decorate(st, DecBlock)
+	kb.M.MemberDecorate(st, 0, DecOffset, 0)
+	kb.PtrBufF64 = kb.M.TypePointer(StoragePhysicalStorageBuffer, st)
+	kb.PtrF64 = kb.M.TypePointer(StoragePhysicalStorageBuffer, kb.TF64)
+}
+
+func (kb *KernelBuilder) LoadF64(bufF64, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrF64, p, bufF64, kb.C0, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TF64, v, p, MemAccessAligned, 8)
+	return v
+}
+
+func (kb *KernelBuilder) StoreF64(bufF64, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrF64, p, bufF64, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned, 8)
+}
+
+func (kb *KernelBuilder) DeclareWorkgroupF64(n uint32) (uint32, uint32) {
+	cLen := kb.M.ConstantU32(kb.TU32, n)
+	tArr := kb.M.TypeArray(kb.TF64, cLen)
+	tPtrArr := kb.M.TypePointer(StorageWorkgroup, tArr)
+	tPtrElem := kb.M.TypePointer(StorageWorkgroup, kb.TF64)
+	v := kb.M.GlobalVar(tPtrArr, StorageWorkgroup)
+	kb.IfaceVars = append(kb.IfaceVars, v)
+	return v, tPtrElem
+}
+
+func (kb *KernelBuilder) StoreSharedF64(smemVar, ptrElemT, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	kb.M.Op(OpStore, p, val)
+}
+
+func (kb *KernelBuilder) LoadSharedF64(smemVar, ptrElemT, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TF64, v, p)
+	return v
+}
+
+func (kb *KernelBuilder) F32ToF64(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpFConvert, kb.TF64, r, a)
+	return r
+}
+
+func (kb *KernelBuilder) F64ToF32(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpFConvert, kb.TF32, r, a)
+	return r
+}
+
+func (kb *KernelBuilder) U64ToF64(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpConvertUToF, kb.TF64, r, a)
+	return r
+}
+
+func (kb *KernelBuilder) U32ToF64(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpConvertUToF, kb.TF64, r, a)
+	return r
+}
+
+func (kb *KernelBuilder) S32ToF64(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpConvertSToF, kb.TF64, r, a)
+	return r
+}
+
+func (kb *KernelBuilder) F64ToS32(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpConvertFToS, kb.TS32, r, a)
+	return r
+}
+
+func (kb *KernelBuilder) U64BitsToF64(a uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpBitcast, kb.TF64, r, a)
+	return r
+}
+
+func (kb *KernelBuilder) FAdd64(a, b uint32) uint32 { return kb.BinOp(OpFAdd, kb.TF64, a, b) }
+func (kb *KernelBuilder) FSub64(a, b uint32) uint32 { return kb.BinOp(OpFSub, kb.TF64, a, b) }
+func (kb *KernelBuilder) FMul64(a, b uint32) uint32 { return kb.BinOp(OpFMul, kb.TF64, a, b) }
+func (kb *KernelBuilder) FDiv64(a, b uint32) uint32 { return kb.BinOp(OpFDiv, kb.TF64, a, b) }
+func (kb *KernelBuilder) FGt64(a, b uint32) uint32  { return kb.BinOp(OpFOrdGreaterThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) FGe64(a, b uint32) uint32  { return kb.BinOp(OpFOrdGreaterThanEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) FLt64(a, b uint32) uint32  { return kb.BinOp(OpFOrdLessThan, kb.TBool, a, b) }
+func (kb *KernelBuilder) FLe64(a, b uint32) uint32  { return kb.BinOp(OpFOrdLessThanEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) FEq64(a, b uint32) uint32  { return kb.BinOp(OpFOrdEqual, kb.TBool, a, b) }
+func (kb *KernelBuilder) FNe64(a, b uint32) uint32  { return kb.BinOp(OpFOrdNotEqual, kb.TBool, a, b) }
+
+// DeclareLocal declares a StorageFunction local variable (MUST be called at the start of the entry block right after BeginMain).
+func (kb *KernelBuilder) DeclareLocal(elemType uint32) uint32 {
+	ptrT := kb.M.TypePointer(StorageFunction, elemType)
+	id := kb.M.NewID()
+	kb.M.Op(OpVariable, ptrT, id, StorageFunction)
+	return id
+}
+
+func (kb *KernelBuilder) LoadLocal(elemType, varID uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpLoad, elemType, r, varID)
+	return r
+}
+
+func (kb *KernelBuilder) StoreLocal(varID, val uint32) {
+	kb.M.Op(OpStore, varID, val)
+}
 
 // If emits structured if (cond) { body() } endif.
 func (kb *KernelBuilder) If(cond uint32, body func()) {

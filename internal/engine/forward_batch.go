@@ -358,7 +358,7 @@ func (e *Engine) preRecordGDNBuffers(st *SessionState) error {
 // If commit == false (speculative verify window), states are held tentatively until CommitBatch(st, acceptedK) is called.
 // Returns flat logits [T * VocabSize] if computeLogits == true, and populates st.LastR[:T*HCD] with layer-47 final R!
 func (e *Engine) ForwardBatch(st *SessionState, tokens []int32, computeLogits bool, espOn bool, commit bool) ([]float32, error) {
-	return e.forwardBatchCore(st, tokens, computeLogits, espOn, commit, false, false, nil)
+	return e.forwardBatchCore(st, tokens, computeLogits, espOn, commit, false, false, false, nil)
 }
 
 func (e *Engine) forwardBatchCore(
@@ -368,6 +368,7 @@ func (e *Engine) forwardBatchCore(
 	espOn bool,
 	commit bool,
 	greedyArgmax bool,
+	gpuSample bool,
 	borrowLogits bool,
 	outTopIDs []int32,
 ) ([]float32, error) {
@@ -512,6 +513,8 @@ func (e *Engine) forwardBatchCore(
 		mode := 1
 		if greedyArgmax && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil {
 			mode = 0
+		} else if gpuSample && e.scLogitsDev != nil && e.pipeSamplePenalty != nil && e.pipeSampleTopKS1 != nil && e.pipeSampleVerifyS2 != nil {
+			mode = 2
 		}
 		var tChain time.Time
 		if prof != nil {
@@ -759,6 +762,12 @@ func (e *Engine) forwardBatchCore(
 				for t := 0; t < T; t++ {
 					outTopIDs[t] = int32(e.hTop1Out[t*4])
 				}
+				if prof != nil {
+					prof.LogitsCopyMS += float64(time.Since(tCopy).Microseconds()) / 1000.0
+				}
+				return nil, nil
+			}
+			if mode == 2 {
 				if prof != nil {
 					prof.LogitsCopyMS += float64(time.Since(tCopy).Microseconds()) / 1000.0
 				}
@@ -1962,12 +1971,20 @@ func (e *Engine) forwardBatchCore(
 	if e.mtp != nil {
 		e.cmdCopyF32(e.cbA, e.scR.BDA, e.scRHost.BDA, T*cfg.HCD)
 	}
+	useGPUSample := gpuSample && !greedyArgmax && e.scLogitsDev != nil && e.pipeSamplePenalty != nil && e.pipeSampleTopKS1 != nil && e.pipeSampleVerifyS2 != nil
 	logitsBDA := e.scLogits.BDA
 	if greedyArgmax && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil {
 		// Pure-VRAM LMHead + 2-Stage 64-WG GPU Argmax: ZERO PCIe logit write & ZERO CPU scan!
 		logitsBDA = e.scLogitsDev.BDA
+	} else if useGPUSample {
+		// Pure-VRAM LMHead + GPU Penalty/TopK/Verify: ZERO PCIe logit write & ZERO CPU scan!
+		logitsBDA = e.scLogitsDev.BDA
 	}
-	e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.BDA, logitsBDA, T, 1.0, 0)
+	if useGPUSample {
+		e.cmdGPUSampleVerify(e.cbA, T)
+	} else {
+		e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.BDA, logitsBDA, T, 1.0, 0)
+	}
 	if greedyArgmax && logitsBDA == e.scLogitsDev.BDA {
 		e.vkCtx.CmdBarrierCompute(e.cbA)
 		vBytes := uint64(cfg.VocabSize) * 4
@@ -2014,6 +2031,12 @@ func (e *Engine) forwardBatchCore(
 		for t := 0; t < T; t++ {
 			outTopIDs[t] = int32(e.hTop1Out[t*4])
 		}
+		if prof != nil {
+			prof.LogitsCopyMS += float64(time.Since(tCopy).Microseconds()) / 1000.0
+		}
+		return nil, nil
+	}
+	if useGPUSample {
 		if prof != nil {
 			prof.LogitsCopyMS += float64(time.Since(tCopy).Microseconds()) / 1000.0
 		}
