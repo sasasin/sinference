@@ -303,6 +303,9 @@ type Engine struct {
 	pipeArgmaxTop1       *vk.ComputePipeline
 	pipeArgmaxTop1S1     *vk.ComputePipeline
 	pipeArgmaxTop1S2     *vk.ComputePipeline
+	pipeSamplePenalty    *vk.ComputePipeline
+	pipeSampleTopKS1     *vk.ComputePipeline
+	pipeSampleVerifyS2   *vk.ComputePipeline
 	pipeQ8Coop           *vk.ComputePipeline
 	pipeQ8CoopV4         *vk.ComputePipeline
 	pipeQ6Coop           *vk.ComputePipeline
@@ -375,6 +378,7 @@ type Engine struct {
 	pf                 *prefillState
 	mega               *megaState
 	disableSpeculative bool
+	disableGPUSampling bool
 	disableMegakernel  bool
 	mtpSpecOverride    int
 	mtpCumOverride     float32
@@ -484,8 +488,12 @@ type Engine struct {
 	scPLEVal      *vk.Buffer
 	scLogits      *vk.Buffer
 	scLogitsDev   *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT, VocabSize] F32 for zero-PCIe greedy GPU argmax!
-	scArgmaxPart  *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
-	scTop1Out     *vk.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
+	scArgmaxPart     *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
+	scTop1Out        *vk.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
+	scTopKPart       *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 4096 * 8] B Stage-1 Top-K partials
+	scSampleParam    *vk.Buffer // HOST_COHERENT 256 B GPUSampleParam for zero-rerecord CBs
+	scPenaltyEntries *vk.Buffer // HOST_COHERENT [GPUSampleMaxPenalties * 8] B (tokID, baseCnt) pairs
+	scSampleOut      *vk.Buffer // HOST_CACHED 128 B GPUSampleOut
 	scESPFlag     *vk.Buffer
 	scWidths      *vk.Buffer
 	scPos3D       *vk.Buffer
@@ -520,8 +528,11 @@ type Engine struct {
 	hPLEEmb      []float32
 	hPLEKey      []float32
 	hPLEVal      []float32
-	hLogits      []float32
-	hTop1Out     []uint32
+	hLogits         []float32
+	hTop1Out        []uint32
+	hSampleParam    *spirv.GPUSampleParam
+	hPenaltyEntries []uint32
+	hSampleOut      *spirv.GPUSampleOut
 
 	// Active single session (with prefix cache support)
 	activeSession     *SessionState
@@ -944,6 +955,9 @@ func (e *Engine) Close() {
 		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1)
 		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1S1)
 		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1S2)
+		e.vkCtx.DestroyComputePipeline(e.pipeSamplePenalty)
+		e.vkCtx.DestroyComputePipeline(e.pipeSampleTopKS1)
+		e.vkCtx.DestroyComputePipeline(e.pipeSampleVerifyS2)
 		e.vkCtx.DestroyComputePipeline(e.pipeQ8Coop)
 		e.vkCtx.DestroyComputePipeline(e.pipeQ8CoopV4)
 		e.vkCtx.DestroyComputePipeline(e.pipeQ6Coop)
@@ -1128,6 +1142,19 @@ func (e *Engine) compilePipelines() error {
 		return fmt.Errorf("ArgmaxTop1ProbS2: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeArgmaxTop1S2, "ArgmaxTop1ProbS2")
+	sampPcSz := uint32(unsafe.Sizeof(spirv.GPUSamplePushConst{}))
+	if e.pipeSamplePenalty, errPipe = e.vkCtx.CreateComputePipeline(spirv.SamplePenaltyShader(), sampPcSz, 32); errPipe != nil {
+		return fmt.Errorf("SamplePenalty: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeSamplePenalty, "SamplePenalty")
+	if e.pipeSampleTopKS1, errPipe = e.vkCtx.CreateComputePipeline(spirv.SampleTopKStage1Shader(), sampPcSz, 32); errPipe != nil {
+		return fmt.Errorf("SampleTopKS1: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeSampleTopKS1, "SampleTopKS1")
+	if e.pipeSampleVerifyS2, errPipe = e.vkCtx.CreateComputePipeline(spirv.SampleVerifyStage2Shader(true), sampPcSz, 32); errPipe != nil {
+		return fmt.Errorf("SampleVerifyS2: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeSampleVerifyS2, "SampleVerifyS2")
 	if e.pipeQ8Coop, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_CoopFP16V3Shader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
 		return fmt.Errorf("MatVecQ8_0_SoA_CoopFP16V3: %w", errPipe)
 	}
@@ -1453,6 +1480,43 @@ func (e *Engine) allocScratch() error {
 	e.scratchAll = append(e.scratchAll, topBuf)
 	e.scTop1Out = topBuf
 	e.hTop1Out = unsafe.Slice((*uint32)(topPtr), T*4)
+	if e.scTopKPart, err = allocDevOnly(uint64(T * spirv.GPUSamplePartStride * 8)); err != nil {
+		return err
+	}
+	allocHostCoherent := func(size uint64) (*vk.Buffer, unsafe.Pointer, error) {
+		b, bErr := e.vkCtx.CreateBuffer(size, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if bErr != nil {
+			b, bErr = e.vkCtx.CreateBuffer(size, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+			if bErr != nil {
+				return nil, nil, bErr
+			}
+		}
+		p, mErr := e.vkCtx.MapBuffer(b)
+		if mErr != nil {
+			e.vkCtx.DestroyBuffer(b)
+			return nil, nil, mErr
+		}
+		e.scratchAll = append(e.scratchAll, b)
+		return b, p, nil
+	}
+	if b, p, err := allocHostCoherent(256); err != nil {
+		return err
+	} else {
+		e.scSampleParam = b
+		e.hSampleParam = (*spirv.GPUSampleParam)(p)
+	}
+	if b, p, err := allocHostCoherent(uint64(spirv.GPUSampleMaxPenalties * 8)); err != nil {
+		return err
+	} else {
+		e.scPenaltyEntries = b
+		e.hPenaltyEntries = unsafe.Slice((*uint32)(p), spirv.GPUSampleMaxPenalties*2)
+	}
+	if b, p, err := allocHostCoherent(128); err != nil {
+		return err
+	} else {
+		e.scSampleOut = b
+		e.hSampleOut = (*spirv.GPUSampleOut)(p)
+	}
 	if e.scESPFlag, e.hESPFlag, err = allocHostReadU32(4); err != nil {
 		return err
 	}
@@ -2930,8 +2994,28 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	emitter := newTokenStreamEmitter(req.StopStrings, req.OnToken)
 	hasPenalties := req.Sampling.HasPenalties()
 	var genCounts map[int32]int
+	var penIdx map[int32]int
+	penCount := 0
 	if hasPenalties {
 		genCounts = make(map[int32]int, 64)
+		penIdx = make(map[int32]int, 64)
+	}
+	addGenCount := func(tok int32) {
+		if !hasPenalties {
+			return
+		}
+		genCounts[tok]++
+		if e.hPenaltyEntries == nil {
+			return
+		}
+		if idx, ok := penIdx[tok]; ok {
+			e.hPenaltyEntries[idx*2+1] = uint32(genCounts[tok])
+		} else if penCount < spirv.GPUSampleMaxPenalties {
+			penIdx[tok] = penCount
+			e.hPenaltyEntries[penCount*2] = uint32(tok)
+			e.hPenaltyEntries[penCount*2+1] = uint32(genCounts[tok])
+			penCount++
+		}
 	}
 
 	// Sample first token from prefill logits
@@ -2940,9 +3024,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		finishReason = "stop"
 	} else {
 		gen = append(gen, firstTok)
-		if hasPenalties {
-			genCounts[firstTok]++
-		}
+		addGenCount(firstTok)
 		inThinking = UpdateThinkingState(inThinking, firstTok)
 		stoppedEarly := false
 		if !emitter.Push(firstTok, e.Tokenizer.DecodeTokenBytes(firstTok)) {
@@ -3106,7 +3188,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 
 				var vr speculative.VerifyResult
 				if isPureGreedy {
-					if _, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, true, false, topIDsBuf[:len(win)]); err != nil {
+					if _, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, true, false, false, topIDsBuf[:len(win)]); err != nil {
 						return nil, fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
 					}
 					tVer := time.Now()
@@ -3114,8 +3196,18 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					if e.ProfileDecode != nil {
 						e.ProfileDecode.VerifyMS += float64(time.Since(tVer).Microseconds()) / 1000.0
 					}
+				} else if e.canUseGPUSampling(req.Sampling, penCount) {
+					e.prepareGPUSampleParam(req.Sampling, len(win), drafts, basePos+1, inThinking, hasThinkTempSplit, true, penCount, penIdx)
+					if _, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, false, true, false, nil); err != nil {
+						return nil, fmt.Errorf("spec verify batch gpu-sample (T=%d): %w", len(win), err)
+					}
+					tVer := time.Now()
+					vr = e.readGPUSampleResult()
+					if e.ProfileDecode != nil {
+						e.ProfileDecode.VerifyMS += float64(time.Since(tVer).Microseconds()) / 1000.0
+					}
 				} else {
-					winLogits, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, false, true, nil)
+					winLogits, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, false, false, true, nil)
 					if err != nil {
 						return nil, fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
 					}
@@ -3171,9 +3263,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 						break
 					}
 					gen = append(gen, tok)
-					if hasPenalties {
-						genCounts[tok]++
-					}
+					addGenCount(tok)
 					inThinking = UpdateThinkingState(inThinking, tok)
 					if !emitter.Push(tok, e.Tokenizer.DecodeTokenBytes(tok)) {
 						finishReason = "stop"
@@ -3205,12 +3295,18 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				suffix.Append([]int32{baseTok})
 				var nextID int32
 				if isPureGreedy {
-					if _, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, true, false, topIDsBuf[:1]); err != nil {
+					if _, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, true, false, false, topIDsBuf[:1]); err != nil {
 						return nil, fmt.Errorf("decode step: %w", err)
 					}
 					nextID = topIDsBuf[0]
+				} else if e.canUseGPUSampling(req.Sampling, penCount) {
+					e.prepareGPUSampleParam(req.Sampling, 1, nil, uint64(st.Pos)+1, inThinking, hasThinkTempSplit, false, penCount, penIdx)
+					if _, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, false, true, false, nil); err != nil {
+						return nil, fmt.Errorf("decode step gpu-sample: %w", err)
+					}
+					nextID = int32(e.hSampleOut.NextBaseTok)
 				} else {
-					stepLogits, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, false, true, nil)
+					stepLogits, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, false, false, true, nil)
 					if err != nil {
 						return nil, fmt.Errorf("decode step: %w", err)
 					}
@@ -3229,9 +3325,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					break
 				}
 				gen = append(gen, nextID)
-				if hasPenalties {
-					genCounts[nextID]++
-				}
+				addGenCount(nextID)
 				inThinking = UpdateThinkingState(inThinking, nextID)
 				if !emitter.Push(nextID, e.Tokenizer.DecodeTokenBytes(nextID)) {
 					finishReason = "stop"
