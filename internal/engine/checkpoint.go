@@ -358,6 +358,9 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 		}
 		st.idxPooledS8[l] = st.idxPooledS8[l][:0]
 		st.idxPooledSc[l] = st.idxPooledSc[l][:0]
+		if l < len(st.idxPoolS8Synced) {
+			st.idxPoolS8Synced[l] = 0
+		}
 		if e.optInFast && nP > 0 {
 			st.syncIdxPooledS8(l, kd)
 		}

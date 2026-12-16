@@ -3139,9 +3139,9 @@ func QSATopKSelectV2Shader() []uint32 {
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
-		PCTypeU64, PCTypeU64,
+		PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 92, 96}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
 	smemHist, ptrHist := kb.DeclareWorkgroupU32(2048)    // 8 KB LDS
@@ -3161,18 +3161,35 @@ func QSATopKSelectV2Shader() []uint32 {
 	kb.M.Op(OpVariable, tPtrU32, vEqMask, StorageFunction)
 	vEqRank := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrU32, vEqRank, StorageFunction)
+	vBasePos := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrU32, vBasePos, StorageFunction)
+	vNBlocks := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrU32, vNBlocks, StorageFunction)
 
 	t := kb.WGIdX()
 	lid := kb.LocalIdx()
-	basePos := kb.LoadPC(6, kb.TU32)
+	pcBasePos := kb.LoadPC(6, kb.TU32)
 	T := kb.LoadPC(7, kb.TU32)
-	nBlocks := kb.LoadPC(8, kb.TU32)
+	pcNBlocks := kb.LoadPC(8, kb.TU32)
 	resCells := kb.LoadPC(9, kb.TU32)
 	selStride := kb.LoadPC(10, kb.TU32)
 	topKB := kb.LoadPC(11, kb.TU32) // 512
 	usedBitsAddr := kb.LoadPC(12, kb.TU64)
 	chosenBlocksAddr := kb.LoadPC(13, kb.TU64)
+	liveBasePosAddr := kb.LoadPC(16, kb.TU64)
 	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
+	kb.M.Op(OpStore, vBasePos, pcBasePos)
+	kb.M.Op(OpStore, vNBlocks, pcNBlocks)
+	kb.If(kb.INeU64(liveBasePosAddr, cU64Zero), func() {
+		lbBuf := kb.U64ToBuf(kb.PtrBufU32, liveBasePosAddr)
+		lb := kb.LoadU32(lbBuf, kb.C0)
+		kb.M.Op(OpStore, vBasePos, lb)
+		kb.M.Op(OpStore, vNBlocks, kb.Shr(kb.IAdd(lb, T), kb.C2))
+	})
+	basePos := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, basePos, vBasePos)
+	nBlocks := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, nBlocks, vNBlocks)
 	hasUsedBits := kb.INeU64(usedBitsAddr, cU64Zero)
 	hasChosenBlocks := kb.INeU64(chosenBlocksAddr, cU64Zero)
 	usedBitsBuf := kb.U64ToBuf(kb.PtrBufU32, usedBitsAddr)

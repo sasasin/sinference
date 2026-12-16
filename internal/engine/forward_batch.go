@@ -42,6 +42,9 @@ type DecodeProfile struct {
 	MTPGPUExecSteps int
 	MTPPopKVMS   float64
 	DraftHostMS  float64
+	KVPageHits   int64
+	KVPageMisses int64
+	KVPrepMS     float64
 }
 
 func (e *Engine) initShard2ExpertRaw() {
@@ -510,10 +513,12 @@ func (e *Engine) forwardBatchCore(
 		}
 	}
 
-	// Phase 20 Fast Path: Unified Zero-Sync Pre-Recorded 48-Layer + PLE + LMHead Timeline Chain!
+	// Phase 20 / Issue #18 Fast Path: Unified Zero-Sync Pre-Recorded 48-Layer + PLE + LMHead Timeline Chain!
 	// Zero dynamic CB recordings, zero QSA WaitTimeline stalls, zero VecAddScaled dispatches, zero GPU spin-waits!
+	// Handles BOTH shortCtx (<= 2,051) via preRecChain47 AND longCtx (> 2,051..1M) via GPU-indexed preRecChain47Long!
 	shortCtxAll := (basePos + T) <= (cfg.IdxTopK + cfg.CompressRatio - 1)
-	if useMega && usePreRec && shortCtxAll && batchPos3DAddr == 0 && e.kvQuant == KVQuantINT8 && computeLogits {
+	longCtxGPU1CB := !shortCtxAll && e.gpuDecodeIdxEnabled() && len(e.ramSegs) > 0 && T <= 8
+	if useMega && usePreRec && (shortCtxAll || longCtxGPU1CB) && batchPos3DAddr == 0 && e.kvQuant == KVQuantINT8 && computeLogits {
 		mode := 1
 		if greedyArgmax && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil {
 			mode = 0
@@ -524,7 +529,7 @@ func (e *Engine) forwardBatchCore(
 		if prof != nil {
 			tChain = time.Now()
 		}
-		// 1. Ensure all 12 QSA layers have SysRAM backing & pages [0..pEnd] resident in VRAM BEFORE ensurePreRecFullChain!
+		// 1. Ensure all 12 QSA layers have SysRAM backing & write pages [pStart..pEnd] resident in VRAM!
 		for l := 0; l < cfg.BlockCount; l++ {
 			if !e.layers[l].isQSA {
 				continue
@@ -534,20 +539,22 @@ func (e *Engine) forwardBatchCore(
 				return nil, errKVW
 			}
 			ks := st.kvLayers[l]
-			var shortMiss []int32
-			for p := 0; p < pStart; p++ {
-				if ks.pageToSlot[p] < 0 {
-					shortMiss = append(shortMiss, int32(p))
+			if shortCtxAll {
+				var shortMiss []int32
+				for p := 0; p < pStart; p++ {
+					if ks.pageToSlot[p] < 0 {
+						shortMiss = append(shortMiss, int32(p))
+					}
 				}
-			}
-			if len(shortMiss) > 0 {
-				var mSlots []uint32
-				for _, lp := range shortMiss {
-					vs, _ := ks.PinOrAlloc(lp)
-					mSlots = append(mSlots, uint32(vs))
-				}
-				if err := e.stageMissPagesToVRAM(st, l, shortMiss, mSlots, false); err != nil {
-					return nil, err
+				if len(shortMiss) > 0 {
+					var mSlots []uint32
+					for _, lp := range shortMiss {
+						vs, _ := ks.PinOrAlloc(lp)
+						mSlots = append(mSlots, uint32(vs))
+					}
+					if err := e.stageMissPagesToVRAM(st, l, shortMiss, mSlots, false); err != nil {
+						return nil, err
+					}
 				}
 			}
 			if pEnd+1 > ks.touchedPages {
@@ -556,7 +563,13 @@ func (e *Engine) forwardBatchCore(
 		}
 		useSingleCB := len(e.ramSegs) > 0 && T <= 8
 		var errChain error
-		if useSingleCB {
+		if !shortCtxAll {
+			if errPrep := e.prepareGPUDecodeIdxStep(st, basePos, T); errPrep != nil {
+				errChain = errPrep
+			} else {
+				errChain = e.ensurePreRecChain47Long(st, T, mode)
+			}
+		} else if useSingleCB {
 			errChain = e.ensurePreRecChain47(st, T, mode)
 		} else {
 			errChain = e.ensurePreRecFullChain(st, T, mode)
@@ -564,8 +577,10 @@ func (e *Engine) forwardBatchCore(
 		if errChain == nil {
 			// 2. Write live ReBAR scalars ONCE for all 12 QSA layers!
 			e.hLiveBasePos[0] = uint32(basePos)
-			for t := 0; t < T; t++ {
-				e.hWidths[t] = uint32(basePos + t + 1)
+			if shortCtxAll {
+				for t := 0; t < T; t++ {
+					e.hWidths[t] = uint32(basePos + t + 1)
+				}
 			}
 			ms := e.mega
 
@@ -598,7 +613,11 @@ func (e *Engine) forwardBatchCore(
 				}
 				e.semSeq++
 				curSig = e.semSeq
-				if err := e.vkCtx.SubmitTimeline(0, ms.preRecChain47[T-1][0][mode], wSem, wVal, vk.StageCompute, e.semGPU, curSig, vk.StageAllCommands); err != nil {
+				chainCB := ms.preRecChain47[T-1][0][mode]
+				if !shortCtxAll {
+					chainCB = ms.preRecChain47Long[T-1][mode]
+				}
+				if err := e.vkCtx.SubmitTimeline(0, chainCB, wSem, wVal, vk.StageCompute, e.semGPU, curSig, vk.StageAllCommands); err != nil {
 					return nil, err
 				}
 				// TDR / hang safety valve: if PLE read or anything panics/returns early, unblock all waiting GPU layers immediately!
@@ -825,6 +844,14 @@ func (e *Engine) forwardBatchCore(
 				if commit {
 					st.idxKRaw[l].PrunePooled(basePos+T, cfg.CompressRatio, false)
 				}
+				if !shortCtxAll {
+					// QSADecodePoolTailS8 already wrote the newly completed S8 blocks directly into st.idxPoolS8Buf[l]!
+					st.idxPoolS8Synced[l] = len(st.idxPooled[l]) / cfg.IdxKeyDim
+				}
+			}
+			if !shortCtxAll {
+				// Launch async Queue-2 VRAM promotion of any >32K KV miss pages overlapped with MTP & host work!
+				e.scheduleAsyncKVPromote(st, basePos, T, prof)
 			}
 
 			if commit {
@@ -866,6 +893,7 @@ func (e *Engine) forwardBatchCore(
 		}
 	}
 
+	layerGPUIdxPrepared := false
 	for l := 0; l < cfg.BlockCount; l++ {
 		gl := &e.layers[l]
 
@@ -1112,6 +1140,14 @@ func (e *Engine) forwardBatchCore(
 			}
 			nWriteP := pEnd - pStart + 1
 			shortCtx := (basePos + T) <= (cfg.IdxTopK + cfg.CompressRatio - 1)
+			useLayerGPUIdx := !shortCtx && e.gpuDecodeIdxEnabled() && batchPos3DAddr == 0
+			if useLayerGPUIdx && !layerGPUIdxPrepared {
+				if errPrep := e.prepareGPUDecodeIdxStep(st, basePos, T); errPrep != nil {
+					useLayerGPUIdx = false
+				} else {
+					layerGPUIdxPrepared = true
+				}
+			}
 			if shortCtx {
 				// Ensure all prefix pages [0..pEnd] are resident (100% hit in normal flow = 0.00 ms!)
 				var shortMiss []int32
@@ -1162,7 +1198,11 @@ func (e *Engine) forwardBatchCore(
 			e.cmdMatVecBatch(qsaCB, gl.attnK, e.scX.BDA, e.scKCur.BDA, T, 1.0, 0)
 			e.cmdMatVecBatch(qsaCB, gl.attnV, e.scX.BDA, e.scVCur.BDA, T, 1.0, 0)
 			if !shortCtx {
-				e.cmdMatVecBatch(qsaCB, gl.idxQProj, e.scX.BDA, e.scIdxQ.BDA, T, 1.0, 0)
+				if useLayerGPUIdx {
+					e.cmdMatVecBatch(qsaCB, gl.idxQProj, e.scX.BDA, e.scDecIdxQDev.BDA, T, 1.0, 0)
+				} else {
+					e.cmdMatVecBatch(qsaCB, gl.idxQProj, e.scX.BDA, e.scIdxQ.BDA, T, 1.0, 0)
+				}
 			}
 			e.cmdMatVecBatch(qsaCB, gl.idxKProj, e.scX.BDA, e.scIdxKRaw.BDA, T, 1.0, 0)
 			e.vkCtx.CmdBarrierCompute(qsaCB)
@@ -1192,7 +1232,15 @@ func (e *Engine) forwardBatchCore(
 				ks.touchedPages = pStart + nWriteP
 			}
 
-			if shortCtx {
+			if shortCtx || useLayerGPUIdx {
+				selBDA := e.scSelIdent.BDA
+				if useLayerGPUIdx {
+					if e.GPUProf != nil {
+						e.GPUProf.SetScope("Decode/QSA_GPUIdx", l)
+					}
+					e.cmdGPUDecodeIdx(qsaCB, st, l, T, e.scIdxKRaw.BDA, 0, basePos, batchPos3DAddr)
+					selBDA = e.scSel.BDA
+				}
 				if e.GPUProf != nil {
 					e.GPUProf.SetScope("Decode/QSA_Attn", l)
 				}
@@ -1202,7 +1250,7 @@ func (e *Engine) forwardBatchCore(
 					QFullAddr: e.scQFull.BDA,
 					KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
 					KScaleAddr: st.qsaKScale[l].BDA, VScaleAddr: st.qsaVScale[l].BDA,
-					SelAddr: e.scSelIdent.BDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
+					SelAddr: selBDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
 					SelStride:      QSASelStride,
 					PageToSlotAddr: ks.pageToSlotBuf.BDA,
 					KVFlags:        e.kvFlags,
@@ -1244,7 +1292,7 @@ func (e *Engine) forwardBatchCore(
 				return nil, err
 			}
 			var qsaSigVal uint64
-			qsaDoorbellDone := shortCtx && useMega
+			qsaDoorbellDone := (shortCtx || useLayerGPUIdx) && useMega
 			if qsaDoorbellDone {
 				e.semSeq++
 				qsaSigVal = e.semSeq
@@ -1355,6 +1403,9 @@ func (e *Engine) forwardBatchCore(
 			if commit {
 				st.idxKRaw[l].PrunePooled(basePos+T, cfg.CompressRatio, false)
 			}
+			if useLayerGPUIdx {
+				st.idxPoolS8Synced[l] = len(st.idxPooled[l]) / kd
+			}
 
 			var needPages []int32
 			// Fast path: when all pages up to pEnd fit in VRAM resident window and are already mapped,
@@ -1405,7 +1456,7 @@ func (e *Engine) forwardBatchCore(
 				}
 			}
 
-			if !shortCtx {
+			if !shortCtx && !useLayerGPUIdx {
 				qDim := cfg.IdxHeads * kd
 				totalBlocks := len(st.idxPooled[l]) / kd
 				// Prepare normalized + Partial MRoPE YaRN queries for all T tokens in one flat buffer
@@ -1548,7 +1599,7 @@ func (e *Engine) forwardBatchCore(
 			if !allResidentFast {
 				e.qsaNeedPages = needPages
 			}
-			if !shortCtx {
+			if !shortCtx && !useLayerGPUIdx {
 				// Stage any missing selected KV pages from SysRAM into VRAM window directly fused into QSA_Part2 CB!
 				// (Eliminates up to 12 synchronous GPU submit+wait roundtrips/step when Pos > KVResidentCells!)
 				// If extreme small residentPages cannot hold all T tokens' union at once, run attention per token safely.
@@ -1557,10 +1608,19 @@ func (e *Engine) forwardBatchCore(
 				kvMissCnt := 0
 				if !attnPerTok {
 					if len(needPages) > 0 {
+						var tKVP time.Time
+						if prof != nil {
+							tKVP = time.Now()
+						}
 						var errKV error
 						kvMissCnt, errKV = e.prepareMissPagesForAttn(st, l, needPages)
 						if errKV != nil {
 							return nil, errKV
+						}
+						if prof != nil {
+							prof.KVPrepMS += float64(time.Since(tKVP).Microseconds()) / 1000.0
+							prof.KVPageMisses += int64(kvMissCnt)
+							prof.KVPageHits += int64(len(needPages) - kvMissCnt)
 						}
 					}
 				} else {
@@ -1994,6 +2054,9 @@ func (e *Engine) forwardBatchCore(
 		}
 	}
 	megaChainWait = 0
+	if layerGPUIdxPrepared {
+		e.scheduleAsyncKVPromote(st, basePos, T, prof)
+	}
 
 	if commit {
 		st.Pos += T

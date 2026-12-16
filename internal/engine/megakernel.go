@@ -86,10 +86,15 @@ type megaState struct {
 	preRecQSARec     [MaxBatchT]bool
 	preRecQSASysID     [MaxBatchT]uint64
 	preRecLMHeadRec       [MaxBatchT][3]bool
-	preRecChain47         [MaxBatchT][2][3]*vk.CommandBuffer
-	preRecChain47Rec      [MaxBatchT][3]bool
-	preRecChain47SysID    [MaxBatchT][3]uint64
-	preRecChain47SyncMode [MaxBatchT][3]int
+	preRecChain47             [MaxBatchT][2][3]*vk.CommandBuffer
+	preRecChain47Rec          [MaxBatchT][3]bool
+	preRecChain47SysID        [MaxBatchT][3]uint64
+	preRecChain47SyncMode     [MaxBatchT][3]int
+	preRecChain47Long         [MaxBatchT][3]*vk.CommandBuffer
+	preRecChain47LongRec      [MaxBatchT][3]bool
+	preRecChain47LongSysID    [MaxBatchT][3]uint64
+	preRecChain47LongIdxID    [MaxBatchT][3]uint64
+	preRecChain47LongSyncMode [MaxBatchT][3]int
 }
 
 func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) error {
@@ -466,6 +471,15 @@ func (e *Engine) sessSysBDASig(sess *SessionState) uint64 {
 // ensurePreRecChain47 lazily pre-records ONE SINGLE SIMULTANEOUS_USE command buffer containing
 // PLE + ALL 47 layers (Layers 1..47: 35 GDN + 12 QSA, using Vulkan 1.4 VkEvent hardware CP WAIT_REG_MEM) + LMHead [+ Argmax]!
 func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error {
+	return e.ensurePreRecChain47Impl(sess, bt, mode, false)
+}
+
+// ensurePreRecChain47Long lazily pre-records the GPU-indexed long-context (>2051..1M) 1-CB 48-layer chain!
+func (e *Engine) ensurePreRecChain47Long(sess *SessionState, bt int, mode int) error {
+	return e.ensurePreRecChain47Impl(sess, bt, mode, true)
+}
+
+func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, longCtxGPU bool) error {
 	ms := e.mega
 	if ms == nil || bt < 1 || bt > MaxBatchT || mode < 0 || mode > 2 {
 		return fmt.Errorf("invalid preRecChain47 T=%d mode=%d", bt, mode)
@@ -479,13 +493,31 @@ func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error
 	if sysSig == 0 {
 		return fmt.Errorf("sys KV backing not allocated")
 	}
+	var idxSig uint64
+	if longCtxGPU {
+		idxSig = e.sessGPUIdxBDASig(sess)
+		if idxSig == 0 {
+			return fmt.Errorf("GPU decode indexer buffers not allocated")
+		}
+	}
 	syncMode := e.currentSyncMode()
-	if ms.preRecChain47Rec[bt-1][mode] && ms.preRecChain47SysID[bt-1][mode] == sysSig && ms.preRecChain47SyncMode[bt-1][mode] == syncMode {
-		return nil
+	if !longCtxGPU {
+		if ms.preRecChain47Rec[bt-1][mode] && ms.preRecChain47SysID[bt-1][mode] == sysSig && ms.preRecChain47SyncMode[bt-1][mode] == syncMode {
+			return nil
+		}
+	} else {
+		if ms.preRecChain47LongRec[bt-1][mode] && ms.preRecChain47LongSysID[bt-1][mode] == sysSig && ms.preRecChain47LongIdxID[bt-1][mode] == idxSig && ms.preRecChain47LongSyncMode[bt-1][mode] == syncMode {
+			return nil
+		}
 	}
 	cfg := &e.Cfg
 	commit := (bt == 1)
-	cb := ms.preRecChain47[bt-1][0][mode]
+	var cb *vk.CommandBuffer
+	if !longCtxGPU {
+		cb = ms.preRecChain47[bt-1][0][mode]
+	} else {
+		cb = ms.preRecChain47Long[bt-1][mode]
+	}
 	if cb == nil {
 		var err error
 		if cb, err = e.vkCtx.AllocCommandBuffer(e.cmdPool); err != nil {
@@ -574,6 +606,9 @@ func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error
 			e.cmdMatVecBatch(cb, gl.attnQ, e.scX.BDA, e.scQFull.BDA, bt, 1.0, 0)
 			e.cmdMatVecBatch(cb, gl.attnK, e.scX.BDA, e.scKCur.BDA, bt, 1.0, 0)
 			e.cmdMatVecBatch(cb, gl.attnV, e.scX.BDA, e.scVCur.BDA, bt, 1.0, 0)
+			if longCtxGPU {
+				e.cmdMatVecBatch(cb, gl.idxQProj, e.scX.BDA, e.scDecIdxQDev.BDA, bt, 1.0, 0)
+			}
 			e.cmdMatVecBatch(cb, gl.idxKProj, e.scX.BDA, idxKDst, bt, 1.0, 0)
 			e.vkCtx.CmdBarrierCompute(cb)
 
@@ -597,11 +632,17 @@ func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error
 			pcGath.BasePosPtr = e.scLiveBasePos.BDA
 			e.vkCtx.CmdBindDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), 5, 1, 1)
 
+			selBDA := e.scSelIdent.BDA
+			if longCtxGPU {
+				e.cmdGPUDecodeIdx(cb, sess, l, bt, idxKDst, e.scLiveBasePos.BDA, 0, 0)
+				selBDA = e.scSel.BDA
+			}
+
 			pcAttn := spirv.QSAAttentionBatchPushConst{
 				QFullAddr: e.scQFull.BDA,
 				KCacheAddr: sess.qsaKCache[l].BDA, VCacheAddr: sess.qsaVCache[l].BDA,
 				KScaleAddr: sess.qsaKScale[l].BDA, VScaleAddr: sess.qsaVScale[l].BDA,
-				SelAddr: e.scSelIdent.BDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
+				SelAddr: selBDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
 				SelStride:      QSASelStride,
 				PageToSlotAddr: ks.pageToSlotBuf.BDA,
 				KVFlags:        e.kvFlags,
@@ -652,10 +693,18 @@ func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error
 	if err := e.vkCtx.EndCmd(cb); err != nil {
 		return err
 	}
-	ms.preRecChain47[bt-1][0][mode] = cb
-	ms.preRecChain47Rec[bt-1][mode] = true
-	ms.preRecChain47SysID[bt-1][mode] = sysSig
-	ms.preRecChain47SyncMode[bt-1][mode] = syncMode
+	if !longCtxGPU {
+		ms.preRecChain47[bt-1][0][mode] = cb
+		ms.preRecChain47Rec[bt-1][mode] = true
+		ms.preRecChain47SysID[bt-1][mode] = sysSig
+		ms.preRecChain47SyncMode[bt-1][mode] = syncMode
+	} else {
+		ms.preRecChain47Long[bt-1][mode] = cb
+		ms.preRecChain47LongRec[bt-1][mode] = true
+		ms.preRecChain47LongSysID[bt-1][mode] = sysSig
+		ms.preRecChain47LongIdxID[bt-1][mode] = idxSig
+		ms.preRecChain47LongSyncMode[bt-1][mode] = syncMode
+	}
 	return nil
 }
 
