@@ -263,7 +263,7 @@ func OpenDirect(path string) (*os.File, bool, error) {
 	return f, false, nil
 }
 
-// PLEReader performs batched, deduplicated O_DIRECT io_uring reads from Shard 3 (per_layer_token_embd.weight).
+// PLEReader performs batched, deduplicated O_DIRECT io_uring reads from a PLE GGUF (per_layer_token_embd.weight).
 type PLEReader struct {
 	file       *os.File
 	direct     bool
@@ -274,11 +274,11 @@ type PLEReader struct {
 	maxBatch   int
 }
 
-func NewPLEReader(shard3Path string, baseOffset uint64, rowBytes uint64, maxBatch int) (*PLEReader, error) {
+func NewPLEReader(plePath string, baseOffset uint64, rowBytes uint64, maxBatch int) (*PLEReader, error) {
 	if maxBatch < 32 {
 		maxBatch = 32
 	}
-	f, direct, err := OpenDirect(shard3Path)
+	f, direct, err := OpenDirect(plePath)
 	if err != nil {
 		return nil, err
 	}
@@ -287,7 +287,7 @@ func NewPLEReader(shard3Path string, baseOffset uint64, rowBytes uint64, maxBatc
 		f.Close()
 		return nil, err
 	}
-	// Each 90-byte row can span at most 2 x 4KiB pages -> 8 KiB per slot
+	// Each row (90 B IQ4_NL / 170 B Q8_0 / 320 B BF16) can span at most 2 x 4KiB pages -> 8 KiB per slot
 	bounce, err := syscall.Mmap(-1, 0, maxBatch*8192, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 	if err != nil {
 		ring.Close()

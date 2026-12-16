@@ -414,7 +414,7 @@ func (e *Engine) forwardBatchCore(
 		t0 = time.Now()
 	}
 
-	// Start async O_DIRECT io_uring PLE Shard 3 read IMMEDIATELY (BEFORE embedding dequant!) so it overlaps with both emb prep & Layer 0!
+	// Start async O_DIRECT io_uring PLE read IMMEDIATELY (BEFORE embedding dequant!) so it overlaps with both emb prep & Layer 0!
 	var pleRaw []byte
 	var pleDone chan error
 	if cfg.PLELayer < cfg.BlockCount && e.layers[cfg.PLELayer].hasPLE {
@@ -423,7 +423,7 @@ func (e *Engine) forwardBatchCore(
 			r16 := e.pleHashRows(st.Tokens, oldTokLen+t)
 			copy(allRows[t*16:(t+1)*16], r16[:])
 		}
-		pleRaw = make([]byte, T*16*90)
+		pleRaw = make([]byte, T*16*int(e.pleRowBytes))
 		pleDone = make(chan error, 1)
 		go func() {
 			pleDone <- e.pleReader.ReadRows(allRows, pleRaw)
@@ -587,14 +587,8 @@ func (e *Engine) forwardBatchCore(
 					if errPLE != nil {
 						return nil, errPLE
 					}
-					for t := 0; t < T; t++ {
-						for h := 0; h < 16; h++ {
-							srcOff := (t*16 + h) * 90
-							dstOff := t*cfg.D + h*160
-							if err := quant.DequantizeRow(gguf.TypeIQ4_NL, pleRaw[srcOff:srcOff+90], e.hPLEEmb[dstOff:dstOff+160]); err != nil {
-								return nil, err
-							}
-						}
+					if err := e.dequantPLEBatch(T, pleRaw); err != nil {
+						return nil, err
 					}
 				}
 				e.signalLayerDone(0)
@@ -627,14 +621,8 @@ func (e *Engine) forwardBatchCore(
 					if errPLE != nil {
 						return nil, errPLE
 					}
-					for t := 0; t < T; t++ {
-						for h := 0; h < 16; h++ {
-							srcOff := (t*16 + h) * 90
-							dstOff := t*cfg.D + h*160
-							if err := quant.DequantizeRow(gguf.TypeIQ4_NL, pleRaw[srcOff:srcOff+90], e.hPLEEmb[dstOff:dstOff+160]); err != nil {
-								return nil, err
-							}
-						}
+					if err := e.dequantPLEBatch(T, pleRaw); err != nil {
+						return nil, err
 					}
 				}
 				wmPLE := 0
@@ -807,14 +795,8 @@ func (e *Engine) forwardBatchCore(
 					return nil, errPLE
 				}
 			}
-			for t := 0; t < T; t++ {
-				for h := 0; h < 16; h++ {
-					srcOff := (t*16 + h) * 90
-					dstOff := t*cfg.D + h*160
-					if err := quant.DequantizeRow(gguf.TypeIQ4_NL, pleRaw[srcOff:srcOff+90], e.hPLEEmb[dstOff:dstOff+160]); err != nil {
-						return nil, err
-					}
-				}
+			if err := e.dequantPLEBatch(T, pleRaw); err != nil {
+				return nil, err
 			}
 
 			// ONE SINGLE GPU submit: Flush Layer 0 prevOut into scR + pleKey + pleValue + PLEApplyBatch (+ PLECommit if commit==true)!
@@ -2049,6 +2031,20 @@ func (e *Engine) forwardBatchCore(
 		prof.LogitsCopyMS += float64(time.Since(tCopy).Microseconds()) / 1000.0
 	}
 	return out, nil
+}
+
+func (e *Engine) dequantPLEBatch(T int, pleRaw []byte) error {
+	rb := int(e.pleRowBytes)
+	for t := 0; t < T; t++ {
+		for h := 0; h < 16; h++ {
+			srcOff := (t*16 + h) * rb
+			dstOff := t*e.Cfg.D + h*160
+			if err := quant.DequantizeRow(e.pleType, pleRaw[srcOff:srcOff+rb], e.hPLEEmb[dstOff:dstOff+160]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (e *Engine) advancePLEHist(st *SessionState, k int) {

@@ -22,7 +22,7 @@ func TestPhase6ElasticPressureUnloadAndTransparentReload(t *testing.T) {
 		EngineOpts: engine.Options{
 			Shard1Path:          testShard1,
 			Shard2Path:          testShard2,
-			Shard3Path:          testShard3,
+			PLEPath:          testPLE,
 			ProfilePath:         testProfile,
 			KeepVRAMMiB:         2048,
 			MaxVRAMSegments:     4,
@@ -117,7 +117,7 @@ func TestPhase6ExternalVulkanPressureAutoShrinkAndGrow(t *testing.T) {
 		EngineOpts: engine.Options{
 			Shard1Path:          testShard1,
 			Shard2Path:          testShard2,
-			Shard3Path:          testShard3,
+			PLEPath:          testPLE,
 			ProfilePath:         testProfile,
 			KeepVRAMMiB:         2048,
 			MaxVRAMSegments:     8,

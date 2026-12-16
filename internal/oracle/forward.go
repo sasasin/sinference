@@ -149,15 +149,16 @@ func (m *Model) PLEHashRows(tokens []int32, pos int) [16]uint64 {
 
 func (m *Model) loadPLEEmbedding(tokens []int32, pos int, out []float32) error {
 	rows := m.PLEHashRows(tokens, pos)
-	const rowBytes = 90 // 160 elems IQ4_NL = 5 blocks * 18 B
-	var raw [rowBytes]byte
+	rowBytes := m.pleRowBytes
+	var rawBuf [320]byte
+	raw := rawBuf[:rowBytes]
 	baseOff := m.pleTableInfo.FileOffset
 	for h := 0; h < 16; h++ {
 		off := int64(baseOff + rows[h]*rowBytes)
-		if _, err := m.shard3.ReadAt(raw[:], off); err != nil {
+		if _, err := m.pleFile.ReadAt(raw, off); err != nil {
 			return fmt.Errorf("read PLE head %d row %d: %w", h, rows[h], err)
 		}
-		if err := quant.DequantizeRow(m.pleTableInfo.Type, raw[:], out[h*160:(h+1)*160]); err != nil {
+		if err := quant.DequantizeRow(m.pleTableInfo.Type, raw, out[h*160:(h+1)*160]); err != nil {
 			return err
 		}
 	}

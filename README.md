@@ -23,22 +23,41 @@ go install ./cmd/sinference
 
 ## モデルファイルの準備
 
-### 1. 本体モデル（UD-IQ2_XS 3 シャード）および Vision Projector のダウンロード
+### 1. 本体モデル（UD-IQ2_XS シャード 1〜2）および Vision Projector のダウンロード
 
-[unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) から、`UD-IQ2_XS` の 3 シャードと Vision 用 `mmproj-BF16.gguf` を `./models` へダウンロードします（合計 約 75.8 GiB）。
+[unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) から、`UD-IQ2_XS` のシャード 1・2 と Vision 用 `mmproj-BF16.gguf` を `./models` へダウンロードします（合計 約 45 GiB）。
 
 ```bash
 uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
   UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
   UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
-  UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
   mmproj-BF16.gguf \
   --local-dir ./models
 ```
 
 > **Note:** Hugging Face リポジトリ上の Vision Projector ファイル名は `mmproj-BF16.gguf`（約 908 MB）です。`--local-dir ./models` を指定すると `./models/mmproj-BF16.gguf` に配置されます。
 
-### 2. MTP ドラフトモデルのダウンロードと変換（投機デコード用・推奨）
+### 2. PLE（n-gram / Engram テーブル）のダウンロード
+
+[unsloth/Qwen3.8-Flash-Next-GGUF/engram](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/engram) から、`-ple` に指定する Per-Layer Embedding（Engram）テーブルを 1 つ選んで `./models` へダウンロードします。  
+`sinference` は指定された GGUF ヘッダから量子化形式を自動判別し、NVMe SSD から直接 `O_DIRECT` で読み込むため、どの形式を選んでも VRAM 消費は増えません。
+
+| 形式 | ファイル名 | サイズ（目安） | 1 行（160 要素） | 対応状況 |
+|---|---|---:|---:|---|
+| `IQ4_NL` | `engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file` | 約 28.8 GB（26.8 GiB） | 90 B | 対応（最小ディスク容量） |
+| `Q8_0` | `engram/Qwen3.8-Flash-Next-engram-Q8_0.gguf_file` | 約 54.4 GB（50.7 GiB） | 170 B | 対応（高精度・バランス） |
+| `BF16` | `engram/Qwen3.8-Flash-Next-engram-BF16.gguf_file` | 約 102.4 GB（95.4 GiB） | 320 B | 対応（無劣化） |
+
+> **Note:** 5-bit 系（`Q5_0` / `Q5_1`）は非対応です。未対応形式のファイルを `-ple` に渡した場合は起動時にエラーで終了します。
+
+```bash
+# 例: IQ4_NL 版を取得する場合（Q8_0 / BF16 を使う場合はファイル名を読み替え）
+uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
+  engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file \
+  --local-dir ./models
+```
+
+### 3. MTP ドラフトモデルのダウンロードと変換（投機デコード用・推奨）
 
 [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) から BF16 版 MTP モデル（`MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf`、約 5.2 GB）を取得し、`sinference mtpconvert` で `sinference` 互換の量子化 MTP GGUF へ変換します。
 
@@ -71,8 +90,9 @@ sinference mtpconvert \
 models/
 ├── UD-IQ2_XS/
 │   ├── Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf
-│   ├── Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf
-│   └── Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf
+│   └── Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf
+├── engram/
+│   └── Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file  # または Q8_0 / BF16
 ├── MTP/
 │   └── mtp-Qwen3.8-Flash-Next-shared-BF16.gguf
 ├── mmproj-BF16.gguf
@@ -89,7 +109,7 @@ sinference serve \
   -elastic-sysram-keep-mib 4096 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
   -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
-  -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
+  -ple ./models/engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file \
   -mmproj ./models/mmproj-BF16.gguf \
   -mtp ./models/mtp-iq4_nl.gguf
 ```
@@ -119,7 +139,7 @@ sinference serve \
   -elastic-sysram-keep-mib 4096 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
   -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
-  -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
+  -ple ./models/engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file \
   -mmproj ./models/mmproj-BF16.gguf \
   -mtp ./models/mtp-iq4_nl.gguf \
   -adapt-profile-save ./models/expert-profile.bin
@@ -136,7 +156,7 @@ sinference serve \
   -elastic-sysram-keep-mib 4096 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
   -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
-  -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
+  -ple ./models/engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file \
   -mmproj ./models/mmproj-BF16.gguf \
   -mtp ./models/mtp-iq4_nl.gguf \
   -profile ./models/expert-profile.bin \
@@ -228,7 +248,7 @@ sinference serve \
   -elastic-sysram-keep-mib 4096 \
   -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
   -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
-  -shard3 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
+  -ple ./models/engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file \
   -mmproj ./models/mmproj-BF16.gguf \
   -mtp ./models/mtp-iq4_nl.gguf \
   -profile ./models/expert-profile.bin \

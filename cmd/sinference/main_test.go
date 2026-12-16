@@ -52,7 +52,7 @@ func TestValidateModelFiles(t *testing.T) {
 		return modelFileArgs{
 			Shard1: touch("s1.gguf"),
 			Shard2: touch("s2.gguf"),
-			Shard3: touch("s3.gguf"),
+			PLE:    touch("ple.gguf"),
 			MTP:    touch("mtp.gguf"),
 			MMProj: touch("mmproj.gguf"),
 		}
@@ -81,7 +81,7 @@ func TestValidateModelFiles(t *testing.T) {
 	}{
 		{"empty shard1", func(a *modelFileArgs) { a.Shard1 = "" }, "-shard1"},
 		{"empty shard2", func(a *modelFileArgs) { a.Shard2 = "" }, "-shard2"},
-		{"empty shard3", func(a *modelFileArgs) { a.Shard3 = "" }, "-shard3"},
+		{"empty ple", func(a *modelFileArgs) { a.PLE = "" }, "-ple"},
 		{"empty mtp", func(a *modelFileArgs) { a.MTP = "" }, "-mtp"},
 		{"empty mmproj", func(a *modelFileArgs) { a.MMProj = "" }, "-mmproj"},
 		{"missing shard1", func(a *modelFileArgs) { a.Shard1 = filepath.Join(dir, "nope.gguf") }, "-shard1"},
@@ -117,6 +117,8 @@ func TestSubcommandDispatch(t *testing.T) {
 		{"help cmd", []string{"help"}, 0, "mtpconvert"},
 		{"help serve", []string{"help", "serve"}, 0, "Memory budget flags"},
 		{"serve removed vram-keep-mib", []string{"serve", "-vram-keep-mib", "2048"}, 2, "flag provided but not defined: -vram-keep-mib"},
+		{"serve removed shard3", []string{"serve", "-shard3", "foo.gguf"}, 2, "flag provided but not defined: -shard3"},
+		{"oracle removed shard3", []string{"oracle", "-shard3", "foo.gguf"}, 2, "flag provided but not defined: -shard3"},
 		{"help mtpconvert", []string{"help", "mtpconvert"}, 0, "Usage: sinference mtpconvert"},
 		{"help oracle", []string{"help", "oracle"}, 0, "Usage: sinference oracle"},
 		{"help vkprobe", []string{"help", "vkprobe"}, 0, "Usage: sinference vkprobe"},

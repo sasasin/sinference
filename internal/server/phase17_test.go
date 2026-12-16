@@ -103,7 +103,7 @@ func TestPhase17HTTP3ProtocolStreamingCancelAndMetrics(t *testing.T) {
 	eng, err := engine.Load(engine.Options{
 		Shard1Path:      testS1,
 		Shard2Path:      testS2,
-		Shard3Path:      testS3,
+		PLEPath:      testPLE,
 		MaxContextLength: 4096,
 		KVResidentCells: 4096,
 	})

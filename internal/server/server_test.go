@@ -35,7 +35,7 @@ func TestParserThinkAndToolCall(t *testing.T) {
 func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	s1 := testutil.Shard1()
 	s2 := testutil.Shard2()
-	s3 := testutil.Shard3()
+	s3 := testutil.PLE()
 	prof := testutil.Profile()
 	if _, err := os.Stat(s1); err != nil {
 		t.Skipf("model not present: %v", err)
@@ -43,7 +43,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	eng, err := engine.Load(engine.Options{
 		Shard1Path:      s1,
 		Shard2Path:      s2,
-		Shard3Path:      s3,
+		PLEPath:      s3,
 		ProfilePath:     prof,
 		KeepVRAMMiB:     2048,
 		MaxVRAMSegments: 8,

@@ -189,7 +189,7 @@ func TestPhase14NeedleInHaystack132K(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
-		Shard3Path:         testShard3,
+		PLEPath:         testPLE,
 		ProfilePath:        testProfile,
 		ESPPath:            testESP,
 		KeepVRAMMiB:        5120,
@@ -281,7 +281,7 @@ func TestPhase14FullVRAMvsStreamingKL(t *testing.T) {
 		eng, err := Load(Options{
 			Shard1Path:         testShard1,
 			Shard2Path:         testShard2,
-			Shard3Path:         testShard3,
+			PLEPath:         testPLE,
 			ProfilePath:        testProfile,
 			ESPPath:            testESP,
 			MaxVRAMSegments:    16, // fixed identical expert residency for bit-fair comparison
@@ -395,7 +395,7 @@ func TestPhase14KVQuantModesAndYaRN1M(t *testing.T) {
 		eng, err := Load(Options{
 			Shard1Path:         testShard1,
 			Shard2Path:         testShard2,
-			Shard3Path:         testShard3,
+			PLEPath:         testPLE,
 			ProfilePath:        testProfile,
 			ESPPath:            testESP,
 			MaxVRAMSegments:    16,

@@ -74,7 +74,7 @@ func TestPhase16VisionGPUMRoPEE2E(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:      testShard1,
 		Shard2Path:      testShard2,
-		Shard3Path:      testShard3,
+		PLEPath:      testPLE,
 		MaxContextLength: 4096,
 		KVResidentCells: 4096,
 	})

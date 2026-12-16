@@ -8,8 +8,8 @@ import (
 
 // ReadRowsCompact deduplicates identical row IDs across a large Prefill chunk (e.g. 18K x 16 = 294,912 rows),
 // reads only the unique rows in parallel across 4 independent O_DIRECT io_uring rings (up to 1,024 in-flight I/Os),
-// and returns the compact raw IQ4_NL byte buffer (90 B/unique row) + uint32 lookup table mapIdx[len(rows)]
-// for zero-CPU-dequant compact PCIe transfer -> GPU PLEDecodeIQ4NLShader (Section 5.3 #4)!
+// and returns the compact raw byte buffer (rowBytes/unique row: 90 B IQ4_NL, 170 B Q8_0, or 320 B BF16) + uint32 lookup table mapIdx[len(rows)]
+// for zero-CPU-dequant compact PCIe transfer -> GPU PLEDecode{IQ4NL,Q8_0,BF16}Shader (Section 5.3 #4)!
 func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uint32, uniqCount int, err error) {
 	if len(rows) == 0 {
 		return nil, nil, 0, nil

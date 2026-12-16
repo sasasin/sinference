@@ -28,7 +28,7 @@ func TestPiAgentWorkloadProfile(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
 		Shard2Path:           testShard2,
-		Shard3Path:           testShard3,
+		PLEPath:           testPLE,
 		ProfilePath:          testProfile,
 		MTPPath:              testMTP,
 		DraftVocabPath:       testDraftVocab,

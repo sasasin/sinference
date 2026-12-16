@@ -22,7 +22,7 @@ var (
 	testMMProj = testutil.MMProj()
 	testS1     = testutil.Shard1()
 	testS2     = testutil.Shard2()
-	testS3     = testutil.Shard3()
+	testPLE     = testutil.PLE()
 )
 
 func TestMultimodalContentParsingErrorsWithoutVision(t *testing.T) {
@@ -75,7 +75,7 @@ func TestHTTPMultimodalOpenAIAndAnthropicE2E(t *testing.T) {
 	eng, err := engine.Load(engine.Options{
 		Shard1Path:      testS1,
 		Shard2Path:      testS2,
-		Shard3Path:      testS3,
+		PLEPath:      testPLE,
 		MaxContextLength: 4096,
 		KVResidentCells: 4096,
 	})

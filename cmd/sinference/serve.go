@@ -27,7 +27,7 @@ func runServe(args []string, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "Usage: sinference serve [flags]\n\n")
 		fmt.Fprintf(errOut, "Starts the 3-tier Vulkan 1.4 LLM inference server (OpenAI / Anthropic compatible HTTP API).\n\n")
 		printFlagGroup(errOut, fs, "Model & server flags:", []string{
-			"listen", "shard1", "shard2", "shard3", "mmproj", "mtp",
+			"listen", "shard1", "shard2", "ple", "mmproj", "mtp",
 			"profile", "draft-vocab", "lazy-load", "idle-unload",
 		})
 		printFlagGroup(errOut, fs, "Memory budget flags (all GPU/SysRAM tiers self-arbitrate inside these headrooms):", []string{
@@ -47,7 +47,7 @@ func runServe(args []string, errOut io.Writer) int {
 	addr := fs.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	shard1 := fs.String("shard1", "", "path to GGUF shard 1 (required)")
 	shard2 := fs.String("shard2", "", "path to GGUF shard 2 (required)")
-	shard3 := fs.String("shard3", "", "path to GGUF shard 3 / PLE (required)")
+	ple := fs.String("ple", "", "path to PLE (n-gram table) GGUF: IQ4_NL, Q8_0, or BF16 (required)")
 	profile := fs.String("profile", "", "optional path to expert-profile.bin (STRP format)")
 	esp := fs.String("esp", "", "optional path to ESP controlvector GGUF (empty to disable)")
 	var cvecScaled cvecScaledFlag
@@ -97,7 +97,7 @@ func runServe(args []string, errOut io.Writer) int {
 	if err := validateModelFiles(modelFileArgs{
 		Shard1:         *shard1,
 		Shard2:         *shard2,
-		Shard3:         *shard3,
+		PLE:            *ple,
 		MTP:            *mtp,
 		MMProj:         *mmproj,
 		ESP:            *esp,
@@ -149,7 +149,7 @@ func runServe(args []string, errOut io.Writer) int {
 		EngineOpts: engine.Options{
 			Shard1Path:           *shard1,
 			Shard2Path:           *shard2,
-			Shard3Path:           *shard3,
+			PLEPath:              *ple,
 			ProfilePath:          *profile,
 			ESPPath:              *esp,
 			ControlVectors:       []engine.ControlVectorSpec(cvecScaled),
@@ -261,7 +261,7 @@ func validateMemoryFlags(pressureUnloadSec, maxVRAMSegs, kvResident, maxCtx int,
 type modelFileArgs struct {
 	Shard1         string
 	Shard2         string
-	Shard3         string
+	PLE            string
 	MTP            string
 	MMProj         string
 	ESP            string
@@ -281,7 +281,7 @@ func checkRegularFile(flagName, path string) error {
 	return nil
 }
 
-// validateModelFiles enforces that core model files (shard1/2/3, mtp, mmproj) are provided and exist,
+// validateModelFiles enforces that core model files (shard1/2, ple, mtp, mmproj) are provided and exist,
 // and that optional files (esp, control-vector-scaled, draft-vocab, profile) exist when non-empty.
 func validateModelFiles(args modelFileArgs) error {
 	required := []struct {
@@ -290,7 +290,7 @@ func validateModelFiles(args modelFileArgs) error {
 	}{
 		{"-shard1", args.Shard1},
 		{"-shard2", args.Shard2},
-		{"-shard3", args.Shard3},
+		{"-ple", args.PLE},
 		{"-mtp", args.MTP},
 		{"-mmproj", args.MMProj},
 	}

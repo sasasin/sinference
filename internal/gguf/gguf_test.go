@@ -11,7 +11,7 @@ import (
 var (
 	shard1Path = testutil.Shard1()
 	shard2Path = testutil.Shard2()
-	shard3Path = testutil.Shard3()
+	plePath    = testutil.PLE()
 	mtpPath    = testutil.MTP()
 	mmprojPath = testutil.MMProj()
 	espPath    = testutil.ESP()
@@ -68,13 +68,13 @@ func TestInspectLocalModelFiles(t *testing.T) {
 		}
 	}
 
-	s3, err := Open(shard3Path, OpenOptions{SkipLargeArrays: true})
+	ple, err := Open(plePath, OpenOptions{SkipLargeArrays: true})
 	if err != nil {
-		t.Fatalf("open shard3: %v", err)
+		t.Fatalf("open ple: %v", err)
 	}
-	defer s3.Close()
-	t.Logf("=== Shard 3 (%d tensors, dataOffset=%d) ===", len(s3.Tensors), s3.DataOffset)
-	for _, ti := range s3.Tensors {
+	defer ple.Close()
+	t.Logf("=== PLE (%d tensors, dataOffset=%d) ===", len(ple.Tensors), ple.DataOffset)
+	for _, ti := range ple.Tensors {
 		t.Logf("  tensor %-42s dims=%v type=%s bytes=%d fileOff=%d", ti.Name, ti.Dims, ti.Type, ti.SizeBytes, ti.FileOffset)
 	}
 
