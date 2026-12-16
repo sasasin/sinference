@@ -24,6 +24,15 @@ const (
 	BufUsageStorage     uint32 = C.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 	BufUsageIndirect    uint32 = C.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
 	BufUsageBDA         uint32 = C.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+	BufUsagePreprocess  uint32 = 0x80000000 // VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT
+
+	DGCUsageExplicitPreprocess uint32 = C.VK_INDIRECT_COMMANDS_LAYOUT_USAGE_EXPLICIT_PREPROCESS_BIT_EXT
+	DGCUsageUnorderedSequences uint32 = C.VK_INDIRECT_COMMANDS_LAYOUT_USAGE_UNORDERED_SEQUENCES_BIT_EXT
+
+	DGCTokenExecutionSet  uint32 = C.VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT
+	DGCTokenPushConstant  uint32 = C.VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT
+	DGCTokenSequenceIndex uint32 = C.VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT
+	DGCTokenDispatch      uint32 = C.VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT
 
 	BufCreateSparseBinding   uint32 = C.VK_BUFFER_CREATE_SPARSE_BINDING_BIT
 	BufCreateSparseResidency uint32 = C.VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT
@@ -134,9 +143,16 @@ type DeviceInfo struct {
 	HasExtMemHost                bool
 	HasSparseResidency           bool
 	HasSubgroupSizeControl       bool
-	HasDebugUtils                bool
-	HasPipelineExecProps         bool
-	MemoryTypes                  []MemoryTypeInfo
+	HasDebugUtils                  bool
+	HasPipelineExecProps           bool
+	HasDeviceGeneratedCommands     bool
+	HasDynamicGeneratedPipeLayout  bool
+	DGCMaxIndirectPipelines        uint32
+	DGCMaxIndirectSequences        uint32
+	DGCMaxIndirectTokens           uint32
+	DGCMaxIndirectStride           uint32
+	DGCPipelineBindCompute         bool
+	MemoryTypes                    []MemoryTypeInfo
 	MemoryHeaps                  []MemoryHeapInfo
 }
 
@@ -227,8 +243,15 @@ func NewContext() (*Context, error) {
 		HasExtMemHost:               c.has_ext_mem_host != 0,
 		HasSparseResidency:          c.has_sparse_residency != 0,
 		HasSubgroupSizeControl:      c.has_subgroup_size_control != 0,
-		HasDebugUtils:               c.has_debug_utils != 0,
-		HasPipelineExecProps:        c.has_pipeline_exec_props != 0,
+		HasDebugUtils:                 c.has_debug_utils != 0,
+		HasPipelineExecProps:          c.has_pipeline_exec_props != 0,
+		HasDeviceGeneratedCommands:    c.has_dgc != 0,
+		HasDynamicGeneratedPipeLayout: c.has_dgc_dynamic_layout != 0,
+		DGCMaxIndirectPipelines:       uint32(c.dgc_max_indirect_pipelines),
+		DGCMaxIndirectSequences:       uint32(c.dgc_max_indirect_sequences),
+		DGCMaxIndirectTokens:          uint32(c.dgc_max_indirect_tokens),
+		DGCMaxIndirectStride:          uint32(c.dgc_max_indirect_stride),
+		DGCPipelineBindCompute:        c.dgc_pipeline_bind_compute != 0,
 	}
 	for i := uint32(0); i < uint32(c.mem_props.memoryTypeCount); i++ {
 		mt := c.mem_props.memoryTypes[i]
@@ -894,4 +917,176 @@ func (ctx *Context) DeviceWaitIdle() error {
 		return fmt.Errorf("vkDeviceWaitIdle failed: %d", int32(r))
 	}
 	return nil
+}
+
+// CreateComputePipelineIndirectBindable creates a compute pipeline marked with
+// VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT so it can be bound via VK_EXT_device_generated_commands.
+func (ctx *Context) CreateComputePipelineIndirectBindable(spirv []uint32, pushConstSize uint32, reqSubgroupSize uint32) (*ComputePipeline, error) {
+	if len(spirv) == 0 {
+		return nil, fmt.Errorf("empty SPIR-V module")
+	}
+	var mod C.VkShaderModule
+	var layout C.VkPipelineLayout
+	var pipe C.VkPipeline
+	r := C.sinf_vk_create_compute_pipeline_ex(ctx.c, (*C.uint32_t)(unsafe.Pointer(&spirv[0])), C.size_t(len(spirv)*4),
+		C.uint32_t(pushConstSize), C.uint32_t(reqSubgroupSize), 1, &mod, &layout, &pipe)
+	if r != C.VK_SUCCESS {
+		return nil, fmt.Errorf("CreateComputePipelineIndirectBindable failed: %d", int32(r))
+	}
+	return &ComputePipeline{
+		Module: uint64(mod),
+		Layout: uint64(layout),
+		Handle: uint64(pipe),
+	}, nil
+}
+
+type IndirectExecutionSet struct {
+	Handle uint64
+}
+
+type IndirectCommandsLayout struct {
+	Handle uint64
+	Stride uint32
+}
+
+type IndirectCommandsToken struct {
+	Type     uint32 // DGCTokenExecutionSet, DGCTokenPushConstant, DGCTokenSequenceIndex, DGCTokenDispatch
+	Offset   uint32 // Byte offset inside each sequence stride
+	PCOffset uint32 // Push constant byte offset (for PushConstant/SequenceIndex)
+	PCSize   uint32 // Push constant byte size (for PushConstant/SequenceIndex)
+}
+
+type GeneratedCommandsInfo struct {
+	ExecSet            *IndirectExecutionSet // nil if using FixedPipe
+	FixedPipe          *ComputePipeline      // used when ExecSet == nil
+	Layout             *IndirectCommandsLayout
+	IndirectAddr       uint64
+	IndirectSize       uint64
+	PreprocessAddr     uint64
+	PreprocessSize     uint64
+	MaxSequenceCount   uint32
+	SequenceCountAddr  uint64 // 0 for fixed MaxSequenceCount
+}
+
+func (ctx *Context) CreateIndirectExecutionSet(initialPipe *ComputePipeline, maxPipelines uint32) (*IndirectExecutionSet, error) {
+	if !ctx.Info.HasDeviceGeneratedCommands {
+		return nil, fmt.Errorf("VK_EXT_device_generated_commands not supported")
+	}
+	var set C.VkIndirectExecutionSetEXT
+	r := C.sinf_vk_create_indirect_execution_set(ctx.c, C.VkPipeline(initialPipe.Handle), C.uint32_t(maxPipelines), &set)
+	if r != C.VK_SUCCESS {
+		return nil, fmt.Errorf("vkCreateIndirectExecutionSetEXT failed: %d", int32(r))
+	}
+	return &IndirectExecutionSet{Handle: uint64(set)}, nil
+}
+
+func (ctx *Context) UpdateIndirectExecutionSetPipelines(set *IndirectExecutionSet, indices []uint32, pipes []*ComputePipeline) {
+	if set == nil || len(indices) == 0 || len(indices) != len(pipes) {
+		return
+	}
+	cIdx := make([]C.uint32_t, len(indices))
+	cPipes := make([]C.VkPipeline, len(pipes))
+	for i := range indices {
+		cIdx[i] = C.uint32_t(indices[i])
+		cPipes[i] = C.VkPipeline(pipes[i].Handle)
+	}
+	C.sinf_vk_update_indirect_execution_set_pipelines(ctx.c, C.VkIndirectExecutionSetEXT(set.Handle), C.uint32_t(len(indices)), &cIdx[0], &cPipes[0])
+}
+
+func (ctx *Context) DestroyIndirectExecutionSet(set *IndirectExecutionSet) {
+	if set != nil && set.Handle != 0 {
+		C.sinf_vk_destroy_indirect_execution_set(ctx.c, C.VkIndirectExecutionSetEXT(set.Handle))
+		set.Handle = 0
+	}
+}
+
+func (ctx *Context) CreateIndirectCommandsLayout(usageFlags uint32, stride uint32, pipeLayout *ComputePipeline, tokens []IndirectCommandsToken) (*IndirectCommandsLayout, error) {
+	if !ctx.Info.HasDeviceGeneratedCommands {
+		return nil, fmt.Errorf("VK_EXT_device_generated_commands not supported")
+	}
+	if len(tokens) == 0 || len(tokens) > 16 {
+		return nil, fmt.Errorf("invalid DGC token count: %d", len(tokens))
+	}
+	cToks := make([]C.sinf_dgc_token_desc, len(tokens))
+	for i, tk := range tokens {
+		cToks[i] = C.sinf_dgc_token_desc{
+			_type:     C.uint32_t(tk.Type),
+			offset:    C.uint32_t(tk.Offset),
+			pc_offset: C.uint32_t(tk.PCOffset),
+			pc_size:   C.uint32_t(tk.PCSize),
+		}
+	}
+	var pl C.VkPipelineLayout
+	if pipeLayout != nil {
+		pl = C.VkPipelineLayout(pipeLayout.Layout)
+	}
+	var out C.VkIndirectCommandsLayoutEXT
+	r := C.sinf_vk_create_indirect_commands_layout(ctx.c, C.VkFlags(usageFlags), C.uint32_t(stride), pl, C.uint32_t(len(tokens)), &cToks[0], &out)
+	if r != C.VK_SUCCESS {
+		return nil, fmt.Errorf("vkCreateIndirectCommandsLayoutEXT failed: %d", int32(r))
+	}
+	return &IndirectCommandsLayout{Handle: uint64(out), Stride: stride}, nil
+}
+
+func (ctx *Context) DestroyIndirectCommandsLayout(layout *IndirectCommandsLayout) {
+	if layout != nil && layout.Handle != 0 {
+		C.sinf_vk_destroy_indirect_commands_layout(ctx.c, C.VkIndirectCommandsLayoutEXT(layout.Handle))
+		layout.Handle = 0
+	}
+}
+
+func (ctx *Context) GetGeneratedCommandsMemoryRequirements(execSet *IndirectExecutionSet, fixedPipe *ComputePipeline, layout *IndirectCommandsLayout, maxSeqCount uint32) (size uint64, alignment uint64) {
+	var es C.VkIndirectExecutionSetEXT
+	var fp C.VkPipeline
+	if execSet != nil {
+		es = C.VkIndirectExecutionSetEXT(execSet.Handle)
+	}
+	if fixedPipe != nil {
+		fp = C.VkPipeline(fixedPipe.Handle)
+	}
+	var req C.VkMemoryRequirements
+	C.sinf_vk_get_generated_commands_mem_req(ctx.c, es, fp, C.VkIndirectCommandsLayoutEXT(layout.Handle), C.uint32_t(maxSeqCount), &req)
+	return uint64(req.size), uint64(req.alignment)
+}
+
+func (ctx *Context) CmdPreprocessGeneratedCommands(cb *CommandBuffer, stateCB *CommandBuffer, info GeneratedCommandsInfo) {
+	var es C.VkIndirectExecutionSetEXT
+	var fp C.VkPipeline
+	if info.ExecSet != nil {
+		es = C.VkIndirectExecutionSetEXT(info.ExecSet.Handle)
+	}
+	if info.FixedPipe != nil {
+		fp = C.VkPipeline(info.FixedPipe.Handle)
+	}
+	C.sinf_vk_cmd_preprocess_generated_commands(ctx.c, cb.Handle, stateCB.Handle, es, fp, C.VkIndirectCommandsLayoutEXT(info.Layout.Handle),
+		C.VkDeviceAddress(info.IndirectAddr), C.VkDeviceSize(info.IndirectSize),
+		C.VkDeviceAddress(info.PreprocessAddr), C.VkDeviceSize(info.PreprocessSize),
+		C.uint32_t(info.MaxSequenceCount), C.VkDeviceAddress(info.SequenceCountAddr))
+}
+
+func (ctx *Context) CmdExecuteGeneratedCommands(cb *CommandBuffer, isPreprocessed bool, info GeneratedCommandsInfo) {
+	var es C.VkIndirectExecutionSetEXT
+	var fp C.VkPipeline
+	if info.ExecSet != nil {
+		es = C.VkIndirectExecutionSetEXT(info.ExecSet.Handle)
+	}
+	if info.FixedPipe != nil {
+		fp = C.VkPipeline(info.FixedPipe.Handle)
+	}
+	var pre C.uint32_t
+	if isPreprocessed {
+		pre = 1
+	}
+	C.sinf_vk_cmd_execute_generated_commands(ctx.c, cb.Handle, pre, es, fp, C.VkIndirectCommandsLayoutEXT(info.Layout.Handle),
+		C.VkDeviceAddress(info.IndirectAddr), C.VkDeviceSize(info.IndirectSize),
+		C.VkDeviceAddress(info.PreprocessAddr), C.VkDeviceSize(info.PreprocessSize),
+		C.uint32_t(info.MaxSequenceCount), C.VkDeviceAddress(info.SequenceCountAddr))
+}
+
+func (ctx *Context) CmdBarrierComputeToDGC(cb *CommandBuffer) {
+	C.sinf_vk_cmd_barrier_compute_to_dgc(ctx.c, cb.Handle)
+}
+
+func (ctx *Context) CmdBarrierDGCPreprocessToExecute(cb *CommandBuffer) {
+	C.sinf_vk_cmd_barrier_dgc_preprocess_to_execute(ctx.c, cb.Handle)
 }

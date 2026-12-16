@@ -149,11 +149,14 @@ func runVKProbe(args []string, errOut io.Writer) int {
 	fmt.Printf("QueueFamily=%d QueueCount=%d TimestampPeriod=%.2f ns MaxSharedMem=%d MinHostAlign=0x%x\n",
 		ctx.Info.QueueFamily, ctx.Info.QueueCount, ctx.Info.TimestampPeriodNS,
 		ctx.Info.MaxComputeSharedMemorySize, ctx.Info.MinImportedHostPointerAlign)
-	fmt.Printf("Features: CoopMat=%v FP8=%v FP8Coop=%v BF16=%v BF16Coop=%v MemBudget=%v ExtHost=%v SparseRes=%v SubgroupCtrl=%v\n",
+	fmt.Printf("Features: CoopMat=%v FP8=%v FP8Coop=%v BF16=%v BF16Coop=%v MemBudget=%v ExtHost=%v SparseRes=%v SubgroupCtrl=%v DGC=%v(pipeBind=%v maxPipes=%d maxSeq=%d maxTok=%d stride=%d)\n",
 		ctx.Info.HasCoopMatrix, ctx.Info.HasFloat8, ctx.Info.HasFloat8CoopMatrix,
 		ctx.Info.HasBFloat16, ctx.Info.HasBFloat16CoopMatrix,
 		ctx.Info.HasMemoryBudget, ctx.Info.HasExtMemHost,
-		ctx.Info.HasSparseResidency, ctx.Info.HasSubgroupSizeControl)
+		ctx.Info.HasSparseResidency, ctx.Info.HasSubgroupSizeControl,
+		ctx.Info.HasDeviceGeneratedCommands, ctx.Info.DGCPipelineBindCompute,
+		ctx.Info.DGCMaxIndirectPipelines, ctx.Info.DGCMaxIndirectSequences,
+		ctx.Info.DGCMaxIndirectTokens, ctx.Info.DGCMaxIndirectStride)
 	fmt.Printf("System MemAvailable: %.0f MiB\n\n", readMemAvailableMiB())
 
 	run := func(id string) bool {

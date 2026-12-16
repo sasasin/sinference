@@ -33,6 +33,13 @@ typedef struct sinf_vk_ctx {
     uint32_t has_debug_utils;
     uint32_t has_pipeline_exec_props;
     uint32_t capture_pipe_stats;
+    uint32_t has_dgc;
+    uint32_t has_dgc_dynamic_layout;
+    uint32_t dgc_max_indirect_pipelines;
+    uint32_t dgc_max_indirect_sequences;
+    uint32_t dgc_max_indirect_tokens;
+    uint32_t dgc_max_indirect_stride;
+    uint32_t dgc_pipeline_bind_compute;
 
     /* Function pointers */
     void* (*GetInstanceProcAddr)(VkInstance, const char*);
@@ -122,6 +129,16 @@ typedef struct sinf_vk_ctx {
     VkResult (*GetPipelineExecutablePropertiesKHR)(VkDevice, const VkPipelineInfoKHR*, uint32_t*, VkPipelineExecutablePropertiesKHR*);
     VkResult (*GetPipelineExecutableStatisticsKHR)(VkDevice, const VkPipelineExecutableInfoKHR*, uint32_t*, VkPipelineExecutableStatisticKHR*);
 
+    /* VK_EXT_device_generated_commands */
+    void     (*GetGeneratedCommandsMemoryRequirementsEXT)(VkDevice, const VkGeneratedCommandsMemoryRequirementsInfoEXT*, VkMemoryRequirements2*);
+    void     (*CmdPreprocessGeneratedCommandsEXT)(VkCommandBuffer, const VkGeneratedCommandsInfoEXT*, VkCommandBuffer);
+    void     (*CmdExecuteGeneratedCommandsEXT)(VkCommandBuffer, VkBool32, const VkGeneratedCommandsInfoEXT*);
+    VkResult (*CreateIndirectCommandsLayoutEXT)(VkDevice, const VkIndirectCommandsLayoutCreateInfoEXT*, const void*, VkIndirectCommandsLayoutEXT*);
+    void     (*DestroyIndirectCommandsLayoutEXT)(VkDevice, VkIndirectCommandsLayoutEXT, const void*);
+    VkResult (*CreateIndirectExecutionSetEXT)(VkDevice, const VkIndirectExecutionSetCreateInfoEXT*, const void*, VkIndirectExecutionSetEXT*);
+    void     (*DestroyIndirectExecutionSetEXT)(VkDevice, VkIndirectExecutionSetEXT, const void*);
+    void     (*UpdateIndirectExecutionSetPipelineEXT)(VkDevice, VkIndirectExecutionSetEXT, uint32_t, const VkWriteIndirectExecutionSetPipelineEXT*);
+
     /* Reusable per-queue timeline semaphores for zero-allocation SubmitAndWait / SubmitPairAndWait */
     VkSemaphore fast_sem[4];
     uint64_t    fast_val[4];
@@ -147,7 +164,27 @@ void     sinf_vk_free_memory(sinf_vk_ctx* ctx, VkDeviceMemory mem);
 VkResult sinf_vk_bind_sparse_buffer(sinf_vk_ctx* ctx, uint32_t queue_idx, VkBuffer buf, VkDeviceSize res_offset, VkDeviceSize size, VkDeviceMemory mem, VkDeviceSize mem_offset);
 
 VkResult sinf_vk_create_compute_pipeline(sinf_vk_ctx* ctx, const uint32_t* spirv, size_t spirv_bytes, uint32_t push_const_size, uint32_t req_subgroup_size, VkShaderModule* out_mod, VkPipelineLayout* out_layout, VkPipeline* out_pipe);
+VkResult sinf_vk_create_compute_pipeline_ex(sinf_vk_ctx* ctx, const uint32_t* spirv, size_t spirv_bytes, uint32_t push_const_size, uint32_t req_subgroup_size, uint32_t indirect_bindable, VkShaderModule* out_mod, VkPipelineLayout* out_layout, VkPipeline* out_pipe);
 void     sinf_vk_destroy_compute_pipeline(sinf_vk_ctx* ctx, VkShaderModule mod, VkPipelineLayout layout, VkPipeline pipe);
+
+/* VK_EXT_device_generated_commands helpers */
+typedef struct sinf_dgc_token_desc {
+    uint32_t type;       /* VK_INDIRECT_COMMANDS_TOKEN_TYPE_* */
+    uint32_t offset;     /* byte offset within per-sequence stride */
+    uint32_t pc_offset;  /* push constant range offset (for PUSH_CONSTANT) */
+    uint32_t pc_size;    /* push constant range size (for PUSH_CONSTANT) */
+} sinf_dgc_token_desc;
+
+VkResult sinf_vk_create_indirect_execution_set(sinf_vk_ctx* ctx, VkPipeline initial_pipe, uint32_t max_pipelines, VkIndirectExecutionSetEXT* out_set);
+void     sinf_vk_update_indirect_execution_set_pipelines(sinf_vk_ctx* ctx, VkIndirectExecutionSetEXT set, uint32_t count, const uint32_t* indices, const VkPipeline* pipes);
+void     sinf_vk_destroy_indirect_execution_set(sinf_vk_ctx* ctx, VkIndirectExecutionSetEXT set);
+VkResult sinf_vk_create_indirect_commands_layout(sinf_vk_ctx* ctx, VkFlags usage_flags, uint32_t stride, VkPipelineLayout pipe_layout, uint32_t token_count, const sinf_dgc_token_desc* tokens, VkIndirectCommandsLayoutEXT* out_layout);
+void     sinf_vk_destroy_indirect_commands_layout(sinf_vk_ctx* ctx, VkIndirectCommandsLayoutEXT layout);
+void     sinf_vk_get_generated_commands_mem_req(sinf_vk_ctx* ctx, VkIndirectExecutionSetEXT exec_set, VkPipeline fixed_pipe, VkIndirectCommandsLayoutEXT cmd_layout, uint32_t max_seq_count, VkMemoryRequirements* out_req);
+void     sinf_vk_cmd_preprocess_generated_commands(sinf_vk_ctx* ctx, VkCommandBuffer cb, VkCommandBuffer state_cb, VkIndirectExecutionSetEXT exec_set, VkPipeline fixed_pipe, VkIndirectCommandsLayoutEXT cmd_layout, VkDeviceAddress indirect_addr, VkDeviceSize indirect_size, VkDeviceAddress preprocess_addr, VkDeviceSize preprocess_size, uint32_t max_seq_count, VkDeviceAddress seq_count_addr);
+void     sinf_vk_cmd_execute_generated_commands(sinf_vk_ctx* ctx, VkCommandBuffer cb, uint32_t is_preprocessed, VkIndirectExecutionSetEXT exec_set, VkPipeline fixed_pipe, VkIndirectCommandsLayoutEXT cmd_layout, VkDeviceAddress indirect_addr, VkDeviceSize indirect_size, VkDeviceAddress preprocess_addr, VkDeviceSize preprocess_size, uint32_t max_seq_count, VkDeviceAddress seq_count_addr);
+void     sinf_vk_cmd_barrier_compute_to_dgc(sinf_vk_ctx* ctx, VkCommandBuffer cb);
+void     sinf_vk_cmd_barrier_dgc_preprocess_to_execute(sinf_vk_ctx* ctx, VkCommandBuffer cb);
 
 VkResult sinf_vk_create_command_pool(sinf_vk_ctx* ctx, VkCommandPool* out_pool);
 void     sinf_vk_destroy_command_pool(sinf_vk_ctx* ctx, VkCommandPool pool);

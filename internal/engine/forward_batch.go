@@ -2206,44 +2206,52 @@ func (e *Engine) CommitBatch(st *SessionState, acceptedK int) error {
 		e.commitCBSig = 0
 		e.pendingCommitSig = 0
 	}
-	if err := e.vkCtx.BeginCmd(e.cbCommit, vk.CmdUsageOneTime); err != nil {
-		return err
-	}
-	pcPLE := spirv.PLEBatchPushConst{
-		HistAddr: st.pleConvHistBuf.BDA, PendingAddr: st.plePendingBuf.BDA,
-		BatchT: uint32(acceptedK),
-	}
-	e.vkCtx.CmdBindDispatch(e.cbCommit, e.pipePLECommit, unsafe.Pointer(&pcPLE), uint32(unsafe.Sizeof(pcPLE)), uint32(cfg.HCD/128), 1, 1)
-	for l := 0; l < cfg.BlockCount; l++ {
-		gIdx := e.gdnLayerIdx[l]
-		if gIdx < 0 {
-			continue
+	var commitCB *vk.CommandBuffer
+	if e.useDGCCommit() {
+		e.ensureDGCCommitSession(st)
+		e.dgcCommit.hK[0] = uint32(acceptedK)
+		commitCB = e.dgcCommit.cbCommitDGC
+	} else {
+		if err := e.vkCtx.BeginCmd(e.cbCommit, vk.CmdUsageOneTime); err != nil {
+			return err
 		}
-		pcConv := spirv.GDNConvBatchPushConst{
-			QKVInAddr: e.scGDNQKV[gIdx].BDA,
-			HistAddr:  st.gdnHistBufs[l].BDA,
-			Channels:  uint32(cfg.HCD),
-			BatchT:    uint32(acceptedK),
+		pcPLE := spirv.PLEBatchPushConst{
+			HistAddr: st.pleConvHistBuf.BDA, PendingAddr: st.plePendingBuf.BDA,
+			BatchT: uint32(acceptedK),
 		}
-		e.vkCtx.CmdBindDispatch(e.cbCommit, e.pipeGDNConvCom, unsafe.Pointer(&pcConv), uint32(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), 1, 1)
+		e.vkCtx.CmdBindDispatch(e.cbCommit, e.pipePLECommit, unsafe.Pointer(&pcPLE), uint32(unsafe.Sizeof(pcPLE)), uint32(cfg.HCD/128), 1, 1)
+		for l := 0; l < cfg.BlockCount; l++ {
+			gIdx := e.gdnLayerIdx[l]
+			if gIdx < 0 {
+				continue
+			}
+			pcConv := spirv.GDNConvBatchPushConst{
+				QKVInAddr: e.scGDNQKV[gIdx].BDA,
+				HistAddr:  st.gdnHistBufs[l].BDA,
+				Channels:  uint32(cfg.HCD),
+				BatchT:    uint32(acceptedK),
+			}
+			e.vkCtx.CmdBindDispatch(e.cbCommit, e.pipeGDNConvCom, unsafe.Pointer(&pcConv), uint32(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), 1, 1)
 
-		var pcCom struct {
-			StateAddr uint64
-			LogAddr   uint64
-			AcceptedK uint32
-			Pad       uint32
+			var pcCom struct {
+				StateAddr uint64
+				LogAddr   uint64
+				AcceptedK uint32
+				Pad       uint32
+			}
+			pcCom.StateAddr = st.gdnStateBufs[l].BDA
+			pcCom.LogAddr = e.scGDNLog[gIdx].BDA
+			pcCom.AcceptedK = uint32(acceptedK)
+			e.vkCtx.CmdBindDispatch(e.cbCommit, e.pipeGDNStateCom, unsafe.Pointer(&pcCom), 24, uint32(cfg.SSMTimeRank), 4, 1)
 		}
-		pcCom.StateAddr = st.gdnStateBufs[l].BDA
-		pcCom.LogAddr = e.scGDNLog[gIdx].BDA
-		pcCom.AcceptedK = uint32(acceptedK)
-		e.vkCtx.CmdBindDispatch(e.cbCommit, e.pipeGDNStateCom, unsafe.Pointer(&pcCom), 24, uint32(cfg.SSMTimeRank), 4, 1)
-	}
-	if err := e.vkCtx.EndCmd(e.cbCommit); err != nil {
-		return err
+		if err := e.vkCtx.EndCmd(e.cbCommit); err != nil {
+			return err
+		}
+		commitCB = e.cbCommit
 	}
 	e.semSeq++
 	commitSig := e.semSeq
-	if err := e.vkCtx.SubmitTimeline(e.commitQueue, e.cbCommit, nil, 0, 0, e.semGPU, commitSig, vk.StageAllCommands); err != nil {
+	if err := e.vkCtx.SubmitTimeline(e.commitQueue, commitCB, nil, 0, 0, e.semGPU, commitSig, vk.StageAllCommands); err != nil {
 		return err
 	}
 	e.pendingCommitSig = commitSig
