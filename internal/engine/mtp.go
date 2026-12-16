@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	MTPDefaultSpec = 3    // Optimal draft depth with 1-Submit 48-layer WaitCPUMiss + Q8CoopV4/Q6Coop32 at T=4!
-	MTPDefaultCum  = 0.08 // Keep full T=4 batch unless confidence collapses (<8%)
+	MTPDefaultSpec = 3    // Optimal balanced draft depth for both Greedy & Non-Greedy (use SINFERENCE_MTP_SPEC=5 for max Greedy tok/s)
+	MTPDefaultCum  = 0.15 // GPU 0-WG indirect early-stop threshold (trims low-confidence tail steps with zero CPU sync)
 )
 
 // MTPDrafter runs the 1-layer Qwen3.8-Flash-Next Q2_0 MTP draft model + 58,625-vocab narrowed Q6_K head on GPU.
@@ -121,6 +121,13 @@ type MTPDrafter struct {
 	hPopPosU32     []uint32
 	scStepToks     *vk.Buffer // 64 B HOST_CACHED draftVocab indices [baseTok, popToks[0..5]] for cbPrepAndPop!
 	hStepToksU32   []uint32
+	scDraftCtrl    *vk.Buffer // 1024 B pure DEVICE_LOCAL GPU early-stop control + VkDispatchIndirectCommand slots!
+	scDraftCfg     *vk.Buffer // 1024 B HOST_CACHED runtime minCumProb + numSlots + template indirect grid table!
+	hDraftCfgU32   []uint32
+	hDraftCfgF32   []float32
+	indirectGrids    [][3]uint32 // Unique (gx, gy, gz) dispatch tuples assigned to scDraftCtrl slots 0..N-1
+	lastActiveSteps  int         // Last returned MTP draft steps (1..maxSpec) for diagnostics/tests
+	lastGPUExecSteps int         // Last GPU-executed non-zero-WG MTP steps (for Before/After profiling)
 	cb             *vk.CommandBuffer
 	cbPre          *vk.CommandBuffer    // Pre-recorded SIMULTANEOUS_USE MTP Step 0 CB (host rIn)
 	cbPreNext      *vk.CommandBuffer    // Pre-recorded SIMULTANEOUS_USE MTP Step >=1 CB (100% GPU-resident e.scR!)
@@ -652,6 +659,24 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 		return nil, err
 	}
 	m.hStepToksU32 = unsafe.Slice((*uint32)(p), 16)
+	{
+		ctrlBuf, cErr := eng.vkCtx.CreateBuffer(1024, vk.BufUsageStorage|vk.BufUsageIndirect|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+		if cErr != nil {
+			ctrlBuf, cErr = eng.vkCtx.CreateBuffer(1024, vk.BufUsageStorage|vk.BufUsageIndirect|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		}
+		if cErr != nil {
+			m.Close()
+			return nil, cErr
+		}
+		m.scDraftCtrl = ctrlBuf
+		m.scratchAll = append(m.scratchAll, ctrlBuf)
+	}
+	if m.scDraftCfg, p, err = allocHostCached(1024); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.hDraftCfgU32 = unsafe.Slice((*uint32)(p), 256)
+	m.hDraftCfgF32 = unsafe.Slice((*float32)(p), 256)
 	if m.scIdxQK, p, err = allocHostCached(uint64(MaxBatchT * (eng.Cfg.IdxHeads + 1) * eng.Cfg.IdxKeyDim * 4)); err != nil {
 		m.Close()
 		return nil, err
@@ -708,6 +733,20 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 	return m, nil
 }
 
+func (m *MTPDrafter) allocIndirectSlot(gx, gy, gz uint32) uint64 {
+	for i, g := range m.indirectGrids {
+		if g[0] == gx && g[1] == gy && g[2] == gz {
+			return 16 + uint64(i)*12
+		}
+	}
+	idx := len(m.indirectGrids)
+	if idx >= 64 {
+		panic(fmt.Sprintf("MTP indirect grid table overflow: %d slots", idx))
+	}
+	m.indirectGrids = append(m.indirectGrids, [3]uint32{gx, gy, gz})
+	return 16 + uint64(idx)*12
+}
+
 // RebuildPreRecCB re-records SIMULTANEOUS_USE m.cbPre, m.cbPreNext, and multi-step GPU-loopback m.cbDraft CBs.
 func (m *MTPDrafter) RebuildPreRecCB() error {
 	if m == nil || m.cbPre == nil {
@@ -715,6 +754,9 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 	}
 	e := m.eng
 	cfg := &e.Cfg
+	defer e.vkCtx.SetIndirectGate(nil, nil)
+	m.indirectGrids = m.indirectGrids[:0]
+	useGate := m.scDraftCtrl != nil && m.scDraftCfg != nil && e.pipeArgmaxTop1S2Gate != nil
 	if err := e.vkCtx.BeginCmd(m.cbPre, vk.CmdUsageSimultaneous); err != nil {
 		return err
 	}
@@ -754,12 +796,24 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 				return err
 			}
 			for s := 0; s <= k; s++ {
-				if s > 0 {
-					e.vkCtx.CmdBarrierCompute(cb)
+				if s == 0 {
+					e.vkCtx.SetIndirectGate(nil, nil)
+				} else {
+					if useGate {
+						e.vkCtx.CmdBarrierComputeIndirect(cb)
+						e.vkCtx.SetIndirectGate(m.scDraftCtrl, m.allocIndirectSlot)
+					} else {
+						e.vkCtx.CmdBarrierCompute(cb)
+					}
 					recLoop(cb, uint64(s-1)*8)
 				}
-				m.recordStepCB(cb, 0xFFFFFFFF, m.scPosBuf.BDA, s > 0, e.scSelIdent.BDA, uint64(s)*8)
+				hidInBDA := m.scHidIn.BDA
+				if s > 0 {
+					hidInBDA = m.scHidNormDev.BDA
+				}
+				m.recordStepCBGated(cb, 0xFFFFFFFF, m.scPosBuf.BDA, m.scEmbIn.BDA, hidInBDA, s > 0, e.scSelIdent.BDA, uint64(s)*8, useGate, uint32(s), s == k)
 			}
+			e.vkCtx.SetIndirectGate(nil, nil)
 			if err := e.vkCtx.EndCmd(cb); err != nil {
 				return err
 			}
@@ -876,7 +930,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 				e.cmdCopyF32(cb, e.scR.BDA+uint64(popBT*cfg.HCD*4), e.scR.BDA, cfg.HCD)
 				e.cmdCopyF32(cb, e.scPrevInj.BDA+uint64(popBT*cfg.HC*4), e.scPrevInj.BDA, cfg.HC)
 			}
-			m.recordStepPostQNormCBEx(cb, baseQFullBDA, e.scSelIdent.BDA, 0)
+			m.recordStepPostQNormCBGated(cb, baseQFullBDA, e.scSelIdent.BDA, 0, useGate, 0, false)
 			if err := e.vkCtx.EndCmd(cb); err != nil {
 				return err
 			}
@@ -887,11 +941,19 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 			if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
 				return err
 			}
-			for s := 0; s <= k; s++ {
-				e.vkCtx.CmdBarrierCompute(cb)
-				recLoopDev(cb, uint64(s)*8)
-				m.recordStepCBEx(cb, 0xFFFFFFFF, m.scPosBuf.BDA, m.scEmbDev.BDA, m.scHidNormDev.BDA, true, e.scSelIdent.BDA, uint64(s+1)*8)
+			if useGate {
+				e.vkCtx.SetIndirectGate(m.scDraftCtrl, m.allocIndirectSlot)
 			}
+			for s := 0; s <= k; s++ {
+				if useGate {
+					e.vkCtx.CmdBarrierComputeIndirect(cb)
+				} else {
+					e.vkCtx.CmdBarrierCompute(cb)
+				}
+				recLoopDev(cb, uint64(s)*8)
+				m.recordStepCBGated(cb, 0xFFFFFFFF, m.scPosBuf.BDA, m.scEmbDev.BDA, m.scHidNormDev.BDA, true, e.scSelIdent.BDA, uint64(s+1)*8, useGate, uint32(s+1), s == k)
+			}
+			e.vkCtx.SetIndirectGate(nil, nil)
 			if err := e.vkCtx.EndCmd(cb); err != nil {
 				return err
 			}
@@ -910,6 +972,15 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 			}
 			if err := e.vkCtx.EndCmd(cb); err != nil {
 				return err
+			}
+		}
+		if useGate {
+			m.hDraftCfgU32[1] = uint32(len(m.indirectGrids))
+			for i, g := range m.indirectGrids {
+				off := 4 + i*3
+				m.hDraftCfgU32[off] = g[0]
+				m.hDraftCfgU32[off+1] = g[1]
+				m.hDraftCfgU32[off+2] = g[2]
 			}
 		}
 	}
@@ -1498,6 +1569,10 @@ func (m *MTPDrafter) recordStepCB(cb *vk.CommandBuffer, basePos uint32, basePosP
 }
 
 func (m *MTPDrafter) recordStepCBEx(cb *vk.CommandBuffer, basePos uint32, basePosPtr uint64, embInBDA, hidInBDA uint64, runHidNorm bool, selBDA uint64, top1Off uint64) {
+	m.recordStepCBGated(cb, basePos, basePosPtr, embInBDA, hidInBDA, runHidNorm, selBDA, top1Off, false, 0, true)
+}
+
+func (m *MTPDrafter) recordStepCBGated(cb *vk.CommandBuffer, basePos uint32, basePosPtr uint64, embInBDA, hidInBDA uint64, runHidNorm bool, selBDA uint64, top1Off uint64, gated bool, stepIdx uint32, isLast bool) {
 	e := m.eng
 	cfg := &e.Cfg
 	if runHidNorm {
@@ -1539,7 +1614,7 @@ func (m *MTPDrafter) recordStepCBEx(cb *vk.CommandBuffer, basePos uint32, basePo
 	}
 	e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
-	m.recordStepPostQNormCB(cb, selBDA, top1Off)
+	m.recordStepPostQNormCBGated(cb, e.scQFull.BDA, selBDA, top1Off, gated, stepIdx, isLast)
 }
 
 func (m *MTPDrafter) recordStepPostQNormCB(cb *vk.CommandBuffer, selBDA uint64, top1Off uint64) {
@@ -1547,6 +1622,10 @@ func (m *MTPDrafter) recordStepPostQNormCB(cb *vk.CommandBuffer, selBDA uint64, 
 }
 
 func (m *MTPDrafter) recordStepPostQNormCBEx(cb *vk.CommandBuffer, qFullBDA, selBDA uint64, top1Off uint64) {
+	m.recordStepPostQNormCBGated(cb, qFullBDA, selBDA, top1Off, false, 0, true)
+}
+
+func (m *MTPDrafter) recordStepPostQNormCBGated(cb *vk.CommandBuffer, qFullBDA, selBDA uint64, top1Off uint64, gated bool, stepIdx uint32, isLast bool) {
 	e := m.eng
 	cfg := &e.Cfg
 	pcAttn := spirv.QSAAttentionBatchPushConst{
@@ -1646,12 +1725,29 @@ func (m *MTPDrafter) recordStepPostQNormCBEx(cb *vk.CommandBuffer, qFullBDA, sel
 	}
 	e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S1, unsafe.Pointer(&pcArg1), uint32(unsafe.Sizeof(pcArg1)), 64, 1, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
-	pcArg2 := spirv.ArgmaxTop1ProbPushConst{
-		LogitsAddr: m.scArgmaxPart.BDA,
-		OutAddr:    m.scTop1Out.BDA + top1Off,
-		Count:      64,
+	if gated && m.scDraftCtrl != nil && m.scDraftCfg != nil && e.pipeArgmaxTop1S2Gate != nil {
+		var isLastU32 uint32
+		if isLast {
+			isLastU32 = 1
+		}
+		pcGate := spirv.ArgmaxTop1GatePushConst{
+			PartAddr:   m.scArgmaxPart.BDA,
+			OutAddr:    m.scTop1Out.BDA + top1Off,
+			OutHdrAddr: m.scTop1Out.BDA + 56,
+			CtrlAddr:   m.scDraftCtrl.BDA,
+			CfgAddr:    m.scDraftCfg.BDA,
+			StepIdx:    stepIdx,
+			IsLast:     isLastU32,
+		}
+		e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S2Gate, unsafe.Pointer(&pcGate), uint32(unsafe.Sizeof(pcGate)), 1, 1, 1)
+	} else {
+		pcArg2 := spirv.ArgmaxTop1ProbPushConst{
+			LogitsAddr: m.scArgmaxPart.BDA,
+			OutAddr:    m.scTop1Out.BDA + top1Off,
+			Count:      64,
+		}
+		e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S2, unsafe.Pointer(&pcArg2), uint32(unsafe.Sizeof(pcArg2)), 1, 1, 1)
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeArgmaxTop1S2, unsafe.Pointer(&pcArg2), uint32(unsafe.Sizeof(pcArg2)), 1, 1, 1)
 }
 
 // PopulateKV populates MTP's 1-layer QSA KV cache at position pos for (tokenID, rIn) without running MoE or lm_head!
@@ -1871,8 +1967,14 @@ func (m *MTPDrafter) DraftFromGPUR(baseTok int32, baseR []float32, mtpPos int, m
 				return nil
 			}
 
-			useTwoStage := (minCumProb > 0.15 || os.Getenv("SINFERENCE_MTP_2STAGE") == "1") && maxSpec >= 4 && os.Getenv("SINFERENCE_MTP_1CB") != "1"
-			if useTwoStage {
+			force2Stage := os.Getenv("SINFERENCE_MTP_2STAGE") == "1" && maxSpec >= 4 && os.Getenv("SINFERENCE_MTP_1CB") != "1"
+			forceLegacy1CB := os.Getenv("SINFERENCE_MTP_1CB") == "1"
+			useGPUGate := m.scDraftCtrl != nil && m.scDraftCfg != nil && e.pipeArgmaxTop1S2Gate != nil && !force2Stage && !forceLegacy1CB
+
+			if force2Stage {
+				if m.hDraftCfgF32 != nil {
+					m.hDraftCfgF32[0] = 0.0
+				}
 				if err := submitSteps(2); err != nil {
 					return nil, err
 				}
@@ -1884,6 +1986,8 @@ func (m *MTPDrafter) DraftFromGPUR(baseTok int32, baseR []float32, mtpPos int, m
 					cumProb *= prob
 					drafts = append(drafts, pred)
 					if cumProb < minCumProb {
+						m.lastActiveSteps = len(drafts)
+						m.lastGPUExecSteps = 2
 						return drafts, nil
 					}
 				}
@@ -1900,9 +2004,34 @@ func (m *MTPDrafter) DraftFromGPUR(baseTok int32, baseR []float32, mtpPos int, m
 						break
 					}
 				}
+				m.lastActiveSteps = len(drafts)
+				m.lastGPUExecSteps = maxSpec
 				return drafts, nil
 			}
 
+			if useGPUGate {
+				m.hDraftCfgF32[0] = minCumProb
+				if err := submitSteps(maxSpec); err != nil {
+					return nil, err
+				}
+				active := int(m.hTop1U32[14])
+				if active < 1 {
+					active = 1
+				} else if active > maxSpec {
+					active = maxSpec
+				}
+				m.lastActiveSteps = active
+				m.lastGPUExecSteps = active
+				drafts := make([]int32, active)
+				for s := 0; s < active; s++ {
+					drafts[s] = mapTok(int(m.hTop1U32[2*s]))
+				}
+				return drafts, nil
+			}
+
+			if m.hDraftCfgF32 != nil {
+				m.hDraftCfgF32[0] = 0.0
+			}
 			if err := submitSteps(maxSpec); err != nil {
 				return nil, err
 			}
@@ -1917,6 +2046,8 @@ func (m *MTPDrafter) DraftFromGPUR(baseTok int32, baseR []float32, mtpPos int, m
 					break
 				}
 			}
+			m.lastActiveSteps = len(drafts)
+			m.lastGPUExecSteps = maxSpec
 			return drafts, nil
 		}
 	}
@@ -1990,10 +2121,14 @@ func (m *MTPDrafter) Draft(baseTok int32, baseR []float32, mtpPos int, maxSpec i
 			return e.vkCtx.SubmitAndWait(0, cb)
 		}
 
-		// Phase 22: At MTPDefaultCum=0.10 most Prose windows run all 4 steps, so 1-CB (0 mid-draft sync) saves ~0.15 ms/win!
-		// Keep 2+(maxSpec-2) early-stop only when minCumProb > 0.15 (or explicitly enabled via SINFERENCE_MTP_2STAGE=1).
-		useTwoStage := (minCumProb > 0.15 || os.Getenv("SINFERENCE_MTP_2STAGE") == "1") && maxSpec >= 4 && os.Getenv("SINFERENCE_MTP_1CB") != "1"
-		if useTwoStage {
+		force2Stage := os.Getenv("SINFERENCE_MTP_2STAGE") == "1" && maxSpec >= 4 && os.Getenv("SINFERENCE_MTP_1CB") != "1"
+		forceLegacy1CB := os.Getenv("SINFERENCE_MTP_1CB") == "1"
+		useGPUGate := m.scDraftCtrl != nil && m.scDraftCfg != nil && e.pipeArgmaxTop1S2Gate != nil && !force2Stage && !forceLegacy1CB
+
+		if force2Stage {
+			if m.hDraftCfgF32 != nil {
+				m.hDraftCfgF32[0] = 0.0
+			}
 			if err := submitDraft(m.cbDraft[1]); err != nil {
 				return nil, err
 			}
@@ -2005,6 +2140,8 @@ func (m *MTPDrafter) Draft(baseTok int32, baseR []float32, mtpPos int, maxSpec i
 				cumProb *= prob
 				drafts = append(drafts, pred)
 				if cumProb < minCumProb {
+					m.lastActiveSteps = len(drafts)
+					m.lastGPUExecSteps = 2
 					return drafts, nil
 				}
 			}
@@ -2021,9 +2158,34 @@ func (m *MTPDrafter) Draft(baseTok int32, baseR []float32, mtpPos int, maxSpec i
 					break
 				}
 			}
+			m.lastActiveSteps = len(drafts)
+			m.lastGPUExecSteps = maxSpec
 			return drafts, nil
 		}
 
+		if useGPUGate {
+			m.hDraftCfgF32[0] = minCumProb
+			if err := submitDraft(m.cbDraft[maxSpec-1]); err != nil {
+				return nil, err
+			}
+			active := int(m.hTop1U32[14])
+			if active < 1 {
+				active = 1
+			} else if active > maxSpec {
+				active = maxSpec
+			}
+			m.lastActiveSteps = active
+			m.lastGPUExecSteps = active
+			drafts := make([]int32, active)
+			for s := 0; s < active; s++ {
+				drafts[s] = mapTok(int(m.hTop1U32[2*s]))
+			}
+			return drafts, nil
+		}
+
+		if m.hDraftCfgF32 != nil {
+			m.hDraftCfgF32[0] = 0.0
+		}
 		if err := submitDraft(m.cbDraft[maxSpec-1]); err != nil {
 			return nil, err
 		}
@@ -2038,6 +2200,8 @@ func (m *MTPDrafter) Draft(baseTok int32, baseR []float32, mtpPos int, maxSpec i
 				break
 			}
 		}
+		m.lastActiveSteps = len(drafts)
+		m.lastGPUExecSteps = maxSpec
 		return drafts, nil
 	}
 
@@ -2064,5 +2228,7 @@ func (m *MTPDrafter) Draft(baseTok int32, baseR []float32, mtpPos int, maxSpec i
 		curTok = pred
 		curR = nextR
 	}
+	m.lastActiveSteps = len(drafts)
+	m.lastGPUExecSteps = len(drafts)
 	return drafts, nil
 }

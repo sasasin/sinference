@@ -303,6 +303,7 @@ type Engine struct {
 	pipeArgmaxTop1       *vk.ComputePipeline
 	pipeArgmaxTop1S1     *vk.ComputePipeline
 	pipeArgmaxTop1S2     *vk.ComputePipeline
+	pipeArgmaxTop1S2Gate *vk.ComputePipeline
 	pipeSamplePenalty    *vk.ComputePipeline
 	pipeSampleTopKS1     *vk.ComputePipeline
 	pipeSampleVerifyS2   *vk.ComputePipeline
@@ -955,6 +956,7 @@ func (e *Engine) Close() {
 		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1)
 		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1S1)
 		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1S2)
+		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1S2Gate)
 		e.vkCtx.DestroyComputePipeline(e.pipeSamplePenalty)
 		e.vkCtx.DestroyComputePipeline(e.pipeSampleTopKS1)
 		e.vkCtx.DestroyComputePipeline(e.pipeSampleVerifyS2)
@@ -1142,6 +1144,10 @@ func (e *Engine) compilePipelines() error {
 		return fmt.Errorf("ArgmaxTop1ProbS2: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeArgmaxTop1S2, "ArgmaxTop1ProbS2")
+	if e.pipeArgmaxTop1S2Gate, errPipe = e.vkCtx.CreateComputePipeline(spirv.ArgmaxTop1ProbStage2GateShader(), uint32(unsafe.Sizeof(spirv.ArgmaxTop1GatePushConst{})), 32); errPipe != nil {
+		return fmt.Errorf("ArgmaxTop1ProbS2Gate: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeArgmaxTop1S2Gate, "ArgmaxTop1ProbS2Gate")
 	sampPcSz := uint32(unsafe.Sizeof(spirv.GPUSamplePushConst{}))
 	if e.pipeSamplePenalty, errPipe = e.vkCtx.CreateComputePipeline(spirv.SamplePenaltyShader(), sampPcSz, 32); errPipe != nil {
 		return fmt.Errorf("SamplePenalty: %w", errPipe)
@@ -3171,6 +3177,9 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					}
 					if e.ProfileDecode != nil {
 						e.ProfileDecode.MTPDraftMS += float64(time.Since(tMTP).Microseconds()) / 1000.0
+						e.ProfileDecode.MTPDraftCalls++
+						e.ProfileDecode.MTPActiveSteps += e.mtp.lastActiveSteps
+						e.ProfileDecode.MTPGPUExecSteps += e.mtp.lastGPUExecSteps
 					}
 				}
 				if len(drafts) > 0 && !usedMTPDraft && e.mtp != nil && st.Pos > 0 {

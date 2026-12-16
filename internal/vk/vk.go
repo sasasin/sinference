@@ -180,9 +180,19 @@ type DispatchHook interface {
 }
 
 type Context struct {
-	c    *C.sinf_vk_ctx
-	Info DeviceInfo
-	Hook DispatchHook
+	c                 *C.sinf_vk_ctx
+	Info              DeviceInfo
+	Hook              DispatchHook
+	indirectGateBuf   *Buffer
+	indirectGateAlloc func(gx, gy, gz uint32) uint64
+}
+
+// SetIndirectGate temporarily redirects CmdBindDispatch calls during command-buffer recording
+// to CmdBindDispatchIndirect using buf and the byte offset returned by alloc(gx, gy, gz).
+// Pass nil to restore direct dispatching.
+func (ctx *Context) SetIndirectGate(buf *Buffer, alloc func(gx, gy, gz uint32) uint64) {
+	ctx.indirectGateBuf = buf
+	ctx.indirectGateAlloc = alloc
 }
 
 func NewContext() (*Context, error) {
@@ -670,6 +680,11 @@ func (ctx *Context) EndCmd(cb *CommandBuffer) error {
 }
 
 func (ctx *Context) CmdBindDispatch(cb *CommandBuffer, pipe *ComputePipeline, pushData unsafe.Pointer, pushSize uint32, gx, gy, gz uint32) {
+	if ctx.indirectGateBuf != nil {
+		off := ctx.indirectGateAlloc(gx, gy, gz)
+		ctx.CmdBindDispatchIndirect(cb, pipe, pushData, pushSize, ctx.indirectGateBuf, off, gx, gy, gz)
+		return
+	}
 	if ctx.Hook != nil {
 		ctx.Hook.BeforeDispatch(cb, pipe, gx, gy, gz)
 	}
