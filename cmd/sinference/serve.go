@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/elastic"
@@ -29,6 +30,7 @@ func runServe(args []string, errOut io.Writer) int {
 		printFlagGroup(errOut, fs, "Model & server flags:", []string{
 			"listen", "shard1", "shard2", "ple", "mmproj", "mtp",
 			"profile", "draft-vocab", "lazy-load", "idle-unload",
+			"max-queue", "queue-timeout",
 		})
 		printFlagGroup(errOut, fs, "Memory budget flags (all GPU/SysRAM tiers self-arbitrate inside these headrooms):", []string{
 			"elastic-vram-keep-mib", "elastic-sysram-keep-mib", "elastic-pressure-unload-s", "max-ctx",
@@ -78,6 +80,8 @@ func runServe(args []string, errOut io.Writer) int {
 	auxCPUs := fs.String("aux-cpus", "auto", "[advanced] auxiliary logical CPU set for background threads (auto, off, or list like 12-23)")
 	lazyLoad := fs.Bool("lazy-load", false, "start HTTP server immediately and load model on first request or POST /v1/load")
 	idleUnload := fs.Int("idle-unload", 0, "automatically unload model after N idle seconds (0 = disabled)")
+	maxQueue := fs.Int("max-queue", 0, "maximum queued inference requests behind the active request (0 = reject immediately with 503)")
+	queueTimeout := fs.Int("queue-timeout", 30, "maximum seconds a queued request may wait before returning 503 (0 = wait until disconnect; used when -max-queue > 0)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -91,6 +95,10 @@ func runServe(args []string, errOut io.Writer) int {
 	}
 
 	if err := validateMemoryFlags(*elasticPressureUnload, *maxVRAMSegs, *kvCells, *maxCtx, *kvQuant); err != nil {
+		fmt.Fprintf(errOut, "flag error: %v\n", err)
+		return 2
+	}
+	if err := validateServerFlags(*maxQueue, *queueTimeout); err != nil {
 		fmt.Fprintf(errOut, "flag error: %v\n", err)
 		return 2
 	}
@@ -142,8 +150,8 @@ func runServe(args []string, errOut io.Writer) int {
 		PressureUnloadSec: *elasticPressureUnload,
 	}
 
-	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, max-ctx=%d, kv-resident=%d, kv-quant=%s, vision=%v, mtp=%v, spec=%v, adapt=%v)",
-		*addr, *lazyLoad, *idleUnload, *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload, *maxCtx, *kvCells, *kvQuant, *mmproj != "", *mtp != "", !*disableSpec, adaptCfg.Enabled)
+	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, max-queue=%d, queue-timeout=%ds, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, max-ctx=%d, kv-resident=%d, kv-quant=%s, vision=%v, mtp=%v, spec=%v, adapt=%v)",
+		*addr, *lazyLoad, *idleUnload, *maxQueue, *queueTimeout, *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload, *maxCtx, *kvCells, *kvQuant, *mmproj != "", *mtp != "", !*disableSpec, adaptCfg.Enabled)
 
 	mgr, err := lifecycle.NewManager(lifecycle.Config{
 		EngineOpts: engine.Options{
@@ -195,8 +203,11 @@ func runServe(args []string, errOut io.Writer) int {
 	}
 
 	srv := &http.Server{
-		Addr:    *addr,
-		Handler: server.NewWithManager(mgr),
+		Addr: *addr,
+		Handler: server.NewWithManagerOptions(mgr, server.Options{
+			MaxQueue:     *maxQueue,
+			QueueTimeout: time.Duration(*queueTimeout) * time.Second,
+		}),
 	}
 
 	go func() {
@@ -254,6 +265,16 @@ func validateMemoryFlags(pressureUnloadSec, maxVRAMSegs, kvResident, maxCtx int,
 	case "int8", "k8v4", "q4_0":
 	default:
 		return fmt.Errorf("-kv-quant must be one of int8, k8v4, q4_0 (got %q)", kvQuant)
+	}
+	return nil
+}
+
+func validateServerFlags(maxQueue, queueTimeout int) error {
+	if maxQueue < 0 {
+		return fmt.Errorf("-max-queue must be >= 0 (got %d)", maxQueue)
+	}
+	if queueTimeout < 0 {
+		return fmt.Errorf("-queue-timeout must be >= 0 (got %d)", queueTimeout)
 	}
 	return nil
 }

@@ -498,9 +498,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		}
 	}
 
-	e.Metrics.VRAMExpertCount = len(vramPlan)
-	e.Metrics.RAMExpertCount = len(ramPlan)
-	e.Metrics.VRAMExpertSegs = len(e.vramSegs)
+	e.Metrics.setTierCounts(len(vramPlan), len(ramPlan), len(e.vramSegs), 0)
 
 	// Conditional DONTNEED (including MTP GGUF!) if MemAvailable < 10 GiB (Section 4.2 #4)
 	ConditionalFadviseDontNeed(opts.Shard2Path, opts.MTPPath)
@@ -543,7 +541,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			}
 		}
 	}
-	e.Metrics.RAMExpertSegs = initLoadRAMSegs
+	e.Metrics.setTierCounts(len(vramPlan), len(ramPlan), len(e.vramSegs), initLoadRAMSegs)
 
 	// Build initial load list (only segments [0 .. initLoadRAMSegs-1]), sorted by file offset for sequential NVMe O_DIRECT speed.
 	initPlan := make([]expertPlanEntry, 0, len(ramPlan))

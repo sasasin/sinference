@@ -140,6 +140,16 @@ type gpuLayer struct {
 	ffnDownShexp       gpuTensor
 }
 
+// ContextLengthError indicates a prompt exceeds the engine's configured max context length.
+type ContextLengthError struct {
+	PromptTokens int
+	MaxContext   int
+}
+
+func (e *ContextLengthError) Error() string {
+	return fmt.Sprintf("prompt length (%d tokens) exceeds maximum context length (%d tokens)", e.PromptTokens, e.MaxContext)
+}
+
 // Metrics tracks runtime counters for /metrics and benchmarks.
 type Metrics struct {
 	TotalPromptTokens  atomic.Int64
@@ -150,13 +160,17 @@ type Metrics struct {
 	RAMExpertCount     int
 	VRAMExpertSegs     int
 	RAMExpertSegs      int
+	vramExpertCount    atomic.Int64
+	ramExpertCount     atomic.Int64
+	vramExpertSegs     atomic.Int64
+	ramExpertSegs      atomic.Int64
 	LoadDurationSec    float64
 	VisionGateWaitSec  float64
 	Phase2RAMReady     atomic.Bool
-	LastPrefillTokPerS float64
-	LastDecodeTokPerS  float64
-	LastPrefillMS      float64
-	LastDecodeMS       float64
+	lastPrefillTokPerS atomic.Uint64
+	lastDecodeTokPerS  atomic.Uint64
+	lastPrefillMS      atomic.Uint64
+	lastDecodeMS       atomic.Uint64
 	ActiveRequests     atomic.Int64
 	TotalRequests      atomic.Int64
 	// Metrics for Phase 4 speculative decoding & adaptive cache
@@ -166,6 +180,41 @@ type Metrics struct {
 	SuffixHits           atomic.Int64
 	AdaptSwaps           atomic.Int64
 	PrefillTailCoalesced atomic.Int64
+}
+
+func (m *Metrics) SetLastPrefill(ms, tokPerS float64) {
+	m.lastPrefillMS.Store(math.Float64bits(ms))
+	if tokPerS > 0 {
+		m.lastPrefillTokPerS.Store(math.Float64bits(tokPerS))
+	}
+}
+
+func (m *Metrics) SetLastDecode(ms, tokPerS float64) {
+	m.lastDecodeMS.Store(math.Float64bits(ms))
+	if tokPerS > 0 {
+		m.lastDecodeTokPerS.Store(math.Float64bits(tokPerS))
+	}
+}
+
+func (m *Metrics) LastPrefillMS() float64      { return math.Float64frombits(m.lastPrefillMS.Load()) }
+func (m *Metrics) LastDecodeMS() float64       { return math.Float64frombits(m.lastDecodeMS.Load()) }
+func (m *Metrics) LastPrefillTokPerS() float64 { return math.Float64frombits(m.lastPrefillTokPerS.Load()) }
+func (m *Metrics) LastDecodeTokPerS() float64  { return math.Float64frombits(m.lastDecodeTokPerS.Load()) }
+
+func (m *Metrics) setTierCounts(vramExp, ramExp, vramSegs, ramSegs int) {
+	m.VRAMExpertCount = vramExp
+	m.RAMExpertCount = ramExp
+	m.VRAMExpertSegs = vramSegs
+	m.RAMExpertSegs = ramSegs
+	m.vramExpertCount.Store(int64(vramExp))
+	m.ramExpertCount.Store(int64(ramExp))
+	m.vramExpertSegs.Store(int64(vramSegs))
+	m.ramExpertSegs.Store(int64(ramSegs))
+}
+
+func (m *Metrics) GetTierCounts() (vramExp, ramExp, vramSegs, ramSegs int) {
+	return int(m.vramExpertCount.Load()), int(m.ramExpertCount.Load()),
+		int(m.vramExpertSegs.Load()), int(m.ramExpertSegs.Load())
 }
 
 // SessionState holds per-conversation GPU/CPU recurrent & KV state.
@@ -1052,6 +1101,14 @@ func (e *Engine) Close() {
 // PLEType returns the detected quantization type of per_layer_token_embd.weight (IQ4_NL, Q8_0, or BF16).
 func (e *Engine) PLEType() gguf.TensorType {
 	return e.pleType
+}
+
+// MaxContextLength returns the configured maximum context length in tokens.
+func (e *Engine) MaxContextLength() int {
+	if e == nil {
+		return 0
+	}
+	return e.maxCtx
 }
 
 // PLERowBytes returns the byte stride of one 160-element PLE row (90, 170, or 320).
@@ -2278,10 +2335,7 @@ func (e *Engine) loadExperts3Tier(uploader *StagingUploader, opts Options) error
 		return err
 	}
 
-	e.Metrics.VRAMExpertCount = vramCount
-	e.Metrics.RAMExpertCount = ramCount
-	e.Metrics.VRAMExpertSegs = len(e.vramSegs)
-	e.Metrics.RAMExpertSegs = len(e.ramSegs)
+	e.Metrics.setTierCounts(vramCount, ramCount, len(e.vramSegs), len(e.ramSegs))
 	return nil
 }
 
@@ -2843,6 +2897,9 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	if len(req.PromptTokens) == 0 {
 		return nil, fmt.Errorf("empty prompt tokens")
 	}
+	if e.maxCtx > 0 && len(req.PromptTokens) > e.maxCtx {
+		return nil, &ContextLengthError{PromptTokens: len(req.PromptTokens), MaxContext: e.maxCtx}
+	}
 	st := e.activeSession
 	st.activeCtx = req.Ctx
 	defer func() { st.activeCtx = nil }()
@@ -3019,10 +3076,11 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		_ = e.SaveCheckpoint(st)
 	}
 	e.Metrics.TotalPromptTokens.Add(int64(len(toPrefill)))
-	e.Metrics.LastPrefillMS = prefillMS
+	prefillTokPerS := 0.0
 	if prefillMS > 0 {
-		e.Metrics.LastPrefillTokPerS = float64(len(toPrefill)) / (prefillMS / 1000.0)
+		prefillTokPerS = float64(len(toPrefill)) / (prefillMS / 1000.0)
 	}
+	e.Metrics.SetLastPrefill(prefillMS, prefillTokPerS)
 
 	// Track whether we start inside <think>
 	inThinking := false
@@ -3113,7 +3171,16 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					return nil, err
 				}
 			}
+			if e.maxCtx > 0 && st.Pos >= e.maxCtx {
+				finishReason = "length"
+				break
+			}
 			rem := maxTok - len(gen)
+			if e.maxCtx > 0 {
+				if ctxRem := e.maxCtx - st.Pos; ctxRem < rem {
+					rem = ctxRem
+				}
+			}
 			var drafts []int32
 			usedSuffixDraft := false
 			if !e.disableSpeculative && rem > 1 {
@@ -3399,10 +3466,11 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	emitter.Flush()
 	decodeMS := float64(time.Since(tDecode).Microseconds()) / 1000.0
 	e.Metrics.TotalGenTokens.Add(int64(len(gen)))
-	e.Metrics.LastDecodeMS = decodeMS
+	decodeTokPerS := 0.0
 	if decodeMS > 0 && len(gen) > 0 {
-		e.Metrics.LastDecodeTokPerS = float64(len(gen)) / (decodeMS / 1000.0)
+		decodeTokPerS = float64(len(gen)) / (decodeMS / 1000.0)
 	}
+	e.Metrics.SetLastDecode(decodeMS, decodeTokPerS)
 
 	return &GenerateResult{
 		Tokens:        gen,
