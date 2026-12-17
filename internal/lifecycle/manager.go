@@ -409,10 +409,7 @@ func (m *Manager) Status() Status {
 	if m.eng != nil {
 		st.Phase2RAMReady = m.eng.Metrics.Phase2RAMReady.Load()
 		st.VisionGateWaitSec = m.eng.Metrics.VisionGateWaitSec
-		st.VRAMExperts = m.eng.Metrics.VRAMExpertCount
-		st.RAMExperts = m.eng.Metrics.RAMExpertCount
-		st.VRAMExpertSegs = m.eng.Metrics.VRAMExpertSegs
-		st.RAMExpertSegs = m.eng.Metrics.RAMExpertSegs
+		st.VRAMExperts, st.RAMExperts, st.VRAMExpertSegs, st.RAMExpertSegs = m.eng.Metrics.GetTierCounts()
 	}
 	return st
 }

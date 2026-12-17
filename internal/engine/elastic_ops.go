@@ -364,10 +364,7 @@ func (e *Engine) countTierMetricsLocked() (vramCnt, ramCnt, spillCnt, ssdCnt, ra
 
 func (e *Engine) refreshTierMetricsLocked() (vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs int) {
 	vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs = e.countTierMetricsLocked()
-	e.Metrics.VRAMExpertCount = vramCnt
-	e.Metrics.RAMExpertCount = ramCnt + spillCnt
-	e.Metrics.VRAMExpertSegs = len(e.vramSegs)
-	e.Metrics.RAMExpertSegs = ramLoadedSegs
+	e.Metrics.setTierCounts(vramCnt, ramCnt+spillCnt, len(e.vramSegs), ramLoadedSegs)
 	return vramCnt, ramCnt, spillCnt, ssdCnt, ramLoadedSegs
 }
 

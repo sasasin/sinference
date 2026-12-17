@@ -2,8 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -14,17 +16,61 @@ import (
 	"github.com/sasasin/sinference/internal/vision"
 )
 
-const ModelID = "Qwen3.8-Flash-Next-UD-IQ2_XS"
+const (
+	ModelID              = "Qwen3.8-Flash-Next-UD-IQ2_XS"
+	DefaultQueueTimeout  = 30 * time.Second
+	DefaultRetryAfterSec = 2
+	DefaultMaxBodyBytes  = 64 << 20 // 64 MiB
+)
+
+// Options configures HTTP server request admission, queueing, and payload limits.
+type Options struct {
+	MaxQueue      int           // max waiting inference requests behind the active request (0 = reject immediately with 503)
+	QueueTimeout  time.Duration // max wait time in queue when MaxQueue > 0 (0 = wait until client disconnects)
+	RetryAfterSec int           // Retry-After header seconds on 503 responses (<= 0 defaults to DefaultRetryAfterSec)
+	MaxBodyBytes  int64         // max JSON request body size in bytes (<= 0 defaults to DefaultMaxBodyBytes)
+}
+
+func (o Options) normalized() Options {
+	if o.MaxQueue < 0 {
+		o.MaxQueue = 0
+	}
+	if o.QueueTimeout < 0 {
+		o.QueueTimeout = 0
+	}
+	if o.RetryAfterSec <= 0 {
+		o.RetryAfterSec = DefaultRetryAfterSec
+	}
+	if o.MaxBodyBytes <= 0 {
+		o.MaxBodyBytes = DefaultMaxBodyBytes
+	}
+	return o
+}
+
+// backendHooks allows unit tests to inject lightweight inference/tokenization/vision stubs
+// while exercising the full HTTP handler, admission gate, and SSE protocol logic.
+type backendHooks struct {
+	acquire  func() (*engine.Engine, *vision.Encoder, func(), error)
+	encode   func(eng *engine.Engine, rendered string) []int32
+	maxCtx   func(eng *engine.Engine) int
+	generate func(eng *engine.Engine, req engine.GenerateRequest) (*engine.GenerateResult, error)
+	decode   func(eng *engine.Engine, toks []int32) string
+	onVision func()
+}
 
 // Server exposes OpenAI (/v1/chat/completions, /v1/responses, /v1/models), Anthropic (/v1/messages),
 // lifecycle (/v1/load, /v1/unload, /load, /unload), and observability (/health, /metrics) endpoints.
 type Server struct {
-	eng     *engine.Engine
-	vis     *vision.Encoder
-	mgr     *lifecycle.Manager
-	reqSeq  atomic.Int64
-	started time.Time
-	mux     *http.ServeMux
+	eng           *engine.Engine
+	vis           *vision.Encoder
+	mgr           *lifecycle.Manager
+	gate          *admissionGate
+	retryAfterSec int
+	maxBodyBytes  int64
+	hooks         *backendHooks
+	reqSeq        atomic.Int64
+	started       time.Time
+	mux           *http.ServeMux
 }
 
 // SetVision attaches a standalone Vision encoder when Server is constructed via New(eng).
@@ -33,20 +79,36 @@ func (s *Server) SetVision(vis *vision.Encoder) {
 }
 
 func New(eng *engine.Engine) *Server {
+	return NewWithOptions(eng, Options{})
+}
+
+func NewWithOptions(eng *engine.Engine, opts Options) *Server {
+	opts = opts.normalized()
 	s := &Server{
-		eng:     eng,
-		started: time.Now(),
-		mux:     http.NewServeMux(),
+		eng:           eng,
+		gate:          newAdmissionGate(opts.MaxQueue, opts.QueueTimeout),
+		retryAfterSec: opts.RetryAfterSec,
+		maxBodyBytes:  opts.MaxBodyBytes,
+		started:       time.Now(),
+		mux:           http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
 }
 
 func NewWithManager(mgr *lifecycle.Manager) *Server {
+	return NewWithManagerOptions(mgr, Options{})
+}
+
+func NewWithManagerOptions(mgr *lifecycle.Manager, opts Options) *Server {
+	opts = opts.normalized()
 	s := &Server{
-		mgr:     mgr,
-		started: time.Now(),
-		mux:     http.NewServeMux(),
+		mgr:           mgr,
+		gate:          newAdmissionGate(opts.MaxQueue, opts.QueueTimeout),
+		retryAfterSec: opts.RetryAfterSec,
+		maxBodyBytes:  opts.MaxBodyBytes,
+		started:       time.Now(),
+		mux:           http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -70,6 +132,9 @@ func (s *Server) registerRoutes() {
 }
 
 func (s *Server) acquireEngine() (*engine.Engine, *vision.Encoder, func(), error) {
+	if s.hooks != nil && s.hooks.acquire != nil {
+		return s.hooks.acquire()
+	}
 	if s.mgr != nil {
 		eng, vis, err := s.mgr.Acquire()
 		if err != nil {
@@ -78,6 +143,99 @@ func (s *Server) acquireEngine() (*engine.Engine, *vision.Encoder, func(), error
 		return eng, vis, s.mgr.Release, nil
 	}
 	return s.eng, s.vis, func() {}, nil
+}
+
+func (s *Server) encodePrompt(eng *engine.Engine, rendered string) []int32 {
+	if s.hooks != nil && s.hooks.encode != nil {
+		return s.hooks.encode(eng, rendered)
+	}
+	return eng.Tokenizer.Encode(rendered, true)
+}
+
+func (s *Server) maxContextLength(eng *engine.Engine) int {
+	if s.hooks != nil && s.hooks.maxCtx != nil {
+		return s.hooks.maxCtx(eng)
+	}
+	return eng.MaxContextLength()
+}
+
+func (s *Server) runGenerate(eng *engine.Engine, req engine.GenerateRequest) (*engine.GenerateResult, error) {
+	if s.hooks != nil && s.hooks.generate != nil {
+		return s.hooks.generate(eng, req)
+	}
+	return eng.Generate(req)
+}
+
+func (s *Server) resultRawText(eng *engine.Engine, res *engine.GenerateResult) string {
+	if res.Text != "" || res.StoppedString != "" {
+		return res.Text
+	}
+	if s.hooks != nil && s.hooks.decode != nil {
+		return s.hooks.decode(eng, res.Tokens)
+	}
+	return eng.Tokenizer.Decode(res.Tokens, false)
+}
+
+func (s *Server) decodeRequestBody(w http.ResponseWriter, r *http.Request, dst any) (int, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return http.StatusRequestEntityTooLarge, fmt.Errorf("request body exceeds maximum size (%d bytes)", maxErr.Limit)
+		}
+		return http.StatusBadRequest, err
+	}
+	return 0, nil
+}
+
+func (s *Server) writeOpenAIError(w http.ResponseWriter, status int, errType, code, msg string) {
+	errObj := map[string]any{"message": msg}
+	if errType != "" {
+		errObj["type"] = errType
+	}
+	if code != "" {
+		errObj["code"] = code
+	}
+	writeJSON(w, status, map[string]any{"error": errObj})
+}
+
+func (s *Server) writeAnthropicError(w http.ResponseWriter, status int, errType, msg string) {
+	writeJSON(w, status, map[string]any{
+		"type":  "error",
+		"error": map[string]any{"type": errType, "message": msg},
+	})
+}
+
+func (s *Server) writeBusyError(w http.ResponseWriter, anthropic bool, msg string) {
+	w.Header().Set("Retry-After", strconv.Itoa(s.retryAfterSec))
+	if anthropic {
+		s.writeAnthropicError(w, http.StatusServiceUnavailable, "overloaded_error", msg)
+		return
+	}
+	s.writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "server_busy", msg)
+}
+
+func (s *Server) validatePromptTokens(promptLen, maxCtx int) error {
+	if promptLen == 0 {
+		return fmt.Errorf("empty prompt tokens")
+	}
+	if maxCtx > 0 && promptLen > maxCtx {
+		return &engine.ContextLengthError{PromptTokens: promptLen, MaxContext: maxCtx}
+	}
+	return nil
+}
+
+func (s *Server) acquireGate(w http.ResponseWriter, r *http.Request, anthropic bool) (func(), bool) {
+	rel, err := s.gate.Acquire(r.Context())
+	if err == nil {
+		return rel, true
+	}
+	if errors.Is(err, errServerBusy) || errors.Is(err, errQueueTimeout) {
+		s.writeBusyError(w, anthropic, err.Error())
+		return nil, false
+	}
+	// Request context canceled while waiting; client is already gone.
+	return nil, false
 }
 
 func (s *Server) snapshotEngine() *engine.Engine {
@@ -214,6 +372,7 @@ func (s *Server) handleVRAMReserve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	gs := s.gate.Stats()
 	if s.mgr != nil {
 		st := s.mgr.Status()
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -224,6 +383,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 			"loaded":               st.Loaded,
 			"vision_loaded":        st.VisionLoaded,
 			"phase2_ram_ready":     st.Phase2RAMReady,
+			"in_flight":            st.InFlight,
+			"queued_requests":      gs.Waiting,
+			"max_queue":            gs.MaxQueue,
 			"vram_experts":         st.VRAMExperts,
 			"ram_experts":          st.RAMExperts,
 			"vram_expert_segs":     st.VRAMExpertSegs,
@@ -235,16 +397,23 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		})
 		return
 	}
+	var vExp, rExp, vSegs, rSegs int
+	if s.eng != nil {
+		vExp, rExp, vSegs, rSegs = s.eng.Metrics.GetTierCounts()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":           "ok",
 		"model":            ModelID,
 		"uptime_sec":       time.Since(s.started).Seconds(),
 		"state":            "ready",
-		"loaded":           true,
-		"vram_experts":     s.eng.Metrics.VRAMExpertCount,
-		"ram_experts":      s.eng.Metrics.RAMExpertCount,
-		"vram_expert_segs": s.eng.Metrics.VRAMExpertSegs,
-		"ram_expert_segs":  s.eng.Metrics.RAMExpertSegs,
+		"loaded":           s.eng != nil,
+		"in_flight":        gs.Active,
+		"queued_requests":  gs.Waiting,
+		"max_queue":        gs.MaxQueue,
+		"vram_experts":     vExp,
+		"ram_experts":      rExp,
+		"vram_expert_segs": vSegs,
+		"ram_expert_segs":  rSegs,
 	})
 }
 
@@ -263,14 +432,28 @@ func (s *Server) handleModels(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	gs := s.gate.Stats()
 	eng := s.snapshotEngine()
 	if eng == nil {
 		if r.URL.Query().Get("format") == "json" || strings.Contains(r.Header.Get("Accept"), "application/json") {
-			writeJSON(w, http.StatusOK, map[string]any{"loaded": false})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"loaded":                       false,
+				"active_requests":              gs.Active,
+				"queued_requests":              gs.Waiting,
+				"max_queue":                    gs.MaxQueue,
+				"rejected_requests_total":      gs.Rejected,
+				"queue_timeout_requests_total": gs.TimedOut,
+			})
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		fmt.Fprintln(w, "sinference_loaded 0")
+		fmt.Fprintf(w, "# TYPE sinference_queued_requests gauge\nsinference_queued_requests %d\n", gs.Waiting)
+		fmt.Fprintf(w, "# TYPE sinference_max_queue gauge\nsinference_max_queue %d\n", gs.MaxQueue)
+		fmt.Fprintf(w, "# TYPE sinference_rejected_requests_total counter\nsinference_rejected_requests_total %d\n", gs.Rejected)
+		fmt.Fprintf(w, "# TYPE sinference_queue_timeout_requests_total counter\nsinference_queue_timeout_requests_total %d\n", gs.TimedOut)
+		fmt.Fprintf(w, "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running{model_name=%q} %d\n", ModelID, gs.Active)
+		fmt.Fprintf(w, "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{model_name=%q} %d\n", ModelID, gs.Waiting)
 		return
 	}
 	m := &eng.Metrics
@@ -291,42 +474,54 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	adaptSwaps := m.AdaptSwaps.Load()
 	es := eng.ElasticSnapshot()
 	activeReqs := m.ActiveRequests.Load()
-	ttftSec := m.LastPrefillMS / 1000.0
+	lastPrefillMS := m.LastPrefillMS()
+	lastDecodeMS := m.LastDecodeMS()
+	lastPrefillTPS := m.LastPrefillTokPerS()
+	lastDecodeTPS := m.LastDecodeTokPerS()
+	ttftSec := lastPrefillMS / 1000.0
 	tpotSec := 0.0
-	if m.LastDecodeTokPerS > 0 {
-		tpotSec = 1.0 / m.LastDecodeTokPerS
+	if lastDecodeTPS > 0 {
+		tpotSec = 1.0 / lastDecodeTPS
 	}
 	if r.URL.Query().Get("format") == "json" || strings.Contains(r.Header.Get("Accept"), "application/json") {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"loaded":                 true,
-			"phase2_ram_ready":       m.Phase2RAMReady.Load(),
-			"active_requests":        activeReqs,
-			"total_requests":         m.TotalRequests.Load(),
-			"prompt_tokens_total":    m.TotalPromptTokens.Load(),
-			"gen_tokens_total":       m.TotalGenTokens.Load(),
-			"expert_vram_hits":       hits,
-			"expert_ram_misses":      misses,
-			"expert_vram_hit_rate":   hitRate,
-			"vram_expert_count":      es.VRAMExperts,
-			"ram_expert_count":       es.RAMExperts,
-			"spill_expert_count":     es.SpillExperts,
-			"ssd_expert_count":       es.SSDExperts,
-			"load_duration_sec":      m.LoadDurationSec,
-			"last_prefill_ms":        m.LastPrefillMS,
-			"last_decode_ms":         m.LastDecodeMS,
-			"last_prefill_tok_per_s": m.LastPrefillTokPerS,
-			"last_decode_tok_per_s":  m.LastDecodeTokPerS,
-			"spec_windows":           specWins,
-			"spec_draft_tokens":      specDraft,
-			"spec_accepted_tokens":   specAcc,
-			"spec_acceptance_rate":   specAccRate,
-			"suffix_hits":            suffixHits,
-			"adapt_swaps":            adaptSwaps,
+			"loaded":                       true,
+			"phase2_ram_ready":             m.Phase2RAMReady.Load(),
+			"active_requests":              activeReqs,
+			"queued_requests":              gs.Waiting,
+			"max_queue":                    gs.MaxQueue,
+			"rejected_requests_total":      gs.Rejected,
+			"queue_timeout_requests_total": gs.TimedOut,
+			"total_requests":               m.TotalRequests.Load(),
+			"prompt_tokens_total":          m.TotalPromptTokens.Load(),
+			"gen_tokens_total":             m.TotalGenTokens.Load(),
+			"expert_vram_hits":             hits,
+			"expert_ram_misses":            misses,
+			"expert_vram_hit_rate":         hitRate,
+			"vram_expert_count":            es.VRAMExperts,
+			"ram_expert_count":             es.RAMExperts,
+			"spill_expert_count":           es.SpillExperts,
+			"ssd_expert_count":             es.SSDExperts,
+			"load_duration_sec":            m.LoadDurationSec,
+			"last_prefill_ms":              lastPrefillMS,
+			"last_decode_ms":               lastDecodeMS,
+			"last_prefill_tok_per_s":       lastPrefillTPS,
+			"last_decode_tok_per_s":        lastDecodeTPS,
+			"spec_windows":                 specWins,
+			"spec_draft_tokens":            specDraft,
+			"spec_accepted_tokens":         specAcc,
+			"spec_acceptance_rate":         specAccRate,
+			"suffix_hits":                  suffixHits,
+			"adapt_swaps":                  adaptSwaps,
 		})
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	fmt.Fprintln(w, "sinference_loaded 1")
+	fmt.Fprintf(w, "# TYPE sinference_queued_requests gauge\nsinference_queued_requests %d\n", gs.Waiting)
+	fmt.Fprintf(w, "# TYPE sinference_max_queue gauge\nsinference_max_queue %d\n", gs.MaxQueue)
+	fmt.Fprintf(w, "# TYPE sinference_rejected_requests_total counter\nsinference_rejected_requests_total %d\n", gs.Rejected)
+	fmt.Fprintf(w, "# TYPE sinference_queue_timeout_requests_total counter\nsinference_queue_timeout_requests_total %d\n", gs.TimedOut)
 	fmt.Fprintf(w, "# TYPE sinference_prompt_tokens_total counter\nsinference_prompt_tokens_total %d\n", m.TotalPromptTokens.Load())
 	fmt.Fprintf(w, "# TYPE sinference_generation_tokens_total counter\nsinference_generation_tokens_total %d\n", m.TotalGenTokens.Load())
 	fmt.Fprintf(w, "# TYPE sinference_expert_vram_hits_total counter\nsinference_expert_vram_hits_total %d\n", hits)
@@ -334,10 +529,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# TYPE sinference_expert_vram_hit_ratio gauge\nsinference_expert_vram_hit_ratio %.6f\n", hitRate)
 	fmt.Fprintf(w, "# TYPE sinference_tier_experts gauge\nsinference_tier_experts{tier=\"vram\"} %d\nsinference_tier_experts{tier=\"ram\"} %d\nsinference_tier_experts{tier=\"spill\"} %d\nsinference_tier_experts{tier=\"ssd\"} %d\n",
 		es.VRAMExperts, es.RAMExperts, es.SpillExperts, es.SSDExperts)
-	fmt.Fprintf(w, "# TYPE sinference_last_prefill_ms gauge\nsinference_last_prefill_ms %.2f\n", m.LastPrefillMS)
-	fmt.Fprintf(w, "# TYPE sinference_last_decode_ms gauge\nsinference_last_decode_ms %.2f\n", m.LastDecodeMS)
-	fmt.Fprintf(w, "# TYPE sinference_last_prefill_tok_per_sec gauge\nsinference_last_prefill_tok_per_sec %.2f\n", m.LastPrefillTokPerS)
-	fmt.Fprintf(w, "# TYPE sinference_last_decode_tok_per_sec gauge\nsinference_last_decode_tok_per_sec %.2f\n", m.LastDecodeTokPerS)
+	fmt.Fprintf(w, "# TYPE sinference_last_prefill_ms gauge\nsinference_last_prefill_ms %.2f\n", lastPrefillMS)
+	fmt.Fprintf(w, "# TYPE sinference_last_decode_ms gauge\nsinference_last_decode_ms %.2f\n", lastDecodeMS)
+	fmt.Fprintf(w, "# TYPE sinference_last_prefill_tok_per_sec gauge\nsinference_last_prefill_tok_per_sec %.2f\n", lastPrefillTPS)
+	fmt.Fprintf(w, "# TYPE sinference_last_decode_tok_per_sec gauge\nsinference_last_decode_tok_per_sec %.2f\n", lastDecodeTPS)
 	fmt.Fprintf(w, "# TYPE sinference_spec_windows_total counter\nsinference_spec_windows_total %d\n", specWins)
 	fmt.Fprintf(w, "# TYPE sinference_spec_draft_tokens_total counter\nsinference_spec_draft_tokens_total %d\n", specDraft)
 	fmt.Fprintf(w, "# TYPE sinference_spec_accepted_tokens_total counter\nsinference_spec_accepted_tokens_total %d\n", specAcc)
@@ -346,6 +541,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# TYPE sinference_adapt_swaps_total counter\nsinference_adapt_swaps_total %d\n", adaptSwaps)
 	// vLLM-compatible Prometheus metrics (Spec §8 / observability parity)
 	fmt.Fprintf(w, "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running{model_name=%q} %d\n", ModelID, activeReqs)
+	fmt.Fprintf(w, "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{model_name=%q} %d\n", ModelID, gs.Waiting)
 	fmt.Fprintf(w, "# TYPE vllm:prompt_tokens_total counter\nvllm:prompt_tokens_total{model_name=%q} %d\n", ModelID, m.TotalPromptTokens.Load())
 	fmt.Fprintf(w, "# TYPE vllm:generation_tokens_total counter\nvllm:generation_tokens_total{model_name=%q} %d\n", ModelID, m.TotalGenTokens.Load())
 	fmt.Fprintf(w, "# TYPE vllm:time_to_first_token_seconds gauge\nvllm:time_to_first_token_seconds{model_name=%q} %.6f\n", ModelID, ttftSec)
@@ -398,13 +594,6 @@ func parseOpenAIToolCalls(raw []struct {
 		out = append(out, ToolCall{ID: id, Name: tc.Function.Name, Arguments: args, ArgsJSON: tc.Function.Arguments})
 	}
 	return out
-}
-
-func resultRawText(eng *engine.Engine, res *engine.GenerateResult) string {
-	if res.Text != "" || res.StoppedString != "" {
-		return res.Text
-	}
-	return eng.Tokenizer.Decode(res.Tokens, false)
 }
 
 func extractTextContent(raw any) string {
@@ -465,23 +654,34 @@ type openAIChatRequest struct {
 
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	var req openAIChatRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": err.Error()}})
+	if status, err := s.decodeRequestBody(w, r, &req); err != nil {
+		s.writeOpenAIError(w, status, "invalid_request_error", "", err.Error())
 		return
 	}
-	eng, vis, release, err := s.acquireEngine()
+	releaseGate, ok := s.acquireGate(w, r, false)
+	if !ok {
+		return
+	}
+	defer releaseGate()
+
+	eng, vis, releaseEng, err := s.acquireEngine()
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"message": err.Error()}})
+		s.writeBusyError(w, false, err.Error())
 		return
 	}
-	defer release()
+	defer releaseEng()
 
 	msgs := make([]ChatMessage, 0, len(req.Messages))
 	var allImgs []encodedImage
 	for _, m := range req.Messages {
+		if s.hooks != nil && s.hooks.onVision != nil {
+			if _, ok := m.Content.([]any); ok {
+				s.hooks.onVision()
+			}
+		}
 		txt, imgs, err := extractMultimodalContent(m.Content, vis)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": err.Error()}})
+			s.writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "", err.Error())
 			return
 		}
 		msgs = append(msgs, ChatMessage{
@@ -532,17 +732,29 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	stopStrs := parseStopField(req.Stop)
 
 	rendered := RenderChatMLWithOptions(msgs, req.Tools, enableThink, ChatTemplateOptions{ReasoningEffort: req.ReasoningEffort})
-	promptIDs := eng.Tokenizer.Encode(rendered, true)
+	promptIDs := s.encodePrompt(eng, rendered)
+	if err := s.validatePromptTokens(len(promptIDs), s.maxContextLength(eng)); err != nil {
+		code := ""
+		var ctxErr *engine.ContextLengthError
+		if errors.As(err, &ctxErr) {
+			code = "context_length_exceeded"
+		}
+		s.writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", code, err.Error())
+		return
+	}
 	imgSpans, err := attachImageSpans(promptIDs, allImgs)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": err.Error()}})
+		s.writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "", err.Error())
+		return
+	}
+	if r.Context().Err() != nil {
 		return
 	}
 	reqID := fmt.Sprintf("chatcmpl-%d", s.reqSeq.Add(1))
 	created := time.Now().Unix()
 
 	if !req.Stream {
-		res, err := eng.Generate(engine.GenerateRequest{
+		res, err := s.runGenerate(eng, engine.GenerateRequest{
 			Ctx:          r.Context(),
 			PromptTokens: promptIDs,
 			ImageSpans:   imgSpans,
@@ -555,10 +767,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			if r.Context().Err() != nil {
 				return
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"message": err.Error()}})
+			var ctxErr *engine.ContextLengthError
+			if errors.As(err, &ctxErr) {
+				s.writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", err.Error())
+				return
+			}
+			s.writeOpenAIError(w, http.StatusInternalServerError, "server_error", "", err.Error())
 			return
 		}
-		parsed := ParseAssistantOutput(resultRawText(eng, res), enableThink)
+		parsed := ParseAssistantOutput(s.resultRawText(eng, res), enableThink)
 		finish := res.FinishReason
 		msg := map[string]any{"role": "assistant", "content": parsed.Content}
 		if parsed.Reasoning != "" {
@@ -628,7 +845,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, err := eng.Generate(engine.GenerateRequest{
+	res, err := s.runGenerate(eng, engine.GenerateRequest{
 		Ctx:          r.Context(),
 		PromptTokens: promptIDs,
 		ImageSpans:   imgSpans,
@@ -644,7 +861,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return true
 		},
 	})
-	if err == nil {
+	if err != nil {
+		if r.Context().Err() == nil {
+			sendRaw(map[string]any{
+				"error": map[string]any{"message": err.Error(), "type": "server_error"},
+			})
+		}
+	} else {
 		emitEvents(spParser.Flush())
 		fin := res.FinishReason
 		if spParser.HasToolCalls() {
@@ -694,16 +917,22 @@ type openAIResponsesRequest struct {
 
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	var req openAIResponsesRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	if status, err := s.decodeRequestBody(w, r, &req); err != nil {
+		s.writeOpenAIError(w, status, "invalid_request_error", "", err.Error())
 		return
 	}
-	eng, vis, release, err := s.acquireEngine()
+	releaseGate, ok := s.acquireGate(w, r, false)
+	if !ok {
+		return
+	}
+	defer releaseGate()
+
+	eng, vis, releaseEng, err := s.acquireEngine()
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error()})
+		s.writeBusyError(w, false, err.Error())
 		return
 	}
-	defer release()
+	defer releaseEng()
 
 	var msgs []ChatMessage
 	var allImgs []encodedImage
@@ -744,9 +973,14 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 				if role == "" {
 					role = "user"
 				}
+				if s.hooks != nil && s.hooks.onVision != nil {
+					if _, ok := m["content"].([]any); ok {
+						s.hooks.onVision()
+					}
+				}
 				txt, imgs, err := extractMultimodalContent(m["content"], vis)
 				if err != nil {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					s.writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "", err.Error())
 					return
 				}
 				msgs = append(msgs, ChatMessage{Role: role, Content: txt})
@@ -794,10 +1028,22 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	stopStrs := parseStopField(req.Stop)
 
 	rendered := RenderChatMLWithOptions(msgs, req.Tools, enableThink, ChatTemplateOptions{ReasoningEffort: effort})
-	promptIDs := eng.Tokenizer.Encode(rendered, true)
+	promptIDs := s.encodePrompt(eng, rendered)
+	if err := s.validatePromptTokens(len(promptIDs), s.maxContextLength(eng)); err != nil {
+		code := ""
+		var ctxErr *engine.ContextLengthError
+		if errors.As(err, &ctxErr) {
+			code = "context_length_exceeded"
+		}
+		s.writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", code, err.Error())
+		return
+	}
 	imgSpans, err := attachImageSpans(promptIDs, allImgs)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		s.writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "", err.Error())
+		return
+	}
+	if r.Context().Err() != nil {
 		return
 	}
 	respID := fmt.Sprintf("resp_%d", s.reqSeq.Add(1))
@@ -826,7 +1072,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !req.Stream {
-		res, err := eng.Generate(engine.GenerateRequest{
+		res, err := s.runGenerate(eng, engine.GenerateRequest{
 			Ctx: r.Context(), PromptTokens: promptIDs, ImageSpans: imgSpans,
 			MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP, StopStrings: stopStrs,
 		})
@@ -834,10 +1080,15 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			if r.Context().Err() != nil {
 				return
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			var ctxErr *engine.ContextLengthError
+			if errors.As(err, &ctxErr) {
+				s.writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", err.Error())
+				return
+			}
+			s.writeOpenAIError(w, http.StatusInternalServerError, "server_error", "", err.Error())
 			return
 		}
-		parsed := ParseAssistantOutput(resultRawText(eng, res), enableThink)
+		parsed := ParseAssistantOutput(s.resultRawText(eng, res), enableThink)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id": respID, "object": "response", "status": "completed", "model": ModelID,
 			"output_text": parsed.Content,
@@ -909,7 +1160,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, err := eng.Generate(engine.GenerateRequest{
+	res, err := s.runGenerate(eng, engine.GenerateRequest{
 		Ctx: r.Context(), PromptTokens: promptIDs, ImageSpans: imgSpans,
 		MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP, StopStrings: stopStrs,
 		OnToken: func(_ int32, text string) bool {
@@ -920,23 +1171,36 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			return true
 		},
 	})
-	if err == nil {
-		emitEvents(spParser.Flush())
-		parsed := ParsedOutput{
-			Reasoning: strings.TrimSpace(accReasoning.String()),
-			Content:   strings.TrimSpace(accContent.String()),
-			ToolCalls: accCalls,
+	if err != nil {
+		if r.Context().Err() == nil {
+			sendEvt("error", map[string]any{
+				"type": "error", "code": "server_error", "message": err.Error(),
+			})
+			sendEvt("response.failed", map[string]any{
+				"type": "response.failed",
+				"response": map[string]any{
+					"id": respID, "object": "response", "status": "failed", "model": ModelID,
+					"error": map[string]any{"code": "server_error", "message": err.Error()},
+				},
+			})
 		}
-		sendEvt("response.completed", map[string]any{
-			"type": "response.completed",
-			"response": map[string]any{
-				"id": respID, "object": "response", "status": "completed", "model": ModelID,
-				"output_text": parsed.Content,
-				"output":      buildOutput(parsed),
-				"usage":       map[string]any{"input_tokens": res.PromptTokens, "output_tokens": len(res.Tokens), "total_tokens": res.PromptTokens + len(res.Tokens)},
-			},
-		})
+		return
 	}
+	emitEvents(spParser.Flush())
+	parsed := ParsedOutput{
+		Reasoning: strings.TrimSpace(accReasoning.String()),
+		Content:   strings.TrimSpace(accContent.String()),
+		ToolCalls: accCalls,
+	}
+	sendEvt("response.completed", map[string]any{
+		"type": "response.completed",
+		"response": map[string]any{
+			"id": respID, "object": "response", "status": "completed", "model": ModelID,
+			"output_text": parsed.Content,
+			"output":      buildOutput(parsed),
+			"usage":       map[string]any{"input_tokens": res.PromptTokens, "output_tokens": len(res.Tokens), "total_tokens": res.PromptTokens + len(res.Tokens)},
+		},
+	})
 }
 
 type anthropicRequest struct {
@@ -966,16 +1230,22 @@ type anthropicRequest struct {
 
 func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	var req anthropicRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": err.Error()}})
+	if status, err := s.decodeRequestBody(w, r, &req); err != nil {
+		s.writeAnthropicError(w, status, "invalid_request_error", err.Error())
 		return
 	}
-	eng, vis, release, err := s.acquireEngine()
+	releaseGate, ok := s.acquireGate(w, r, true)
+	if !ok {
+		return
+	}
+	defer releaseGate()
+
+	eng, vis, releaseEng, err := s.acquireEngine()
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"type": "error", "error": map[string]any{"type": "overloaded_error", "message": err.Error()}})
+		s.writeBusyError(w, true, err.Error())
 		return
 	}
-	defer release()
+	defer releaseEng()
 
 	var msgs []ChatMessage
 	var allImgs []encodedImage
@@ -1026,9 +1296,12 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 				}
 			}
 			if len(imgBlocks) > 0 {
+				if s.hooks != nil && s.hooks.onVision != nil {
+					s.hooks.onVision()
+				}
 				txt, imgs, err := extractMultimodalContent(imgBlocks, vis)
 				if err != nil {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": err.Error()}})
+					s.writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 					return
 				}
 				textSB.WriteString(txt)
@@ -1051,7 +1324,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		}
 		txt, imgs, err := extractMultimodalContent(m.Content, vis)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": err.Error()}})
+			s.writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
 		msgs = append(msgs, ChatMessage{Role: m.Role, Content: txt})
@@ -1087,16 +1360,23 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	if req.RepetitionPenalty != nil {
 		sp.RepetitionPenalty = *req.RepetitionPenalty
 	}
-	promptIDs := eng.Tokenizer.Encode(RenderChatML(msgs, req.Tools, enableThink), true)
+	promptIDs := s.encodePrompt(eng, RenderChatML(msgs, req.Tools, enableThink))
+	if err := s.validatePromptTokens(len(promptIDs), s.maxContextLength(eng)); err != nil {
+		s.writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 	imgSpans, err := attachImageSpans(promptIDs, allImgs)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": err.Error()}})
+		s.writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	if r.Context().Err() != nil {
 		return
 	}
 	msgID := fmt.Sprintf("msg_%d", s.reqSeq.Add(1))
 
 	if !req.Stream {
-		res, err := eng.Generate(engine.GenerateRequest{
+		res, err := s.runGenerate(eng, engine.GenerateRequest{
 			Ctx: r.Context(), PromptTokens: promptIDs, ImageSpans: imgSpans,
 			MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP, StopStrings: req.StopSequences,
 		})
@@ -1104,10 +1384,15 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			if r.Context().Err() != nil {
 				return
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": err.Error()}})
+			var ctxErr *engine.ContextLengthError
+			if errors.As(err, &ctxErr) {
+				s.writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+				return
+			}
+			s.writeAnthropicError(w, http.StatusInternalServerError, "api_error", err.Error())
 			return
 		}
-		parsed := ParseAssistantOutput(resultRawText(eng, res), enableThink)
+		parsed := ParseAssistantOutput(s.resultRawText(eng, res), enableThink)
 		var content []map[string]any
 		if parsed.Reasoning != "" {
 			content = append(content, map[string]any{"type": "thinking", "thinking": parsed.Reasoning})
@@ -1219,7 +1504,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	res, err := eng.Generate(engine.GenerateRequest{
+	res, err := s.runGenerate(eng, engine.GenerateRequest{
 		Ctx: r.Context(), PromptTokens: promptIDs, ImageSpans: imgSpans,
 		MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP, StopStrings: req.StopSequences,
 		OnToken: func(_ int32, text string) bool {
@@ -1230,14 +1515,22 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			return true
 		},
 	})
-	if err == nil {
-		emitEvents(spParser.Flush())
+	if err != nil {
+		if r.Context().Err() == nil {
+			closeBlock()
+			sendEvt("error", map[string]any{
+				"type":  "error",
+				"error": map[string]any{"type": "api_error", "message": err.Error()},
+			})
+		}
+		return
 	}
+	emitEvents(spParser.Flush())
 	closeBlock()
 	outToks := 0
 	stopReason := "end_turn"
 	var stopSeq any
-	if err == nil && res != nil {
+	if res != nil {
 		outToks = len(res.Tokens)
 		if res.FinishReason == "length" {
 			stopReason = "max_tokens"

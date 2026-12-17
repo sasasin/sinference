@@ -39,6 +39,21 @@ func TestValidateMemoryFlags(t *testing.T) {
 	}
 }
 
+func TestValidateServerFlags(t *testing.T) {
+	if err := validateServerFlags(0, 30); err != nil {
+		t.Fatalf("valid defaults rejected: %v", err)
+	}
+	if err := validateServerFlags(4, 0); err != nil {
+		t.Fatalf("valid max-queue=4, queue-timeout=0 rejected: %v", err)
+	}
+	if err := validateServerFlags(-1, 30); err == nil {
+		t.Fatalf("expected error for negative max-queue")
+	}
+	if err := validateServerFlags(0, -1); err == nil {
+		t.Fatalf("expected error for negative queue-timeout")
+	}
+}
+
 func TestValidateModelFiles(t *testing.T) {
 	dir := t.TempDir()
 	touch := func(name string) string {
@@ -116,6 +131,10 @@ func TestSubcommandDispatch(t *testing.T) {
 		{"top help flag", []string{"-h"}, 0, "serve"},
 		{"help cmd", []string{"help"}, 0, "mtpconvert"},
 		{"help serve", []string{"help", "serve"}, 0, "Memory budget flags"},
+		{"help serve max-queue", []string{"help", "serve"}, 0, "-max-queue"},
+		{"help serve queue-timeout", []string{"help", "serve"}, 0, "-queue-timeout"},
+		{"serve negative max-queue", []string{"serve", "-max-queue", "-1"}, 2, "-max-queue must be >= 0"},
+		{"serve negative queue-timeout", []string{"serve", "-queue-timeout", "-5"}, 2, "-queue-timeout must be >= 0"},
 		{"serve removed vram-keep-mib", []string{"serve", "-vram-keep-mib", "2048"}, 2, "flag provided but not defined: -vram-keep-mib"},
 		{"serve removed shard3", []string{"serve", "-shard3", "foo.gguf"}, 2, "flag provided but not defined: -shard3"},
 		{"oracle removed shard3", []string{"oracle", "-shard3", "foo.gguf"}, 2, "flag provided but not defined: -shard3"},
