@@ -613,6 +613,7 @@ func (e *Engine) ensureQSAScoreBuffersWithBudget(st *SessionState, ws *prefill.W
 					}
 				}
 				if spilled > 0 {
+					e.pfAutoSpilledSegs += spilled
 					e.refreshTierMetricsLocked()
 					e.syncAllExpertTable()
 				}
@@ -789,6 +790,73 @@ func (e *Engine) GrowVRAMOneSegment() (restored int, compactedSegs int, reclaime
 	defer e.mu.Unlock()
 	e.elasticMu.Lock()
 	defer e.elasticMu.Unlock()
+	return e.growVRAMOneSegmentLocked()
+}
+
+// reclaimAutoSpilledPrefillVRAM releases transient long-context Prefill buffers (kvPfStage, and ws/ring
+// when >= 4 VRAM segments were borrowed, kvPfStage was active, or Decode is at >64K long context) and
+// restores all spilled hot experts back into Tier-1 VRAM before Decode, while leaving short/medium <=64K
+// multi-turn workspaces warm (zero thrash!).
+func (e *Engine) reclaimAutoSpilledPrefillVRAM(stPos int) {
+	if e.ownRegionShed {
+		return
+	}
+	e.elasticMu.Lock()
+	defer e.elasticMu.Unlock()
+	hasKVStage := e.kvPfStageK != nil
+	hasSpill := len(e.spillSegs) > 0 && len(e.vramSegs) < e.vramMaxSegs
+	if !hasKVStage && !hasSpill {
+		e.pfAutoSpilledSegs = 0
+		return
+	}
+	// Release transient >32K Prefill KV staging immediately (0 ms, never used by Decode, frees 1-2 GiB VRAM!)
+	if hasKVStage {
+		_ = e.waitKVPrefetch()
+		e.freeKVPrefillStage()
+	}
+	if !hasSpill {
+		e.pfAutoSpilledSegs = 0
+		return
+	}
+	// Only tear down Prefill ws/ring when heavy/long-context Prefill borrowed >= 4 segments, used kvPfStage,
+	// or Decode is entering >64K long context; otherwise keep ws warm for short/medium multi-turn!
+	if e.pfAutoSpilledSegs >= 4 || hasKVStage || stPos > 65536 {
+		e.prepareElasticOpLocked()
+		if e.pf != nil {
+			if e.pf.ws != nil {
+				e.pf.ws.Close()
+				e.pf.ws = nil
+			}
+			if e.pf.ring != nil {
+				e.pf.ring.Close()
+				e.pf.ring = nil
+			}
+			e.pf.wsCapped = false
+			e.pf.ringAutoUpgraded = false
+		}
+		e.pfAutoSpilledSegs = 0
+	}
+
+	keepReserve := uint64(384 << 20)
+	if e.keepVRAMMiB > 384 {
+		keepReserve = e.keepVRAMMiB << 20
+	}
+	for len(e.spillSegs) > 0 && len(e.vramSegs) < e.vramMaxSegs {
+		_, freeVRAM := e.QueryVRAMFreeBytes()
+		if freeVRAM < keepReserve+SegmentBytes {
+			break
+		}
+		restored, _, _, err := e.growVRAMOneSegmentLocked()
+		if err != nil || restored == 0 {
+			break
+		}
+	}
+	if len(e.spillSegs) == 0 {
+		e.pfAutoSpilledSegs = 0
+	}
+}
+
+func (e *Engine) growVRAMOneSegmentLocked() (restored int, compactedSegs int, reclaimedBytes uint64, err error) {
 	e.prepareElasticOpLocked()
 
 	if len(e.vramSegs) >= e.vramMaxSegs {

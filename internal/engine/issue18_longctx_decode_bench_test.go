@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -103,8 +104,8 @@ func extendSessionToPos(t *testing.T, eng *Engine, st *SessionState, targetExtPo
 		srcB := len(m.idxPool) / kd
 		if srcB >= 64 {
 			needF32 := targetBlocks * kd
-			if cap(m.idxPool) < needF32 {
-				grown := make([]float32, needF32)
+			if cap(m.idxPool) < needF32+1024*kd {
+				grown := make([]float32, needF32, needF32+1024*kd)
 				copy(grown, m.idxPool)
 				m.idxPool = grown
 			} else {
@@ -401,14 +402,19 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 		h0 := eng.Metrics.ExpertVRAMHits.Load()
 		m0 := eng.Metrics.ExpertRAMMisses.Load()
 
+		var ms0, ms1 runtime.MemStats
+		runtime.ReadMemStats(&ms0)
 		res, err := eng.Generate(GenerateRequest{
 			PromptTokens: reqToks,
 			MaxTokens:    maxTok,
 			Sampling:     SamplingParams{Temperature: 0},
 		})
+		runtime.ReadMemStats(&ms1)
 		if err != nil {
 			t.Fatalf("%s spec clean: %v", label, err)
 		}
+		gcCnt := ms1.NumGC - ms0.NumGC
+		gcPauseMS := float64(ms1.PauseTotalNs-ms0.PauseTotalNs) / 1e6
 		w := eng.Metrics.SpecWindows.Load() - w0
 		dr := eng.Metrics.SpecDraftTokens.Load() - d0
 		ac := eng.Metrics.SpecAcceptedTokens.Load() - a0
@@ -437,14 +443,25 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 			t.Fatalf("%s spec prof: %v", label, err)
 		}
 		n := float64(max(prof.Steps, 1))
-		t.Logf("[SPEC %-11s pos=%7d] CLEAN: %6.2f tok/s (%6.2f ms/win, %.2f tok/win, acc=%4.1f%% suf=%d/%d expHit=%5.1f%% gen=%d) | PROF ms/win(steps=%d,tok=%d): GDN=%.2f QSA1=%.2f QIdx=%.2f[p=%.2f s=%.2f tk=%.2f sl=%.2f] QSA2=%.2f(kvP=%.2f) CPU=%.2f LM=%.2f MTP=%.2f PopKV=%.2f Com=%.2f | kvMiss=%.1f/win",
-			label, st.Pos, cleanTPS, msPerWin, tpw, accPct, sf, w, hitPct, len(res.Tokens),
-			prof.Steps, len(res2.Tokens),
+		idxVRAM := 0
+		idxTotal := 0
+		for l := 0; l < eng.Cfg.BlockCount; l++ {
+			if eng.layers[l].isQSA && l < len(st.idxPoolS8Buf) && st.idxPoolS8Buf[l] != nil {
+				idxTotal++
+				if st.idxPoolS8VRAM[l] {
+					idxVRAM++
+				}
+			}
+		}
+		snap := eng.ElasticSnapshot()
+		t.Logf("[SPEC %-11s pos=%7d] CLEAN: %6.2f tok/s (%6.2f ms/win, %.2f tok/win, acc=%4.1f%% suf=%d/%d expHit=%5.1f%% gen=%d gc=%d/%.1fms) | PROF ms/win(steps=%d,tok=%d,1cb=%d,wide9+=%d,dInit=%.1fms): GDN=%.2f QSA1=%.2f QIdx=%.2f[p=%.2f s=%.2f tk=%.2f sl=%.2f] QSA2=%.2f(kvP=%.2f) CPU=%.2f LM=%.2f MTP=%.2f PopKV=%.2f Com=%.2f | kvMiss=%.1f/win | idxVRAM=%d/%d vramExp=%d ramExp=%d freeVRAM=%dMiB",
+			label, st.Pos, cleanTPS, msPerWin, tpw, accPct, sf, w, hitPct, len(res.Tokens), gcCnt, gcPauseMS,
+			prof.Steps, len(res2.Tokens), prof.Long1CBHits, prof.WideT9PlusCalls, prof.DraftInitMS,
 			prof.GDNPartAMS/n, prof.QSAPart1MS/n, prof.QSAIdxMS/n,
 			prof.QSAIdxPrepMS/n, prof.QSAIdxScoMS/n, prof.QSAIdxTopKMS/n, prof.QSAIdxSelMS/n,
 			prof.QSAPart2MS/n, prof.KVPrepMS/n, prof.CPUMissMS/n, prof.LMHeadMS/n,
 			prof.MTPDraftMS/n, prof.MTPPopKVMS/n, prof.CommitMS/n,
-			float64(prof.KVPageMisses)/n)
+			float64(prof.KVPageMisses)/n, idxVRAM, idxTotal, snap.VRAMExperts, snap.RAMExperts, snap.VRAMFreeBytes>>20)
 	}
 
 	// GPUProfiler snapshot at key lengths

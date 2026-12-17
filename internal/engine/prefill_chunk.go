@@ -494,6 +494,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 					}
 				}
 				if spilledSegs > 0 {
+					e.pfAutoSpilledSegs += spilledSegs
 					e.refreshTierMetricsLocked()
 					e.syncAllExpertTable()
 					needRing = e.Metrics.VRAMExpertCount < totalExps

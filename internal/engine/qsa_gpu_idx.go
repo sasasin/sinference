@@ -16,12 +16,17 @@ import (
 func (e *Engine) gpuDecodeIdxEnabled() bool {
 	return e.optInFast && !e.disableGPUDecodeIdx &&
 		e.pipeDecIdxNormQ != nil && e.pipeDecIdxPoolTail != nil &&
-		e.pipeDecIdxScorer != nil && e.pipeDecIdxTopK != nil &&
-		e.scDecIdxQDev != nil && e.scDecIdxTailK != nil && e.scDecIdxChosen != nil
+		e.pipeDecIdxScorer != nil && e.pipeDecIdxTopKHist != nil &&
+		e.pipeDecIdxTopKFilter != nil && e.pipeDecIdxTopKFinish != nil &&
+		e.scDecIdxQDev != nil && e.scDecIdxQS8 != nil &&
+		e.scDecIdxHist != nil && e.scDecIdxCand != nil &&
+		e.scDecIdxTailK != nil && e.scDecIdxChosen != nil
 }
 
-// initGPUDecodeIdx compiles the 4 GPU Decode QSA Block Indexer pipelines and allocates tiny fixed scratch buffers.
-// Score/GroupMax & per-layer S8 pool buffers are grown lazily only when context exceeds 2,051 tokens (0 B overhead on short ctx!).
+const decIdxCandCap = 16384
+
+// initGPUDecodeIdx compiles the GPU Decode QSA Block Indexer pipelines (OpSDot Scorer + Multi-WG 0-ULP Top-K)
+// and allocates tiny fixed scratch buffers. Score/GroupMax & per-layer S8 pool buffers are grown lazily only when context > 2,051.
 func (e *Engine) initGPUDecodeIdx() error {
 	e.disableGPUDecodeIdx = (os.Getenv("SINFERENCE_GPU_DECODE_IDX") == "0")
 	var err error
@@ -41,11 +46,36 @@ func (e *Engine) initGPUDecodeIdx() error {
 		return fmt.Errorf("Decode_QSATopKV2: %w", err)
 	}
 	e.registerPipeline(e.pipeDecIdxTopK, "Decode_QSAIdxTopKV2")
+	tkSz := uint32(unsafe.Sizeof(spirv.QSADecodeTopKPushConst{}))
+	if e.pipeDecIdxTopKHist, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeTopKHistShader(), tkSz, 32); err != nil {
+		return fmt.Errorf("QSADecodeTopKHist: %w", err)
+	}
+	e.registerPipeline(e.pipeDecIdxTopKHist, "Decode_QSAIdxTopKHist")
+	if e.pipeDecIdxTopKFilter, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeTopKFilterShader(), tkSz, 32); err != nil {
+		return fmt.Errorf("QSADecodeTopKFilter: %w", err)
+	}
+	e.registerPipeline(e.pipeDecIdxTopKFilter, "Decode_QSAIdxTopKFilter")
+	if e.pipeDecIdxTopKFinish, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeTopKFinishShader(), tkSz, 32); err != nil {
+		return fmt.Errorf("QSADecodeTopKFinish: %w", err)
+	}
+	e.registerPipeline(e.pipeDecIdxTopKFinish, "Decode_QSAIdxTopKFinish")
 
-	// 1. DEVICE_LOCAL scratch for IdxQ [MaxBatchT, 4, 128] f32 = 32 KiB
+	// 1. DEVICE_LOCAL scratch for IdxQ [MaxBatchT, 4, 128] f32 = 32 KiB + packed S8 Q = 9 KiB + Multi-WG TopK Hist/Cand = 2.1 MiB
 	qBytes := align64(uint64(MaxBatchT*e.Cfg.IdxHeads*e.Cfg.IdxKeyDim) * 4)
 	if e.scDecIdxQDev, err = e.vkCtx.CreateBuffer(qBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
 		return fmt.Errorf("scDecIdxQDev: %w", err)
+	}
+	qs8Bytes := align64(uint64(MaxBatchT*e.Cfg.IdxHeads*36) * 4)
+	if e.scDecIdxQS8, err = e.vkCtx.CreateBuffer(qs8Bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+		return fmt.Errorf("scDecIdxQS8: %w", err)
+	}
+	histBytes := align64(uint64(MaxBatchT*2052) * 4)
+	if e.scDecIdxHist, err = e.vkCtx.CreateBuffer(histBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+		return fmt.Errorf("scDecIdxHist: %w", err)
+	}
+	candBytes := align64(uint64(MaxBatchT*decIdxCandCap*2) * 4)
+	if e.scDecIdxCand, err = e.vkCtx.CreateBuffer(candBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+		return fmt.Errorf("scDecIdxCand: %w", err)
 	}
 
 	// 2. Host-visible tail buffer [12 QSA layers, 3 rows, 128 f32] = 18 KiB (prefer ReBAR, fallback HOST_CACHED)
@@ -82,18 +112,26 @@ func (e *Engine) closeGPUDecodeIdx() {
 	if e.vkCtx == nil {
 		return
 	}
-	for _, p := range []*vk.ComputePipeline{e.pipeDecIdxNormQ, e.pipeDecIdxPoolTail, e.pipeDecIdxScorer, e.pipeDecIdxTopK} {
+	for _, p := range []*vk.ComputePipeline{
+		e.pipeDecIdxNormQ, e.pipeDecIdxPoolTail, e.pipeDecIdxScorer, e.pipeDecIdxTopK,
+		e.pipeDecIdxTopKHist, e.pipeDecIdxTopKFilter, e.pipeDecIdxTopKFinish,
+	} {
 		if p != nil {
 			e.vkCtx.DestroyComputePipeline(p)
 		}
 	}
 	e.pipeDecIdxNormQ, e.pipeDecIdxPoolTail, e.pipeDecIdxScorer, e.pipeDecIdxTopK = nil, nil, nil, nil
-	for _, b := range []*vk.Buffer{e.scDecIdxQDev, e.scDecIdxTailK, e.scDecIdxChosen, e.scDecIdxScores, e.scDecIdxGroupMax} {
+	e.pipeDecIdxTopKHist, e.pipeDecIdxTopKFilter, e.pipeDecIdxTopKFinish = nil, nil, nil
+	for _, b := range []*vk.Buffer{
+		e.scDecIdxQDev, e.scDecIdxQS8, e.scDecIdxHist, e.scDecIdxCand,
+		e.scDecIdxTailK, e.scDecIdxChosen, e.scDecIdxScores, e.scDecIdxGroupMax,
+	} {
 		if b != nil {
 			e.vkCtx.DestroyBuffer(b)
 		}
 	}
-	e.scDecIdxQDev, e.scDecIdxTailK, e.scDecIdxChosen, e.scDecIdxScores, e.scDecIdxGroupMax = nil, nil, nil, nil, nil
+	e.scDecIdxQDev, e.scDecIdxQS8, e.scDecIdxHist, e.scDecIdxCand = nil, nil, nil, nil
+	e.scDecIdxTailK, e.scDecIdxChosen, e.scDecIdxScores, e.scDecIdxGroupMax = nil, nil, nil, nil
 	e.hDecIdxTailK, e.hDecIdxChosen = nil, nil
 	e.decIdxCapBlocks = 0
 }
@@ -394,7 +432,7 @@ func (e *Engine) cmdGPUDecodeIdx(cb *vk.CommandBuffer, st *SessionState, l int, 
 		Eps:             float32(cfg.RMSNormEps),
 		RoPEMScale:      e.ropeMScale,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxPoolTail, unsafe.Pointer(&pcTail), uint32(unsafe.Sizeof(pcTail)), 4, 1, 1)
+	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxPoolTail, unsafe.Pointer(&pcTail), uint32(unsafe.Sizeof(pcTail)), uint32((T+3)/4+1), 1, 1)
 
 	pcNQ := spirv.QSADecodeIdxNormQPushConst{
 		QAddr:           e.scDecIdxQDev.BDA,
@@ -406,6 +444,7 @@ func (e *Engine) cmdGPUDecodeIdx(cb *vk.CommandBuffer, st *SessionState, l int, 
 		T:               uint32(T),
 		Eps:             float32(cfg.RMSNormEps),
 		RoPEMScale:      e.ropeMScale,
+		HistZeroAddr:    e.scDecIdxHist.BDA,
 	}
 	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint32(unsafe.Sizeof(pcNQ)), 1, uint32(T), 1)
 	e.vkCtx.CmdBarrierCompute(cb)
@@ -421,24 +460,32 @@ func (e *Engine) cmdGPUDecodeIdx(cb *vk.CommandBuffer, st *SessionState, l int, 
 		NBlocks:         uint32(nBlocks),
 		GridStride:      512,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxScorer, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), 512, uint32((T+7)/8), 1)
+	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxScorer, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), 512, 1, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
 
-	pcTK := spirv.QSAScorerPushConst{
+	pcMTK := spirv.QSADecodeTopKPushConst{
 		ScoresAddr:       e.scDecIdxScores.BDA,
 		GroupMaxAddr:     e.scDecIdxGroupMax.BDA,
+		HistBufAddr:      e.scDecIdxHist.BDA,
+		CandBufAddr:      e.scDecIdxCand.BDA,
 		SelAddr:          e.scSel.BDA,
 		WidthsAddr:       e.scWidths.BDA,
+		ChosenBlocksAddr: chosenBDA,
+		LiveBasePosAddr:  liveBasePosBDA,
 		BasePos:          uint32(basePos),
 		T:                uint32(T),
 		NBlocks:          uint32(nBlocks),
 		ResidentCells:    0, // raw logical cell IDs -> resolved via ks.pageToSlotBuf (VRAM hit / SysRAM GTT miss)!
 		SelStride:        QSASelStride,
 		TopKBlocks:       uint32(cfg.IdxTopK / cfg.CompressRatio),
-		ChosenBlocksAddr: chosenBDA,
-		LiveBasePosAddr:  liveBasePosBDA,
+		NumPartWGs:       64,
+		CandCap:          decIdxCandCap,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxTopK, unsafe.Pointer(&pcTK), uint32(unsafe.Sizeof(pcTK)), uint32(T), 1, 1)
+	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxTopKHist, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), 64, uint32(T), 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxTopKFilter, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), 64, uint32(T), 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxTopKFinish, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), uint32(T), 1, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
 }
 
