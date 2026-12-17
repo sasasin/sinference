@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 	"unsafe"
@@ -259,9 +260,10 @@ type SessionState struct {
 	qsaKScale []*vk.Buffer // [resPages * lay.kScBytes]
 	qsaVScale []*vk.Buffer // [resPages * lay.vScBytes]
 	kvLayers  []*kvLayerStore
-	idxKRaw     []idxRawTail
-	idxPooled   [][]float32 // flat [nBlocks * IdxKeyDim] contiguous per QSA layer (used by GPU prefill & OPTIN=0)
-	idxPooledS8 [][]int8    // flat [nBlocks * IdxKeyDim] symmetric INT8 shadow (3.88x smaller DDR4 footprint for 190K decode!)
+	idxKRaw       []idxRawTail
+	idxPooled     [][]float32 // flat [nBlocks * IdxKeyDim] contiguous per QSA layer (demand-paged mmap -> 0 GC/realloc!)
+	idxPooledMmap [][]byte    // backing anonymous mmap per QSA layer (munmapped on DestroySession)
+	idxPooledS8   [][]int8    // flat [nBlocks * IdxKeyDim] symmetric INT8 shadow (3.88x smaller DDR4 footprint for 190K decode!)
 	idxPooledSc [][]float32 // [nBlocks] per-block INT8 scale shadow
 	idxDead     [][]float32
 
@@ -314,7 +316,30 @@ func (st *SessionState) syncIdxPooledS8(l, kd int) {
 	} else {
 		st.idxPooledSc[l] = st.idxPooledSc[l][:totalBlocks]
 	}
-	cpuexec.QuantizeBlocksS8(st.idxPooled[l][curBlocks*kd:], st.idxPooledS8[l][curBlocks*kd:], st.idxPooledSc[l][curBlocks:], totalBlocks-curBlocks, kd)
+	nNew := totalBlocks - curBlocks
+	if nNew < 4096 {
+		cpuexec.QuantizeBlocksS8(st.idxPooled[l][curBlocks*kd:], st.idxPooledS8[l][curBlocks*kd:], st.idxPooledSc[l][curBlocks:], nNew, kd)
+		return
+	}
+	const nW = 8
+	blk := (nNew + nW - 1) / nW
+	var wg sync.WaitGroup
+	for w := 0; w < nW; w++ {
+		lo := curBlocks + w*blk
+		if lo >= totalBlocks {
+			break
+		}
+		hi := lo + blk
+		if hi > totalBlocks {
+			hi = totalBlocks
+		}
+		wg.Add(1)
+		go func(lo, hi int) {
+			defer wg.Done()
+			cpuexec.QuantizeBlocksS8(st.idxPooled[l][lo*kd:hi*kd], st.idxPooledS8[l][lo*kd:hi*kd], st.idxPooledSc[l][lo:hi], hi-lo, kd)
+		}(lo, hi)
+	}
+	wg.Wait()
 }
 
 // Engine is the 3-tier Vulkan + AVX2 + io_uring inference engine for Qwen3.8-Flash-Next UD-IQ2_XS.
@@ -396,10 +421,20 @@ type Engine struct {
 	pipeMatVecQ4SoAT1    *vk.ComputePipeline
 
 	// Phase 14: SysRAM KV Streaming + Queue 2 Async Prefetch + 1M YaRN + Hadamard Quant KV (INT8/K8V4/Q4_0)
-	pipeKVScatter    *vk.ComputePipeline
-	pipeKVGather     *vk.ComputePipeline
-	pipeQSANormQuant *vk.ComputePipeline
-	pipeQSAAttnQuant *vk.ComputePipeline
+	pipeKVScatter        *vk.ComputePipeline
+	pipeKVGather         *vk.ComputePipeline
+	pipeKVCompactEvicted *vk.ComputePipeline
+	pipeQSANormQuant     *vk.ComputePipeline
+	pipeQSAAttnQuant     *vk.ComputePipeline
+	kvSelUsedBits        *vk.Buffer // [ceil(maxPages/32)] u32 DEVICE_LOCAL bitmask for selective KV staging (Pass 1)
+	kvSelLogPages        *vk.Buffer // [maxPages] u32 DEVICE_LOCAL compacted evicted logical pages (Pass 1)
+	kvSelIndirect        *vk.Buffer // 64 B DEVICE_LOCAL VkDispatchIndirectCommand {gridX, 1, 1, U} (Pass 1)
+	kvSelUsedBits2       *vk.Buffer // [ceil(maxPages/32)] u32 DEVICE_LOCAL bitmask for Pass 2 disjoint tail staging
+	kvSelLogPages2       *vk.Buffer // [maxPages] u32 DEVICE_LOCAL compacted evicted logical pages (Pass 2)
+	kvSelIndirect2       *vk.Buffer // 64 B DEVICE_LOCAL VkDispatchIndirectCommand {gridX, 1, 1, U} (Pass 2)
+	kvSelPageToStage     *vk.Buffer // [maxPages] u32 DEVICE_LOCAL logicalPage -> compact kvPfStage slot (0xFFFFFFFF=SysRAM fallback)
+	kvPfStageDesc        *vk.Buffer // 64 B ReBAR [6]u64 descriptor {stageK, stageV, stageKSc, stageVSc, pageToStage, sysDir}
+	hKVPfStageDesc       []uint64   // mapped view of kvPfStageDesc
 	kvQuant          KVQuantMode
 	kvFlags          uint32
 	maxCtx           int
@@ -419,13 +454,18 @@ type Engine struct {
 	hKVLogMap        []uint32
 	kvDecSlotBuf     [12]*vk.Buffer
 	hKVDecSlot       [12][]uint32
-	kvPfStageCapP    int // shared single-layer DEVICE_LOCAL GDDR6 prefix stage (reused across all 12 QSA layers!)
-	kvPfStageReadyP  int // number of prefix pages staged for kvPfStageLayer
-	kvPfStageLayer   int
-	kvPfStageK       *vk.Buffer
-	kvPfStageV       *vk.Buffer
-	kvPfStageKSc     *vk.Buffer
-	kvPfStageVSc     *vk.Buffer
+	kvPfStageCapP       int // shared single-layer DEVICE_LOCAL GDDR6 prefix stage (fallback when ws.Buf10K tail < pStart)
+	kvPfStageActiveCapP int // active compact stage slot capacity (ws.Buf10K tail alias or kvPfStageCapP)
+	kvPfStageReadyP     int // number of prefix pages staged for kvPfStageLayer
+	kvPfStageLayer      int
+	kvPfStageK          *vk.Buffer
+	kvPfStageV          *vk.Buffer
+	kvPfStageKSc        *vk.Buffer
+	kvPfStageVSc        *vk.Buffer
+	kvPfStageKBDA       uint64 // active stage BDAs (zero-VRAM aliased inside ws.Buf10K tail for INT8, or kvPfStage* buffers)
+	kvPfStageVBDA       uint64
+	kvPfStageKScBDA     uint64
+	kvPfStageVScBDA     uint64
 	cpStageBuf       *vk.Buffer // reusable HOST_CACHED staging buffer for off-heap 16K prefix checkpoints (~112 MiB, lazy)
 	hCPStage         []byte
 	checkpointIntv   int
@@ -2362,6 +2402,7 @@ func (e *Engine) NewSession() (*SessionState, error) {
 		kvLayers:          make([]*kvLayerStore, e.Cfg.BlockCount),
 		idxKRaw:           make([]idxRawTail, e.Cfg.BlockCount),
 		idxPooled:         make([][]float32, e.Cfg.BlockCount),
+		idxPooledMmap:     make([][]byte, e.Cfg.BlockCount),
 		idxPooledS8:       make([][]int8, e.Cfg.BlockCount),
 		idxPooledSc:       make([][]float32, e.Cfg.BlockCount),
 		idxDead:           make([][]float32, e.Cfg.BlockCount),
@@ -2440,6 +2481,16 @@ func (e *Engine) NewSession() (*SessionState, error) {
 				return nil, err
 			}
 			st.idxDead[l] = make([]float32, e.Cfg.IdxKeyDim)
+			// Reserve demand-paged anonymous virtual memory for idxPooled[l] (up to maxPages blocks):
+			// 0 physical RAM until touched, 0 bytes on Go heap (eliminates 1.5-2.9 GiB 2x append copies & GC pauses at 512K-1M!).
+			capF32 := maxPages * e.Cfg.IdxKeyDim
+			if capF32 > 0 {
+				capBytes := ((capF32 * 4) + 4095) &^ 4095
+				if raw, errM := syscall.Mmap(-1, 0, capBytes, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS); errM == nil && len(raw) >= capF32*4 {
+					st.idxPooledMmap[l] = raw
+					st.idxPooled[l] = unsafe.Slice((*float32)(unsafe.Pointer(&raw[0])), capF32)[:0]
+				}
+			}
 		} else {
 			var err error
 			if st.gdnStateBufs[l], err = allocDevOnly(gdnStateSz); err != nil {
@@ -2481,6 +2532,11 @@ func (e *Engine) DestroySession(st *SessionState) {
 		if l < len(st.kvLayers) && st.kvLayers[l] != nil {
 			st.kvLayers[l].Close(e.vkCtx)
 			st.kvLayers[l] = nil
+		}
+		if l < len(st.idxPooledMmap) && st.idxPooledMmap[l] != nil {
+			_ = syscall.Munmap(st.idxPooledMmap[l])
+			st.idxPooledMmap[l] = nil
+			st.idxPooled[l] = nil
 		}
 	}
 }
@@ -2531,7 +2587,14 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if e.layers[l].isQSA {
 			st.idxKRaw[l].Reset()
-			st.idxPooled[l] = st.idxPooled[l][:0]
+			if l < len(st.idxPooledMmap) && len(st.idxPooledMmap[l]) > 0 {
+				if len(st.idxPooled[l]) > 0 {
+					_ = syscall.Madvise(st.idxPooledMmap[l], syscall.MADV_DONTNEED)
+				}
+				st.idxPooled[l] = unsafe.Slice((*float32)(unsafe.Pointer(&st.idxPooledMmap[l][0])), len(st.idxPooledMmap[l])/4)[:0]
+			} else {
+				st.idxPooled[l] = st.idxPooled[l][:0]
+			}
 			st.idxPooledS8[l] = st.idxPooledS8[l][:0]
 			st.idxPooledSc[l] = st.idxPooledSc[l][:0]
 			if st.kvLayers[l] != nil {

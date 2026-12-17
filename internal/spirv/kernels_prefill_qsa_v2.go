@@ -1827,6 +1827,7 @@ func QSAPrefillAttnV5Shader() []uint32 {
 
 	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
 	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
+	tPtrFnU64 := kb.M.TypePointer(StorageFunction, kb.TU64)
 	vCV4Base := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vCV4Base, StorageFunction)
 	vJValid := kb.M.NewID()
@@ -1845,6 +1846,28 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	kb.M.Op(OpVariable, tPtrFnF32, vKScN, StorageFunction)
 	vVScN := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnF32, vVScN, StorageFunction)
+	vEffBuf0 := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vEffBuf0, StorageFunction)
+	vEffBuf1 := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vEffBuf1, StorageFunction)
+	vEffBuf2 := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vEffBuf2, StorageFunction)
+	vSysKBase := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vSysKBase, StorageFunction)
+	vSysVBase := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vSysVBase, StorageFunction)
+	vSysKScBase := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vSysKScBase, StorageFunction)
+	vSysVScBase := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vSysVScBase, StorageFunction)
+	vP2StageAddr := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vP2StageAddr, StorageFunction)
+	vSysDirAddr := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vSysDirAddr, StorageFunction)
+	vEffPageTmp := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vEffPageTmp, StorageFunction)
+	vSysInfoTmp := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vSysInfoTmp, StorageFunction)
 	var vAcc [2][8]uint32 // ONLY 16 VGPRs!
 	for g := 0; g < 2; g++ {
 		for k := 0; k < 8; k++ {
@@ -1889,10 +1912,47 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	sysVScAddr := kb.LoadPC(16, kb.TU64)
 	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
 	cInvalidSlot := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
+	cSegShift := kb.M.ConstantU32(kb.TU32, KVSysSegShift)
+	cSegMask := kb.M.ConstantU32(kb.TU32, KVSysSegMask)
 	hasP2S := kb.INeU64(p2sAddr, cU64Zero)
 	hasSys := kb.INeU64(sysKAddr, cU64Zero)
+	isSysSeg := kb.INe(kb.BitAnd(kvFlags, kb.C8), kb.C0)
+	isCompactStage := kb.INe(kb.BitAnd(kvFlags, kb.C16), kb.C0)
+	kb.M.Op(OpStore, vSysKBase, sysKAddr)
+	kb.M.Op(OpStore, vSysVBase, sysVAddr)
+	kb.M.Op(OpStore, vSysKScBase, sysKScAddr)
+	kb.M.Op(OpStore, vSysVScBase, sysVScAddr)
+	kb.M.Op(OpStore, vP2StageAddr, cU64Zero)
+	kb.M.Op(OpStore, vSysDirAddr, sysKAddr)
+	kb.If(isCompactStage, func() {
+		descU64 := kb.U64ToBuf(kb.PtrBufU64, sysKAddr)
+		kb.M.Op(OpStore, vSysKBase, kb.LoadU64(descU64, kb.C0))
+		kb.M.Op(OpStore, vSysVBase, kb.LoadU64(descU64, kb.C1))
+		kb.M.Op(OpStore, vSysKScBase, kb.LoadU64(descU64, kb.C2))
+		kb.M.Op(OpStore, vSysVScBase, kb.LoadU64(descU64, kb.C3))
+		kb.M.Op(OpStore, vP2StageAddr, kb.LoadU64(descU64, kb.C4))
+		kb.M.Op(OpStore, vSysDirAddr, kb.LoadU64(descU64, kb.C5))
+	})
+	effSysK := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU64, effSysK, vSysKBase)
+	effSysV := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU64, effSysV, vSysVBase)
+	effSysKSc := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU64, effSysKSc, vSysKScBase)
+	effSysVSc := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU64, effSysVSc, vSysVScBase)
+	p2StageAddr := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU64, p2StageAddr, vP2StageAddr)
+	sysDirAddr := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU64, sysDirAddr, vSysDirAddr)
+	sysDirU64 := kb.U64ToBuf(kb.PtrBufU64, sysDirAddr)
+	p2StageBuf := kb.U64ToBuf(kb.PtrBufU32, p2StageAddr)
 	p2sBuf := kb.U64ToBuf(kb.PtrBufU32, p2sAddr)
 	isPaged := kb.INe(kb.BitAnd(kvFlags, kb.C1), kb.C0)
+	// Returns (cellHead, sysInfo):
+	//   sysInfo == 0: VRAM resident
+	//   sysInfo == 1: linear or compact GDDR6 stage (effSysK/V/KSc/VSc)
+	//   (sysInfo & 2) != 0: segmented SysRAM GTT (segIdx = sysInfo >> 2)
 	resolveCellHead := func(slot uint32) (uint32, uint32) {
 		logPage := kb.Shr(slot, kb.C2)
 		kb.M.Op(OpStore, vVPageTmp, logPage)
@@ -1902,10 +1962,58 @@ func QSAPrefillAttnV5Shader() []uint32 {
 		vp := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, vp, vVPageTmp)
 		isSys := kb.LogAnd(hasSys, kb.IEq(vp, cInvalidSlot))
-		effPage := kb.Select(kb.TU32, isSys, logPage, vp)
+		kb.M.Op(OpStore, vEffPageTmp, vp)
+		kb.M.Op(OpStore, vSysInfoTmp, kb.C0)
+		kb.If(isSys, func() {
+			kb.IfElse(isCompactStage, func() {
+				stSlot := kb.LoadU32(p2StageBuf, logPage)
+				inStage := kb.INe(stSlot, cInvalidSlot)
+				kb.M.Op(OpStore, vEffPageTmp, kb.Select(kb.TU32, inStage, stSlot, kb.BitAnd(logPage, cSegMask)))
+				kb.M.Op(OpStore, vSysInfoTmp, kb.Select(kb.TU32, inStage, kb.C1, kb.BitOr(kb.Shl(kb.Shr(logPage, cSegShift), kb.C2), kb.C2)))
+			}, func() {
+				kb.M.Op(OpStore, vEffPageTmp, kb.Select(kb.TU32, isSysSeg, kb.BitAnd(logPage, cSegMask), logPage))
+				kb.M.Op(OpStore, vSysInfoTmp, kb.Select(kb.TU32, isSysSeg, kb.BitOr(kb.Shl(kb.Shr(logPage, cSegShift), kb.C2), kb.C2), kb.C1))
+			})
+		})
+		effPage := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, effPage, vEffPageTmp)
+		sysInfo := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, sysInfo, vSysInfoTmp)
 		pagedCH := kb.BitOr(kb.Shl(kb.IAdd(kb.Shl(effPage, kb.C1), kvh), kb.C2), kb.BitAnd(slot, kb.C3))
 		flatCH := kb.IAdd(kb.IMul(slot, kb.C2), kvh)
-		return kb.Select(kb.TU32, isPaged, pagedCH, flatCH), isSys
+		return kb.Select(kb.TU32, isPaged, pagedCH, flatCH), sysInfo
+	}
+	resolveKScVSc := func(sysInfo uint32) (uint32, uint32, uint32) {
+		isSys := kb.INe(sysInfo, kb.C0)
+		useSeg := kb.INe(kb.BitAnd(sysInfo, kb.C2), kb.C0)
+		kb.M.Op(OpStore, vEffBuf0, kb.Select(kb.TU64, isSys, effSysK, kCacheAddr))
+		kb.M.Op(OpStore, vEffBuf1, kb.Select(kb.TU64, isSys, effSysKSc, kScAddr))
+		kb.M.Op(OpStore, vEffBuf2, kb.Select(kb.TU64, isSys, effSysVSc, vScAddr))
+		kb.If(useSeg, func() {
+			dirBase := kb.Shl(kb.Shr(sysInfo, kb.C2), kb.C2)
+			kb.M.Op(OpStore, vEffBuf0, kb.LoadU64(sysDirU64, dirBase))
+			kb.M.Op(OpStore, vEffBuf1, kb.LoadU64(sysDirU64, kb.IAdd(dirBase, kb.C2)))
+			kb.M.Op(OpStore, vEffBuf2, kb.LoadU64(sysDirU64, kb.IAdd(dirBase, kb.C3)))
+		})
+		a0 := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, a0, vEffBuf0)
+		a1 := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, a1, vEffBuf1)
+		a2 := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, a2, vEffBuf2)
+		return kb.U64ToBuf(kb.PtrBufVec4U32, a0), kb.U64ToBuf(kb.PtrBufF32, a1), kb.U64ToBuf(kb.PtrBufF32, a2)
+	}
+	resolveV := func(sysInfo uint32) uint32 {
+		isSys := kb.INe(sysInfo, kb.C0)
+		useSeg := kb.INe(kb.BitAnd(sysInfo, kb.C2), kb.C0)
+		kb.M.Op(OpStore, vEffBuf0, kb.Select(kb.TU64, isSys, effSysV, vCacheAddr))
+		kb.If(useSeg, func() {
+			dirBase := kb.Shl(kb.Shr(sysInfo, kb.C2), kb.C2)
+			kb.M.Op(OpStore, vEffBuf0, kb.LoadU64(sysDirU64, kb.IAdd(dirBase, kb.C1)))
+		})
+		a0 := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, a0, vEffBuf0)
+		return kb.U64ToBuf(kb.PtrBufVec4U32, a0)
 	}
 
 	c31 := kb.M.ConstantU32(kb.TU32, 31)
@@ -2021,16 +2129,16 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	resolveLeaderBroadcast := func(siSafe uint32) (uint32, uint32) {
 		kb.If(isTokLeader, func() {
 			sl := kb.LoadU32NT(selBuf, kb.IAdd(selBase, siSafe))
-			ch, isS := resolveCellHead(sl)
+			ch, sysInfo := resolveCellHead(sl)
 			kb.M.Op(OpStore, vChTmp, ch)
-			kb.M.Op(OpStore, vSysTmp, kb.Select(kb.TU32, isS, kb.C1, kb.C0))
+			kb.M.Op(OpStore, vSysTmp, sysInfo)
 		})
 		chL := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, chL, vChTmp)
 		sysL := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, sysL, vSysTmp)
 		chB := kb.SubgroupShuffleU32(chL, laneGrpBase)
-		sysB := kb.INe(kb.SubgroupShuffleU32(sysL, laneGrpBase), kb.C0)
+		sysB := kb.SubgroupShuffleU32(sysL, laneGrpBase)
 		return chB, sysB
 	}
 
@@ -2045,10 +2153,8 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	kb.If(kb.UGt(width, kb.C0), func() {
 		jValid0 := kb.ULt(tokJ, width)
 		siSafe0 := kb.Select(kb.TU32, jValid0, tokJ, kb.C0)
-		ch0, isSys0 := resolveLeaderBroadcast(siSafe0)
-		kCacheV40 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.Select(kb.TU64, isSys0, sysKAddr, kCacheAddr))
-		kScBuf0 := kb.U64ToBuf(kb.PtrBufF32, kb.Select(kb.TU64, isSys0, sysKScAddr, kScAddr))
-		vScBuf0 := kb.U64ToBuf(kb.PtrBufF32, kb.Select(kb.TU64, isSys0, sysVScAddr, vScAddr))
+		ch0, sysInfo0 := resolveLeaderBroadcast(siSafe0)
+		kCacheV40, kScBuf0, vScBuf0 := resolveKScVSc(sysInfo0)
 		kb.If(isTokLeader, func() {
 			kSc0 := kb.Select(kb.TF32, jValid0, kb.LoadF32(kScBuf0, ch0), kb.CF0)
 			vSc0 := kb.Select(kb.TF32, jValid0, kb.LoadF32(vScBuf0, ch0), kb.CF0)
@@ -2058,7 +2164,7 @@ func QSAPrefillAttnV5Shader() []uint32 {
 		cV40 := kb.IAdd(kb.Shl(ch0, kb.C4), colPart)
 		kb.M.Op(OpStore, vCV4Base, cV40)
 		kb.M.Op(OpStore, vJValid, kb.Select(kb.TU32, jValid0, kb.C1, kb.C0))
-		kb.M.Op(OpStore, vIsSys, kb.Select(kb.TU32, isSys0, kb.C1, kb.C0))
+		kb.M.Op(OpStore, vIsSys, sysInfo0)
 		for v4i := uint32(0); v4i < 4; v4i++ {
 			kv4 := kb.LoadVec4U32(kCacheV40, kb.IAdd(cV40, kb.M.ConstantU32(kb.TU32, v4i*4)))
 			for wi := uint32(0); wi < 4; wi++ {
@@ -2077,7 +2183,7 @@ func QSAPrefillAttnV5Shader() []uint32 {
 		jValid := kb.INe(jvU32, kb.C0)
 		isSysU32 := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, isSysU32, vIsSys)
-		vCacheV4Cur := kb.U64ToBuf(kb.PtrBufVec4U32, kb.Select(kb.TU64, kb.INe(isSysU32, kb.C0), sysVAddr, vCacheAddr))
+		vCacheV4Cur := resolveV(isSysU32)
 
 		// 1. Overlap 4x coalesced V prefetch from L3 WITH 8 Q.K WMMAs (1-term S8 Q: 2x fewer WMMAs, -40 VGPRs!)
 		var vPref [4]uint32
@@ -2183,19 +2289,17 @@ func QSAPrefillAttnV5Shader() []uint32 {
 		kb.If(isTokLeader, func() {
 			slN := kb.M.NewID()
 			kb.M.Op(OpLoad, kb.TU32, slN, vSlotTmp)
-			chL, isSL := resolveCellHead(slN)
+			chL, sysInfoL := resolveCellHead(slN)
 			kb.M.Op(OpStore, vChTmp, chL)
-			kb.M.Op(OpStore, vSysTmp, kb.Select(kb.TU32, isSL, kb.C1, kb.C0))
+			kb.M.Op(OpStore, vSysTmp, sysInfoL)
 		})
 		chTmp := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, chTmp, vChTmp)
 		sysTmp := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, sysTmp, vSysTmp)
 		chN := kb.SubgroupShuffleU32(chTmp, laneGrpBase)
-		isSysN := kb.INe(kb.SubgroupShuffleU32(sysTmp, laneGrpBase), kb.C0)
-		kCacheV4N := kb.U64ToBuf(kb.PtrBufVec4U32, kb.Select(kb.TU64, isSysN, sysKAddr, kCacheAddr))
-		kScBufN := kb.U64ToBuf(kb.PtrBufF32, kb.Select(kb.TU64, isSysN, sysKScAddr, kScAddr))
-		vScBufN := kb.U64ToBuf(kb.PtrBufF32, kb.Select(kb.TU64, isSysN, sysVScAddr, vScAddr))
+		sysInfoN := kb.SubgroupShuffleU32(sysTmp, laneGrpBase)
+		kCacheV4N, kScBufN, vScBufN := resolveKScVSc(sysInfoN)
 		cV4N := kb.IAdd(kb.Shl(chN, kb.C4), colPart)
 		var kPref [4]uint32
 		for v4i := uint32(0); v4i < 4; v4i++ {
@@ -2264,7 +2368,7 @@ func QSAPrefillAttnV5Shader() []uint32 {
 			}
 			kb.M.Op(OpStore, vCV4Base, cV4N)
 			kb.M.Op(OpStore, vJValid, kb.Select(kb.TU32, jValidN, kb.C1, kb.C0))
-			kb.M.Op(OpStore, vIsSys, kb.Select(kb.TU32, isSysN, kb.C1, kb.C0))
+			kb.M.Op(OpStore, vIsSys, sysInfoN)
 			kb.WorkgroupBarrier() // Barrier #4 (next K ready!)
 		})
 	})

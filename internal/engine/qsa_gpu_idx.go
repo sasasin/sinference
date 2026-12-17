@@ -2,11 +2,13 @@ package engine
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/spirv"
 	"github.com/sasasin/sinference/internal/vk"
 )
@@ -199,11 +201,16 @@ func (e *Engine) ensureSessionIdxPoolS8(st *SessionState, l int, needBlocks int)
 	}
 	sz := align64(uint64(capB) * 36 * 4)
 
-	// Decide VRAM (ReBAR) vs GTT based on live free VRAM (preserve >= 256 MiB headroom above KeepVRAMMiB/floor)
+	// Decide VRAM (ReBAR) vs GTT based on live free VRAM.
+	// During >256K Prefill (e.pf != nil), reserve 768 MiB so 1M kvPfStage (975 MiB) never starves or spills hot VRAM experts;
+	// copying compact S8 (33 MiB) from HOST_CACHED GTT takes <0.8 ms/layer vs >600 ms for expert spilling!
 	useVRAM := false
 	_, freeVRAM := e.QueryVRAMFreeBytes()
-	// Estimate remaining QSA layers that will likely grow alongside layer l so we stay safely within VRAM budget
 	reserve := uint64(256<<20) + sz
+	if e.pf != nil && needBlocks > 65536 {
+		// Preserve >= 384 MiB vkFree headroom so AMDGPU TTM never evicts ws.Buf10K/RFull and ensureQSAScoreBuffers never spills!
+		reserve = uint64(384<<20) + sz
+	}
 	if freeVRAM > reserve {
 		useVRAM = true
 	}
@@ -231,64 +238,90 @@ func (e *Engine) ensureSessionIdxPoolS8(st *SessionState, l int, needBlocks int)
 	newU32 := unsafe.Slice((*uint32)(ptr), capB*36)
 	newF32 := unsafe.Slice((*float32)(ptr), capB*36)
 
-	// Preserve already-synced blocks on 2x growth (or let syncSessionIdxPoolS8 bulk-repack cleanly from CPU cache!)
-	if st.idxPoolS8Buf[l] != nil {
-		e.vkCtx.DestroyBuffer(st.idxPoolS8Buf[l])
+	// Preserve already-synced blocks on 2x growth via fast GPU-to-GPU copy (0.03 ms on GDDR6 vs 30+ ms CPU WC repack!)
+	oldBuf := st.idxPoolS8Buf[l]
+	oldSynced := st.idxPoolS8Synced[l]
+	if oldSynced > capB {
+		oldSynced = capB
+	}
+	copiedOnGPU := false
+	if oldBuf != nil && oldSynced > 0 && e.kvCB != nil && e.pipeCopyVec4 != nil {
+		if errW := e.waitKVPrefetch(); errW == nil {
+			if errB := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); errB == nil {
+				e.cmdCopyBytes(e.kvCB, oldBuf.BDA, buf.BDA, uint64(oldSynced)*36*4)
+				if errE := e.vkCtx.EndCmd(e.kvCB); errE == nil {
+					if errS := e.vkCtx.SubmitAndWait(e.kvQueue, e.kvCB); errS == nil {
+						copiedOnGPU = true
+					}
+				}
+			}
+		}
+	}
+	if oldBuf != nil {
+		e.vkCtx.DestroyBuffer(oldBuf)
 	}
 	st.idxPoolS8Buf[l] = buf
 	st.hIdxPoolS8U32[l] = newU32
 	st.hIdxPoolS8F32[l] = newF32
 	st.idxPoolS8Cap[l] = capB
 	st.idxPoolS8VRAM[l] = isVRAM
-	// Mark synced=0 so caller repacks from L2/L3-cached st.idxPooledS8 (faster than reading back from WC ReBAR!)
-	st.idxPoolS8Synced[l] = 0
+	if copiedOnGPU {
+		st.idxPoolS8Synced[l] = oldSynced
+	} else {
+		st.idxPoolS8Synced[l] = 0
+	}
 	st.idxPoolS8Gen++
 	return nil
 }
 
-// syncSessionIdxPoolS8 incrementally packs any unsynced CPU S8 indexer blocks [synced..totalB-1] into GPU idxPoolS8Buf[l].
-// During steady Decode, QSADecodePoolTailS8 updates idxPoolS8Buf[l] directly on GPU, so synced == totalB -> 0.000 ms!
-func (e *Engine) syncSessionIdxPoolS8(st *SessionState, l int, needBlocks int) error {
+// syncSessionIdxPoolS8PackOnly quantizes & packs [cur..totalB-1] into an ALREADY-ALLOCATED st.idxPoolS8Buf[l]
+// using pure CPU + mapped memory writes (zero Vulkan API calls -> safe to overlap asynchronously behind GDN layers!).
+func (e *Engine) syncSessionIdxPoolS8PackOnly(st *SessionState, l int, maxWorkers int) bool {
 	kd := e.Cfg.IdxKeyDim
 	totalB := len(st.idxPooled[l]) / kd
-	if needBlocks < totalB {
-		needBlocks = totalB
-	}
-	if needBlocks == 0 {
-		needBlocks = 1
-	}
-	if err := e.ensureSessionIdxPoolS8(st, l, needBlocks); err != nil {
-		return err
+	if st.idxPoolS8Buf[l] == nil || st.idxPoolS8Cap[l] < totalB {
+		return false
 	}
 	if st.idxPoolS8Synced[l] > totalB {
 		st.idxPoolS8Synced[l] = totalB
 	}
 	cur := st.idxPoolS8Synced[l]
 	if cur >= totalB {
-		return nil
+		return false
 	}
-	// Ensure CPU symmetric S8 shadow is up to date (12-core AVX2 quantized)
-	st.syncIdxPooledS8(l, kd)
-	srcS8 := st.idxPooledS8[l]
-	srcSc := st.idxPooledSc[l]
+	// Quantize st.idxPooled[l][cur..totalB-1] directly in 16-block L1 stack tiles -> burst WC copy into dstU32!
+	// Avoids allocating 384-768 MiB of Go heap shadow slices (st.idxPooledS8) -> eliminates ~90 ms Go GC Mark Assist pauses!
+	srcF32 := st.idxPooled[l]
 	dstU32 := st.hIdxPoolS8U32[l]
-	dstF32 := st.hIdxPoolS8F32[l]
 
 	nNew := totalB - cur
 	packRange := func(lo, hi int) {
-		for b := lo; b < hi; b++ {
-			sBase := b * 128
-			dBase := b * 36
-			// Copy 128 bytes (32 u32s) directly via unsafe slice copy (zero per-byte shifts!)
-			srcU32 := unsafe.Slice((*uint32)(unsafe.Pointer(&srcS8[sBase])), 32)
-			copy(dstU32[dBase:dBase+32], srcU32)
-			dstF32[dBase+32] = srcSc[b]
+		var tmpS8 [16 * 128]int8
+		var tmpSc [16]float32
+		var tmp [16 * 36]uint32
+		for b := lo; b < hi; {
+			n := hi - b
+			if n > 16 {
+				n = 16
+			}
+			cpuexec.QuantizeBlocksS8(srcF32[b*128:(b+n)*128], tmpS8[:n*128], tmpSc[:n], n, 128)
+			for i := 0; i < n; i++ {
+				tBase := i * 36
+				srcU32 := unsafe.Slice((*uint32)(unsafe.Pointer(&tmpS8[i*128])), 32)
+				copy(tmp[tBase:tBase+32], srcU32)
+				tmp[tBase+32] = math.Float32bits(tmpSc[i])
+				tmp[tBase+33] = 0
+				tmp[tBase+34] = 0
+				tmp[tBase+35] = 0
+			}
+			copy(dstU32[b*36:(b+n)*36], tmp[:n*36])
+			b += n
 		}
 	}
-	if nNew < 4096 {
+	if nNew < 4096 || maxWorkers <= 1 {
 		packRange(cur, totalB)
 	} else {
-		const nW = 8
+		nW := maxWorkers
 		blk := (nNew + nW - 1) / nW
 		var wg sync.WaitGroup
 		for w := 0; w < nW; w++ {
@@ -309,6 +342,24 @@ func (e *Engine) syncSessionIdxPoolS8(st *SessionState, l int, needBlocks int) e
 		wg.Wait()
 	}
 	st.idxPoolS8Synced[l] = totalB
+	return true
+}
+
+// syncSessionIdxPoolS8 incrementally packs any unsynced CPU S8 indexer blocks [synced..totalB-1] into GPU idxPoolS8Buf[l].
+// During steady Decode, QSADecodePoolTailS8 updates idxPoolS8Buf[l] directly on GPU, so synced == totalB -> 0.000 ms!
+func (e *Engine) syncSessionIdxPoolS8(st *SessionState, l int, needBlocks int) error {
+	kd := e.Cfg.IdxKeyDim
+	totalB := len(st.idxPooled[l]) / kd
+	if needBlocks < totalB {
+		needBlocks = totalB
+	}
+	if needBlocks == 0 {
+		needBlocks = 1
+	}
+	if err := e.ensureSessionIdxPoolS8(st, l, needBlocks); err != nil {
+		return err
+	}
+	e.syncSessionIdxPoolS8PackOnly(st, l, 8)
 	return nil
 }
 
@@ -531,7 +582,7 @@ func (e *Engine) scheduleAsyncKVPromote(st *SessionState, basePos, T int, prof *
 			continue
 		}
 		ks := st.kvLayers[l]
-		if ks == nil || ks.sysKBuf == nil {
+		if ks == nil || ks.sysSegCount == 0 {
 			continue
 		}
 		qIdx := e.qsaLayerIdx[l]

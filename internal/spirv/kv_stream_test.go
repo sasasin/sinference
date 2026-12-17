@@ -102,6 +102,8 @@ func TestKVStreamingYaRNAndQuantShaders(t *testing.T) {
 	defer ctx.DestroyComputePipeline(pScatter)
 	pGather := mkPipe("KVPageGather", KVPageGatherShader(), uint32(unsafe.Sizeof(KVPageTransferPushConst{})))
 	defer ctx.DestroyComputePipeline(pGather)
+	pCompactEv := mkPipe("KVCompactEvictedPages", KVCompactEvictedPagesShader(), uint32(unsafe.Sizeof(KVCompactEvictedPushConst{})))
+	defer ctx.DestroyComputePipeline(pCompactEv)
 	pNormQuant := mkPipe("QSANormRoPEKVQuant", QSANormRoPEKVQuantShader(), uint32(unsafe.Sizeof(QSANormRoPEKVBatchPushConst{})))
 	defer ctx.DestroyComputePipeline(pNormQuant)
 	pAttnQuant := mkPipe("QSAAttentionQuant", QSAAttentionQuantShader(), uint32(unsafe.Sizeof(QSAAttentionBatchPushConst{})))
@@ -483,5 +485,312 @@ func TestKVStreamingYaRNAndQuantShaders(t *testing.T) {
 			}
 		}
 		t.Logf("TopKV2 RawLogical + UsedBits + ChosenBlocks PASS!")
+	})
+
+	t.Run("CompactEvictedAndSegmentedScatter", func(t *testing.T) {
+		const pStart = KVSysSegPages + 128 // spans 2 segments (seg 0 + seg 1)!
+		const nWords = (pStart + 31) / 32
+		usedBits := mkHost(uint64(nWords) * 4)
+		p2s := mkHost(uint64(pStart) * 4)
+		outLog := mkHost(uint64(pStart) * 4)
+		indBuf, err := ctx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageIndirect|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ctx.MapBuffer(indBuf); err != nil {
+			t.Fatal(err)
+		}
+		seg0K := mkHost(uint64(KVSysSegPages) * 2048)
+		seg0V := mkHost(uint64(KVSysSegPages) * 2048)
+		seg0KSc := mkHost(uint64(KVSysSegPages) * 32)
+		seg0VSc := mkHost(uint64(KVSysSegPages) * 32)
+		seg1K := mkHost(uint64(128) * 2048)
+		seg1V := mkHost(uint64(128) * 2048)
+		seg1KSc := mkHost(uint64(128) * 32)
+		seg1VSc := mkHost(uint64(128) * 32)
+		dirBuf := mkHost(uint64(KVSysMaxSegs*4) * 8)
+		dstK := mkHost(uint64(pStart) * 2048)
+		dstV := mkHost(uint64(pStart) * 2048)
+		dstKSc := mkHost(uint64(pStart) * 32)
+		dstVSc := mkHost(uint64(pStart) * 32)
+		defer func() {
+			for _, b := range []*vk.Buffer{usedBits, p2s, outLog, indBuf, seg0K, seg0V, seg0KSc, seg0VSc, seg1K, seg1V, seg1KSc, seg1VSc, dirBuf, dstK, dstV, dstKSc, dstVSc} {
+				ctx.DestroyBuffer(b)
+			}
+		}()
+		dirU64 := unsafe.Slice((*uint64)(dirBuf.Mapped), KVSysMaxSegs*4)
+		dirU64[0], dirU64[1], dirU64[2], dirU64[3] = seg0K.BDA, seg0V.BDA, seg0KSc.BDA, seg0VSc.BDA
+		dirU64[4], dirU64[5], dirU64[6], dirU64[7] = seg1K.BDA, seg1V.BDA, seg1KSc.BDA, seg1VSc.BDA
+
+		ubS := unsafe.Slice((*uint32)(usedBits.Mapped), nWords)
+		p2sS := unsafe.Slice((*uint32)(p2s.Mapped), pStart)
+		clear(ubS)
+		for i := range p2sS {
+			p2sS[i] = 0xFFFFFFFF
+		}
+		// Mark 5 pages used: 7 (resident -> must skip), 42 (evicted seg 0), 8191 (evicted seg 0 tail), 8192 (evicted seg 1 head), 8250 (evicted seg 1)
+		p2sS[7] = 3
+		wantEvicted := map[uint32]bool{42: true, 8191: true, 8192: true, 8250: true}
+		for _, p := range []uint32{7, 42, 8191, 8192, 8250} {
+			ubS[p>>5] |= 1 << (p & 31)
+		}
+		s0K := unsafe.Slice((*uint32)(seg0K.Mapped), KVSysSegPages*512)
+		s1K := unsafe.Slice((*uint32)(seg1K.Mapped), 128*512)
+		s0K[42*512+5] = 0xCAFE0042
+		s0K[8191*512+5] = 0xCAFE8191
+		s1K[0*512+5] = 0xCAFE8192
+		s1K[(8250-KVSysSegPages)*512+5] = 0xCAFE8250
+
+		pcCmp := KVCompactEvictedPushConst{
+			UsedBitsAddr: usedBits.BDA, PageToSlotAddr: p2s.BDA, OutLogPages: outLog.BDA, IndirectCmd: indBuf.BDA, PStart: pStart,
+		}
+		pcSc := KVPageTransferPushConst{
+			StageKAddr: dirBuf.BDA, CacheKAddr: dstK.BDA, CacheVAddr: dstV.BDA, CacheKScAddr: dstKSc.BDA, CacheVScAddr: dstVSc.BDA,
+			SlotMapAddr: outLog.BDA, Count: pStart, KU32PerPage: 512, VU32PerPage: 512, KScU32PerPage: 8, VScU32PerPage: 8,
+			LogPageMapAddr: outLog.BDA, Flags: KVTransferFlagSegmented,
+		}
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pCompactEv, unsafe.Pointer(&pcCmp), uint32(unsafe.Sizeof(pcCmp)), 1, 1, 1)
+		ctx.CmdBarrierComputeIndirect(cb)
+		ctx.CmdBindDispatchIndirect(cb, pScatter, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), indBuf, 0, pStart, 1, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+		indS := unsafe.Slice((*uint32)(indBuf.Mapped), 3)
+		if indS[0] != 4 || indS[1] != 1 || indS[2] != 1 {
+			t.Fatalf("indirect cmd=%v want [4 1 1]", indS)
+		}
+		outS := unsafe.Slice((*uint32)(outLog.Mapped), 4)
+		for _, p := range outS {
+			if !wantEvicted[p] {
+				t.Fatalf("unexpected compacted page %d", p)
+			}
+		}
+		dK := unsafe.Slice((*uint32)(dstK.Mapped), pStart*512)
+		if dK[42*512+5] != 0xCAFE0042 || dK[8191*512+5] != 0xCAFE8191 || dK[8192*512+5] != 0xCAFE8192 || dK[8250*512+5] != 0xCAFE8250 {
+			t.Fatalf("segmented selective scatter mismatch: %x %x %x %x", dK[42*512+5], dK[8191*512+5], dK[8192*512+5], dK[8250*512+5])
+		}
+		t.Logf("CompactEvictedPages + Segmented Indirect KVPageScatter PASS! (U=%d across 2 segments)", indS[0])
+	})
+
+	t.Run("CompactStageTwoPassAndOverflowAttnV5", func(t *testing.T) {
+		// Exercises Issue #36 two-pass compact staging (Pass 1 MaxWGs=2 + Pass 2 disjoint SkipBits + BaseSlotPtr)
+		// WITH deliberate StageCapP=4 overflow (< 5 evicted pages: Pass 1 takes slots 0..2, Pass 2 takes slot 3 + 1 overflow!)
+		// and verifies QSAPrefillAttnV5 (KVFlagSysCompactStage) matches direct segmented SysRAM GTT (KVFlagSysSegmented) bit-for-bit!
+		const pStart = KVSysSegPages + 64 // 2 segments
+		const nWords = (pStart + 31) / 32
+		const stageCapP = 4
+		const nResPages = 8
+
+		ub1 := mkHost(uint64(nWords) * 4)
+		ub2 := mkHost(uint64(nWords) * 4)
+		p2s := mkHost(uint64(pStart) * 4)
+		p2st := mkHost(uint64(pStart) * 4)
+		out1 := mkHost(uint64(pStart) * 4)
+		out2 := mkHost(uint64(pStart) * 4)
+		mkInd := func() *vk.Buffer {
+			b, err := ctx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageIndirect|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ctx.MapBuffer(b); err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}
+		ind1 := mkInd()
+		ind2 := mkInd()
+		descBuf := mkHost(64)
+
+		seg0K := mkHost(uint64(KVSysSegPages) * 2048)
+		seg0V := mkHost(uint64(KVSysSegPages) * 2048)
+		seg0KSc := mkHost(uint64(KVSysSegPages) * 32)
+		seg0VSc := mkHost(uint64(KVSysSegPages) * 32)
+		seg1K := mkHost(uint64(64) * 2048)
+		seg1V := mkHost(uint64(64) * 2048)
+		seg1KSc := mkHost(uint64(64) * 32)
+		seg1VSc := mkHost(uint64(64) * 32)
+		dirBuf := mkHost(uint64(KVSysMaxSegs*4) * 8)
+
+		stK := mkHost(uint64(stageCapP) * 2048)
+		stV := mkHost(uint64(stageCapP) * 2048)
+		stKSc := mkHost(uint64(stageCapP) * 32)
+		stVSc := mkHost(uint64(stageCapP) * 32)
+
+		vramK := mkHost(uint64(nResPages) * 2048)
+		vramV := mkHost(uint64(nResPages) * 2048)
+		vramKSc := mkHost(uint64(nResPages) * 32)
+		vramVSc := mkHost(uint64(nResPages) * 32)
+
+		qBuf := mkHost(24 * 512 * 4)
+		selBuf := mkHost(64 * 4)
+		widBuf := mkHost(4)
+		outCompact := mkHost(6144 * 4)
+		outDirect := mkHost(6144 * 4)
+
+		defer func() {
+			for _, b := range []*vk.Buffer{
+				ub1, ub2, p2s, p2st, out1, out2, ind1, ind2, descBuf,
+				seg0K, seg0V, seg0KSc, seg0VSc, seg1K, seg1V, seg1KSc, seg1VSc, dirBuf,
+				stK, stV, stKSc, stVSc, vramK, vramV, vramKSc, vramVSc,
+				qBuf, selBuf, widBuf, outCompact, outDirect,
+			} {
+				ctx.DestroyBuffer(b)
+			}
+		}()
+
+		dirU64 := unsafe.Slice((*uint64)(dirBuf.Mapped), KVSysMaxSegs*4)
+		dirU64[0], dirU64[1], dirU64[2], dirU64[3] = seg0K.BDA, seg0V.BDA, seg0KSc.BDA, seg0VSc.BDA
+		dirU64[4], dirU64[5], dirU64[6], dirU64[7] = seg1K.BDA, seg1V.BDA, seg1KSc.BDA, seg1VSc.BDA
+		descU64 := unsafe.Slice((*uint64)(descBuf.Mapped), 8)
+		descU64[0], descU64[1], descU64[2], descU64[3] = stK.BDA, stV.BDA, stKSc.BDA, stVSc.BDA
+		descU64[4], descU64[5] = p2st.BDA, dirBuf.BDA
+
+		ub1S := unsafe.Slice((*uint32)(ub1.Mapped), nWords)
+		ub2S := unsafe.Slice((*uint32)(ub2.Mapped), nWords)
+		p2sS := unsafe.Slice((*uint32)(p2s.Mapped), pStart)
+		p2stS := unsafe.Slice((*uint32)(p2st.Mapped), pStart)
+		clear(ub1S)
+		clear(ub2S)
+		for i := range p2sS {
+			p2sS[i] = 0xFFFFFFFF
+			p2stS[i] = 0xFFFFFFFF
+		}
+
+		// 1 VRAM-resident page (p=5 -> slot 2), 3 evicted pages in Pass 1 (10, 8191, 8192),
+		// and Pass 2 references overlapping (8191) + 2 brand-new evicted pages (20, 8210) that overflow stageCapP=3!
+		p2sS[5] = 2
+		for _, p := range []uint32{5, 10, 8191, 8192} {
+			ub1S[p>>5] |= 1 << (p & 31)
+		}
+		for _, p := range []uint32{5, 20, 8191, 8210} {
+			ub2S[p>>5] |= 1 << (p & 31)
+		}
+
+		// Populate deterministic INT8 KV + scales for all 6 active logical pages (5 in VRAM; 10,20,8191,8192,8210 in SysRAM)
+		fillKVPage := func(kBuf, vBuf, kScBuf, vScBuf *vk.Buffer, pageIdx int, seed int64) {
+			r := rand.New(rand.NewSource(seed))
+			kb := unsafe.Slice((*int8)(kBuf.Mapped), (pageIdx+1)*2048)[pageIdx*2048 : (pageIdx+1)*2048]
+			vb := unsafe.Slice((*int8)(vBuf.Mapped), (pageIdx+1)*2048)[pageIdx*2048 : (pageIdx+1)*2048]
+			ks := unsafe.Slice((*float32)(kScBuf.Mapped), (pageIdx+1)*8)[pageIdx*8 : (pageIdx+1)*8]
+			vs := unsafe.Slice((*float32)(vScBuf.Mapped), (pageIdx+1)*8)[pageIdx*8 : (pageIdx+1)*8]
+			for i := range kb {
+				kb[i] = int8(r.Intn(200) - 100)
+				vb[i] = int8(r.Intn(200) - 100)
+			}
+			for i := range ks {
+				ks[i] = 0.01 + float32(r.Float64())*0.02
+				vs[i] = 0.01 + float32(r.Float64())*0.02
+			}
+		}
+		fillKVPage(vramK, vramV, vramKSc, vramVSc, 2, 105)
+		fillKVPage(seg0K, seg0V, seg0KSc, seg0VSc, 10, 110)
+		fillKVPage(seg0K, seg0V, seg0KSc, seg0VSc, 20, 120)
+		fillKVPage(seg0K, seg0V, seg0KSc, seg0VSc, 8191, 8191)
+		fillKVPage(seg1K, seg1V, seg1KSc, seg1VSc, 0, 8192)
+		fillKVPage(seg1K, seg1V, seg1KSc, seg1VSc, 8210-KVSysSegPages, 8210)
+
+		qS := unsafe.Slice((*float32)(qBuf.Mapped), 24*512)
+		for i := range qS {
+			qS[i] = float32(rng.NormFloat64() * 0.5)
+		}
+		selS := unsafe.Slice((*uint32)(selBuf.Mapped), 64)
+		allPages := []uint32{5, 10, 20, 8191, 8192, 8210}
+		for i, p := range allPages {
+			for c := uint32(0); c < 4; c++ {
+				selS[i*4+int(c)] = p*4 + c
+			}
+		}
+		unsafe.Slice((*uint32)(widBuf.Mapped), 1)[0] = uint32(len(allPages) * 4)
+
+		// Pass 1: Compact (MaxWGs=2, StageCapP=3) -> Persistent-Grid Indirect Scatter into compact stage [0..2]
+		pcCmp1 := KVCompactEvictedPushConst{
+			UsedBitsAddr: ub1.BDA, PageToSlotAddr: p2s.BDA, OutLogPages: out1.BDA, IndirectCmd: ind1.BDA,
+			PStart: pStart, MaxWGs: 2, PageToStageAddr: p2st.BDA, StageCapP: stageCapP,
+		}
+		pcSc1 := KVPageTransferPushConst{
+			StageKAddr: dirBuf.BDA, StageVAddr: ind1.BDA,
+			CacheKAddr: stK.BDA, CacheVAddr: stV.BDA, CacheKScAddr: stKSc.BDA, CacheVScAddr: stVSc.BDA,
+			SlotMapAddr: p2st.BDA, Count: pStart, KU32PerPage: 512, VU32PerPage: 512, KScU32PerPage: 8, VScU32PerPage: 8,
+			LogPageMapAddr: out1.BDA, Flags: KVTransferFlagSegmented | KVTransferFlagIndirectCount | KVTransferFlagStageSlotByLogPage,
+		}
+		// Pass 2: Compact disjoint tail (ub2 \ ub1, BaseSlotPtr=ind1.BDA, StageCapP=3) -> overflow pages get 0xFFFFFFFF!
+		pcCmp2 := KVCompactEvictedPushConst{
+			UsedBitsAddr: ub2.BDA, PageToSlotAddr: p2s.BDA, OutLogPages: out2.BDA, IndirectCmd: ind2.BDA,
+			PStart: pStart, SkipBitsAddr: ub1.BDA, PageToStageAddr: p2st.BDA, BaseSlotPtr: ind1.BDA, StageCapP: stageCapP,
+		}
+		pcSc2 := KVPageTransferPushConst{
+			StageKAddr: dirBuf.BDA,
+			CacheKAddr: stK.BDA, CacheVAddr: stV.BDA, CacheKScAddr: stKSc.BDA, CacheVScAddr: stVSc.BDA,
+			SlotMapAddr: p2st.BDA, Count: pStart, KU32PerPage: 512, VU32PerPage: 512, KScU32PerPage: 8, VScU32PerPage: 8,
+			LogPageMapAddr: out2.BDA, Flags: KVTransferFlagSegmented | KVTransferFlagStageSlotByLogPage,
+		}
+		pcAttnCompact := QSAAttentionBatchPushConst{
+			QFullAddr: qBuf.BDA, KCacheAddr: vramK.BDA, VCacheAddr: vramV.BDA, KScaleAddr: vramKSc.BDA, VScaleAddr: vramVSc.BDA,
+			SelAddr: selBuf.BDA, WidthsAddr: widBuf.BDA, OutAddr: outCompact.BDA, SelStride: 64,
+			PageToSlotAddr: p2s.BDA, SysKCacheAddr: descBuf.BDA, KVFlags: 1 | KVFlagSysCompactStage,
+		}
+		pcAttnDirect := QSAAttentionBatchPushConst{
+			QFullAddr: qBuf.BDA, KCacheAddr: vramK.BDA, VCacheAddr: vramV.BDA, KScaleAddr: vramKSc.BDA, VScaleAddr: vramVSc.BDA,
+			SelAddr: selBuf.BDA, WidthsAddr: widBuf.BDA, OutAddr: outDirect.BDA, SelStride: 64,
+			PageToSlotAddr: p2s.BDA, SysKCacheAddr: dirBuf.BDA, KVFlags: 1 | KVFlagSysSegmented,
+		}
+
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pCompactEv, unsafe.Pointer(&pcCmp1), uint32(unsafe.Sizeof(pcCmp1)), 1, 1, 1)
+		ctx.CmdBarrierComputeIndirect(cb)
+		ctx.CmdBindDispatchIndirect(cb, pScatter, unsafe.Pointer(&pcSc1), uint32(unsafe.Sizeof(pcSc1)), ind1, 0, pStart, 1, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdBindDispatch(cb, pCompactEv, unsafe.Pointer(&pcCmp2), uint32(unsafe.Sizeof(pcCmp2)), 1, 1, 1)
+		ctx.CmdBarrierComputeIndirect(cb)
+		ctx.CmdBindDispatchIndirect(cb, pScatter, unsafe.Pointer(&pcSc2), uint32(unsafe.Sizeof(pcSc2)), ind2, 0, pStart, 1, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdBindDispatch(cb, pAttnV5, unsafe.Pointer(&pcAttnCompact), uint32(unsafe.Sizeof(pcAttnCompact)), 2, 1, 1)
+		ctx.CmdBindDispatch(cb, pAttnV5, unsafe.Pointer(&pcAttnDirect), uint32(unsafe.Sizeof(pcAttnDirect)), 2, 1, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+
+		i1 := unsafe.Slice((*uint32)(ind1.Mapped), 4)
+		i2 := unsafe.Slice((*uint32)(ind2.Mapped), 4)
+		if i1[0] != 2 || i1[3] != 3 {
+			t.Fatalf("Pass 1 indirect=%v want groupCountX=2 totalU=3", i1)
+		}
+		// Pass 2 has 2 disjoint pages (20, 8210), but only stageCapP - U1 = 4 - 3 = 1 slot remains -> 1 staged, 1 overflow!
+		if i2[0] != 1 || i2[3] != 1 {
+			t.Fatalf("Pass 2 disjoint indirect=%v want groupCountX=1 totalU=1 (1 remaining slot, 1 overflow)", i2)
+		}
+		for _, p := range []uint32{10, 8191, 8192} {
+			if p2stS[p] >= 3 {
+				t.Fatalf("Pass-1 page %d stageSlot=%d want < 3", p, p2stS[p])
+			}
+		}
+		stagedP2, overflowP2 := 0, 0
+		for _, p := range []uint32{20, 8210} {
+			if p2stS[p] == 3 {
+				stagedP2++
+			} else if p2stS[p] == 0xFFFFFFFF {
+				overflowP2++
+			} else {
+				t.Fatalf("Pass-2 page %d unexpected stageSlot=%d", p, p2stS[p])
+			}
+		}
+		if stagedP2 != 1 || overflowP2 != 1 {
+			t.Fatalf("Pass-2 staged=%d overflow=%d want 1, 1", stagedP2, overflowP2)
+		}
+		oC := unsafe.Slice((*float32)(outCompact.Mapped), 6144)
+		oD := unsafe.Slice((*float32)(outDirect.Mapped), 6144)
+		maxDiff := 0.0
+		for i := range oC {
+			if d := math.Abs(float64(oC[i] - oD[i])); d > maxDiff {
+				maxDiff = d
+			}
+		}
+		if maxDiff > 0 {
+			t.Fatalf("CompactStage+Overflow AttnV5 vs Direct Segmented mismatch: maxDiff=%.3e", maxDiff)
+		}
+		t.Logf("CompactStage TwoPass + MaxWGs + StageCapP Overflow + AttnV5 PASS! (maxDiff=%.1e, U1=%d U2=%d)", maxDiff, i1[3], i2[3])
 	})
 }

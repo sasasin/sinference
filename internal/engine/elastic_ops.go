@@ -568,8 +568,19 @@ func (e *Engine) ensureQSAScoreBuffersWithBudget(st *SessionState, ws *prefill.W
 	qsaVRAM, qsaSys := prefill.EstimateQSAScoreBytes(needBlocks)
 	e.ensureSysRAMBudget(st, qsaSys, true)
 
-	if e.keepVRAMMiB > 0 && !e.ownRegionShed && qsaVRAM > 0 {
+	// EnsureQSAScoreBuffers frees old qsaVRAMBytes before reallocating, so only the net delta consumes new VRAM.
+	// Cap the spill-trigger reserve at 1024 MiB so large Load-time KeepVRAMMiB (e.g. 5120 MiB intentionally reserved
+	// for Prefill own_region!) never panic-spills hot VRAM experts while > 1 GiB of free VRAM remains!
+	oldVRAM := ws.QSAVRAMBytes()
+	deltaVRAM := uint64(0)
+	if qsaVRAM > oldVRAM {
+		deltaVRAM = qsaVRAM - oldVRAM
+	}
+	if e.keepVRAMMiB > 0 && !e.ownRegionShed && deltaVRAM > 0 {
 		keepReserve := e.keepVRAMMiB << 20
+		if keepReserve > (256 << 20) {
+			keepReserve = 256 << 20
+		}
 		availVRAM := uint64(0)
 		if budgets, err := e.vkCtx.QueryMemoryBudget(); err == nil && len(budgets) > 1 && budgets[1].Budget > budgets[1].Usage {
 			availVRAM = budgets[1].Budget - budgets[1].Usage
@@ -577,7 +588,7 @@ func (e *Engine) ensureQSAScoreBuffersWithBudget(st *SessionState, ws *prefill.W
 		if _, _, sysFree, hasSys := ReadSysfsVRAM(); hasSys && sysFree > availVRAM {
 			availVRAM = sysFree
 		}
-		needAvail := keepReserve + qsaVRAM
+		needAvail := keepReserve + deltaVRAM
 		if availVRAM < needAvail {
 			wantSegs := int((needAvail - availVRAM + SegmentBytes - 1) / SegmentBytes)
 			if wantSegs > 2 {

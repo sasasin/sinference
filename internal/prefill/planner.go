@@ -620,6 +620,9 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 // QSACapBlocks returns the current block capacity of QSA score buffers (0 if unallocated).
 func (w *Workspace) QSACapBlocks() int { return w.qsaCapBlocks }
 
+// QSAVRAMBytes returns the currently allocated DEVICE_LOCAL VRAM bytes for QSA score buffers.
+func (w *Workspace) QSAVRAMBytes() uint64 { return w.qsaVRAMBytes }
+
 // QSAScoreBatchTokens returns the active token batch size allocated in QSAScores/QSAGroupMax.
 func (w *Workspace) QSAScoreBatchTokens() int {
 	if w.qsaCapBlocks <= 65536 {
