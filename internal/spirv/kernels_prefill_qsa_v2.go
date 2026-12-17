@@ -1951,8 +1951,8 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	isPaged := kb.INe(kb.BitAnd(kvFlags, kb.C1), kb.C0)
 	// Returns (cellHead, sysInfo):
 	//   sysInfo == 0: VRAM resident
-	//   sysInfo == 1: linear or compact GDDR6 stage (effSysK/V/KSc/VSc)
-	//   (sysInfo & 2) != 0: segmented SysRAM GTT (segIdx = sysInfo >> 2)
+	//   sysInfo == 1: compact GDDR6 stage (effSysK/V/KSc/VSc)
+	//   (sysInfo & 3) == 2: segmented SysRAM GTT (segIdx = sysInfo >> 2)
 	resolveCellHead := func(slot uint32) (uint32, uint32) {
 		logPage := kb.Shr(slot, kb.C2)
 		kb.M.Op(OpStore, vVPageTmp, logPage)
@@ -1985,7 +1985,7 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	}
 	resolveKScVSc := func(sysInfo uint32) (uint32, uint32, uint32) {
 		isSys := kb.INe(sysInfo, kb.C0)
-		useSeg := kb.INe(kb.BitAnd(sysInfo, kb.C2), kb.C0)
+		useSeg := kb.IEq(kb.BitAnd(sysInfo, kb.C3), kb.C2)
 		kb.M.Op(OpStore, vEffBuf0, kb.Select(kb.TU64, isSys, effSysK, kCacheAddr))
 		kb.M.Op(OpStore, vEffBuf1, kb.Select(kb.TU64, isSys, effSysKSc, kScAddr))
 		kb.M.Op(OpStore, vEffBuf2, kb.Select(kb.TU64, isSys, effSysVSc, vScAddr))
@@ -2005,7 +2005,7 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	}
 	resolveV := func(sysInfo uint32) uint32 {
 		isSys := kb.INe(sysInfo, kb.C0)
-		useSeg := kb.INe(kb.BitAnd(sysInfo, kb.C2), kb.C0)
+		useSeg := kb.IEq(kb.BitAnd(sysInfo, kb.C3), kb.C2)
 		kb.M.Op(OpStore, vEffBuf0, kb.Select(kb.TU64, isSys, effSysV, vCacheAddr))
 		kb.If(useSeg, func() {
 			dirBase := kb.Shl(kb.Shr(sysInfo, kb.C2), kb.C2)

@@ -492,6 +492,50 @@ func NewWorkspace(vkCtx *vk.Context, maxT int) (*Workspace, error) {
 }
 
 // EstimateQSAScoreBytes returns the DEVICE_LOCAL VRAM bytes and HOST_CACHED SysRAM bytes required
+func qsaScoreBufSizes(capB int) (scoreBatch int, scBytes, gmBytes uint64) {
+	nGrp := (capB + 7) / 8
+	if capB <= 65536 {
+		scoreBatch = QSAScoreBatchFast
+		scBytes = align64(uint64(scoreBatch) * uint64(capB) * 2)
+		gmBytes = align64(uint64(scoreBatch) * uint64(nGrp) * 4)
+		// Coarse-to-Fine V5 (active at totalB > 24576) needs >= 76 MiB QSAScores (3072 tok x 12288 cand FP16 = 75.5 MiB)
+		// and >= 32 MiB QSAGroupMax (CandBlocks 14.1 MiB + CoarseQ 2 MiB + Fine GM/SG 10.6 MiB).
+		if capB > 24576 {
+			if scBytes < (76 << 20) {
+				scBytes = 76 << 20
+			}
+			if gmBytes < (32 << 20) {
+				gmBytes = 32 << 20
+			}
+		}
+		return
+	}
+	// >256K (512K..1M): Coarse-to-Fine V5 time-shares QSAScores between Coarse (<=288 tiles x capB FP16)
+	// and Fine (2048 tok x 16384 cand FP16 = 64 MiB), saving 144 MiB VRAM at 1M while keeping fallback exact
+	// scoring safe at scoreBatch=256 (256 x 262144 x 2 = 128 MiB <= 144 MiB, GM = 32 MiB)!
+	scoreBatch = 256
+	scBytes = align64(uint64(288) * uint64(capB) * 2)
+	if minFine := uint64(76 << 20); scBytes < minFine {
+		scBytes = minFine
+	}
+	gmBytes = 32 << 20
+	if needGM := align64(uint64(scoreBatch) * uint64(nGrp) * 4); gmBytes < needGM {
+		gmBytes = needGM
+	}
+	return
+}
+
+func qsaPooledKDevBytes(capB int) uint64 {
+	// gpuIdxAligned writes only newB <= maxT/4 (~4,608 blocks = 2.3 MiB) relative to offset 0;
+	// cap QSAPooledKDev at 8192 blocks (4 MiB) for >64K ctx -> saves 124 MiB VRAM at 1M!
+	devB := capB
+	if devB > 16384 {
+		devB = 8192
+	}
+	return align64(uint64(devB * 128 * 4))
+}
+
+// EstimateQSAScoreBytes returns the (vramBytes, sysBytes) that will be allocated
 // by EnsureQSAScoreBuffers(needBlocks).
 func EstimateQSAScoreBytes(needBlocks int) (vramBytes, sysBytes uint64) {
 	capB := 2048
@@ -499,15 +543,10 @@ func EstimateQSAScoreBytes(needBlocks int) (vramBytes, sysBytes uint64) {
 		capB *= 2
 	}
 	pkBytes := align64(uint64(capB * 128 * 4))
+	pkDevBytes := qsaPooledKDevBytes(capB)
 	pkS8Bytes := align64(uint64(capB * 36 * 4))
-	scoreBatch := QSAScoreBatchFast
-	if capB > 65536 {
-		scoreBatch = QSAScoreBatch
-	}
-	scBytes := align64(uint64(scoreBatch * capB * 2))
-	nGrp := (capB + 7) / 8
-	gmBytes := align64(uint64(scoreBatch * nGrp * 4))
-	return pkBytes + pkS8Bytes + scBytes + gmBytes, pkBytes
+	_, scBytes, gmBytes := qsaScoreBufSizes(capB)
+	return pkDevBytes + pkS8Bytes + scBytes + gmBytes, pkBytes
 }
 
 // EnsureQSAScoreBuffers lazily allocates/grows the long-context QSA Block Indexer GPU buffers for >= needBlocks blocks.
@@ -558,9 +597,10 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 		w.vkCtx.DestroyBuffer(pk)
 		return err
 	}
-	pkDev, err := w.vkCtx.CreateBuffer(pkBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	pkDevBytes := qsaPooledKDevBytes(capB)
+	pkDev, err := w.vkCtx.CreateBuffer(pkDevBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
 	if err != nil {
-		pkDev, err = w.vkCtx.CreateBuffer(pkBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		pkDev, err = w.vkCtx.CreateBuffer(pkDevBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
 		if err != nil {
 			w.vkCtx.DestroyBuffer(pk)
 			return err
@@ -576,12 +616,7 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 			return err
 		}
 	}
-	// QSAScores is packed FP16 (2 bytes/block, 8-block aligned stride) so scoreBatch=1024 uses <= 128 MiB up to 256K ctx (capB=65536)!
-	scoreBatch := QSAScoreBatchFast
-	if capB > 65536 {
-		scoreBatch = QSAScoreBatch
-	}
-	scBytes := align64(uint64(scoreBatch * capB * 2))
+	_, scBytes, gmBytes := qsaScoreBufSizes(capB)
 	sc, err := w.vkCtx.CreateBuffer(scBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
 	if err != nil {
 		sc, err = w.vkCtx.CreateBuffer(scBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
@@ -592,8 +627,6 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 			return err
 		}
 	}
-	nGrp := (capB + 7) / 8
-	gmBytes := align64(uint64(scoreBatch * nGrp * 4))
 	gm, err := w.vkCtx.CreateBuffer(gmBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
 	if err != nil {
 		gm, err = w.vkCtx.CreateBuffer(gmBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
@@ -612,7 +645,7 @@ func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
 	w.QSAScores = sc
 	w.QSAGroupMax = gm
 	w.qsaCapBlocks = capB
-	w.qsaVRAMBytes = pkBytes + pkS8Bytes + scBytes + gmBytes
+	w.qsaVRAMBytes = pkDevBytes + pkS8Bytes + scBytes + gmBytes
 	w.TotalVRAMBytes += w.qsaVRAMBytes
 	return nil
 }
@@ -625,10 +658,8 @@ func (w *Workspace) QSAVRAMBytes() uint64 { return w.qsaVRAMBytes }
 
 // QSAScoreBatchTokens returns the active token batch size allocated in QSAScores/QSAGroupMax.
 func (w *Workspace) QSAScoreBatchTokens() int {
-	if w.qsaCapBlocks <= 65536 {
-		return QSAScoreBatchFast
-	}
-	return QSAScoreBatch
+	sb, _, _ := qsaScoreBufSizes(w.qsaCapBlocks)
+	return sb
 }
 
 func (w *Workspace) MaxTokens() int { return w.maxT }

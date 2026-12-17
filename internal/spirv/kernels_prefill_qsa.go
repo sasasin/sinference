@@ -24,6 +24,9 @@ type QSAScorerPushConst struct {
 	Pad0              uint32
 	LiveBasePosAddr   uint64 // optional BDA to [1] u32 live basePos (when != 0, overrides BasePos & sets NBlocks = (basePos+T)/4)
 	SuperGroupMaxAddr uint64 // optional BDA to [T, ceil(NBlocks/128)] f32 supergroup maxima (128-block max, V4/TopKV3!)
+	CandBlocksAddr    uint64 // optional BDA to [nTiles, CandCount] u32 sorted candidate block IDs (Coarse-to-Fine V5!)
+	CandCount         uint32 // number of candidate blocks per 64-query tile when CandBlocksAddr != 0 (e.g. 16384)
+	TileBase          uint32 // starting 64-query tile index for this fine batch when CandBlocksAddr != 0
 }
 
 // QSABlockScorerShader computes causal Block Indexer scores S[t, b] = sum_{h=0..3} max(0, IdxQ[t,h] . PooledK[b])

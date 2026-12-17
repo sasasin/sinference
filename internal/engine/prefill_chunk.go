@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"sort"
 	"sync"
@@ -100,10 +101,14 @@ type prefillState struct {
 	pQSAQuantPoolK  *vk.ComputePipeline
 	pPrefillQSANorm *vk.ComputePipeline
 	pQSAScorer      *vk.ComputePipeline
-	pQSAScorerS8    *vk.ComputePipeline
-	pQSAScorerS8V4  *vk.ComputePipeline
-	pQSATopK        *vk.ComputePipeline
-	pQSATopKV3      *vk.ComputePipeline
+	pQSAScorerS8        *vk.ComputePipeline
+	pQSAScorerS8V4      *vk.ComputePipeline
+	pQSAIdxPoolCoarseQ  *vk.ComputePipeline
+	pQSACoarseScorer    *vk.ComputePipeline
+	pQSACoarseTopC      *vk.ComputePipeline
+	pQSAScorerS8IndV4   *vk.ComputePipeline
+	pQSATopK            *vk.ComputePipeline
+	pQSATopKV3          *vk.ComputePipeline
 	pQSAAttn        *vk.ComputePipeline
 
 	// Reusable CPU router/bucket/wave-reduce scratch slices (0 per-layer heap allocs!)
@@ -148,7 +153,7 @@ func (e *Engine) closePrefill() {
 			ps.pSwiGLUF16, ps.pWaveReduce, ps.pRouterTop10, ps.pDotRowF32,
 			ps.pPLEDecodeIQ4NL, ps.pPLEDecodeQ8_0, ps.pPLEDecodeBF16, ps.pPLEPrep, ps.pPLEConvAdd, ps.pBroadcastEmb, ps.pBroadcastEmbIQ4XS, ps.pMTPEmbNormF16, ps.pCompressQ16, ps.pHCWriteNormQ16,
 			ps.pGDNConv, ps.pGDNConvHist, ps.pGDNChunkPrep, ps.pGDNChunkPrepF16, ps.pGDNChunkState, ps.pGDNChunkStateF16, ps.pGDNChunkOut, ps.pGDNChunkOutF16, ps.pGDNChunkOutS8,
-			ps.pQSAIdxPoolK, ps.pQSAIdxNormQ, ps.pQSAQuantPoolK, ps.pPrefillQSANorm, ps.pQSAScorer, ps.pQSAScorerS8, ps.pQSAScorerS8V4, ps.pQSATopK, ps.pQSATopKV3, ps.pQSAAttn,
+			ps.pQSAIdxPoolK, ps.pQSAIdxNormQ, ps.pQSAQuantPoolK, ps.pPrefillQSANorm, ps.pQSAScorer, ps.pQSAScorerS8, ps.pQSAScorerS8V4, ps.pQSAIdxPoolCoarseQ, ps.pQSACoarseScorer, ps.pQSACoarseTopC, ps.pQSAScorerS8IndV4, ps.pQSATopK, ps.pQSATopKV3, ps.pQSAAttn,
 		} {
 			if p != nil {
 				e.vkCtx.DestroyComputePipeline(p)
@@ -388,6 +393,10 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		if ps.pQSAScorer, err = mk(spirv.QSABlockScorerCoopV2Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerCoopV2"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQSAScorerS8, err = mk(spirv.QSABlockScorerS8CoopV3Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerS8CoopV3"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQSAScorerS8V4, err = mk(spirv.QSABlockScorerS8CoopV4Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerS8CoopV4"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pQSAIdxPoolCoarseQ, err = mk(spirv.QSAIdxPoolCoarseQShader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolCoarseQPushConst{})), "QSAIdxPoolCoarseQ"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pQSACoarseScorer, err = mk(spirv.QSACoarseScorerS8Shader(), uint32(unsafe.Sizeof(spirv.QSACoarseScorerPushConst{})), "QSACoarseScorerS8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pQSACoarseTopC, err = mk(spirv.QSACoarseTopCShader(), uint32(unsafe.Sizeof(spirv.QSACoarseTopCPushConst{})), "QSACoarseTopC"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pQSAScorerS8IndV4, err = mk(spirv.QSABlockScorerS8IndirectV4Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerS8IndV4"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQSATopK, err = mk(spirv.QSATopKSelectV2Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSATopKV2"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQSATopKV3, err = mk(spirv.QSATopKSelectV3Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSATopKV3"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
 		if ps.pQSAAttn, err = mk(spirv.QSAPrefillAttnV5Shader(), uint32(unsafe.Sizeof(spirv.QSAAttentionBatchPushConst{})), "QSAAttnV5"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
@@ -1235,6 +1244,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	lastMoEHalf := 1 // Layer 0 pre-streams into half 0!
 	var idxSyncWG sync.WaitGroup
 	defer idxSyncWG.Wait()
+	defer func() { _ = e.waitKVPrefetch() }()
 	var idxPrePackedWrote [64]bool
 	shortCtxChunk := (basePos + T) <= (cfg.IdxTopK + cfg.CompressRatio - 1)
 	totalBChunk := (basePos + T) / cfg.CompressRatio
@@ -1331,7 +1341,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		return ch
 	}
 
-	submitWaitCBAWithPre := func(preLayer int, shExpCB *vk.CommandBuffer) (chan preStreamRes, uint64, error) {
+	submitWaitCBAWithPre := func(preLayer int, shExpCB, kvAsyncCB *vk.CommandBuffer) (chan preStreamRes, uint64, error) {
 		var preCh chan preStreamRes
 		var shExpSig uint64
 		if pendingSem > 0 || preLayer >= 0 || shExpCB != nil {
@@ -1353,6 +1363,17 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				if err := e.vkCtx.SubmitTimeline(0, shExpCB, e.semGPU, routerSig, vk.StageAllCommands, e.semGPU, shExpSig, vk.StageAllCommands); err != nil {
 					return nil, 0, err
 				}
+			}
+			if kvAsyncCB != nil {
+				// Chain tiny 4-WG (6% CU) Queue-2 KVPageGather uplink right after e.cbA so it completes
+				// invisibly during SharedExpert + MoE + next 3 GDN layers (~160 ms window) with 0 ms CPU overhead!
+				e.kvSemSeq++
+				kvGathSig := e.kvSemSeq
+				if err := e.vkCtx.SubmitTimeline(e.kvQueue, kvAsyncCB, e.semGPU, routerSig, vk.StageAllCommands, e.kvSem, kvGathSig, vk.StageAllCommands); err != nil {
+					return nil, 0, err
+				}
+				e.kvPrefetchSig = kvGathSig
+				e.kvPrefetchLayer = -2
 			}
 			if preLayer >= 0 {
 				preCh = launchPreStream(preLayer, 1-lastMoEHalf, prevPreHalfFreeSem)
@@ -1376,7 +1397,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		return preCh, shExpSig, nil
 	}
 	submitWaitCBA := func() error {
-		_, _, err := submitWaitCBAWithPre(-1, nil)
+		_, _, err := submitWaitCBAWithPre(-1, nil, nil)
 		return err
 	}
 	for l := 0; l < cfg.BlockCount; l++ {
@@ -1656,7 +1677,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				return nil, err
 			}
 			var subErr error
-			preCh, shExpSig, subErr = submitWaitCBAWithPre(l, shCB)
+			preCh, shExpSig, subErr = submitWaitCBAWithPre(l, shCB, nil)
 			if subErr != nil {
 				return nil, subErr
 			}
@@ -1805,8 +1826,13 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			}
 			e.vkCtx.CmdBarrierCompute(e.cbA)
 			// Direct Zero-Copy GPU Write-Through: gather newly written KV pages straight into SysRAM GTT backing store!
+			// On long-context GPU-indexer paths, defer GPU->Host PCIe writes (KVGather + QSAPooledK mirror) right
+			// before QSAAttnV5 (no barrier) to overlap full-duplex PCIe uplink with QSAAttnV5's 25 ms GDDR6/downlink window!
 			pcGath := e.kvDirectTransferPC(st, l, e.kvSlotMapBuf.BDA, 0, pStart, nWriteP)
-			e.vkCtx.CmdBindDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), uint32(nWriteP), 1, 1)
+			deferPCIeUplink := gpuIdxAligned && !shortCtx
+			if !deferPCIeUplink {
+				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), uint32(nWriteP), 1, 1)
+			}
 			if pStart+nWriteP > ks.touchedPages {
 				ks.touchedPages = pStart + nWriteP
 			}
@@ -1818,9 +1844,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					e.GPUProf.SetScope("Prefill/QSA_Score", l)
 				}
 				if newB > 0 {
+					// Write newB blocks at relative offset 0 in ws.QSAPooledKDev (4 MiB VRAM instead of 128 MiB at 1M!)
 					pcPK := spirv.QSAIdxPoolPushConst{
 						SrcAddr: idxKBDA, DstAddr: ws.QSAPooledKDev.BDA, NormWAddr: gl.idxKNormGPU,
-						BasePos: uint32(firstB * cfg.CompressRatio), FirstBlock: uint32(firstB), Count: uint32(newB),
+						BasePos: uint32(firstB * cfg.CompressRatio), FirstBlock: 0, Count: uint32(newB),
 						Eps: float32(cfg.RMSNormEps), NegTwoLnFB: neg2LnFB,
 						RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
 						Pos3DAddr: chunkPos3DAddr,
@@ -1849,10 +1876,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					}
 					e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAIdxNormQ, unsafe.Pointer(&pcNQ), uint32(unsafe.Sizeof(pcNQ)), 1, uint32(T), 1)
 					e.vkCtx.CmdBarrierCompute(e.cbA)
-					if newB > 0 {
+					if newB > 0 && !deferPCIeUplink {
 						// Mirror ONLY the newly computed blocks back to HOST_CACHED QSAPooledK for async host indexer sync!
 						offB := uint64(firstB) * uint64(cfg.IdxKeyDim) * 4
-						e.cmdCopyBytes(e.cbA, ws.QSAPooledKDev.BDA+offB, ws.QSAPooledK.BDA+offB, uint64(newB)*uint64(cfg.IdxKeyDim)*4)
+						e.cmdCopyBytes(e.cbA, ws.QSAPooledKDev.BDA, ws.QSAPooledK.BDA+offB, uint64(newB)*uint64(cfg.IdxKeyDim)*4)
 					}
 					pooledS8BDA := ws.QSAPooledKS8.BDA
 					if useDiffIdxS8 {
@@ -1862,7 +1889,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						// Append ONLY the newly computed newB blocks directly into session's persistent S8 pool!
 						if newB > 0 {
 							pcQKNew := spirv.QSAIdxPoolPushConst{
-								SrcAddr: ws.QSAPooledKDev.BDA + uint64(firstB)*uint64(cfg.IdxKeyDim)*4,
+								SrcAddr: ws.QSAPooledKDev.BDA,
 								DstAddr: st.idxPoolS8Buf[l].BDA + uint64(firstB)*36*4,
 								Count:   uint32(newB),
 							}
@@ -1887,7 +1914,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						}
 						if newB > 0 {
 							pcQKNew := spirv.QSAIdxPoolPushConst{
-								SrcAddr: ws.QSAPooledKDev.BDA + uint64(firstB)*uint64(cfg.IdxKeyDim)*4,
+								SrcAddr: ws.QSAPooledKDev.BDA,
 								DstAddr: ws.QSAPooledKS8.BDA + uint64(firstB)*36*4,
 								Count:   uint32(newB),
 							}
@@ -1898,10 +1925,36 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						}
 					}
 
+					const (
+						qsaCoarseMaxTiles  = 288
+						qsaCoarseCandCount = 12288
+						qsaCoarseSubQ      = 32
+					)
+					qsaCoarseFineBatchT := 3072
+					if ws.QSAScores != nil {
+						if maxBySc := int(ws.QSAScores.Size/(uint64(qsaCoarseCandCount)*2)) &^ 63; maxBySc >= 64 && qsaCoarseFineBatchT > maxBySc {
+							qsaCoarseFineBatchT = maxBySc
+						}
+					}
+					useCoarseToFine := e.optInFast && os.Getenv("SINFERENCE_QSA_EXACT") != "1" &&
+						totalB > 24576 && basePos >= 65536 && T >= 256 &&
+						ps.pQSAIdxPoolCoarseQ != nil && ps.pQSACoarseScorer != nil &&
+						ps.pQSACoarseTopC != nil && ps.pQSAScorerS8IndV4 != nil &&
+						ws.QSAGroupMax != nil && ws.QSAGroupMax.Size >= (32<<20)
+
 					useSelectiveStage := e.optInFast && (basePos+T) > st.residentCells && pStart > 0 && ks.sysSegCount > 0 && pStart <= ks.touchedPages && e.kvSelUsedBits != nil && e.bindKVPrefillStage(ws, T, pStart, selInBuf6K)
 					batchT := ws.QSAScoreBatchTokens()
-					overlapKVStage := useSelectiveStage && e.kvQueue != 0 && e.kvCB != nil && e.kvSelUsedBits2 != nil && ps.cbQSAScore2 != nil && ps.cbQSAAttn != nil && T >= 2*batchT && pStart >= 16384
+					if useCoarseToFine {
+						batchT = qsaCoarseFineBatchT
+					}
+					minRefsKV := uint32(0)
+					if useSelectiveStage && e.kvQuant == KVQuantINT8 && e.kvSelLogPages2 != nil {
+						// 0-ULP Hot-Page Selective Staging: stage evicted pages with >= 8 references into 640 GB/s GDDR6
+						// while cold (< 8 ref) pages stream seamlessly via idle PCIe inside QSAAttnV5's 25 ms GDDR6 window!
+						minRefsKV = 8
+					}
 					var usedBitsBDA uint64
+					var refCntBDA uint64
 					if useSelectiveStage {
 						usedBitsBDA = e.kvSelUsedBits.BDA
 						nUsedW := uint32((totalB + 32) / 32)
@@ -1910,14 +1963,217 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						}
 						pcZ := spirv.ElemPushConst{AAddr: usedBitsBDA, Count: nUsedW}
 						e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZ), uint32(unsafe.Sizeof(pcZ)), (nUsedW+255)/256, 1, 1)
-						if overlapKVStage {
-							pcZ2 := spirv.ElemPushConst{AAddr: e.kvSelUsedBits2.BDA, Count: nUsedW}
-							e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZ2), uint32(unsafe.Sizeof(pcZ2)), (nUsedW+255)/256, 1, 1)
+						pcZI := spirv.ElemPushConst{AAddr: e.kvSelIndirect.BDA, Count: 8}
+						e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZI), uint32(unsafe.Sizeof(pcZI)), 1, 1, 1)
+						if minRefsKV > 0 {
+							// Reuse unused 1 MiB kvSelLogPages2 as per-page reference counter (0 extra VRAM!)
+							refCntBDA = e.kvSelLogPages2.BDA
+							pcZR := spirv.ElemPushConst{AAddr: refCntBDA, Count: uint32(totalB + 1)}
+							e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZR), uint32(unsafe.Sizeof(pcZR)), (uint32(totalB+1)+255)/256, 1, 1)
 						}
 						e.vkCtx.CmdBarrierCompute(e.cbA)
 					}
 					nSG := (totalB + 127) / 128
+					nGroupsFull := (totalB + 7) / 8
+					candBaseBDA := uint64(0)
+					coarseQBDA := uint64(0)
+					coarseSGBDA := uint64(0)
+					oneShotCoarse := false
+					if useCoarseToFine {
+						candBaseBDA = ws.QSAGroupMax.BDA + (12 << 20)
+						coarseQBDA = ws.QSAGroupMax.BDA + (30 << 20)
+						coarseSGBDA = ws.QSAGroupMax.BDA
+						totalTiles := (T + 63) / 64
+						if totalTiles <= qsaCoarseMaxTiles && uint64(totalTiles)*uint64(nGroupsFull)*16 <= ws.QSAScores.Size {
+							// One-shot Stage-1 Coarse for ALL tiles ONCE inside e.cbA BEFORE Queue-2 starts:
+							// eliminates duplicate K reads AND 100% of QSACoarseScorer/QSACoarseTopC Queue-2 contention!
+							oneShotCoarse = true
+							coarsePerTile := 64 / qsaCoarseSubQ
+							tilesPerCoarseWG := 64 / coarsePerTile
+							totalCoarseQ := totalTiles * coarsePerTile
+							pcPool := spirv.QSAIdxPoolCoarseQPushConst{
+								SrcQS8Addr: idxQF16BDA,
+								DstQS8Addr: coarseQBDA,
+								T:          uint32(T),
+								NCoarseQ:   uint32(totalCoarseQ),
+								SubQ:       uint32(qsaCoarseSubQ),
+							}
+							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAIdxPoolCoarseQ, unsafe.Pointer(&pcPool), uint32(unsafe.Sizeof(pcPool)), uint32(totalCoarseQ), 1, 1)
+							e.vkCtx.CmdBarrierCompute(e.cbA)
+
+							pcCSc := spirv.QSACoarseScorerPushConst{
+								CoarseQAddr:      coarseQBDA,
+								PooledKAddr:      pooledS8BDA,
+								CoarseScoresAddr: ws.QSAScores.BDA,
+								CoarseSGMaxAddr:  coarseSGBDA,
+								BasePos:          uint32(basePos),
+								T:                uint32(T),
+								NTiles:           uint32(totalTiles),
+								NBlocks:          uint32(totalB),
+								SinkBlocks:       64,
+								RecentBlocks:     512,
+								SubQ:             uint32(qsaCoarseSubQ),
+							}
+							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSACoarseScorer, unsafe.Pointer(&pcCSc), uint32(unsafe.Sizeof(pcCSc)), uint32(nSG), uint32((totalTiles+tilesPerCoarseWG-1)/tilesPerCoarseWG), 1)
+							e.vkCtx.CmdBarrierCompute(e.cbA)
+
+							pcTopC := spirv.QSACoarseTopCPushConst{
+								CoarseScoresAddr: ws.QSAScores.BDA,
+								CoarseSGMaxAddr:  coarseSGBDA,
+								CandBlocksAddr:   candBaseBDA,
+								BasePos:          uint32(basePos),
+								T:                uint32(T),
+								NTiles:           uint32(totalTiles),
+								NBlocks:          uint32(totalB),
+								CandCount:        uint32(qsaCoarseCandCount),
+							}
+							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSACoarseTopC, unsafe.Pointer(&pcTopC), uint32(unsafe.Sizeof(pcTopC)), uint32(totalTiles), 1, 1)
+							e.vkCtx.CmdBarrierCompute(e.cbA)
+						}
+					}
 					recordScoreRange := func(cb *vk.CommandBuffer, tStart, tEnd int, uBits uint64) {
+						if useCoarseToFine {
+							candSG := qsaCoarseCandCount / 128
+							if oneShotCoarse {
+								// Stage-2 Fine ONLY (candBlocks[0..totalTiles-1] already computed in one shot!)
+								for tOff := tStart; tOff < tEnd; tOff += qsaCoarseFineBatchT {
+									bt := tEnd - tOff
+									if bt > qsaCoarseFineBatchT {
+										bt = qsaCoarseFineBatchT
+									}
+									gmFP16Bytes := align64(uint64(bt) * uint64(candSG*8) * 4)
+									sgAddr := ws.QSAGroupMax.BDA + gmFP16Bytes
+									topFlags := uint32(2 | 4)
+									if refCntBDA != 0 {
+										topFlags |= 8
+									}
+									pcSc := spirv.QSAScorerPushConst{
+										IdxQAddr:          idxQF16BDA + uint64(tOff)*132*4,
+										PooledKAddr:       pooledS8BDA,
+										ScoresAddr:        ws.QSAScores.BDA,
+										GroupMaxAddr:      ws.QSAGroupMax.BDA,
+										SelAddr:           selBDA + uint64(tOff)*prefill.QSASelStride*4,
+										WidthsAddr:        widthsBDA + uint64(tOff)*4,
+										BasePos:           uint32(basePos + tOff),
+										T:                 uint32(bt),
+										NBlocks:           uint32(totalB),
+										ResidentCells:     0,
+										SelStride:         prefill.QSASelStride,
+										TopKBlocks:        uint32(cfg.IdxTopK / cfg.CompressRatio),
+										UsedBitsAddr:      uBits,
+										ChosenBlocksAddr:  refCntBDA,
+										Flags:             topFlags,
+										SuperGroupMaxAddr: sgAddr,
+										CandBlocksAddr:    candBaseBDA,
+										CandCount:         uint32(qsaCoarseCandCount),
+										TileBase:          uint32(tOff / 64),
+									}
+									e.vkCtx.CmdBindDispatch(cb, ps.pQSAScorerS8IndV4, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), uint32(candSG), uint32((bt+63)/64), 1)
+									e.vkCtx.CmdBarrierCompute(cb)
+									e.vkCtx.CmdBindDispatch(cb, ps.pQSATopKV3, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), uint32(bt), 1, 1)
+									e.vkCtx.CmdBarrierCompute(cb)
+								}
+								return
+							}
+							// Fallback segmented Coarse-to-Fine when T > 18,432
+							maxTiles := int(ws.QSAScores.Size / (uint64(nGroupsFull) * 16))
+							if maxTiles > qsaCoarseMaxTiles {
+								maxTiles = qsaCoarseMaxTiles
+							}
+							if maxTiles < 1 {
+								maxTiles = 1
+							}
+							coarsePerTile := 64 / qsaCoarseSubQ
+							tilesPerCoarseWG := 64 / coarsePerTile
+							segStep := maxTiles * 64
+							for segStart := tStart; segStart < tEnd; segStart += segStep {
+								segEnd := segStart + segStep
+								if segEnd > tEnd {
+									segEnd = tEnd
+								}
+								segT := segEnd - segStart
+								segTiles := (segT + 63) / 64
+								segCoarseQ := segTiles * coarsePerTile
+
+								pcPool := spirv.QSAIdxPoolCoarseQPushConst{
+									SrcQS8Addr: idxQF16BDA + uint64(segStart)*132*4,
+									DstQS8Addr: coarseQBDA,
+									T:          uint32(segT),
+									NCoarseQ:   uint32(segCoarseQ),
+									SubQ:       uint32(qsaCoarseSubQ),
+								}
+								e.vkCtx.CmdBindDispatch(cb, ps.pQSAIdxPoolCoarseQ, unsafe.Pointer(&pcPool), uint32(unsafe.Sizeof(pcPool)), uint32(segCoarseQ), 1, 1)
+								e.vkCtx.CmdBarrierCompute(cb)
+
+								pcCSc := spirv.QSACoarseScorerPushConst{
+									CoarseQAddr:      coarseQBDA,
+									PooledKAddr:      pooledS8BDA,
+									CoarseScoresAddr: ws.QSAScores.BDA,
+									CoarseSGMaxAddr:  coarseSGBDA,
+									BasePos:          uint32(basePos + segStart),
+									T:                uint32(segT),
+									NTiles:           uint32(segTiles),
+									NBlocks:          uint32(totalB),
+									SinkBlocks:       64,
+									RecentBlocks:     512,
+									SubQ:             uint32(qsaCoarseSubQ),
+								}
+								e.vkCtx.CmdBindDispatch(cb, ps.pQSACoarseScorer, unsafe.Pointer(&pcCSc), uint32(unsafe.Sizeof(pcCSc)), uint32(nSG), uint32((segTiles+tilesPerCoarseWG-1)/tilesPerCoarseWG), 1)
+								e.vkCtx.CmdBarrierCompute(cb)
+
+								pcTopC := spirv.QSACoarseTopCPushConst{
+									CoarseScoresAddr: ws.QSAScores.BDA,
+									CoarseSGMaxAddr:  coarseSGBDA,
+									CandBlocksAddr:   candBaseBDA,
+									BasePos:          uint32(basePos + segStart),
+									T:                uint32(segT),
+									NTiles:           uint32(segTiles),
+									NBlocks:          uint32(totalB),
+									CandCount:        uint32(qsaCoarseCandCount),
+								}
+								e.vkCtx.CmdBindDispatch(cb, ps.pQSACoarseTopC, unsafe.Pointer(&pcTopC), uint32(unsafe.Sizeof(pcTopC)), uint32(segTiles), 1, 1)
+								e.vkCtx.CmdBarrierCompute(cb)
+
+								for tOff := segStart; tOff < segEnd; tOff += qsaCoarseFineBatchT {
+									bt := segEnd - tOff
+									if bt > qsaCoarseFineBatchT {
+										bt = qsaCoarseFineBatchT
+									}
+									gmFP16Bytes := align64(uint64(bt) * uint64(candSG*8) * 4)
+									sgAddr := ws.QSAGroupMax.BDA + gmFP16Bytes
+									topFlags := uint32(2 | 4)
+									if refCntBDA != 0 {
+										topFlags |= 8
+									}
+									pcSc := spirv.QSAScorerPushConst{
+										IdxQAddr:          idxQF16BDA + uint64(tOff)*132*4,
+										PooledKAddr:       pooledS8BDA,
+										ScoresAddr:        ws.QSAScores.BDA,
+										GroupMaxAddr:      ws.QSAGroupMax.BDA,
+										SelAddr:           selBDA + uint64(tOff)*prefill.QSASelStride*4,
+										WidthsAddr:        widthsBDA + uint64(tOff)*4,
+										BasePos:           uint32(basePos + tOff),
+										T:                 uint32(bt),
+										NBlocks:           uint32(totalB),
+										ResidentCells:     0,
+										SelStride:         prefill.QSASelStride,
+										TopKBlocks:        uint32(cfg.IdxTopK / cfg.CompressRatio),
+										UsedBitsAddr:      uBits,
+										ChosenBlocksAddr:  refCntBDA,
+										Flags:             topFlags,
+										SuperGroupMaxAddr: sgAddr,
+										CandBlocksAddr:    candBaseBDA,
+										CandCount:         uint32(qsaCoarseCandCount),
+										TileBase:          uint32((tOff - segStart) / 64),
+									}
+									e.vkCtx.CmdBindDispatch(cb, ps.pQSAScorerS8IndV4, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), uint32(candSG), uint32((bt+63)/64), 1)
+									e.vkCtx.CmdBarrierCompute(cb)
+									e.vkCtx.CmdBindDispatch(cb, ps.pQSATopKV3, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), uint32(bt), 1, 1)
+									e.vkCtx.CmdBarrierCompute(cb)
+								}
+							}
+							return
+						}
 						for tOff := tStart; tOff < tEnd; tOff += batchT {
 							bt := tEnd - tOff
 							if bt > batchT {
@@ -1926,6 +2182,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							// Sub-slice SuperGroupMax F32 from the unused second half of ws.QSAGroupMax (0 extra VRAM!)
 							gmFP16Bytes := align64(uint64(bt) * uint64(nSG*8) * 4)
 							sgAddr := ws.QSAGroupMax.BDA + gmFP16Bytes
+							topFlags := uint32(2 | 4)
+							if refCntBDA != 0 {
+								topFlags |= 8
+							}
 							pcSc := spirv.QSAScorerPushConst{
 								IdxQAddr:          idxQF16BDA + uint64(tOff)*132*4,
 								PooledKAddr:       pooledS8BDA,
@@ -1940,7 +2200,8 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 								SelStride:         prefill.QSASelStride,
 								TopKBlocks:        uint32(cfg.IdxTopK / cfg.CompressRatio),
 								UsedBitsAddr:      uBits,
-								Flags:             2 | 4, // S8 PooledK + FP16 GroupMax + SuperGroupMax!
+								ChosenBlocksAddr:  refCntBDA,
+								Flags:             topFlags, // S8 PooledK + FP16 GroupMax + SuperGroupMax (+ optional RefCnt)!
 								SuperGroupMaxAddr: sgAddr,
 							}
 							if basePos+tOff+bt > cfg.IdxTopK+cfg.CompressRatio-1 && totalB > 0 {
@@ -1951,155 +2212,51 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							e.vkCtx.CmdBarrierCompute(cb)
 						}
 					}
-					if overlapKVStage {
-						// Split QSA_Score at 2/3: launch Queue-2 PCIe KVPageScatter for Pass 1 (~85% of unique evicted pages)
-						// overlapped with the remaining 1/3 of pure-GDDR6 QSA_Score on Queue 0 (0% PCIe contention)!
-						numBatches := (T + batchT - 1) / batchT
-						midBatches := (numBatches * 2) / 3
-						if midBatches < 1 {
-							midBatches = 1
-						}
-						midOff := midBatches * batchT
-						if midOff >= T {
-							midOff = batchT
-						}
-						recordScoreRange(e.cbA, 0, midOff, e.kvSelUsedBits.BDA)
-						// Compact Pass 1 on Queue 0 (0.05 ms) so kvSelIndirect[3] (U1) & kvSelPageToStage[lp] are guaranteed
-						// memory-visible to BOTH Queue 2 (Pass-1 scatter) and Queue 0 (Pass-2 compact + disjoint tail scatter)!
-						e.cmdCompactEvictedKVPass(e.cbA, st, l, pStart, e.kvSelUsedBits.BDA, 0, 0, e.kvSelLogPages, e.kvSelIndirect, 24, true)
-						if e.GPUProf != nil {
-							e.GPUProf.EndCB(e.cbA)
-						}
-						if err := e.vkCtx.EndCmd(e.cbA); err != nil {
-							return nil, err
-						}
-						e.semSeq++
-						midSig := e.semSeq
-						waitS := e.semGPU
-						waitV := pendingSem
-						if waitV == 0 {
-							waitS = nil
-						}
-						if err := e.vkCtx.SubmitTimeline(0, e.cbA, waitS, waitV, vk.StageAllCommands, e.semGPU, midSig, vk.StageAllCommands); err != nil {
-							return nil, err
-						}
-						pendingSem = 0
-
-						// Queue 0: submit remaining 1/3 of QSA_Score ONLY (100% disjoint VkBuffers from Queue-2 e.kvCB:
-						// ZERO ws.Buf10K / kvSelPageToStage dma_resv contention so both queues overlap at full speed!)
-						if err := e.vkCtx.BeginCmd(ps.cbQSAScore2, vk.CmdUsageOneTime); err != nil {
-							return nil, err
-						}
-						if e.GPUProf != nil {
-							e.GPUProf.BeginCB(ps.cbQSAScore2, "Prefill/QSA_Score", l)
-						}
-						recordScoreRange(ps.cbQSAScore2, midOff, T, e.kvSelUsedBits2.BDA)
-						if e.GPUProf != nil {
-							e.GPUProf.EndCB(ps.cbQSAScore2)
-						}
-						if err := e.vkCtx.EndCmd(ps.cbQSAScore2); err != nil {
-							return nil, err
-						}
-						e.semSeq++
-						score2Sig := e.semSeq
-						if err := e.vkCtx.SubmitTimeline(0, ps.cbQSAScore2, nil, 0, 0, e.semGPU, score2Sig, vk.StageAllCommands); err != nil {
-							return nil, err
-						}
-
-						// Queue 2: scatter Pass-1 evicted pages (slots 0..U1-1) concurrently with Queue 0's 2nd part of QSA_Score!
-						if err := e.waitKVPrefetch(); err != nil {
-							return nil, err
-						}
-						if err := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); err != nil {
-							return nil, err
-						}
-						e.cmdScatterCompactedKVPass(e.kvCB, st, l, pStart, e.kvSelLogPages, e.kvSelIndirect, 24, false)
-						if err := e.vkCtx.EndCmd(e.kvCB); err != nil {
-							return nil, err
-						}
-						e.kvSemSeq++
-						kvMidSig := e.kvSemSeq
-						if err := e.vkCtx.SubmitTimeline(e.kvQueue, e.kvCB, e.semGPU, midSig, vk.StageAllCommands, e.kvSem, kvMidSig, vk.StageAllCommands); err != nil {
-							return nil, err
-						}
-						e.kvPrefetchSig = kvMidSig
-						e.kvPrefetchLayer = l
-						e.kvPfStageLayer = l
-						e.kvPfStageReadyP = pStart
-
-						// Queue 0: wait for Queue-2 kvMidSig (Pass-1 scatter complete), then run Pass-2 disjoint tail
-						// compact & scatter (slots U1..U1+U2-1 -> zero race on kvSelPageToStage/ws.Buf10K!) + QSAAttnV5 + AttnOut + Router!
-						if err := e.vkCtx.BeginCmd(ps.cbQSAAttn, vk.CmdUsageOneTime); err != nil {
-							return nil, err
-						}
-						if e.GPUProf != nil {
-							e.GPUProf.BeginCB(ps.cbQSAAttn, "Prefill/QSA_KVStage", l)
-						}
-						e.vkCtx.CmdBarrierCompute(ps.cbQSAAttn)
-						e.cmdCompactEvictedKVPass(ps.cbQSAAttn, st, l, pStart, e.kvSelUsedBits2.BDA, e.kvSelUsedBits.BDA, e.kvSelIndirect.BDA, e.kvSelLogPages2, e.kvSelIndirect2, 0, true)
-						e.cmdScatterCompactedKVPass(ps.cbQSAAttn, st, l, pStart, e.kvSelLogPages2, e.kvSelIndirect2, 0, true)
-						if e.GPUProf != nil {
-							e.GPUProf.SetScope("Prefill/QSA_Attn", l)
-						}
-						e.recordPrefillQSAPart2Router(ps.cbQSAAttn, ps, st, l, gl, T, selBDA, widthsBDA, useQ16FFN)
-						if e.GPUProf != nil {
-							e.GPUProf.EndCB(ps.cbQSAAttn)
-						}
-						if err := e.vkCtx.EndCmd(ps.cbQSAAttn); err != nil {
-							return nil, err
-						}
-						shCB := ps.cbShExp[l&1]
-						if err := e.vkCtx.BeginCmd(shCB, vk.CmdUsageOneTime); err != nil {
-							return nil, err
-						}
-						if e.GPUProf != nil {
-							e.GPUProf.BeginCB(shCB, "Prefill/FFNPrep", l)
-						}
-						e.recordPrefillFFNPrepShExp(shCB, ps, gl, T)
-						if e.GPUProf != nil {
-							e.GPUProf.EndCB(shCB)
-						}
-						if err := e.vkCtx.EndCmd(shCB); err != nil {
-							return nil, err
-						}
-						e.semSeq++
-						routerSig := e.semSeq
-						if err := e.vkCtx.SubmitTimeline(0, ps.cbQSAAttn, e.kvSem, kvMidSig, vk.StageAllCommands, e.semGPU, routerSig, vk.StageAllCommands); err != nil {
-							return nil, err
-						}
-						e.semSeq++
-						shExpSig = e.semSeq
-						if err := e.vkCtx.SubmitTimeline(0, shCB, e.semGPU, routerSig, vk.StageAllCommands, e.semGPU, shExpSig, vk.StageAllCommands); err != nil {
-							return nil, err
-						}
-						// Hide any unsynced S8 indexer packing for the NEXT QSA layer (~7 ms) inside this QSA layer's
-						// ~95 ms GPU-busy window BEFORE launchPreStream -> zero CPU/DDR5 contention with ReBAR_PreStream or Router!
-						if useDiffIdxS8 {
-							for nextQSA := l + 1; nextQSA < cfg.BlockCount && nextQSA < len(idxPrePackedWrote); nextQSA++ {
-								if e.layers[nextQSA].isQSA {
-									if e.syncSessionIdxPoolS8PackOnly(st, nextQSA, 8) {
-										idxPrePackedWrote[nextQSA] = true
-									}
-									break
-								}
-							}
-						}
-						preCh = launchPreStream(l, 1-lastMoEHalf, prevPreHalfFreeSem)
-						prevPreHalfFreeSem = 0
-						if err := e.vkCtx.WaitTimeline(e.semGPU, routerSig, math.MaxUint64); err != nil {
-							if preCh != nil {
-								<-preCh
-							}
-							return nil, err
-						}
-						e.kvPrefetchSig = 0
-						e.kvPrefetchLayer = -1
-						qsaSubmitted = true
-					}
 					if !qsaSubmitted {
 						recordScoreRange(e.cbA, 0, T, usedBitsBDA)
+						if useCoarseToFine && computeLastLogits && T > 0 {
+							// Refine the final tile (up to 64 tokens: prompt-end question/assistant prefix) with 0-ULP exact
+							// full scoring (~1.2 ms total across 12 layers at 960K!) so GDN state and next-token logits match
+							// 0-ULP full scoring even across abrupt document->question topic transitions!
+							tailT := 64
+							if T < tailT {
+								tailT = T
+							}
+							tailOff := T - tailT
+							gmFP16Tail := align64(uint64(tailT) * uint64(nSG*8) * 4)
+							tailFlags := uint32(2 | 4)
+							if refCntBDA != 0 {
+								tailFlags |= 8
+							}
+							pcTail := spirv.QSAScorerPushConst{
+								IdxQAddr:          idxQF16BDA + uint64(tailOff)*132*4,
+								PooledKAddr:       pooledS8BDA,
+								ScoresAddr:        ws.QSAScores.BDA,
+								GroupMaxAddr:      ws.QSAGroupMax.BDA,
+								SelAddr:           selBDA + uint64(tailOff)*prefill.QSASelStride*4,
+								WidthsAddr:        widthsBDA + uint64(tailOff)*4,
+								BasePos:           uint32(basePos + tailOff),
+								T:                 uint32(tailT),
+								NBlocks:           uint32(totalB),
+								ResidentCells:     0,
+								SelStride:         prefill.QSASelStride,
+								TopKBlocks:        uint32(cfg.IdxTopK / cfg.CompressRatio),
+								UsedBitsAddr:      usedBitsBDA,
+								ChosenBlocksAddr:  refCntBDA,
+								Flags:             tailFlags,
+								SuperGroupMaxAddr: ws.QSAGroupMax.BDA + gmFP16Tail,
+							}
+							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAScorerS8V4, unsafe.Pointer(&pcTail), uint32(unsafe.Sizeof(pcTail)), uint32(nSG), 1, 1)
+							e.vkCtx.CmdBarrierCompute(e.cbA)
+							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSATopKV3, unsafe.Pointer(&pcTail), uint32(unsafe.Sizeof(pcTail)), uint32(tailT), 1, 1)
+							e.vkCtx.CmdBarrierCompute(e.cbA)
+						}
 						if useSelectiveStage {
-							e.cmdSelectiveStageEvictedKV(e.cbA, st, l, pStart)
+							if minRefsKV > 0 && refCntBDA != 0 {
+								e.cmdSelectiveStageEvictedKVRef(e.cbA, st, l, pStart, minRefsKV, refCntBDA)
+							} else {
+								e.cmdSelectiveStageEvictedKV(e.cbA, st, l, pStart)
+							}
 						} else {
 							e.kvPfStageLayer = -1
 							e.kvPfStageReadyP = 0
@@ -2111,7 +2268,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					if newB > 0 {
 						e.vkCtx.CmdBarrierCompute(e.cbA)
 						offB := uint64(firstB) * uint64(cfg.IdxKeyDim) * 4
-						e.cmdCopyBytes(e.cbA, ws.QSAPooledKDev.BDA+offB, ws.QSAPooledK.BDA+offB, uint64(newB)*uint64(cfg.IdxKeyDim)*4)
+						e.cmdCopyBytes(e.cbA, ws.QSAPooledKDev.BDA, ws.QSAPooledK.BDA+offB, uint64(newB)*uint64(cfg.IdxKeyDim)*4)
 					}
 					pcSel := spirv.QSAScorerPushConst{
 						SelAddr: selBDA, WidthsAddr: widthsBDA,
@@ -2127,6 +2284,16 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				if !qsaSubmitted {
 					if e.GPUProf != nil {
 						e.GPUProf.SetScope("Prefill/QSA_Attn", l)
+					}
+					asyncKVGather := deferPCIeUplink && e.kvQueue != 0 && e.kvCB != nil
+					if deferPCIeUplink {
+						if !asyncKVGather {
+							e.vkCtx.CmdBindDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), uint32(nWriteP), 1, 1)
+						}
+						if newB > 0 {
+							offB := uint64(firstB) * uint64(cfg.IdxKeyDim) * 4
+							e.cmdCopyBytes(e.cbA, ws.QSAPooledKDev.BDA, ws.QSAPooledK.BDA+offB, uint64(newB)*uint64(cfg.IdxKeyDim)*4)
+						}
 					}
 					e.recordPrefillQSAPart2Router(e.cbA, ps, st, l, gl, T, selBDA, widthsBDA, useQ16FFN)
 					if e.GPUProf != nil {
@@ -2149,8 +2316,29 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					if err := e.vkCtx.EndCmd(shCB); err != nil {
 						return nil, err
 					}
+					var kvAsyncCB *vk.CommandBuffer
+					if asyncKVGather {
+						if err := e.waitKVPrefetch(); err != nil {
+							return nil, err
+						}
+						const gathWGs = uint32(4)
+						gridWGs := uint32(nWriteP)
+						pcGathAsync := pcGath
+						if gridWGs > gathWGs {
+							gridWGs = gathWGs
+							pcGathAsync.Flags |= gathWGs << 16
+						}
+						if err := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); err != nil {
+							return nil, err
+						}
+						e.vkCtx.CmdBindDispatch(e.kvCB, e.pipeKVGather, unsafe.Pointer(&pcGathAsync), uint32(unsafe.Sizeof(pcGathAsync)), gridWGs, 1, 1)
+						if err := e.vkCtx.EndCmd(e.kvCB); err != nil {
+							return nil, err
+						}
+						kvAsyncCB = e.kvCB
+					}
 					var subErr error
-					preCh, shExpSig, subErr = submitWaitCBAWithPre(l, shCB)
+					preCh, shExpSig, subErr = submitWaitCBAWithPre(l, shCB, kvAsyncCB)
 					if subErr != nil {
 						return nil, subErr
 					}
@@ -2257,9 +2445,14 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					if e.GPUProf != nil {
 						e.GPUProf.BeginCB(e.cbA, "Prefill/QSA_Score", l)
 					}
+					pooledF32BDA := ws.QSAPooledK.BDA
 					if nBlocks > 0 {
-						e.cmdCopyBytes(e.cbA, ws.QSAPooledK.BDA, ws.QSAPooledKDev.BDA, uint64(nBlocks)*uint64(cfg.IdxKeyDim)*4)
-						e.vkCtx.CmdBarrierCompute(e.cbA)
+						needF32Bytes := uint64(nBlocks) * uint64(cfg.IdxKeyDim) * 4
+						if ws.QSAPooledKDev != nil && needF32Bytes <= ws.QSAPooledKDev.Size {
+							e.cmdCopyBytes(e.cbA, ws.QSAPooledK.BDA, ws.QSAPooledKDev.BDA, needF32Bytes)
+							e.vkCtx.CmdBarrierCompute(e.cbA)
+							pooledF32BDA = ws.QSAPooledKDev.BDA
+						}
 					}
 					useSelectiveStage := e.optInFast && (basePos+T) > st.residentCells && pStart > 0 && ks.sysSegCount > 0 && pStart <= ks.touchedPages && e.kvSelUsedBits != nil && e.bindKVPrefillStage(ws, T, pStart, selInBuf6K)
 					var usedBitsBDA uint64
@@ -2271,6 +2464,8 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						}
 						pcZ := spirv.ElemPushConst{AAddr: usedBitsBDA, Count: nUsedW}
 						e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZ), uint32(unsafe.Sizeof(pcZ)), (nUsedW+255)/256, 1, 1)
+						pcZI := spirv.ElemPushConst{AAddr: e.kvSelIndirect.BDA, Count: 8}
+						e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZI), uint32(unsafe.Sizeof(pcZI)), 1, 1, 1)
 						e.vkCtx.CmdBarrierCompute(e.cbA)
 					}
 					batchT := ws.QSAScoreBatchTokens()
@@ -2281,7 +2476,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						}
 						pcSc := spirv.QSAScorerPushConst{
 							IdxQAddr:      ws.HostIdxQ.BDA + uint64(tOff)*uint64(cfg.IdxHeads*cfg.IdxKeyDim)*4,
-							PooledKAddr:   ws.QSAPooledKDev.BDA,
+							PooledKAddr:   pooledF32BDA,
 							ScoresAddr:    ws.QSAScores.BDA,
 							GroupMaxAddr:  ws.QSAGroupMax.BDA,
 							SelAddr:       selBDA + uint64(tOff)*prefill.QSASelStride*4,

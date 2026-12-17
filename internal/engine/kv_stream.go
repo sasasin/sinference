@@ -602,9 +602,9 @@ func (e *Engine) initKVStreamingResources() error {
 	if e.kvSelPageToStage, err = e.vkCtx.CreateBuffer(align64(uint64(maxPages)*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
 		return fmt.Errorf("kvSelPageToStage: %w", err)
 	}
-	e.kvPfStageDesc, err = e.vkCtx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	e.kvPfStageDesc, err = e.vkCtx.CreateBuffer(128, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
 	if err != nil {
-		e.kvPfStageDesc, err = e.vkCtx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		e.kvPfStageDesc, err = e.vkCtx.CreateBuffer(128, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
 		if err != nil {
 			return fmt.Errorf("kvPfStageDesc: %w", err)
 		}
@@ -613,7 +613,7 @@ func (e *Engine) initKVStreamingResources() error {
 	if err != nil {
 		return fmt.Errorf("map kvPfStageDesc: %w", err)
 	}
-	e.hKVPfStageDesc = unsafe.Slice((*uint64)(pDesc), 8)
+	e.hKVPfStageDesc = unsafe.Slice((*uint64)(pDesc), 16)
 	if e.pipeQSANormQuant, err = e.vkCtx.CreateComputePipeline(spirv.QSANormRoPEKVQuantShader(), uint32(unsafe.Sizeof(spirv.QSANormRoPEKVBatchPushConst{})), 32); err != nil {
 		return fmt.Errorf("QSANormRoPEKVQuant: %w", err)
 	}
@@ -998,6 +998,10 @@ func (e *Engine) prefetchNextQSALayerAsync(st *SessionState, qsaLayer int, baseP
 // into unique evicted logical pages (pageToSlot[p] == 0xFFFFFFFF), assigns compact GDDR6 stage slots
 // when compact INT8 staging is active, and writes VkDispatchIndirectCommand {min(U, maxWGs), 1, 1} + U at [3].
 func (e *Engine) cmdCompactEvictedKVPass(cb *vk.CommandBuffer, st *SessionState, l, pStart int, usedBitsBDA, skipBitsBDA, baseSlotPtr uint64, logPagesBuf, indBuf *vk.Buffer, maxWGs uint32, recordProf bool) {
+	e.cmdCompactEvictedKVPassRef(cb, st, l, pStart, usedBitsBDA, skipBitsBDA, baseSlotPtr, logPagesBuf, indBuf, maxWGs, 0, 0, recordProf)
+}
+
+func (e *Engine) cmdCompactEvictedKVPassRef(cb *vk.CommandBuffer, st *SessionState, l, pStart int, usedBitsBDA, skipBitsBDA, baseSlotPtr uint64, logPagesBuf, indBuf *vk.Buffer, maxWGs, minRefs uint32, refCntBDA uint64, recordProf bool) {
 	ks := st.kvLayers[l]
 	if recordProf && e.GPUProf != nil {
 		e.GPUProf.SetScope("Prefill/QSA_KVStage", l)
@@ -1007,6 +1011,14 @@ func (e *Engine) cmdCompactEvictedKVPass(cb *vk.CommandBuffer, st *SessionState,
 	if e.kvQuant == KVQuantINT8 && e.kvSelPageToStage != nil {
 		p2StageBDA = e.kvSelPageToStage.BDA
 		stageCap = uint32(e.kvPfStageActiveCapP)
+	}
+	nWords := (pStart + 31) / 32
+	numWGs := uint32((nWords + 255) / 256)
+	if numWGs < 1 {
+		numWGs = 1
+	}
+	if numWGs > 32 {
+		numWGs = 32
 	}
 	pcCmp := spirv.KVCompactEvictedPushConst{
 		UsedBitsAddr:    usedBitsBDA,
@@ -1019,9 +1031,46 @@ func (e *Engine) cmdCompactEvictedKVPass(cb *vk.CommandBuffer, st *SessionState,
 		PageToStageAddr: p2StageBDA,
 		BaseSlotPtr:     baseSlotPtr,
 		StageCapP:       stageCap,
+		MinRefs:         minRefs,
+		RefCntAddr:      refCntBDA,
+		NumWGs:          numWGs,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcCmp), uint32(unsafe.Sizeof(pcCmp)), 1, 1, 1)
+	e.vkCtx.CmdBindDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcCmp), uint32(unsafe.Sizeof(pcCmp)), numWGs, 1, 1)
 	e.vkCtx.CmdBarrierComputeIndirect(cb)
+}
+
+// cmdScatterCompactedKVPassLinear scatters compacted evicted pages directly to linear slots [0..U-1] in target stage
+// (Stage-1 ws.Buf10K or Stage-2 ws.QSAScores) WITHOUT touching kvSelPageToStage (100% VkBuffer-disjoint)!
+func (e *Engine) cmdScatterCompactedKVPassLinear(cb *vk.CommandBuffer, st *SessionState, l, pStart int, dstK, dstV, dstKSc, dstVSc uint64, logPagesBuf, indBuf *vk.Buffer, maxWGs uint32, recordProf bool) {
+	ks := st.kvLayers[l]
+	lay := ks.layout
+	if recordProf && e.GPUProf != nil {
+		e.GPUProf.SetScope("Prefill/QSA_KVStage", l)
+	}
+	flags := spirv.KVTransferFlagSegmented | spirv.KVTransferFlagLinearSlot
+	stageVAddr := uint64(0)
+	if maxWGs > 0 {
+		flags |= spirv.KVTransferFlagIndirectCount
+		stageVAddr = indBuf.BDA
+	}
+	pcSc := spirv.KVPageTransferPushConst{
+		StageKAddr:     ks.sysDirBuf.BDA,
+		StageVAddr:     stageVAddr,
+		CacheKAddr:     dstK,
+		CacheVAddr:     dstV,
+		CacheKScAddr:   dstKSc,
+		CacheVScAddr:   dstVSc,
+		SlotMapAddr:    logPagesBuf.BDA,
+		Count:          uint32(pStart),
+		KU32PerPage:    uint32(lay.kBytes / 4),
+		VU32PerPage:    uint32(lay.vBytes / 4),
+		KScU32PerPage:  uint32(lay.kScBytes / 4),
+		VScU32PerPage:  uint32(lay.vScBytes / 4),
+		LogPageMapAddr: logPagesBuf.BDA,
+		Flags:          flags,
+	}
+	e.vkCtx.CmdBindDispatchIndirect(cb, e.pipeKVScatter, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), indBuf, 0, uint32(pStart), 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
 }
 
 // cmdScatterCompactedKVPass scatters the compacted evicted pages prepared by cmdCompactEvictedKVPass
@@ -1064,8 +1113,50 @@ func (e *Engine) cmdScatterCompactedKVPass(cb *vk.CommandBuffer, st *SessionStat
 }
 
 func (e *Engine) cmdSelectiveStageEvictedKV(cb *vk.CommandBuffer, st *SessionState, l, pStart int) {
-	e.cmdCompactEvictedKVPass(cb, st, l, pStart, e.kvSelUsedBits.BDA, 0, 0, e.kvSelLogPages, e.kvSelIndirect, 0, true)
-	e.cmdScatterCompactedKVPass(cb, st, l, pStart, e.kvSelLogPages, e.kvSelIndirect, 0, true)
+	e.cmdSelectiveStageEvictedKVRef(cb, st, l, pStart, 0, 0)
+}
+
+func (e *Engine) cmdSelectiveStageEvictedKVRef(cb *vk.CommandBuffer, st *SessionState, l, pStart int, minRefs uint32, refCntBDA uint64) {
+	ks := st.kvLayers[l]
+	if e.GPUProf != nil {
+		e.GPUProf.SetScope("Prefill/QSA_KVStage", l)
+	}
+	var p2StageBDA uint64
+	var stageCap uint32
+	if e.kvQuant == KVQuantINT8 && e.kvSelPageToStage != nil {
+		p2StageBDA = e.kvSelPageToStage.BDA
+		stageCap = uint32(e.kvPfStageActiveCapP)
+	}
+	nWords := (pStart + 31) / 32
+	numWGs := uint32((nWords + 255) / 256)
+	if numWGs < 1 {
+		numWGs = 1
+	}
+	if numWGs > 32 {
+		numWGs = 32
+	}
+	pcCmp := spirv.KVCompactEvictedPushConst{
+		UsedBitsAddr:    e.kvSelUsedBits.BDA,
+		PageToSlotAddr:  ks.pageToSlotBuf.BDA,
+		OutLogPages:     e.kvSelLogPages.BDA,
+		IndirectCmd:     e.kvSelIndirect.BDA,
+		PStart:          uint32(pStart),
+		MaxWGs:          0,
+		SkipBitsAddr:    0,
+		PageToStageAddr: p2StageBDA,
+		BaseSlotPtr:     0,
+		StageCapP:       stageCap,
+		MinRefs:         minRefs,
+		RefCntAddr:      refCntBDA,
+		NumWGs:          numWGs,
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcCmp), uint32(unsafe.Sizeof(pcCmp)), numWGs, 1, 1)
+	e.vkCtx.CmdBarrierComputeIndirect(cb)
+	if e.kvQuant == KVQuantINT8 && e.kvSelPageToStage != nil {
+		e.cmdScatterCompactedKVPassLinear(cb, st, l, pStart, e.kvPfStageKBDA, e.kvPfStageVBDA, e.kvPfStageKScBDA, e.kvPfStageVScBDA, e.kvSelLogPages, e.kvSelIndirect, 0, true)
+	} else {
+		e.cmdScatterCompactedKVPass(cb, st, l, pStart, e.kvSelLogPages, e.kvSelIndirect, 0, true)
+	}
 	e.kvPfStageLayer = l
 	e.kvPfStageReadyP = pStart
 }

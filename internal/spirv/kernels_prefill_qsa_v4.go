@@ -16,8 +16,9 @@ func QSABlockScorerS8CoopV4Shader() []uint32 {
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64,
+		PCTypeU64, PCTypeU32, PCTypeU32,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 92, 96, 104}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 92, 96, 104, 112, 120, 124}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.M.Capability(CapCooperativeMatrixKHR)
 	kb.M.Capability(CapFloat16)
@@ -368,8 +369,9 @@ func QSATopKSelectV3Shader() []uint32 {
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
 		PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64,
+		PCTypeU64, PCTypeU32, PCTypeU32,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 92, 96, 104}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 92, 96, 104, 112, 120, 124}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
 	smemHist, ptrHist := kb.DeclareWorkgroupU32(2048)    // 8 KB LDS (reused as smemEq[0..511] in fused Pass 2!)
@@ -405,9 +407,15 @@ func QSATopKSelectV3Shader() []uint32 {
 	topKB := kb.LoadPC(11, kb.TU32)
 	usedBitsAddr := kb.LoadPC(12, kb.TU64)
 	chosenBlocksAddr := kb.LoadPC(13, kb.TU64)
+	flagsPC := kb.LoadPC(14, kb.TU32)
 	liveBasePosAddr := kb.LoadPC(16, kb.TU64)
 	sgAddr := kb.LoadPC(17, kb.TU64)
+	candBlocksAddr := kb.LoadPC(18, kb.TU64)
+	candCount := kb.LoadPC(19, kb.TU32)
+	tileBase := kb.LoadPC(20, kb.TU32)
 	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
+	hasCand := kb.INeU64(candBlocksAddr, cU64Zero)
+	isRefCount := kb.LogAnd(kb.INeU64(chosenBlocksAddr, cU64Zero), kb.INe(kb.BitAnd(flagsPC, kb.C8), kb.C0))
 	kb.M.Op(OpStore, vBasePos, pcBasePos)
 	kb.M.Op(OpStore, vNBlocks, pcNBlocks)
 	kb.If(kb.INeU64(liveBasePosAddr, cU64Zero), func() {
@@ -420,7 +428,7 @@ func QSATopKSelectV3Shader() []uint32 {
 	nBlocks := kb.M.NewID()
 	kb.M.Op(OpLoad, kb.TU32, nBlocks, vNBlocks)
 	hasUsedBits := kb.INeU64(usedBitsAddr, cU64Zero)
-	hasChosenBlocks := kb.INeU64(chosenBlocksAddr, cU64Zero)
+	hasChosenBlocks := kb.LogAnd(kb.INeU64(chosenBlocksAddr, cU64Zero), kb.LogNot(isRefCount))
 	usedBitsBuf := kb.U64ToBuf(kb.PtrBufU32, usedBitsAddr)
 	chosenBlocksBuf := kb.U64ToBuf(kb.PtrBufU32, chosenBlocksAddr)
 	useRawLogical := kb.IEq(resCells, kb.C0)
@@ -445,18 +453,29 @@ func QSATopKSelectV3Shader() []uint32 {
 	cMaxU32 := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
 
 	markPageUsed := func(pg uint32) {
-		kb.If(hasUsedBits, func() {
-			wordIdx := kb.Shr(pg, kb.C5)
-			bitMask := kb.Shl(kb.C1, kb.BitAnd(pg, c31))
-			kb.If(kb.IEq(kb.BitAnd(kb.LoadU32(usedBitsBuf, wordIdx), bitMask), kb.C0), func() {
-				kb.AtomicOrGlobalU32(usedBitsBuf, wordIdx, bitMask)
+		kb.IfElse(isRefCount, func() {
+			kb.If(kb.ULt(kb.LoadU32(chosenBlocksBuf, pg), kb.C8), func() {
+				prev := kb.AtomicAddGlobalU32(chosenBlocksBuf, pg, kb.C1)
+				kb.If(kb.LogAnd(hasUsedBits, kb.IEq(prev, kb.C0)), func() {
+					wordIdx := kb.Shr(pg, kb.C5)
+					bitMask := kb.Shl(kb.C1, kb.BitAnd(pg, c31))
+					kb.AtomicOrGlobalU32(usedBitsBuf, wordIdx, bitMask)
+				})
+			})
+		}, func() {
+			kb.If(hasUsedBits, func() {
+				wordIdx := kb.Shr(pg, kb.C5)
+				bitMask := kb.Shl(kb.C1, kb.BitAnd(pg, c31))
+				kb.If(kb.IEq(kb.BitAnd(kb.LoadU32(usedBitsBuf, wordIdx), bitMask), kb.C0), func() {
+					kb.AtomicOrGlobalU32(usedBitsBuf, wordIdx, bitMask)
+				})
 			})
 		})
 	}
 
-	// Compact rolled 512-element ascending Bitonic Sort in LDS (tiny CodeB ~300 B!)
-	bitonicSort512 := func(arr, ptr uint32) {
-		kb.ForU32DontUnroll(kb.C1, c10, kb.C1, func(stage uint32) {
+	// Compact rolled ascending Bitonic Sort in LDS up to 2^(maxStageEnd-1) elements (maxStageEnd=10 -> 512 elements).
+	bitonicSortN := func(arr, ptr, maxStageEnd uint32) {
+		kb.ForU32DontUnroll(kb.C1, maxStageEnd, kb.C1, func(stage uint32) {
 			kSize := kb.Shl(kb.C1, stage)
 			kb.ForU32DontUnroll(kb.C0, stage, kb.C1, func(si uint32) {
 				sub := kb.ISub(stage, si) // stage .. 1
@@ -504,9 +523,11 @@ func QSATopKSelectV3Shader() []uint32 {
 
 		// Long-context path (> 2051 KV tokens)
 		kb.If(kb.UGt(nKV, c2051), func() {
-			nValid := kb.Shr(nKV, kb.C2)
-			nGroups := kb.Shr(kb.IAdd(nBlocks, kb.C7), kb.C3)
-			nSuperGroups := kb.Shr(kb.IAdd(nBlocks, c127), kb.C7)
+			nValidKV := kb.Shr(nKV, kb.C2)
+			nValid := kb.Select(kb.TU32, hasCand, candCount, nValidKV)
+			nBlocksEff := kb.Select(kb.TU32, hasCand, candCount, nBlocks)
+			nGroups := kb.Shr(kb.IAdd(nBlocksEff, kb.C7), kb.C3)
+			nSuperGroups := kb.Shr(kb.IAdd(nBlocksEff, c127), kb.C7)
 			nValidGroups := kb.Shr(kb.IAdd(nValid, kb.C7), kb.C3)
 			nValidSG := kb.Shr(kb.IAdd(nValid, c127), kb.C7)
 			nFullGroups := kb.Shr(nValid, kb.C3)
@@ -553,30 +574,33 @@ func QSATopKSelectV3Shader() []uint32 {
 			}
 
 			// Compacts supergroups with (sgBkt > 0 && sgBkt >= minBkt) || (includeTail && sg == nFullSG) into smemSurv[0..nSurv-1].
-			// If > 1024 survive, sets smemCtrl[17]=1 so callers iterate 0..nValidSG-1 directly (always 100% exact!).
+			// If minBkt == 0 (all SGs survive, e.g. Coarse-to-Fine Pass 0b) or > 1024 survive, skips compaction (0 barriers!) and iterates 0..nValidSG-1 directly!
 			compactSurvSG := func(minBkt uint32, includeTail bool) (uint32, uint32) {
-				kb.If(kb.IEq(lid, kb.C0), func() {
-					kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C7, kb.C0)
-					kb.StoreSharedU32(smemCtrl, ptrCtrl, c17, kb.C0)
-				})
-				kb.WorkgroupBarrier()
-				kb.ForU32(lid, nValidSG, c256, func(sg uint32) {
-					sgBkt := scoreToBkt(kb.LoadF32(sgBuf, kb.IAdd(sgBase, sg)))
-					hit := kb.LogAnd(kb.UGt(sgBkt, kb.C0), kb.UGe(sgBkt, minBkt))
-					if includeTail {
-						hit = kb.LogOr(hit, kb.IEq(sg, nFullSG))
-					}
-					kb.If(hit, func() {
-						idx := kb.AtomicAddSharedU32(smemCtrl, ptrCtrl, kb.C7, kb.C1)
-						kb.IfElse(kb.ULt(idx, c1024), func() {
-							kb.StoreSharedU32(smemSurv, ptrSurv, idx, sg)
-						}, func() {
-							kb.StoreSharedU32(smemCtrl, ptrCtrl, c17, kb.C1)
+				hasMin := kb.UGt(minBkt, kb.C0)
+				kb.If(hasMin, func() {
+					kb.If(kb.IEq(lid, kb.C0), func() {
+						kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C7, kb.C0)
+						kb.StoreSharedU32(smemCtrl, ptrCtrl, c17, kb.C0)
+					})
+					kb.WorkgroupBarrier()
+					kb.ForU32(lid, nValidSG, c256, func(sg uint32) {
+						sgBkt := scoreToBkt(kb.LoadF32(sgBuf, kb.IAdd(sgBase, sg)))
+						hit := kb.LogAnd(kb.UGt(sgBkt, kb.C0), kb.UGe(sgBkt, minBkt))
+						if includeTail {
+							hit = kb.LogOr(hit, kb.IEq(sg, nFullSG))
+						}
+						kb.If(hit, func() {
+							idx := kb.AtomicAddSharedU32(smemCtrl, ptrCtrl, kb.C7, kb.C1)
+							kb.IfElse(kb.ULt(idx, c1024), func() {
+								kb.StoreSharedU32(smemSurv, ptrSurv, idx, sg)
+							}, func() {
+								kb.StoreSharedU32(smemCtrl, ptrCtrl, c17, kb.C1)
+							})
 						})
 					})
+					kb.WorkgroupBarrier()
 				})
-				kb.WorkgroupBarrier()
-				ov := kb.INe(kb.LoadSharedU32(smemCtrl, ptrCtrl, c17), kb.C0)
+				ov := kb.LogOr(kb.LogNot(hasMin), kb.INe(kb.LoadSharedU32(smemCtrl, ptrCtrl, c17), kb.C0))
 				nSurv := kb.Select(kb.TU32, ov, nValidSG, kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C7))
 				return nSurv, ov
 			}
@@ -806,7 +830,12 @@ func QSATopKSelectV3Shader() []uint32 {
 				})
 				kb.WorkgroupBarrier()
 				kb.If(kb.UGt(eqLimit, kb.C0), func() {
-					bitonicSort512(smemHist, ptrHist)
+					eqStg := kb.Select(kb.TU32, kb.ULt(cntEq, kb.M.ConstantU32(kb.TU32, 257)), c9, c10)
+					eqStg = kb.Select(kb.TU32, kb.ULt(cntEq, kb.M.ConstantU32(kb.TU32, 129)), kb.C8, eqStg)
+					eqStg = kb.Select(kb.TU32, kb.ULt(cntEq, kb.M.ConstantU32(kb.TU32, 65)), kb.C7, eqStg)
+					eqStg = kb.Select(kb.TU32, kb.ULt(cntEq, kb.M.ConstantU32(kb.TU32, 33)), kb.M.ConstantU32(kb.TU32, 6), eqStg)
+					eqStg = kb.Select(kb.TU32, kb.ULt(cntEq, c17), kb.C5, eqStg)
+					bitonicSortN(smemHist, ptrHist, eqStg)
 					kb.ForU32(lid, eqLimit, c256, func(i uint32) {
 						kb.StoreSharedU32(smemChosen, ptrChosen, kb.IAdd(strictCount, i), kb.LoadSharedU32(smemHist, ptrHist, i))
 					})
@@ -949,8 +978,20 @@ func QSATopKSelectV3Shader() []uint32 {
 				})
 			})
 
+			// Remap candidate indices -> actual logical block IDs when Coarse-to-Fine indirect mode is active
+			kb.If(hasCand, func() {
+				candBuf := kb.U64ToBuf(kb.PtrBufU32, candBlocksAddr)
+				tileIdx := kb.IAdd(tileBase, kb.Shr(t, kb.M.ConstantU32(kb.TU32, 6)))
+				cBase := kb.IMul(tileIdx, candCount)
+				kb.ForU32(lid, c512, c256, func(i uint32) {
+					cIdx := kb.LoadSharedU32(smemChosen, ptrChosen, i)
+					kb.StoreSharedU32(smemChosen, ptrChosen, i, kb.LoadU32(candBuf, kb.IAdd(cBase, cIdx)))
+				})
+				kb.WorkgroupBarrier()
+			})
+
 			// Parallel Bitonic Sort of smemChosen[0..511] ascending
-			bitonicSort512(smemChosen, ptrChosen)
+			bitonicSortN(smemChosen, ptrChosen, c10)
 
 			// Expand 512 sorted blocks -> 2048 KV cell indices via 128-byte coalesced StoreVec4U32NT
 			chosenBase := kb.IMul(t, c512)
@@ -971,10 +1012,10 @@ func QSATopKSelectV3Shader() []uint32 {
 				kb.StoreVec4U32NT(selV4Buf, kb.IAdd(selV4Base, i), sv4)
 			})
 			kb.If(kb.IEq(lid, kb.C0), func() {
-				pooledEnd := kb.Shl(nValid, kb.C2)
+				pooledEnd := kb.Shl(nValidKV, kb.C2)
 				rem := kb.ISub(nKV, pooledEnd)
 				kb.If(kb.UGt(rem, kb.C0), func() {
-					markPageUsed(nValid)
+					markPageUsed(nValidKV)
 				})
 				kb.ForU32(kb.C0, rem, kb.C1, func(r uint32) {
 					kb.StoreU32(selBuf, kb.IAdd(selBase, kb.IAdd(c2048, r)), mapCell(kb.IAdd(pooledEnd, r)))

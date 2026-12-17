@@ -31,6 +31,10 @@ const (
 	// KVTransferFlagStageSlotByLogPage (bit 2 of KVPageTransferPushConst.Flags) indexes SlotMapAddr by stPage
 	// (logical page -> compact GDDR6 stage slot) instead of by indirect work item idx!
 	KVTransferFlagStageSlotByLogPage = uint32(1 << 2)
+
+	// KVTransferFlagLinearSlot (bit 3 of KVPageTransferPushConst.Flags) writes directly to vSlot = StageBasePage + idx
+	// without reading SlotMapAddr (100% disjoint from kvSelPageToStage for Dual-Stage pipelining!).
+	KVTransferFlagLinearSlot = uint32(1 << 3)
 )
 
 // KVPageTransferPushConst is the push constant block for KVPageScatterShader and KVPageGatherShader (120 bytes <= 128 B).
@@ -117,6 +121,10 @@ func kvPageTransferShader(isScatter bool) []uint32 {
 		kb.M.Op(OpStore, vStride, kb.LoadU32(indBuf, kb.C0))
 		kb.M.Op(OpStore, vLim, kb.LoadU32(indBuf, kb.C3))
 	})
+	customStride := kb.Shr(flags, kb.C16)
+	kb.If(kb.UGt(customStride, kb.C0), func() {
+		kb.M.Op(OpStore, vStride, customStride)
+	})
 	lim := kb.M.NewID()
 	kb.M.Op(OpLoad, kb.TU32, lim, vLim)
 	stride := kb.M.NewID()
@@ -159,8 +167,13 @@ func kvPageTransferShader(isScatter bool) []uint32 {
 			})
 			spTmp := kb.M.NewID()
 			kb.M.Op(OpLoad, kb.TU32, spTmp, vStPage)
-			slotIdx := kb.Select(kb.TU32, kb.INe(kb.BitAnd(flags, kb.C4), kb.C0), spTmp, idx)
-			kb.M.Op(OpStore, vSlotVar, kb.LoadU32(slotMap, slotIdx))
+			isLinearSlot := kb.INe(kb.BitAnd(flags, kb.C8), kb.C0)
+			kb.IfElse(isLinearSlot, func() {
+				kb.M.Op(OpStore, vSlotVar, kb.IAdd(stageBasePage, idx))
+			}, func() {
+				slotIdx := kb.Select(kb.TU32, kb.INe(kb.BitAnd(flags, kb.C4), kb.C0), spTmp, idx)
+				kb.M.Op(OpStore, vSlotVar, kb.LoadU32(slotMap, slotIdx))
+			})
 		})
 		stPage := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, stPage, vStPage)
@@ -259,21 +272,26 @@ type KVCompactEvictedPushConst struct {
 	SkipBitsAddr    uint64 // optional [ceil(PStart/32)] uint32 bitmask of pages already staged in Pass 1 (0 = single-pass)
 	PageToStageAddr uint64 // optional [MaxPages] uint32 logicalPage -> compact GDDR6 stage slot (0xFFFFFFFF = overflow to SysRAM)
 	BaseSlotPtr     uint64 // optional IndirectCmd BDA from Pass 1 (reads [3] = U1 as compact stage base slot; 0 = base 0)
-	StageCapP       uint32 // compact GDDR6 stage slot capacity (0 = unlimited)
-	Pad2            uint32
+	StageCapP       uint32 // compact GDDR6 stage slot capacity (0 = unlimited; bit 31 = Stage-2 MSB tag)
+	MinRefs         uint32 // optional hot-page threshold: stage only evicted pages with RefCnt[p] >= MinRefs (0 = all)
+	RefCntAddr      uint64 // optional [PStart] u32 per-page reference counts populated by QSATopKSelectV3 (Flags&8)
+	NumWGs          uint32 // dispatch gridX (0 or 1 = single WG; >1 = parallel multi-WG compaction using indBuf[4..5]!)
+	Pad             uint32
 }
 
 // KVCompactEvictedPagesShader scans the UsedBits bitmask [0..PStart-1] (optionally masking out SkipBits),
 // filters for evicted pages (pageToSlot[p] == 0xFFFFFFFF), assigns compact stage slots [baseSlot..stageCapP-1]
 // into PageToStageAddr (writing 0xFFFFFFFF for overflow pages so QSAPrefillAttnV5 falls back seamlessly to SysRAM),
 // appends staged logical page IDs to OutLogPages[0..U-1], and writes VkDispatchIndirectCommand {min(U, MaxWGs), 1, 1} + U at [3]!
-// Grid = (1, 1, 1), local_size_x = 256.
+// Grid = (max(1, NumWGs), 1, 1), local_size_x = 256.
 func KVCompactEvictedPagesShader() []uint32 {
 	const localX = 256
-	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 36, 40, 48, 56, 64}
+	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU32, PCTypeU32}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 36, 40, 48, 56, 64, 68, 72, 80, 84}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
 	smemCnt, ptrSCnt := kb.DeclareWorkgroupU32(1)
+	smemWave, ptrSWave := kb.DeclareWorkgroupU32(8)
 	kb.BeginMain(localX)
 
 	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
@@ -281,8 +299,18 @@ func KVCompactEvictedPagesShader() []uint32 {
 	kb.M.Op(OpVariable, tPtrFnU32, vBits, StorageFunction)
 	vBaseSlot := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vBaseSlot, StorageFunction)
+	vEvMask := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vEvMask, StorageFunction)
+	vEvCnt := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vEvCnt, StorageFunction)
+	vDstPos := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vDstPos, StorageFunction)
+	vHot := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vHot, StorageFunction)
 
 	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5)
 	usedBitsBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
 	p2sBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
 	outLogBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
@@ -292,8 +320,16 @@ func KVCompactEvictedPagesShader() []uint32 {
 	skipBitsAddr := kb.LoadPC(6, kb.TU64)
 	p2StageAddr := kb.LoadPC(7, kb.TU64)
 	baseSlotPtr := kb.LoadPC(8, kb.TU64)
-	stageCapP := kb.LoadPC(9, kb.TU32)
-
+	stageCapRaw := kb.LoadPC(9, kb.TU32)
+	minRefs := kb.LoadPC(10, kb.TU32)
+	refCntAddr := kb.LoadPC(11, kb.TU64)
+	numWGsPC := kb.LoadPC(12, kb.TU32)
+	nWGs := kb.Select(kb.TU32, kb.UGt(numWGsPC, kb.C0), numWGsPC, kb.C1)
+	wgID := kb.WGIdX()
+	cMSB := kb.M.ConstantU32(kb.TU32, 0x80000000)
+	cLow31 := kb.M.ConstantU32(kb.TU32, 0x7FFFFFFF)
+	stageTagBit := kb.BitAnd(stageCapRaw, cMSB)
+	stageCapP := kb.BitAnd(stageCapRaw, cLow31)
 	c31 := kb.M.ConstantU32(kb.TU32, 31)
 	c32 := kb.C32
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
@@ -302,6 +338,9 @@ func KVCompactEvictedPagesShader() []uint32 {
 	hasSkip := kb.INeU64(skipBitsAddr, cU64Zero)
 	hasP2Stage := kb.INeU64(p2StageAddr, cU64Zero)
 	hasCap := kb.INe(stageCapP, kb.C0)
+	hasMinRefs := kb.LogAnd(kb.UGt(minRefs, kb.C0), kb.INeU64(refCntAddr, cU64Zero))
+	refCntBuf := kb.U64ToBuf(kb.PtrBufU32, refCntAddr)
+	p2StageBuf := kb.U64ToBuf(kb.PtrBufU32, p2StageAddr)
 
 	kb.M.Op(OpStore, vBaseSlot, kb.C0)
 	kb.If(kb.INeU64(baseSlotPtr, cU64Zero), func() {
@@ -316,53 +355,136 @@ func KVCompactEvictedPagesShader() []uint32 {
 	})
 	kb.WorkgroupBarrier()
 
+	// Parallel multi-WG ascending logical-page prefix-sum compaction (preserves L2$ spatial locality in KVPageScatter & QSAAttnV5!)
 	nWords := kb.Shr(kb.IAdd(pStart, c31), kb.C5)
-	kb.ForU32(lid, nWords, c256, func(w uint32) {
-		kb.M.Op(OpStore, vBits, kb.LoadU32(usedBitsBuf, w))
-		kb.If(hasSkip, func() {
-			skipBuf := kb.U64ToBuf(kb.PtrBufU32, skipBitsAddr)
-			cur := kb.M.NewID()
-			kb.M.Op(OpLoad, kb.TU32, cur, vBits)
-			sk := kb.LoadU32(skipBuf, w)
-			kb.M.Op(OpStore, vBits, kb.BitAnd(cur, kb.BitXor(sk, cInvalid)))
-		})
-		bits := kb.M.NewID()
-		kb.M.Op(OpLoad, kb.TU32, bits, vBits)
-		kb.If(kb.INe(bits, kb.C0), func() {
-			pBase := kb.Shl(w, kb.C5)
-			kb.ForU32(kb.C0, c32, kb.C1, func(bit uint32) {
-				mask := kb.Shl(kb.C1, bit)
-				kb.If(kb.INe(kb.BitAnd(bits, mask), kb.C0), func() {
-					p := kb.IAdd(pBase, bit)
-					kb.If(kb.ULt(p, pStart), func() {
-						kb.If(kb.IEq(kb.LoadU32(p2sBuf, p), cInvalid), func() {
-							dstIdx := kb.AtomicAddSharedU32(smemCnt, ptrSCnt, kb.C0, kb.C1)
-							slot := kb.IAdd(baseSlot, dstIdx)
-							fits := kb.LogOr(kb.LogNot(hasCap), kb.ULt(slot, stageCapP))
-							kb.If(fits, func() {
-								kb.StoreU32(outLogBuf, dstIdx, p)
-							})
-							kb.If(hasP2Stage, func() {
-								p2StageBuf := kb.U64ToBuf(kb.PtrBufU32, p2StageAddr)
-								kb.StoreU32(p2StageBuf, p, kb.Select(kb.TU32, fits, slot, cInvalid))
+	wordsPerWG := kb.UDiv(kb.IAdd(nWords, kb.ISub(nWGs, kb.C1)), nWGs)
+	wStart := kb.IMul(wgID, wordsPerWG)
+	wEndRaw := kb.IAdd(wStart, wordsPerWG)
+	wEnd := kb.Select(kb.TU32, kb.ULt(wEndRaw, nWords), wEndRaw, nWords)
+	kb.ForU32(wStart, wEnd, c256, func(wChunk uint32) {
+		kb.M.Op(OpStore, vEvMask, kb.C0)
+		kb.M.Op(OpStore, vEvCnt, kb.C0)
+		w := kb.IAdd(wChunk, lid)
+		kb.If(kb.ULt(w, wEnd), func() {
+			kb.M.Op(OpStore, vBits, kb.LoadU32(usedBitsBuf, w))
+			kb.If(hasSkip, func() {
+				skipBuf := kb.U64ToBuf(kb.PtrBufU32, skipBitsAddr)
+				cur := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TU32, cur, vBits)
+				sk := kb.LoadU32(skipBuf, w)
+				kb.M.Op(OpStore, vBits, kb.BitAnd(cur, kb.BitXor(sk, cInvalid)))
+			})
+			bits := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, bits, vBits)
+			kb.If(kb.INe(bits, kb.C0), func() {
+				pBase := kb.Shl(w, kb.C5)
+				kb.ForU32DontUnroll(kb.C0, c32, kb.C1, func(bit uint32) {
+					mask := kb.Shl(kb.C1, bit)
+					kb.If(kb.INe(kb.BitAnd(bits, mask), kb.C0), func() {
+						p := kb.IAdd(pBase, bit)
+						kb.If(kb.ULt(p, pStart), func() {
+							kb.If(kb.IEq(kb.LoadU32(p2sBuf, p), cInvalid), func() {
+								kb.M.Op(OpStore, vHot, kb.C1) // 1=hot(stage), 0=cold(0xFFFFFFFF), 2=already staged in Pass 1(skip)
+								kb.If(hasMinRefs, func() {
+									rc := kb.LoadU32(refCntBuf, p)
+									kb.IfElse(kb.INe(kb.BitAnd(rc, cMSB), kb.C0), func() {
+										kb.M.Op(OpStore, vHot, kb.C2)
+									}, func() {
+										kb.IfElse(kb.ULt(rc, minRefs), func() {
+											kb.M.Op(OpStore, vHot, kb.C0)
+										}, func() {
+											// Mark MSB so a subsequent Pass-2 compaction skips this already-staged hot page!
+											kb.StoreU32(refCntBuf, p, cMSB)
+										})
+									})
+								})
+								hotState := kb.M.NewID()
+								kb.M.Op(OpLoad, kb.TU32, hotState, vHot)
+								kb.IfElse(kb.IEq(hotState, kb.C1), func() {
+									m := kb.M.NewID()
+									kb.M.Op(OpLoad, kb.TU32, m, vEvMask)
+									kb.M.Op(OpStore, vEvMask, kb.BitOr(m, mask))
+									c := kb.M.NewID()
+									kb.M.Op(OpLoad, kb.TU32, c, vEvCnt)
+									kb.M.Op(OpStore, vEvCnt, kb.IAdd(c, kb.C1))
+								}, func() {
+									// Cold evicted page (< MinRefs): mark 0xFFFFFFFF so QSAPrefillAttnV5 reads directly via SysRAM GTT!
+									kb.If(kb.LogAnd(kb.IEq(hotState, kb.C0), hasP2Stage), func() {
+										kb.StoreU32(p2StageBuf, p, cInvalid)
+									})
+								})
 							})
 						})
 					})
 				})
 			})
 		})
+
+		evCnt := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, evCnt, vEvCnt)
+		inWave := kb.SubgroupExclusiveAddU32(evCnt)
+		waveTot := kb.SubgroupUAdd(evCnt)
+		kb.If(kb.IEq(lane, kb.C0), func() {
+			kb.StoreSharedU32(smemWave, ptrSWave, subID, waveTot)
+		})
+		kb.WorkgroupBarrier()
+
+		wavePref := kb.C0
+		chunkTot := kb.C0
+		for wi := uint32(0); wi < 8; wi++ {
+			cwi := kb.M.ConstantU32(kb.TU32, wi)
+			wv := kb.LoadSharedU32(smemWave, ptrSWave, cwi)
+			wavePref = kb.IAdd(wavePref, kb.Select(kb.TU32, kb.ULt(cwi, subID), wv, kb.C0))
+			chunkTot = kb.IAdd(chunkTot, wv)
+		}
+		kb.If(kb.UGt(chunkTot, kb.C0), func() {
+			kb.If(kb.IEq(lid, kb.C0), func() {
+				kb.StoreSharedU32(smemCnt, ptrSCnt, kb.C0, kb.AtomicAddGlobalU32(indBuf, kb.C4, chunkTot))
+			})
+			kb.WorkgroupBarrier()
+			curCnt := kb.LoadSharedU32(smemCnt, ptrSCnt, kb.C0)
+			kb.If(kb.UGt(evCnt, kb.C0), func() {
+				evMask := kb.M.NewID()
+				kb.M.Op(OpLoad, kb.TU32, evMask, vEvMask)
+				kb.M.Op(OpStore, vDstPos, kb.IAdd(curCnt, kb.IAdd(wavePref, inWave)))
+				pBase := kb.Shl(w, kb.C5)
+				kb.ForU32DontUnroll(kb.C0, c32, kb.C1, func(bit uint32) {
+					mask := kb.Shl(kb.C1, bit)
+					kb.If(kb.INe(kb.BitAnd(evMask, mask), kb.C0), func() {
+						dstIdx := kb.M.NewID()
+						kb.M.Op(OpLoad, kb.TU32, dstIdx, vDstPos)
+						p := kb.IAdd(pBase, bit)
+						slot := kb.IAdd(baseSlot, dstIdx)
+						fits := kb.LogOr(kb.LogNot(hasCap), kb.ULt(slot, stageCapP))
+						kb.If(fits, func() {
+							kb.StoreU32(outLogBuf, dstIdx, p)
+						})
+						kb.If(hasP2Stage, func() {
+							p2StageBuf := kb.U64ToBuf(kb.PtrBufU32, p2StageAddr)
+							kb.StoreU32(p2StageBuf, p, kb.Select(kb.TU32, fits, kb.BitOr(slot, stageTagBit), cInvalid))
+						})
+						kb.M.Op(OpStore, vDstPos, kb.IAdd(dstIdx, kb.C1))
+					})
+				})
+			})
+		})
+		kb.WorkgroupBarrier()
 	})
-	kb.WorkgroupBarrier()
 
 	kb.If(kb.IEq(lid, kb.C0), func() {
-		uRaw := kb.LoadSharedU32(smemCnt, ptrSCnt, kb.C0)
-		avail := kb.Select(kb.TU32, kb.ULt(baseSlot, stageCapP), kb.ISub(stageCapP, baseSlot), kb.C0)
-		u := kb.Select(kb.TU32, kb.LogAnd(hasCap, kb.UGt(uRaw, avail)), avail, uRaw)
-		gridX := kb.Select(kb.TU32, kb.LogAnd(kb.INe(maxWGs, kb.C0), kb.UGt(u, maxWGs)), maxWGs, u)
-		kb.StoreU32(indBuf, kb.C0, gridX)
-		kb.StoreU32(indBuf, kb.C1, kb.C1)
-		kb.StoreU32(indBuf, kb.C2, kb.C1)
-		kb.StoreU32(indBuf, kb.C3, u)
+		donePrev := kb.AtomicAddGlobalU32(indBuf, kb.C5, kb.C1)
+		kb.If(kb.IEq(kb.IAdd(donePrev, kb.C1), nWGs), func() {
+			uRaw := kb.AtomicAddGlobalU32(indBuf, kb.C4, kb.C0)
+			avail := kb.Select(kb.TU32, kb.ULt(baseSlot, stageCapP), kb.ISub(stageCapP, baseSlot), kb.C0)
+			u := kb.Select(kb.TU32, kb.LogAnd(hasCap, kb.UGt(uRaw, avail)), avail, uRaw)
+			gridX := kb.Select(kb.TU32, kb.LogAnd(kb.INe(maxWGs, kb.C0), kb.UGt(u, maxWGs)), maxWGs, u)
+			kb.StoreU32(indBuf, kb.C0, gridX)
+			kb.StoreU32(indBuf, kb.C1, kb.C1)
+			kb.StoreU32(indBuf, kb.C2, kb.C1)
+			kb.StoreU32(indBuf, kb.C3, u)
+			kb.StoreU32(indBuf, kb.C4, kb.C0)
+			kb.StoreU32(indBuf, kb.C5, kb.C0)
+		})
 	})
 	return kb.EndMain()
 }
