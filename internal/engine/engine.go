@@ -226,6 +226,7 @@ type SessionState struct {
 	ImageDigest string
 	MRoPEDelta  int32 // post-image 3D M-RoPE offset (ropePos = logicalPos + MRoPEDelta); 0 for pure text
 	checkpoints []*PrefixCheckpoint
+	suffix      *speculative.SuffixDrafter // persistent zero-GC n-gram suffix table (Issue #35)
 
 	// Active multimodal prefill overlays (set for duration of prefill, cleared immediately after)
 	activeImgEmbeds map[int][]float32 // logical token pos -> [2560] visual embedding
@@ -469,6 +470,7 @@ type Engine struct {
 	keepVRAMMiB          uint64           // configured VRAM headroom in MiB (from Options.KeepVRAMMiB)
 	elasticSysRAMKeepMiB uint64           // configured SysRAM headroom in MiB (from Options.ElasticSysRAMKeepMiB)
 	ownRegionShed        bool             // true after Stage-2 own_region shed until VRAM expert cache fully recovers
+	pfAutoSpilledSegs    int              // VRAM expert segments temporarily borrowed by large Prefill (restored on Decode entry)
 	spillSegs           map[int]*SpillSegment
 	nextSpillID         int
 	elasticBounceBuf    *vk.Buffer
@@ -552,21 +554,27 @@ type Engine struct {
 	scTop1Out        *vk.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
 	scTopKPart       *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 4096 * 8] B Stage-1 Top-K partials
 
-	// GPU Decode QSA Block Indexer (Issue #18: zero-sync 2K..1M Decode indexing)
-	disableGPUDecodeIdx bool
-	pipeDecIdxNormQ     *vk.ComputePipeline
-	pipeDecIdxPoolTail  *vk.ComputePipeline
-	pipeDecIdxScorer    *vk.ComputePipeline
-	pipeDecIdxTopK      *vk.ComputePipeline
-	scDecIdxQDev        *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 128] f32 (32 KiB)
-	scDecIdxTailK       *vk.Buffer // ReBAR/HOST_CACHED [12, 3, 128] f32 (18 KiB)
-	hDecIdxTailK        []float32
-	scDecIdxChosen      *vk.Buffer // HOST_CACHED [12, MaxBatchT, 512] u32 (384 KiB)
-	hDecIdxChosen       []uint32
-	scDecIdxScores      *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] Vec4U32 (lazily grown, max 8 MiB at 1M)
-	scDecIdxGroupMax    *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] f32 (lazily grown, max 2 MiB at 1M)
-	decIdxCapBlocks     int
-	decIdxBufGen        uint64
+	// GPU Decode QSA Block Indexer (Issue #18 & #35: zero-sync 2K..1M OpSDot Scorer + Multi-WG 0-ULP Top-K)
+	disableGPUDecodeIdx    bool
+	pipeDecIdxNormQ        *vk.ComputePipeline
+	pipeDecIdxPoolTail     *vk.ComputePipeline
+	pipeDecIdxScorer       *vk.ComputePipeline
+	pipeDecIdxTopK         *vk.ComputePipeline
+	pipeDecIdxTopKHist     *vk.ComputePipeline
+	pipeDecIdxTopKFilter   *vk.ComputePipeline
+	pipeDecIdxTopKFinish   *vk.ComputePipeline
+	scDecIdxQDev           *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 128] f32 (32 KiB)
+	scDecIdxQS8            *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 36] u32 packed S8 Q + scale (9 KiB)
+	scDecIdxHist           *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 2052] u32 Multi-WG Top-K histogram & counters (128 KiB)
+	scDecIdxCand           *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 16384*2] u32 compacted Top-K candidates (2 MiB)
+	scDecIdxTailK          *vk.Buffer // ReBAR/HOST_CACHED [12, 3, 128] f32 (18 KiB)
+	hDecIdxTailK           []float32
+	scDecIdxChosen         *vk.Buffer // HOST_CACHED [12, MaxBatchT, 512] u32 (384 KiB)
+	hDecIdxChosen          []uint32
+	scDecIdxScores         *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] Vec4U32 (lazily grown, max 8 MiB at 1M)
+	scDecIdxGroupMax       *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] f32 (lazily grown, max 2 MiB at 1M)
+	decIdxCapBlocks        int
+	decIdxBufGen           uint64
 	scSampleParam    *vk.Buffer // HOST_COHERENT 256 B GPUSampleParam for zero-rerecord CBs
 	scPenaltyEntries *vk.Buffer // HOST_COHERENT [GPUSampleMaxPenalties * 8] B (tokID, baseCnt) pairs
 	scSampleOut      *vk.Buffer // HOST_CACHED 128 B GPUSampleOut
@@ -2502,6 +2510,9 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 	if e.mtp != nil {
 		e.mtp.Reset()
 	}
+	if st.suffix != nil {
+		st.suffix.Reset()
+	}
 	st.Pos = 0
 	st.Tokens = st.Tokens[:0]
 	st.ESPOn = espOn
@@ -3104,6 +3115,10 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	if maxTok <= 0 {
 		maxTok = 256
 	}
+	// Issue #35: If Prefill temporarily borrowed Tier-1 VRAM expert segments into TierSpill RAM,
+	// release transient Prefill buffers and restore borrowed hot experts before entering Decode!
+	e.reclaimAutoSpilledPrefillVRAM(st.Pos)
+
 	tDecode := time.Now()
 	var gen []int32
 	finishReason := "length"
@@ -3148,14 +3163,21 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			stoppedEarly = true
 		}
 
-		// Initialize Suffix V2 (6-gram/16-way) + Wide Suffix (T=16) + Shadow Automaton
-		suffix := speculative.NewSuffixDrafter()
-		suffix.Append(req.PromptTokens)
+		// Initialize/sync persistent zero-GC Suffix V2 + Wide Suffix (T=16) + lazy windowed Shadow Automaton
+		tDraftInit := time.Now()
+		if st.suffix == nil {
+			st.suffix = speculative.NewSuffixDrafter()
+		}
+		st.suffix.SyncTokens(req.PromptTokens, common)
+		suffix := st.suffix
 		shadow := speculative.NewShadowAutomaton(
 			func(s string) []int32 { return e.Tokenizer.Encode(s, false) },
 			func(toks []int32) string { return e.Tokenizer.Decode(toks, false) },
 		)
-		shadow.SetSource(e.Tokenizer.Decode(req.PromptTokens, false))
+		shadow.SetSourceTokens(req.PromptTokens)
+		if e.ProfileDecode != nil {
+			e.ProfileDecode.DraftInitMS += float64(time.Since(tDraftInit).Microseconds()) / 1000.0
+		}
 
 		hasThinkTempSplit := req.Sampling.ThinkingTemperature >= 0 && req.Sampling.ThinkingTemperature != req.Sampling.Temperature
 		isPureGreedy := !hasPenalties && req.Sampling.Temperature <= 0 && req.Sampling.ThinkingTemperature <= 0

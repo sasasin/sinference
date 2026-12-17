@@ -53,6 +53,7 @@ type MTPDrafter struct {
 	idxQNorm    []float32
 	idxKNorm    []float32
 	idxQNormGPU uint64
+	idxKNormGPU uint64
 
 	hcFFNNorm   uint64
 	hcFFNDown   gpuTensor
@@ -99,13 +100,20 @@ type MTPDrafter struct {
 	idxPoolS8 []int8    // symmetric INT8 shadow for 3.88x smaller DDR4 footprint at 190K context
 	idxPoolSc []float32
 	idxDead   []float32
-	// GPU-visible packed S8+scale ring buffer [resCells/4, 36 u32] (~1.125 MiB) for 1-CB MTP long-context indexing!
+	// GPU-visible packed S8+scale ring buffer [resCells/4, 36 u32] (~1.125 MiB) + fixed 20 KiB Score/GroupMax
+	// for 1-CB MTP long-context indexing across 2K..1M!
 	idxPoolS8Buf    *vk.Buffer
 	hIdxPoolS8U32   []uint32
 	hIdxPoolS8F32   []float32
 	idxPoolS8Synced int
-	scIdxQK  *vk.Buffer // [MaxBatchT * 640] F32 HOST_CACHED (512 Q + 128 K fused indexer projection!)
-	hIdxQK   []float32
+	scIdxScores     *vk.Buffer // DEVICE_LOCAL [resCells/32] Vec4U32 (16 KiB fixed BDA!)
+	scIdxGroupMax   *vk.Buffer // DEVICE_LOCAL [resCells/32] f32 (4 KiB fixed BDA!)
+	scIdxTailK      *vk.Buffer // [3 * 128] f32 HOST_CACHED unpooled trailing raw K rows for GPU PoolTailS8
+	hIdxTailK       []float32
+	scIdxCurK       *vk.Buffer // [7 * 128] f32 DEVICE_LOCAL contiguous newly projected K rows for GPU PoolTailS8
+	cbLongReady     bool
+	scIdxQK         *vk.Buffer // [MaxBatchT * 640] F32 HOST_CACHED (512 Q + 128 K fused indexer projection!)
+	hIdxQK          []float32
 
 	// Reusable scratch for MTP (ReBAR write-only inputs, pure DEVICE_LOCAL logits, 8B HOST_CACHED top1 output!)
 	scEmbIn        *vk.Buffer
@@ -139,9 +147,11 @@ type MTPDrafter struct {
 	cbPreNext      *vk.CommandBuffer    // Pre-recorded SIMULTANEOUS_USE MTP Step >=1 CB (100% GPU-resident e.scR!)
 	cbDraft        [7]*vk.CommandBuffer // Phase 22: Single-CB 1..7 step GPU-loopback draft (0 CPU sync between steps!)
 	cbDraftCont    [5]*vk.CommandBuffer // Phase 22: Continuation 1..5 steps after 2-step prefix (for optional 2+N early-stop!)
-	cbPrepAndPop   [7]*vk.CommandBuffer // Zero-CPU-prep GPU emb+R norm + optional 1..6 token KV populate from e.scR!
-	cbDraftGPU     [7]*vk.CommandBuffer // 100% GPU-resident 1..7 step draft reading Step 0 from scEmbDev + scHidNormDev!
-	cbDraftContGPU [5]*vk.CommandBuffer // Continuation 1..5 steps reading/writing pure DEVICE_LOCAL scEmbDev!
+	cbPrepAndPop     [7]*vk.CommandBuffer // Zero-CPU-prep GPU emb+R norm + optional 1..6 token KV populate from e.scR!
+	cbDraftGPU       [7]*vk.CommandBuffer // 100% GPU-resident 1..7 step draft reading Step 0 from scEmbDev + scHidNormDev!
+	cbPrepAndPopLong [7]*vk.CommandBuffer // Issue #35: 2K..1M 1-CB GPU-indexed Prep+Pop+Step0 using 32K ring idxPoolS8Buf!
+	cbDraftGPULong   [7]*vk.CommandBuffer // Issue #35: 2K..1M 1-CB GPU-indexed multi-step draft with GPU early-stop gate!
+	cbDraftContGPU   [5]*vk.CommandBuffer // Continuation 1..5 steps reading/writing pure DEVICE_LOCAL scEmbDev!
 
 	// Lazy KV queue: avoids synchronous PopulateKVBatch on WideSuffix windows where MTP.Draft is not called!
 	pendToks     []int32
@@ -372,6 +382,11 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 		m.Close()
 		return nil, err
 	}
+	if gt, err = uploadNormPlus1("mtp.layers.0.self_attn.indexer.k_layernorm.weight"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.idxKNormGPU = gt.bda
 
 	if gt, err = uploadNormPlus1("mtp.layers.0.mlp_hyper_connection.hc_norm.weight"); err != nil {
 		m.Close()
@@ -718,6 +733,20 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 				m.idxPoolS8Buf = b
 				m.hIdxPoolS8U32 = unsafe.Slice((*uint32)(bp), ringB*36)
 				m.hIdxPoolS8F32 = unsafe.Slice((*float32)(bp), ringB*36)
+				ringG := (ringB + 7) / 8
+				if scB, sErr := allocDevOnly(uint64(ringG) * 16); sErr == nil {
+					m.scIdxScores = scB
+				}
+				if gmB, gErr := allocDevOnly(uint64(ringG) * 4); gErr == nil {
+					m.scIdxGroupMax = gmB
+				}
+				if tkB, tkP, tkErr := allocHostCached(uint64(3 * eng.Cfg.IdxKeyDim * 4)); tkErr == nil {
+					m.scIdxTailK = tkB
+					m.hIdxTailK = unsafe.Slice((*float32)(tkP), 3*eng.Cfg.IdxKeyDim)
+				}
+				if ckB, ckErr := allocDevOnly(uint64(len(m.cbPrepAndPopLong) * eng.Cfg.IdxKeyDim * 4)); ckErr == nil {
+					m.scIdxCurK = ckB
+				}
 			}
 		}
 	}
@@ -754,6 +783,18 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 	}
 	for k := 0; k < len(m.cbDraftGPU); k++ {
 		if m.cbDraftGPU[k], err = eng.vkCtx.AllocCommandBuffer(eng.cmdPool); err != nil {
+			m.Close()
+			return nil, err
+		}
+	}
+	for k := 0; k < len(m.cbPrepAndPopLong); k++ {
+		if m.cbPrepAndPopLong[k], err = eng.vkCtx.AllocCommandBuffer(eng.cmdPool); err != nil {
+			m.Close()
+			return nil, err
+		}
+	}
+	for k := 0; k < len(m.cbDraftGPULong); k++ {
+		if m.cbDraftGPULong[k], err = eng.vkCtx.AllocCommandBuffer(eng.cmdPool); err != nil {
 			m.Close()
 			return nil, err
 		}
@@ -996,6 +1037,135 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 				return err
 			}
 		}
+		// Issue #35: Pre-record 2K..1M 1-CB GPU-indexed MTP CBs (cbPrepAndPopLong + cbDraftGPULong)
+		// using MTP's fixed 1.125 MiB 32K ring idxPoolS8Buf + fixed 20 KiB Score/GroupMax + GPU PoolTailS8 + GPU early-stop gate!
+		m.cbLongReady = false
+		if e.gpuDecodeIdxEnabled() && m.idxQKProj.bda != 0 && m.idxQNormGPU != 0 && m.idxKNormGPU != 0 &&
+			m.idxPoolS8Buf != nil && m.scIdxScores != nil && m.scIdxGroupMax != nil &&
+			m.scIdxTailK != nil && m.scIdxCurK != nil {
+			ringB := uint32(m.resCells / cfg.CompressRatio)
+			for popBT := 0; popBT < len(m.cbPrepAndPopLong); popBT++ {
+				cb := m.cbPrepAndPopLong[popBT]
+				if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
+					return err
+				}
+				btAll := popBT + 1
+				pcRN := spirv.HCWriteNormBatchPushConst{
+					RAddr: e.scR.BDA, XNAddr: m.scHidNormDev.BDA, NormWAddr: m.preFcNormHidGPU,
+					PrevOutAddr: e.scPrevOut.BDA, PrevInjAddr: e.scPrevInj.BDA,
+					ESPFlagAddr: e.scESPFlag.BDA,
+					D:           uint32(cfg.D), HasPrev: 0, DoNorm: 1,
+				}
+				e.vkCtx.CmdBindDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint32(unsafe.Sizeof(pcRN)), 4, uint32(btAll), 1)
+				for i := 0; i < btAll; i++ {
+					pcEmb := spirv.MTPEmbLookupNormPushConst{
+						EmbRawAddr:   m.embTableBuf.BDA,
+						LutAddr:      e.lutIQ4BDA,
+						NormWAddr:    m.preFcNormEmbGPU,
+						EmbOutAddr:   m.scEmbDev.BDA + uint64(i*cfg.D*4),
+						PrevTop1Addr: m.scStepToks.BDA + uint64(i*4),
+						PosBufAddr:   0,
+						D:            uint32(cfg.D),
+						ResCells:     uint32(m.resCells),
+					}
+					e.vkCtx.CmdBindDispatch(cb, e.pipeMTPEmbNorm, unsafe.Pointer(&pcEmb), uint32(unsafe.Sizeof(pcEmb)), 1, 1, 1)
+				}
+				e.vkCtx.CmdBarrierCompute(cb)
+
+				e.cmdMatVecBatch(cb, m.fcEmb, m.scEmbDev.BDA, m.scEmbProj.BDA, btAll, 1.0, 0)
+				e.cmdMatVecBatch(cb, m.fcHid, m.scHidNormDev.BDA, m.scHidProj.BDA, btAll*cfg.HC, 1.0, 0)
+				e.vkCtx.CmdBarrierCompute(cb)
+				for t := 0; t < btAll; t++ {
+					pcFuse := spirv.ElemPushConst{
+						AAddr: m.scEmbProj.BDA + uint64(t*cfg.D*4),
+						BAddr: m.scHidProj.BDA + uint64(t*cfg.HCD*4),
+						CAddr: e.scR.BDA + uint64(t*cfg.HCD*4),
+						Count: uint32(cfg.D),
+					}
+					e.vkCtx.CmdBindDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), 1, 1)
+				}
+				e.vkCtx.CmdBarrierCompute(cb)
+				if e.mega != nil {
+					e.cmdFusedHCRead(cb, btAll, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+				} else {
+					e.recordHCReadBatch(cb, btAll, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
+				}
+				baseXOff := uint64(popBT * cfg.D * 4)
+				qFullStride := uint64(cfg.NHead * cfg.HeadDim * 2 * 4)
+				baseQFullBDA := e.scQFull.BDA + uint64(popBT)*qFullStride
+				m.cmdMatVecT1(cb, m.attnQ, e.scX.BDA+baseXOff, baseQFullBDA)
+				e.cmdMatVecBatch(cb, m.attnK, e.scX.BDA, e.scKCur.BDA, btAll, 1.0, 0)
+				e.cmdMatVecBatch(cb, m.attnV, e.scX.BDA, e.scVCur.BDA, btAll, 1.0, 0)
+				// Project idxQK for ALL btAll tokens into m.scIdxQK (for GPU PoolTailS8 + post-submit CPU recordIdxK)
+				e.cmdMatVecBatch(cb, m.idxQKProj, e.scX.BDA, m.scIdxQK.BDA, btAll, 1.0, 0)
+				e.vkCtx.CmdBarrierCompute(cb)
+
+				pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+					QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
+					QNormWAddr: m.attnQNorm, KNormWAddr: m.attnKNorm,
+					KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
+					KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
+					BasePos: 0xFFFFFFFF, ResidentCells: uint32(m.resCells), BasePosPtr: m.scPopPosBuf.BDA,
+					RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
+				}
+				e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(btAll), 1)
+				// Concurrently copy baseTok's 512 IdxQ floats into e.scDecIdxQDev, pack btAll IdxK rows -> scIdxCurK, and scR[popBT]->scR[0]!
+				qkRowBytes := uint64((cfg.IdxHeads + 1) * cfg.IdxKeyDim * 4)
+				kOffInRow := uint64(cfg.IdxHeads * cfg.IdxKeyDim * 4)
+				baseIdxQBDA := m.scIdxQK.BDA + uint64(popBT)*qkRowBytes
+				e.cmdCopyF32(cb, baseIdxQBDA, e.scDecIdxQDev.BDA, cfg.IdxHeads*cfg.IdxKeyDim)
+				for i := 0; i < btAll; i++ {
+					e.cmdCopyF32(cb, m.scIdxQK.BDA+uint64(i)*qkRowBytes+kOffInRow, m.scIdxCurK.BDA+uint64(i*cfg.IdxKeyDim*4), cfg.IdxKeyDim)
+				}
+				if popBT > 0 {
+					e.cmdCopyF32(cb, e.scR.BDA+uint64(popBT*cfg.HCD*4), e.scR.BDA, cfg.HCD)
+					e.cmdCopyF32(cb, e.scPrevInj.BDA+uint64(popBT*cfg.HC*4), e.scPrevInj.BDA, cfg.HC)
+				}
+				e.vkCtx.CmdBarrierCompute(cb)
+				// Append any newly completed 4-token blocks from [popStartPos..mtpPos] into 32K ring idxPoolS8Buf on GPU!
+				pcTail := spirv.QSADecodePoolTailPushConst{
+					TailKAddr:       m.scIdxTailK.BDA,
+					CurKAddr:        m.scIdxCurK.BDA,
+					NormWAddr:       m.idxKNormGPU,
+					DstS8Addr:       m.idxPoolS8Buf.BDA,
+					RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+					LiveBasePosAddr: m.scPopPosBuf.BDA,
+					T:               uint32(btAll),
+					Eps:             float32(cfg.RMSNormEps),
+					RoPEMScale:      e.ropeMScale,
+					RingBlocks:      ringB,
+				}
+				e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxPoolTail, unsafe.Pointer(&pcTail), uint32(unsafe.Sizeof(pcTail)), uint32((btAll+3)/4+1), 1, 1)
+				m.cmdMTPGPUIdx(cb, 0, m.scPosBuf.BDA)
+				m.recordStepPostQNormCBGated(cb, baseQFullBDA, e.scSel.BDA, 0, useGate, 0, false)
+				if err := e.vkCtx.EndCmd(cb); err != nil {
+					return err
+				}
+			}
+			for k := 0; k < len(m.cbDraftGPULong); k++ {
+				cb := m.cbDraftGPULong[k]
+				if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
+					return err
+				}
+				if useGate {
+					e.vkCtx.SetIndirectGate(m.scDraftCtrl, m.allocIndirectSlot)
+				}
+				for s := 0; s <= k; s++ {
+					if useGate {
+						e.vkCtx.CmdBarrierComputeIndirect(cb)
+					} else {
+						e.vkCtx.CmdBarrierCompute(cb)
+					}
+					recLoopDev(cb, uint64(s)*8)
+					m.recordStepCBGatedLong(cb, 0xFFFFFFFF, m.scPosBuf.BDA, m.scEmbDev.BDA, m.scHidNormDev.BDA, true, uint64(s+1)*8, useGate, uint32(s+1), s == k)
+				}
+				e.vkCtx.SetIndirectGate(nil, nil)
+				if err := e.vkCtx.EndCmd(cb); err != nil {
+					return err
+				}
+			}
+			m.cbLongReady = true
+		}
 		for k := 0; k < len(m.cbDraftContGPU); k++ {
 			cb := m.cbDraftContGPU[k]
 			if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageSimultaneous); err != nil {
@@ -1155,8 +1325,8 @@ func (m *MTPDrafter) recordIdxK(startPos, bt int) {
 			needLen := (b + 1) * kd
 			if cap(m.idxPool) < needLen {
 				newCap := cap(m.idxPool) * 2
-				if newCap < needLen {
-					newCap = needLen
+				if newCap < needLen+1024*kd {
+					newCap = needLen + 1024*kd
 				}
 				grown := make([]float32, needLen, newCap)
 				copy(grown, m.idxPool)
@@ -1319,8 +1489,8 @@ func (m *MTPDrafter) syncIdxPoolS8(kd int) {
 	needS8 := totalBlocks * kd
 	if cap(m.idxPoolS8) < needS8 {
 		newCap := cap(m.idxPoolS8) * 2
-		if newCap < needS8 {
-			newCap = needS8
+		if newCap < needS8+1024*kd {
+			newCap = needS8 + 1024*kd
 		}
 		grown := make([]int8, needS8, newCap)
 		copy(grown, m.idxPoolS8)
@@ -1330,8 +1500,8 @@ func (m *MTPDrafter) syncIdxPoolS8(kd int) {
 	}
 	if cap(m.idxPoolSc) < totalBlocks {
 		newCap := cap(m.idxPoolSc) * 2
-		if newCap < totalBlocks {
-			newCap = totalBlocks
+		if newCap < totalBlocks+1024 {
+			newCap = totalBlocks + 1024
 		}
 		grown := make([]float32, totalBlocks, newCap)
 		copy(grown, m.idxPoolSc)
@@ -1472,57 +1642,20 @@ func (m *MTPDrafter) Step(tokenID int32, rIn []float32, pos int, saveKV bool) (i
 		}
 		e.vkCtx.CmdBindDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
 
-		// Issue #18 Fast Path: Fuse GPU Block Indexer (NormQ + ScorerS8 + TopKV2) + Part 2 directly into ONE CB!
-		// Eliminates the mid-step GPU stall + 12-core CPU scoring + second SubmitAndWait on every long-ctx MTP draft step!
+		// Issue #18 & #35 Fast Path: Fuse GPU Block Indexer (OpSDot Scorer + Multi-WG 0-ULP Top-K over 32K ring!)
+		// directly into ONE CB for ALL 2K..1M contexts!
 		kd := cfg.IdxKeyDim
 		nKV := pos + 1
 		nBlocksNeed := nKV / cfg.CompressRatio
 		poolBlocks := len(m.idxPool) / kd
 		useMTPGPUIdx := e.gpuDecodeIdxEnabled() && m.idxQNormGPU != 0 && m.idxPoolS8Buf != nil &&
-			nKV <= m.resCells && poolBlocks >= nBlocksNeed &&
-			e.ensureGPUDecodeIdxScoreBufs(nBlocksNeed+4) == nil
+			m.scIdxScores != nil && m.scIdxGroupMax != nil && poolBlocks >= nBlocksNeed
 		if useMTPGPUIdx {
 			m.syncGPUIdxPoolS8(kd)
 			e.vkCtx.CmdBarrierCompute(m.cb)
 			e.cmdCopyF32(m.cb, m.scIdxQK.BDA, e.scDecIdxQDev.BDA, cfg.IdxHeads*kd)
 			e.vkCtx.CmdBarrierCompute(m.cb)
-			pcNQ := spirv.QSADecodeIdxNormQPushConst{
-				QAddr:           e.scDecIdxQDev.BDA,
-				NormWAddr:       m.idxQNormGPU,
-				RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
-				BasePos:         uint32(pos),
-				T:               1,
-				Eps:             float32(cfg.RMSNormEps),
-				RoPEMScale:      e.ropeMScale,
-			}
-			e.vkCtx.CmdBindDispatch(m.cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint32(unsafe.Sizeof(pcNQ)), 1, 1, 1)
-			e.vkCtx.CmdBarrierCompute(m.cb)
-			pcSc := spirv.QSADecodeScorerS8PushConst{
-				IdxQAddr:     e.scDecIdxQDev.BDA,
-				PoolS8Addr:   m.idxPoolS8Buf.BDA,
-				ScoresAddr:   e.scDecIdxScores.BDA,
-				GroupMaxAddr: e.scDecIdxGroupMax.BDA,
-				BasePos:      uint32(pos),
-				T:            1,
-				NBlocks:      uint32(nBlocksNeed),
-				GridStride:   128,
-			}
-			e.vkCtx.CmdBindDispatch(m.cb, e.pipeDecIdxScorer, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), 128, 1, 1)
-			e.vkCtx.CmdBarrierCompute(m.cb)
-			pcTK := spirv.QSAScorerPushConst{
-				ScoresAddr:    e.scDecIdxScores.BDA,
-				GroupMaxAddr:  e.scDecIdxGroupMax.BDA,
-				SelAddr:       e.scSel.BDA,
-				WidthsAddr:    e.scWidths.BDA,
-				BasePos:       uint32(pos),
-				T:             1,
-				NBlocks:       uint32(nBlocksNeed),
-				ResidentCells: uint32(m.resCells),
-				SelStride:     QSASelStride,
-				TopKBlocks:    uint32(cfg.IdxTopK / cfg.CompressRatio),
-			}
-			e.vkCtx.CmdBindDispatch(m.cb, e.pipeDecIdxTopK, unsafe.Pointer(&pcTK), uint32(unsafe.Sizeof(pcTK)), 1, 1, 1)
-			e.vkCtx.CmdBarrierCompute(m.cb)
+			m.cmdMTPGPUIdx(m.cb, pos, 0)
 			m.recordStepPostQNormCB(m.cb, e.scSel.BDA, 0)
 			if err := e.vkCtx.EndCmd(m.cb); err != nil {
 				return 0, 0, nil, err
@@ -1760,6 +1893,115 @@ func (m *MTPDrafter) recordStepCBGated(cb *vk.CommandBuffer, basePos uint32, bas
 	e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
 	m.recordStepPostQNormCBGated(cb, e.scQFull.BDA, selBDA, top1Off, gated, stepIdx, isLast)
+}
+
+// cmdMTPGPUIdx records MTP's 1-token GPU Block Indexer (NormQ+S8 -> OpSDot Scorer over 32K ring -> 16-WG 0-ULP Top-K)
+// reading IdxQ[512] from e.scDecIdxQDev and writing selected ring cells into e.scSel / e.scWidths.
+func (m *MTPDrafter) cmdMTPGPUIdx(cb *vk.CommandBuffer, pos int, liveBasePosBDA uint64) {
+	e := m.eng
+	cfg := &e.Cfg
+	ringB := uint32(m.resCells / cfg.CompressRatio)
+	nBlocks := uint32((pos + 1) / cfg.CompressRatio)
+
+	pcNQ := spirv.QSADecodeIdxNormQPushConst{
+		QAddr:           e.scDecIdxQDev.BDA,
+		NormWAddr:       m.idxQNormGPU,
+		RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+		LiveBasePosAddr: liveBasePosBDA,
+		BasePos:         uint32(pos),
+		T:               1,
+		Eps:             float32(cfg.RMSNormEps),
+		RoPEMScale:      e.ropeMScale,
+		HistZeroAddr:    e.scDecIdxHist.BDA,
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint32(unsafe.Sizeof(pcNQ)), 1, 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	pcSc := spirv.QSADecodeScorerS8PushConst{
+		IdxQAddr:        e.scDecIdxQDev.BDA,
+		PoolS8Addr:      m.idxPoolS8Buf.BDA,
+		ScoresAddr:      m.scIdxScores.BDA,
+		GroupMaxAddr:    m.scIdxGroupMax.BDA,
+		LiveBasePosAddr: liveBasePosBDA,
+		BasePos:         uint32(pos),
+		T:               1,
+		NBlocks:         nBlocks,
+		GridStride:      64,
+		RingBlocks:      ringB,
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxScorer, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), 64, 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	pcMTK := spirv.QSADecodeTopKPushConst{
+		ScoresAddr:      m.scIdxScores.BDA,
+		GroupMaxAddr:    m.scIdxGroupMax.BDA,
+		HistBufAddr:     e.scDecIdxHist.BDA,
+		CandBufAddr:     e.scDecIdxCand.BDA,
+		SelAddr:         e.scSel.BDA,
+		WidthsAddr:      e.scWidths.BDA,
+		LiveBasePosAddr: liveBasePosBDA,
+		BasePos:         uint32(pos),
+		T:               1,
+		NBlocks:         nBlocks,
+		ResidentCells:   uint32(m.resCells),
+		SelStride:       QSASelStride,
+		TopKBlocks:      uint32(cfg.IdxTopK / cfg.CompressRatio),
+		NumPartWGs:      16,
+		CandCap:         decIdxCandCap,
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxTopKHist, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), 16, 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxTopKFilter, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), 16, 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxTopKFinish, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), 1, 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+}
+
+func (m *MTPDrafter) recordStepCBGatedLong(cb *vk.CommandBuffer, basePos uint32, basePosPtr uint64, embInBDA, hidInBDA uint64, runHidNorm bool, top1Off uint64, gated bool, stepIdx uint32, isLast bool) {
+	e := m.eng
+	cfg := &e.Cfg
+	if runHidNorm {
+		pcRN := spirv.HCWriteNormBatchPushConst{
+			RAddr: e.scR.BDA, XNAddr: m.scHidNormDev.BDA, NormWAddr: m.preFcNormHidGPU,
+			PrevOutAddr: e.scPrevOut.BDA, PrevInjAddr: e.scPrevInj.BDA,
+			ESPFlagAddr: e.scESPFlag.BDA,
+			D:           uint32(cfg.D), HasPrev: 0, DoNorm: 1,
+		}
+		e.vkCtx.CmdBindDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint32(unsafe.Sizeof(pcRN)), 4, 1, 1)
+		e.vkCtx.CmdBarrierCompute(cb)
+		hidInBDA = m.scHidNormDev.BDA
+	}
+	e.cmdMatVecBatch(cb, m.fcEmb, embInBDA, m.scEmbProj.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.fcHid, hidInBDA, m.scHidProj.BDA, 4, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(cb)
+	pcFuse := spirv.ElemPushConst{AAddr: m.scEmbProj.BDA, BAddr: m.scHidProj.BDA, CAddr: e.scR.BDA, Count: uint32(cfg.D)}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint32(unsafe.Sizeof(pcFuse)), uint32((cfg.HCD+127)/128), 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	if e.mega != nil {
+		e.cmdFusedHCRead(cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+	} else {
+		e.recordHCReadBatch(cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
+	}
+	m.cmdMatVecT1(cb, m.attnQ, e.scX.BDA, e.scQFull.BDA)
+	e.cmdMatVecBatch(cb, m.attnK, e.scX.BDA, e.scKCur.BDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.attnV, e.scX.BDA, e.scVCur.BDA, 1, 1.0, 0)
+	// Write IdxQK[640] directly to pure-VRAM e.scDecIdxQDev (preserves m.scIdxQK for post-submit recordIdxK!)
+	e.cmdMatVecBatch(cb, m.idxQKProj, e.scX.BDA, e.scDecIdxQDev.BDA, 1, 1.0, 0)
+	e.vkCtx.CmdBarrierCompute(cb)
+
+	pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+		QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
+		QNormWAddr: m.attnQNorm, KNormWAddr: m.attnKNorm,
+		KCacheAddr: m.kCache.BDA, VCacheAddr: m.vCache.BDA,
+		KScaleAddr: m.kScale.BDA, VScaleAddr: m.vScale.BDA,
+		BasePos: basePos, ResidentCells: uint32(m.resCells), BasePosPtr: basePosPtr,
+		RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA, RoPEMScale: e.ropeMScale,
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
+	e.vkCtx.CmdBarrierCompute(cb)
+	m.cmdMTPGPUIdx(cb, 0, basePosPtr)
+	m.recordStepPostQNormCBGated(cb, e.scQFull.BDA, e.scSel.BDA, top1Off, gated, stepIdx, isLast)
 }
 
 func (m *MTPDrafter) recordStepPostQNormCB(cb *vk.CommandBuffer, selBDA uint64, top1Off uint64) {
@@ -2060,9 +2302,13 @@ func (m *MTPDrafter) DraftFromGPUR(baseTok int32, baseR []float32, mtpPos int, m
 	e := m.eng
 	cfg := &e.Cfg
 	popBT := len(m.pendToks)
+	isShortMTP := mtpPos+maxSpec <= cfg.IdxTopK && mtpPos+maxSpec <= m.resCells
+	isLongMTP1CB := !isShortMTP && m.cbLongReady && e.gpuDecodeIdxEnabled() &&
+		(len(m.idxPool)/cfg.IdxKeyDim) >= cfg.IdxTopK/cfg.CompressRatio &&
+		(len(m.idxPool)/cfg.IdxKeyDim) >= (mtpPos-popBT)/cfg.CompressRatio
 	if e.GPUProf == nil && m.embTableBuf != nil && len(m.draftIDMap) > 0 && e.pipeMTPEmbNorm != nil && e.scSelIdent != nil &&
 		popBT < len(m.cbPrepAndPop) && maxSpec <= len(m.cbDraftGPU) &&
-		mtpPos+maxSpec <= cfg.IdxTopK && mtpPos+maxSpec <= m.resCells &&
+		(isShortMTP || isLongMTP1CB) &&
 		baseTok >= 0 && int(baseTok) < len(m.draftIDMap) && m.draftIDMap[baseTok] >= 0 {
 		allInMap := true
 		for t := 0; t < popBT; t++ {
@@ -2083,6 +2329,20 @@ func (m *MTPDrafter) DraftFromGPUR(baseTok int32, baseR []float32, mtpPos int, m
 				m.pendToks = m.pendToks[:0]
 				m.pendR = m.pendR[:0]
 			}
+			if isLongMTP1CB {
+				m.syncGPUIdxPoolS8(cfg.IdxKeyDim)
+				kd := cfg.IdxKeyDim
+				rem := popStartPos & 3
+				tailStart := popStartPos - rem
+				for r := 0; r < rem; r++ {
+					row := m.idxKRaw.Get(tailStart + r)
+					if row != nil {
+						copy(m.hIdxTailK[r*kd:(r+1)*kd], row)
+					} else {
+						clear(m.hIdxTailK[r*kd : (r+1)*kd])
+					}
+				}
+			}
 			m.hPopPosU32[0] = uint32(popStartPos)
 			m.hPosU32[0] = uint32(mtpPos)
 			e.hWidths[0] = uint32(mtpPos + 1)
@@ -2097,22 +2357,37 @@ func (m *MTPDrafter) DraftFromGPUR(baseTok int32, baseR []float32, mtpPos int, m
 				return int32(bestIdx)
 			}
 			submitSteps := func(totalSteps int) error {
+				prepCB := m.cbPrepAndPop[popBT]
+				var draftCB *vk.CommandBuffer
+				if totalSteps > 1 {
+					draftCB = m.cbDraftGPU[totalSteps-2]
+				}
+				if isLongMTP1CB {
+					prepCB = m.cbPrepAndPopLong[popBT]
+					if totalSteps > 1 {
+						draftCB = m.cbDraftGPULong[totalSteps-2]
+					}
+				}
 				if totalSteps <= 1 {
-					if err := e.vkCtx.SubmitAndWait(0, m.cbPrepAndPop[popBT]); err != nil {
+					if err := e.vkCtx.SubmitAndWait(0, prepCB); err != nil {
 						return err
 					}
 				} else {
-					if err := e.vkCtx.SubmitPairAndWait(0, m.cbPrepAndPop[popBT], m.cbDraftGPU[totalSteps-2]); err != nil {
+					if err := e.vkCtx.SubmitPairAndWait(0, prepCB, draftCB); err != nil {
 						return err
 					}
 				}
-				if popBT > 0 && m.idxQKProj.bda != 0 {
+				if isLongMTP1CB {
+					m.recordIdxK(popStartPos, popBT+1)
+					// GPU pipeDecIdxPoolTail already wrote the newly pooled blocks into m.idxPoolS8Buf!
+					m.idxPoolS8Synced = len(m.idxPool) / cfg.IdxKeyDim
+				} else if popBT > 0 && m.idxQKProj.bda != 0 {
 					m.recordIdxK(popStartPos, popBT)
 				}
 				return nil
 			}
 
-			force2Stage := os.Getenv("SINFERENCE_MTP_2STAGE") == "1" && maxSpec >= 4 && os.Getenv("SINFERENCE_MTP_1CB") != "1"
+			force2Stage := !isLongMTP1CB && os.Getenv("SINFERENCE_MTP_2STAGE") == "1" && maxSpec >= 4 && os.Getenv("SINFERENCE_MTP_1CB") != "1"
 			forceLegacy1CB := os.Getenv("SINFERENCE_MTP_1CB") == "1"
 			useGPUGate := m.scDraftCtrl != nil && m.scDraftCfg != nil && e.pipeArgmaxTop1S2Gate != nil && !force2Stage && !forceLegacy1CB
 

@@ -208,6 +208,9 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     VkPhysicalDeviceSynchronization2Features f_sync2 = {0};
     f_sync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
 
+    VkPhysicalDeviceShaderIntegerDotProductFeatures f_idp = {0};
+    f_idp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR f_wmel = {0};
     f_wmel.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
 
@@ -241,6 +244,7 @@ VkResult sinf_vk_init(sinf_vk_ctx* ctx, char* errbuf, size_t errbuf_sz) {
     *tail = &f_tl;    tail = &f_tl.pNext;
     *tail = &f_sg;    tail = &f_sg.pNext;
     *tail = &f_sync2; tail = &f_sync2.pNext;
+    *tail = &f_idp;   tail = &f_idp.pNext;
     if (ext_wmel)  { *tail = &f_wmel;  tail = &f_wmel.pNext; }
     if (ext_coop)  { *tail = &f_coop;  tail = &f_coop.pNext; }
     if (ext_f8)    { *tail = &f_f8;    tail = &f_f8.pNext; }

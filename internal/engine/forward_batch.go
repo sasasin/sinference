@@ -41,10 +41,13 @@ type DecodeProfile struct {
 	MTPActiveSteps int
 	MTPGPUExecSteps int
 	MTPPopKVMS   float64
-	DraftHostMS  float64
-	KVPageHits   int64
-	KVPageMisses int64
-	KVPrepMS     float64
+	DraftHostMS     float64
+	DraftInitMS     float64
+	Long1CBHits     int
+	WideT9PlusCalls int
+	KVPageHits      int64
+	KVPageMisses    int64
+	KVPrepMS        float64
 }
 
 func (e *Engine) initShard2ExpertRaw() {
@@ -386,6 +389,9 @@ func (e *Engine) forwardBatchCore(
 	if err := e.waitKVPrefetch(); err != nil {
 		return nil, err
 	}
+	if e.pfAutoSpilledSegs > 0 || e.kvPfStageK != nil {
+		e.reclaimAutoSpilledPrefillVRAM(st.Pos)
+	}
 	cfg := &e.Cfg
 	basePos := st.Pos
 	oldTokLen := len(st.Tokens)
@@ -516,8 +522,11 @@ func (e *Engine) forwardBatchCore(
 	// Phase 20 / Issue #18 Fast Path: Unified Zero-Sync Pre-Recorded 48-Layer + PLE + LMHead Timeline Chain!
 	// Zero dynamic CB recordings, zero QSA WaitTimeline stalls, zero VecAddScaled dispatches, zero GPU spin-waits!
 	// Handles BOTH shortCtx (<= 2,051) via preRecChain47 AND longCtx (> 2,051..1M) via GPU-indexed preRecChain47Long!
+	if prof != nil && T >= 9 {
+		prof.WideT9PlusCalls++
+	}
 	shortCtxAll := (basePos + T) <= (cfg.IdxTopK + cfg.CompressRatio - 1)
-	longCtxGPU1CB := !shortCtxAll && e.gpuDecodeIdxEnabled() && len(e.ramSegs) > 0 && T <= 8
+	longCtxGPU1CB := !shortCtxAll && e.gpuDecodeIdxEnabled() && len(e.ramSegs) > 0 && T <= MaxBatchT
 	if useMega && usePreRec && (shortCtxAll || longCtxGPU1CB) && batchPos3DAddr == 0 && e.kvQuant == KVQuantINT8 && computeLogits {
 		mode := 1
 		if greedyArgmax && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil {
@@ -561,7 +570,7 @@ func (e *Engine) forwardBatchCore(
 				ks.touchedPages = pEnd + 1
 			}
 		}
-		useSingleCB := len(e.ramSegs) > 0 && T <= 8
+		useSingleCB := len(e.ramSegs) > 0 && T <= MaxBatchT
 		var errChain error
 		if !shortCtxAll {
 			if errPrep := e.prepareGPUDecodeIdxStep(st, basePos, T); errPrep != nil {
@@ -616,6 +625,9 @@ func (e *Engine) forwardBatchCore(
 				chainCB := ms.preRecChain47[T-1][0][mode]
 				if !shortCtxAll {
 					chainCB = ms.preRecChain47Long[T-1][mode]
+					if prof != nil {
+						prof.Long1CBHits++
+					}
 				}
 				if err := e.vkCtx.SubmitTimeline(0, chainCB, wSem, wVal, vk.StageCompute, e.semGPU, curSig, vk.StageAllCommands); err != nil {
 					return nil, err

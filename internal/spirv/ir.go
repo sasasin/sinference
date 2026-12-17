@@ -53,12 +53,17 @@ const (
 	OpGroupNonUniformFAdd       uint16 = 350
 	OpGroupNonUniformUMin       uint16 = 354
 	OpGroupNonUniformFMax       uint16 = 358
+	OpSDot                      uint16 = 4450
 
 	CapFloat64                   uint32 = 10
 	CapGroupNonUniform           uint32 = 61
 	CapGroupNonUniformArithmetic uint32 = 63
 	CapGroupNonUniformBallot     uint32 = 64
 	CapGroupNonUniformShuffle    uint32 = 65
+	CapDotProduct                uint32 = 6019
+	CapDotProductInput4x8Packed  uint32 = 6018
+
+	PackedVectorFormat4x8Bit uint32 = 0
 
 	StorageWorkgroup uint32 = 4
 
@@ -666,6 +671,20 @@ func (kb *KernelBuilder) SubgroupUAdd(v uint32) uint32 {
 	return r
 }
 
+func (kb *KernelBuilder) SubgroupSAdd(v uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpGroupNonUniformIAdd, kb.TS32, r, kb.CScopeSub, GroupOpReduce, v)
+	return r
+}
+
+// SDotPacked4x8 computes the signed 4x8-bit packed integer dot product of two u32 words -> s32 (hardware v_dot4_i32_i8 on RDNA4).
+// Caller must declare CapDotProduct and CapDotProductInput4x8Packed on kb.M.
+func (kb *KernelBuilder) SDotPacked4x8(aU32, bU32 uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpSDot, kb.TS32, r, aU32, bU32, PackedVectorFormat4x8Bit)
+	return r
+}
+
 func (kb *KernelBuilder) SubgroupExclusiveAddU32(v uint32) uint32 {
 	r := kb.M.NewID()
 	kb.M.Op(OpGroupNonUniformIAdd, kb.TU32, r, kb.CScopeSub, GroupOpExclusiveScan, v)
@@ -1153,6 +1172,15 @@ func (kb *KernelBuilder) AtomicOrGlobalU32(bufU32, idx, val uint32) uint32 {
 	cScopeDev := kb.M.ConstantU32(kb.TU32, 1) // ScopeDevice
 	r := kb.M.NewID()
 	kb.M.Op(OpAtomicOr, kb.TU32, r, p, cScopeDev, kb.C0, val)
+	return r
+}
+
+func (kb *KernelBuilder) AtomicAddGlobalU32(bufU32, idx, val uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrU32, p, bufU32, kb.C0, idx)
+	cScopeDev := kb.M.ConstantU32(kb.TU32, 1) // ScopeDevice
+	r := kb.M.NewID()
+	kb.M.Op(OpAtomicIAdd, kb.TU32, r, p, cScopeDev, kb.C0, val)
 	return r
 }
 

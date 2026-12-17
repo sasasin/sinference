@@ -117,6 +117,7 @@ typedef uint32_t VkStructureType;
 #define VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO 1000314005
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO 1000314006
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES 1000314007
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES 1000280000
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR 1000336000
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR 1000506000
 #define VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR 1000506001
@@ -552,6 +553,12 @@ typedef struct VkPhysicalDeviceSynchronization2Features {
     void*           pNext;
     VkBool32        synchronization2;
 } VkPhysicalDeviceSynchronization2Features;
+
+typedef struct VkPhysicalDeviceShaderIntegerDotProductFeatures {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderIntegerDotProduct;
+} VkPhysicalDeviceShaderIntegerDotProductFeatures;
 
 typedef struct VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR {
     VkStructureType sType;
