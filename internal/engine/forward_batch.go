@@ -1257,7 +1257,7 @@ func (e *Engine) forwardBatchCore(
 					e.GPUProf.SetScope("Decode/QSA_Attn", l)
 				}
 				// Fuse QSA Part 2 directly into the SAME command buffer (saves 12 kernel SubmitAndWaits/step!)
-				sysK, sysV, sysKSc, sysVSc := ks.sysBDAs()
+				sysK, sysV, sysKSc, sysVSc, attnKVFlags := ks.sysBDAs(e.kvFlags)
 				pcAttn := spirv.QSAAttentionBatchPushConst{
 					QFullAddr: e.scQFull.BDA,
 					KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
@@ -1265,7 +1265,7 @@ func (e *Engine) forwardBatchCore(
 					SelAddr: selBDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
 					SelStride:      QSASelStride,
 					PageToSlotAddr: ks.pageToSlotBuf.BDA,
-					KVFlags:        e.kvFlags,
+					KVFlags:        attnKVFlags,
 					SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 				}
 				if e.kvQuant == KVQuantINT8 {
@@ -1616,7 +1616,7 @@ func (e *Engine) forwardBatchCore(
 				// (Eliminates up to 12 synchronous GPU submit+wait roundtrips/step when Pos > KVResidentCells!)
 				// If extreme small residentPages cannot hold all T tokens' union at once, run attention per token safely.
 				attnPerTok := len(needPages) > ks.resPages
-				sysK, sysV, sysKSc, sysVSc := ks.sysBDAs()
+				sysK, sysV, sysKSc, sysVSc, attnKVFlags := ks.sysBDAs(e.kvFlags)
 				kvMissCnt := 0
 				if !attnPerTok {
 					if len(needPages) > 0 {
@@ -1665,7 +1665,7 @@ func (e *Engine) forwardBatchCore(
 							OutAddr:        e.scQSAOut.BDA + uint64(ti)*uint64(cfg.NHead*cfg.HeadDim)*4,
 							SelStride:      QSASelStride,
 							PageToSlotAddr: ks.pageToSlotBuf.BDA,
-							KVFlags:        e.kvFlags,
+							KVFlags:        attnKVFlags,
 							SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 						}
 						if e.kvQuant == KVQuantINT8 {
@@ -1700,7 +1700,7 @@ func (e *Engine) forwardBatchCore(
 						SelAddr: e.scSel.BDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
 						SelStride:      QSASelStride,
 						PageToSlotAddr: ks.pageToSlotBuf.BDA,
-						KVFlags:        e.kvFlags,
+						KVFlags:        attnKVFlags,
 						SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 					}
 					if e.kvQuant == KVQuantINT8 {

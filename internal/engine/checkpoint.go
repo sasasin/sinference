@@ -350,9 +350,15 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 		copy(st.idxDead[l], cp.idxDead[qi])
 		nP := cp.idxPoolCount[qi]
 		if nP > 0 {
-			flat := make([]float32, nP*kd)
-			copy(flat, cp.idxPoolFlat[qi][:nP*kd])
-			st.idxPooled[l] = flat
+			need := nP * kd
+			if cap(st.idxPooled[l]) >= need {
+				st.idxPooled[l] = st.idxPooled[l][:need]
+				copy(st.idxPooled[l], cp.idxPoolFlat[qi][:need])
+			} else {
+				flat := make([]float32, need)
+				copy(flat, cp.idxPoolFlat[qi][:need])
+				st.idxPooled[l] = flat
+			}
 		} else {
 			st.idxPooled[l] = st.idxPooled[l][:0]
 		}
@@ -361,7 +367,7 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 		if l < len(st.idxPoolS8Synced) {
 			st.idxPoolS8Synced[l] = 0
 		}
-		if e.optInFast && nP > 0 {
+		if e.optInFast && nP > 0 && !e.gpuDecodeIdxEnabled() {
 			st.syncIdxPooledS8(l, kd)
 		}
 

@@ -2,11 +2,42 @@ package spirv
 
 import "math"
 
-// KVPageTransferPushConst is the push constant block for KVPageScatterShader and KVPageGatherShader (104 bytes).
+const (
+	// KVSysSegShift / KVSysSegPages / KVSysSegMask define fixed-size zero-copy SysRAM GTT segments:
+	//   - 8192 pages = 32,768 cells per segment (~32.5 MiB/layer for INT8).
+	//   - Segment directory [KVSysMaxSegs][4] uint64 holds {segK, segV, segKSc, segVSc} BDAs.
+	KVSysSegShift = 13
+	KVSysSegPages = 1 << KVSysSegShift // 8192 pages = 32K tokens
+	KVSysSegMask  = KVSysSegPages - 1  // 8191
+	KVSysMaxSegs  = 64                 // up to 524,288 pages = 2M tokens
+
+	// KVFlagSysSegmented (bit 3 of KVFlags) selects segmented SysRAM directory addressing in QSA Attention kernels
+	// (SysKCacheAddr = dirBDA; SysV/KSc/VSc unused). Linear staging buffers keep bit 3 = 0 for zero overhead.
+	KVFlagSysSegmented = uint32(1 << 3)
+
+	// KVFlagSysCompactStage (bit 4 of KVFlags) selects compact GDDR6 staging + seamless segmented SysRAM overflow
+	// in QSAPrefillAttnV5 (SysKCacheAddr points to [6]uint64 {stageK, stageV, stageKSc, stageVSc, pageToStage, sysDir}).
+	KVFlagSysCompactStage = uint32(1 << 4)
+
+	// KVTransferFlagSegmented (bit 0 of KVPageTransferPushConst.Flags) selects segmented SysRAM directory addressing
+	// in KVPageScatter/KVPageGather (StageKAddr = dirBDA; StageV/KSc/VSc unused).
+	KVTransferFlagSegmented = uint32(1 << 0)
+
+	// KVTransferFlagIndirectCount (bit 1 of KVPageTransferPushConst.Flags) enables persistent-grid indirect scatter
+	// where StageVAddr holds the IndirectCmd BDA ({gridX, 1, 1, totalU}) so Queue-2 scatter saturates PCIe 5.0
+	// with only MaxWGs workgroups while leaving 85%+ of CUs free for concurrent compute!
+	KVTransferFlagIndirectCount = uint32(1 << 1)
+
+	// KVTransferFlagStageSlotByLogPage (bit 2 of KVPageTransferPushConst.Flags) indexes SlotMapAddr by stPage
+	// (logical page -> compact GDDR6 stage slot) instead of by indirect work item idx!
+	KVTransferFlagStageSlotByLogPage = uint32(1 << 2)
+)
+
+// KVPageTransferPushConst is the push constant block for KVPageScatterShader and KVPageGatherShader (120 bytes <= 128 B).
 // Supports all 3 KV quantization modes (INT8, K8V4, Q4_0) via per-page u32 counts,
-// and direct zero-copy indexing into SysRAM GTT backing stores via StageBasePage or LogPageMapAddr.
+// and direct zero-copy indexing into linear or segmented SysRAM GTT backing stores via StageBasePage or LogPageMapAddr.
 type KVPageTransferPushConst struct {
-	StageKAddr     uint64 // [*, KU32PerPage] u32 (staging or SysRAM GTT backing store)
+	StageKAddr     uint64 // [*, KU32PerPage] u32 (or [KVSysMaxSegs][4] u64 directory when Flags&KVTransferFlagSegmented != 0)
 	StageVAddr     uint64 // [*, VU32PerPage] u32
 	StageKScAddr   uint64 // [*, KScU32PerPage] u32
 	StageVScAddr   uint64 // [*, VScU32PerPage] u32
@@ -23,6 +54,8 @@ type KVPageTransferPushConst struct {
 	StageBasePage  uint32 // base page index in Stage* when LogPageMapAddr==0 (0 = contiguous 0..Count-1)
 	LogPageMapAddr uint64 // optional [Count] u32 -> page index in Stage* (overrides StageBasePage+idx when !=0)
 	BasePosPtr     uint64 // optional live uint32 BasePos BDA for pre-recorded Gather (Count=T, SlotMapAddr=pageToSlotBuf!)
+	Flags          uint32 // bit 0: KVTransferFlagSegmented
+	Pad            uint32
 }
 
 func kvPageTransferShader(isScatter bool) []uint32 {
@@ -32,56 +65,87 @@ func kvPageTransferShader(isScatter bool) []uint32 {
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
-		PCTypeU64, PCTypeU64,
+		PCTypeU64, PCTypeU64, PCTypeU32,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 84, 88, 92, 96, 104}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 84, 88, 92, 96, 104, 112}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.BeginMain(localX)
 
 	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
+	tPtrFnU64 := kb.M.TypePointer(StorageFunction, kb.TU64)
 	vStPage := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vStPage, StorageFunction)
+	vLocalPage := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vLocalPage, StorageFunction)
 	vSlotVar := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vSlotVar, StorageFunction)
 	vLim := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vLim, StorageFunction)
+	vStride := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vStride, StorageFunction)
+	vStK := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vStK, StorageFunction)
+	vStV := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vStV, StorageFunction)
+	vStKSc := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vStKSc, StorageFunction)
+	vStVSc := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vStVSc, StorageFunction)
 
-	idx := kb.WGIdX()
+	wgX := kb.WGIdX()
 	lid := kb.LocalIdx()
 	count := kb.LoadPC(9, kb.TU32)
 	basePosPtr := kb.LoadPC(16, kb.TU64)
+	flags := kb.LoadPC(17, kb.TU32)
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	cSegShift := kb.M.ConstantU32(kb.TU32, KVSysSegShift)
+	cSegMask := kb.M.ConstantU32(kb.TU32, KVSysSegMask)
 	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
 
 	kb.M.Op(OpStore, vLim, count)
+	kb.M.Op(OpStore, vStride, count) // default single-pass: idx = wgX, next = wgX + count >= lim!
 	kb.If(kb.INeU64(basePosPtr, cU64Zero), func() {
 		bp := kb.LoadU32(kb.U64ToBuf(kb.PtrBufU32, basePosPtr), kb.C0)
 		pStart := kb.Shr(bp, kb.C2)
 		pEnd := kb.Shr(kb.ISub(kb.IAdd(bp, count), kb.C1), kb.C2)
 		nWriteP := kb.IAdd(kb.ISub(pEnd, pStart), kb.C1)
 		kb.M.Op(OpStore, vLim, nWriteP)
+		kb.M.Op(OpStore, vStride, nWriteP)
+	})
+	kb.If(kb.INe(kb.BitAnd(flags, kb.C2), kb.C0), func() {
+		indBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+		kb.M.Op(OpStore, vStride, kb.LoadU32(indBuf, kb.C0))
+		kb.M.Op(OpStore, vLim, kb.LoadU32(indBuf, kb.C3))
 	})
 	lim := kb.M.NewID()
 	kb.M.Op(OpLoad, kb.TU32, lim, vLim)
+	stride := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, stride, vStride)
 
-	kb.If(kb.ULt(idx, lim), func() {
-		stageK := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
-		stageV := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
-		stageKSc := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
-		stageVSc := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(3, kb.TU64))
-		cacheK := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(4, kb.TU64))
-		cacheV := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(5, kb.TU64))
-		cacheKSc := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(6, kb.TU64))
-		cacheVSc := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(7, kb.TU64))
-		slotMap := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(8, kb.TU64))
+	stageKAddr := kb.LoadPC(0, kb.TU64)
+	stageVAddr := kb.LoadPC(1, kb.TU64)
+	stageKScAddr := kb.LoadPC(2, kb.TU64)
+	stageVScAddr := kb.LoadPC(3, kb.TU64)
+	slotMap := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(8, kb.TU64))
+	cacheKV4 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(4, kb.TU64))
+	cacheVV4 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(5, kb.TU64))
+	cacheKScV4 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(6, kb.TU64))
+	cacheVScV4 := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(7, kb.TU64))
 
-		kU32 := kb.LoadPC(10, kb.TU32)
-		vU32 := kb.LoadPC(11, kb.TU32)
-		kScU32 := kb.LoadPC(12, kb.TU32)
-		vScU32 := kb.LoadPC(13, kb.TU32)
-		stageBasePage := kb.LoadPC(14, kb.TU32)
-		logMapAddr := kb.LoadPC(15, kb.TU64)
+	kU32 := kb.LoadPC(10, kb.TU32)
+	vU32 := kb.LoadPC(11, kb.TU32)
+	kScU32 := kb.LoadPC(12, kb.TU32)
+	vScU32 := kb.LoadPC(13, kb.TU32)
+	stageBasePage := kb.LoadPC(14, kb.TU32)
+	logMapAddr := kb.LoadPC(15, kb.TU64)
+	kV4 := kb.Shr(kU32, kb.C2)
+	vV4 := kb.Shr(vU32, kb.C2)
+	kScV4 := kb.Shr(kScU32, kb.C2)
+	vScV4 := kb.Shr(vScU32, kb.C2)
+	c128 := kb.M.ConstantU32(kb.TU32, 128)
+	c127 := kb.M.ConstantU32(kb.TU32, 127)
 
+	kb.ForU32(wgX, lim, stride, func(idx uint32) {
 		kb.IfElse(kb.INeU64(basePosPtr, cU64Zero), func() {
 			bp := kb.LoadU32(kb.U64ToBuf(kb.PtrBufU32, basePosPtr), kb.C0)
 			lp := kb.IAdd(kb.Shr(bp, kb.C2), idx)
@@ -93,29 +157,85 @@ func kvPageTransferShader(isScatter bool) []uint32 {
 				logMap := kb.U64ToBuf(kb.PtrBufU32, logMapAddr)
 				kb.M.Op(OpStore, vStPage, kb.LoadU32(logMap, idx))
 			})
-			kb.M.Op(OpStore, vSlotVar, kb.LoadU32(slotMap, idx))
+			spTmp := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, spTmp, vStPage)
+			slotIdx := kb.Select(kb.TU32, kb.INe(kb.BitAnd(flags, kb.C4), kb.C0), spTmp, idx)
+			kb.M.Op(OpStore, vSlotVar, kb.LoadU32(slotMap, slotIdx))
 		})
 		stPage := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, stPage, vStPage)
 		vSlot := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, vSlot, vSlotVar)
 
-		copyBuf := func(stBuf, caBuf, nU32 uint32) {
-			stBase := kb.IMul(stPage, nU32)
-			caBase := kb.IMul(vSlot, nU32)
-			kb.ForU32(lid, nU32, c256, func(j uint32) {
+		kb.M.Op(OpStore, vStK, stageKAddr)
+		kb.M.Op(OpStore, vStV, stageVAddr)
+		kb.M.Op(OpStore, vStKSc, stageKScAddr)
+		kb.M.Op(OpStore, vStVSc, stageVScAddr)
+		kb.M.Op(OpStore, vLocalPage, stPage)
+		kb.If(kb.INe(kb.BitAnd(flags, kb.C1), kb.C0), func() {
+			dirU64 := kb.U64ToBuf(kb.PtrBufU64, stageKAddr)
+			dirBase := kb.Shl(kb.Shr(stPage, cSegShift), kb.C2)
+			kb.M.Op(OpStore, vStK, kb.LoadU64(dirU64, dirBase))
+			kb.M.Op(OpStore, vStV, kb.LoadU64(dirU64, kb.IAdd(dirBase, kb.C1)))
+			kb.M.Op(OpStore, vStKSc, kb.LoadU64(dirU64, kb.IAdd(dirBase, kb.C2)))
+			kb.M.Op(OpStore, vStVSc, kb.LoadU64(dirU64, kb.IAdd(dirBase, kb.C3)))
+			kb.M.Op(OpStore, vLocalPage, kb.BitAnd(stPage, cSegMask))
+		})
+		stKAddr := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, stKAddr, vStK)
+		stVAddr := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, stVAddr, vStV)
+		stKScAddr := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, stKScAddr, vStKSc)
+		stVScAddr := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, stVScAddr, vStVSc)
+		stLocalPage := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, stLocalPage, vLocalPage)
+
+		stageKV4 := kb.U64ToBuf(kb.PtrBufVec4U32, stKAddr)
+		stageVV4 := kb.U64ToBuf(kb.PtrBufVec4U32, stVAddr)
+		stageKScV4 := kb.U64ToBuf(kb.PtrBufVec4U32, stKScAddr)
+		stageVScV4 := kb.U64ToBuf(kb.PtrBufVec4U32, stVScAddr)
+
+		// 128-bit coalesced non-temporal Vec4U32 stores bypass L2/L3 cache so concurrent QSAScorer K stays 100% hot in L3!
+		copyBufV4 := func(stBuf, caBuf, nV4 uint32) {
+			stBase := kb.IMul(stLocalPage, nV4)
+			caBase := kb.IMul(vSlot, nV4)
+			kb.ForU32(lid, nV4, c256, func(j uint32) {
 				if isScatter {
-					kb.StoreU32(caBuf, kb.IAdd(caBase, j), kb.LoadU32(stBuf, kb.IAdd(stBase, j)))
+					kb.StoreVec4U32NT(caBuf, kb.IAdd(caBase, j), kb.LoadVec4U32(stBuf, kb.IAdd(stBase, j)))
 				} else {
-					kb.StoreU32(stBuf, kb.IAdd(stBase, j), kb.LoadU32(caBuf, kb.IAdd(caBase, j)))
+					kb.StoreVec4U32NT(stBuf, kb.IAdd(stBase, j), kb.LoadVec4U32(caBuf, kb.IAdd(caBase, j)))
 				}
 			})
 		}
-
-		copyBuf(stageK, cacheK, kU32)
-		copyBuf(stageV, cacheV, vU32)
-		copyBuf(stageKSc, cacheKSc, kScU32)
-		copyBuf(stageVSc, cacheVSc, vScU32)
+		kb.IfElse(kb.LogAnd(kb.IEq(kV4, c128), kb.IEq(vV4, c128)), func() {
+			// INT8 fast path: 1 single 128-bit load + NT store per thread covers BOTH K (0..127) and V (128..255) in parallel!
+			isV := kb.UGe(lid, c128)
+			j := kb.BitAnd(lid, c127)
+			stBase := kb.IMul(stLocalPage, c128)
+			caBase := kb.IMul(vSlot, c128)
+			stIdx := kb.IAdd(stBase, j)
+			caIdx := kb.IAdd(caBase, j)
+			kb.IfElse(isV, func() {
+				if isScatter {
+					kb.StoreVec4U32NT(cacheVV4, caIdx, kb.LoadVec4U32(stageVV4, stIdx))
+				} else {
+					kb.StoreVec4U32NT(stageVV4, stIdx, kb.LoadVec4U32(cacheVV4, caIdx))
+				}
+			}, func() {
+				if isScatter {
+					kb.StoreVec4U32NT(cacheKV4, caIdx, kb.LoadVec4U32(stageKV4, stIdx))
+				} else {
+					kb.StoreVec4U32NT(stageKV4, stIdx, kb.LoadVec4U32(cacheKV4, caIdx))
+				}
+			})
+		}, func() {
+			copyBufV4(stageKV4, cacheKV4, kV4)
+			copyBufV4(stageVV4, cacheVV4, vV4)
+		})
+		copyBufV4(stageKScV4, cacheKScV4, kScV4)
+		copyBufV4(stageVScV4, cacheVScV4, vScV4)
 	})
 	return kb.EndMain()
 }
@@ -127,6 +247,125 @@ func KVPageScatterShader() []uint32 { return kvPageTransferShader(true) }
 // KVPageGatherShader gathers Count newly written KV pages from VRAM vSlot pages into contiguous host-visible staging buffers.
 // Grid = (Count, 1, 1), local_size_x = 256.
 func KVPageGatherShader() []uint32 { return kvPageTransferShader(false) }
+
+// KVCompactEvictedPushConst is the push constant block for KVCompactEvictedPagesShader (72 bytes <= 128 B).
+type KVCompactEvictedPushConst struct {
+	UsedBitsAddr    uint64 // [ceil(PStart/32)] uint32 bitmask populated by QSATopKSelectV2/V3
+	PageToSlotAddr  uint64 // [MaxPages] uint32 logicalPage -> VRAM slot (0xFFFFFFFF = evicted to SysRAM)
+	OutLogPages     uint64 // [MaxPages] uint32 compacted list of unique evicted logical pages < PStart
+	IndirectCmd     uint64 // [4] uint32 {gridX, 1, 1, totalU}
+	PStart          uint32 // exclusive upper bound of prefix logical pages to inspect
+	MaxWGs          uint32 // optional cap on gridX (0 = U, >0 = min(U, MaxWGs) for persistent-grid low-CU-footprint scatter!)
+	SkipBitsAddr    uint64 // optional [ceil(PStart/32)] uint32 bitmask of pages already staged in Pass 1 (0 = single-pass)
+	PageToStageAddr uint64 // optional [MaxPages] uint32 logicalPage -> compact GDDR6 stage slot (0xFFFFFFFF = overflow to SysRAM)
+	BaseSlotPtr     uint64 // optional IndirectCmd BDA from Pass 1 (reads [3] = U1 as compact stage base slot; 0 = base 0)
+	StageCapP       uint32 // compact GDDR6 stage slot capacity (0 = unlimited)
+	Pad2            uint32
+}
+
+// KVCompactEvictedPagesShader scans the UsedBits bitmask [0..PStart-1] (optionally masking out SkipBits),
+// filters for evicted pages (pageToSlot[p] == 0xFFFFFFFF), assigns compact stage slots [baseSlot..stageCapP-1]
+// into PageToStageAddr (writing 0xFFFFFFFF for overflow pages so QSAPrefillAttnV5 falls back seamlessly to SysRAM),
+// appends staged logical page IDs to OutLogPages[0..U-1], and writes VkDispatchIndirectCommand {min(U, MaxWGs), 1, 1} + U at [3]!
+// Grid = (1, 1, 1), local_size_x = 256.
+func KVCompactEvictedPagesShader() []uint32 {
+	const localX = 256
+	pcTypes := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 36, 40, 48, 56, 64}
+	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	smemCnt, ptrSCnt := kb.DeclareWorkgroupU32(1)
+	kb.BeginMain(localX)
+
+	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
+	vBits := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vBits, StorageFunction)
+	vBaseSlot := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vBaseSlot, StorageFunction)
+
+	lid := kb.LocalIdx()
+	usedBitsBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+	p2sBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+	outLogBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
+	indBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(3, kb.TU64))
+	pStart := kb.LoadPC(4, kb.TU32)
+	maxWGs := kb.LoadPC(5, kb.TU32)
+	skipBitsAddr := kb.LoadPC(6, kb.TU64)
+	p2StageAddr := kb.LoadPC(7, kb.TU64)
+	baseSlotPtr := kb.LoadPC(8, kb.TU64)
+	stageCapP := kb.LoadPC(9, kb.TU32)
+
+	c31 := kb.M.ConstantU32(kb.TU32, 31)
+	c32 := kb.C32
+	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	cInvalid := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
+	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
+	hasSkip := kb.INeU64(skipBitsAddr, cU64Zero)
+	hasP2Stage := kb.INeU64(p2StageAddr, cU64Zero)
+	hasCap := kb.INe(stageCapP, kb.C0)
+
+	kb.M.Op(OpStore, vBaseSlot, kb.C0)
+	kb.If(kb.INeU64(baseSlotPtr, cU64Zero), func() {
+		bsBuf := kb.U64ToBuf(kb.PtrBufU32, baseSlotPtr)
+		kb.M.Op(OpStore, vBaseSlot, kb.LoadU32(bsBuf, kb.C3))
+	})
+	baseSlot := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, baseSlot, vBaseSlot)
+
+	kb.If(kb.IEq(lid, kb.C0), func() {
+		kb.StoreSharedU32(smemCnt, ptrSCnt, kb.C0, kb.C0)
+	})
+	kb.WorkgroupBarrier()
+
+	nWords := kb.Shr(kb.IAdd(pStart, c31), kb.C5)
+	kb.ForU32(lid, nWords, c256, func(w uint32) {
+		kb.M.Op(OpStore, vBits, kb.LoadU32(usedBitsBuf, w))
+		kb.If(hasSkip, func() {
+			skipBuf := kb.U64ToBuf(kb.PtrBufU32, skipBitsAddr)
+			cur := kb.M.NewID()
+			kb.M.Op(OpLoad, kb.TU32, cur, vBits)
+			sk := kb.LoadU32(skipBuf, w)
+			kb.M.Op(OpStore, vBits, kb.BitAnd(cur, kb.BitXor(sk, cInvalid)))
+		})
+		bits := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, bits, vBits)
+		kb.If(kb.INe(bits, kb.C0), func() {
+			pBase := kb.Shl(w, kb.C5)
+			kb.ForU32(kb.C0, c32, kb.C1, func(bit uint32) {
+				mask := kb.Shl(kb.C1, bit)
+				kb.If(kb.INe(kb.BitAnd(bits, mask), kb.C0), func() {
+					p := kb.IAdd(pBase, bit)
+					kb.If(kb.ULt(p, pStart), func() {
+						kb.If(kb.IEq(kb.LoadU32(p2sBuf, p), cInvalid), func() {
+							dstIdx := kb.AtomicAddSharedU32(smemCnt, ptrSCnt, kb.C0, kb.C1)
+							slot := kb.IAdd(baseSlot, dstIdx)
+							fits := kb.LogOr(kb.LogNot(hasCap), kb.ULt(slot, stageCapP))
+							kb.If(fits, func() {
+								kb.StoreU32(outLogBuf, dstIdx, p)
+							})
+							kb.If(hasP2Stage, func() {
+								p2StageBuf := kb.U64ToBuf(kb.PtrBufU32, p2StageAddr)
+								kb.StoreU32(p2StageBuf, p, kb.Select(kb.TU32, fits, slot, cInvalid))
+							})
+						})
+					})
+				})
+			})
+		})
+	})
+	kb.WorkgroupBarrier()
+
+	kb.If(kb.IEq(lid, kb.C0), func() {
+		uRaw := kb.LoadSharedU32(smemCnt, ptrSCnt, kb.C0)
+		avail := kb.Select(kb.TU32, kb.ULt(baseSlot, stageCapP), kb.ISub(stageCapP, baseSlot), kb.C0)
+		u := kb.Select(kb.TU32, kb.LogAnd(hasCap, kb.UGt(uRaw, avail)), avail, uRaw)
+		gridX := kb.Select(kb.TU32, kb.LogAnd(kb.INe(maxWGs, kb.C0), kb.UGt(u, maxWGs)), maxWGs, u)
+		kb.StoreU32(indBuf, kb.C0, gridX)
+		kb.StoreU32(indBuf, kb.C1, kb.C1)
+		kb.StoreU32(indBuf, kb.C2, kb.C1)
+		kb.StoreU32(indBuf, kb.C3, u)
+	})
+	return kb.EndMain()
+}
 
 // emitFWHT256Strided performs an exact orthonormal 256-point Walsh-Hadamard Transform (H_256 / 16)
 // in registers on a Wave32 where lane owns elements d = lane + j*32 (j = 0..7). Zero LDS, zero barriers.
@@ -487,6 +726,7 @@ func QSAAttentionQuantShader() []uint32 {
 	smemAcc, ptrSAcc := kb.DeclareWorkgroupF32(8 * 256)
 	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
 	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
+	tPtrFnU64 := kb.M.TypePointer(StorageFunction, kb.TU64)
 	kb.BeginMain(localX)
 
 	vMax := kb.M.NewID()
@@ -497,6 +737,16 @@ func QSAAttentionQuantShader() []uint32 {
 	kb.M.Op(OpVariable, tPtrFnF32, vLogit, StorageFunction)
 	vVPage := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vVPage, StorageFunction)
+	vEffPage := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vEffPage, StorageFunction)
+	vEffK := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vEffK, StorageFunction)
+	vEffV := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vEffV, StorageFunction)
+	vEffKSc := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vEffKSc, StorageFunction)
+	vEffVSc := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU64, vEffVSc, StorageFunction)
 	var vAcc [8]uint32
 	for j := 0; j < 8; j++ {
 		vAcc[j] = kb.M.NewID()
@@ -537,8 +787,12 @@ func QSAAttentionQuantShader() []uint32 {
 
 	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
 	cInvalidSlot := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
+	cSegShift := kb.M.ConstantU32(kb.TU32, KVSysSegShift)
+	cSegMask := kb.M.ConstantU32(kb.TU32, KVSysSegMask)
 	hasP2S := kb.INeU64(p2sAddr, cU64Zero)
 	hasSys := kb.INeU64(sysKAddr, cU64Zero)
+	isSysSeg := kb.INe(kb.BitAnd(kvFlags, kb.C8), kb.C0)
+	sysDirU64 := kb.U64ToBuf(kb.PtrBufU64, sysKAddr)
 	p2sBuf := kb.U64ToBuf(kb.PtrBufU32, p2sAddr)
 	isKQ4 := kb.INe(kb.BitAnd(kvFlags, kb.C4), kb.C0)
 	outIsF16 := kb.INe(padOutF16, kb.C0)
@@ -599,15 +853,36 @@ func QSAAttentionQuantShader() []uint32 {
 		vp := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, vp, vVPage)
 		isSys := kb.LogAnd(hasSys, kb.IEq(vp, cInvalidSlot))
-		effPage := kb.Select(kb.TU32, isSys, logPage, vp)
+		kb.M.Op(OpStore, vEffPage, kb.Select(kb.TU32, isSys, logPage, vp))
+		kb.M.Op(OpStore, vEffK, kb.Select(kb.TU64, isSys, sysKAddr, kCacheAddr))
+		kb.M.Op(OpStore, vEffV, kb.Select(kb.TU64, isSys, sysVAddr, vCacheAddr))
+		kb.M.Op(OpStore, vEffKSc, kb.Select(kb.TU64, isSys, sysKScAddr, kScAddr))
+		kb.M.Op(OpStore, vEffVSc, kb.Select(kb.TU64, isSys, sysVScAddr, vScAddr))
+		kb.If(kb.LogAnd(isSys, isSysSeg), func() {
+			dirBase := kb.Shl(kb.Shr(logPage, cSegShift), kb.C2)
+			kb.M.Op(OpStore, vEffPage, kb.BitAnd(logPage, cSegMask))
+			kb.M.Op(OpStore, vEffK, kb.LoadU64(sysDirU64, dirBase))
+			kb.M.Op(OpStore, vEffV, kb.LoadU64(sysDirU64, kb.IAdd(dirBase, kb.C1)))
+			kb.M.Op(OpStore, vEffKSc, kb.LoadU64(sysDirU64, kb.IAdd(dirBase, kb.C2)))
+			kb.M.Op(OpStore, vEffVSc, kb.LoadU64(sysDirU64, kb.IAdd(dirBase, kb.C3)))
+		})
+		effPage := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, effPage, vEffPage)
+		effK := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, effK, vEffK)
+		effV := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, effV, vEffV)
+		effKScAddr := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, effKScAddr, vEffKSc)
+		effVScAddr := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU64, effVScAddr, vEffVSc)
 		cellHead := kb.BitOr(kb.Shl(kb.IAdd(kb.Shl(effPage, kb.C1), kvh), kb.C2), kb.BitAnd(slot, kb.C3))
 
-		kCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.Select(kb.TU64, isSys, sysKAddr, kCacheAddr))
-		vCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.Select(kb.TU64, isSys, sysVAddr, vCacheAddr))
-		effKScAddr := kb.Select(kb.TU64, isSys, sysKScAddr, kScAddr)
+		kCacheU32 := kb.U64ToBuf(kb.PtrBufU32, effK)
+		vCacheU32 := kb.U64ToBuf(kb.PtrBufU32, effV)
 		kScF32 := kb.U64ToBuf(kb.PtrBufF32, effKScAddr)
 		kScU32 := kb.U64ToBuf(kb.PtrBufU32, effKScAddr)
-		vScU32 := kb.U64ToBuf(kb.PtrBufU32, kb.Select(kb.TU64, isSys, sysVScAddr, vScAddr))
+		vScU32 := kb.U64ToBuf(kb.PtrBufU32, effVScAddr)
 
 		// Compute Q.K logit (Q4_0 or INT8)
 		kb.IfElse(isKQ4, func() {

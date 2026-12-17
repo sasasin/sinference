@@ -460,10 +460,10 @@ func (e *Engine) sessSysBDASig(sess *SessionState) uint64 {
 			continue
 		}
 		ks := sess.kvLayers[l]
-		if ks == nil || ks.sysKBuf == nil {
+		if ks == nil || ks.sysSegCount == 0 || ks.sysDirBuf == nil {
 			return 0
 		}
-		sig ^= ks.sysKBuf.BDA ^ (ks.sysVBuf.BDA << 1)
+		sig ^= ks.sysDirBuf.BDA ^ (uint64(l+1) << 40)
 	}
 	return sig
 }
@@ -627,7 +627,7 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 			e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1)
 			e.vkCtx.CmdBarrierCompute(cb)
 
-			sysK, sysV, sysKSc, sysVSc := ks.sysBDAs()
+			sysK, sysV, sysKSc, sysVSc, attnKVFlags := ks.sysBDAs(e.kvFlags)
 			pcGath := e.kvDirectTransferPC(sess, l, ks.pageToSlotBuf.BDA, 0, 0, bt)
 			pcGath.BasePosPtr = e.scLiveBasePos.BDA
 			e.vkCtx.CmdBindDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), 5, 1, 1)
@@ -645,7 +645,7 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 				SelAddr: selBDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
 				SelStride:      QSASelStride,
 				PageToSlotAddr: ks.pageToSlotBuf.BDA,
-				KVFlags:        e.kvFlags,
+				KVFlags:        attnKVFlags,
 				SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 			}
 			e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(bt), 1)
@@ -837,7 +837,7 @@ func (e *Engine) recordPreRecPLEAndQSA(sess *SessionState, bt int, sysSig uint64
 			e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1)
 			e.vkCtx.CmdBarrierCompute(cb)
 
-			sysK, sysV, sysKSc, sysVSc := ks.sysBDAs()
+			sysK, sysV, sysKSc, sysVSc, attnKVFlags := ks.sysBDAs(e.kvFlags)
 			pcGath := e.kvDirectTransferPC(sess, l, ks.pageToSlotBuf.BDA, 0, 0, bt)
 			pcGath.BasePosPtr = e.scLiveBasePos.BDA
 			e.vkCtx.CmdBindDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), 5, 1, 1)
@@ -849,7 +849,7 @@ func (e *Engine) recordPreRecPLEAndQSA(sess *SessionState, bt int, sysSig uint64
 				SelAddr: e.scSelIdent.BDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
 				SelStride:      QSASelStride,
 				PageToSlotAddr: ks.pageToSlotBuf.BDA,
-				KVFlags:        e.kvFlags,
+				KVFlags:        attnKVFlags,
 				SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 			}
 			e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(bt), 1)
