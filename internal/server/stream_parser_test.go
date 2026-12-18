@@ -339,3 +339,85 @@ func TestServerToolCallInsideUnclosedThinkingAcrossEndpoints(t *testing.T) {
 		t.Fatalf("Responses SSE missing reasoning/function_call: %s", respSSE)
 	}
 }
+
+func TestStreamParserProseToolCallMentionStreamsImmediately(t *testing.T) {
+	t.Run("content inline code mention does not stall until EOF", func(t *testing.T) {
+		p := NewStreamParser(false)
+		var out strings.Builder
+		feed := func(s string) {
+			for _, ev := range p.Feed(s) {
+				if ev.Kind != StreamEventContent {
+					t.Fatalf("unexpected non-content event: %+v", ev)
+				}
+				out.WriteString(ev.Text)
+			}
+		}
+		feed("画像入力（vision）、ストリーミング、`")
+		feed("<tool_call>")
+		// Immediately after the closing backtick arrives, <tool_call> and the backtick must stream without waiting for Flush or </tool_call>.
+		feed("` によるツール呼び出しに対応しています。")
+		if !strings.Contains(out.String(), "`<tool_call>` によるツール呼び出しに対応しています。") {
+			t.Fatalf("expected immediate streaming after prose <tool_call> mention, got before Flush: %q", out.String())
+		}
+		for _, ev := range p.Flush() {
+			if ev.Kind != StreamEventContent {
+				t.Fatalf("unexpected flush event: %+v", ev)
+			}
+			out.WriteString(ev.Text)
+		}
+		want := "画像入力（vision）、ストリーミング、`<tool_call>` によるツール呼び出しに対応しています。"
+		if out.String() != want {
+			t.Fatalf("got=%q want=%q", out.String(), want)
+		}
+		if p.HasToolCalls() {
+			t.Fatalf("expected HasToolCalls=false")
+		}
+	})
+
+	t.Run("thinking inline mention does not stall until </think>", func(t *testing.T) {
+		p := NewStreamParser(true)
+		var rBuf strings.Builder
+		feed := func(s string) {
+			for _, ev := range p.Feed(s) {
+				if ev.Kind != StreamEventReasoning {
+					t.Fatalf("unexpected non-reasoning event: %+v", ev)
+				}
+				rBuf.WriteString(ev.Text)
+			}
+		}
+		feed("ツールコールのパース（thinking 内の ")
+		feed("<tool_call>")
+		feed("）も recent fix。")
+		if !strings.Contains(rBuf.String(), "thinking 内の <tool_call>）も recent fix。") {
+			t.Fatalf("expected immediate reasoning streaming after prose <tool_call>, got before </think>: %q", rBuf.String())
+		}
+	})
+
+	t.Run("trailing bare <tool_call> at EOF is preserved on Flush", func(t *testing.T) {
+		raw := "画像入力（vision）、ストリーミング、`<tool_call>"
+		for _, cs := range []int{1, 2, 5, len(raw)} {
+			_, content, calls, hasCalls := runStreamParserChunked(raw, false, cs)
+			if hasCalls || len(calls) != 0 {
+				t.Fatalf("chunk=%d: unexpected calls=%+v", cs, calls)
+			}
+			if content != raw {
+				t.Fatalf("chunk=%d: content=%q want=%q", cs, content, raw)
+			}
+		}
+	})
+
+	t.Run("empty, partial-xml-prefix, and invalid-json mentions stay intact then real call parses", func(t *testing.T) {
+		raw := "Use `<tool_call>` or <tool_call></tool_call> or <tool_call><foo> or <tool_call>{bad}</tool_call>.\n" +
+			"<tool_call>\n<function=bash>\n<parameter=command>\necho ok\n</parameter>\n</function>\n</tool_call>"
+		wantContent := "Use `<tool_call>` or <tool_call></tool_call> or <tool_call><foo> or <tool_call>{bad}</tool_call>."
+		for _, cs := range []int{1, 2, 3, 7, len(raw)} {
+			_, content, calls, hasCalls := runStreamParserChunked(raw, false, cs)
+			if strings.TrimSpace(content) != wantContent {
+				t.Fatalf("chunk=%d: content=%q want=%q", cs, strings.TrimSpace(content), wantContent)
+			}
+			if !hasCalls || len(calls) != 1 || calls[0].Name != "bash" || calls[0].Arguments["command"] != "echo ok" {
+				t.Fatalf("chunk=%d: calls=%+v", cs, calls)
+			}
+		}
+	})
+}
