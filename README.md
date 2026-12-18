@@ -1,9 +1,30 @@
 # sinference
 
-`Qwen3.8-Flash-Next (qwen4exp) UD-IQ2_XS` 特化 Go + Vulkan 1.4 LLM 推論エンジン（AMD Radeon AI PRO R9700 / Mesa RADV 向け）。
+`Qwen3.8-Flash-Next (UD-IQ2_XS)` と AMD Radeon AI PRO R9700 に特化した、外部依存ゼロの Go + Vulkan 1.4 推論エンジンです。純 Go の SPIR-V 生成により、最大 1M 文脈を単一バイナリで高速に推論します。
+
+## 何を解決しようとしたか
+
+`Qwen3.8-Flash-Next (UD-IQ2_XS)` は本体約 47 GB（512 Expert × 48 層）と PLE（Engram、約 28.8 GB〜）を持つ MoE モデルで、32 GiB VRAM の GPU 単体には収まりません。推論エンジン専用サーバーではない、GUI や他アプリが共存するデスクトップ機上で、VRAM / RAM を分け合いながら常駐運用したい。
+
+一般的な推論エンジンは多モデル・多 GPU 対応のため、Python / PyTorch や CUDA / ROCm の巨大な依存と抽象化層を抱えがちです。AMD 環境では ROCm / HIP 依存が重く、Vulkan バックエンドは互換重視で性能が出にくい傾向もありました。さらに、数十 GB の読み込みによる起動遅延や、2K・32K・256K〜960K と文脈が伸びるにつれ KV 転送・ブロック検索・メモリ再確保で速度が急落する「長文の崖」も実運用上の壁になります。
+
+品質劣化ゼロとデスクトップ常用を守ったまま、起動時間・短文速度・1M 長文速度を、実機の物理限界近くまで引き上げることが、 sinference の目標です。
+
+## どのように解決を試みているか
+
+汎用性を捨て「1 モデル・量子化 10 種・R9700 実機（Mesa RADV）」に特化して抽象化層を排除しました。外部依存ゼロの Go 標準ライブラリを軸に、Vulkan SDK 不要の動的ローダと、純 Go で SPIR-V 1.6 を直接生成する自前 IR ビルダーを採用しています。Go 自体をシェーダ特殊化のメタ言語として使い、C++ テンプレートや外部コンパイラなしで RDNA4 の CoopMatrix（INT8 396 TOPS）や DGC（GPU 側コマンド生成）を駆動し、CPU の AVX2 計算のみ最小限の C（全体の約 4%）に分離しました。
+
+メモリは VRAM（独立 512 MiB BDA）・SysRAM（オフヒープ HugePage）・NVMe SSD（純 Go `io_uring` + `O_DIRECT`）の 3 階層で管理します。起動時はホットな VRAM 層をファイル順に並列読み込みして 16〜19 秒で READY とし、残りを裏で展開します。運用中は発火頻度に応じた非同期スワップと 512 MiB 単位の自律伸縮を行います。
+
+10 ns タイムスタンプと RADV コンパイラ統計を測定するプロファイラを内製し、FP32 Oracle との 0-ULP / KL 検証を守りつつ性能改善に取り組みました。48 層単一サブミット、GPU Doorbell、固定セグメント GTT、2 段 Coarse-to-Fine QSA により、Prefill は空 16K で 6,258 tok/s・960K でも約 6,000 tok/s、Decode は短文 125〜173 tok/s・960K においても投機 100 tok/s 超を達成しています。
+
+## やらないこと
+
+他のモデルに対応すること、他の量子化形式に対応すること、他のハードウェアに対応することは、やりません。
 
 ## 前提ツール
 
+- Ubuntu 26.04 (x86-64)
 - Go（1.23 以降）
 - Vulkan 1.4 対応ドライバ（`libvulkan.so.1` / Mesa RADV）
 - `uv`（`uvx hf download` で Hugging Face からモデルを取得するため）
@@ -18,8 +39,7 @@ go install ./cmd/sinference
 
 単一バイナリ `sinference`（`serve` / `mtpconvert` / `oracle` / `vkprobe` サブコマンド同梱）がインストールされます（リモートから直接入れる場合は `go install github.com/sasasin/sinference/cmd/sinference@latest`、インストールせず実行する場合は `sinference ...` を `go run ./cmd/sinference ...` に読み替えてください）。
 
-以降の例では、モデルファイルをすべて `./models` ディレクトリに配置するものとして記述します（`/models/` は `.gitignore` 対象です）。  
-なお `sinference serve` や `sinference mtpconvert` 自体は任意のパスにあるモデルファイルをコマンドラインフラグで指定できます。
+以降の例では、モデルファイルをすべて `./models` ディレクトリに配置するものとして記述します（`/models/` は `.gitignore` 対象です）。なお `sinference serve` や `sinference mtpconvert` 自体は任意のパスにあるモデルファイルをコマンドラインフラグで指定できます。
 
 ## モデルファイルの準備
 
@@ -35,11 +55,9 @@ uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
   --local-dir ./models
 ```
 
-> **Note:** Hugging Face リポジトリ上の Vision Projector ファイル名は `mmproj-BF16.gguf`（約 908 MB）です。`--local-dir ./models` を指定すると `./models/mmproj-BF16.gguf` に配置されます。
-
 ### 2. PLE（n-gram / Engram テーブル）のダウンロード
 
-[unsloth/Qwen3.8-Flash-Next-GGUF/engram](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/engram) から、`-ple` に指定する Per-Layer Embedding（Engram）テーブルを 1 つ選んで `./models` へダウンロードします。  
+[unsloth/Qwen3.8-Flash-Next-GGUF/engram](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/engram) から、`-ple` に指定する Per-Layer Embedding（Engram）テーブルを 1 つ選んで `./models` へダウンロードします。
 `sinference` は指定された GGUF ヘッダから量子化形式を自動判別し、NVMe SSD から直接 `O_DIRECT` で読み込むため、どの形式を選んでも VRAM 消費は増えません。
 
 | 形式 | ファイル名 | サイズ（目安） | 1 行（160 要素） | 特徴・選び方 |
@@ -78,8 +96,8 @@ sinference mtpconvert \
 
 | `-expert-type` | 生成サイズ | 特徴・推奨用途 |
 |---|---:|---|
-| `iq4_nl`（推奨） | 約 1.49 GiB | 採択率と本体 VRAM 消費のバランスが最良（通常会話・コード生成向け） |
 | `q2_0` | 約 848 MiB | 最小 VRAM（本体 MoE の VRAM 確保や JSON 編集重視向け） |
+| `iq4_nl`（推奨） | 約 1.49 GiB | 採択率と本体 VRAM 消費のバランスが最良（通常会話・コード生成向け） |
 | `q8_0` | 約 2.66 GiB | 採択率上限確認・高品質ドラフト向け（VRAM 消費大） |
 
 ### `./models` ディレクトリ構成例
@@ -99,10 +117,14 @@ models/
 └── mtp-iq4_nl.gguf
 ```
 
-## クイックスタート
+## sinference を起動/停止する
 
 ```bash
-# 3 階層 Vulkan 推論サーバー（OpenAI / Anthropic 互換 API）
+# 各オプションの表示
+sinference help
+sinference serve -help
+
+# 推論サーバー起動（OpenAI / Anthropic 互換 API）
 sinference serve \
   -listen 127.0.0.1:8080 \
   -elastic-vram-keep-mib 1280 \
@@ -114,18 +136,97 @@ sinference serve \
   -mtp ./models/mtp-iq4_nl.gguf
 ```
 
+ctrl+c で停止します。
+
 ### メモリ管理オプション
 
-通常運用で意識するメモリ関連フラグは **`-elastic-vram-keep-mib`（既定 `1280` MiB）** と **`-elastic-sysram-keep-mib`（既定 `4096` MiB）** の 2 つだけです（必要に応じて長文上限の `-max-ctx` を指定）。  
+通常運用で意識するメモリ関連フラグは **`-elastic-vram-keep-mib`（既定 `1280` MiB）** と **`-elastic-sysram-keep-mib`（既定 `4096` MiB）** の 2 つだけです（必要に応じて長文上限の `-max-ctx` を指定）。
 `sinference` は指定された OS/他アプリ向けの空き枠を守りつつ、内側の利用可能予算内で「計算作業領域・KV キャッシュ ＞ ホットなエキスパートキャッシュ ＞ コールドなエキスパートキャッシュ ＞ Prefix チェックポイント」の優先順位で自動調停します。
 
 `-max-vram-segs`（既定 `0`）、`-kv-resident`（既定 `32768`）、`-kv-quant`（既定 `int8`）、`-copy-ram-experts`（既定 `true`）は固定既定値を持つ上級者向けの手動上書きオプションです（詳細は `sinference serve -h` を参照）。
+
+## 接続設定例
+
+Pi coding agent から接続するなら、たとえばこのように。
+
+<details>
+<summary>Pi coding agent 接続設定例</summary>
+
+```
+❯ cat ~/.pi/agent/models.json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "sinference": {
+      "name": "sinference",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "compat": {
+        "supportsDeveloperRole": true,
+        "supportsReasoningEffort": false,
+        "supportsStore": false,
+        "maxTokensField": "max_tokens",
+        "supportsUsageInStreaming": true,
+        "supportsFinishReason": true,
+        "thinkingFormat": "qwen",
+        "supportsStrictMode": false,
+        "promptCacheKeyMode": "disabled"
+      },
+      "models": [
+        {
+          "id": "Qwen3.8-Flash-Next-UD-IQ2_XS",
+          "name": "Qwen3.8 Flash Next (sinference)",
+          "input": ["text", "image"],
+          "inputLimits": {
+            "images": {
+              "resize": {
+                "maxWidth": 1568,
+                "maxHeight": 1568,
+                "maxBytes": 4194304,
+                "jpegQuality": 75
+              }
+            }
+          },
+          "contextWindow": 1048576,
+          "maxTokens": 16384,
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          },
+          "samplingParamsByThinkingLevel": {
+            "low": { "reasoning_effort": "low" },
+            "medium": { "reasoning_effort": "medium" },
+            "high": { "reasoning_effort": "high" },
+            "xhigh": { "reasoning_effort": "xhigh" }
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+</details>
+
 
 ## 発展した使い方
 
 ### 1. Expert ホットネスプロファイル（`profile`）の生成と利用
 
-`sinference` は MoE の 512 Expert × 48 層のうち、使用頻度の高い Expert を優先して Tier 1（VRAM）へ配置します。  
+`sinference` は MoE の 512 Expert × 48 層のうち、使用頻度の高い Expert を優先して Tier 1（VRAM）へ配置します。
 プロファイルファイル（`STRP` バイナリ形式）を事前に生成して `-profile` に指定すると、サーバー起動直後から VRAM ヒット率が高い状態で高速に Decode できます。
 
 #### 生成方法（`-adapt-profile-save`）
@@ -165,13 +266,16 @@ sinference serve \
 
 ### 2. 絞り込みドラフト語彙（`draft-vocab`）の生成と利用
 
-MTP の Draft Head（`output.weight`）はデフォルトでは全 248,320 語彙（約 500 MiB）を走査します。  
+MTP の Draft Head（`output.weight`）はデフォルトでは全 248,320 語彙（約 500 MiB）を走査します。
 よく使う言語・コード・特殊トークンに絞った語彙 ID リスト（ヘッダなしの `uint32` little-endian 配列）を `-draft-vocab` に指定すると、MTP の Draft Head の VRAM 消費と計算時間を約 1/4（約 118 MiB）に削減できます（本体検証は全語彙で行うため推論品質は劣化しません）。
 
 #### 生成例
 
-以下は、Shard 1 の `tokenizer.ggml.tokens` から高頻度トークン・ASCII（英語／コード）・日本語（ひらがな／カタカナ／JIS 漢字／全角記号）・特殊トークン（約 59,000 語）を抽出して `./models/draft_vocab_ja_en_code.bin` を生成する一例です（Python 3 標準ライブラリのみ）。  
+以下は、Shard 1 の `tokenizer.ggml.tokens` から高頻度トークン・ASCII（英語／コード）・日本語（ひらがな／カタカナ／JIS 漢字／全角記号）・特殊トークン（約 59,000 語）を抽出して `./models/draft_vocab_ja_en_code.bin` を生成する一例です（Python 3 標準ライブラリのみ）。
 `sinference` が要求するのは「ヘッダなしの `uint32` little-endian トークン ID 配列」のみのため、対象言語や語彙数の選定基準は用途に合わせて自由に変更できます。
+
+<details>
+<summary>コードサンプル</summary>
 
 ```bash
 python3 - <<'EOF'
@@ -238,6 +342,8 @@ with open(out_path, "wb") as f:
 print(f"Wrote {len(ids)} token IDs ({len(ids)*4} bytes) -> {out_path}")
 EOF
 ```
+</details>
+
 
 #### `-draft-vocab` への指定例
 
@@ -257,5 +363,5 @@ sinference serve \
 
 ## ライセンス
 
-本リポジトリは [MIT License](LICENSE) の下で公開されています。  
+本リポジトリは [MIT License](LICENSE) の下で公開されています。
 量子化テーブル・コードブック等の第三者由来コンテンツおよび著作権表記については [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
