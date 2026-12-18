@@ -23,65 +23,44 @@ type ParsedOutput struct {
 }
 
 // ParseAssistantOutput extracts <think>...</think> and <tool_call><function=...><parameter=...></tool_call>.
+// It delegates to StreamParser so streaming and non-streaming parsing stay identical, including
+// fallback extraction when a model emits <tool_call>...</tool_call> without a preceding </think>.
 func ParseAssistantOutput(raw string, startedInThink bool) ParsedOutput {
+	p := NewStreamParser(startedInThink)
+	var reasoningBuf, contentBuf strings.Builder
 	var out ParsedOutput
-	rest := raw
-
-	if startedInThink {
-		if idx := strings.Index(rest, "</think>"); idx >= 0 {
-			out.Reasoning = strings.TrimSpace(rest[:idx])
-			rest = strings.TrimLeft(rest[idx+len("</think>"):], "\r\n")
-		} else {
-			out.Reasoning = strings.TrimSpace(rest)
-			return out
-		}
-	} else if sIdx := strings.Index(rest, "<think>"); sIdx >= 0 {
-		before := rest[:sIdx]
-		after := rest[sIdx+len("<think>"):]
-		if eIdx := strings.Index(after, "</think>"); eIdx >= 0 {
-			out.Reasoning = strings.TrimSpace(after[:eIdx])
-			rest = strings.TrimLeft(before+after[eIdx+len("</think>"):], "\r\n")
+	collect := func(evts []StreamEvent) {
+		for _, ev := range evts {
+			switch ev.Kind {
+			case StreamEventReasoning:
+				reasoningBuf.WriteString(ev.Text)
+			case StreamEventContent:
+				contentBuf.WriteString(ev.Text)
+			case StreamEventToolCall:
+				out.ToolCalls = append(out.ToolCalls, ev.ToolCall)
+			}
 		}
 	}
-
-	// Extract all <tool_call>...</tool_call> blocks
-	var contentBuf strings.Builder
-	callNum := 0
-	for {
-		sIdx := strings.Index(rest, "<tool_call>")
-		if sIdx < 0 {
-			contentBuf.WriteString(rest)
-			break
-		}
-		contentBuf.WriteString(rest[:sIdx])
-		after := rest[sIdx+len("<tool_call>"):]
-		eIdx := strings.Index(after, "</tool_call>")
-		if eIdx < 0 {
-			contentBuf.WriteString(rest[sIdx:])
-			break
-		}
-		block := strings.TrimSpace(after[:eIdx])
-		rest = after[eIdx+len("</tool_call>"):]
-		if tc, ok := parseToolCallBlock(block, callNum); ok {
-			callNum++
-			out.ToolCalls = append(out.ToolCalls, tc)
-		}
-	}
-
+	collect(p.Feed(raw))
+	collect(p.Flush())
+	out.Reasoning = strings.TrimSpace(reasoningBuf.String())
 	out.Content = strings.TrimSpace(contentBuf.String())
 	return out
 }
 
 func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
+	block = strings.TrimSpace(block)
 	// Format 1: Qwen3.8 XML: <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
-	fStart := strings.Index(block, "<function=")
-	if fStart >= 0 {
-		after := block[fStart+len("<function="):]
+	if strings.HasPrefix(block, "<function=") {
+		after := block[len("<function="):]
 		gt := strings.IndexByte(after, '>')
 		if gt < 0 {
 			return ToolCall{}, false
 		}
 		name := strings.TrimSpace(after[:gt])
+		if name == "" {
+			return ToolCall{}, false
+		}
 		body := after[gt+1:]
 		if fEnd := strings.Index(body, "</function>"); fEnd >= 0 {
 			body = body[:fEnd]
