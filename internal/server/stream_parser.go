@@ -37,6 +37,7 @@ type StreamParser struct {
 	stripLeadNL        bool // strips leading \r\n right after </think>
 	emittedToolCall    bool
 	toolFromThink      bool // true while speculatively buffering <tool_call> encountered inside <think>
+	toolHeaderOK       bool // true once the buffered <tool_call> payload starts with "<function=" or "{"
 	implicitThinkClose bool // true after a <tool_call> implicitly closed an unclosed <think> block
 }
 
@@ -85,13 +86,6 @@ func inOpenParameter(s string) bool {
 	return strings.LastIndex(s, "</parameter>") < pStart
 }
 
-// looksLikeToolCallStart reports whether the buffered text after <tool_call> already starts
-// a structured Qwen XML or JSON tool call payload.
-func looksLikeToolCallStart(s string) bool {
-	trimmed := strings.TrimSpace(s)
-	return strings.HasPrefix(trimmed, "<function=") || strings.HasPrefix(trimmed, "{")
-}
-
 // findValidThinkCloseInTool returns the byte index of the first </think> in buf that is not
 // inside an open <parameter=...> block, or -1 if none exists.
 func findValidThinkCloseInTool(prefix, buf string) int {
@@ -108,20 +102,6 @@ func findValidThinkCloseInTool(prefix, buf string) int {
 		}
 		searchFrom = idx + len(closeThinkTag)
 	}
-}
-
-// findNestedToolOpenInThink returns the byte index of a nested <tool_call> in buf when the
-// outer <tool_call> encountered during thinking has not yet started a structured tool call.
-func findNestedToolOpenInThink(prefix, buf string) int {
-	const openToolTag = "<tool_call>"
-	idx := strings.Index(buf, openToolTag)
-	if idx < 0 {
-		return -1
-	}
-	if looksLikeToolCallStart(prefix + buf[:idx]) {
-		return -1
-	}
-	return idx
 }
 
 // Feed ingests the next UTF-8 text chunk and returns all complete events ready to stream.
@@ -155,6 +135,7 @@ func (p *StreamParser) Feed(chunk string) []StreamEvent {
 				p.buf = p.buf[cIdx+len(toolTag):]
 				p.toolBuf.Reset()
 				p.toolFromThink = true
+				p.toolHeaderOK = false
 				p.state = spStateToolCall
 				continue
 			}
@@ -216,6 +197,7 @@ func (p *StreamParser) Feed(chunk string) []StreamEvent {
 				p.buf = p.buf[cIdx+len(toolTag):]
 				p.toolBuf.Reset()
 				p.toolFromThink = false
+				p.toolHeaderOK = false
 				p.state = spStateToolCall
 				continue
 			case 3:
@@ -241,22 +223,50 @@ func (p *StreamParser) Feed(chunk string) []StreamEvent {
 			return events
 
 		case spStateToolCall:
+			// Early exit if the text after <tool_call> cannot possibly start a structured
+			// XML (<function=...) or JSON ({...) tool call — e.g. prose/Markdown mentions like
+			// "`<tool_call>` によるツール呼び出し" — so streaming never stalls waiting for </tool_call>.
+			if !p.toolHeaderOK {
+				candidate := p.toolBuf.String() + p.buf
+				trimmed := strings.TrimLeft(candidate, " \t\r\n")
+				if trimmed != "" {
+					const xmlPrefix = "<function="
+					if strings.HasPrefix(trimmed, xmlPrefix) || trimmed[0] == '{' {
+						p.toolHeaderOK = true
+					} else if !strings.HasPrefix(xmlPrefix, trimmed) {
+						if p.toolFromThink {
+							events = append(events, StreamEvent{Kind: StreamEventReasoning, Text: "<tool_call>"})
+							p.toolFromThink = false
+							p.state = spStateThink
+						} else {
+							events = append(events, StreamEvent{Kind: StreamEventContent, Text: "<tool_call>"})
+							p.state = spStateContent
+						}
+						p.toolBuf.Reset()
+						p.buf = candidate
+						continue
+					}
+				}
+			}
+
 			const endTag = "</tool_call>"
 			if !p.toolFromThink {
 				if idx := strings.Index(p.buf, endTag); idx >= 0 {
 					p.toolBuf.WriteString(p.buf[:idx])
+					rawInner := p.toolBuf.String()
 					p.buf = p.buf[idx+len(endTag):]
-					block := strings.TrimSpace(p.toolBuf.String())
+					block := strings.TrimSpace(rawInner)
 					p.toolBuf.Reset()
+					p.toolHeaderOK = false
 					if tc, ok := parseToolCallBlock(block, p.callNum); ok {
 						p.callNum++
 						p.emittedToolCall = true
 						events = append(events, StreamEvent{Kind: StreamEventToolCall, ToolCall: tc})
-					} else if block != "" {
-						events = append(events, StreamEvent{Kind: StreamEventContent, Text: "<tool_call>" + block + "</tool_call>"})
+						p.stripLeadNL = true
+					} else {
+						events = append(events, StreamEvent{Kind: StreamEventContent, Text: "<tool_call>" + rawInner + "</tool_call>"})
 					}
 					p.state = spStateContent
-					p.stripLeadNL = true
 					continue
 				}
 				hold := partialTagSuffixLen(p.buf, endTag)
@@ -270,34 +280,20 @@ func (p *StreamParser) Feed(chunk string) []StreamEvent {
 
 			// Speculative <tool_call> encountered while inside <think> without a preceding </think>.
 			const closeThinkTag = "</think>"
-			const openToolTag = "<tool_call>"
-			prefix := p.toolBuf.String()
 			eIdx := strings.Index(p.buf, endTag)
-			tIdx := findValidThinkCloseInTool(prefix, p.buf)
-			oIdx := findNestedToolOpenInThink(prefix, p.buf)
+			tIdx := -1
+			if strings.Contains(p.buf, closeThinkTag) {
+				tIdx = findValidThinkCloseInTool(p.toolBuf.String(), p.buf)
+			}
 
-			bestIdx := -1
-			bestKind := 0 // 1: </tool_call>, 2: </think>, 3: nested <tool_call>
-			if eIdx >= 0 {
-				bestIdx = eIdx
-				bestKind = 1
-			}
-			if tIdx >= 0 && (bestIdx < 0 || tIdx < bestIdx) {
-				bestIdx = tIdx
-				bestKind = 2
-			}
-			if oIdx >= 0 && (bestIdx < 0 || oIdx < bestIdx) {
-				bestIdx = oIdx
-				bestKind = 3
-			}
-			switch bestKind {
-			case 1:
+			if eIdx >= 0 && (tIdx < 0 || eIdx < tIdx) {
 				p.toolBuf.WriteString(p.buf[:eIdx])
 				rawInner := p.toolBuf.String()
 				block := strings.TrimSpace(rawInner)
 				p.buf = p.buf[eIdx+len(endTag):]
 				p.toolBuf.Reset()
 				p.toolFromThink = false
+				p.toolHeaderOK = false
 				if tc, ok := parseToolCallBlock(block, p.callNum); ok {
 					p.callNum++
 					p.emittedToolCall = true
@@ -310,24 +306,20 @@ func (p *StreamParser) Feed(chunk string) []StreamEvent {
 					p.state = spStateThink
 				}
 				continue
-			case 2:
+			}
+			if tIdx >= 0 {
 				// The earlier <tool_call> was just a mention inside thinking; </think> closes thinking normally.
-				events = append(events, StreamEvent{Kind: StreamEventReasoning, Text: "<tool_call>" + prefix + p.buf[:tIdx]})
+				events = append(events, StreamEvent{Kind: StreamEventReasoning, Text: "<tool_call>" + p.toolBuf.String() + p.buf[:tIdx]})
 				p.toolBuf.Reset()
 				p.toolFromThink = false
+				p.toolHeaderOK = false
 				p.buf = p.buf[tIdx+len(closeThinkTag):]
 				p.state = spStateContent
 				p.stripLeadNL = true
 				continue
-			case 3:
-				// The earlier <tool_call> was a plain mention in thinking; restart speculative capture at the new <tool_call>.
-				events = append(events, StreamEvent{Kind: StreamEventReasoning, Text: "<tool_call>" + prefix + p.buf[:oIdx]})
-				p.toolBuf.Reset()
-				p.buf = p.buf[oIdx+len(openToolTag):]
-				continue
 			}
 
-			hold := partialTagSuffixLen(p.buf, endTag, closeThinkTag, openToolTag)
+			hold := partialTagSuffixLen(p.buf, endTag, closeThinkTag)
 			emitLen := len(p.buf) - hold
 			if emitLen > 0 {
 				p.toolBuf.WriteString(p.buf[:emitLen])
@@ -364,6 +356,7 @@ func (p *StreamParser) Flush() []StreamEvent {
 		p.buf = ""
 		rawInner := p.toolBuf.String()
 		p.toolBuf.Reset()
+		p.toolHeaderOK = false
 		if p.toolFromThink {
 			p.toolFromThink = false
 			// Unclosed <tool_call> seen during thinking: never execute a truncated speculative call;
@@ -388,10 +381,10 @@ func (p *StreamParser) Flush() []StreamEvent {
 				p.callNum++
 				p.emittedToolCall = true
 				events = append(events, StreamEvent{Kind: StreamEventToolCall, ToolCall: tc})
-			} else {
-				events = append(events, StreamEvent{Kind: StreamEventContent, Text: "<tool_call>" + rem})
+				return events
 			}
 		}
+		events = append(events, StreamEvent{Kind: StreamEventContent, Text: "<tool_call>" + rawInner})
 	}
 	return events
 }
