@@ -205,8 +205,14 @@ func TestGPUSamplingShadersR9700(t *testing.T) {
 	validateSPIRV(t, "SampleVerifyStage2_F32", spvS2F32)
 
 	// Verify ABI struct sizes match shader offsets
-	if unsafe.Sizeof(GPUSampleParam{}) != 160 {
-		t.Fatalf("sizeof(GPUSampleParam) = %d, want 160", unsafe.Sizeof(GPUSampleParam{}))
+	if unsafe.Sizeof(GPUSampleParam{}) != 168 {
+		t.Fatalf("sizeof(GPUSampleParam) = %d, want 168", unsafe.Sizeof(GPUSampleParam{}))
+	}
+	if unsafe.Sizeof(DraftDistStep{}) != DraftDistStepBytes {
+		t.Fatalf("sizeof(DraftDistStep) = %d, want %d", unsafe.Sizeof(DraftDistStep{}), DraftDistStepBytes)
+	}
+	if unsafe.Sizeof(MTPSampleGatePushConst{}) != 72 {
+		t.Fatalf("sizeof(MTPSampleGatePushConst) = %d, want 72", unsafe.Sizeof(MTPSampleGatePushConst{}))
 	}
 	if unsafe.Sizeof(GPUSampleOut{}) != 96 {
 		t.Fatalf("sizeof(GPUSampleOut) = %d, want 96", unsafe.Sizeof(GPUSampleOut{}))
@@ -599,4 +605,299 @@ func TestGPUSamplingShadersR9700(t *testing.T) {
 			t.Fatalf("ThinkEnd: emitted=%v want [55 %d %d]", got.EmittedTokens[:3], tokThinkEnd, wantNext)
 		}
 	})
+}
+
+func refVerifyDraftFullDist(logits []float32, draftTok int32, qDist DraftDistStep, temp float64, topK int, topP float64, seed, pos uint64) (bool, int32) {
+	if temp <= 0 {
+		tok := refSample(logits, temp, topK, topP, seed, pos)
+		return tok == draftTok, tok
+	}
+	if qDist.Count == 0 || qDist.DraftProb <= 0 {
+		return refVerifyDraft(logits, draftTok, temp, topK, topP, seed, pos)
+	}
+	cands, probs := refFilteredDist(logits, temp, topK, topP)
+	pDraft := 0.0
+	for i, c := range cands {
+		if c.id == draftTok {
+			pDraft = probs[i]
+			break
+		}
+	}
+	uAcc := refDeterministicRand(seed, pos)
+	if pDraft >= qDist.DraftProb || uAcc*qDist.DraftProb < pDraft {
+		return true, draftTok
+	}
+	qMap := make(map[int32]float64, qDist.Count)
+	for k := uint32(0); k < qDist.Count; k++ {
+		qMap[int32(qDist.IDs[k])] = qDist.Probs[k]
+	}
+	res := make([]float64, len(cands))
+	remSum := 0.0
+	lastOther := cands[0].id
+	for i, c := range cands {
+		r := probs[i] - qMap[c.id]
+		if r > 0 {
+			res[i] = r
+			remSum += r
+			lastOther = c.id
+		}
+	}
+	if remSum <= 0 {
+		return true, draftTok
+	}
+	uRes := refDeterministicRand(seed^0x517CC1B727220A95, pos)
+	target := uRes * remSum
+	var acc float64
+	for i, r := range res {
+		if r <= 0 {
+			continue
+		}
+		acc += r
+		if target < acc {
+			return false, cands[i].id
+		}
+	}
+	return false, lastOther
+}
+
+func TestFullDistStochasticSpeculativeR9700(t *testing.T) {
+	spvMTP := MTPSampleStage2GateShader(true)
+	spvS1 := SampleTopKStage1Shader()
+	spvS2 := SampleVerifyStage2Shader(true)
+	spvPen := SamplePenaltyShader()
+	validateSPIRV(t, "MTPSampleStage2Gate_F64", spvMTP)
+	validateSPIRV(t, "SampleVerifyStage2_FullDist", spvS2)
+
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Fatalf("vk.NewContext: %v", err)
+	}
+	defer ctx.Close()
+
+	sampPcSz := uint32(unsafe.Sizeof(GPUSamplePushConst{}))
+	mtpPcSz := uint32(unsafe.Sizeof(MTPSampleGatePushConst{}))
+	pipePen, err := ctx.CreateComputePipeline(spvPen, sampPcSz, 32)
+	if err != nil {
+		t.Fatalf("pipePen: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pipePen)
+	pipeS1, err := ctx.CreateComputePipeline(spvS1, sampPcSz, 32)
+	if err != nil {
+		t.Fatalf("pipeS1: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pipeS1)
+	pipeS2, err := ctx.CreateComputePipeline(spvS2, sampPcSz, 32)
+	if err != nil {
+		t.Fatalf("pipeS2: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pipeS2)
+	pipeMTP, err := ctx.CreateComputePipeline(spvMTP, mtpPcSz, 32)
+	if err != nil {
+		t.Fatalf("pipeMTP: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pipeMTP)
+
+	pool, err := ctx.CreateCommandPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyCommandPool(pool)
+	cb, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const draftVocab = 512
+	const fullVocab = 1024
+	const topK = 20
+	const temp = 1.0
+	const topP = 0.95
+
+	// Map draftIdx -> fullVocabID (non-trivial offset mapping!)
+	vmapBuf, err := ctx.CreateBuffer(draftVocab*4, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyBuffer(vmapBuf)
+	pVmap, _ := ctx.MapBuffer(vmapBuf)
+	hVmap := unsafe.Slice((*uint32)(pVmap), draftVocab)
+	for i := 0; i < draftVocab; i++ {
+		hVmap[i] = uint32((i*7 + 13) % fullVocab)
+	}
+
+	// Build realistic high-entropy target distribution p and close-but-imperfect draft distribution q!
+	// Top-1 probability is ~0.22 (so Dirac-delta acceptance would be capped at 22%), while
+	// overlap sum_x min(p(x), q(x)) is ~0.85!
+	targetLogits := make([]float32, 2*fullVocab)
+	draftLogits := make([]float32, draftVocab)
+	for i := range targetLogits {
+		targetLogits[i] = -10.0
+	}
+	for i := range draftLogits {
+		draftLogits[i] = -10.0
+	}
+	// Populate 12 competing high-entropy tokens in draft vocab + 1 extra token only in target
+	pVals := []float32{2.0, 1.85, 1.7, 1.5, 1.3, 1.1, 0.9, 0.7, 0.5, 0.3, 0.1, -0.1}
+	qVals := []float32{1.9, 1.95, 1.6, 1.6, 1.2, 1.0, 0.95, 0.6, 0.55, 0.2, 0.15, 0.0}
+	for k := 0; k < len(pVals); k++ {
+		fullID := hVmap[k]
+		targetLogits[fullID] = pVals[k]
+		draftLogits[k] = qVals[k]
+	}
+	// Token outside draft vocab (tests residual support outside q!)
+	targetLogits[999] = 1.4
+	// Bonus row (row 1): deterministic peak at token 42
+	targetLogits[fullVocab+42] = 20.0
+
+	// Compute theoretical exact p, q, and theoretical acceptance sum_x min(p(x), q(x))
+	pCands, pProbs := refFilteredDist(targetLogits[:fullVocab], temp, topK, topP)
+	pMap := make(map[int32]float64, len(pCands))
+	for i, c := range pCands {
+		pMap[c.id] = pProbs[i]
+	}
+	qCands, qProbs := refFilteredDist(draftLogits, temp, topK, topP)
+	qMap := make(map[int32]float64, len(qCands))
+	for i, c := range qCands {
+		qMap[int32(hVmap[c.id])] = qProbs[i]
+	}
+	wantAccRate := 0.0
+	for id, pv := range pMap {
+		qv := qMap[id]
+		if pv < qv {
+			wantAccRate += pv
+		} else {
+			wantAccRate += qv
+		}
+	}
+
+	dLogitsBuf, _ := ctx.CreateBuffer(draftVocab*4, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	defer ctx.DestroyBuffer(dLogitsBuf)
+	pDLog, _ := ctx.MapBuffer(dLogitsBuf)
+	copy(unsafe.Slice((*float32)(pDLog), draftVocab), draftLogits)
+
+	tLogitsBuf, _ := ctx.CreateBuffer(2*fullVocab*4, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	defer ctx.DestroyBuffer(tLogitsBuf)
+	pTLog, _ := ctx.MapBuffer(tLogitsBuf)
+	copy(unsafe.Slice((*float32)(pTLog), 2*fullVocab), targetLogits)
+
+	partBuf, _ := ctx.CreateBuffer(2*GPUSamplePartStride*8, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	defer ctx.DestroyBuffer(partBuf)
+
+	mtpParamBuf, _ := ctx.CreateBuffer(256, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	defer ctx.DestroyBuffer(mtpParamBuf)
+	pMtpParam, _ := ctx.MapBuffer(mtpParamBuf)
+	hMtpParam := (*GPUSampleParam)(pMtpParam)
+
+	tParamBuf, _ := ctx.CreateBuffer(256, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	defer ctx.DestroyBuffer(tParamBuf)
+	pTParam, _ := ctx.MapBuffer(tParamBuf)
+	hTParam := (*GPUSampleParam)(pTParam)
+
+	top1OutBuf, _ := ctx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	defer ctx.DestroyBuffer(top1OutBuf)
+	pTop1, _ := ctx.MapBuffer(top1OutBuf)
+	hTop1 := unsafe.Slice((*uint32)(pTop1), 16)
+
+	distBuf, _ := ctx.CreateBuffer(2*DraftDistStepBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	defer ctx.DestroyBuffer(distBuf)
+	pDist, _ := ctx.MapBuffer(distBuf)
+	hDist := (*[2]DraftDistStep)(pDist)
+
+	penBuf, _ := ctx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	defer ctx.DestroyBuffer(penBuf)
+
+	outBuf, _ := ctx.CreateBuffer(128, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	defer ctx.DestroyBuffer(outBuf)
+	pOut, _ := ctx.MapBuffer(outBuf)
+	hOut := (*GPUSampleOut)(pOut)
+
+	const trials = 1500
+	counts := make(map[int32]int)
+	accepted := 0
+
+	for trial := uint64(0); trial < trials; trial++ {
+		seed := uint64(777)
+		pos := trial + 100
+
+		// 1. Run GPU MTP sampling (SampleTopKStage1 + MTPSampleStage2Gate)
+		*hMtpParam = GPUSampleParam{
+			Temperature: temp, ThinkingTemperature: -1.0, TopP: topP,
+			Seed: seed, StartPos: pos, VocabSize: draftVocab, BatchT: 1, TopK: topK,
+			TokenThinkStart: 248068, TokenThinkEnd: 248069,
+		}
+		pcMtpS1 := GPUSamplePushConst{LogitsAddr: dLogitsBuf.BDA, PartAddr: partBuf.BDA, ParamAddr: mtpParamBuf.BDA}
+		pcMtpS2 := MTPSampleGatePushConst{
+			PartAddr: partBuf.BDA, ParamAddr: mtpParamBuf.BDA, VocabMapAddr: vmapBuf.BDA,
+			OutAddr: top1OutBuf.BDA, DistOutAddr: distBuf.BDA, StepIdx: 0, IsLast: 1,
+		}
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pipeS1, unsafe.Pointer(&pcMtpS1), sampPcSz, 64, 1, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdBindDispatch(cb, pipeMTP, unsafe.Pointer(&pcMtpS2), mtpPcSz, 1, 1, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatalf("trial %d MTP submit: %v", trial, err)
+		}
+
+		draftIdx := hTop1[0]
+		draftTok := int32(hVmap[draftIdx])
+		if hDist[0].DraftTok != uint32(draftTok) {
+			t.Fatalf("trial %d DraftTok mismatch: dist=%d map=%d", trial, hDist[0].DraftTok, draftTok)
+		}
+		if int(hDist[0].Count) != len(qCands) {
+			t.Fatalf("trial %d DraftDist Count=%d want %d", trial, hDist[0].Count, len(qCands))
+		}
+
+		// 2. Run GPU full-dist verification (SampleTopKStage1 + SampleVerifyStage2)
+		*hTParam = GPUSampleParam{
+			Temperature: temp, ThinkingTemperature: -1.0, TopP: topP,
+			Seed: seed, StartPos: pos, VocabSize: fullVocab, BatchT: 2, TopK: topK,
+			Flags: GPUSampleFlagIsSpeculative, TokenThinkStart: 248068, TokenThinkEnd: 248069,
+			DraftDistSteps: 1, DraftDistAddr: distBuf.BDA,
+		}
+		hTParam.Drafts[0] = uint32(draftTok)
+		*hOut = GPUSampleOut{}
+		pcV := GPUSamplePushConst{
+			LogitsAddr: tLogitsBuf.BDA, PartAddr: partBuf.BDA, ParamAddr: tParamBuf.BDA,
+			PenaltyAddr: penBuf.BDA, OutAddr: outBuf.BDA,
+		}
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pipePen, unsafe.Pointer(&pcV), sampPcSz, 64, 2, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdBindDispatch(cb, pipeS1, unsafe.Pointer(&pcV), sampPcSz, 64, 2, 1)
+		ctx.CmdBarrierCompute(cb)
+		ctx.CmdBindDispatch(cb, pipeS2, unsafe.Pointer(&pcV), sampPcSz, 1, 1, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatalf("trial %d Verify submit: %v", trial, err)
+		}
+
+		// Compare bit-for-bit with CPU reference!
+		wantAcc, wantTok := refVerifyDraftFullDist(targetLogits[:fullVocab], draftTok, hDist[0], temp, topK, topP, seed, pos)
+		gotAcc := hOut.CommitCount == 2
+		gotTok := int32(hOut.EmittedTokens[0])
+		if gotAcc != wantAcc || gotTok != wantTok {
+			t.Fatalf("trial %d GPU vs CPU mismatch: GPU=(acc=%v tok=%d) CPU=(acc=%v tok=%d)", trial, gotAcc, gotTok, wantAcc, wantTok)
+		}
+		if gotAcc {
+			accepted++
+		}
+		counts[gotTok]++
+	}
+
+	empAcc := float64(accepted) / float64(trials)
+	tvd := 0.0
+	for id := int32(0); id < fullVocab; id++ {
+		emp := float64(counts[id]) / float64(trials)
+		tvd += math.Abs(emp - pMap[id])
+	}
+	tvd *= 0.5
+	t.Logf("Full-Dist GPU Stochastic Speculation (%d trials): empAcc=%.4f (exact=%.4f, DiracMax=%.4f), TVD=%.5f",
+		trials, empAcc, wantAccRate, pProbs[0], tvd)
+	if math.Abs(empAcc-wantAccRate) > 0.03 {
+		t.Fatalf("acceptance rate %.4f deviates from exact %.4f", empAcc, wantAccRate)
+	}
+	if tvd > 0.035 {
+		t.Fatalf("TVD %.5f > 0.035 (target distribution not preserved!)", tvd)
+	}
 }

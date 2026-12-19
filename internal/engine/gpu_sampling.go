@@ -49,6 +49,8 @@ func (e *Engine) prepareGPUSampleParam(
 	isSpeculative bool,
 	basePenCount int,
 	penIdx map[int32]int,
+	draftDistSteps int,
+	draftDistAddr uint64,
 ) {
 	topK := uint32(1)
 	if sp.Temperature > 0 || sp.ThinkingTemperature > 0 {
@@ -111,6 +113,8 @@ func (e *Engine) prepareGPUSampleParam(
 		PenaltyCount:        uint32(totalPen),
 		TokenThinkStart:     uint32(tokenizer.TokenThinkStart),
 		TokenThinkEnd:       uint32(tokenizer.TokenThinkEnd),
+		DraftDistSteps:      uint32(draftDistSteps),
+		DraftDistAddr:       draftDistAddr,
 	}
 	for i := 0; i < len(drafts) && i < len(p.Drafts); i++ {
 		p.Drafts[i] = uint32(drafts[i])
