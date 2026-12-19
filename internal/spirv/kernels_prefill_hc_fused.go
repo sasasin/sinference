@@ -18,6 +18,7 @@ type FusedHCUpMixQuant256PushConst struct {
 //   - Grid = (ceil(T/48), 1, 1) -> 384 WGs at 18K = EXACT 6.00 WGs/CU (0% tail waste!)
 //   - Drops vC from 96 -> 48 VGPRs -> VGPR <= 112 -> W/SM >= 12 -> 2 WGs/CU = 24 waves/CU (1.5x occupancy!)
 //   - LDS = 27.6 KB (<= 32 KB -> 2 WGs/CU!), only 3.5 uvec4/thread for smemB!
+//
 // Grid = (ceil(T/48), 1, 1), local_size_x = 384. Uses PrefillGemmF16XPushConst (Flags&8 enables Y2Addr hc_inject write).
 func FusedHCDownInjectSingleReadShader() []uint32 {
 	const localX = 384
@@ -99,7 +100,7 @@ func FusedHCDownInjectSingleReadShader() []uint32 {
 	hasInj := kb.INe(kb.BitAnd(flags, kb.C8), kb.C0)
 	isInjWave := kb.LogAnd(kb.IEq(subN, kb.C3), hasInj)
 
-	kDiv8 := kb.Shr(K, kb.C3)         // K / 8 vec4_u32
+	kDiv8 := kb.Shr(K, kb.C3)          // K / 8 vec4_u32
 	ldRow := kb.Shr(lid, kb.C2)        // 0..95
 	ldColV4 := kb.BitAnd(lid, kb.C3)   // 0..3
 	ldColU32 := kb.Shl(ldColV4, kb.C2) // 0, 4, 8, 12
@@ -257,12 +258,211 @@ func FusedHCDownInjectSingleReadShader() []uint32 {
 	return kb.EndMain()
 }
 
+// FusedHCDownInjectSmallTShader is the high-occupancy small-T specialization of FusedHCDownInjectSingleReadShader
+// for T <= 1024 (where Grid=(ceil(T/48), 1, 1) only launches 3..22 WGs on 64-CU R9700!).
+// Uses 16M x 16N output tiles with 4-way K-split across 4 Wave32s (128 threads/WG, 0 workgroup barriers in K-loop!):
+//   - Grid = (ceil(M/16), 21, 1) when Flags&8 != 0 (N=324), else (ceil(M/16), 20, 1) (N=320)
+//   - At T=100: 147 WGs x 4 waves = 588 waves across 64 CUs (vs 3 WGs!), with XN+W (~8.6 MB) 100% resident in 64 MB L3!
+//   - Uses exact same PrefillGemmF16XPushConst ABI.
+func FusedHCDownInjectSmallTShader() []uint32 {
+	const localX = 128
+	pcTypes := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60}
+	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	kb.M.Capability(CapCooperativeMatrixKHR)
+	kb.M.Capability(CapFloat16)
+	kb.M.Extension("SPV_KHR_cooperative_matrix")
+
+	tF16 := kb.M.TypeFloat(16)
+	c15 := kb.M.ConstantU32(kb.TU32, 15)
+	c16 := kb.C16
+	c18 := kb.M.ConstantU32(kb.TU32, 18)
+	c128 := kb.M.ConstantU32(kb.TU32, 128)
+	c160 := kb.M.ConstantU32(kb.TU32, 160)
+	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	c288 := kb.M.ConstantU32(kb.TU32, 288) // 16 * 18
+	c320 := kb.M.ConstantU32(kb.TU32, 320)
+	c512 := kb.M.ConstantU32(kb.TU32, 512)
+	c768 := kb.M.ConstantU32(kb.TU32, 768)
+	cUseA := kb.M.ConstantU32(kb.TU32, CoopUseMatrixA)
+	cUseB := kb.M.ConstantU32(kb.TU32, CoopUseMatrixB)
+	cUseC := kb.M.ConstantU32(kb.TU32, CoopUseAccumulator)
+	cRowMajor := kb.M.ConstantU32(kb.TU32, CoopLayoutRowMajor)
+	cColMajor := kb.M.ConstantU32(kb.TU32, CoopLayoutColMajor)
+
+	tMatA := kb.M.TypeCoopMatrix(tF16, kb.CScopeSub, c16, c16, cUseA)
+	tMatB := kb.M.TypeCoopMatrix(tF16, kb.CScopeSub, c16, c16, cUseB)
+	tMatC := kb.M.TypeCoopMatrix(kb.TF32, kb.CScopeSub, c16, c16, cUseC)
+	cNullC := kb.M.ConstantNull(tMatC)
+	cV4Zero := kb.M.ConstantNull(kb.TVec4U32)
+
+	// Per-wave private LDS slices: 4 * 16 * 18 u32 = 4608 B each + 4 * 256 f32 = 4096 B reduction = 13,312 B total
+	smemA, ptrSA := kb.DeclareWorkgroupU32(4 * 16 * 18)
+	smemB, ptrSB := kb.DeclareWorkgroupU32(4 * 16 * 18)
+	smemRed, ptrSRed := kb.DeclareWorkgroupF32(4 * 256)
+
+	kb.BeginMain(localX)
+
+	tPtrFnMatC := kb.M.TypePointer(StorageFunction, tMatC)
+	vC := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnMatC, vC, StorageFunction)
+	kb.M.Op(OpStore, vC, cNullC)
+
+	xV4Buf := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(0, kb.TU64))
+	wV4Buf := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(1, kb.TU64))
+	yU32Buf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
+	y2F32Buf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	M := kb.LoadPC(4, kb.TU32)
+	N := kb.LoadPC(5, kb.TU32)
+	K := kb.LoadPC(6, kb.TU32)
+	flags := kb.LoadPC(8, kb.TU32)
+
+	wgM := kb.WGIdX()
+	wgN := kb.WGIdY()
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	subID := kb.Shr(lid, kb.C5) // 0..3
+
+	tileMBase := kb.Shl(wgM, kb.C4) // wgM * 16
+	tileNBase := kb.Shl(wgN, kb.C4) // wgN * 16
+	hasInj := kb.INe(kb.BitAnd(flags, kb.C8), kb.C0)
+
+	kDiv8 := kb.Shr(K, kb.C3) // K / 8 vec4_u32
+	ldRow0 := kb.Shr(lane, kb.C2)
+	ldRow1 := kb.IAdd(ldRow0, kb.C8)
+	ldColV4 := kb.BitAnd(lane, kb.C3)
+	ldColU32 := kb.Shl(ldColV4, kb.C2)
+
+	mGlob0 := kb.IAdd(tileMBase, ldRow0)
+	mGlob1 := kb.IAdd(tileMBase, ldRow1)
+	mOk0 := kb.ULt(mGlob0, M)
+	mOk1 := kb.ULt(mGlob1, M)
+	nGlob0 := kb.IAdd(tileNBase, ldRow0)
+	nGlob1 := kb.IAdd(tileNBase, ldRow1)
+	nOk0 := kb.ULt(nGlob0, N)
+	nOk1 := kb.ULt(nGlob1, N)
+
+	aBase0 := kb.IAdd(kb.IMul(kb.Select(kb.TU32, mOk0, mGlob0, kb.C0), kDiv8), ldColV4)
+	aBase1 := kb.IAdd(kb.IMul(kb.Select(kb.TU32, mOk1, mGlob1, kb.C0), kDiv8), ldColV4)
+	bBase0 := kb.IAdd(kb.IMul(kb.Select(kb.TU32, nOk0, nGlob0, kb.C0), kDiv8), ldColV4)
+	bBase1 := kb.IAdd(kb.IMul(kb.Select(kb.TU32, nOk1, nGlob1, kb.C0), kDiv8), ldColV4)
+
+	waveLDSBase := kb.IMul(subID, c288)
+	smA0 := kb.IAdd(waveLDSBase, kb.IAdd(kb.IMul(ldRow0, c18), ldColU32))
+	smA1 := kb.IAdd(waveLDSBase, kb.IAdd(kb.IMul(ldRow1, c18), ldColU32))
+	smB0 := smA0
+	smB1 := smA1
+
+	var ptrA [2]uint32
+	var ptrB [2]uint32
+	for ks := uint32(0); ks < 2; ks++ {
+		off := kb.IAdd(waveLDSBase, kb.M.ConstantU32(kb.TU32, ks*8))
+		ptrA[ks] = kb.M.NewID()
+		kb.M.Op(OpAccessChain, ptrSA, ptrA[ks], smemA, off)
+		ptrB[ks] = kb.M.NewID()
+		kb.M.Op(OpAccessChain, ptrSB, ptrB[ks], smemB, off)
+	}
+
+	storeV4U32 := func(smem, ptrS, smBase, uv4, ok uint32) {
+		vSel := kb.Select(kb.TVec4U32, ok, uv4, cV4Zero)
+		for wi := uint32(0); wi < 4; wi++ {
+			kb.StoreSharedU32(smem, ptrS, kb.IAdd(smBase, kb.M.ConstantU32(kb.TU32, wi)), kb.Extract(kb.TU32, vSel, wi))
+		}
+	}
+
+	kStart := kb.Shl(subID, kb.C5) // subID * 32
+
+	// 4-way interleaved K-split loop: zero workgroup barriers!
+	kb.ForU32(kStart, K, c128, func(k uint32) {
+		kV8 := kb.Shr(k, kb.C3)
+		a0 := kb.LoadVec4U32(xV4Buf, kb.IAdd(aBase0, kV8))
+		a1 := kb.LoadVec4U32(xV4Buf, kb.IAdd(aBase1, kV8))
+		b0 := kb.LoadVec4U32(wV4Buf, kb.IAdd(bBase0, kV8))
+		b1 := kb.LoadVec4U32(wV4Buf, kb.IAdd(bBase1, kV8))
+		storeV4U32(smemA, ptrSA, smA0, a0, mOk0)
+		storeV4U32(smemA, ptrSA, smA1, a1, mOk1)
+		storeV4U32(smemB, ptrSB, smB0, b0, nOk0)
+		storeV4U32(smemB, ptrSB, smB1, b1, nOk1)
+		kb.M.Op(OpControlBarrier, kb.CScopeSub, kb.CScopeSub, kb.CSemWG)
+		for ks := uint32(0); ks < 2; ks++ {
+			ma := kb.M.NewID()
+			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatA, ma, ptrA[ks], cRowMajor, c18)
+			mb := kb.M.NewID()
+			kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, mb, ptrB[ks], cColMajor, c18)
+			mc := kb.M.NewID()
+			kb.M.Op(OpLoad, tMatC, mc, vC)
+			mn := kb.M.NewID()
+			kb.M.Op(OpCooperativeMatrixMulAddKHR, tMatC, mn, ma, mb, mc)
+			kb.M.Op(OpStore, vC, mn)
+		}
+		kb.M.Op(OpControlBarrier, kb.CScopeSub, kb.CScopeSub, kb.CSemWG)
+	})
+
+	// Cross-wave reduction in smemRed[subID*256 + row*16 + col]
+	rnLane := kb.BitAnd(lane, c15)
+	rmBase := kb.Shl(kb.Shr(lane, kb.C4), kb.C3)
+	isEvenCol := kb.IEq(kb.BitAnd(lane, kb.C1), kb.C0)
+	redBase := kb.Shl(subID, kb.C8) // subID * 256
+
+	mat := kb.M.NewID()
+	kb.M.Op(OpLoad, tMatC, mat, vC)
+	for eIdx := uint32(0); eIdx < 8; eIdx++ {
+		rInTile := kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, eIdx))
+		idx := kb.IAdd(redBase, kb.IAdd(kb.Shl(rInTile, kb.C4), rnLane))
+		kb.StoreSharedF32(smemRed, ptrSRed, idx, kb.Extract(kb.TF32, mat, eIdx))
+	}
+	kb.WorkgroupBarrier()
+
+	kb.If(kb.IEq(subID, kb.C0), func() {
+		isDownTile := kb.ULt(tileNBase, c320)
+		mBaseHM := kb.IAdd(tileMBase, rmBase)
+		kb.IfElse(isDownTile, func() {
+			colGlob := kb.IAdd(tileNBase, rnLane)
+			colPair := kb.Shr(colGlob, kb.C1)
+			for eIdx := uint32(0); eIdx < 8; eIdx++ {
+				rInTile := kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, eIdx))
+				cell := kb.IAdd(kb.Shl(rInTile, kb.C4), rnLane)
+				s01 := kb.FAdd(kb.LoadSharedF32(smemRed, ptrSRed, cell), kb.LoadSharedF32(smemRed, ptrSRed, kb.IAdd(cell, c256)))
+				s23 := kb.FAdd(kb.LoadSharedF32(smemRed, ptrSRed, kb.IAdd(cell, c512)), kb.LoadSharedF32(smemRed, ptrSRed, kb.IAdd(cell, c768)))
+				sum := kb.FAdd(s01, s23)
+				v := kb.SiLU(kb.FMul(sum, kb.CFQuarter))
+				v1 := kb.U32BitsToF32(kb.SubgroupShuffleXorU32(kb.F32ToU32Bits(v), kb.C1))
+				pk := kb.PackHalf2x16(v, v1)
+				mGlob := kb.IAdd(mBaseHM, kb.M.ConstantU32(kb.TU32, eIdx))
+				kb.If(kb.LogAnd(isEvenCol, kb.ULt(mGlob, M)), func() {
+					kb.StoreU32(yU32Buf, kb.IAdd(kb.IMul(mGlob, c160), colPair), pk)
+				})
+			}
+		}, func() {
+			kb.If(kb.LogAnd(hasInj, kb.ULt(rnLane, kb.C4)), func() {
+				for eIdx := uint32(0); eIdx < 8; eIdx++ {
+					rInTile := kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, eIdx))
+					cell := kb.IAdd(kb.Shl(rInTile, kb.C4), rnLane)
+					s01 := kb.FAdd(kb.LoadSharedF32(smemRed, ptrSRed, cell), kb.LoadSharedF32(smemRed, ptrSRed, kb.IAdd(cell, c256)))
+					s23 := kb.FAdd(kb.LoadSharedF32(smemRed, ptrSRed, kb.IAdd(cell, c512)), kb.LoadSharedF32(smemRed, ptrSRed, kb.IAdd(cell, c768)))
+					sum := kb.FAdd(s01, s23)
+					mGlob := kb.IAdd(mBaseHM, kb.M.ConstantU32(kb.TU32, eIdx))
+					kb.If(kb.ULt(mGlob, M), func() {
+						kb.StoreF32(y2F32Buf, kb.IAdd(kb.Shl(mGlob, kb.C2), rnLane), sum)
+					})
+				}
+			})
+		})
+	})
+
+	return kb.EndMain()
+}
+
 // FusedHCUpMixQuant256Shader fuses hc_up (W_up[10240, 320] @ Lo[T, 320]) + HCMixUp (sum_{c=0..3} XN_c * Sigmoid(Up_c) * 0.25)
 // + per-256-block S8 quantization into ONE single kernel!
 // Phase 10.6e upgrade (localX = 256, M_tile = 32, d_tile = 256):
 //   - stride = 18 u32 (8B aligned, bank-conflict free, 21.2 KB LDS -> 3 WGs/CU possible!)
 //   - Software-pipelined K-loop (overlaps Lo + W_up prefetch with 8 WMMAs!)
 //   - 100% 512-byte coalesced 128-bit LoadVec4U32 for XN staged in ONE pass via free smemB (ZERO scalar 16-bit loads!)
+//
 // Grid = (D/256 = 10, ceil(T/32), 1), local_size_x = 256.
 func FusedHCUpMixQuant256Shader() []uint32 {
 	return fusedHCUpMixQuant256(false, true)
