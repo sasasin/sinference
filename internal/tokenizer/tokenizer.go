@@ -11,14 +11,16 @@ import (
 )
 
 const (
-	TokenBOS        int32 = 248044 // <|endoftext|>
-	TokenPAD        int32 = 248044 // <|endoftext|>
-	TokenIMStart    int32 = 248045 // <|im_start|>
-	TokenIMEnd      int32 = 248046 // <|im_end|>
-	TokenEOS        int32 = 248046 // <|im_end|>
-	TokenImagePad   int32 = 248056 // <|image_pad|>
-	TokenThinkStart int32 = 248068 // <think>
-	TokenThinkEnd   int32 = 248069 // </think>
+	TokenBOS           int32 = 248044 // <|endoftext|>
+	TokenPAD           int32 = 248044 // <|endoftext|>
+	TokenIMStart       int32 = 248045 // <|im_start|>
+	TokenIMEnd         int32 = 248046 // <|im_end|>
+	TokenEOS           int32 = 248046 // <|im_end|>
+	TokenImagePad      int32 = 248056 // <|image_pad|>
+	TokenToolCallStart int32 = 248058 // <tool_call>
+	TokenToolCallEnd   int32 = 248059 // </tool_call>
+	TokenThinkStart    int32 = 248068 // <think>
+	TokenThinkEnd      int32 = 248069 // </think>
 )
 
 type specialEntry struct {

@@ -1,6 +1,10 @@
 package server
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/sasasin/sinference/internal/tokenizer"
+)
 
 // StreamEventKind classifies incremental assistant stream deltas across OpenAI / Responses / Anthropic SSE.
 type StreamEventKind int
@@ -157,40 +161,16 @@ func (p *StreamParser) Feed(chunk string) []StreamEvent {
 				p.buf = trimmed
 				p.stripLeadNL = false
 			}
-			const thinkTag = "<think>"
+			// Qwen3.8 thinking occurs at most once at turn start; never re-enter spStateThink
+			// when prose/code in content literally mentions "<think>".
 			const closeThinkTag = "</think>"
 			const toolTag = "<tool_call>"
-			tIdx := strings.Index(p.buf, thinkTag)
 			cIdx := strings.Index(p.buf, toolTag)
 			ctIdx := -1
 			if p.implicitThinkClose {
 				ctIdx = strings.Index(p.buf, closeThinkTag)
 			}
-			// Find earliest opening/closing tag relevant to spStateContent
-			bestIdx := -1
-			bestKind := 0 // 1: <think>, 2: <tool_call>, 3: stray </think> after implicit close
-			if tIdx >= 0 {
-				bestIdx = tIdx
-				bestKind = 1
-			}
-			if cIdx >= 0 && (bestIdx < 0 || cIdx < bestIdx) {
-				bestIdx = cIdx
-				bestKind = 2
-			}
-			if ctIdx >= 0 && (bestIdx < 0 || ctIdx < bestIdx) {
-				bestIdx = ctIdx
-				bestKind = 3
-			}
-			switch bestKind {
-			case 1:
-				if tIdx > 0 {
-					events = append(events, StreamEvent{Kind: StreamEventContent, Text: p.buf[:tIdx]})
-				}
-				p.buf = p.buf[tIdx+len(thinkTag):]
-				p.implicitThinkClose = false
-				p.state = spStateThink
-				continue
-			case 2:
+			if cIdx >= 0 && (ctIdx < 0 || cIdx < ctIdx) {
 				if cIdx > 0 {
 					events = append(events, StreamEvent{Kind: StreamEventContent, Text: p.buf[:cIdx]})
 				}
@@ -200,7 +180,8 @@ func (p *StreamParser) Feed(chunk string) []StreamEvent {
 				p.toolHeaderOK = false
 				p.state = spStateToolCall
 				continue
-			case 3:
+			}
+			if ctIdx >= 0 {
 				if ctIdx > 0 {
 					events = append(events, StreamEvent{Kind: StreamEventContent, Text: p.buf[:ctIdx]})
 				}
@@ -211,9 +192,9 @@ func (p *StreamParser) Feed(chunk string) []StreamEvent {
 			}
 			var hold int
 			if p.implicitThinkClose {
-				hold = partialTagSuffixLen(p.buf, thinkTag, toolTag, closeThinkTag)
+				hold = partialTagSuffixLen(p.buf, toolTag, closeThinkTag)
 			} else {
-				hold = partialTagSuffixLen(p.buf, thinkTag, toolTag)
+				hold = partialTagSuffixLen(p.buf, toolTag)
 			}
 			emitLen := len(p.buf) - hold
 			if emitLen > 0 {
@@ -329,6 +310,153 @@ func (p *StreamParser) Feed(chunk string) []StreamEvent {
 		}
 	}
 	return events
+}
+
+// feedPlainTokenText processes text from a non-control BPE token (or trailing UTF-8 prefix before a control token)
+// without interpreting plain text substrings like "</think>" or "<tool_call>" as control tags.
+func (p *StreamParser) feedPlainTokenText(text string) []StreamEvent {
+	if text == "" {
+		return nil
+	}
+	var events []StreamEvent
+	switch p.state {
+	case spStateThink:
+		events = append(events, StreamEvent{Kind: StreamEventReasoning, Text: text})
+	case spStateContent:
+		if p.stripLeadNL {
+			trimmed := strings.TrimLeft(text, "\r\n")
+			if trimmed == "" {
+				return nil
+			}
+			text = trimmed
+			p.stripLeadNL = false
+		}
+		events = append(events, StreamEvent{Kind: StreamEventContent, Text: text})
+	case spStateToolCall:
+		p.toolBuf.WriteString(text)
+		if !p.toolHeaderOK {
+			raw := p.toolBuf.String()
+			trimmed := strings.TrimLeft(raw, " \t\r\n")
+			if trimmed != "" {
+				const xmlPrefix = "<function="
+				if strings.HasPrefix(trimmed, xmlPrefix) || trimmed[0] == '{' {
+					p.toolHeaderOK = true
+				} else if !strings.HasPrefix(xmlPrefix, trimmed) {
+					p.toolBuf.Reset()
+					if p.toolFromThink {
+						p.toolFromThink = false
+						p.state = spStateThink
+						events = append(events, StreamEvent{Kind: StreamEventReasoning, Text: "<tool_call>" + raw})
+					} else {
+						p.state = spStateContent
+						events = append(events, StreamEvent{Kind: StreamEventContent, Text: "<tool_call>" + raw})
+					}
+				}
+			}
+		}
+	}
+	return events
+}
+
+// FeedToken ingests a single decoded token (ID + UTF-8 text) from the engine when StopStrings is empty.
+// Control transitions (</think>, <tool_call>, </tool_call>) are driven strictly by Qwen special token IDs,
+// so ordinary BPE text mentioning "</think>", "<think>", or "<tool_call>" inside prose/code never misfires.
+func (p *StreamParser) FeedToken(tok int32, text string) []StreamEvent {
+	var events []StreamEvent
+	switch tok {
+	case tokenizer.TokenThinkEnd:
+		if prefix := strings.TrimSuffix(text, "</think>"); prefix != "" && prefix != text {
+			events = append(events, p.feedPlainTokenText(prefix)...)
+		}
+		switch p.state {
+		case spStateThink:
+			p.state = spStateContent
+			p.stripLeadNL = true
+		case spStateToolCall:
+			if p.toolFromThink && !inOpenParameter(p.toolBuf.String()) {
+				events = append(events, StreamEvent{Kind: StreamEventReasoning, Text: "<tool_call>" + p.toolBuf.String()})
+				p.toolBuf.Reset()
+				p.toolFromThink = false
+				p.toolHeaderOK = false
+				p.state = spStateContent
+				p.stripLeadNL = true
+			} else {
+				events = append(events, p.feedPlainTokenText("</think>")...)
+			}
+		case spStateContent:
+			if p.implicitThinkClose {
+				p.implicitThinkClose = false
+				p.stripLeadNL = true
+			} else {
+				events = append(events, p.feedPlainTokenText("</think>")...)
+			}
+		}
+		return events
+
+	case tokenizer.TokenToolCallStart:
+		if prefix := strings.TrimSuffix(text, "<tool_call>"); prefix != "" && prefix != text {
+			events = append(events, p.feedPlainTokenText(prefix)...)
+		}
+		switch p.state {
+		case spStateThink:
+			p.toolBuf.Reset()
+			p.toolFromThink = true
+			p.toolHeaderOK = false
+			p.state = spStateToolCall
+		case spStateContent:
+			p.stripLeadNL = false
+			p.toolBuf.Reset()
+			p.toolFromThink = false
+			p.toolHeaderOK = false
+			p.state = spStateToolCall
+		case spStateToolCall:
+			if !p.toolHeaderOK {
+				raw := p.toolBuf.String()
+				p.toolBuf.Reset()
+				if p.toolFromThink {
+					events = append(events, StreamEvent{Kind: StreamEventReasoning, Text: "<tool_call>" + raw})
+				} else {
+					events = append(events, StreamEvent{Kind: StreamEventContent, Text: "<tool_call>" + raw})
+				}
+			} else {
+				events = append(events, p.feedPlainTokenText("<tool_call>")...)
+			}
+		}
+		return events
+
+	case tokenizer.TokenToolCallEnd:
+		if prefix := strings.TrimSuffix(text, "</tool_call>"); prefix != "" && prefix != text {
+			events = append(events, p.feedPlainTokenText(prefix)...)
+		}
+		if p.state != spStateToolCall {
+			events = append(events, p.feedPlainTokenText("</tool_call>")...)
+			return events
+		}
+		rawInner := p.toolBuf.String()
+		p.toolBuf.Reset()
+		wasFromThink := p.toolFromThink
+		p.toolFromThink = false
+		p.toolHeaderOK = false
+		if tc, ok := parseToolCallBlock(strings.TrimSpace(rawInner), p.callNum); ok {
+			p.callNum++
+			p.emittedToolCall = true
+			events = append(events, StreamEvent{Kind: StreamEventToolCall, ToolCall: tc})
+			p.state = spStateContent
+			p.stripLeadNL = true
+			if wasFromThink {
+				p.implicitThinkClose = true
+			}
+		} else if wasFromThink {
+			events = append(events, StreamEvent{Kind: StreamEventReasoning, Text: "<tool_call>" + rawInner + "</tool_call>"})
+			p.state = spStateThink
+		} else {
+			events = append(events, StreamEvent{Kind: StreamEventContent, Text: "<tool_call>" + rawInner + "</tool_call>"})
+			p.state = spStateContent
+		}
+		return events
+	}
+
+	return p.feedPlainTokenText(text)
 }
 
 // Flush drains any remaining held-back bytes at end of generation.
