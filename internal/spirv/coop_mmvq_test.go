@@ -1057,3 +1057,307 @@ func TestColdDenseT5R9700(t *testing.T) {
 		ctx.DestroyBuffer(wBuf)
 	}
 }
+
+func TestColdDenseT2T3R9700(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Fatalf("vk.NewContext: %v", err)
+	}
+	defer ctx.Close()
+	pool, err := ctx.CreateCommandPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyCommandPool(pool)
+	cb, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	uploadDev := func(data []byte) *vk.Buffer {
+		st, err := ctx.CreateBuffer(uint64(len(data)), vk.BufUsageTransferSrc, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctx.DestroyBuffer(st)
+		p, _ := ctx.MapBuffer(st)
+		copy(unsafe.Slice((*byte)(p), len(data)), data)
+		dev, err := ctx.CreateBuffer(uint64(len(data)), vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdCopyBuffer(cb, st, 0, dev, 0, uint64(len(data)))
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+		return dev
+	}
+	allocDev := func(n int) *vk.Buffer {
+		b, err := ctx.CreateBuffer(uint64(n*4), vk.BufUsageStorage|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	readBackF32 := func(dev *vk.Buffer, n int) []float32 {
+		st, err := ctx.CreateBuffer(uint64(n*4), vk.BufUsageTransferDst, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctx.DestroyBuffer(st)
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdCopyBuffer(cb, dev, 0, st, 0, uint64(n*4))
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+		p, _ := ctx.MapBuffer(st)
+		out := make([]float32, n)
+		copy(out, unsafe.Slice((*float32)(p), n))
+		return out
+	}
+
+	pQ8V2 := [2]*vk.ComputePipeline{}
+	pQ6Batch := [2]*vk.ComputePipeline{}
+	for idx, bt := range []int{2, 3} {
+		pQ8V2[idx], err = ctx.CreateComputePipeline(MatVecQ8_0_SoA_BatchV2Shader(bt), uint32(unsafe.Sizeof(MatVecPushConst{})), 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctx.DestroyComputePipeline(pQ8V2[idx])
+		pQ6Batch[idx], err = ctx.CreateComputePipeline(MatVecQ6_K_BatchShader(bt), uint32(unsafe.Sizeof(MatVecPushConst{})), 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctx.DestroyComputePipeline(pQ6Batch[idx])
+	}
+	pQ8CoopV4, err := ctx.CreateComputePipeline(MatVecQ8_0_SoA_CoopFP16V4Shader(), uint32(unsafe.Sizeof(MatVecCoopPushConst{})), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyComputePipeline(pQ8CoopV4)
+	pQ6CoopV2, err := ctx.CreateComputePipeline(MatVecQ6_K_CoopFP16V2Shader(), uint32(unsafe.Sizeof(MatVecCoopPushConst{})), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyComputePipeline(pQ6CoopV2)
+	pQ6Coop32, err := ctx.CreateComputePipeline(MatVecQ6_K_CoopFP16V2_32RShader(), uint32(unsafe.Sizeof(MatVecCoopPushConst{})), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyComputePipeline(pQ6Coop32)
+
+	qp, err := ctx.CreateTimestampPool(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyQueryPool(qp)
+
+	xH := make([]float32, 4*6144)
+	for i := range xH {
+		xH[i] = float32(math.Sin(float64(i)*0.017)) * 0.5
+	}
+	xBuf := uploadDev(unsafe.Slice((*byte)(unsafe.Pointer(&xH[0])), len(xH)*4))
+	defer ctx.DestroyBuffer(xBuf)
+	yRefBuf := allocDev(4 * 248320)
+	defer ctx.DestroyBuffer(yRefBuf)
+	yOutBuf := allocDev(4 * 248320)
+	defer ctx.DestroyBuffer(yOutBuf)
+
+	q8Shapes := []struct {
+		name       string
+		rows, cols int
+	}{
+		{"attnQKV (8192x2560)", 8192, 2560},
+		{"ssmOut  (2560x4096)", 2560, 4096},
+	}
+	for _, sh := range q8Shapes {
+		rowB := (sh.cols / 32) * 34
+		matB := sh.rows * rowB
+		nRing := (180*1024*1024 + matB - 1) / matB
+		if nRing < 8 {
+			nRing = 8
+		}
+		raw := make([]byte, nRing*matB)
+		nb := sh.cols / 32
+		scB := nb * 2
+		for r := 0; r < sh.rows; r++ {
+			off := r * rowB
+			for b := 0; b < nb; b++ {
+				raw[off+b*2] = 0x00
+				raw[off+b*2+1] = 0x38
+			}
+			for j := scB; j < rowB; j++ {
+				raw[off+j] = byte((r*31 + j*17) & 0x7F)
+			}
+		}
+		for k := 1; k < nRing; k++ {
+			copy(raw[k*matB:(k+1)*matB], raw[:matB])
+		}
+		wBuf := uploadDev(raw)
+
+		for idx, bt := range []int{2, 3} {
+			// Correctness check
+			pcRef := MatVecPushConst{WAddr: wBuf.BDA, XAddr: xBuf.BDA, YAddr: yRefBuf.BDA, Rows: uint32(sh.rows), Cols: uint32(sh.cols), Scale: 1.0}
+			_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+			ctx.CmdBindDispatch(cb, pQ8V2[idx], unsafe.Pointer(&pcRef), uint32(unsafe.Sizeof(pcRef)), uint32((sh.rows+7)/8), 1, 1)
+			_ = ctx.EndCmd(cb)
+			_ = ctx.SubmitAndWait(0, cb)
+			ref := readBackF32(yRefBuf, bt*sh.rows)
+
+			pcV4 := MatVecCoopPushConst{WAddr: wBuf.BDA, XAddr: xBuf.BDA, YAddr: yOutBuf.BDA, Rows: uint32(sh.rows), Cols: uint32(sh.cols), Scale: 1.0, BatchT: uint32(bt)}
+			_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+			ctx.CmdBindDispatch(cb, pQ8CoopV4, unsafe.Pointer(&pcV4), uint32(unsafe.Sizeof(pcV4)), uint32((sh.rows+15)/16), 1, 1)
+			_ = ctx.EndCmd(cb)
+			_ = ctx.SubmitAndWait(0, cb)
+			got := readBackF32(yOutBuf, bt*sh.rows)
+			maxDiff := 0.0
+			for i := range ref {
+				if d := math.Abs(float64(got[i] - ref[i])); d > maxDiff {
+					maxDiff = d
+				}
+			}
+			if maxDiff > 1.0 {
+				t.Fatalf("%s T=%d Q8_CoopV4 maxDiff=%e", sh.name, bt, maxDiff)
+			}
+
+			benchCold := func(label string, fn func(cb *vk.CommandBuffer, wBDA uint64)) float64 {
+				// Warmup GPU clocks & caches
+				for w := 0; w < 4; w++ {
+					_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+					for k := 0; k < nRing; k++ {
+						fn(cb, wBuf.BDA+uint64(k*matB))
+					}
+					_ = ctx.EndCmd(cb)
+					_ = ctx.SubmitAndWait(0, cb)
+				}
+				const reps = 5
+				_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+				ctx.CmdResetQueries(cb, qp, 0, 2)
+				ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+				for r := 0; r < reps; r++ {
+					for k := 0; k < nRing; k++ {
+						fn(cb, wBuf.BDA+uint64(k*matB))
+					}
+				}
+				ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+				_ = ctx.EndCmd(cb)
+				_ = ctx.SubmitAndWait(0, cb)
+				ts, _ := ctx.GetTimestamps(qp, 0, 2)
+				us := float64(ts[1]-ts[0]) * float64(ctx.Info.TimestampPeriodNS) / 1000.0 / float64(reps*nRing)
+				gbps := (float64(matB) / 1e9) / (us / 1e6)
+				t.Logf("  [COLD T=%d] %-20s | %-18s: %6.1f us (%5.1f GB/s) maxDiff=%.2e", bt, sh.name, label, us, gbps, maxDiff)
+				return us
+			}
+			benchCold("Q8_BatchV2", func(cb *vk.CommandBuffer, wBDA uint64) {
+				pc := MatVecPushConst{WAddr: wBDA, XAddr: xBuf.BDA, YAddr: yOutBuf.BDA, Rows: uint32(sh.rows), Cols: uint32(sh.cols), Scale: 1.0}
+				ctx.CmdBindDispatch(cb, pQ8V2[idx], unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), uint32((sh.rows+7)/8), 1, 1)
+			})
+			benchCold("Q8_CoopFP16V4", func(cb *vk.CommandBuffer, wBDA uint64) {
+				pc := MatVecCoopPushConst{WAddr: wBDA, XAddr: xBuf.BDA, YAddr: yOutBuf.BDA, Rows: uint32(sh.rows), Cols: uint32(sh.cols), Scale: 1.0, BatchT: uint32(bt)}
+				ctx.CmdBindDispatch(cb, pQ8CoopV4, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), uint32((sh.rows+15)/16), 1, 1)
+			})
+		}
+		ctx.DestroyBuffer(wBuf)
+	}
+
+	q6Shapes := []struct {
+		name       string
+		rows, cols int
+	}{
+		{"attnOut (2560x6144)", 2560, 6144},
+		{"attnGate(4096x2560)", 4096, 2560},
+		{"attnQ  (12288x2560)", 12288, 2560},
+		{"LMHead(248320x2560)", 248320, 2560},
+	}
+	for _, sh := range q6Shapes {
+		rowB := (sh.cols / 256) * 210
+		matB := sh.rows * rowB
+		nRing := (180*1024*1024 + matB - 1) / matB
+		if nRing < 1 {
+			nRing = 1
+		}
+		if sh.rows < 32768 && nRing < 8 {
+			nRing = 8
+		}
+		raw := make([]byte, nRing*matB)
+		for i := 0; i < matB; i += 210 {
+			raw[i+208] = 0x00
+			raw[i+209] = 0x38
+			raw[i] = byte((i * 13) & 0xFF)
+		}
+		for k := 1; k < nRing; k++ {
+			copy(raw[k*matB:(k+1)*matB], raw[:matB])
+		}
+		wBuf := uploadDev(raw)
+
+		for idx, bt := range []int{2, 3} {
+			pcRef := MatVecPushConst{WAddr: wBuf.BDA, XAddr: xBuf.BDA, YAddr: yRefBuf.BDA, Rows: uint32(sh.rows), Cols: uint32(sh.cols), Scale: 1.0}
+			_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+			ctx.CmdBindDispatch(cb, pQ6Batch[idx], unsafe.Pointer(&pcRef), uint32(unsafe.Sizeof(pcRef)), uint32((sh.rows+3)/4), 1, 1)
+			_ = ctx.EndCmd(cb)
+			_ = ctx.SubmitAndWait(0, cb)
+			ref := readBackF32(yRefBuf, bt*sh.rows)
+
+			pcV2 := MatVecCoopPushConst{WAddr: wBuf.BDA, XAddr: xBuf.BDA, YAddr: yOutBuf.BDA, Rows: uint32(sh.rows), Cols: uint32(sh.cols), Scale: 1.0, BatchT: uint32(bt)}
+			_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+			ctx.CmdBindDispatch(cb, pQ6CoopV2, unsafe.Pointer(&pcV2), uint32(unsafe.Sizeof(pcV2)), uint32((sh.rows+63)/64), 1, 1)
+			_ = ctx.EndCmd(cb)
+			_ = ctx.SubmitAndWait(0, cb)
+			got := readBackF32(yOutBuf, bt*sh.rows)
+			maxDiff := 0.0
+			for i := range ref {
+				if d := math.Abs(float64(got[i] - ref[i])); d > maxDiff {
+					maxDiff = d
+				}
+			}
+			if maxDiff > 1.0 {
+				t.Fatalf("%s T=%d Q6_CoopV2 maxDiff=%e", sh.name, bt, maxDiff)
+			}
+
+			benchCold := func(label string, fn func(cb *vk.CommandBuffer, wBDA uint64)) {
+				for w := 0; w < 4; w++ {
+					_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+					for k := 0; k < nRing; k++ {
+						fn(cb, wBuf.BDA+uint64(k*matB))
+					}
+					_ = ctx.EndCmd(cb)
+					_ = ctx.SubmitAndWait(0, cb)
+				}
+				const reps = 5
+				_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+				ctx.CmdResetQueries(cb, qp, 0, 2)
+				ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+				for r := 0; r < reps; r++ {
+					for k := 0; k < nRing; k++ {
+						fn(cb, wBuf.BDA+uint64(k*matB))
+					}
+				}
+				ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+				_ = ctx.EndCmd(cb)
+				_ = ctx.SubmitAndWait(0, cb)
+				ts, _ := ctx.GetTimestamps(qp, 0, 2)
+				us := float64(ts[1]-ts[0]) * float64(ctx.Info.TimestampPeriodNS) / 1000.0 / float64(reps*nRing)
+				gbps := (float64(matB) / 1e9) / (us / 1e6)
+				t.Logf("  [COLD T=%d] %-20s | %-18s: %6.1f us (%5.1f GB/s) maxDiff=%.2e", bt, sh.name, label, us, gbps, maxDiff)
+			}
+			benchCold("Q6_K_Batch", func(cb *vk.CommandBuffer, wBDA uint64) {
+				pc := MatVecPushConst{WAddr: wBDA, XAddr: xBuf.BDA, YAddr: yOutBuf.BDA, Rows: uint32(sh.rows), Cols: uint32(sh.cols), Scale: 1.0}
+				ctx.CmdBindDispatch(cb, pQ6Batch[idx], unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), uint32((sh.rows+3)/4), 1, 1)
+			})
+			benchCold("Q6_K_CoopV2", func(cb *vk.CommandBuffer, wBDA uint64) {
+				pc := MatVecCoopPushConst{WAddr: wBDA, XAddr: xBuf.BDA, YAddr: yOutBuf.BDA, Rows: uint32(sh.rows), Cols: uint32(sh.cols), Scale: 1.0, BatchT: uint32(bt)}
+				ctx.CmdBindDispatch(cb, pQ6CoopV2, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), uint32((sh.rows+63)/64), 1, 1)
+			})
+			if sh.rows < 4096 {
+				benchCold("Q6_K_CoopV2_32R", func(cb *vk.CommandBuffer, wBDA uint64) {
+					pc := MatVecCoopPushConst{WAddr: wBDA, XAddr: xBuf.BDA, YAddr: yOutBuf.BDA, Rows: uint32(sh.rows), Cols: uint32(sh.cols), Scale: 1.0, BatchT: uint32(bt)}
+					ctx.CmdBindDispatch(cb, pQ6Coop32, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), uint32((sh.rows+31)/32), 1, 1)
+				})
+			}
+		}
+		ctx.DestroyBuffer(wBuf)
+	}
+}
