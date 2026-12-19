@@ -1054,6 +1054,23 @@ func (e *Engine) restoreOneContiguousSpillLocked() (restored int, ok bool, err e
 	if bestSp == nil {
 		return 0, false, nil
 	}
+	// Defense-in-depth: verify every recorded expert still resides verbatim in bestSp before
+	// streaming the segment back to VRAM and freeing bestSp.Mem.
+	e.locMu.RLock()
+	intact := true
+	for _, it := range bestSp.Items {
+		loc := &e.expertLocs[it.flat]
+		if loc.Tier != TierSpill || loc.SegIdx != bestID || loc.Offset != it.off {
+			intact = false
+			break
+		}
+	}
+	e.locMu.RUnlock()
+	if !intact {
+		bestSp.Contiguous = false
+		bestSp.Items = nil
+		return 0, false, nil
+	}
 	b, err := e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
 	if err != nil {
 		b, err = e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
@@ -1076,6 +1093,7 @@ func (e *Engine) restoreOneContiguousSpillLocked() (restored int, ok bool, err e
 		loc.BDAGate = b.BDA + it.off
 		loc.BDAUp = b.BDA + it.off + it.aG
 		loc.BDADown = b.BDA + it.off + it.aG + it.aU
+		loc.PtrGate, loc.PtrUp, loc.PtrDown = nil, nil, nil
 	}
 	e.locMu.Unlock()
 	if e.pfAutoSpilledSegs > 0 {
@@ -1386,8 +1404,12 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 	for _, p := range placed {
 		loc := &e.expertLocs[p.cand.flat]
 		if loc.Tier == TierSpill {
-			if sp, ok := e.spillSegs[loc.SegIdx]; ok && sp.LiveCount > 0 {
-				sp.LiveCount--
+			if sp, ok := e.spillSegs[loc.SegIdx]; ok && sp != nil {
+				sp.Contiguous = false
+				sp.Items = nil
+				if sp.LiveCount > 0 {
+					sp.LiveCount--
+				}
 			}
 		}
 		loc.Tier = TierVRAM
@@ -1396,6 +1418,7 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 		loc.BDAGate = b.BDA + p.off
 		loc.BDAUp = b.BDA + p.off + p.cand.aG
 		loc.BDADown = b.BDA + p.off + p.cand.aG + p.cand.aU
+		loc.PtrGate, loc.PtrUp, loc.PtrDown = nil, nil, nil
 	}
 	e.locMu.Unlock()
 
