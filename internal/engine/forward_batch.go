@@ -1258,11 +1258,7 @@ func (e *Engine) forwardBatchCore(
 						KVFlags:        attnKVFlags,
 						SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 					}
-					if e.kvQuant == KVQuantINT8 {
-						e.vkCtx.CmdBindDispatch(qsaCB, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(T), 1)
-					} else {
-						e.vkCtx.CmdBindDispatch(qsaCB, e.pipeQSAAttnQuant, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(T), 1)
-					}
+					e.cmdQSAAttentionDecode(qsaCB, &pcAttn, T)
 					e.vkCtx.CmdBarrierCompute(qsaCB)
 					e.cmdMatVecBatch(qsaCB, gl.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, T, 1.0, 0)
 					e.vkCtx.CmdBarrierCompute(qsaCB)
@@ -1658,11 +1654,7 @@ func (e *Engine) forwardBatchCore(
 								KVFlags:        attnKVFlags,
 								SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 							}
-							if e.kvQuant == KVQuantINT8 {
-								e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSAAttnBatch, unsafe.Pointer(&pcA), uint32(unsafe.Sizeof(pcA)), uint32(cfg.NHead), 1, 1)
-							} else {
-								e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSAAttnQuant, unsafe.Pointer(&pcA), uint32(unsafe.Sizeof(pcA)), uint32(cfg.NHead), 1, 1)
-							}
+							e.cmdQSAAttentionDecode(e.cbA, &pcA, 1)
 							if err := e.vkCtx.EndCmd(e.cbA); err != nil {
 								return nil, err
 							}
@@ -1693,11 +1685,7 @@ func (e *Engine) forwardBatchCore(
 							KVFlags:        attnKVFlags,
 							SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 						}
-						if e.kvQuant == KVQuantINT8 {
-							e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(T), 1)
-						} else {
-							e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSAAttnQuant, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(T), 1)
-						}
+						e.cmdQSAAttentionDecode(e.cbA, &pcAttn, T)
 						e.vkCtx.CmdBarrierCompute(e.cbA)
 					}
 					e.cmdMatVecBatch(e.cbA, gl.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, T, 1.0, 0)

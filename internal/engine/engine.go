@@ -420,6 +420,8 @@ type Engine struct {
 	pipeQSANormBatch     *vk.ComputePipeline
 	pipeQSAAttn          *vk.ComputePipeline
 	pipeQSAAttnBatch     *vk.ComputePipeline
+	pipeQSAAttnSplitS1   *vk.ComputePipeline
+	pipeQSAAttnSplitS2   *vk.ComputePipeline
 	pipeZeroBuf          *vk.ComputePipeline
 	pipeCopyVec4         *vk.ComputePipeline
 	pipeMTPFuseR         *vk.ComputePipeline
@@ -580,7 +582,8 @@ type Engine struct {
 	scQFull       *vk.Buffer
 	scKCur        *vk.Buffer
 	scVCur        *vk.Buffer
-	scQSAOut      *vk.Buffer
+	scQSAOut       *vk.Buffer
+	scQSASplitPart *vk.Buffer // Pure DEVICE_LOCAL [max(2*32, MaxBatchT*16), NHead, 260] F32 for GQA Split-KV attention
 	scIdxQ        *vk.Buffer
 	scIdxKRaw     *vk.Buffer
 	scSel         *vk.Buffer
@@ -1126,6 +1129,12 @@ func (e *Engine) Close() {
 		e.vkCtx.DestroyComputePipeline(e.pipeQSANormBatch)
 		e.vkCtx.DestroyComputePipeline(e.pipeQSAAttn)
 		e.vkCtx.DestroyComputePipeline(e.pipeQSAAttnBatch)
+		if e.pipeQSAAttnSplitS1 != nil {
+			e.vkCtx.DestroyComputePipeline(e.pipeQSAAttnSplitS1)
+		}
+		if e.pipeQSAAttnSplitS2 != nil {
+			e.vkCtx.DestroyComputePipeline(e.pipeQSAAttnSplitS2)
+		}
 		e.vkCtx.DestroyComputePipeline(e.pipeZeroBuf)
 		e.vkCtx.DestroyComputePipeline(e.pipeCopyVec4)
 		e.vkCtx.DestroyComputePipeline(e.pipeMTPFuseR)
@@ -1410,6 +1419,16 @@ func (e *Engine) compilePipelines() error {
 		return err
 	}
 	e.registerPipeline(e.pipeQSAAttnBatch, "QSAAttentionBatchV2")
+	if pS1, errS1 := e.vkCtx.CreateComputePipeline(spirv.QSAAttentionGQASplitKVStage1Shader(), uint32(unsafe.Sizeof(spirv.QSAAttentionBatchPushConst{})), 32); errS1 == nil {
+		if pS2, errS2 := e.vkCtx.CreateComputePipeline(spirv.QSAAttentionGQASplitKVReduceShader(), uint32(unsafe.Sizeof(spirv.QSAAttentionSplitReducePushConst{})), 32); errS2 == nil {
+			e.pipeQSAAttnSplitS1 = pS1
+			e.pipeQSAAttnSplitS2 = pS2
+			e.registerPipeline(e.pipeQSAAttnSplitS1, "QSAAttnGQASplitS1")
+			e.registerPipeline(e.pipeQSAAttnSplitS2, "QSAAttnGQASplitS2")
+		} else {
+			e.vkCtx.DestroyComputePipeline(pS1)
+		}
+	}
 	if e.pipeZeroBuf, err = e.vkCtx.CreateComputePipeline(spirv.ZeroBufShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
 		return err
 	}
@@ -1550,6 +1569,13 @@ func (e *Engine) allocScratch() error {
 		return err
 	}
 	if e.scQSAOut, err = allocDevOnly(uint64(T * e.Cfg.NHead * e.Cfg.HeadDim * 4)); err != nil {
+		return err
+	}
+	splitSlots := T * 16
+	if splitSlots < 2*32 {
+		splitSlots = 2 * 32
+	}
+	if e.scQSASplitPart, err = allocDevOnly(uint64(splitSlots * e.Cfg.NHead * spirv.QSAAttentionSplitPartStrideF32 * 4)); err != nil {
 		return err
 	}
 	if e.scIdxQ, e.hIdxQ, err = allocHostReadF32(T * e.Cfg.IdxHeads * e.Cfg.IdxKeyDim); err != nil {

@@ -2188,7 +2188,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *vk.CommandBuffer, qFullBDA
 		SelAddr: selBDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
 		SelStride: QSASelStride,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), 1, 1)
+	e.cmdQSAAttentionDecode(cb, &pcAttn, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
 	m.cmdMatVecT1(cb, m.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA)
 	e.vkCtx.CmdBarrierCompute(cb)

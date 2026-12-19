@@ -648,7 +648,7 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 				KVFlags:        attnKVFlags,
 				SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 			}
-			e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(bt), 1)
+			e.cmdQSAAttentionDecode(cb, &pcAttn, bt)
 			e.vkCtx.CmdBarrierCompute(cb)
 
 			e.cmdMatVecBatch(cb, gl.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, bt, 1.0, 0)
@@ -852,7 +852,7 @@ func (e *Engine) recordPreRecPLEAndQSA(sess *SessionState, bt int, sysSig uint64
 				KVFlags:        attnKVFlags,
 				SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 			}
-			e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(bt), 1)
+			e.cmdQSAAttentionDecode(cb, &pcAttn, bt)
 			e.vkCtx.CmdBarrierCompute(cb)
 
 			e.cmdMatVecBatch(cb, gl.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, bt, 1.0, 0)
