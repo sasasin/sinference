@@ -4,9 +4,9 @@ import "math"
 
 // GPU sampling & stochastic speculative verification constants and ABI structs (Issue #22).
 const (
-	GPUSampleMaxTopK     = 64
-	GPUSampleStage1WGs   = 64
-	GPUSamplePartStride  = GPUSampleStage1WGs * GPUSampleMaxTopK // 4096 (val,id) pairs per batch token
+	GPUSampleMaxTopK      = 64
+	GPUSampleStage1WGs    = 64
+	GPUSamplePartStride   = GPUSampleStage1WGs * GPUSampleMaxTopK // 4096 (val,id) pairs per batch token
 	GPUSampleMaxPenalties = 16384
 
 	GPUSampleFlagInThinking        uint32 = 1 << 0
@@ -14,9 +14,40 @@ const (
 	GPUSampleFlagHasPenalties      uint32 = 1 << 2
 	GPUSampleFlagIsSpeculative     uint32 = 1 << 3
 
-	GPUSampleOutFlagEndThinking        uint32 = 1 << 0
+	GPUSampleOutFlagEndThinking         uint32 = 1 << 0
 	GPUSampleOutFlagTruncatedAtThinkEnd uint32 = 1 << 1
+
+	// DraftDistStepBytes is the fixed 1024-byte stride per speculative step in DraftDistStep buffers.
+	DraftDistStepBytes = 1024
+	// GPUSampleDraftSalt is an independent SplitMix64 seed salt for MTP stochastic drafting,
+	// statistically independent of acceptance (salt 0) and residual resampling (salt 0x517CC1B727220A95).
+	GPUSampleDraftSalt = uint64(0xD1B54A32D192ED03)
 )
+
+// DraftDistStep holds one speculative step's exact normalized draft distribution q(x)
+// over full vocabulary token IDs (1024 bytes, 8-byte aligned).
+type DraftDistStep struct {
+	Count     uint32                    // off 0:   u32[0] (0 = Dirac-delta fallback, 1..64 = full dist)
+	DraftTok  uint32                    // off 4:   u32[1] full vocabulary token ID sampled from q
+	DraftProb float64                   // off 8:   f64[1] exact q(DraftTok)
+	IDs       [GPUSampleMaxTopK]uint32  // off 16:  u32[4..67] full vocabulary token IDs
+	Probs     [GPUSampleMaxTopK]float64 // off 272: f64[34..97] exact q(IDs[k])
+	Pad       [240]byte                 // off 784..1023 -> 1024 B total
+}
+
+// MTPSampleGatePushConst is the 72-byte push constant for MTPSampleStage2GateShader.
+type MTPSampleGatePushConst struct {
+	PartAddr     uint64 // off 0:  [64 * 64 * 8 B] Stage-1 Top-K partials (from SampleTopKStage1Shader)
+	ParamAddr    uint64 // off 8:  GPUSampleParam (VocabSize=draftVocab, TopK, Temp, ThinkTemp, TopP, Seed, StartPos, Flags)
+	VocabMapAddr uint64 // off 16: [draftVocab] u32 mapping draftIdx -> fullVocabID (0 = identity)
+	OutAddr      uint64 // off 24: [2 u32] scTop1Out + step*8: [0]=draftIdx(u32), [1]=chosenProb(f32)
+	OutHdrAddr   uint64 // off 32: [2 u32] scTop1Out + 56: [0]=activeSteps(u32), [1]=cumConf(f32) (0 = disabled)
+	DistOutAddr  uint64 // off 40: DraftDistStep at scDraftDist + step*1024
+	CtrlAddr     uint64 // off 48: scDraftCtrl (DEVICE_LOCAL, 0 = ungated single-step)
+	CfgAddr      uint64 // off 56: scDraftCfg (HOST_CACHED, 0 = ungated single-step)
+	StepIdx      uint32 // off 64: 0 .. 6
+	IsLast       uint32 // off 68: 1 if final step in CB (no indirect slot update needed)
+}
 
 // GPUSamplePushConst is the 40-byte push constant shared across SamplePenalty, SampleTopKStage1, and SampleVerifyStage2.
 type GPUSamplePushConst struct {
@@ -28,25 +59,26 @@ type GPUSamplePushConst struct {
 }
 
 // GPUSampleParam holds all per-window dynamic sampling & verification parameters for zero-rerecord pre-recorded CBs.
-// Total size: 160 bytes (8-byte aligned).
+// Total size: 168 bytes (8-byte aligned; fits inside 256-byte scSampleParam).
 type GPUSampleParam struct {
-	Temperature         float64    // off 0:  paramF64[0]
-	ThinkingTemperature float64    // off 8:  paramF64[1]
-	TopP                float64    // off 16: paramF64[2]
-	PresencePenalty     float64    // off 24: paramF64[3]
-	FrequencyPenalty    float64    // off 32: paramF64[4]
-	RepetitionPenalty   float64    // off 40: paramF64[5]
-	Seed                uint64     // off 48: paramU64[6]
-	StartPos            uint64     // off 56: paramU64[7] (position predicted by logits[0]; logits[i] predicts StartPos+i)
-	VocabSize           uint32     // off 64: paramU32[16]
-	BatchT              uint32     // off 68: paramU32[17] (1..16)
-	TopK                uint32     // off 72: paramU32[18] (1..64)
-	Flags               uint32     // off 76: paramU32[19]
-	PenaltyCount        uint32     // off 80: paramU32[20]
-	TokenThinkStart     uint32     // off 84: paramU32[21]
-	TokenThinkEnd       uint32     // off 88: paramU32[22]
-	Pad0                uint32     // off 92: paramU32[23]
-	Drafts              [16]uint32 // off 96: paramU32[24..39] (drafts[0..BatchT-2])
+	Temperature         float64    // off 0:   paramF64[0]
+	ThinkingTemperature float64    // off 8:   paramF64[1]
+	TopP                float64    // off 16:  paramF64[2]
+	PresencePenalty     float64    // off 24:  paramF64[3]
+	FrequencyPenalty    float64    // off 32:  paramF64[4]
+	RepetitionPenalty   float64    // off 40:  paramF64[5]
+	Seed                uint64     // off 48:  paramU64[6]
+	StartPos            uint64     // off 56:  paramU64[7] (position predicted by logits[0]; logits[i] predicts StartPos+i)
+	VocabSize           uint32     // off 64:  paramU32[16]
+	BatchT              uint32     // off 68:  paramU32[17] (1..16)
+	TopK                uint32     // off 72:  paramU32[18] (1..64)
+	Flags               uint32     // off 76:  paramU32[19]
+	PenaltyCount        uint32     // off 80:  paramU32[20]
+	TokenThinkStart     uint32     // off 84:  paramU32[21]
+	TokenThinkEnd       uint32     // off 88:  paramU32[22]
+	DraftDistSteps      uint32     // off 92:  paramU32[23] (0 = Dirac-delta; >0 = full draft dist for step < DraftDistSteps)
+	Drafts              [16]uint32 // off 96:  paramU32[24..39] (drafts[0..BatchT-2])
+	DraftDistAddr       uint64     // off 160: paramU64[20] BDA of [DraftDistSteps] DraftDistStep (1024 B stride)
 }
 
 // GPUSampleOut is the 96-byte HOST_CACHED output written by SampleVerifyStage2Shader.
@@ -423,6 +455,10 @@ func SampleVerifyStage2Shader(useF64Exp bool) []uint32 {
 	smemI, ptrI := kb.DeclareWorkgroupU32(512)
 	smemCtrl, ptrCtrl := kb.DeclareWorkgroupU32(4)
 	smemProbs, ptrProbs := kb.DeclareWorkgroupF64(64)
+	smemQID, ptrQID := kb.DeclareWorkgroupU32(64)
+	smemQProb, ptrQProb := kb.DeclareWorkgroupF64(64)
+	smemQMeta, ptrQMeta := kb.DeclareWorkgroupU32(2)     // [0]=qCount
+	smemQDraftP, ptrQDraftP := kb.DeclareWorkgroupF64(1) // [0]=qDraftProb
 	// state: [0]=curThinking, [1]=done, [2]=commitCount, [3]=lastRIndex, [4]=nextBaseTok, [5]=truncAtThinkEnd, [6]=emittedCount
 	smemState, ptrState := kb.DeclareWorkgroupU32(8)
 	smemEmit, ptrEmit := kb.DeclareWorkgroupU32(16)
@@ -440,6 +476,7 @@ func SampleVerifyStage2Shader(useF64Exp bool) []uint32 {
 	vSum := kb.DeclareLocal(kb.TF64)
 	vCum := kb.DeclareLocal(kb.TF64)
 	vPDraft := kb.DeclareLocal(kb.TF64)
+	vQVal := kb.DeclareLocal(kb.TF64)
 
 	lid := kb.LocalIdx()
 	partAddr := kb.LoadPC(1, kb.TU64)
@@ -456,9 +493,15 @@ func SampleVerifyStage2Shader(useF64Exp bool) []uint32 {
 	c17 := kb.M.ConstantU32(kb.TU32, 17)
 	c18 := kb.M.ConstantU32(kb.TU32, 18)
 	c19 := kb.M.ConstantU32(kb.TU32, 19)
+	c20 := kb.M.ConstantU32(kb.TU32, 20)
 	c21 := kb.M.ConstantU32(kb.TU32, 21)
 	c22 := kb.M.ConstantU32(kb.TU32, 22)
+	c23 := kb.M.ConstantU32(kb.TU32, 23)
 	c24 := kb.M.ConstantU32(kb.TU32, 24)
+	c34 := kb.M.ConstantU32(kb.TU32, 34)
+	c64 := kb.M.ConstantU32(kb.TU32, GPUSampleMaxTopK)
+	c10U64 := kb.M.ConstantU64(kb.TU64, 10)
+	cZeroU64 := kb.M.ConstantU64(kb.TU64, 0)
 	c255 := kb.M.ConstantU32(kb.TU32, 255)
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
 	c4096 := kb.M.ConstantU32(kb.TU32, GPUSamplePartStride)
@@ -473,12 +516,14 @@ func SampleVerifyStage2Shader(useF64Exp bool) []uint32 {
 	topP := kb.LoadF64(paramF64, kb.C2)
 	seed := kb.LoadU64(paramU64, kb.C6)
 	startPos := kb.LoadU64(paramU64, kb.C7)
+	draftDistAddr := kb.LoadU64(paramU64, c20)
 
 	batchT := kb.LoadU32(paramU32, c17)
 	topK := kb.LoadU32(paramU32, c18)
 	flags := kb.LoadU32(paramU32, c19)
 	tokThinkStart := kb.LoadU32(paramU32, c21)
 	tokThinkEnd := kb.LoadU32(paramU32, c22)
+	draftDistSteps := kb.LoadU32(paramU32, c23)
 
 	hasThinkSplit := kb.INe(kb.BitAnd(flags, kb.C2), kb.C0)
 	isSpec := kb.INe(kb.BitAnd(flags, kb.C8), kb.C0)
@@ -597,6 +642,28 @@ func SampleVerifyStage2Shader(useF64Exp bool) []uint32 {
 						kb.StoreSharedF64(smemProbs, ptrProbs, lid, cF64Zero)
 					})
 				})
+				// Concurrently stage step's full draft distribution q(x) into LDS when present
+				hasStepQ := kb.LogAnd(isSpec, kb.LogAnd(kb.ULt(step, draftDistSteps), kb.INeU64(draftDistAddr, cZeroU64)))
+				kb.IfElse(hasStepQ, func() {
+					stepQAddr := kb.IAddU64(draftDistAddr, kb.ShlU64(kb.U32ToU64(step), c10U64))
+					stepQU32 := kb.U64ToBuf(kb.PtrBufU32, stepQAddr)
+					stepQF64 := kb.U64ToBuf(kb.PtrBufF64, stepQAddr)
+					rawQCnt := kb.LoadU32(stepQU32, kb.C0)
+					qCnt := kb.Select(kb.TU32, kb.UGt(rawQCnt, c64), c64, rawQCnt)
+					kb.If(kb.IEq(lid, kb.C0), func() {
+						kb.StoreSharedU32(smemQMeta, ptrQMeta, kb.C0, qCnt)
+						kb.StoreSharedF64(smemQDraftP, ptrQDraftP, kb.C0, kb.LoadF64(stepQF64, kb.C1))
+					})
+					kb.If(kb.ULt(lid, qCnt), func() {
+						kb.StoreSharedU32(smemQID, ptrQID, lid, kb.LoadU32(stepQU32, kb.IAdd(kb.C4, lid)))
+						kb.StoreSharedF64(smemQProb, ptrQProb, lid, kb.LoadF64(stepQF64, kb.IAdd(c34, lid)))
+					})
+				}, func() {
+					kb.If(kb.IEq(lid, kb.C0), func() {
+						kb.StoreSharedU32(smemQMeta, ptrQMeta, kb.C0, kb.C0)
+						kb.StoreSharedF64(smemQDraftP, ptrQDraftP, kb.C0, cF64Zero)
+					})
+				})
 			})
 			kb.WorkgroupBarrier()
 
@@ -686,7 +753,7 @@ func SampleVerifyStage2Shader(useF64Exp bool) []uint32 {
 						kb.StoreLocal(vAccepted, kb.C1)
 						kb.StoreLocal(vOutTok, kb.LoadLocal(kb.TU32, vChosen))
 					}, func() {
-						// Leviathan/Chen rejection sampling against draftTok
+						// Leviathan/Chen rejection sampling against draftTok (full distribution q when present, else Dirac-delta)
 						draftTok := kb.LoadU32(paramU32, kb.IAdd(c24, step))
 						kb.StoreLocal(vPDraft, cF64Zero)
 						kb.StoreLocal(vDraftIdx, cSent)
@@ -697,43 +764,103 @@ func SampleVerifyStage2Shader(useF64Exp bool) []uint32 {
 							})
 						})
 						pDraft := kb.LoadLocal(kb.TF64, vPDraft)
-						accCond := kb.LogOr(kb.FGe64(pDraft, cF64One), kb.FLt64(u1, pDraft))
-						kb.IfElse(accCond, func() {
-							kb.StoreLocal(vAccepted, kb.C1)
-							kb.StoreLocal(vOutTok, draftTok)
-						}, func() {
-							remSum := kb.FSub64(cF64One, pDraft)
-							kb.IfElse(kb.FLe64(remSum, cF64Zero), func() {
+						qCnt := kb.LoadSharedU32(smemQMeta, ptrQMeta, kb.C0)
+						qDraftP := kb.LoadSharedF64(smemQDraftP, ptrQDraftP, kb.C0)
+						useFullDist := kb.LogAnd(kb.UGt(qCnt, kb.C0), kb.FGt64(qDraftP, cF64Zero))
+
+						kb.IfElse(useFullDist, func() {
+							// Full-distribution acceptance: accept with min(1, p(d)/q(d)), i.e. p(d) >= q(d) || u1*q(d) < p(d)
+							accFull := kb.LogOr(kb.FGe64(pDraft, qDraftP), kb.FLt64(kb.FMul64(u1, qDraftP), pDraft))
+							kb.IfElse(accFull, func() {
 								kb.StoreLocal(vAccepted, kb.C1)
 								kb.StoreLocal(vOutTok, draftTok)
 							}, func() {
-								uRes := emitSplitMix64Uniform(kb, kb.BitXorU64(seed, cResSalt), posU64)
-								target := kb.FMul64(uRes, remSum)
-								dIdx := kb.LoadLocal(kb.TU32, vDraftIdx)
+								// Compute residual r[j] = max(0, p[j] - q(id[j])) in-place in smemProbs[0..cutVal-1]
+								kb.StoreLocal(vSum, cF64Zero)
 								firstTok := kb.LoadSharedU32(smemI, ptrI, kb.C0)
-								kb.StoreLocal(vCum, cF64Zero)
-								kb.StoreLocal(vFound, kb.C0)
 								kb.StoreLocal(vLastOther, firstTok)
-								kb.StoreLocal(vChosen, firstTok)
 								kb.ForU32DontUnroll(kb.C0, cutVal, kb.C1, func(j uint32) {
-									kb.If(kb.INe(j, dIdx), func() {
-										idj := kb.LoadSharedU32(smemI, ptrI, j)
+									idj := kb.LoadSharedU32(smemI, ptrI, j)
+									pj := kb.LoadSharedF64(smemProbs, ptrProbs, j)
+									kb.StoreLocal(vQVal, cF64Zero)
+									kb.ForU32DontUnroll(kb.C0, qCnt, kb.C1, func(k uint32) {
+										kb.If(kb.IEq(kb.LoadSharedU32(smemQID, ptrQID, k), idj), func() {
+											kb.StoreLocal(vQVal, kb.LoadSharedF64(smemQProb, ptrQProb, k))
+										})
+									})
+									diff := kb.FSub64(pj, kb.LoadLocal(kb.TF64, vQVal))
+									rj := kb.Select(kb.TF64, kb.FGt64(diff, cF64Zero), diff, cF64Zero)
+									kb.StoreSharedF64(smemProbs, ptrProbs, j, rj)
+									kb.If(kb.FGt64(rj, cF64Zero), func() {
+										kb.StoreLocal(vSum, kb.FAdd64(kb.LoadLocal(kb.TF64, vSum), rj))
 										kb.StoreLocal(vLastOther, idj)
-										kb.If(kb.IEq(kb.LoadLocal(kb.TU32, vFound), kb.C0), func() {
-											na := kb.FAdd64(kb.LoadLocal(kb.TF64, vCum), kb.LoadSharedF64(smemProbs, ptrProbs, j))
+									})
+								})
+								remSum := kb.LoadLocal(kb.TF64, vSum)
+								kb.IfElse(kb.FLe64(remSum, cF64Zero), func() {
+									kb.StoreLocal(vAccepted, kb.C1)
+									kb.StoreLocal(vOutTok, draftTok)
+								}, func() {
+									uRes := emitSplitMix64Uniform(kb, kb.BitXorU64(seed, cResSalt), posU64)
+									target := kb.FMul64(uRes, remSum)
+									kb.StoreLocal(vCum, cF64Zero)
+									kb.StoreLocal(vFound, kb.C0)
+									kb.StoreLocal(vChosen, kb.LoadLocal(kb.TU32, vLastOther))
+									kb.ForU32DontUnroll(kb.C0, cutVal, kb.C1, func(j uint32) {
+										rj := kb.LoadSharedF64(smemProbs, ptrProbs, j)
+										kb.If(kb.LogAnd(kb.FGt64(rj, cF64Zero), kb.IEq(kb.LoadLocal(kb.TU32, vFound), kb.C0)), func() {
+											na := kb.FAdd64(kb.LoadLocal(kb.TF64, vCum), rj)
 											kb.StoreLocal(vCum, na)
 											kb.If(kb.FLt64(target, na), func() {
-												kb.StoreLocal(vChosen, idj)
+												kb.StoreLocal(vChosen, kb.LoadSharedU32(smemI, ptrI, j))
 												kb.StoreLocal(vFound, kb.C1)
 											})
 										})
 									})
+									kb.StoreLocal(vAccepted, kb.C0)
+									kb.StoreLocal(vOutTok, kb.LoadLocal(kb.TU32, vChosen))
 								})
-								kb.If(kb.IEq(kb.LoadLocal(kb.TU32, vFound), kb.C0), func() {
-									kb.StoreLocal(vChosen, kb.LoadLocal(kb.TU32, vLastOther))
+							})
+						}, func() {
+							// Dirac-delta fallback (Suffix/Shadow or no full draft dist)
+							accCond := kb.LogOr(kb.FGe64(pDraft, cF64One), kb.FLt64(u1, pDraft))
+							kb.IfElse(accCond, func() {
+								kb.StoreLocal(vAccepted, kb.C1)
+								kb.StoreLocal(vOutTok, draftTok)
+							}, func() {
+								remSum := kb.FSub64(cF64One, pDraft)
+								kb.IfElse(kb.FLe64(remSum, cF64Zero), func() {
+									kb.StoreLocal(vAccepted, kb.C1)
+									kb.StoreLocal(vOutTok, draftTok)
+								}, func() {
+									uRes := emitSplitMix64Uniform(kb, kb.BitXorU64(seed, cResSalt), posU64)
+									target := kb.FMul64(uRes, remSum)
+									dIdx := kb.LoadLocal(kb.TU32, vDraftIdx)
+									firstTok := kb.LoadSharedU32(smemI, ptrI, kb.C0)
+									kb.StoreLocal(vCum, cF64Zero)
+									kb.StoreLocal(vFound, kb.C0)
+									kb.StoreLocal(vLastOther, firstTok)
+									kb.StoreLocal(vChosen, firstTok)
+									kb.ForU32DontUnroll(kb.C0, cutVal, kb.C1, func(j uint32) {
+										kb.If(kb.INe(j, dIdx), func() {
+											idj := kb.LoadSharedU32(smemI, ptrI, j)
+											kb.StoreLocal(vLastOther, idj)
+											kb.If(kb.IEq(kb.LoadLocal(kb.TU32, vFound), kb.C0), func() {
+												na := kb.FAdd64(kb.LoadLocal(kb.TF64, vCum), kb.LoadSharedF64(smemProbs, ptrProbs, j))
+												kb.StoreLocal(vCum, na)
+												kb.If(kb.FLt64(target, na), func() {
+													kb.StoreLocal(vChosen, idj)
+													kb.StoreLocal(vFound, kb.C1)
+												})
+											})
+										})
+									})
+									kb.If(kb.IEq(kb.LoadLocal(kb.TU32, vFound), kb.C0), func() {
+										kb.StoreLocal(vChosen, kb.LoadLocal(kb.TU32, vLastOther))
+									})
+									kb.StoreLocal(vAccepted, kb.C0)
+									kb.StoreLocal(vOutTok, kb.LoadLocal(kb.TU32, vChosen))
 								})
-								kb.StoreLocal(vAccepted, kb.C0)
-								kb.StoreLocal(vOutTok, kb.LoadLocal(kb.TU32, vChosen))
 							})
 						})
 					})
@@ -791,6 +918,378 @@ func SampleVerifyStage2Shader(useF64Exp bool) []uint32 {
 			kb.StoreU32(outU32, kb.IAdd(kb.C8, j), kb.LoadSharedU32(smemEmit, ptrEmit, j))
 		})
 
+		cScopeDev := kb.M.ConstantU32(kb.TU32, ScopeDevice)
+		cSemRel := kb.M.ConstantU32(kb.TU32, MemSemRelease|MemSemUniformMemory|MemSemMakeAvailable)
+		kb.M.Op(OpMemoryBarrier, cScopeDev, cSemRel)
+	})
+
+	return kb.EndMain()
+}
+
+// MTPSampleStage2GateShader merges 64xTopK Stage-1 partials from SampleTopKStage1Shader for one MTP step,
+// samples a draft token d ~ q(x) from the exact (temp, top_k, top_p) MTP distribution using an independent
+// SplitMix64 stream (GPUSampleDraftSalt), writes (draftIdx, q(d)) to OutAddr for GPU loopback, writes the
+// full normalized distribution DraftDistStep (mapped to full vocab IDs) to DistOutAddr, and updates the
+// GPU early-stop indirect dispatch gate in CtrlAddr.
+// Grid = (1, 1, 1) (direct for Step 0, indirect-gated for Step >= 1), local_size_x = 256.
+func MTPSampleStage2GateShader(useF64Exp bool) []uint32 {
+	const localX = 256
+	kb := NewKernelBuilder(localX,
+		[]uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32},
+		[]uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68}, false)
+	kb.M.Capability(CapVulkanMemoryModelDeviceScope)
+	kb.EnableFloat64()
+
+	smemV, ptrV := kb.DeclareWorkgroupF32(512)
+	smemI, ptrI := kb.DeclareWorkgroupU32(512)
+	smemCtrl, ptrCtrl := kb.DeclareWorkgroupU32(4)
+	smemProbs, ptrProbs := kb.DeclareWorkgroupF64(64)
+	smemMeta, ptrMeta := kb.DeclareWorkgroupU32(4) // [0]=cutVal, [1]=stopU32, [2]=curThink
+
+	kb.BeginMain(localX)
+	vValidK := kb.DeclareLocal(kb.TU32)
+	vCut := kb.DeclareLocal(kb.TU32)
+	vFound := kb.DeclareLocal(kb.TU32)
+	vChosenRank := kb.DeclareLocal(kb.TU32)
+	vFullID := kb.DeclareLocal(kb.TU32)
+	vStepConf := kb.DeclareLocal(kb.TF32)
+	vSum := kb.DeclareLocal(kb.TF64)
+	vCum := kb.DeclareLocal(kb.TF64)
+
+	lid := kb.LocalIdx()
+	partAddr := kb.LoadPC(0, kb.TU64)
+	paramAddr := kb.LoadPC(1, kb.TU64)
+	vocabMapAddr := kb.LoadPC(2, kb.TU64)
+	outAddr := kb.LoadPC(3, kb.TU64)
+	outHdrAddr := kb.LoadPC(4, kb.TU64)
+	distOutAddr := kb.LoadPC(5, kb.TU64)
+	ctrlAddr := kb.LoadPC(6, kb.TU64)
+	cfgAddr := kb.LoadPC(7, kb.TU64)
+	stepIdx := kb.LoadPC(8, kb.TU32)
+	isLast := kb.LoadPC(9, kb.TU32)
+
+	partF32 := kb.U64ToBuf(kb.PtrBufF32, partAddr)
+	partU32 := kb.U64ToBuf(kb.PtrBufU32, partAddr)
+	paramU32 := kb.U64ToBuf(kb.PtrBufU32, paramAddr)
+	paramU64 := kb.U64ToBuf(kb.PtrBufU64, paramAddr)
+	paramF64 := kb.U64ToBuf(kb.PtrBufF64, paramAddr)
+
+	c18 := kb.M.ConstantU32(kb.TU32, 18)
+	c19 := kb.M.ConstantU32(kb.TU32, 19)
+	c21 := kb.M.ConstantU32(kb.TU32, 21)
+	c22 := kb.M.ConstantU32(kb.TU32, 22)
+	c34 := kb.M.ConstantU32(kb.TU32, 34)
+	c255 := kb.M.ConstantU32(kb.TU32, 255)
+	c256 := kb.M.ConstantU32(kb.TU32, 256)
+	cSent := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
+	cNegInf := kb.M.ConstantF32(kb.TF32, -3.4028234e38)
+	cF64Zero := kb.M.ConstantF64(kb.TF64, 0.0)
+	cF64One := kb.M.ConstantF64(kb.TF64, 1.0)
+	cZeroU64 := kb.M.ConstantU64(kb.TU64, 0)
+	cDraftSalt := kb.M.ConstantU64(kb.TU64, GPUSampleDraftSalt)
+
+	temp := kb.LoadF64(paramF64, kb.C0)
+	thinkTemp := kb.LoadF64(paramF64, kb.C1)
+	topP := kb.LoadF64(paramF64, kb.C2)
+	seed := kb.LoadU64(paramU64, kb.C6)
+	startPos := kb.LoadU64(paramU64, kb.C7)
+
+	topK := kb.LoadU32(paramU32, c18)
+	flags := kb.LoadU32(paramU32, c19)
+	tokThinkStart := kb.LoadU32(paramU32, c21)
+	tokThinkEnd := kb.LoadU32(paramU32, c22)
+
+	hasVocabMap := kb.INeU64(vocabMapAddr, cZeroU64)
+	hasOutHdr := kb.INeU64(outHdrAddr, cZeroU64)
+	hasDistOut := kb.INeU64(distOutAddr, cZeroU64)
+	hasCtrl := kb.INeU64(ctrlAddr, cZeroU64)
+	hasCfg := kb.INeU64(cfgAddr, cZeroU64)
+	isStep0 := kb.IEq(stepIdx, kb.C0)
+
+	// --- Phase A: Merge 64*topK partials into exact sorted Top-K ---
+	kb.If(kb.IEq(lid, kb.C0), func() {
+		kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C0, kb.C0)
+		kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C1, kb.C0)
+		kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C2, kb.C0)
+		kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C3, cSent)
+		initThink := kb.BitAnd(flags, kb.C1)
+		kb.StoreSharedU32(smemMeta, ptrMeta, kb.C2, initThink)
+		kb.If(kb.LogAnd(kb.LogNot(isStep0), hasCtrl), func() {
+			ctrlU32 := kb.U64ToBuf(kb.PtrBufU32, ctrlAddr)
+			kb.StoreSharedU32(smemMeta, ptrMeta, kb.C2, kb.LoadU32(ctrlU32, kb.C3))
+		})
+	})
+	kb.WorkgroupBarrier()
+
+	totalParts := kb.Shl(topK, kb.C6)
+	partIters := kb.Shr(kb.IAdd(totalParts, c255), kb.C8)
+	lid2 := kb.IAdd(lid, c256)
+
+	kb.ForU32DontUnroll(kb.C0, partIters, kb.C1, func(pIter uint32) {
+		idx := kb.IAdd(kb.Shl(pIter, kb.C8), lid)
+		hasTh := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C1)
+		thV := kb.U32BitsToF32(kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C2))
+		thI := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C3)
+
+		kb.If(kb.ULt(idx, totalParts), func() {
+			pairOff := kb.Shl(idx, kb.C1)
+			v := kb.LoadF32(partF32, pairOff)
+			id := kb.LoadU32(partU32, kb.IAdd(pairOff, kb.C1))
+			valid := kb.INe(id, cSent)
+			passTh := kb.LogOr(kb.IEq(hasTh, kb.C0), kb.LogOr(kb.FGt(v, thV), kb.LogAnd(kb.FEq(v, thV), kb.ULt(id, thI))))
+			kb.If(kb.LogAnd(valid, passTh), func() {
+				pos := kb.AtomicAddSharedU32(smemCtrl, ptrCtrl, kb.C0, kb.C1)
+				kb.StoreSharedF32(smemV, ptrV, pos, v)
+				kb.StoreSharedU32(smemI, ptrI, pos, id)
+			})
+		})
+		kb.WorkgroupBarrier()
+
+		curCnt := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C0)
+		kb.If(kb.UGe(curCnt, c256), func() {
+			kb.If(kb.UGe(lid, curCnt), func() {
+				kb.StoreSharedF32(smemV, ptrV, lid, cNegInf)
+				kb.StoreSharedU32(smemI, ptrI, lid, cSent)
+			})
+			kb.If(kb.UGe(lid2, curCnt), func() {
+				kb.StoreSharedF32(smemV, ptrV, lid2, cNegInf)
+				kb.StoreSharedU32(smemI, ptrI, lid2, cSent)
+			})
+			kb.WorkgroupBarrier()
+
+			emitBitonicSort512Desc(kb, lid, smemV, ptrV, smemI, ptrI)
+
+			kb.If(kb.IEq(lid, kb.C0), func() {
+				kLast := kb.ISub(topK, kb.C1)
+				lastI := kb.LoadSharedU32(smemI, ptrI, kLast)
+				kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C0, topK)
+				kb.If(kb.INe(lastI, cSent), func() {
+					kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C1, kb.C1)
+					kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C2, kb.F32ToU32Bits(kb.LoadSharedF32(smemV, ptrV, kLast)))
+					kb.StoreSharedU32(smemCtrl, ptrCtrl, kb.C3, lastI)
+				})
+			})
+			kb.WorkgroupBarrier()
+		})
+	})
+
+	curCnt := kb.LoadSharedU32(smemCtrl, ptrCtrl, kb.C0)
+	kb.If(kb.UGe(lid, curCnt), func() {
+		kb.StoreSharedF32(smemV, ptrV, lid, cNegInf)
+		kb.StoreSharedU32(smemI, ptrI, lid, cSent)
+	})
+	kb.If(kb.UGe(lid2, curCnt), func() {
+		kb.StoreSharedF32(smemV, ptrV, lid2, cNegInf)
+		kb.StoreSharedU32(smemI, ptrI, lid2, cSent)
+	})
+	kb.WorkgroupBarrier()
+
+	emitBitonicSort512Desc(kb, lid, smemV, ptrV, smemI, ptrI)
+
+	// --- Phase B: Parallel exp((v - maxV) / effTemp) ---
+	curThink := kb.LoadSharedU32(smemMeta, ptrMeta, kb.C2)
+	useThinkT := kb.LogAnd(kb.INe(curThink, kb.C0), kb.FGe64(thinkTemp, cF64Zero))
+	effTemp := kb.Select(kb.TF64, useThinkT, thinkTemp, temp)
+	tempPos := kb.FGt64(effTemp, cF64Zero)
+
+	kb.If(tempPos, func() {
+		maxV64 := kb.F32ToF64(kb.LoadSharedF32(smemV, ptrV, kb.C0))
+		invT := kb.FDiv64(cF64One, effTemp)
+		kb.If(kb.ULt(lid, topK), func() {
+			id := kb.LoadSharedU32(smemI, ptrI, lid)
+			kb.IfElse(kb.INe(id, cSent), func() {
+				x := kb.FMul64(kb.FSub64(kb.F32ToF64(kb.LoadSharedF32(smemV, ptrV, lid)), maxV64), invT)
+				var p uint32
+				if useF64Exp {
+					p = emitExpF64NonPos(kb, x)
+				} else {
+					p = kb.F32ToF64(kb.Exp(kb.F64ToF32(x)))
+				}
+				kb.StoreSharedF64(smemProbs, ptrProbs, lid, p)
+			}, func() {
+				kb.StoreSharedF64(smemProbs, ptrProbs, lid, cF64Zero)
+			})
+		})
+	})
+	kb.WorkgroupBarrier()
+
+	// --- Phase C: Thread 0 runs Softmax + Top-p + SplitMix64 sample + DraftDist header + Gate update ---
+	kb.If(kb.IEq(lid, kb.C0), func() {
+		outU32 := kb.U64ToBuf(kb.PtrBufU32, outAddr)
+		outF32 := kb.U64ToBuf(kb.PtrBufF32, outAddr)
+
+		kb.IfElse(kb.FLe64(effTemp, cF64Zero), func() {
+			bestDraftIdx := kb.LoadSharedU32(smemI, ptrI, kb.C0)
+			kb.StoreLocal(vFullID, bestDraftIdx)
+			kb.If(hasVocabMap, func() {
+				vmapU32 := kb.U64ToBuf(kb.PtrBufU32, vocabMapAddr)
+				kb.StoreLocal(vFullID, kb.LoadU32(vmapU32, bestDraftIdx))
+			})
+			kb.StoreU32(outU32, kb.C0, bestDraftIdx)
+			kb.StoreF32(outF32, kb.C1, kb.CF1)
+			kb.If(hasDistOut, func() {
+				distU32 := kb.U64ToBuf(kb.PtrBufU32, distOutAddr)
+				distF64 := kb.U64ToBuf(kb.PtrBufF64, distOutAddr)
+				kb.StoreU32(distU32, kb.C0, kb.C0) // Count = 0 -> Dirac-delta
+				kb.StoreU32(distU32, kb.C1, kb.LoadLocal(kb.TU32, vFullID))
+				kb.StoreF64(distF64, kb.C1, cF64One)
+			})
+			kb.StoreSharedU32(smemMeta, ptrMeta, kb.C0, kb.C0)
+			kb.StoreLocal(vStepConf, kb.CF1)
+		}, func() {
+			kb.StoreLocal(vValidK, kb.C0)
+			kb.StoreLocal(vSum, cF64Zero)
+			kb.ForU32DontUnroll(kb.C0, topK, kb.C1, func(j uint32) {
+				idj := kb.LoadSharedU32(smemI, ptrI, j)
+				kb.If(kb.INe(idj, cSent), func() {
+					kb.StoreLocal(vValidK, kb.IAdd(j, kb.C1))
+					kb.StoreLocal(vSum, kb.FAdd64(kb.LoadLocal(kb.TF64, vSum), kb.LoadSharedF64(smemProbs, ptrProbs, j)))
+				})
+			})
+			validK := kb.LoadLocal(kb.TU32, vValidK)
+			sumExp := kb.LoadLocal(kb.TF64, vSum)
+			kb.ForU32DontUnroll(kb.C0, validK, kb.C1, func(j uint32) {
+				pj := kb.LoadSharedF64(smemProbs, ptrProbs, j)
+				kb.StoreSharedF64(smemProbs, ptrProbs, j, kb.FDiv64(pj, sumExp))
+			})
+
+			kb.StoreLocal(vCut, validK)
+			applyP := kb.LogAnd(kb.FGt64(topP, cF64Zero), kb.FLt64(topP, cF64One))
+			kb.If(applyP, func() {
+				kb.StoreLocal(vCum, cF64Zero)
+				kb.StoreLocal(vFound, kb.C0)
+				kb.ForU32DontUnroll(kb.C0, validK, kb.C1, func(j uint32) {
+					kb.If(kb.IEq(kb.LoadLocal(kb.TU32, vFound), kb.C0), func() {
+						nc := kb.FAdd64(kb.LoadLocal(kb.TF64, vCum), kb.LoadSharedF64(smemProbs, ptrProbs, j))
+						kb.StoreLocal(vCum, nc)
+						kb.If(kb.FGe64(nc, topP), func() {
+							kb.StoreLocal(vCut, kb.IAdd(j, kb.C1))
+							kb.StoreLocal(vFound, kb.C1)
+						})
+					})
+				})
+				cutVal := kb.LoadLocal(kb.TU32, vCut)
+				kb.StoreLocal(vSum, cF64Zero)
+				kb.ForU32DontUnroll(kb.C0, cutVal, kb.C1, func(j uint32) {
+					kb.StoreLocal(vSum, kb.FAdd64(kb.LoadLocal(kb.TF64, vSum), kb.LoadSharedF64(smemProbs, ptrProbs, j)))
+				})
+				sumCut := kb.LoadLocal(kb.TF64, vSum)
+				kb.If(kb.FGt64(sumCut, cF64Zero), func() {
+					kb.ForU32DontUnroll(kb.C0, cutVal, kb.C1, func(j uint32) {
+						pj := kb.LoadSharedF64(smemProbs, ptrProbs, j)
+						kb.StoreSharedF64(smemProbs, ptrProbs, j, kb.FDiv64(pj, sumCut))
+					})
+				})
+			})
+
+			cutVal := kb.LoadLocal(kb.TU32, vCut)
+			posU64 := kb.IAddU64(startPos, kb.U32ToU64(stepIdx))
+			uDraft := emitSplitMix64Uniform(kb, kb.BitXorU64(seed, cDraftSalt), posU64)
+
+			kb.StoreLocal(vCum, cF64Zero)
+			kb.StoreLocal(vFound, kb.C0)
+			kb.StoreLocal(vChosenRank, kb.ISub(cutVal, kb.C1))
+			kb.ForU32DontUnroll(kb.C0, cutVal, kb.C1, func(j uint32) {
+				kb.If(kb.IEq(kb.LoadLocal(kb.TU32, vFound), kb.C0), func() {
+					na := kb.FAdd64(kb.LoadLocal(kb.TF64, vCum), kb.LoadSharedF64(smemProbs, ptrProbs, j))
+					kb.StoreLocal(vCum, na)
+					kb.If(kb.FLt64(uDraft, na), func() {
+						kb.StoreLocal(vChosenRank, j)
+						kb.StoreLocal(vFound, kb.C1)
+					})
+				})
+			})
+			cRank := kb.LoadLocal(kb.TU32, vChosenRank)
+			cDraftIdx := kb.LoadSharedU32(smemI, ptrI, cRank)
+			cProb := kb.LoadSharedF64(smemProbs, ptrProbs, cRank)
+
+			kb.StoreLocal(vFullID, cDraftIdx)
+			kb.If(hasVocabMap, func() {
+				vmapU32 := kb.U64ToBuf(kb.PtrBufU32, vocabMapAddr)
+				kb.StoreLocal(vFullID, kb.LoadU32(vmapU32, cDraftIdx))
+			})
+			kb.StoreU32(outU32, kb.C0, cDraftIdx)
+			kb.StoreF32(outF32, kb.C1, kb.F64ToF32(cProb))
+			kb.If(hasDistOut, func() {
+				distU32 := kb.U64ToBuf(kb.PtrBufU32, distOutAddr)
+				distF64 := kb.U64ToBuf(kb.PtrBufF64, distOutAddr)
+				kb.StoreU32(distU32, kb.C0, cutVal)
+				kb.StoreU32(distU32, kb.C1, kb.LoadLocal(kb.TU32, vFullID))
+				kb.StoreF64(distF64, kb.C1, cProb)
+			})
+			kb.StoreSharedU32(smemMeta, ptrMeta, kb.C0, cutVal)
+			kb.StoreLocal(vStepConf, kb.F64ToF32(kb.LoadSharedF64(smemProbs, ptrProbs, kb.C0)))
+		})
+
+		fullTok := kb.LoadLocal(kb.TU32, vFullID)
+		nextThink := kb.Select(kb.TU32, kb.IEq(fullTok, tokThinkStart), kb.C1,
+			kb.Select(kb.TU32, kb.IEq(fullTok, tokThinkEnd), kb.C0, curThink))
+
+		kb.StoreSharedU32(smemMeta, ptrMeta, kb.C1, kb.C0)
+		kb.If(hasCtrl, func() {
+			ctrlU32 := kb.U64ToBuf(kb.PtrBufU32, ctrlAddr)
+			ctrlF32 := kb.U64ToBuf(kb.PtrBufF32, ctrlAddr)
+			prevCum := kb.Select(kb.TF32, isStep0, kb.CF1, kb.LoadF32(ctrlF32, kb.C0))
+			newCum := kb.FMul(prevCum, kb.LoadLocal(kb.TF32, vStepConf))
+			activeSteps := kb.IAdd(stepIdx, kb.C1)
+			kb.StoreF32(ctrlF32, kb.C0, newCum)
+			kb.StoreU32(ctrlU32, kb.C1, activeSteps)
+			kb.StoreU32(ctrlU32, kb.C3, nextThink)
+			kb.If(hasCfg, func() {
+				cfgF32 := kb.U64ToBuf(kb.PtrBufF32, cfgAddr)
+				minCum := kb.LoadF32(cfgF32, kb.C0)
+				stopU32 := kb.Select(kb.TU32, kb.FLt(newCum, minCum), kb.C1, kb.C0)
+				kb.StoreU32(ctrlU32, kb.C2, stopU32)
+				kb.StoreSharedU32(smemMeta, ptrMeta, kb.C1, stopU32)
+			})
+			kb.If(hasOutHdr, func() {
+				outHdrU32 := kb.U64ToBuf(kb.PtrBufU32, outHdrAddr)
+				outHdrF32 := kb.U64ToBuf(kb.PtrBufF32, outHdrAddr)
+				kb.StoreU32(outHdrU32, kb.C0, activeSteps)
+				kb.StoreF32(outHdrF32, kb.C1, newCum)
+			})
+		})
+	})
+	kb.WorkgroupBarrier()
+
+	// --- Phase D: Parallel write of DraftDistStep IDs/Probs + GPU indirect gate slot update ---
+	cutVal := kb.LoadSharedU32(smemMeta, ptrMeta, kb.C0)
+	kb.If(kb.LogAnd(hasDistOut, kb.ULt(lid, cutVal)), func() {
+		dIdx := kb.LoadSharedU32(smemI, ptrI, lid)
+		kb.StoreLocal(vFullID, dIdx)
+		kb.If(hasVocabMap, func() {
+			vmapU32 := kb.U64ToBuf(kb.PtrBufU32, vocabMapAddr)
+			kb.StoreLocal(vFullID, kb.LoadU32(vmapU32, dIdx))
+		})
+		distU32 := kb.U64ToBuf(kb.PtrBufU32, distOutAddr)
+		distF64 := kb.U64ToBuf(kb.PtrBufF64, distOutAddr)
+		kb.StoreU32(distU32, kb.IAdd(kb.C4, lid), kb.LoadLocal(kb.TU32, vFullID))
+		kb.StoreF64(distF64, kb.IAdd(c34, lid), kb.LoadSharedF64(smemProbs, ptrProbs, lid))
+	})
+
+	kb.If(kb.LogAnd(kb.IEq(isLast, kb.C0), kb.LogAnd(hasCtrl, hasCfg)), func() {
+		ctrlU32 := kb.U64ToBuf(kb.PtrBufU32, ctrlAddr)
+		cfgU32 := kb.U64ToBuf(kb.PtrBufU32, cfgAddr)
+		numSlots := kb.LoadU32(cfgU32, kb.C1)
+		stopFlag := kb.LoadSharedU32(smemMeta, ptrMeta, kb.C1)
+		kb.If(kb.ULt(lid, numSlots), func() {
+			slotOff := kb.IAdd(kb.C4, kb.IMul(lid, kb.C3))
+			doZero := kb.INe(stopFlag, kb.C0)
+			kb.If(doZero, func() {
+				kb.StoreU32(ctrlU32, slotOff, kb.C0)
+				kb.StoreU32(ctrlU32, kb.IAdd(slotOff, kb.C1), kb.C0)
+				kb.StoreU32(ctrlU32, kb.IAdd(slotOff, kb.C2), kb.C0)
+			})
+			kb.If(kb.LogAnd(isStep0, kb.IEq(stopFlag, kb.C0)), func() {
+				kb.StoreU32(ctrlU32, slotOff, kb.LoadU32(cfgU32, slotOff))
+				kb.StoreU32(ctrlU32, kb.IAdd(slotOff, kb.C1), kb.LoadU32(cfgU32, kb.IAdd(slotOff, kb.C1)))
+				kb.StoreU32(ctrlU32, kb.IAdd(slotOff, kb.C2), kb.LoadU32(cfgU32, kb.IAdd(slotOff, kb.C2)))
+			})
+		})
+	})
+
+	kb.WorkgroupBarrier()
+	kb.If(kb.IEq(lid, kb.C0), func() {
 		cScopeDev := kb.M.ConstantU32(kb.TU32, ScopeDevice)
 		cSemRel := kb.M.ConstantU32(kb.TU32, MemSemRelease|MemSemUniformMemory|MemSemMakeAvailable)
 		kb.M.Op(OpMemoryBarrier, cScopeDev, cSemRel)

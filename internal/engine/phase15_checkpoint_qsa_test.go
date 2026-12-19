@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/sasasin/sinference/internal/speculative"
+	"github.com/sasasin/sinference/internal/spirv"
 )
 
 // TestPhase15SamplerTopKZeroAndStochasticRejection verifies:
@@ -93,6 +94,63 @@ func TestPhase15SamplerTopKZeroAndStochasticRejection(t *testing.T) {
 	if res.CommitCount != 3 || len(res.EmittedTokens) != 3 || res.EmittedTokens[2] != 9 {
 		t.Fatalf("unexpected stochastic window verify result: %+v", res)
 	}
+
+	// 4. Full-distribution Leviathan/Chen rejection sampling exact distribution & acceptance rate check
+	draftLogits := []float32{2.0, 1.9, 1.15, 0.95, 0.35, 0.15, -0.4, -0.7, -1.6, -1.9, -3.1, -3.9}
+	qCands, qProbs := filteredDistribution(draftLogits, sParams.Temperature, sParams.TopK, sParams.TopP)
+	var qStep spirv.DraftDistStep
+	qStep.Count = uint32(len(qCands))
+	qMap := make(map[int32]float64, len(qCands))
+	for i, c := range qCands {
+		qStep.IDs[i] = uint32(c.id)
+		qStep.Probs[i] = qProbs[i]
+		qMap[c.id] = qProbs[i]
+	}
+	wantFullAcc := 0.0
+	for id, pv := range probMap {
+		qv := qMap[id]
+		if pv < qv {
+			wantFullAcc += pv
+		} else {
+			wantFullAcc += qv
+		}
+	}
+	fullCounts := make(map[int32]int)
+	fullAcc := 0
+	for p := uint64(0); p < trials; p++ {
+		uDraft := deterministicRand(sParams.Seed^spirv.GPUSampleDraftSalt, p)
+		var cum float64
+		dRank := len(qCands) - 1
+		for i, qp := range qProbs {
+			cum += qp
+			if uDraft < cum {
+				dRank = i
+				break
+			}
+		}
+		step := qStep
+		step.DraftTok = uint32(qCands[dRank].id)
+		step.DraftProb = qProbs[dRank]
+		acc, tok := VerifyDraftTokenStochasticFullDist(testLogits, qCands[dRank].id, &step, sParams, false, p)
+		if acc {
+			fullAcc++
+		}
+		fullCounts[tok]++
+	}
+	fullTVD := 0.0
+	for id := int32(0); id < int32(len(testLogits)); id++ {
+		emp := float64(fullCounts[id]) / float64(trials)
+		fullTVD += math.Abs(emp - probMap[id])
+	}
+	fullTVD *= 0.5
+	empFullAcc := float64(fullAcc) / float64(trials)
+	t.Logf("Full-Dist CPU Stochastic Verify: accept=%.4f (exact=%.4f, DiracMax=%.4f), TVD=%.5f", empFullAcc, wantFullAcc, exactProbs[0], fullTVD)
+	if fullTVD > 0.01 {
+		t.Fatalf("Full-Dist TVD=%.5f > 0.01", fullTVD)
+	}
+	if math.Abs(empFullAcc-wantFullAcc) > 0.01 {
+		t.Fatalf("Full-Dist accept=%.4f vs want %.4f", empFullAcc, wantFullAcc)
+	}
 }
 
 // TestPhase15CheckpointSaveRestoreExact verifies off-heap prefix checkpoint save & rollback
@@ -108,7 +166,7 @@ func TestPhase15CheckpointSaveRestoreExact(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
-		PLEPath:         testPLE,
+		PLEPath:            testPLE,
 		ProfilePath:        testProfile,
 		ESPPath:            testESP,
 		MaxVRAMSegments:    16,
@@ -212,7 +270,7 @@ func TestPhase15OPTIN0DeterministicPrefill(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
 		Shard2Path:           testShard2,
-		PLEPath:           testPLE,
+		PLEPath:              testPLE,
 		ProfilePath:          testProfile,
 		ESPPath:              testESP,
 		MaxVRAMSegments:      16,
@@ -293,7 +351,7 @@ func TestPhase15MTPNoKVHoleAndLongCtxIndexer(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:      testShard1,
 		Shard2Path:      testShard2,
-		PLEPath:      testPLE,
+		PLEPath:         testPLE,
 		ProfilePath:     testProfile,
 		ESPPath:         testESP,
 		MTPPath:         testMTP,

@@ -197,10 +197,14 @@ func (m *Metrics) SetLastDecode(ms, tokPerS float64) {
 	}
 }
 
-func (m *Metrics) LastPrefillMS() float64      { return math.Float64frombits(m.lastPrefillMS.Load()) }
-func (m *Metrics) LastDecodeMS() float64       { return math.Float64frombits(m.lastDecodeMS.Load()) }
-func (m *Metrics) LastPrefillTokPerS() float64 { return math.Float64frombits(m.lastPrefillTokPerS.Load()) }
-func (m *Metrics) LastDecodeTokPerS() float64  { return math.Float64frombits(m.lastDecodeTokPerS.Load()) }
+func (m *Metrics) LastPrefillMS() float64 { return math.Float64frombits(m.lastPrefillMS.Load()) }
+func (m *Metrics) LastDecodeMS() float64  { return math.Float64frombits(m.lastDecodeMS.Load()) }
+func (m *Metrics) LastPrefillTokPerS() float64 {
+	return math.Float64frombits(m.lastPrefillTokPerS.Load())
+}
+func (m *Metrics) LastDecodeTokPerS() float64 {
+	return math.Float64frombits(m.lastDecodeTokPerS.Load())
+}
 
 func (m *Metrics) setTierCounts(vramExp, ramExp, vramSegs, ramSegs int) {
 	m.VRAMExpertCount = vramExp
@@ -255,17 +259,17 @@ type SessionState struct {
 	gdnHistBufs  []*vk.Buffer // [3 * 10240] F32 per GDN layer
 
 	// QSA KV cache in VRAM (12 layers, paged [vPage][kvh][4][...]) + SysRAM full-context backing store + Block Indexer
-	qsaKCache []*vk.Buffer // [resPages * lay.kBytes]
-	qsaVCache []*vk.Buffer // [resPages * lay.vBytes]
-	qsaKScale []*vk.Buffer // [resPages * lay.kScBytes]
-	qsaVScale []*vk.Buffer // [resPages * lay.vScBytes]
-	kvLayers  []*kvLayerStore
+	qsaKCache     []*vk.Buffer // [resPages * lay.kBytes]
+	qsaVCache     []*vk.Buffer // [resPages * lay.vBytes]
+	qsaKScale     []*vk.Buffer // [resPages * lay.kScBytes]
+	qsaVScale     []*vk.Buffer // [resPages * lay.vScBytes]
+	kvLayers      []*kvLayerStore
 	idxKRaw       []idxRawTail
 	idxPooled     [][]float32 // flat [nBlocks * IdxKeyDim] contiguous per QSA layer (demand-paged mmap -> 0 GC/realloc!)
 	idxPooledMmap [][]byte    // backing anonymous mmap per QSA layer (munmapped on DestroySession)
 	idxPooledS8   [][]int8    // flat [nBlocks * IdxKeyDim] symmetric INT8 shadow (3.88x smaller DDR4 footprint for 190K decode!)
-	idxPooledSc [][]float32 // [nBlocks] per-block INT8 scale shadow
-	idxDead     [][]float32
+	idxPooledSc   [][]float32 // [nBlocks] per-block INT8 scale shadow
+	idxDead       [][]float32
 
 	// GPU-visible packed S8+scale Block Indexer buffers [capB, 36 u32] (144 B/block; ReBAR VRAM or GTT fallback)
 	idxPoolS8Buf    []*vk.Buffer
@@ -391,6 +395,7 @@ type Engine struct {
 	pipeSamplePenalty    *vk.ComputePipeline
 	pipeSampleTopKS1     *vk.ComputePipeline
 	pipeSampleVerifyS2   *vk.ComputePipeline
+	pipeMTPSampleS2Gate  *vk.ComputePipeline
 	pipeQ8Coop           *vk.ComputePipeline
 	pipeQ8CoopV4         *vk.ComputePipeline
 	pipeQ6Coop           *vk.ComputePipeline
@@ -435,42 +440,42 @@ type Engine struct {
 	kvSelPageToStage     *vk.Buffer // [maxPages] u32 DEVICE_LOCAL logicalPage -> compact kvPfStage slot (0xFFFFFFFF=SysRAM fallback)
 	kvPfStageDesc        *vk.Buffer // 64 B ReBAR [6]u64 descriptor {stageK, stageV, stageKSc, stageVSc, pageToStage, sysDir}
 	hKVPfStageDesc       []uint64   // mapped view of kvPfStageDesc
-	kvQuant          KVQuantMode
-	kvFlags          uint32
-	maxCtx           int
-	ropeInvFreq      [32]float32
-	ropeMScale       float32
-	ropeInvFreqBuf   *vk.Buffer
-	kvQueue          uint32
-	kvPool           *vk.CommandPool
-	kvCB             *vk.CommandBuffer
-	kvSem            *vk.TimelineSemaphore
-	kvSemSeq         uint64
-	kvPrefetchSig    uint64
-	kvPrefetchLayer  int
-	kvSlotMapBuf     *vk.Buffer
-	hKVSlotMap       []uint32
-	kvLogMapBuf      *vk.Buffer
-	hKVLogMap        []uint32
-	kvDecSlotBuf     [12]*vk.Buffer
-	hKVDecSlot       [12][]uint32
-	kvPfStageCapP       int // shared single-layer DEVICE_LOCAL GDDR6 prefix stage (fallback when ws.Buf10K tail < pStart)
-	kvPfStageActiveCapP int // active compact stage slot capacity (ws.Buf10K tail alias or kvPfStageCapP)
-	kvPfStageReadyP     int // number of prefix pages staged for kvPfStageLayer
-	kvPfStageLayer      int
-	kvPfStageK          *vk.Buffer
-	kvPfStageV          *vk.Buffer
-	kvPfStageKSc        *vk.Buffer
-	kvPfStageVSc        *vk.Buffer
-	kvPfStageKBDA       uint64 // active stage BDAs (zero-VRAM aliased inside ws.Buf10K tail for INT8, or kvPfStage* buffers)
-	kvPfStageVBDA       uint64
-	kvPfStageKScBDA     uint64
-	kvPfStageVScBDA     uint64
-	cpStageBuf       *vk.Buffer // reusable HOST_CACHED staging buffer for off-heap 16K prefix checkpoints (~112 MiB, lazy)
-	hCPStage         []byte
-	checkpointIntv   int
-	optInFast        bool  // true = OPTIN=1 (fast INT8/Q16 Prefill); false = OPTIN=0 (deterministic FP32/FP16 Prefill)
-	qsaLayerIdx      []int // layer -> 0..11 index for QSA layers (-1 for GDN)
+	kvQuant              KVQuantMode
+	kvFlags              uint32
+	maxCtx               int
+	ropeInvFreq          [32]float32
+	ropeMScale           float32
+	ropeInvFreqBuf       *vk.Buffer
+	kvQueue              uint32
+	kvPool               *vk.CommandPool
+	kvCB                 *vk.CommandBuffer
+	kvSem                *vk.TimelineSemaphore
+	kvSemSeq             uint64
+	kvPrefetchSig        uint64
+	kvPrefetchLayer      int
+	kvSlotMapBuf         *vk.Buffer
+	hKVSlotMap           []uint32
+	kvLogMapBuf          *vk.Buffer
+	hKVLogMap            []uint32
+	kvDecSlotBuf         [12]*vk.Buffer
+	hKVDecSlot           [12][]uint32
+	kvPfStageCapP        int // shared single-layer DEVICE_LOCAL GDDR6 prefix stage (fallback when ws.Buf10K tail < pStart)
+	kvPfStageActiveCapP  int // active compact stage slot capacity (ws.Buf10K tail alias or kvPfStageCapP)
+	kvPfStageReadyP      int // number of prefix pages staged for kvPfStageLayer
+	kvPfStageLayer       int
+	kvPfStageK           *vk.Buffer
+	kvPfStageV           *vk.Buffer
+	kvPfStageKSc         *vk.Buffer
+	kvPfStageVSc         *vk.Buffer
+	kvPfStageKBDA        uint64 // active stage BDAs (zero-VRAM aliased inside ws.Buf10K tail for INT8, or kvPfStage* buffers)
+	kvPfStageVBDA        uint64
+	kvPfStageKScBDA      uint64
+	kvPfStageVScBDA      uint64
+	cpStageBuf           *vk.Buffer // reusable HOST_CACHED staging buffer for off-heap 16K prefix checkpoints (~112 MiB, lazy)
+	hCPStage             []byte
+	checkpointIntv       int
+	optInFast            bool  // true = OPTIN=1 (fast INT8/Q16 Prefill); false = OPTIN=0 (deterministic FP32/FP16 Prefill)
+	qsaLayerIdx          []int // layer -> 0..11 index for QSA layers (-1 for GDN)
 
 	// Phase 4 adaptive VRAM cache + speculative drafter + Phase 5 CoopMatrix Prefill + Phase 7 Resident Megakernel
 	adapt              *AdaptiveCache
@@ -511,14 +516,14 @@ type Engine struct {
 	elasticSysRAMKeepMiB uint64           // configured SysRAM headroom in MiB (from Options.ElasticSysRAMKeepMiB)
 	ownRegionShed        bool             // true after Stage-2 own_region shed until VRAM expert cache fully recovers
 	pfAutoSpilledSegs    int              // VRAM expert segments temporarily borrowed by large Prefill (restored on Decode entry)
-	spillSegs           map[int]*SpillSegment
-	nextSpillID         int
-	elasticBounceBuf    *vk.Buffer
-	elasticBounceMem    []byte
-	elasticPool         *vk.CommandPool
-	elasticCB           *vk.CommandBuffer
-	spillCompactions    int64
-	spillReclaimedBytes int64
+	spillSegs            map[int]*SpillSegment
+	nextSpillID          int
+	elasticBounceBuf     *vk.Buffer
+	elasticBounceMem     []byte
+	elasticPool          *vk.CommandPool
+	elasticCB            *vk.CommandBuffer
+	spillCompactions     int64
+	spillReclaimedBytes  int64
 
 	// Phase 2 background RAM expansion coordination (cleanly cancelled on Close)
 	elasticMu    sync.RWMutex // guards vramSegs, ramSegs, spillSegs, pf.ws/ring, vramFloorBytes, ownRegionShed (lock order: mu -> elasticMu -> locMu)
@@ -590,68 +595,68 @@ type Engine struct {
 	scPLEVal      *vk.Buffer
 	scLogits      *vk.Buffer
 	scLogitsDev   *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT, VocabSize] F32 for zero-PCIe greedy GPU argmax!
-	scArgmaxPart     *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
-	scTop1Out        *vk.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
-	scTopKPart       *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 4096 * 8] B Stage-1 Top-K partials
+	scArgmaxPart  *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
+	scTop1Out     *vk.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
+	scTopKPart    *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 4096 * 8] B Stage-1 Top-K partials
 
 	// GPU Decode QSA Block Indexer (Issue #18 & #35: zero-sync 2K..1M OpSDot Scorer + Multi-WG 0-ULP Top-K)
-	disableGPUDecodeIdx    bool
-	pipeDecIdxNormQ        *vk.ComputePipeline
-	pipeDecIdxPoolTail     *vk.ComputePipeline
-	pipeDecIdxScorer       *vk.ComputePipeline
-	pipeDecIdxTopK         *vk.ComputePipeline
-	pipeDecIdxTopKHist     *vk.ComputePipeline
-	pipeDecIdxTopKFilter   *vk.ComputePipeline
-	pipeDecIdxTopKFinish   *vk.ComputePipeline
-	scDecIdxQDev           *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 128] f32 (32 KiB)
-	scDecIdxQS8            *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 36] u32 packed S8 Q + scale (9 KiB)
-	scDecIdxHist           *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 2052] u32 Multi-WG Top-K histogram & counters (128 KiB)
-	scDecIdxCand           *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 16384*2] u32 compacted Top-K candidates (2 MiB)
-	scDecIdxTailK          *vk.Buffer // ReBAR/HOST_CACHED [12, 3, 128] f32 (18 KiB)
-	hDecIdxTailK           []float32
-	scDecIdxChosen         *vk.Buffer // HOST_CACHED [12, MaxBatchT, 512] u32 (384 KiB)
-	hDecIdxChosen          []uint32
-	scDecIdxScores         *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] Vec4U32 (lazily grown, max 8 MiB at 1M)
-	scDecIdxGroupMax       *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] f32 (lazily grown, max 2 MiB at 1M)
-	decIdxCapBlocks        int
-	decIdxBufGen           uint64
-	scSampleParam    *vk.Buffer // HOST_COHERENT 256 B GPUSampleParam for zero-rerecord CBs
-	scPenaltyEntries *vk.Buffer // HOST_COHERENT [GPUSampleMaxPenalties * 8] B (tokID, baseCnt) pairs
-	scSampleOut      *vk.Buffer // HOST_CACHED 128 B GPUSampleOut
-	scESPFlag     *vk.Buffer
-	scWidths      *vk.Buffer
-	scPos3D       *vk.Buffer
-	scHitPlan     *vk.Buffer
-	scHitRange    *vk.Buffer
-	scUniqPlan    *vk.Buffer
-	scHitReduce   *vk.Buffer
-	scExpDownTmp  *vk.Buffer
-	scShGateDot   *vk.Buffer
-	scGDNWork     *vk.Buffer
-	scGDNLog      [36]*vk.Buffer
-	scGDNQKV      [36]*vk.Buffer
-	scratchAll    []*vk.Buffer
+	disableGPUDecodeIdx  bool
+	pipeDecIdxNormQ      *vk.ComputePipeline
+	pipeDecIdxPoolTail   *vk.ComputePipeline
+	pipeDecIdxScorer     *vk.ComputePipeline
+	pipeDecIdxTopK       *vk.ComputePipeline
+	pipeDecIdxTopKHist   *vk.ComputePipeline
+	pipeDecIdxTopKFilter *vk.ComputePipeline
+	pipeDecIdxTopKFinish *vk.ComputePipeline
+	scDecIdxQDev         *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 128] f32 (32 KiB)
+	scDecIdxQS8          *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 36] u32 packed S8 Q + scale (9 KiB)
+	scDecIdxHist         *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 2052] u32 Multi-WG Top-K histogram & counters (128 KiB)
+	scDecIdxCand         *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 16384*2] u32 compacted Top-K candidates (2 MiB)
+	scDecIdxTailK        *vk.Buffer // ReBAR/HOST_CACHED [12, 3, 128] f32 (18 KiB)
+	hDecIdxTailK         []float32
+	scDecIdxChosen       *vk.Buffer // HOST_CACHED [12, MaxBatchT, 512] u32 (384 KiB)
+	hDecIdxChosen        []uint32
+	scDecIdxScores       *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] Vec4U32 (lazily grown, max 8 MiB at 1M)
+	scDecIdxGroupMax     *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] f32 (lazily grown, max 2 MiB at 1M)
+	decIdxCapBlocks      int
+	decIdxBufGen         uint64
+	scSampleParam        *vk.Buffer // HOST_COHERENT 256 B GPUSampleParam for zero-rerecord CBs
+	scPenaltyEntries     *vk.Buffer // HOST_COHERENT [GPUSampleMaxPenalties * 8] B (tokID, baseCnt) pairs
+	scSampleOut          *vk.Buffer // HOST_CACHED 128 B GPUSampleOut
+	scESPFlag            *vk.Buffer
+	scWidths             *vk.Buffer
+	scPos3D              *vk.Buffer
+	scHitPlan            *vk.Buffer
+	scHitRange           *vk.Buffer
+	scUniqPlan           *vk.Buffer
+	scHitReduce          *vk.Buffer
+	scExpDownTmp         *vk.Buffer
+	scShGateDot          *vk.Buffer
+	scGDNWork            *vk.Buffer
+	scGDNLog             [36]*vk.Buffer
+	scGDNQKV             [36]*vk.Buffer
+	scratchAll           []*vk.Buffer
 
 	// Host mapped views of ReBAR scratch
-	hR           []float32
-	hX           []float32
-	hCPUMiss     []float32
-	hIdxQ        []float32
-	hIdxKRaw     []float32
-	hSel         []uint32
-	hLiveBasePos []uint32
-	hWidths      []uint32
-	hPos3D       []uint32
-	hRouter      []float32
-	hHitPlan     []spirv.BatchHitPlanEntry
-	hHitRange    []spirv.BatchTokenRange
-	hUniqPlan    []spirv.UniqueExpertPlanEntry
-	hHitReduce   []spirv.HitReduceEntry
-	hShGateDot   []float32
-	hESPFlag     []uint32
-	hPLEEmb      []float32
-	hPLEKey      []float32
-	hPLEVal      []float32
+	hR              []float32
+	hX              []float32
+	hCPUMiss        []float32
+	hIdxQ           []float32
+	hIdxKRaw        []float32
+	hSel            []uint32
+	hLiveBasePos    []uint32
+	hWidths         []uint32
+	hPos3D          []uint32
+	hRouter         []float32
+	hHitPlan        []spirv.BatchHitPlanEntry
+	hHitRange       []spirv.BatchTokenRange
+	hUniqPlan       []spirv.UniqueExpertPlanEntry
+	hHitReduce      []spirv.HitReduceEntry
+	hShGateDot      []float32
+	hESPFlag        []uint32
+	hPLEEmb         []float32
+	hPLEKey         []float32
+	hPLEVal         []float32
 	hLogits         []float32
 	hTop1Out        []uint32
 	hSampleParam    *spirv.GPUSampleParam
@@ -1093,6 +1098,7 @@ func (e *Engine) Close() {
 		e.vkCtx.DestroyComputePipeline(e.pipeSamplePenalty)
 		e.vkCtx.DestroyComputePipeline(e.pipeSampleTopKS1)
 		e.vkCtx.DestroyComputePipeline(e.pipeSampleVerifyS2)
+		e.vkCtx.DestroyComputePipeline(e.pipeMTPSampleS2Gate)
 		e.vkCtx.DestroyComputePipeline(e.pipeQ8Coop)
 		e.vkCtx.DestroyComputePipeline(e.pipeQ8CoopV4)
 		e.vkCtx.DestroyComputePipeline(e.pipeQ6Coop)
@@ -1302,6 +1308,10 @@ func (e *Engine) compilePipelines() error {
 		return fmt.Errorf("SampleVerifyS2: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeSampleVerifyS2, "SampleVerifyS2")
+	if e.pipeMTPSampleS2Gate, errPipe = e.vkCtx.CreateComputePipeline(spirv.MTPSampleStage2GateShader(true), uint32(unsafe.Sizeof(spirv.MTPSampleGatePushConst{})), 32); errPipe != nil {
+		return fmt.Errorf("MTPSampleS2Gate: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeMTPSampleS2Gate, "MTPSampleS2Gate")
 	if e.pipeQ8Coop, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_CoopFP16V3Shader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
 		return fmt.Errorf("MatVecQ8_0_SoA_CoopFP16V3: %w", errPipe)
 	}
@@ -2825,11 +2835,11 @@ type GenerateRequest struct {
 
 // GenerateResult returns generated tokens and timing stats.
 type GenerateResult struct {
-	Tokens        []int32
-	Text          string // UTF-8-clean emitted text (truncated before StoppedString when matched)
-	StoppedString string // non-empty when generation stopped due to matching a StopStrings entry
-	StopToken     int32  // stop token ID (e.g. TokenEOS=248046 or TokenBOS=248044) when stopped by isStop
-	StopSource    string // diagnostic source of termination (e.g. spec_gpu+mtp, t1_gpu, first_token, stop_string, max_tokens)
+	Tokens         []int32
+	Text           string // UTF-8-clean emitted text (truncated before StoppedString when matched)
+	StoppedString  string // non-empty when generation stopped due to matching a StopStrings entry
+	StopToken      int32  // stop token ID (e.g. TokenEOS=248046 or TokenBOS=248044) when stopped by isStop
+	StopSource     string // diagnostic source of termination (e.g. spec_gpu+mtp, t1_gpu, first_token, stop_string, max_tokens)
 	PromptTokens   int
 	CachedPrefix   int
 	PrefillMS      float64
@@ -3282,6 +3292,8 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			}
 			var drafts []int32
 			usedSuffixDraft := false
+			draftDistSteps := 0
+			var draftDistBDA uint64
 			if !e.disableSpeculative && rem > 1 {
 				tDH := time.Now()
 				maxD := rem - 1
@@ -3356,7 +3368,20 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					if specK > maxD {
 						specK = maxD
 					}
+					var mtpSamp *MTPDraftSampling
+					if !isPureGreedy && effectiveTemperature(req.Sampling, inThinking) > 0 && os.Getenv("SINFERENCE_MTP_DIRAC") != "1" {
+						mtpSamp = &MTPDraftSampling{
+							Params:     req.Sampling,
+							InThinking: inThinking,
+							StartPos:   uint64(st.Pos) + 1,
+						}
+					}
 					minCum := float32(MTPDefaultCum)
+					if mtpSamp != nil {
+						// Under full-distribution Leviathan/Chen sampling, step acceptance is 1-TVD(p,q)
+						// rather than bounded by top1Prob; avoid premature early-stop on high-entropy tokens.
+						minCum = 0.0
+					}
 					if e.mtpCumOverride > 0 {
 						minCum = e.mtpCumOverride
 					} else if v := os.Getenv("SINFERENCE_MTP_CUM"); v != "" {
@@ -3367,15 +3392,19 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					var md []int32
 					var errMTP error
 					if gpuRValid {
-						md, errMTP = e.mtp.DraftFromGPUR(baseTok, lastR, st.Pos-1, specK, minCum)
+						md, errMTP = e.mtp.DraftFromGPURWithSampling(baseTok, lastR, st.Pos-1, specK, minCum, mtpSamp)
 					} else {
-						md, errMTP = e.mtp.Draft(baseTok, lastR, st.Pos-1, specK, minCum)
+						md, errMTP = e.mtp.DraftWithSampling(baseTok, lastR, st.Pos-1, specK, minCum, mtpSamp)
 					}
 					gpuRValid = false
 					if errMTP == nil {
 						usedMTPDraft = true // step 0 saved (baseTok, lastR) into MTP KV at st.Pos-1!
 						if len(md) > 0 {
 							drafts = md
+							if e.mtp.lastDraftDistSteps > 0 && e.mtp.scDraftDist != nil {
+								draftDistSteps = e.mtp.lastDraftDistSteps
+								draftDistBDA = e.mtp.scDraftDist.BDA
+							}
 							// Phase 22 Hybrid MTP+Suffix Extension: if MTP's drafted tail lands on a high-confidence 6+-gram
 							// from the prompt or prior output, extend for FREE (capped to T<=8 to stay on 1-CB VkEvent Chain47!).
 							// MinOrder=6 prevents noisy 4-gram Prose false positives that would drop off the T<=5 fast path.
@@ -3427,7 +3456,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					}
 				} else if e.canUseGPUSampling(req.Sampling, penCount) {
 					specPath = "spec_gpu"
-					e.prepareGPUSampleParam(req.Sampling, len(win), drafts, basePos+1, inThinking, hasThinkTempSplit, true, penCount, penIdx)
+					e.prepareGPUSampleParam(req.Sampling, len(win), drafts, basePos+1, inThinking, hasThinkTempSplit, true, penCount, penIdx, draftDistSteps, draftDistBDA)
 					if _, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, false, true, false, nil); err != nil {
 						return nil, fmt.Errorf("spec verify batch gpu-sample (T=%d): %w", len(win), err)
 					}
@@ -3452,7 +3481,12 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					vr = speculative.VerifyWindowStochastic(
 						winLogits, e.Cfg.VocabSize, drafts, basePos, inThinking, hasThinkTempSplit,
 						func(row []float32, draftTok int32, inThink bool, pos uint64) (bool, int32) {
-							ok, tok := VerifyDraftTokenStochasticWithPenalties(row, winCounts, draftTok, req.Sampling, inThink, pos)
+							var qDist *spirv.DraftDistStep
+							stepIdx := int(pos - (basePos + 1))
+							if stepIdx >= 0 && stepIdx < draftDistSteps && e.mtp != nil && e.mtp.hDraftDist != nil {
+								qDist = &e.mtp.hDraftDist[stepIdx]
+							}
+							ok, tok := VerifyDraftTokenStochasticFullDistWithPenalties(row, winCounts, draftTok, qDist, req.Sampling, inThink, pos)
 							if hasPenalties {
 								winCounts[tok]++
 							}
@@ -3547,7 +3581,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					nextID = topIDsBuf[0]
 				} else if e.canUseGPUSampling(req.Sampling, penCount) {
 					t1Path = "t1_gpu"
-					e.prepareGPUSampleParam(req.Sampling, 1, nil, uint64(st.Pos)+1, inThinking, hasThinkTempSplit, false, penCount, penIdx)
+					e.prepareGPUSampleParam(req.Sampling, 1, nil, uint64(st.Pos)+1, inThinking, hasThinkTempSplit, false, penCount, penIdx, 0, 0)
 					if _, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, false, true, false, nil); err != nil {
 						return nil, fmt.Errorf("decode step gpu-sample: %w", err)
 					}

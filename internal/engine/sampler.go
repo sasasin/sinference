@@ -4,6 +4,7 @@ import (
 	"math"
 	"sort"
 
+	"github.com/sasasin/sinference/internal/spirv"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
@@ -90,6 +91,14 @@ func VerifyDraftTokenStochasticWithPenalties(logits []float32, counts map[int32]
 	restore := applyPenaltiesTemporarily(logits, counts, params)
 	defer restore()
 	return VerifyDraftTokenStochastic(logits, draftTok, params, inThinking, pos)
+}
+
+// VerifyDraftTokenStochasticFullDistWithPenalties runs full-distribution Leviathan/Chen rejection sampling
+// against draft distribution qDist (or Dirac-delta when qDist == nil || qDist.Count == 0) with active penalties.
+func VerifyDraftTokenStochasticFullDistWithPenalties(logits []float32, counts map[int32]int, draftTok int32, qDist *spirv.DraftDistStep, params SamplingParams, inThinking bool, pos uint64) (bool, int32) {
+	restore := applyPenaltiesTemporarily(logits, counts, params)
+	defer restore()
+	return VerifyDraftTokenStochasticFullDist(logits, draftTok, qDist, params, inThinking, pos)
 }
 
 // splitMix64 returns a deterministic uniform float64 in [0, 1) for (seed, pos).
@@ -317,6 +326,7 @@ func Sample(logits []float32, params SamplingParams, inThinking bool, pos uint64
 // for a deterministic draft token d (draft distribution q(x) = 1[x==d]):
 //   - Accepts d with probability p(d) (exact target probability after temp/top_k/top_p).
 //   - On rejection, resamples from exact normalized residual p(x)/(1-p(d)) for x != d.
+//
 // Marginal distribution is mathematically 100% identical to Sample(logits, params, inThinking, pos)!
 func VerifyDraftTokenStochastic(logits []float32, draftTok int32, params SamplingParams, inThinking bool, pos uint64) (accepted bool, tok int32) {
 	temp := effectiveTemperature(params, inThinking)
@@ -367,6 +377,76 @@ func VerifyDraftTokenStochastic(logits []float32, draftTok int32, params Samplin
 		}
 	}
 	return false, lastOther
+}
+
+// VerifyDraftTokenStochasticFullDist performs mathematically lossless full-distribution Leviathan/Chen
+// rejection sampling for a draft token d ~ q:
+//   - Accepts d with probability min(1, p(d)/q(d)).
+//   - On rejection, resamples from exact normalized residual norm(max(0, p(x) - q(x))).
+//
+// Falls back to Dirac-delta VerifyDraftTokenStochastic when qDist is nil or empty.
+func VerifyDraftTokenStochasticFullDist(logits []float32, draftTok int32, qDist *spirv.DraftDistStep, params SamplingParams, inThinking bool, pos uint64) (accepted bool, tok int32) {
+	if qDist == nil || qDist.Count == 0 || qDist.DraftProb <= 0 {
+		return VerifyDraftTokenStochastic(logits, draftTok, params, inThinking, pos)
+	}
+	temp := effectiveTemperature(params, inThinking)
+	if temp <= 0 {
+		return VerifyDraftTokenStochastic(logits, draftTok, params, inThinking, pos)
+	}
+
+	cands, probs := filteredDistribution(logits, temp, params.TopK, params.TopP)
+	pDraft := 0.0
+	for i, c := range cands {
+		if c.id == draftTok {
+			pDraft = probs[i]
+			break
+		}
+	}
+	qDraft := qDist.DraftProb
+	uAccept := deterministicRand(params.Seed, pos)
+	if pDraft >= qDraft || uAccept*qDraft < pDraft {
+		return true, draftTok
+	}
+
+	qCnt := int(qDist.Count)
+	if qCnt > spirv.GPUSampleMaxTopK {
+		qCnt = spirv.GPUSampleMaxTopK
+	}
+	remSum := 0.0
+	lastPos := cands[0].id
+	for i, c := range cands {
+		qVal := 0.0
+		for k := 0; k < qCnt; k++ {
+			if int32(qDist.IDs[k]) == c.id {
+				qVal = qDist.Probs[k]
+				break
+			}
+		}
+		r := probs[i] - qVal
+		if r > 0 {
+			probs[i] = r
+			remSum += r
+			lastPos = c.id
+		} else {
+			probs[i] = 0
+		}
+	}
+	if remSum <= 0 {
+		return true, draftTok
+	}
+	uRes := deterministicRand(params.Seed^0x517CC1B727220A95, pos)
+	target := uRes * remSum
+	var acc float64
+	for i, r := range probs {
+		if r <= 0 {
+			continue
+		}
+		acc += r
+		if target < acc {
+			return false, cands[i].id
+		}
+	}
+	return false, lastPos
 }
 
 // UpdateThinkingState tracks whether the token stream is currently inside <think>...</think>.
