@@ -1,8 +1,13 @@
 package elastic
 
 import (
+	"bytes"
+	"log"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/sasasin/sinference/internal/diag"
 )
 
 type fakeBackend struct {
@@ -18,6 +23,11 @@ type fakeBackend struct {
 	ramLoadedSegs   int
 	ramTotalSegs    int
 	spillMiB        uint64
+	vramExperts     int
+	ramExperts      int
+	spillExperts    int
+	ssdExperts      int
+	dropToSSDOnVRAM bool
 	unloadCalls     int
 	lastUnloadWhy   string
 	shrinkVRAMCalls int
@@ -51,6 +61,10 @@ func (f *fakeBackend) Snapshot() Snapshot {
 		RAMTotalSegs:      f.ramTotalSegs,
 		SpillBytes:        spB,
 		AtRAMFloor:        rMap == 0 && spB == 0,
+		VRAMExperts:       f.vramExperts,
+		RAMExperts:        f.ramExperts,
+		SpillExperts:      f.spillExperts,
+		SSDExperts:        f.ssdExperts,
 		CanGrowVRAM:       f.vramSegs < f.vramMaxSegs,
 		CanGrowRAM:        f.ramLoadedSegs < f.ramTotalSegs,
 		Phase2RAMReady:    true,
@@ -68,6 +82,15 @@ func (f *fakeBackend) ShrinkVRAM(segs int, _ uint64) (int, error) {
 	}
 	f.vramSegs -= segs
 	f.vramFreeMiB += uint64(segs) * SegmentMiB
+	movedExp := segs * 300
+	if f.vramExperts >= movedExp {
+		f.vramExperts -= movedExp
+		if f.dropToSSDOnVRAM {
+			f.ssdExperts += movedExp
+		} else {
+			f.spillExperts += movedExp
+		}
+	}
 	return segs, nil
 }
 
@@ -91,6 +114,13 @@ func (f *fakeBackend) GrowVRAMOne() (int, error) {
 	}
 	if f.vramSegs >= f.vramMaxSegs {
 		f.ownRegionShed = false
+	}
+	if f.spillExperts >= 300 {
+		f.spillExperts -= 300
+		f.vramExperts += 300
+	} else if f.ssdExperts >= 300 {
+		f.ssdExperts -= 300
+		f.vramExperts += 300
 	}
 	return 300, nil
 }
@@ -286,5 +316,208 @@ func TestManualReserveOverride(t *testing.T) {
 	// Clearing manual reserve reverts effective_keep back to auto 1280
 	if eff := ctrl.SetManualReserve(0); eff != 1280 {
 		t.Fatalf("effective keep after clear = %d, want 1280", eff)
+	}
+}
+
+func TestElasticEventLogsOnlyOnMovementAndPressureUnload(t *testing.T) {
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	origFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+	}()
+
+	// Default (diag.None) or unrelated category (diag.Req) must emit NO [elastic] logs.
+	prevDiag := diag.Set(diag.Req)
+	defer diag.Set(prevDiag)
+	fbMuted := &fakeBackend{
+		loaded:        true,
+		vramTotalMiB:  32768,
+		vramFreeMiB:   800,
+		vramSegs:      10,
+		vramFloorSegs: 2,
+		vramMaxSegs:   10,
+	}
+	ctrlMuted := NewController(Config{VRAMKeepMiB: 1280}, fbMuted)
+	tMuted := time.Date(2026, 12, 19, 11, 0, 0, 0, time.UTC)
+	ctrlMuted.Step(tMuted)
+	if act := ctrlMuted.Step(tMuted.Add(3 * time.Second)); act != ActionShrinkVRAM {
+		t.Fatalf("muted shrink got %s, want %s", act, ActionShrinkVRAM)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("expected no [elastic] log when diag=req, got %q", buf.String())
+	}
+
+	diag.Set(diag.Elastic)
+
+	fb := &fakeBackend{
+		loaded:        true,
+		vramTotalMiB:  32768,
+		vramFreeMiB:   800,
+		vramSegs:      10,
+		vramFloorSegs: 2,
+		vramMaxSegs:   10,
+		ownRegionMiB:  512,
+		ramAvailMiB:   8000,
+		ramLoadedSegs: 8,
+		ramTotalSegs:  10,
+		vramExperts:   3000,
+		ramExperts:    2400,
+		ssdExperts:    600,
+	}
+	ctrl := NewController(Config{
+		VRAMKeepMiB:       1280,
+		SysRAMKeepMiB:     4096,
+		PressureUnloadSec: 10,
+	}, fb)
+
+	t0 := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+
+	// Dwell ticks before 3s: no movement -> must emit NO logs.
+	for ms := 0; ms < 3000; ms += 500 {
+		if act := ctrl.Step(t0.Add(time.Duration(ms) * time.Millisecond)); act != ActionNone {
+			t.Fatalf("t=%dms: unexpected action %s", ms, act)
+		}
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("expected no log output on idle dwell ticks, got %q", buf.String())
+	}
+
+	// 1. Auto VRAM shrink (VRAM -> SysRAM)
+	if act := ctrl.Step(t0.Add(3 * time.Second)); act != ActionShrinkVRAM {
+		t.Fatalf("got %s, want %s", act, ActionShrinkVRAM)
+	}
+	line := strings.TrimSpace(buf.String())
+	for _, want := range []string{
+		"[elastic] event=move",
+		"dir=vram->sysram",
+		"action=shrink_vram",
+		"trigger=auto",
+		"segs=1",
+		"vram_free_mib=800->1312",
+		"vram_keep_mib=1280",
+		"vram_segs=10->9/10",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("shrink_vram log missing %q:\n%s", want, line)
+		}
+	}
+	buf.Reset()
+
+	// 2. Auto SysRAM shrink (SysRAM -> Storage)
+	fb.ramAvailMiB = 3000 // below low(4096)=3584
+	ctrl.Step(t0.Add(4 * time.Second))
+	if buf.Len() != 0 {
+		t.Fatalf("expected no log during ram dwell, got %q", buf.String())
+	}
+	if act := ctrl.Step(t0.Add(7 * time.Second)); act != ActionShrinkRAM {
+		t.Fatalf("got %s, want %s", act, ActionShrinkRAM)
+	}
+	line = strings.TrimSpace(buf.String())
+	for _, want := range []string{
+		"[elastic] event=move",
+		"dir=sysram->storage",
+		"action=shrink_ram",
+		"trigger=auto",
+		"segs=3",
+		"ram_avail_mib=3000->4536",
+		"sysram_keep_mib=4096",
+		"ram_segs=8->5/10",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("shrink_ram log missing %q:\n%s", want, line)
+		}
+	}
+	buf.Reset()
+
+	// 3. Auto VRAM grow (SysRAM -> VRAM) after quiet(5s) + dwell(3s)
+	fb.vramFreeMiB = 6000
+	fb.ramAvailMiB = 9000
+	ctrl.Step(t0.Add(8 * time.Second)) // starts vramHighSince & ramHighSince
+	if buf.Len() != 0 {
+		t.Fatalf("expected no log during quiet window, got %q", buf.String())
+	}
+	if act := ctrl.Step(t0.Add(12 * time.Second)); act != ActionGrowVRAM {
+		t.Fatalf("got %s, want %s", act, ActionGrowVRAM)
+	}
+	line = strings.TrimSpace(buf.String())
+	for _, want := range []string{
+		"[elastic] event=move",
+		"dir=sysram->vram",
+		"action=grow_vram",
+		"trigger=auto",
+		"segs=1",
+		"restored_experts=300",
+		"vram_segs=9->10/10",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("grow_vram log missing %q:\n%s", want, line)
+		}
+	}
+	buf.Reset()
+
+	// 4. Auto SysRAM grow (Storage -> SysRAM) after step_gap(1s)
+	if act := ctrl.Step(t0.Add(13 * time.Second)); act != ActionGrowRAM {
+		t.Fatalf("got %s, want %s", act, ActionGrowRAM)
+	}
+	line = strings.TrimSpace(buf.String())
+	for _, want := range []string{
+		"[elastic] event=move",
+		"dir=storage->sysram",
+		"action=grow_ram",
+		"trigger=auto",
+		"segs=1",
+		"loaded_experts=300",
+		"ram_segs=5->6/10",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("grow_ram log missing %q:\n%s", want, line)
+		}
+	}
+	buf.Reset()
+
+	// 5. Manual reserve shrink to floor + own_region shed + pressure unload
+	fb.vramSegs = 3
+	fb.vramFreeMiB = 200
+	fb.dropToSSDOnVRAM = true
+	ctrl.SetManualReserve(2048)
+	if act := ctrl.ApplyManualReserveNow(t0.Add(14 * time.Second)); act != ActionShedOwnRegion {
+		t.Fatalf("manual reserve got %s, want %s", act, ActionShedOwnRegion)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"[elastic] event=move dir=vram->storage action=shrink_vram trigger=manual_reserve",
+		"[elastic] event=shed action=shed_own_region trigger=manual_reserve freed_mib=512",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("manual shrink+shed logs missing %q:\n%s", want, out)
+		}
+	}
+	buf.Reset()
+
+	// 6. Extreme pressure unload after 10s at floor
+	fb.vramFreeMiB = 600
+	ctrl.Step(t0.Add(15 * time.Second))
+	if buf.Len() != 0 {
+		t.Fatalf("expected no log before pressure timeout, got %q", buf.String())
+	}
+	if act := ctrl.Step(t0.Add(25 * time.Second)); act != ActionPressureUnload {
+		t.Fatalf("got %s, want %s", act, ActionPressureUnload)
+	}
+	line = strings.TrimSpace(buf.String())
+	for _, want := range []string{
+		"[elastic] event=pressure_unload",
+		"reason=vram",
+		"pressure_s=10.0",
+		"threshold_s=10",
+		"vram_keep_mib=2048",
+		"unload_count=1",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("pressure_unload log missing %q:\n%s", want, line)
+		}
 	}
 }

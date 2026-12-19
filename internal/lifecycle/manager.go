@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sasasin/sinference/internal/diag"
 	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/vision"
@@ -65,6 +66,10 @@ type Manager struct {
 	inFlight    atomic.Int64
 
 	elasticCtrl *elastic.Controller
+
+	// Test hooks (nil in production -> engine.Load / vision.Load).
+	loadEngineFn func(engine.Options) (*engine.Engine, error)
+	loadVisionFn func(string) (*vision.Encoder, error)
 
 	stopCh chan struct{}
 	stopWG sync.WaitGroup
@@ -214,13 +219,20 @@ func (m *Manager) idleWatchdog() {
 			}
 			// 1. Standard idle-unload timeout check
 			m.mu.Lock()
+			idleDur := time.Since(m.lastActive)
 			shouldIdleUnload := m.cfg.IdleUnloadSec > 0 &&
 				m.state == StateReady &&
 				m.inFlight.Load() == 0 &&
-				time.Since(m.lastActive) >= time.Duration(m.cfg.IdleUnloadSec)*time.Second
+				idleDur >= time.Duration(m.cfg.IdleUnloadSec)*time.Second
 			m.mu.Unlock()
 			if shouldIdleUnload {
-				_ = m.unloadWithOpMuHeld()
+				if err := m.unloadWithOpMuHeld(); err == nil {
+					m.mu.Lock()
+					unloadCount := m.unloadCount
+					m.mu.Unlock()
+					diag.Printf(diag.Lifecycle, "[lifecycle] event=idle_unload idle_s=%.1f timeout_s=%d unload_count=%d",
+						idleDur.Seconds(), m.cfg.IdleUnloadSec, unloadCount)
+				}
 				m.opMu.Unlock()
 				continue
 			}
@@ -246,10 +258,23 @@ func (m *Manager) Load() error {
 		return nil
 	}
 	m.state = StateLoading
+	reload := m.unloadCount > 0
 	m.mu.Unlock()
+
+	diag.Printf(diag.Lifecycle, "[lifecycle] event=load_start reload=%v lazy=%v vision=%v",
+		reload, m.cfg.LazyLoad, m.cfg.MMProjPath != "")
 
 	tStart := time.Now()
 	engOpts := m.cfg.EngineOpts
+
+	loadEng := m.loadEngineFn
+	if loadEng == nil {
+		loadEng = engine.Load
+	}
+	loadVis := m.loadVisionFn
+	if loadVis == nil {
+		loadVis = vision.Load
+	}
 
 	var vis *vision.Encoder
 	var visErr error
@@ -262,11 +287,11 @@ func (m *Manager) Load() error {
 		go func() {
 			defer visWG.Done()
 			defer close(gate) // always close gate so Engine can never deadlock!
-			vis, visErr = vision.Load(m.cfg.MMProjPath)
+			vis, visErr = loadVis(m.cfg.MMProjPath)
 		}()
 	}
 
-	eng, engErr := engine.Load(engOpts)
+	eng, engErr := loadEng(engOpts)
 	visWG.Wait()
 
 	if engErr != nil || visErr != nil {
@@ -279,19 +304,39 @@ func (m *Manager) Load() error {
 		m.mu.Lock()
 		m.state = StateUnloaded
 		m.mu.Unlock()
+		var loadErr error
 		if engErr != nil {
-			return fmt.Errorf("engine load: %w", engErr)
+			loadErr = fmt.Errorf("engine load: %w", engErr)
+		} else {
+			loadErr = fmt.Errorf("vision load: %w", visErr)
 		}
-		return fmt.Errorf("vision load: %w", visErr)
+		diag.Printf(diag.Lifecycle, "[lifecycle] event=load_failed reload=%v dur_s=%.2f err=%v",
+			reload, time.Since(tStart).Seconds(), loadErr)
+		return loadErr
 	}
+
+	loadSec := time.Since(tStart).Seconds()
 
 	m.mu.Lock()
 	m.eng = eng
 	m.vis = vis
 	m.state = StateReady
 	m.lastActive = time.Now()
-	m.lastLoadSec = time.Since(tStart).Seconds()
+	m.lastLoadSec = loadSec
 	m.mu.Unlock()
+
+	if diag.Enabled(diag.Lifecycle) {
+		vramExp, ramExp, vramSegs, ramSegs := eng.Metrics.GetTierCounts()
+		phase2Ready := eng.Metrics.Phase2RAMReady.Load()
+		visionGateWait := eng.Metrics.VisionGateWaitSec
+		var visionDur float64
+		if vis != nil {
+			visionDur = vis.LoadDurationS
+		}
+		diag.Printf(diag.Lifecycle, "[lifecycle] event=load_ready reload=%v dur_s=%.2f vision=%v vision_s=%.2f gate_wait_s=%.2f vram_experts=%d vram_segs=%d ram_experts=%d ram_segs=%d phase2_ram_ready=%v",
+			reload, loadSec, vis != nil, visionDur, visionGateWait,
+			vramExp, vramSegs, ramExp, ramSegs, phase2Ready)
+	}
 	return nil
 }
 

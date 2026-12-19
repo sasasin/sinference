@@ -2830,11 +2830,13 @@ type GenerateResult struct {
 	StoppedString string // non-empty when generation stopped due to matching a StopStrings entry
 	StopToken     int32  // stop token ID (e.g. TokenEOS=248046 or TokenBOS=248044) when stopped by isStop
 	StopSource    string // diagnostic source of termination (e.g. spec_gpu+mtp, t1_gpu, first_token, stop_string, max_tokens)
-	PromptTokens  int
-	CachedPrefix  int
-	PrefillMS     float64
-	DecodeMS      float64
-	FinishReason  string
+	PromptTokens   int
+	CachedPrefix   int
+	PrefillMS      float64
+	PrefillTokPerS float64
+	DecodeMS       float64
+	DecodeTokPerS  float64
+	FinishReason   string
 }
 
 // tokenStreamEmitter guarantees valid UTF-8 chunks and exact stop-string holdback/truncation across BPE token boundaries.
@@ -3600,15 +3602,17 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	e.Metrics.SetLastDecode(decodeMS, decodeTokPerS)
 
 	return &GenerateResult{
-		Tokens:        gen,
-		Text:          emitter.emitted.String(),
-		StoppedString: emitter.stoppedStr,
-		StopToken:     stopToken,
-		StopSource:    stopSource,
-		PromptTokens:  len(req.PromptTokens),
-		CachedPrefix:  common,
-		PrefillMS:     prefillMS,
-		DecodeMS:      decodeMS,
-		FinishReason:  finishReason,
+		Tokens:         gen,
+		Text:           emitter.emitted.String(),
+		StoppedString:  emitter.stoppedStr,
+		StopToken:      stopToken,
+		StopSource:     stopSource,
+		PromptTokens:   len(req.PromptTokens),
+		CachedPrefix:   common,
+		PrefillMS:      prefillMS,
+		PrefillTokPerS: prefillTokPerS,
+		DecodeMS:       decodeMS,
+		DecodeTokPerS:  decodeTokPerS,
+		FinishReason:   finishReason,
 	}, nil
 }

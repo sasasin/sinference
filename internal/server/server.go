@@ -4,13 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/sasasin/sinference/internal/diag"
 	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/lifecycle"
@@ -207,7 +207,7 @@ func formatStopToken(eng *engine.Engine, stopTok int32) string {
 }
 
 func (s *Server) logRequestCompletion(endpoint, reqID string, stream bool, eng *engine.Engine, sp engine.SamplingParams, res *engine.GenerateResult, apiFinish string) {
-	if res == nil {
+	if res == nil || !diag.Enabled(diag.Req) {
 		return
 	}
 	tail := res.Tokens
@@ -218,9 +218,19 @@ func (s *Server) logRequestCompletion(endpoint, reqID string, stream bool, eng *
 	if src == "" {
 		src = "-"
 	}
-	log.Printf("[req] id=%s ep=%s stream=%v prompt=%d cached=%d gen=%d prefill_ms=%.1f decode_ms=%.1f finish=%s raw_finish=%s stop_tok=%s stop_src=%s temp=%.2f top_k=%d top_p=%.2f tail_toks=%v",
+	prefillTPS := res.PrefillTokPerS
+	if prefillTPS == 0 && res.PrefillMS > 0 {
+		if prefilled := res.PromptTokens - res.CachedPrefix; prefilled > 0 {
+			prefillTPS = float64(prefilled) / (res.PrefillMS / 1000.0)
+		}
+	}
+	decodeTPS := res.DecodeTokPerS
+	if decodeTPS == 0 && res.DecodeMS > 0 && len(res.Tokens) > 0 {
+		decodeTPS = float64(len(res.Tokens)) / (res.DecodeMS / 1000.0)
+	}
+	diag.Printf(diag.Req, "[req] id=%s ep=%s stream=%v prompt=%d cached=%d gen=%d prefill_ms=%.1f prefill_tps=%.1f decode_ms=%.1f decode_tps=%.1f finish=%s raw_finish=%s stop_tok=%s stop_src=%s temp=%.2f top_k=%d top_p=%.2f tail_toks=%v",
 		reqID, endpoint, stream, res.PromptTokens, res.CachedPrefix, len(res.Tokens),
-		res.PrefillMS, res.DecodeMS, apiFinish, res.FinishReason,
+		res.PrefillMS, prefillTPS, res.DecodeMS, decodeTPS, apiFinish, res.FinishReason,
 		formatStopToken(eng, res.StopToken), src, sp.Temperature, sp.TopK, sp.TopP, tail)
 }
 

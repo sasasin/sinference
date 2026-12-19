@@ -3,6 +3,8 @@ package elastic
 import (
 	"sync"
 	"time"
+
+	"github.com/sasasin/sinference/internal/diag"
 )
 
 const SegmentMiB uint64 = 512
@@ -235,18 +237,23 @@ func (c *Controller) ApplyManualReserveNow(now time.Time) Action {
 		segs = 1
 	}
 	shrunk, _ := c.backend.ShrinkVRAM(segs, c.cfg.SysRAMKeepMiB)
+	snapAfter := c.backend.Snapshot()
 	if shrunk > 0 {
 		c.vramShrinkCount++
 		c.lastShrinkAt = now
 		c.vramLowSince = time.Time{}
 		c.vramHighSince = time.Time{}
 		c.ramHighSince = time.Time{}
+		logShrinkVRAM("manual_reserve", shrunk, effVRAM, snap, snapAfter)
 	}
-	snapAfter := c.backend.Snapshot()
 	if snapAfter.VRAMFreeBytes>>20 < effVRAM && snapAfter.VRAMMappedBytes <= snapAfter.VRAMFloorSegBytes && snapAfter.OwnRegionBytes > 0 {
 		if freed := c.backend.ShedOwnRegion(); freed > 0 {
 			c.ownRegionShedCount++
 			c.lastShrinkAt = now
+			if diag.Enabled(diag.Elastic) {
+				snapPostShed := c.backend.Snapshot()
+				logShedOwnRegion("manual_reserve", freed, effVRAM, snapAfter, snapPostShed)
+			}
 			return ActionShedOwnRegion
 		}
 	}
@@ -301,6 +308,7 @@ func (c *Controller) Step(now time.Time) Action {
 		}
 		if c.cfg.PressureUnloadSec > 0 && now.Sub(c.pressureSince) >= time.Duration(c.cfg.PressureUnloadSec)*time.Second {
 			reason := c.pressureReason
+			elapsedSec := now.Sub(c.pressureSince).Seconds()
 			if err := c.backend.UnloadForPressure(reason); err == nil {
 				c.pressureUnloadCount++
 				c.lastUnloadReason = reason
@@ -310,6 +318,14 @@ func (c *Controller) Step(now time.Time) Action {
 				c.vramHighSince = time.Time{}
 				c.ramLowSince = time.Time{}
 				c.ramHighSince = time.Time{}
+				if diag.Enabled(diag.Elastic) {
+					snapAfter := c.backend.Snapshot()
+					diag.Printf(diag.Elastic, "[elastic] event=pressure_unload reason=%s pressure_s=%.1f threshold_s=%d vram_free_mib=%d->%d vram_keep_mib=%d ram_avail_mib=%d->%d sysram_keep_mib=%d unload_count=%d",
+						reason, elapsedSec, c.cfg.PressureUnloadSec,
+						vFreeMiB, snapAfter.VRAMFreeBytes>>20, effVRAM,
+						rAvailMiB, snapAfter.RAMAvailBytes>>20, sysKeep,
+						c.pressureUnloadCount)
+				}
 				return ActionPressureUnload
 			}
 		}
@@ -327,6 +343,7 @@ func (c *Controller) Step(now time.Time) Action {
 		}
 		if now.Sub(c.vramLowSince) >= c.cfg.DwellDuration {
 			var action Action = ActionNone
+			shrunk := 0
 			if snap.VRAMMappedBytes > snap.VRAMFloorSegBytes {
 				deficitMiB := uint64(0)
 				if vTarget > vFreeMiB {
@@ -336,7 +353,7 @@ func (c *Controller) Step(now time.Time) Action {
 				if segs < 1 {
 					segs = 1
 				}
-				shrunk, _ := c.backend.ShrinkVRAM(segs, sysKeep)
+				shrunk, _ = c.backend.ShrinkVRAM(segs, sysKeep)
 				if shrunk > 0 {
 					c.vramShrinkCount++
 					c.lastShrinkAt = now
@@ -345,10 +362,17 @@ func (c *Controller) Step(now time.Time) Action {
 			}
 			// Re-check for Stage-2 own_region shed ONLY if at VRAM expert floor AND still vram_free < keep
 			snapAfter := c.backend.Snapshot()
+			if shrunk > 0 {
+				logShrinkVRAM("auto", shrunk, effVRAM, snap, snapAfter)
+			}
 			if snapAfter.VRAMFreeBytes>>20 < effVRAM && snapAfter.VRAMMappedBytes <= snapAfter.VRAMFloorSegBytes && snapAfter.OwnRegionBytes > 0 {
 				if freed := c.backend.ShedOwnRegion(); freed > 0 {
 					c.ownRegionShedCount++
 					c.lastShrinkAt = now
+					if diag.Enabled(diag.Elastic) {
+						snapPostShed := c.backend.Snapshot()
+						logShedOwnRegion("auto", freed, effVRAM, snapAfter, snapPostShed)
+					}
 					action = ActionShedOwnRegion
 				}
 			}
@@ -384,6 +408,15 @@ func (c *Controller) Step(now time.Time) Action {
 				c.ramLowSince = time.Time{}
 				c.vramHighSince = time.Time{}
 				c.ramHighSince = time.Time{}
+				if diag.Enabled(diag.Elastic) {
+					snapAfter := c.backend.Snapshot()
+					diag.Printf(diag.Elastic, "[elastic] event=move dir=sysram->storage action=%s trigger=auto segs=%d ram_avail_mib=%d->%d sysram_keep_mib=%d ram_segs=%d->%d/%d spill_segs=%d->%d experts=vram:%d/ram:%d/spill:%d/ssd:%d",
+						ActionShrinkRAM, shrunk,
+						rAvailMiB, snapAfter.RAMAvailBytes>>20, sysKeep,
+						snap.RAMLoadedSegs, snapAfter.RAMLoadedSegs, snapAfter.RAMTotalSegs,
+						snap.SpillSegs, snapAfter.SpillSegs,
+						snapAfter.VRAMExperts, snapAfter.RAMExperts, snapAfter.SpillExperts, snapAfter.SSDExperts)
+				}
 				return ActionShrinkRAM
 			}
 			c.ramLowSince = time.Time{}
@@ -422,6 +455,19 @@ func (c *Controller) Step(now time.Time) Action {
 		if restored, err := c.backend.GrowVRAMOne(); err == nil && restored > 0 {
 			c.vramGrowCount++
 			c.lastGrowAt = now
+			if diag.Enabled(diag.Elastic) {
+				snapAfter := c.backend.Snapshot()
+				movedSegs := snapAfter.VRAMSegs - snap.VRAMSegs
+				if movedSegs <= 0 {
+					movedSegs = 1
+				}
+				diag.Printf(diag.Elastic, "[elastic] event=move dir=%s action=%s trigger=auto segs=%d restored_experts=%d vram_free_mib=%d->%d vram_keep_mib=%d vram_segs=%d->%d/%d ram_avail_mib=%d->%d experts=vram:%d/ram:%d/spill:%d/ssd:%d",
+					growVRAMDir(snap, snapAfter), ActionGrowVRAM, movedSegs, restored,
+					vFreeMiB, snapAfter.VRAMFreeBytes>>20, effVRAM,
+					snap.VRAMSegs, snapAfter.VRAMSegs, snapAfter.VRAMMaxSegs,
+					rAvailMiB, snapAfter.RAMAvailBytes>>20,
+					snapAfter.VRAMExperts, snapAfter.RAMExperts, snapAfter.SpillExperts, snapAfter.SSDExperts)
+			}
 			return ActionGrowVRAM
 		}
 	}
@@ -431,6 +477,18 @@ func (c *Controller) Step(now time.Time) Action {
 		if loaded, err := c.backend.GrowRAMOne(); err == nil && loaded > 0 {
 			c.ramGrowCount++
 			c.lastGrowAt = now
+			if diag.Enabled(diag.Elastic) {
+				snapAfter := c.backend.Snapshot()
+				movedSegs := snapAfter.RAMLoadedSegs - snap.RAMLoadedSegs
+				if movedSegs <= 0 {
+					movedSegs = 1
+				}
+				diag.Printf(diag.Elastic, "[elastic] event=move dir=storage->sysram action=%s trigger=auto segs=%d loaded_experts=%d ram_avail_mib=%d->%d sysram_keep_mib=%d ram_segs=%d->%d/%d experts=vram:%d/ram:%d/spill:%d/ssd:%d",
+					ActionGrowRAM, movedSegs, loaded,
+					rAvailMiB, snapAfter.RAMAvailBytes>>20, sysKeep,
+					snap.RAMLoadedSegs, snapAfter.RAMLoadedSegs, snapAfter.RAMTotalSegs,
+					snapAfter.VRAMExperts, snapAfter.RAMExperts, snapAfter.SpillExperts, snapAfter.SSDExperts)
+			}
 			return ActionGrowRAM
 		}
 	}
@@ -501,4 +559,47 @@ func (c *Controller) Status(now time.Time) Status {
 		RAMShrinkCount:      c.ramShrinkCount,
 		RAMGrowCount:        c.ramGrowCount,
 	}
+}
+
+func shrinkVRAMDir(before, after Snapshot) string {
+	spilled := after.SpillExperts > before.SpillExperts
+	dropped := after.SSDExperts > before.SSDExperts
+	switch {
+	case spilled && dropped:
+		return "vram->sysram+storage"
+	case dropped:
+		return "vram->storage"
+	default:
+		return "vram->sysram"
+	}
+}
+
+func growVRAMDir(before, after Snapshot) string {
+	fromRAM := (before.SpillExperts + before.RAMExperts) > (after.SpillExperts + after.RAMExperts)
+	fromSSD := before.SSDExperts > after.SSDExperts
+	switch {
+	case fromRAM && fromSSD:
+		return "sysram+storage->vram"
+	case fromSSD:
+		return "storage->vram"
+	default:
+		return "sysram->vram"
+	}
+}
+
+func logShrinkVRAM(trigger string, shrunk int, effVRAM uint64, before, after Snapshot) {
+	diag.Printf(diag.Elastic, "[elastic] event=move dir=%s action=%s trigger=%s segs=%d vram_free_mib=%d->%d vram_keep_mib=%d vram_segs=%d->%d/%d ram_avail_mib=%d->%d ram_segs=%d->%d/%d experts=vram:%d/ram:%d/spill:%d/ssd:%d",
+		shrinkVRAMDir(before, after), ActionShrinkVRAM, trigger, shrunk,
+		before.VRAMFreeBytes>>20, after.VRAMFreeBytes>>20, effVRAM,
+		before.VRAMSegs, after.VRAMSegs, after.VRAMMaxSegs,
+		before.RAMAvailBytes>>20, after.RAMAvailBytes>>20,
+		before.RAMLoadedSegs, after.RAMLoadedSegs, after.RAMTotalSegs,
+		after.VRAMExperts, after.RAMExperts, after.SpillExperts, after.SSDExperts)
+}
+
+func logShedOwnRegion(trigger string, freedBytes, effVRAM uint64, before, after Snapshot) {
+	diag.Printf(diag.Elastic, "[elastic] event=shed action=%s trigger=%s freed_mib=%d vram_free_mib=%d->%d vram_keep_mib=%d vram_segs=%d/%d",
+		ActionShedOwnRegion, trigger, freedBytes>>20,
+		before.VRAMFreeBytes>>20, after.VRAMFreeBytes>>20, effVRAM,
+		after.VRAMSegs, after.VRAMMaxSegs)
 }
