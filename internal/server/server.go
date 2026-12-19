@@ -710,6 +710,36 @@ type openAIChatRequest struct {
 	ExperimentalSpeedProjection bool   `json:"experimental_speed_projection"`
 }
 
+func openAIChatUsage(res *engine.GenerateResult) map[string]any {
+	cached := res.CachedPrefix
+	if cached < 0 {
+		cached = 0
+	}
+	return map[string]any{
+		"prompt_tokens":     res.PromptTokens,
+		"completion_tokens": len(res.Tokens),
+		"total_tokens":      res.PromptTokens + len(res.Tokens),
+		"prompt_tokens_details": map[string]any{
+			"cached_tokens": cached,
+		},
+	}
+}
+
+func openAIResponsesUsage(res *engine.GenerateResult) map[string]any {
+	cached := res.CachedPrefix
+	if cached < 0 {
+		cached = 0
+	}
+	return map[string]any{
+		"input_tokens":  res.PromptTokens,
+		"output_tokens": len(res.Tokens),
+		"total_tokens":  res.PromptTokens + len(res.Tokens),
+		"input_tokens_details": map[string]any{
+			"cached_tokens": cached,
+		},
+	}
+}
+
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	var req openAIChatRequest
 	if status, err := s.decodeRequestBody(w, r, &req); err != nil {
@@ -855,7 +885,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id": reqID, "object": "chat.completion", "created": created, "model": ModelID,
 			"choices": []map[string]any{{"index": 0, "message": msg, "finish_reason": finish}},
-			"usage":   map[string]any{"prompt_tokens": res.PromptTokens, "completion_tokens": len(res.Tokens), "total_tokens": res.PromptTokens + len(res.Tokens)},
+			"usage":   openAIChatUsage(res),
 		})
 		return
 	}
@@ -871,13 +901,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+	roleSent := false
 	sendChunk := func(delta map[string]any, finish *string) {
+		if !roleSent {
+			delta["role"] = "assistant"
+			roleSent = true
+		}
 		sendRaw(map[string]any{
 			"id": reqID, "object": "chat.completion.chunk", "created": created, "model": ModelID,
 			"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}},
 		})
 	}
-	sendChunk(map[string]any{"role": "assistant"}, nil)
 
 	spParser := NewStreamParser(enableThink)
 	tcIndex := 0
@@ -943,11 +977,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			sendRaw(map[string]any{
 				"id": reqID, "object": "chat.completion.chunk", "created": created, "model": ModelID,
 				"choices": []any{},
-				"usage": map[string]any{
-					"prompt_tokens":     res.PromptTokens,
-					"completion_tokens": len(res.Tokens),
-					"total_tokens":      res.PromptTokens + len(res.Tokens),
-				},
+				"usage":   openAIChatUsage(res),
 			})
 		}
 		s.logRequestCompletion("/v1/chat/completions", reqID, true, eng, sp, res, fin)
@@ -1160,7 +1190,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			"id": respID, "object": "response", "status": "completed", "model": ModelID,
 			"output_text": parsed.Content,
 			"output":      buildOutput(parsed),
-			"usage":       map[string]any{"input_tokens": res.PromptTokens, "output_tokens": len(res.Tokens), "total_tokens": res.PromptTokens + len(res.Tokens)},
+			"usage":       openAIResponsesUsage(res),
 		})
 		return
 	}
@@ -1270,7 +1300,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			"id": respID, "object": "response", "status": "completed", "model": ModelID,
 			"output_text": parsed.Content,
 			"output":      buildOutput(parsed),
-			"usage":       map[string]any{"input_tokens": res.PromptTokens, "output_tokens": len(res.Tokens), "total_tokens": res.PromptTokens + len(res.Tokens)},
+			"usage":       openAIResponsesUsage(res),
 		},
 	})
 	s.logRequestCompletion("/v1/responses", respID, true, eng, sp, res, "completed")
