@@ -3094,30 +3094,40 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	lastR := make([]float32, e.Cfg.HCD)
 	if len(toPrefill) >= prefill.MinPrefillTokens {
 		// Phase 5 Chunked CoopMatrix Prefill + Phase 19 Prefill Tail Coalescing (Spec §5.3 #5):
-		// If len(toPrefill) exceeds maxChunk by a tiny remainder (1..MaxBatchT), run full aligned chunks
-		// in PrefillChunk (avoiding an extra full-model PCIe expert pass!) and coalesce the trailing
-		// remainder into ONE low-latency ForwardBatch window!
-		ps, err := e.ensurePrefillReady(len(toPrefill))
-		if err != nil {
-			return nil, fmt.Errorf("ensurePrefillReady(%d tokens): %w", len(toPrefill), err)
+		// Do NOT call ensurePrefillReady(len(toPrefill)) here before PrefillChunk(); doing so
+		// serializes VRAM auto-spill ahead of Chunk 0 PLE O_DIRECT prefetch and bypasses
+		// planPrefillSpans workspace sizing! Predict maxChunk purely from live config/ws instead.
+		hasPLE := e.Cfg.PLELayer < e.Cfg.BlockCount && e.layers[e.Cfg.PLELayer].hasPLE && e.pleReader != nil
+		predMax := 16384
+		if e.pf != nil && e.pf.ws != nil && e.pf.ws.MaxTokens() > predMax {
+			predMax = e.pf.ws.MaxTokens()
 		}
-		maxChunk := ps.ws.MaxTokens()
-		if st.residentCells >= 512 && maxChunk > st.residentCells-4 {
-			maxChunk = ((st.residentCells - 4) / 4) * 4
-			if maxChunk < 256 {
-				maxChunk = 256
+		if st.residentCells >= 512 && predMax > st.residentCells-4 {
+			predMax = ((st.residentCells - 4) / 4) * 4
+			if predMax < 256 {
+				predMax = 256
 			}
 		}
 		tailRem := 0
-		if maxChunk >= 256 && len(toPrefill) > maxChunk {
-			if r := len(toPrefill) % maxChunk; r >= 1 && r <= MaxBatchT {
-				tailRem = r
+		if predMax >= 256 && len(toPrefill) > predMax {
+			// Only coalesce a tiny 1..MaxBatchT remainder when it would otherwise force an extra
+			// full-model PCIe expert streaming pass (account for head-start chunk 0 when PLE is active).
+			remLen := len(toPrefill)
+			if hasPLE && len(toPrefill) >= 6144 && predMax >= 4096 {
+				if ps := planPrefillSpans(len(toPrefill), predMax, true); len(ps) >= 2 {
+					remLen = len(toPrefill) - (ps[0].End - ps[0].Start)
+				}
+			}
+			if remLen > predMax {
+				if r := remLen % predMax; r >= 1 && r <= MaxBatchT {
+					tailRem = r
+				}
 			}
 		}
 		if tailRem > 0 {
 			mainPart := toPrefill[:len(toPrefill)-tailRem]
 			tailPart := toPrefill[len(toPrefill)-tailRem:]
-			if _, err = e.PrefillChunk(st, mainPart, false, req.ESPOn); err != nil {
+			if _, err := e.PrefillChunk(st, mainPart, false, req.ESPOn); err != nil {
 				return nil, fmt.Errorf("PrefillChunk(%d tokens): %w", len(mainPart), err)
 			}
 			var prevLastR []float32
@@ -3143,6 +3153,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			copy(lastR, st.LastR[lastIdx*e.Cfg.HCD:(lastIdx+1)*e.Cfg.HCD])
 			e.Metrics.PrefillTailCoalesced.Add(1)
 		} else {
+			var err error
 			logits, err = e.PrefillChunk(st, toPrefill, true, req.ESPOn)
 			if err != nil {
 				return nil, fmt.Errorf("PrefillChunk(%d tokens): %w", len(toPrefill), err)

@@ -514,11 +514,15 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, sl int, b *pendingAdaptBatch) {
 			}
 		}
 
-		// If hot came from an unpinned D2H SpillSegment and cold is NOT taking over its slot, decrement LiveCount.
-		// When canWriteColdToRAM is true, cold moves into hot's exact SpillSegment slot so LiveCount is unchanged!
-		if hot.Tier == TierSpill && !canWriteColdToRAM {
-			if sp, ok := e.spillSegs[hot.SegIdx]; ok && sp.LiveCount > 0 {
-				sp.LiveCount--
+		// Any swap touching a TierSpill segment mutates its original verbatim layout (either overwriting
+		// hot's slot with cold or vacating it), so invalidate contiguous whole-segment fast-restore.
+		if hot.Tier == TierSpill {
+			if sp, ok := e.spillSegs[hot.SegIdx]; ok && sp != nil {
+				sp.Contiguous = false
+				sp.Items = nil
+				if !canWriteColdToRAM && sp.LiveCount > 0 {
+					sp.LiveCount--
+				}
 			}
 		}
 
