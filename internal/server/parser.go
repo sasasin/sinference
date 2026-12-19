@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -308,6 +309,121 @@ func EncodePromptSegments(tok *tokenizer.Tokenizer, segs []PromptSegment) []int3
 		}
 		out = append(out, tok.Encode(seg.Text, seg.ParseSpecial)...)
 	}
+	return out
+}
+
+type cachedPromptSegment struct {
+	text         string
+	parseSpecial bool
+	ids          []int32
+}
+
+// PromptSegmentCache reuses exact tokenized slices for unchanged (Text, ParseSpecial) segments
+// across multi-turn requests while keeping memory bounded to the latest request.
+type PromptSegmentCache struct {
+	mu     sync.Mutex
+	tok    *tokenizer.Tokenizer
+	prev   []cachedPromptSegment
+	byHash map[uint64][]cachedPromptSegment
+}
+
+func hashPromptSegment(seg PromptSegment) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	if seg.ParseSpecial {
+		h ^= 1
+	}
+	h *= prime64
+	for i := 0; i < len(seg.Text); i++ {
+		h ^= uint64(seg.Text[i])
+		h *= prime64
+	}
+	return h
+}
+
+// Encode tokenizes segs bit-identically to EncodePromptSegments, reusing cached token slices
+// for any segment whose (Text, ParseSpecial) matches the previous request.
+func (c *PromptSegmentCache) Encode(tok *tokenizer.Tokenizer, segs []PromptSegment) []int32 {
+	if c == nil || tok == nil {
+		return EncodePromptSegments(tok, segs)
+	}
+	c.mu.Lock()
+	var prev []cachedPromptSegment
+	var byHash map[uint64][]cachedPromptSegment
+	if c.tok == tok {
+		prev = c.prev
+		byHash = c.byHash
+	} else {
+		c.tok = tok
+		c.prev = nil
+		c.byHash = nil
+	}
+	c.mu.Unlock()
+
+	nextSegs := make([]cachedPromptSegment, 0, len(segs))
+	nextMap := make(map[uint64][]cachedPromptSegment, len(segs))
+	estCap := 0
+	for i, seg := range segs {
+		if seg.Text == "" {
+			continue
+		}
+		if i < len(prev) && prev[i].parseSpecial == seg.ParseSpecial && prev[i].text == seg.Text {
+			estCap += len(prev[i].ids)
+		} else {
+			estCap += len(seg.Text)/3 + 4
+		}
+	}
+	out := make([]int32, 0, estCap)
+
+	idx := 0
+	for _, seg := range segs {
+		if seg.Text == "" {
+			continue
+		}
+		var ids []int32
+		hit := false
+		if idx < len(prev) && prev[idx].parseSpecial == seg.ParseSpecial && prev[idx].text == seg.Text {
+			ids = prev[idx].ids
+			hit = true
+		}
+		h := hashPromptSegment(seg)
+		if !hit && byHash != nil {
+			for _, cand := range byHash[h] {
+				if cand.parseSpecial == seg.ParseSpecial && cand.text == seg.Text {
+					ids = cand.ids
+					hit = true
+					break
+				}
+			}
+		}
+		if !hit {
+			ids = tok.Encode(seg.Text, seg.ParseSpecial)
+		}
+		out = append(out, ids...)
+		entry := cachedPromptSegment{text: seg.Text, parseSpecial: seg.ParseSpecial, ids: ids}
+		nextSegs = append(nextSegs, entry)
+		dup := false
+		for _, ex := range nextMap[h] {
+			if ex.parseSpecial == seg.ParseSpecial && ex.text == seg.Text {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			nextMap[h] = append(nextMap[h], entry)
+		}
+		idx++
+	}
+
+	c.mu.Lock()
+	if c.tok == tok {
+		c.prev = nextSegs
+		c.byHash = nextMap
+	}
+	c.mu.Unlock()
 	return out
 }
 

@@ -3198,6 +3198,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 
 	tDecode := time.Now()
 	var gen []int32
+	savedThinkEndCP := false
 	finishReason := "length"
 	var stopToken int32
 	stopSource := ""
@@ -3294,7 +3295,11 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			usedSuffixDraft := false
 			draftDistSteps := 0
 			var draftDistBDA uint64
-			if !e.disableSpeculative && rem > 1 {
+			// Priority 7-1: When baseTok is </think> after a sizable thinking block (>=128 tok),
+			// run a single T=1 commit so we can save a zero-copy checkpoint right at </think>
+			// (before any <tool_call> formatting differences can trigger a full rollback).
+			wantThinkEndBoundaryT1 := e.checkpointIntv > 0 && !savedThinkEndCP && baseTok == tokenizer.TokenThinkEnd && len(gen) >= 128
+			if !e.disableSpeculative && rem > 1 && !wantThinkEndBoundaryT1 {
 				tDH := time.Now()
 				maxD := rem - 1
 				if maxD > speculative.WideSuffixMaxK {
@@ -3567,6 +3572,26 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					inThinking = vr.EndThinking
 					// e.scR[0..CommitCount-1] STILL holds exact Layer-47 residuals in pure VRAM (CommitBatch never touches e.scR)!
 					gpuRValid = (e.mtp != nil && prevPendLen == 0 && vr.CommitCount-1 <= 6 && vr.LastRIndex == vr.CommitCount-1)
+					// Priority 7-1: If </think> was accepted inside this speculative window after >=128 generated tokens,
+					// save a lightweight checkpoint right here so downstream <tool_call> diffs reuse all thinking tokens.
+					if e.checkpointIntv > 0 && !savedThinkEndCP && len(gen) >= 128 {
+						committedThinkEnd := false
+						for _, t := range win[1:vr.CommitCount] {
+							if t == tokenizer.TokenThinkEnd {
+								committedThinkEnd = true
+								break
+							}
+						}
+						if committedThinkEnd {
+							copy(st.LastR[:e.Cfg.HCD], lastR)
+							if e.mtp != nil {
+								_ = e.mtp.FlushPendingKV()
+							}
+							gpuRValid = false
+							_ = e.SaveCheckpoint(st)
+							savedThinkEndCP = true
+						}
+					}
 				}
 			} else {
 				// Standard T=1 step (fast path!)
@@ -3600,6 +3625,14 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					}
 					copy(lastR, st.LastR[:e.Cfg.HCD])
 					gpuRValid = (len(e.mtp.pendToks) == 0)
+				}
+				if wantThinkEndBoundaryT1 {
+					if e.mtp != nil {
+						_ = e.mtp.FlushPendingKV()
+					}
+					gpuRValid = false
+					_ = e.SaveCheckpoint(st)
+					savedThinkEndCP = true
 				}
 				if isStop(nextID) {
 					finishReason = "stop"

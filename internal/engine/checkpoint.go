@@ -30,9 +30,10 @@ type PrefixCheckpoint struct {
 	lastR       []float32
 	pleConvHist [9][]float32
 
-	// QSA Indexer state across 12 QSA layers (flat slabs to minimize GC pointer count)
+	// QSA Indexer state across 12 QSA layers (st.idxPooled[l] is strictly append-only
+	// within a session, so checkpoints only record block counts + 0..3 trailing raw K rows —
+	// zero 300+ MiB Go heap copies!)
 	idxDead      [12][]float32
-	idxPoolFlat  [12][]float32
 	idxPoolCount [12]int
 	idxKTail     [12][][]float32 // trailing (Pos % 4) unpooled raw K rows
 	idxKRawLen   int
@@ -231,11 +232,6 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 		cp.idxDead[qi] = append([]float32(nil), st.idxDead[l]...)
 		nP := len(st.idxPooled[l]) / kd
 		cp.idxPoolCount[qi] = nP
-		if nP > 0 {
-			flat := make([]float32, nP*kd)
-			copy(flat, st.idxPooled[l][:nP*kd])
-			cp.idxPoolFlat[qi] = flat
-		}
 		remStart := nP * e.Cfg.CompressRatio
 		if remStart < st.idxKRaw[l].Len() {
 			tailN := st.idxKRaw[l].Len() - remStart
@@ -301,6 +297,18 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 	e.kvPfStageLayer = -1
 	e.kvPfStageReadyP = 0
 
+	// Verify append-only idxPooled invariant before mutating session state.
+	kd := e.Cfg.IdxKeyDim
+	for l := 0; l < e.Cfg.BlockCount; l++ {
+		if !e.layers[l].isQSA {
+			continue
+		}
+		qi := e.qsaLayerIdx[l]
+		if len(st.idxPooled[l]) < cp.idxPoolCount[qi]*kd {
+			return fmt.Errorf("RestoreCheckpoint: layer %d idxPooled len %d < checkpoint %d", l, len(st.idxPooled[l]), cp.idxPoolCount[qi]*kd)
+		}
+	}
+
 	slabBytes := uint64(len(cp.gpuSlab))
 	if err := e.ensureCheckpointStageBuf(slabBytes); err != nil {
 		return err
@@ -341,7 +349,6 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 		copy(st.pleConvHist[i], cp.pleConvHist[i])
 	}
 
-	kd := e.Cfg.IdxKeyDim
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if !e.layers[l].isQSA {
 			continue
@@ -349,23 +356,16 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 		qi := e.qsaLayerIdx[l]
 		copy(st.idxDead[l], cp.idxDead[qi])
 		nP := cp.idxPoolCount[qi]
-		if nP > 0 {
-			need := nP * kd
-			if cap(st.idxPooled[l]) >= need {
-				st.idxPooled[l] = st.idxPooled[l][:need]
-				copy(st.idxPooled[l], cp.idxPoolFlat[qi][:need])
-			} else {
-				flat := make([]float32, need)
-				copy(flat, cp.idxPoolFlat[qi][:need])
-				st.idxPooled[l] = flat
-			}
-		} else {
-			st.idxPooled[l] = st.idxPooled[l][:0]
+		need := nP * kd
+		st.idxPooled[l] = st.idxPooled[l][:need]
+		if len(st.idxPooledS8[l]) > need {
+			st.idxPooledS8[l] = st.idxPooledS8[l][:need]
 		}
-		st.idxPooledS8[l] = st.idxPooledS8[l][:0]
-		st.idxPooledSc[l] = st.idxPooledSc[l][:0]
-		if l < len(st.idxPoolS8Synced) {
-			st.idxPoolS8Synced[l] = 0
+		if len(st.idxPooledSc[l]) > nP {
+			st.idxPooledSc[l] = st.idxPooledSc[l][:nP]
+		}
+		if l < len(st.idxPoolS8Synced) && st.idxPoolS8Synced[l] > nP {
+			st.idxPoolS8Synced[l] = nP
 		}
 		if e.optInFast && nP > 0 && !e.gpuDecodeIdxEnabled() {
 			st.syncIdxPooledS8(l, kd)

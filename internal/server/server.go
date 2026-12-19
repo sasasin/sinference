@@ -70,6 +70,7 @@ type Server struct {
 	retryAfterSec int
 	maxBodyBytes  int64
 	hooks         *backendHooks
+	segCache      PromptSegmentCache
 	reqSeq        atomic.Int64
 	started       time.Time
 	mux           *http.ServeMux
@@ -151,7 +152,7 @@ func (s *Server) encodePromptSegments(eng *engine.Engine, segs []PromptSegment) 
 	if s.hooks != nil && s.hooks.encode != nil {
 		return s.hooks.encode(eng, joinPromptSegments(segs))
 	}
-	return EncodePromptSegments(eng.Tokenizer, segs)
+	return s.segCache.Encode(eng.Tokenizer, segs)
 }
 
 func (s *Server) maxContextLength(eng *engine.Engine) int {
