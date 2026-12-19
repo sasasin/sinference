@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
+
+	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
 // ToolCall represents a parsed structured tool invocation.
@@ -121,10 +124,20 @@ func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
 	return ToolCall{}, false
 }
 
+// PromptSegment is a piece of a rendered ChatML prompt with explicit special-token parsing mode.
+// Template control markup uses ParseSpecial=true; untrusted payload text (user/system/tool/assistant text,
+// reasoning, and tool arguments) uses ParseSpecial=false so literal control strings like "<|im_end|>",
+// "</think>", or "<tool_call>" inside code/logs are tokenized as ordinary BPE text instead of control tokens.
+type PromptSegment struct {
+	Text         string
+	ParseSpecial bool
+}
+
 // ChatMessage is a normalized message across OpenAI / Responses / Anthropic endpoints.
 type ChatMessage struct {
 	Role             string
 	Content          string
+	Parts            []PromptSegment // optional structured content parts (e.g. text + multimodal image spans)
 	ReasoningContent string
 	ToolCalls        []ToolCall
 	ToolCallID       string
@@ -135,23 +148,115 @@ type ChatTemplateOptions struct {
 	ReasoningEffort string // "", "low", "medium", "high", "xhigh"
 }
 
+type promptSegmentBuilder struct {
+	segs []PromptSegment
+}
+
+func (b *promptSegmentBuilder) add(text string, parseSpecial bool) {
+	if text == "" {
+		return
+	}
+	if n := len(b.segs); n > 0 && b.segs[n-1].ParseSpecial == parseSpecial {
+		b.segs[n-1].Text += text
+		return
+	}
+	b.segs = append(b.segs, PromptSegment{Text: text, ParseSpecial: parseSpecial})
+}
+
+func (b *promptSegmentBuilder) addText(text string) {
+	b.add(text, false)
+}
+
+func (b *promptSegmentBuilder) addSpecial(markup string) {
+	b.add(markup, true)
+}
+
+func (b *promptSegmentBuilder) addParts(parts []PromptSegment) {
+	for _, p := range parts {
+		b.add(p.Text, p.ParseSpecial)
+	}
+}
+
+func joinPromptSegments(segs []PromptSegment) string {
+	var sb strings.Builder
+	for _, s := range segs {
+		sb.WriteString(s.Text)
+	}
+	return sb.String()
+}
+
+// trimPromptSegments trims leading/trailing Unicode whitespace from text segments while preserving special segments.
+func trimPromptSegments(parts []PromptSegment) []PromptSegment {
+	if len(parts) == 0 {
+		return nil
+	}
+	out := make([]PromptSegment, len(parts))
+	copy(out, parts)
+	for len(out) > 0 && !out[0].ParseSpecial {
+		t := strings.TrimLeftFunc(out[0].Text, unicode.IsSpace)
+		if t != "" {
+			out[0].Text = t
+			break
+		}
+		out = out[1:]
+	}
+	for len(out) > 0 && !out[len(out)-1].ParseSpecial {
+		t := strings.TrimRightFunc(out[len(out)-1].Text, unicode.IsSpace)
+		if t != "" {
+			out[len(out)-1].Text = t
+			break
+		}
+		out = out[:len(out)-1]
+	}
+	return out
+}
+
+// EncodePromptSegments tokenizes rendered ChatML segments while only recognizing special tokens
+// in template/multimodal control segments.
+func EncodePromptSegments(tok *tokenizer.Tokenizer, segs []PromptSegment) []int32 {
+	var out []int32
+	for _, seg := range segs {
+		if seg.Text == "" {
+			continue
+		}
+		out = append(out, tok.Encode(seg.Text, seg.ParseSpecial)...)
+	}
+	return out
+}
+
 // RenderChatML formats messages and optional tool definitions using Qwen3.8 ChatML syntax.
 func RenderChatML(msgs []ChatMessage, tools []any, enableThinking bool) string {
 	return RenderChatMLWithOptions(msgs, tools, enableThinking, ChatTemplateOptions{})
 }
 
-// RenderChatMLWithOptions implements Shard 1 chat_template.jinja:
+// RenderChatMLSegments formats messages and optional tool definitions into segments with explicit
+// special-token parsing boundaries.
+func RenderChatMLSegments(msgs []ChatMessage, tools []any, enableThinking bool) []PromptSegment {
+	return RenderChatMLSegmentsWithOptions(msgs, tools, enableThinking, ChatTemplateOptions{})
+}
+
+// RenderChatMLWithOptions implements Shard 1 chat_template.jinja and returns the concatenated string.
+func RenderChatMLWithOptions(msgs []ChatMessage, tools []any, enableThinking bool, opts ChatTemplateOptions) string {
+	return joinPromptSegments(RenderChatMLSegmentsWithOptions(msgs, tools, enableThinking, opts))
+}
+
+// RenderChatMLSegmentsWithOptions implements Shard 1 chat_template.jinja:
 //   - Merges leading system/developer messages
 //   - Optional reasoning_effort system guidance when enableThinking==true
 //   - Tool definitions + <IMPORTANT> XML tool-calling instructions
 //   - Historical assistant <think>\n...\n</think>\n\n preservation + historical XML tool_calls
 //   - Consecutive role=="tool" messages merged into a single <|im_start|>user\n<tool_response>... turn
-func RenderChatMLWithOptions(msgs []ChatMessage, tools []any, enableThinking bool, opts ChatTemplateOptions) string {
+//   - Only template control tokens (and multimodal vision tokens in Parts) have ParseSpecial=true
+func RenderChatMLSegmentsWithOptions(msgs []ChatMessage, tools []any, enableThinking bool, opts ChatTemplateOptions) []PromptSegment {
 	var sysParts []string
 	var nonSys []ChatMessage
 	for _, m := range msgs {
 		if m.Role == "system" || m.Role == "developer" {
-			if t := strings.TrimSpace(m.Content); t != "" {
+			content := m.Content
+			if content == "" && len(m.Parts) > 0 {
+				content = joinPromptSegments(m.Parts)
+			}
+			if t := strings.TrimSpace(content); t != "" {
 				sysParts = append(sysParts, t)
 			}
 		} else {
@@ -174,35 +279,46 @@ func RenderChatMLWithOptions(msgs []ChatMessage, tools []any, enableThinking boo
 		}
 	}
 
-	var sb strings.Builder
+	var b promptSegmentBuilder
 	if len(tools) > 0 {
-		sb.WriteString("<|im_start|>system\n")
+		b.addSpecial("<|im_start|>")
+		b.addText("system\n")
 		if reasoningInstr != "" {
-			sb.WriteString(reasoningInstr)
-			sb.WriteString("\n\n")
+			b.addText(reasoningInstr)
+			b.addText("\n\n")
 		}
-		sb.WriteString("# Tools\n\nYou have access to the following functions:\n\n<tools>")
+		b.addText("# Tools\n\nYou have access to the following functions:\n\n<tools>")
 		for _, tool := range tools {
-			b, _ := json.Marshal(tool)
-			sb.WriteByte('\n')
-			sb.Write(b)
+			tb, _ := json.Marshal(tool)
+			b.addText("\n")
+			b.addText(string(tb))
 		}
-		sb.WriteString("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>")
+		b.addText("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n")
+		b.addSpecial("<tool_call>")
+		b.addText("\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n")
+		b.addSpecial("</tool_call>")
+		b.addText("\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ")
+		b.addSpecial("<tool_call>")
+		b.addSpecial("</tool_call>")
+		b.addText(" XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>")
 		if mergedSys != "" {
-			sb.WriteString("\n\n")
-			sb.WriteString(mergedSys)
+			b.addText("\n\n")
+			b.addText(mergedSys)
 		}
-		sb.WriteString("<|im_end|>\n")
+		b.addSpecial("<|im_end|>")
+		b.addText("\n")
 	} else if mergedSys != "" || reasoningInstr != "" {
-		sb.WriteString("<|im_start|>system\n")
+		b.addSpecial("<|im_start|>")
+		b.addText("system\n")
 		if reasoningInstr != "" {
-			sb.WriteString(reasoningInstr)
+			b.addText(reasoningInstr)
 			if mergedSys != "" {
-				sb.WriteString("\n\n")
+				b.addText("\n\n")
 			}
 		}
-		sb.WriteString(mergedSys)
-		sb.WriteString("<|im_end|>\n")
+		b.addText(mergedSys)
+		b.addSpecial("<|im_end|>")
+		b.addText("\n")
 	}
 
 	for i := 0; i < len(nonSys); i++ {
@@ -211,38 +327,58 @@ func RenderChatMLWithOptions(msgs []ChatMessage, tools []any, enableThinking boo
 		if role == "tool" {
 			// Match Shard 1 chat_template.jinja lines 159-170: merge consecutive tool responses into ONE user turn!
 			if i == 0 || nonSys[i-1].Role != "tool" {
-				sb.WriteString("<|im_start|>user")
+				b.addSpecial("<|im_start|>")
+				b.addText("user")
 			}
-			sb.WriteString("\n<tool_response>\n")
-			sb.WriteString(strings.TrimSpace(m.Content))
-			sb.WriteString("\n</tool_response>")
+			b.addText("\n")
+			b.addSpecial("<tool_response>")
+			b.addText("\n")
+			if len(m.Parts) > 0 {
+				b.addParts(trimPromptSegments(m.Parts))
+			} else {
+				b.addText(strings.TrimSpace(m.Content))
+			}
+			b.addText("\n")
+			b.addSpecial("</tool_response>")
 			if i == len(nonSys)-1 || nonSys[i+1].Role != "tool" {
-				sb.WriteString("<|im_end|>\n")
+				b.addSpecial("<|im_end|>")
+				b.addText("\n")
 			}
 			continue
 		}
 		if role == "assistant" {
 			// Match Shard 1 chat_template.jinja line 120: preserve <think>\n...\n</think>\n\n so multi-turn prefix cache matches!
-			sb.WriteString("<|im_start|>assistant\n<think>\n")
+			b.addSpecial("<|im_start|>")
+			b.addText("assistant\n")
+			b.addSpecial("<think>")
+			b.addText("\n")
 			if rc := strings.TrimSpace(m.ReasoningContent); rc != "" {
-				sb.WriteString(rc)
+				b.addText(rc)
 			}
-			sb.WriteString("\n</think>\n\n")
+			b.addText("\n")
+			b.addSpecial("</think>")
+			b.addText("\n\n")
 			contentTrim := strings.TrimSpace(m.Content)
-			sb.WriteString(contentTrim)
+			if contentTrim == "" && len(m.Parts) > 0 {
+				trimmedParts := trimPromptSegments(m.Parts)
+				contentTrim = strings.TrimSpace(joinPromptSegments(trimmedParts))
+				b.addParts(trimmedParts)
+			} else {
+				b.addText(contentTrim)
+			}
 			// Match Shard 1 lines 124-157: serialize historical tool_calls as Qwen3.8 XML
 			for ti, tc := range m.ToolCalls {
 				if ti == 0 {
 					if contentTrim != "" {
-						sb.WriteString("\n\n<tool_call>\n<function=")
-					} else {
-						sb.WriteString("<tool_call>\n<function=")
+						b.addText("\n\n")
 					}
 				} else {
-					sb.WriteString("\n<tool_call>\n<function=")
+					b.addText("\n")
 				}
-				sb.WriteString(tc.Name)
-				sb.WriteString(">\n")
+				b.addSpecial("<tool_call>")
+				b.addText("\n<function=")
+				b.addText(tc.Name)
+				b.addText(">\n")
 				if len(tc.Arguments) > 0 {
 					keys := make([]string, 0, len(tc.Arguments))
 					for k := range tc.Arguments {
@@ -251,35 +387,47 @@ func RenderChatMLWithOptions(msgs []ChatMessage, tools []any, enableThinking boo
 					sort.Strings(keys)
 					for _, k := range keys {
 						v := tc.Arguments[k]
-						sb.WriteString("<parameter=")
-						sb.WriteString(k)
-						sb.WriteString(">\n")
+						b.addText("<parameter=")
+						b.addText(k)
+						b.addText(">\n")
 						if s, ok := v.(string); ok {
-							sb.WriteString(s)
+							b.addText(s)
 						} else {
-							b, _ := json.Marshal(v)
-							sb.Write(b)
+							ab, _ := json.Marshal(v)
+							b.addText(string(ab))
 						}
-						sb.WriteString("\n</parameter>\n")
+						b.addText("\n</parameter>\n")
 					}
 				}
-				sb.WriteString("</function>\n</tool_call>")
+				b.addText("</function>\n")
+				b.addSpecial("</tool_call>")
 			}
-			sb.WriteString("<|im_end|>\n")
+			b.addSpecial("<|im_end|>")
+			b.addText("\n")
 			continue
 		}
-		sb.WriteString("<|im_start|>")
-		sb.WriteString(role)
-		sb.WriteByte('\n')
-		sb.WriteString(m.Content)
-		sb.WriteString("<|im_end|>\n")
+		b.addSpecial("<|im_start|>")
+		b.addText(role)
+		b.addText("\n")
+		if len(m.Parts) > 0 {
+			b.addParts(m.Parts)
+		} else {
+			b.addText(m.Content)
+		}
+		b.addSpecial("<|im_end|>")
+		b.addText("\n")
 	}
 
-	sb.WriteString("<|im_start|>assistant\n")
+	b.addSpecial("<|im_start|>")
+	b.addText("assistant\n")
 	if enableThinking {
-		sb.WriteString("<think>\n")
+		b.addSpecial("<think>")
+		b.addText("\n")
 	} else {
-		sb.WriteString("<think>\n\n</think>\n\n")
+		b.addSpecial("<think>")
+		b.addText("\n\n")
+		b.addSpecial("</think>")
+		b.addText("\n\n")
 	}
-	return sb.String()
+	return b.segs
 }

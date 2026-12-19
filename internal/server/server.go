@@ -145,11 +145,11 @@ func (s *Server) acquireEngine() (*engine.Engine, *vision.Encoder, func(), error
 	return s.eng, s.vis, func() {}, nil
 }
 
-func (s *Server) encodePrompt(eng *engine.Engine, rendered string) []int32 {
+func (s *Server) encodePromptSegments(eng *engine.Engine, segs []PromptSegment) []int32 {
 	if s.hooks != nil && s.hooks.encode != nil {
-		return s.hooks.encode(eng, rendered)
+		return s.hooks.encode(eng, joinPromptSegments(segs))
 	}
-	return eng.Tokenizer.Encode(rendered, true)
+	return EncodePromptSegments(eng.Tokenizer, segs)
 }
 
 func (s *Server) maxContextLength(eng *engine.Engine) int {
@@ -679,14 +679,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				s.hooks.onVision()
 			}
 		}
-		txt, imgs, err := extractMultimodalContent(m.Content, vis)
+		parts, imgs, err := extractMultimodalParts(m.Content, vis)
 		if err != nil {
 			s.writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "", err.Error())
 			return
 		}
 		msgs = append(msgs, ChatMessage{
 			Role:             m.Role,
-			Content:          txt,
+			Content:          joinPromptSegments(parts),
+			Parts:            parts,
 			ReasoningContent: m.ReasoningContent,
 			ToolCallID:       m.ToolCallID,
 			ToolCalls:        parseOpenAIToolCalls(m.ToolCalls),
@@ -731,8 +732,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	stopStrs := parseStopField(req.Stop)
 
-	rendered := RenderChatMLWithOptions(msgs, req.Tools, enableThink, ChatTemplateOptions{ReasoningEffort: req.ReasoningEffort})
-	promptIDs := s.encodePrompt(eng, rendered)
+	segs := RenderChatMLSegmentsWithOptions(msgs, req.Tools, enableThink, ChatTemplateOptions{ReasoningEffort: req.ReasoningEffort})
+	promptIDs := s.encodePromptSegments(eng, segs)
 	if err := s.validatePromptTokens(len(promptIDs), s.maxContextLength(eng)); err != nil {
 		code := ""
 		var ctxErr *engine.ContextLengthError
@@ -978,12 +979,12 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 						s.hooks.onVision()
 					}
 				}
-				txt, imgs, err := extractMultimodalContent(m["content"], vis)
+				parts, imgs, err := extractMultimodalParts(m["content"], vis)
 				if err != nil {
 					s.writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "", err.Error())
 					return
 				}
-				msgs = append(msgs, ChatMessage{Role: role, Content: txt})
+				msgs = append(msgs, ChatMessage{Role: role, Content: joinPromptSegments(parts), Parts: parts})
 				allImgs = append(allImgs, imgs...)
 			}
 		}
@@ -1027,8 +1028,8 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	stopStrs := parseStopField(req.Stop)
 
-	rendered := RenderChatMLWithOptions(msgs, req.Tools, enableThink, ChatTemplateOptions{ReasoningEffort: effort})
-	promptIDs := s.encodePrompt(eng, rendered)
+	segs := RenderChatMLSegmentsWithOptions(msgs, req.Tools, enableThink, ChatTemplateOptions{ReasoningEffort: effort})
+	promptIDs := s.encodePromptSegments(eng, segs)
 	if err := s.validatePromptTokens(len(promptIDs), s.maxContextLength(eng)); err != nil {
 		code := ""
 		var ctxErr *engine.ContextLengthError
@@ -1255,10 +1256,10 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	for _, m := range req.Messages {
 		// Parse Anthropic structured blocks: text, thinking, image, tool_use, tool_result
 		if blocks, ok := m.Content.([]any); ok {
-			var textSB, thinkSB strings.Builder
+			var contentParts promptSegmentBuilder
+			var thinkSB strings.Builder
 			var tcs []ToolCall
 			var toolResults []ChatMessage
-			var imgBlocks []any
 			for _, b := range blocks {
 				bm, ok := b.(map[string]any)
 				if !ok {
@@ -1284,50 +1285,44 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 					resTxt := extractTextContent(bm["content"])
 					toolResults = append(toolResults, ChatMessage{Role: "tool", Content: resTxt, ToolCallID: id})
 				case "image":
-					imgBlocks = append(imgBlocks, bm)
+					if s.hooks != nil && s.hooks.onVision != nil {
+						s.hooks.onVision()
+					}
+					parts, imgs, err := extractMultimodalParts([]any{bm}, vis)
+					if err != nil {
+						s.writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+						return
+					}
+					contentParts.addParts(parts)
+					allImgs = append(allImgs, imgs...)
 				case "text":
 					if t, ok := bm["text"].(string); ok {
-						if len(imgBlocks) > 0 {
-							imgBlocks = append(imgBlocks, bm)
-						} else {
-							textSB.WriteString(t)
-						}
+						contentParts.addText(t)
 					}
 				}
 			}
-			if len(imgBlocks) > 0 {
-				if s.hooks != nil && s.hooks.onVision != nil {
-					s.hooks.onVision()
-				}
-				txt, imgs, err := extractMultimodalContent(imgBlocks, vis)
-				if err != nil {
-					s.writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-					return
-				}
-				textSB.WriteString(txt)
-				allImgs = append(allImgs, imgs...)
-			}
 			if len(toolResults) > 0 {
 				msgs = append(msgs, toolResults...)
-				if textSB.Len() > 0 {
-					msgs = append(msgs, ChatMessage{Role: m.Role, Content: textSB.String()})
+				if len(contentParts.segs) > 0 {
+					msgs = append(msgs, ChatMessage{Role: m.Role, Content: joinPromptSegments(contentParts.segs), Parts: contentParts.segs})
 				}
 			} else {
 				msgs = append(msgs, ChatMessage{
 					Role:             m.Role,
-					Content:          textSB.String(),
+					Content:          joinPromptSegments(contentParts.segs),
+					Parts:            contentParts.segs,
 					ReasoningContent: thinkSB.String(),
 					ToolCalls:        tcs,
 				})
 			}
 			continue
 		}
-		txt, imgs, err := extractMultimodalContent(m.Content, vis)
+		parts, imgs, err := extractMultimodalParts(m.Content, vis)
 		if err != nil {
 			s.writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
-		msgs = append(msgs, ChatMessage{Role: m.Role, Content: txt})
+		msgs = append(msgs, ChatMessage{Role: m.Role, Content: joinPromptSegments(parts), Parts: parts})
 		allImgs = append(allImgs, imgs...)
 	}
 	enableThink := req.Thinking != nil && req.Thinking.Type == "enabled"
@@ -1360,7 +1355,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	if req.RepetitionPenalty != nil {
 		sp.RepetitionPenalty = *req.RepetitionPenalty
 	}
-	promptIDs := s.encodePrompt(eng, RenderChatML(msgs, req.Tools, enableThink))
+	promptIDs := s.encodePromptSegments(eng, RenderChatMLSegments(msgs, req.Tools, enableThink))
 	if err := s.validatePromptTokens(len(promptIDs), s.maxContextLength(eng)); err != nil {
 		s.writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
