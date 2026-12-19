@@ -10,7 +10,29 @@ import (
 const (
 	pleCompactWorkers = 8
 	pleCompactBatchSz = 256
+	pleCacheEntries   = 1 << 18 // 262,144 hot PLE rows (~80 MiB off-heap for BF16 320B rows, ~22.5 MiB for IQ4_NL)
+	pleCacheMask      = pleCacheEntries - 1
 )
+
+func (p *PLEReader) ensureHotCache() {
+	if p.cacheKeys != nil || p.rowBytes == 0 || p.rowBytes > 512 {
+		return
+	}
+	dataBytes := int(pleCacheEntries * p.rowBytes)
+	aligned := (dataBytes + 4095) &^ 4095
+	raw, err := syscall.Mmap(-1, 0, aligned, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+	if err != nil {
+		return
+	}
+	p.cacheRaw = raw
+	p.cacheData = raw[:dataBytes]
+	p.cacheKeys = make([]uint64, pleCacheEntries)
+}
+
+func pleCacheSlot(row uint64) uint64 {
+	h := (row ^ (row >> 30)) * 0xbf58476d1ce4e5b9
+	return (h ^ (h >> 27)) & pleCacheMask
+}
 
 func (p *PLEReader) ensureCompactPool() error {
 	if len(p.compactWorkers) == pleCompactWorkers {
@@ -87,19 +109,59 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 	rb := int(p.rowBytes)
 	uniqRaw = make([]byte, uniqCount*rb)
 
-	// For small batches (<= 512 unique rows), use the existing ring directly with zero pool overhead.
-	if uniqCount <= 512 {
+	p.compactMu.Lock()
+	defer p.compactMu.Unlock()
+	p.ensureHotCache()
+
+	type rowJob struct {
+		fileOff uint64
+		rowID   uint64
+		uniqIdx uint32
+	}
+	var jobs []rowJob
+	if p.cacheKeys != nil {
+		jobs = make([]rowJob, 0, uniqCount)
+		for i, r := range uniqRows {
+			slot := pleCacheSlot(r)
+			if p.cacheKeys[slot] == r+1 {
+				cOff := int(slot) * rb
+				copy(uniqRaw[i*rb:(i+1)*rb], p.cacheData[cOff:cOff+rb])
+			} else {
+				jobs = append(jobs, rowJob{
+					fileOff: p.baseOffset + r*p.rowBytes,
+					rowID:   r,
+					uniqIdx: uint32(i),
+				})
+			}
+		}
+		if len(jobs) == 0 {
+			return uniqRaw, mapIdx, uniqCount, nil
+		}
+	} else {
+		jobs = make([]rowJob, uniqCount)
+		for i, r := range uniqRows {
+			jobs[i] = rowJob{
+				fileOff: p.baseOffset + r*p.rowBytes,
+				rowID:   r,
+				uniqIdx: uint32(i),
+			}
+		}
+	}
+
+	missCount := len(jobs)
+	// For small miss batches (<= 512 unique missed rows), use the existing ring directly with zero pool overhead.
+	if missCount <= 512 {
 		fd := int(p.file.Fd())
-		for base := 0; base < uniqCount; base += p.maxBatch {
+		for base := 0; base < missCount; base += p.maxBatch {
 			end := base + p.maxBatch
-			if end > uniqCount {
-				end = uniqCount
+			if end > missCount {
+				end = missCount
 			}
 			cnt := end - base
 			reqs := make([]ReadReq, cnt)
 			subOffs := make([]int, cnt)
 			for i := 0; i < cnt; i++ {
-				fileOff := p.baseOffset + uniqRows[base+i]*p.rowBytes
+				fileOff := jobs[base+i].fileOff
 				alignedOff := fileOff &^ 4095
 				subOff := int(fileOff - alignedOff)
 				readLen := 4096
@@ -114,26 +176,23 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 				return nil, nil, 0, err
 			}
 			for i := 0; i < cnt; i++ {
+				jb := jobs[base+i]
+				u := int(jb.uniqIdx)
 				src := p.bounce[i*8192+subOffs[i] : i*8192+subOffs[i]+rb]
-				copy(uniqRaw[(base+i)*rb:(base+i+1)*rb], src)
+				copy(uniqRaw[u*rb:(u+1)*rb], src)
+				if p.cacheKeys != nil {
+					cSlot := pleCacheSlot(jb.rowID)
+					cOff := int(cSlot) * rb
+					copy(p.cacheData[cOff:cOff+rb], src)
+					p.cacheKeys[cSlot] = jb.rowID + 1
+				}
 			}
 		}
 		return uniqRaw, mapIdx, uniqCount, nil
 	}
 
-	// Sort unique rows by file offset so multiple rows falling into the same 4 KiB page share ONE O_DIRECT I/O
+	// Sort missed unique rows by file offset so multiple rows falling into the same 4 KiB page share ONE O_DIRECT I/O
 	// and NVMe receives ascending LBA order per worker.
-	type rowJob struct {
-		fileOff uint64
-		uniqIdx uint32
-	}
-	jobs := make([]rowJob, uniqCount)
-	for i, r := range uniqRows {
-		jobs[i] = rowJob{
-			fileOff: p.baseOffset + r*p.rowBytes,
-			uniqIdx: uint32(i),
-		}
-	}
 	slices.SortFunc(jobs, func(a, b rowJob) int {
 		if a.fileOff < b.fileOff {
 			return -1
@@ -151,8 +210,8 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 		jobStart   uint32
 		jobEnd     uint32
 	}
-	reads := make([]pageRead, 0, uniqCount)
-	for i := 0; i < uniqCount; {
+	reads := make([]pageRead, 0, missCount)
+	for i := 0; i < missCount; {
 		off := jobs[i].fileOff
 		aligned := off &^ 4095
 		endByte := off + p.rowBytes
@@ -161,7 +220,7 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 			readLen = 8192
 		}
 		j := i + 1
-		for j < uniqCount {
+		for j < missCount {
 			nextOff := jobs[j].fileOff
 			if nextOff+p.rowBytes <= aligned+readLen {
 				j++
@@ -184,8 +243,6 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 		i = j
 	}
 
-	p.compactMu.Lock()
-	defer p.compactMu.Unlock()
 	if err := p.ensureCompactPool(); err != nil {
 		return nil, nil, 0, err
 	}
@@ -247,6 +304,15 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 	for _, e := range errs {
 		if e != nil {
 			return nil, nil, 0, e
+		}
+	}
+	if p.cacheKeys != nil {
+		for _, jb := range jobs {
+			u := int(jb.uniqIdx)
+			cSlot := pleCacheSlot(jb.rowID)
+			cOff := int(cSlot) * rb
+			copy(p.cacheData[cOff:cOff+rb], uniqRaw[u*rb:(u+1)*rb])
+			p.cacheKeys[cSlot] = jb.rowID + 1
 		}
 	}
 	return uniqRaw, mapIdx, uniqCount, nil

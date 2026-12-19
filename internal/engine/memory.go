@@ -121,6 +121,15 @@ type RAMSegment struct {
 	Plan []expertPlanEntry
 }
 
+// spillExpertItem records one expert's verbatim offset inside a contiguous SpillSegment
+// so reclaimAutoSpilledPrefillVRAM can stream the entire 512 MiB segment back to VRAM in one shot.
+type spillExpertItem struct {
+	flat int
+	off  uint64
+	aG   uint64
+	aU   uint64
+}
+
 // SpillSegment is one unpinned 4 KiB anonymous mmap segment holding D2H-evicted hot VRAM experts
 // (Phase 0 Lock #3: NO MADV_HUGEPAGE and NO Vulkan host import -> 0 ms AMDGPU/KFD eviction stall).
 type SpillSegment struct {
@@ -130,6 +139,8 @@ type SpillSegment struct {
 	Used       uint64
 	LiveCount  int
 	TotalCount int
+	Contiguous bool
+	Items      []spillExpertItem
 }
 
 // AllocUnpinnedSpillSegment allocates an unpinned 4 KiB anonymous mmap segment of sizeBytes (rounded up to 4 KiB).
