@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/testutil"
@@ -91,5 +92,74 @@ func TestPLEReaderDirectIO(t *testing.T) {
 	}
 	if tested == 0 {
 		t.Skip("no PLE files present")
+	}
+}
+
+func TestPLEReaderCompactLargeBatchAccuracyAndSpeed(t *testing.T) {
+	p := testutil.PLEForQuant("BF16")
+	if _, err := os.Stat(p); err != nil {
+		p = testutil.PLE()
+		if _, err2 := os.Stat(p); err2 != nil {
+			t.Skipf("PLE not present: %v", err)
+		}
+	}
+	gf, err := gguf.Open(p, gguf.OpenOptions{SkipLargeArrays: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gf.Close()
+	ti := gf.TensorMap["per_layer_token_embd.weight"]
+	rb, err := gguf.ValidatePLETensor(ti)
+	if err != nil {
+		t.Fatalf("ValidatePLETensor: %v", err)
+	}
+	numRows := ti.Dims[1]
+
+	pr, err := NewPLEReader(p, ti.FileOffset, rb, 64)
+	if err != nil {
+		t.Fatalf("NewPLEReader: %v", err)
+	}
+	defer pr.Close()
+
+	// Simulate 16,384-token chunk (262,144 rows, ~180K unique rows + adjacent/same-page hits)
+	const nRows = 16384 * 16
+	rows := make([]uint64, nRows)
+	state := uint64(0x123456789abcdef0)
+	for i := 0; i < nRows; i++ {
+		if i%5 == 0 {
+			// Inject frequent/repeated rows + adjacent rows sharing 4 KiB pages
+			rows[i] = uint64((i * 7) % 16384)
+		} else {
+			state = state*6364136223846793005 + 1442695040888963407
+			rows[i] = (state >> 16) % numRows
+		}
+	}
+
+	// Warmup + timed run
+	var uRaw []byte
+	var mapIdx []uint32
+	var uCnt int
+	for run := 0; run < 2; run++ {
+		t0 := time.Now()
+		uRaw, mapIdx, uCnt, err = pr.ReadRowsCompact(rows)
+		if err != nil {
+			t.Fatalf("run %d ReadRowsCompact: %v", run, err)
+		}
+		t.Logf("run %d: nRows=%d uniq=%d elapsed=%.1f ms", run, nRows, uCnt, float64(time.Since(t0).Microseconds())/1000.0)
+	}
+
+	// Spot-check 64 rows across boundaries and coalesced pages against pread
+	ref := make([]byte, rb)
+	for k := 0; k < 64; k++ {
+		idx := (k * 4093) % nRows
+		u := int(mapIdx[idx])
+		off := int64(ti.FileOffset + rows[idx]*rb)
+		if _, err := gf.ReadAt(ref, off); err != nil {
+			t.Fatalf("ReadAt(%d): %v", rows[idx], err)
+		}
+		got := uRaw[u*int(rb) : (u+1)*int(rb)]
+		if !bytes.Equal(got, ref) {
+			t.Fatalf("row[%d] (id=%d) mismatch against pread", idx, rows[idx])
+		}
 	}
 }

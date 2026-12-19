@@ -263,6 +263,11 @@ func OpenDirect(path string) (*os.File, bool, error) {
 	return f, false, nil
 }
 
+type compactWorker struct {
+	ring   *Ring
+	bounce []byte
+}
+
 // PLEReader performs batched, deduplicated O_DIRECT io_uring reads from a PLE GGUF (per_layer_token_embd.weight).
 type PLEReader struct {
 	file       *os.File
@@ -272,6 +277,9 @@ type PLEReader struct {
 	ring       *Ring
 	bounce     []byte // off-heap 4 KiB-aligned bounce buffer (maxBatch * 8192 B to cover row crossing 4K boundary)
 	maxBatch   int
+
+	compactMu      sync.Mutex
+	compactWorkers []compactWorker
 }
 
 func NewPLEReader(plePath string, baseOffset uint64, rowBytes uint64, maxBatch int) (*PLEReader, error) {
@@ -309,6 +317,19 @@ func (p *PLEReader) Close() {
 	if p == nil {
 		return
 	}
+	p.compactMu.Lock()
+	for i := range p.compactWorkers {
+		if p.compactWorkers[i].bounce != nil {
+			_ = syscall.Munmap(p.compactWorkers[i].bounce)
+			p.compactWorkers[i].bounce = nil
+		}
+		if p.compactWorkers[i].ring != nil {
+			p.compactWorkers[i].ring.Close()
+			p.compactWorkers[i].ring = nil
+		}
+	}
+	p.compactWorkers = nil
+	p.compactMu.Unlock()
 	if p.bounce != nil {
 		_ = syscall.Munmap(p.bounce)
 		p.bounce = nil
