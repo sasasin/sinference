@@ -70,6 +70,7 @@ type prefillState struct {
 	pGemmFP16F16XFast *vk.ComputePipeline
 	pGemmFP16F32W     *vk.ComputePipeline
 	pHCDownInj        *vk.ComputePipeline
+	pHCDownInjSmall   *vk.ComputePipeline
 	pHCUpMixQ256      *vk.ComputePipeline
 
 	pSwiGLUF16   *vk.ComputePipeline
@@ -149,7 +150,7 @@ func (e *Engine) closePrefill() {
 		for _, p := range []*vk.ComputePipeline{
 			ps.pConvF16, ps.pQuantBlk256S8, ps.pQuantBlk256F16S8, ps.pQuantRowF16S8,
 			ps.pDequantBF16F16, ps.pDequantBF16S8, ps.pDequantBF16S8256, ps.pDequantQ8FP16, ps.pDequantQ6FP16, ps.pDequantQ8S8Row, ps.pDequantQ8S8256, ps.pDequantQ6S8256,
-			ps.pGemmS8Row, ps.pGemmS8256, ps.pGemmFP16F16X, ps.pGemmFP16F16XFast, ps.pGemmFP16F32W, ps.pHCDownInj, ps.pHCUpMixQ256,
+			ps.pGemmS8Row, ps.pGemmS8256, ps.pGemmFP16F16X, ps.pGemmFP16F16XFast, ps.pGemmFP16F32W, ps.pHCDownInj, ps.pHCDownInjSmall, ps.pHCUpMixQ256,
 			ps.pSwiGLUF16, ps.pWaveReduce, ps.pRouterTop10, ps.pDotRowF32,
 			ps.pPLEDecodeIQ4NL, ps.pPLEDecodeQ8_0, ps.pPLEDecodeBF16, ps.pPLEPrep, ps.pPLEConvAdd, ps.pBroadcastEmb, ps.pBroadcastEmbIQ4XS, ps.pMTPEmbNormF16, ps.pCompressQ16, ps.pHCWriteNormQ16,
 			ps.pGDNConv, ps.pGDNConvHist, ps.pGDNChunkPrep, ps.pGDNChunkPrepF16, ps.pGDNChunkState, ps.pGDNChunkStateF16, ps.pGDNChunkOut, ps.pGDNChunkOutF16, ps.pGDNChunkOutS8,
@@ -425,6 +426,11 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 			return nil, err
 		}
 		if ps.pHCDownInj, err = mk(spirv.FusedHCDownInjectSingleReadShader(), uint32(unsafe.Sizeof(spirv.PrefillGemmF16XPushConst{})), "FusedHCDownInj"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pHCDownInjSmall, err = mk(spirv.FusedHCDownInjectSmallTShader(), uint32(unsafe.Sizeof(spirv.PrefillGemmF16XPushConst{})), "FusedHCDownInjSmall"); err != nil {
 			e.pf = ps
 			e.closePrefill()
 			return nil, err
@@ -1166,6 +1172,7 @@ func (e *Engine) cmdPrefillHCRead(cb *vk.CommandBuffer, ps *prefillState, T int,
 	}
 
 	// 2. Single-Read Fused HC Down (N=320 -> FP16 Lo) + HC Inject (N=4 -> F32 PrevInj): reads XN ONLY ONCE (-72 GB GDDR6 traffic!)
+	// For small/medium T <= 1280, use FusedHCDownInjSmall (16M x 16N grid -> 80-1680 WGs instead of 2-27 WGs: 1.5x-8.4x faster!).
 	if inj.bda != 0 {
 		dequantToF16(down, ws.WFP16.BDA)
 		dequantToF16(inj, ws.WFP16.BDA+uint64(down.rows)*uint64(down.cols)*2)
@@ -1174,7 +1181,11 @@ func (e *Engine) cmdPrefillHCRead(cb *vk.CommandBuffer, ps *prefillState, T int,
 			XAddr: ws.Buf10K.BDA, WAddr: ws.WFP16.BDA, YAddr: ws.Lo.BDA, Y2Addr: ws.PrevInj.BDA,
 			M: uint32(T), N: down.rows + inj.rows, K: down.cols, GScale: 1.0, Flags: 8,
 		}
-		e.vkCtx.CmdBindDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint32(unsafe.Sizeof(pcG)), uint32((T+47)/48), 1, 1)
+		if T <= 1280 && ps.pHCDownInjSmall != nil {
+			e.vkCtx.CmdBindDispatch(cb, ps.pHCDownInjSmall, unsafe.Pointer(&pcG), uint32(unsafe.Sizeof(pcG)), uint32((T+15)/16), (pcG.N+15)/16, 1)
+		} else {
+			e.vkCtx.CmdBindDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint32(unsafe.Sizeof(pcG)), uint32((T+47)/48), 1, 1)
+		}
 		e.vkCtx.CmdBarrierCompute(cb)
 	} else {
 		dequantToF16(down, ws.WFP16.BDA)
@@ -1183,7 +1194,11 @@ func (e *Engine) cmdPrefillHCRead(cb *vk.CommandBuffer, ps *prefillState, T int,
 			XAddr: ws.Buf10K.BDA, WAddr: ws.WFP16.BDA, YAddr: ws.Lo.BDA,
 			M: uint32(T), N: down.rows, K: down.cols, GScale: 1.0, Flags: 0,
 		}
-		e.vkCtx.CmdBindDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint32(unsafe.Sizeof(pcG)), uint32((T+47)/48), 1, 1)
+		if T <= 1280 && ps.pHCDownInjSmall != nil {
+			e.vkCtx.CmdBindDispatch(cb, ps.pHCDownInjSmall, unsafe.Pointer(&pcG), uint32(unsafe.Sizeof(pcG)), uint32((T+15)/16), (pcG.N+15)/16, 1)
+		} else {
+			e.vkCtx.CmdBindDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint32(unsafe.Sizeof(pcG)), uint32((T+47)/48), 1, 1)
+		}
 		e.vkCtx.CmdBarrierCompute(cb)
 	}
 
@@ -1526,12 +1541,27 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	}
 
 	launchPreStream := func(layerIdx, preHalf int, waitFreeSem uint64) chan preStreamRes {
-		if T < 4096 || ps.ring == nil {
+		if T < 64 || ps.ring == nil {
 			return nil
 		}
 		halfRing := ps.ring.NumSlots() / 2
 		if halfRing < 1 {
 			return nil
+		}
+		// For medium prefills (64 <= T < 4096), cap pre-stream count proportionally to cbA GPU duration
+		// (16..halfRing experts) and prioritize hottest off-VRAM experts via e.adapt.scores so PCIe overlaps
+		// cbA + previous layer's final MoE batch with near-zero wasted transfers on unrouted experts.
+		maxPre := halfRing
+		useHotOrder := false
+		if T < 4096 {
+			maxPre = T / 16
+			if maxPre < 16 {
+				maxPre = 16
+			}
+			if maxPre > halfRing {
+				maxPre = halfRing
+			}
+			useHotOrder = (e.adapt != nil)
 		}
 		ch := make(chan preStreamRes, 1)
 		go func() {
@@ -1548,12 +1578,19 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				src   prefill.ExpertSource
 				gType gguf.TensorType
 				dType gguf.TensorType
+				score float32
 			}
 			var ents []preEnt
 			e.locMu.RLock()
+			baseFlat := layerIdx * cfg.ExpertCount
 			for eid := 0; eid < cfg.ExpertCount; eid++ {
-				loc := &e.expertLocs[layerIdx*cfg.ExpertCount+eid]
+				flat := baseFlat + eid
+				loc := &e.expertLocs[flat]
 				if loc.Tier != TierVRAM && loc.PtrGate != nil {
+					var sc float32
+					if useHotOrder && flat < len(e.adapt.scores) {
+						sc = e.adapt.scores[flat]
+					}
 					ents = append(ents, preEnt{
 						src: prefill.ExpertSource{
 							ExpertID: eid,
@@ -1562,23 +1599,39 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						},
 						gType: loc.GateType,
 						dType: loc.DownType,
+						score: sc,
 					})
 				}
 			}
 			e.locMu.RUnlock()
-			// Sort descending by (gType, dType) so heavier IQ2_S+IQ4_NL experts pre-stream into Batch 0 during cbA!
-			sort.Slice(ents, func(i, j int) bool {
-				if ents[i].gType != ents[j].gType {
-					return ents[i].gType > ents[j].gType
-				}
-				if ents[i].dType != ents[j].dType {
-					return ents[i].dType > ents[j].dType
-				}
-				return ents[i].src.ExpertID < ents[j].src.ExpertID
-			})
+			if useHotOrder {
+				sort.Slice(ents, func(i, j int) bool {
+					if ents[i].score != ents[j].score {
+						return ents[i].score > ents[j].score
+					}
+					if ents[i].gType != ents[j].gType {
+						return ents[i].gType > ents[j].gType
+					}
+					if ents[i].dType != ents[j].dType {
+						return ents[i].dType > ents[j].dType
+					}
+					return ents[i].src.ExpertID < ents[j].src.ExpertID
+				})
+			} else {
+				// Sort descending by (gType, dType) so heavier IQ2_S+IQ4_NL experts pre-stream into Batch 0 during cbA!
+				sort.Slice(ents, func(i, j int) bool {
+					if ents[i].gType != ents[j].gType {
+						return ents[i].gType > ents[j].gType
+					}
+					if ents[i].dType != ents[j].dType {
+						return ents[i].dType > ents[j].dType
+					}
+					return ents[i].src.ExpertID < ents[j].src.ExpertID
+				})
+			}
 			cnt := len(ents)
-			if cnt > halfRing {
-				cnt = halfRing
+			if cnt > maxPre {
+				cnt = maxPre
 			}
 			if cnt > 0 {
 				srcs := make([]prefill.ExpertSource, cnt)

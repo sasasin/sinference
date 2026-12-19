@@ -15,8 +15,9 @@ const (
 	DefaultChunkTokens = 20480
 
 	// MinPrefillTokens is the threshold above which the Phase 5 chunked CoopMatrix Prefill pipeline engages
-	// (prompts <= 16 tokens use the low-latency Phase 4 Decode ForwardBatch path).
-	MinPrefillTokens = 17
+	// (prompts < 64 tokens use the low-latency Phase 4 Decode ForwardBatch(MaxBatchT=16) loop, avoiding
+	// ReBAR expert streaming and PrefillChunk setup overhead on short multi-turn incremental prompts).
+	MinPrefillTokens = 64
 
 	// RingSlots is the 256-slot CPU->ReBAR streaming ring depth (Phase 0 Lock #4 + Section 5.3 #1).
 	RingSlots = 256
@@ -440,52 +441,133 @@ func NewWorkspace(vkCtx *vk.Context, maxT int) (*Workspace, error) {
 
 	var err error
 	T := uint64(maxT)
-	if w.RFull, err = allocDev(T * 10240 * 4); err != nil { w.Close(); return nil, err }
+	if w.RFull, err = allocDev(T * 10240 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
 	w.RQ16BDA = w.RFull.BDA
 	w.RQ16ScaleBDA = w.RFull.BDA + align64(T*10240*2)
-	if w.X, err = allocDev(T * 2560 * 4); err != nil { w.Close(); return nil, err }
-	if w.XFP16, err = allocDev(T * 2560 * 2); err != nil { w.Close(); return nil, err }
-	if w.Lo, err = allocDev(T * 320 * 4); err != nil { w.Close(); return nil, err }
-	if w.PrevOut, err = allocDev(T * 2560 * 4); err != nil { w.Close(); return nil, err }
-	if w.PrevInj, err = allocDev(T * 4 * 4); err != nil { w.Close(); return nil, err }
-	if w.DmQ16, err = allocDev(T * 2560 * 2); err != nil { w.Close(); return nil, err }
-	if w.DmQ16Scale, err = allocDev(T * 80 * 4); err != nil { w.Close(); return nil, err }
-	if w.Buf12K, err = allocDev(T * 12800 * 4); err != nil { w.Close(); return nil, err }
-	if w.Buf10K, err = allocDev(T * 10240 * 4); err != nil { w.Close(); return nil, err }
-	if w.Buf6K, err = allocDev(T * 6144 * 4); err != nil { w.Close(); return nil, err }
-	if w.Alpha, err = allocDev(T * 48 * 4); err != nil { w.Close(); return nil, err }
-	if w.Beta, err = allocDev(T * 48 * 4); err != nil { w.Close(); return nil, err }
-	if w.ShDot, err = allocDev(T * 4); err != nil { w.Close(); return nil, err }
+	if w.X, err = allocDev(T * 2560 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.XFP16, err = allocDev(T * 2560 * 2); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.Lo, err = allocDev(T * 320 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.PrevOut, err = allocDev(T * 2560 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.PrevInj, err = allocDev(T * 4 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.DmQ16, err = allocDev(T * 2560 * 2); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.DmQ16Scale, err = allocDev(T * 80 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.Buf12K, err = allocDev(T * 12800 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.Buf10K, err = allocDev(T * 10240 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.Buf6K, err = allocDev(T * 6144 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.Alpha, err = allocDev(T * 48 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.Beta, err = allocDev(T * 48 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.ShDot, err = allocDev(T * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
 
 	// Fixed-size Dense FP16 scratch (60 MiB) + compact Grouped Fused FP8 MoE ReBAR descriptors (~180 KB)
-	if w.WFP16, err = allocDev(12288 * 2560 * 2); err != nil { w.Close(); return nil, err }
+	if w.WFP16, err = allocDev(12288 * 2560 * 2); err != nil {
+		w.Close()
+		return nil, err
+	}
 	var pJobs, pTiles unsafe.Pointer
-	if w.MoEJobsBuf, pJobs, err = allocReBAR(MoEGroupMaxJobs * 48); err != nil { w.Close(); return nil, err }
+	if w.MoEJobsBuf, pJobs, err = allocReBAR(MoEGroupMaxJobs * 48); err != nil {
+		w.Close()
+		return nil, err
+	}
 	w.HMoEJobsBytes = unsafe.Slice((*byte)(pJobs), MoEGroupMaxJobs*48)
-	if w.MoETilesBuf, pTiles, err = allocReBAR(MoEGroupMaxTiles * 8); err != nil { w.Close(); return nil, err }
+	if w.MoETilesBuf, pTiles, err = allocReBAR(MoEGroupMaxTiles * 8); err != nil {
+		w.Close()
+		return nil, err
+	}
 	w.HMoETilesU32 = unsafe.Slice((*uint32)(pTiles), MoEGroupMaxTiles*2)
 
 	// Host-cached staging buffers (SysRAM)
 	var pR unsafe.Pointer
-	if w.HostR, w.HHostR, pR, err = allocHostF32(maxT * 10240); err != nil { w.Close(); return nil, err }
+	if w.HostR, w.HHostR, pR, err = allocHostF32(maxT * 10240); err != nil {
+		w.Close()
+		return nil, err
+	}
 	w.HHostRBytes = unsafe.Slice((*byte)(pR), maxT*10240*4)
-	if w.Router, w.HRouter, _, err = allocHostF32(maxT * 512); err != nil { w.Close(); return nil, err }
-	if w.HostIdxK, w.HHostIdxK, _, err = allocHostF32(maxT * 128); err != nil { w.Close(); return nil, err }
-	if w.HostIdxQ, w.HHostIdxQ, _, err = allocHostF32(maxT * 512); err != nil { w.Close(); return nil, err }
+	if w.Router, w.HRouter, _, err = allocHostF32(maxT * 512); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.HostIdxK, w.HHostIdxK, _, err = allocHostF32(maxT * 128); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if w.HostIdxQ, w.HHostIdxQ, _, err = allocHostF32(maxT * 512); err != nil {
+		w.Close()
+		return nil, err
+	}
 
 	var pBI, pBW, pRTO, pRR, pRW unsafe.Pointer
-	if w.MoEBucketIdx, pBI, err = allocReBAR(T * 10 * 4); err != nil { w.Close(); return nil, err }
+	if w.MoEBucketIdx, pBI, err = allocReBAR(T * 10 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
 	w.HMoEBucketI = unsafe.Slice((*uint32)(pBI), maxT*10)
-	if w.MoEBucketWt, pBW, err = allocReBAR(T * 10 * 4); err != nil { w.Close(); return nil, err }
+	if w.MoEBucketWt, pBW, err = allocReBAR(T * 10 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
 	w.HMoEBucketW = unsafe.Slice((*float32)(pBW), maxT*10)
-	if w.MoERedTokOff, pRTO, err = allocReBAR(T * 10 * 2 * 4); err != nil { w.Close(); return nil, err }
+	if w.MoERedTokOff, pRTO, err = allocReBAR(T * 10 * 2 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
 	w.HMoERedTokOff = unsafe.Slice((*uint32)(pRTO), maxT*10*2)
-	if w.MoERedRow, pRR, err = allocReBAR(T * 10 * 4); err != nil { w.Close(); return nil, err }
+	if w.MoERedRow, pRR, err = allocReBAR(T * 10 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
 	w.HMoERedRow = unsafe.Slice((*uint32)(pRR), maxT*10)
-	if w.MoERedWt, pRW, err = allocReBAR(T * 10 * 4); err != nil { w.Close(); return nil, err }
+	if w.MoERedWt, pRW, err = allocReBAR(T * 10 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
 	w.HMoERedWt = unsafe.Slice((*float32)(pRW), maxT*10)
 	var pP3 unsafe.Pointer
-	if w.Pos3D, pP3, err = allocReBAR(T * 3 * 4); err != nil { w.Close(); return nil, err }
+	if w.Pos3D, pP3, err = allocReBAR(T * 3 * 4); err != nil {
+		w.Close()
+		return nil, err
+	}
 	w.HPos3D = unsafe.Slice((*uint32)(pP3), maxT*3)
 
 	return w, nil
