@@ -644,3 +644,281 @@ func TestDecodeQSAIdxKernelsR9700(t *testing.T) {
 	_ = pTopK
 	_ = fmt.Sprintf("")
 }
+
+func TestDecodeQSAIdxScorerSDotR9700(t *testing.T) {
+	spvSDot := QSADecodeScorerSDotShader()
+	if _, err := exec.LookPath("spirv-val"); err == nil {
+		f, err := os.CreateTemp("", "QSADecodeScorerSDot-*.spv")
+		if err != nil {
+			t.Fatalf("CreateTemp: %v", err)
+		}
+		raw := make([]byte, len(spvSDot)*4)
+		for i, w := range spvSDot {
+			binary.LittleEndian.PutUint32(raw[i*4:], w)
+		}
+		_, _ = f.Write(raw)
+		_ = f.Close()
+		out, err := exec.Command("spirv-val", "--target-env", "vulkan1.4", f.Name()).CombinedOutput()
+		_ = os.Remove(f.Name())
+		if err != nil {
+			t.Fatalf("spirv-val(QSADecodeScorerSDot) failed: %v\n%s", err, string(out))
+		}
+	}
+
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+
+	mkPipe := func(name string, spv []uint32, pcSz uint32) *vk.ComputePipeline {
+		p, err := ctx.CreateComputePipeline(spv, pcSz, 32)
+		if err != nil {
+			t.Fatalf("CreateComputePipeline(%s): %v", name, err)
+		}
+		stats, _, err := ctx.GetPipelineStats(p)
+		if err == nil && len(stats) > 0 {
+			var vgpr, sgpr, spill, codeB, wsm float64
+			for _, st := range stats {
+				switch st.Name {
+				case "VGPRs":
+					vgpr = st.ValueFloat()
+				case "SGPRs":
+					sgpr = st.ValueFloat()
+				case "Spilled VGPRs", "Scratch size":
+					if v := st.ValueFloat(); v > spill {
+						spill = v
+					}
+				case "Code size":
+					codeB = st.ValueFloat()
+				case "Subgroups per SIMD", "Max Waves":
+					if v := st.ValueFloat(); v > wsm {
+						wsm = v
+					}
+				}
+			}
+			t.Logf("[Stats %-20s] VGPR=%2.0f SGPR=%3.0f Spill=%.0f CodeB=%5.0f W/SM=%2.0f",
+				name, vgpr, sgpr, spill, codeB, wsm)
+			if spill > 0 {
+				t.Errorf("%s has VGPR spill=%.0f", name, spill)
+			}
+			if codeB > 32768 {
+				t.Errorf("%s exceeds 32KB L0-I$: %.0f", name, codeB)
+			}
+		}
+		return p
+	}
+
+	pNormQ := mkPipe("QSADecodeIdxNormQ", QSADecodeIdxNormQShader(), uint32(unsafe.Sizeof(QSADecodeIdxNormQPushConst{})))
+	defer ctx.DestroyComputePipeline(pNormQ)
+	pScorerF32 := mkPipe("QSADecodeScorerS8", QSADecodeScorerS8Shader(), uint32(unsafe.Sizeof(QSADecodeScorerS8PushConst{})))
+	defer ctx.DestroyComputePipeline(pScorerF32)
+	pScorerSDot := mkPipe("QSADecodeScorerSDot", spvSDot, uint32(unsafe.Sizeof(QSADecodeScorerS8PushConst{})))
+	defer ctx.DestroyComputePipeline(pScorerSDot)
+	pTKHist := mkPipe("QSADecodeTopKHist", QSADecodeTopKHistShader(), uint32(unsafe.Sizeof(QSADecodeTopKPushConst{})))
+	defer ctx.DestroyComputePipeline(pTKHist)
+	pTKFilter := mkPipe("QSADecodeTopKFilter", QSADecodeTopKFilterShader(), uint32(unsafe.Sizeof(QSADecodeTopKPushConst{})))
+	defer ctx.DestroyComputePipeline(pTKFilter)
+	pTKFinish := mkPipe("QSADecodeTopKFinish", QSADecodeTopKFinishShader(), uint32(unsafe.Sizeof(QSADecodeTopKPushConst{})))
+	defer ctx.DestroyComputePipeline(pTKFinish)
+
+	pool, err := ctx.CreateCommandPool()
+	if err != nil {
+		t.Fatalf("CreateCommandPool: %v", err)
+	}
+	defer ctx.DestroyCommandPool(pool)
+	cb, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatalf("AllocCommandBuffer: %v", err)
+	}
+
+	rngState := uint64(0x987654321fedcba1)
+	nextF32 := func() float32 {
+		rngState ^= rngState >> 12
+		rngState ^= rngState << 25
+		rngState ^= rngState >> 27
+		u := (rngState * 0x2545F4914F6CDD1D) >> 40
+		return float32(int32(u&0xFFFFFF)-0x800000) / float32(0x800000)
+	}
+
+	allocHost := func(sz uint64) (*vk.Buffer, unsafe.Pointer) {
+		b, err := ctx.CreateBuffer((sz+63)&^63, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatalf("CreateBuffer(%d): %v", sz, err)
+		}
+		p, err := ctx.MapBuffer(b)
+		if err != nil {
+			t.Fatalf("MapBuffer: %v", err)
+		}
+		return b, p
+	}
+
+	const eps = float32(1e-6)
+	const mscale = float32(1.1386294)
+	invFreqBuf, invFreqPtr := allocHost(32 * 4)
+	defer ctx.DestroyBuffer(invFreqBuf)
+	invFreq := unsafe.Slice((*float32)(invFreqPtr), 32)
+	for i := 0; i < 32; i++ {
+		invFreq[i] = float32(1.0 / math.Pow(1e7, float64(2*i)/64.0))
+	}
+	normQWBuf, normQWPtr := allocHost(128 * 4)
+	defer ctx.DestroyBuffer(normQWBuf)
+	normQW := unsafe.Slice((*float32)(normQWPtr), 128)
+	for i := 0; i < 128; i++ {
+		normQW[i] = 0.8 + 0.4*float32(i)/128.0
+	}
+	liveBPBuf, liveBPPtr := allocHost(64)
+	defer ctx.DestroyBuffer(liveBPBuf)
+	hLiveBP := unsafe.Slice((*uint32)(liveBPPtr), 16)
+
+	// 1. Accuracy: compare Top-512 between QSADecodeScorerS8 (FP32 Q) and QSADecodeScorerSDot (per-32 S8 Q)
+	const accBlocks = 8192
+	accPoolBuf, accPoolPtr := allocHost(uint64(accBlocks) * 36 * 4)
+	defer ctx.DestroyBuffer(accPoolBuf)
+	hPoolU32 := unsafe.Slice((*uint32)(accPoolPtr), accBlocks*36)
+	hPoolF32 := unsafe.Slice((*float32)(accPoolPtr), accBlocks*36)
+	for b := 0; b < accBlocks; b++ {
+		v := make([]float32, 128)
+		for d := 0; d < 128; d++ {
+			v[d] = nextF32()
+		}
+		if b%197 == 0 {
+			for d := 0; d < 128; d++ {
+				v[d] *= 1.8
+			}
+		}
+		packBlockS8Ref(hPoolU32[b*36:(b+1)*36], hPoolF32[b*36:(b+1)*36], v)
+	}
+
+	const maxB = 245760
+	maxGroups := (maxB + 7) / 8
+	bScores, _ := ctx.CreateBuffer(uint64(16*maxGroups)*16, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	defer ctx.DestroyBuffer(bScores)
+	bGM, _ := ctx.CreateBuffer(uint64(16*maxGroups)*4, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	defer ctx.DestroyBuffer(bGM)
+	bHist, _ := ctx.CreateBuffer(uint64(16*2052)*4, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	defer ctx.DestroyBuffer(bHist)
+	const candCap = 16384
+	bCand, _ := ctx.CreateBuffer(uint64(16*candCap*2)*4, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	defer ctx.DestroyBuffer(bCand)
+	const selStride = 2052
+	bSel, _ := allocHost(uint64(16*selStride) * 4)
+	defer ctx.DestroyBuffer(bSel)
+	bWidths, _ := allocHost(16 * 4)
+	defer ctx.DestroyBuffer(bWidths)
+	bChosenA, pChosenA := allocHost(uint64(16*512) * 4)
+	defer ctx.DestroyBuffer(bChosenA)
+	bChosenB, pChosenB := allocHost(uint64(16*512) * 4)
+	defer ctx.DestroyBuffer(bChosenB)
+	hChosenA := unsafe.Slice((*uint32)(pChosenA), 16*512)
+	hChosenB := unsafe.Slice((*uint32)(pChosenB), 16*512)
+
+	bQF32, pQF32 := allocHost(uint64(16*4*128) * 4)
+	defer ctx.DestroyBuffer(bQF32)
+	hQF32 := unsafe.Slice((*float32)(pQF32), 16*4*128)
+	bQS8, _ := ctx.CreateBuffer(uint64(16*4*36)*4, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	defer ctx.DestroyBuffer(bQS8)
+
+	origQ := make([]float32, 16*4*128)
+	for i := range origQ {
+		origQ[i] = nextF32()
+	}
+
+	for _, T := range []int{1, 4, 12} {
+		hLiveBP[0] = uint32(accBlocks*4 - T)
+		runChain := func(scorer *vk.ComputePipeline, qAddr uint64, chosen *vk.Buffer) {
+			copy(hQF32, origQ)
+			_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+			pcNQ := QSADecodeIdxNormQPushConst{
+				QAddr: bQF32.BDA, NormWAddr: normQWBuf.BDA, RoPEInvFreqAddr: invFreqBuf.BDA,
+				LiveBasePosAddr: liveBPBuf.BDA, T: uint32(T), Eps: eps, RoPEMScale: mscale,
+				QS8Addr: bQS8.BDA, HistZeroAddr: bHist.BDA,
+			}
+			ctx.CmdBindDispatch(cb, pNormQ, unsafe.Pointer(&pcNQ), uint32(unsafe.Sizeof(pcNQ)), 1, uint32(T), 1)
+			ctx.CmdBarrierCompute(cb)
+			pcSc := QSADecodeScorerS8PushConst{
+				IdxQAddr: qAddr, PoolS8Addr: accPoolBuf.BDA,
+				ScoresAddr: bScores.BDA, GroupMaxAddr: bGM.BDA,
+				LiveBasePosAddr: liveBPBuf.BDA, T: uint32(T), GridStride: 512,
+			}
+			ctx.CmdBindDispatch(cb, scorer, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), 512, 1, 1)
+			ctx.CmdBarrierCompute(cb)
+			pcMTK := QSADecodeTopKPushConst{
+				ScoresAddr: bScores.BDA, GroupMaxAddr: bGM.BDA,
+				HistBufAddr: bHist.BDA, CandBufAddr: bCand.BDA,
+				SelAddr: bSel.BDA, WidthsAddr: bWidths.BDA,
+				ChosenBlocksAddr: chosen.BDA, LiveBasePosAddr: liveBPBuf.BDA,
+				T: uint32(T), ResidentCells: 0, SelStride: selStride, TopKBlocks: 512,
+				NumPartWGs: 64, CandCap: candCap,
+			}
+			ctx.CmdBindDispatch(cb, pTKHist, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), 64, uint32(T), 1)
+			ctx.CmdBarrierCompute(cb)
+			ctx.CmdBindDispatch(cb, pTKFilter, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), 64, uint32(T), 1)
+			ctx.CmdBarrierCompute(cb)
+			ctx.CmdBindDispatch(cb, pTKFinish, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), uint32(T), 1, 1)
+			ctx.CmdBarrierCompute(cb)
+			_ = ctx.EndCmd(cb)
+			if err := ctx.SubmitAndWait(0, cb); err != nil {
+				t.Fatalf("SubmitAndWait: %v", err)
+			}
+		}
+		runChain(pScorerF32, bQF32.BDA, bChosenA)
+		runChain(pScorerSDot, bQS8.BDA, bChosenB)
+
+		minOv := 512
+		for ti := 0; ti < T; ti++ {
+			setA := make(map[uint32]struct{}, 512)
+			for i := 0; i < 512; i++ {
+				setA[hChosenA[ti*512+i]] = struct{}{}
+			}
+			ov := 0
+			for i := 0; i < 512; i++ {
+				if _, ok := setA[hChosenB[ti*512+i]]; ok {
+					ov++
+				}
+			}
+			if ov < minOv {
+				minOv = ov
+			}
+		}
+		t.Logf("[Accuracy SDot vs F32Q ctx=32K T=%2d] min Top-512 overlap = %d/512 (%.2f%%)", T, minOv, 100.0*float64(minOv)/512.0)
+		if minOv < 504 {
+			t.Fatalf("Top-512 overlap too low: %d/512", minOv)
+		}
+	}
+
+	// 2. Microbenchmark on 960K VRAM-GDDR6: ScorerS8 (F32 Q) vs ScorerSDot (OpSDot)
+	benchPoolVRAM, err := ctx.CreateBuffer(uint64(maxB)*36*4, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	if err != nil {
+		t.Fatalf("CreateBuffer benchPoolVRAM: %v", err)
+	}
+	defer ctx.DestroyBuffer(benchPoolVRAM)
+
+	for _, nBlocks := range []int{65536, 131072, 245760} {
+		for _, T := range []int{1, 4, 16} {
+			hLiveBP[0] = uint32(nBlocks*4 - T)
+			const iters = 32
+			benchScorer := func(pipe *vk.ComputePipeline, qAddr uint64) float64 {
+				_ = ctx.BeginCmd(cb, vk.CmdUsageSimultaneous)
+				for it := 0; it < iters; it++ {
+					pcSc := QSADecodeScorerS8PushConst{
+						IdxQAddr: qAddr, PoolS8Addr: benchPoolVRAM.BDA,
+						ScoresAddr: bScores.BDA, GroupMaxAddr: bGM.BDA,
+						LiveBasePosAddr: liveBPBuf.BDA, T: uint32(T), GridStride: 512,
+					}
+					ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), 512, 1, 1)
+					ctx.CmdBarrierCompute(cb)
+				}
+				_ = ctx.EndCmd(cb)
+				_ = ctx.SubmitAndWait(0, cb)
+				t0 := time.Now()
+				_ = ctx.SubmitAndWait(0, cb)
+				return float64(time.Since(t0).Microseconds()) / float64(iters)
+			}
+			usF32 := benchScorer(pScorerF32, bQF32.BDA)
+			usSDot := benchScorer(pScorerSDot, bQS8.BDA)
+			t.Logf("[Bench VRAM ctx=%4dK T=%2d] F32Q=%6.1f us -> SDot=%6.1f us (%.2fx, 12-layer: %.2f -> %.2f ms)",
+				nBlocks*4/1024, T, usF32, usSDot, usF32/usSDot, usF32*12/1000.0, usSDot*12/1000.0)
+		}
+	}
+}

@@ -380,7 +380,7 @@ func (e *Engine) forwardBatchCore(
 		return nil, err
 	}
 	if e.pfAutoSpilledSegs > 0 || e.kvPfStageK != nil {
-		e.reclaimAutoSpilledPrefillVRAM(st.Pos)
+		e.reclaimAutoSpilledPrefillVRAMForSession(st, st.Pos)
 	}
 	cfg := &e.Cfg
 	basePos := st.Pos
