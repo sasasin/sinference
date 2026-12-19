@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sasasin/sinference/internal/diag"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/tokenizer"
 	"github.com/sasasin/sinference/internal/vision"
@@ -675,6 +676,9 @@ func TestServerRequestCompletionDiagnosticLog(t *testing.T) {
 	log.SetOutput(&logBuf)
 	defer log.SetOutput(origOut)
 
+	prevDiag := diag.Set(diag.None)
+	defer diag.Set(prevDiag)
+
 	srv := newStubServer(Options{}, &backendHooks{
 		acquire: func() (*engine.Engine, *vision.Encoder, func(), error) {
 			return nil, nil, func() {}, nil
@@ -706,6 +710,18 @@ func TestServerRequestCompletionDiagnosticLog(t *testing.T) {
 		"stream":   true,
 		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 	})
+	// Default (diag.None): [req] log must be suppressed.
+	recOff := httptest.NewRecorder()
+	srv.ServeHTTP(recOff, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+	if recOff.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", recOff.Code, recOff.Body.String())
+	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected no [req] log when diag=off, got %q", logBuf.String())
+	}
+
+	// Enabled (diag.Req): [req] log must be emitted.
+	diag.Set(diag.Req)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
 	if rec.Code != http.StatusOK {
@@ -714,8 +730,10 @@ func TestServerRequestCompletionDiagnosticLog(t *testing.T) {
 
 	line := logBuf.String()
 	for _, want := range []string{
-		"[req] id=chatcmpl-1 ep=/v1/chat/completions stream=true",
+		"[req] id=chatcmpl-2 ep=/v1/chat/completions stream=true",
 		"prompt=128 cached=64 gen=10",
+		"prefill_ms=12.5 prefill_tps=5120.0",
+		"decode_ms=34.2 decode_tps=292.4",
 		"finish=stop raw_finish=stop",
 		`stop_tok=248046("<|im_end|>")`,
 		"stop_src=spec_gpu+mtp",

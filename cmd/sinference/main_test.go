@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sasasin/sinference/internal/diag"
 	"github.com/sasasin/sinference/internal/engine"
 )
 
@@ -133,6 +134,13 @@ func TestSubcommandDispatch(t *testing.T) {
 		{"help serve", []string{"help", "serve"}, 0, "Memory budget flags"},
 		{"help serve max-queue", []string{"help", "serve"}, 0, "-max-queue"},
 		{"help serve queue-timeout", []string{"help", "serve"}, 0, "-queue-timeout"},
+		{"help serve diag", []string{"help", "serve"}, 0, "-diag"},
+		{"serve invalid diag", []string{"serve", "-diag", "bogus"}, 2, `unknown -diag category "bogus"`},
+		{"serve mixed off and req diag", []string{"serve", "-diag", "off,req"}, 2, "cannot combine off/none"},
+		{"serve valid diag all reaches file validation", []string{"serve", "-diag", "all"}, 2, "-shard1 is required"},
+		{"serve valid diag subset reaches file validation", []string{"serve", "-diag", "req,elastic"}, 2, "-shard1 is required"},
+		{"serve valid diag vulkan reaches file validation", []string{"serve", "-diag", "vulkan"}, 2, "-shard1 is required"},
+		{"serve repeatable diag reaches file validation", []string{"serve", "-diag", "req", "-diag", "lifecycle"}, 2, "-shard1 is required"},
 		{"serve negative max-queue", []string{"serve", "-max-queue", "-1"}, 2, "-max-queue must be >= 0"},
 		{"serve negative queue-timeout", []string{"serve", "-queue-timeout", "-5"}, 2, "-queue-timeout must be >= 0"},
 		{"serve removed vram-keep-mib", []string{"serve", "-vram-keep-mib", "2048"}, 2, "flag provided but not defined: -vram-keep-mib"},
@@ -156,5 +164,75 @@ func TestSubcommandDispatch(t *testing.T) {
 		if !strings.Contains(buf.String(), tc.wantOut) {
 			t.Errorf("%s: output %q does not contain %q", tc.name, buf.String(), tc.wantOut)
 		}
+	}
+}
+
+func TestDiagFlagRepeatableAndReset(t *testing.T) {
+	var f diagFlag
+	if f.String() != "off" || f.mask != diag.None {
+		t.Fatalf("default diagFlag = %q (%v), want off", f.String(), f.mask)
+	}
+	if err := f.Set("req"); err != nil {
+		t.Fatalf("Set(req): %v", err)
+	}
+	if err := f.Set("elastic,lifecycle"); err != nil {
+		t.Fatalf("Set(elastic,lifecycle): %v", err)
+	}
+	if f.mask != diag.Req|diag.Elastic|diag.Lifecycle || f.String() != "req,elastic,lifecycle" {
+		t.Fatalf("after partial Set = %q (%v), want req,elastic,lifecycle", f.String(), f.mask)
+	}
+	if err := f.Set("vulkan"); err != nil {
+		t.Fatalf("Set(vulkan): %v", err)
+	}
+	if f.mask != diag.All || f.String() != "all" {
+		t.Fatalf("after repeatable Set = %q (%v), want all", f.String(), f.mask)
+	}
+	if err := f.Set("off"); err != nil {
+		t.Fatalf("Set(off): %v", err)
+	}
+	if f.mask != diag.None || f.String() != "off" {
+		t.Fatalf("after reset off = %q (%v), want off", f.String(), f.mask)
+	}
+}
+
+func TestApplyVulkanDiagEnv(t *testing.T) {
+	restoreEnv := func() {
+		origVal, existed := os.LookupEnv(mesaIgnoreConformanceEnv)
+		t.Cleanup(func() {
+			if existed {
+				_ = os.Setenv(mesaIgnoreConformanceEnv, origVal)
+			} else {
+				_ = os.Unsetenv(mesaIgnoreConformanceEnv)
+			}
+		})
+	}
+	restoreEnv()
+
+	// 1. Default (diag=off) with unset env -> suppresses Mesa conformance warning (=1).
+	_ = os.Unsetenv(mesaIgnoreConformanceEnv)
+	applyVulkanDiagEnv(diag.None)
+	if got := os.Getenv(mesaIgnoreConformanceEnv); got != "1" {
+		t.Fatalf("diag=off unset env: got %q, want %q", got, "1")
+	}
+
+	// 2. Default (diag=off) with explicit user env=0 -> respects user's explicit env.
+	_ = os.Setenv(mesaIgnoreConformanceEnv, "0")
+	applyVulkanDiagEnv(diag.Req)
+	if got := os.Getenv(mesaIgnoreConformanceEnv); got != "0" {
+		t.Fatalf("diag=req with explicit env=0: got %q, want %q", got, "0")
+	}
+
+	// 3. Explicit -diag vulkan overrides even existing env=1 -> sets =0.
+	_ = os.Setenv(mesaIgnoreConformanceEnv, "1")
+	applyVulkanDiagEnv(diag.Vulkan)
+	if got := os.Getenv(mesaIgnoreConformanceEnv); got != "0" {
+		t.Fatalf("diag=vulkan with env=1: got %q, want %q", got, "0")
+	}
+
+	// 4. -diag all sets =0 even when env was unset.
+	_ = os.Unsetenv(mesaIgnoreConformanceEnv)
+	applyVulkanDiagEnv(diag.All)
+	if got := os.Getenv(mesaIgnoreConformanceEnv); got != "0" {
+		t.Fatalf("diag=all with unset env: got %q, want %q", got, "0")
 	}
 }

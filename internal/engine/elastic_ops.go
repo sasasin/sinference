@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/sasasin/sinference/internal/diag"
 	"github.com/sasasin/sinference/internal/iouring"
 	"github.com/sasasin/sinference/internal/prefill"
 	"github.com/sasasin/sinference/internal/spirv"
@@ -543,6 +544,10 @@ func (e *Engine) ensureSysRAMBudget(st *SessionState, needBytes uint64, allowRAM
 	if ReadMemAvailableBytes() >= wantAvail || !allowRAMShrink {
 		return ReadMemAvailableBytes() >= wantAvail
 	}
+	var ramAvailBefore uint64
+	if diag.Enabled(diag.Elastic) {
+		ramAvailBefore = ReadMemAvailableBytes()
+	}
 	e.elasticMu.Lock()
 	shrunk := 0
 	for ReadMemAvailableBytes() < wantAvail {
@@ -556,7 +561,12 @@ func (e *Engine) ensureSysRAMBudget(st *SessionState, needBytes uint64, allowRAM
 		e.refreshTierMetricsLocked()
 	}
 	e.elasticMu.Unlock()
-	return ReadMemAvailableBytes() >= wantAvail
+	ramAvailAfter := ReadMemAvailableBytes()
+	if shrunk > 0 && diag.Enabled(diag.Elastic) {
+		diag.Printf(diag.Elastic, "[elastic] event=move dir=sysram->storage action=shrink_ram trigger=runtime_budget segs=%d ram_avail_mib=%d->%d sysram_keep_mib=%d",
+			shrunk, ramAvailBefore>>20, ramAvailAfter>>20, e.elasticSysRAMKeepMiB)
+	}
+	return ramAvailAfter >= wantAvail
 }
 
 // ensureQSAScoreBuffersWithBudget ensures long-context QSA Block Indexer GPU/host buffers fit cleanly
