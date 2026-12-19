@@ -1,18 +1,22 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/lifecycle"
 	"github.com/sasasin/sinference/internal/testutil"
+	"github.com/sasasin/sinference/internal/vision"
 )
 
 func TestParserThinkAndToolCall(t *testing.T) {
@@ -223,5 +227,306 @@ func TestPhase15MultiTurnThinkPrefixMatch(t *testing.T) {
 	}, nil, true)
 	if !strings.HasPrefix(turn2Think, turn1ThinkFull) {
 		t.Fatalf("Turn 2 (thinking) broke Turn 1 prefix cache!\nturn1ThinkFull:\n%q\nturn2Think:\n%q", turn1ThinkFull, turn2Think)
+	}
+}
+
+func TestOpenAIChatSSEDefersFirstChunkUntilPrefillComplete(t *testing.T) {
+	const prefillDelay = 60 * time.Millisecond
+	var prefillFinishedUnixNano atomic.Int64
+
+	srv := newStubServer(Options{}, &backendHooks{
+		acquire: func() (*engine.Engine, *vision.Encoder, func(), error) {
+			return nil, nil, func() {}, nil
+		},
+		encode: func(_ *engine.Engine, _ string) []int32 {
+			return make([]int32, 128)
+		},
+		maxCtx: func(_ *engine.Engine) int { return 4096 },
+		generate: func(_ *engine.Engine, req engine.GenerateRequest) (*engine.GenerateResult, error) {
+			time.Sleep(prefillDelay)
+			prefillFinishedUnixNano.Store(time.Now().UnixNano())
+			if req.OnToken != nil {
+				req.OnToken(1, "Hello")
+				req.OnToken(2, " world")
+			}
+			return &engine.GenerateResult{
+				PromptTokens: 128,
+				CachedPrefix: 64,
+				Tokens:       []int32{1, 2},
+				Text:         "Hello world",
+				FinishReason: "stop",
+			}, nil
+		},
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	reqBody := `{"model":"Qwen3.8-Flash-Next-UD-IQ2_XS","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`
+	start := time.Now()
+	resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatalf("post failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d, want 200", resp.StatusCode)
+	}
+
+	var firstChunkAt time.Time
+	var chunks []map[string]any
+	sawDone := false
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if payload == "[DONE]" {
+			sawDone = true
+			break
+		}
+		if firstChunkAt.IsZero() {
+			firstChunkAt = time.Now()
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(payload), &obj); err != nil {
+			t.Fatalf("unmarshal chunk %q: %v", payload, err)
+		}
+		chunks = append(chunks, obj)
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scan SSE: %v", err)
+	}
+	if !sawDone {
+		t.Fatalf("missing data: [DONE]")
+	}
+
+	pfDone := prefillFinishedUnixNano.Load()
+	if pfDone == 0 {
+		t.Fatalf("prefill did not run")
+	}
+	if firstChunkAt.UnixNano() < pfDone {
+		t.Fatalf("first SSE chunk arrived before prefill finished (elapsed=%v, prefillDelay=%v)", firstChunkAt.Sub(start), prefillDelay)
+	}
+	if len(chunks) != 4 {
+		t.Fatalf("got %d chunks, want 4: %+v", len(chunks), chunks)
+	}
+
+	// Chunk 0: first real token must carry role="assistant" + content="Hello".
+	c0 := chunks[0]["choices"].([]any)[0].(map[string]any)
+	d0 := c0["delta"].(map[string]any)
+	if d0["role"] != "assistant" || d0["content"] != "Hello" || c0["finish_reason"] != nil {
+		t.Fatalf("unexpected chunk 0: %+v", c0)
+	}
+
+	// Chunk 1: subsequent token must not repeat role.
+	c1 := chunks[1]["choices"].([]any)[0].(map[string]any)
+	d1 := c1["delta"].(map[string]any)
+	if _, hasRole := d1["role"]; hasRole || d1["content"] != " world" || c1["finish_reason"] != nil {
+		t.Fatalf("unexpected chunk 1: %+v", c1)
+	}
+
+	// Chunk 2: finish chunk has empty delta and finish_reason="stop".
+	c2 := chunks[2]["choices"].([]any)[0].(map[string]any)
+	d2 := c2["delta"].(map[string]any)
+	if len(d2) != 0 || c2["finish_reason"] != "stop" {
+		t.Fatalf("unexpected chunk 2: %+v", c2)
+	}
+
+	// Chunk 3: usage chunk includes prompt_tokens_details.cached_tokens.
+	usage := chunks[3]["usage"].(map[string]any)
+	if usage["prompt_tokens"].(float64) != 128 || usage["completion_tokens"].(float64) != 2 || usage["total_tokens"].(float64) != 130 {
+		t.Fatalf("unexpected usage counts: %+v", usage)
+	}
+	details := usage["prompt_tokens_details"].(map[string]any)
+	if details["cached_tokens"].(float64) != 64 {
+		t.Fatalf("cached_tokens=%v, want 64", details["cached_tokens"])
+	}
+}
+
+func TestOpenAIChatSSEEmptyAndThinkingRolePlacement(t *testing.T) {
+	t.Run("empty_generation_emits_role_on_finish_chunk", func(t *testing.T) {
+		srv := newStubServer(Options{}, &backendHooks{
+			acquire: func() (*engine.Engine, *vision.Encoder, func(), error) {
+				return nil, nil, func() {}, nil
+			},
+			encode: func(_ *engine.Engine, _ string) []int32 { return []int32{1, 2, 3} },
+			maxCtx: func(_ *engine.Engine) int { return 4096 },
+			generate: func(_ *engine.Engine, _ engine.GenerateRequest) (*engine.GenerateResult, error) {
+				return &engine.GenerateResult{
+					PromptTokens: 3,
+					CachedPrefix: 0,
+					Tokens:       nil,
+					FinishReason: "stop",
+				}, nil
+			},
+		})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`))
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var chunks []map[string]any
+		for _, line := range strings.Split(rec.Body.String(), "\n") {
+			if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+				continue
+			}
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &obj); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			chunks = append(chunks, obj)
+		}
+		if len(chunks) != 2 {
+			t.Fatalf("got %d chunks, want 2: %+v", len(chunks), chunks)
+		}
+		c0 := chunks[0]["choices"].([]any)[0].(map[string]any)
+		d0 := c0["delta"].(map[string]any)
+		if d0["role"] != "assistant" || c0["finish_reason"] != "stop" {
+			t.Fatalf("unexpected empty finish chunk: %+v", c0)
+		}
+		details := chunks[1]["usage"].(map[string]any)["prompt_tokens_details"].(map[string]any)
+		if details["cached_tokens"].(float64) != 0 {
+			t.Fatalf("cached_tokens=%v, want 0", details["cached_tokens"])
+		}
+	})
+
+	t.Run("thinking_first_chunk_carries_role", func(t *testing.T) {
+		srv := newStubServer(Options{}, &backendHooks{
+			acquire: func() (*engine.Engine, *vision.Encoder, func(), error) {
+				return nil, nil, func() {}, nil
+			},
+			encode: func(_ *engine.Engine, _ string) []int32 { return []int32{1, 2, 3} },
+			maxCtx: func(_ *engine.Engine) int { return 4096 },
+			generate: func(_ *engine.Engine, req engine.GenerateRequest) (*engine.GenerateResult, error) {
+				if req.OnToken != nil {
+					req.OnToken(1, "plan\n</think>\nanswer")
+				}
+				return &engine.GenerateResult{
+					PromptTokens: 3,
+					CachedPrefix: 2,
+					Tokens:       []int32{1},
+					FinishReason: "stop",
+				}, nil
+			},
+		})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"stream":true}`))
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var chunks []map[string]any
+		for _, line := range strings.Split(rec.Body.String(), "\n") {
+			if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+				continue
+			}
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &obj); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			chunks = append(chunks, obj)
+		}
+		if len(chunks) < 3 {
+			t.Fatalf("expected at least 3 chunks, got %d: %+v", len(chunks), chunks)
+		}
+		d0 := chunks[0]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+		if d0["role"] != "assistant" || d0["reasoning_content"] == "" {
+			t.Fatalf("expected role + reasoning_content in chunk 0, got %+v", d0)
+		}
+		for i := 1; i < len(chunks); i++ {
+			d := chunks[i]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+			if _, hasRole := d["role"]; hasRole {
+				t.Fatalf("chunk %d unexpectedly repeated role: %+v", i, d)
+			}
+		}
+	})
+}
+
+func TestOpenAIUsageCachedTokensNonStreamingAndResponses(t *testing.T) {
+	srv := newStubServer(Options{}, &backendHooks{
+		acquire: func() (*engine.Engine, *vision.Encoder, func(), error) {
+			return nil, nil, func() {}, nil
+		},
+		encode: func(_ *engine.Engine, _ string) []int32 {
+			return make([]int32, 200)
+		},
+		maxCtx: func(_ *engine.Engine) int { return 4096 },
+		generate: func(_ *engine.Engine, req engine.GenerateRequest) (*engine.GenerateResult, error) {
+			if req.OnToken != nil {
+				req.OnToken(1, "ok")
+			}
+			return &engine.GenerateResult{
+				PromptTokens: 200,
+				CachedPrefix: 150,
+				Tokens:       []int32{1},
+				Text:         "ok",
+				FinishReason: "stop",
+			}, nil
+		},
+	})
+
+	// 1. /v1/chat/completions (non-streaming)
+	recChat := httptest.NewRecorder()
+	srv.ServeHTTP(recChat, httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false}`)))
+	if recChat.Code != http.StatusOK {
+		t.Fatalf("chat status=%d body=%s", recChat.Code, recChat.Body.String())
+	}
+	var chatResp map[string]any
+	if err := json.Unmarshal(recChat.Body.Bytes(), &chatResp); err != nil {
+		t.Fatalf("unmarshal chat: %v", err)
+	}
+	chatDetails := chatResp["usage"].(map[string]any)["prompt_tokens_details"].(map[string]any)
+	if chatDetails["cached_tokens"].(float64) != 150 {
+		t.Fatalf("chat cached_tokens=%v, want 150", chatDetails["cached_tokens"])
+	}
+
+	// 2. /v1/responses (non-streaming)
+	recResp := httptest.NewRecorder()
+	srv.ServeHTTP(recResp, httptest.NewRequest(http.MethodPost, "/v1/responses",
+		strings.NewReader(`{"model":"m","input":"hi","stream":false}`)))
+	if recResp.Code != http.StatusOK {
+		t.Fatalf("responses status=%d body=%s", recResp.Code, recResp.Body.String())
+	}
+	var respObj map[string]any
+	if err := json.Unmarshal(recResp.Body.Bytes(), &respObj); err != nil {
+		t.Fatalf("unmarshal responses: %v", err)
+	}
+	respDetails := respObj["usage"].(map[string]any)["input_tokens_details"].(map[string]any)
+	if respDetails["cached_tokens"].(float64) != 150 {
+		t.Fatalf("responses cached_tokens=%v, want 150", respDetails["cached_tokens"])
+	}
+
+	// 3. /v1/responses (streaming)
+	recStream := httptest.NewRecorder()
+	srv.ServeHTTP(recStream, httptest.NewRequest(http.MethodPost, "/v1/responses",
+		strings.NewReader(`{"model":"m","input":"hi","stream":true}`)))
+	if recStream.Code != http.StatusOK {
+		t.Fatalf("responses stream status=%d body=%s", recStream.Code, recStream.Body.String())
+	}
+	var completed map[string]any
+	for _, line := range strings.Split(recStream.Body.String(), "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var evt map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &evt); err == nil {
+			if evt["type"] == "response.completed" {
+				completed = evt["response"].(map[string]any)
+			}
+		}
+	}
+	if completed == nil {
+		t.Fatalf("missing response.completed event: %s", recStream.Body.String())
+	}
+	streamDetails := completed["usage"].(map[string]any)["input_tokens_details"].(map[string]any)
+	if streamDetails["cached_tokens"].(float64) != 150 {
+		t.Fatalf("responses stream cached_tokens=%v, want 150", streamDetails["cached_tokens"])
 	}
 }
