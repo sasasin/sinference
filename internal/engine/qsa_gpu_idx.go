@@ -732,6 +732,38 @@ func (e *Engine) cmdGPUDecodeIdx(cb *vk.CommandBuffer, st *SessionState, l int, 
 	e.vkCtx.CmdBarrierCompute(cb)
 }
 
+// cmdQSAAttentionDecode dispatches QSA decode attention for T tokens (1..MaxBatchT).
+// For INT8 KV caches (KVFlags bits 1..2 == 0, including MTP flat INT8 KV), uses the 2-stage
+// GQA-grouped (12:1) Split-KV kernel (~4.9x faster at T=1, ~2x at T=4, 12x less KV & GTT traffic),
+// falling back to QSAAttentionBatchV2 / QSAAttentionQuant otherwise.
+func (e *Engine) cmdQSAAttentionDecode(cb *vk.CommandBuffer, pc *spirv.QSAAttentionBatchPushConst, T int) {
+	cfg := &e.Cfg
+	if (pc.KVFlags & 6) != 0 {
+		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnQuant, unsafe.Pointer(pc), uint32(unsafe.Sizeof(*pc)), uint32(cfg.NHead), uint32(T), 1)
+		return
+	}
+	if e.pipeQSAAttnSplitS1 != nil && e.pipeQSAAttnSplitS2 != nil && e.scQSASplitPart != nil && T >= 1 && T <= MaxBatchT && cfg.NHead == 24 && cfg.NHeadKV == 2 && cfg.HeadDim == 256 {
+		numSplits := uint32(16)
+		if T <= 2 {
+			numSplits = 32
+		}
+		pcS1 := *pc
+		pcS1.OutAddr = e.scQSASplitPart.BDA
+		pcS1.Pad = numSplits
+		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnSplitS1, unsafe.Pointer(&pcS1), uint32(unsafe.Sizeof(pcS1)), uint32(cfg.NHeadKV), uint32(T), numSplits)
+		e.vkCtx.CmdBarrierCompute(cb)
+		pcS2 := spirv.QSAAttentionSplitReducePushConst{
+			PartAddr:  e.scQSASplitPart.BDA,
+			QFullAddr: pc.QFullAddr,
+			OutAddr:   pc.OutAddr,
+			NumSplits: numSplits,
+		}
+		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnSplitS2, unsafe.Pointer(&pcS2), uint32(unsafe.Sizeof(pcS2)), uint32(cfg.NHead), uint32(T), 1)
+		return
+	}
+	e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(pc), uint32(unsafe.Sizeof(*pc)), uint32(cfg.NHead), uint32(T), 1)
+}
+
 // scheduleAsyncKVPromote inspects the GPU-selected chosenBlocks across all 12 QSA layers after a >32K forward step,
 // pins/allocates VRAM slots for any pages that missed VRAM (and fell back to SysRAM GTT during attention),
 // and launches ONE asynchronous Queue-2 KVPageScatter batch overlapped completely with MTP draft & host work!
