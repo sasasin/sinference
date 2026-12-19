@@ -20,16 +20,16 @@ import (
 
 // PrefillProfile accumulates per-stage wall milliseconds when attached to Engine.ProfilePrefill.
 type PrefillProfile struct {
-	Chunks    int
-	Tokens    int
-	EmbMS     float64
-	PLEMS     float64
-	GDNMS     float64
-	QSAMS     float64
-	QSAIdxMS  float64
-	RouterMS  float64
-	MoEMS     float64
-	LMHeadMS  float64
+	Chunks   int
+	Tokens   int
+	EmbMS    float64
+	PLEMS    float64
+	GDNMS    float64
+	QSAMS    float64
+	QSAIdxMS float64
+	RouterMS float64
+	MoEMS    float64
+	LMHeadMS float64
 }
 
 type prefillState struct {
@@ -87,29 +87,29 @@ type prefillState struct {
 	pMTPEmbNormF16     *vk.ComputePipeline
 	pCompressQ16       *vk.ComputePipeline
 	pHCWriteNormQ16    *vk.ComputePipeline
-	pGDNConv        *vk.ComputePipeline
-	pGDNConvHist    *vk.ComputePipeline
-	pGDNChunkPrep     *vk.ComputePipeline
-	pGDNChunkPrepF16  *vk.ComputePipeline
-	pGDNChunkState    *vk.ComputePipeline
-	pGDNChunkStateF16 *vk.ComputePipeline
-	pGDNChunkOut      *vk.ComputePipeline
-	pGDNChunkOutF16   *vk.ComputePipeline
-	pGDNChunkOutS8    *vk.ComputePipeline
-	pQSAIdxPoolK    *vk.ComputePipeline
-	pQSAIdxNormQ    *vk.ComputePipeline
-	pQSAQuantPoolK  *vk.ComputePipeline
-	pPrefillQSANorm *vk.ComputePipeline
-	pQSAScorer      *vk.ComputePipeline
-	pQSAScorerS8        *vk.ComputePipeline
-	pQSAScorerS8V4      *vk.ComputePipeline
-	pQSAIdxPoolCoarseQ  *vk.ComputePipeline
-	pQSACoarseScorer    *vk.ComputePipeline
-	pQSACoarseTopC      *vk.ComputePipeline
-	pQSAScorerS8IndV4   *vk.ComputePipeline
-	pQSATopK            *vk.ComputePipeline
-	pQSATopKV3          *vk.ComputePipeline
-	pQSAAttn        *vk.ComputePipeline
+	pGDNConv           *vk.ComputePipeline
+	pGDNConvHist       *vk.ComputePipeline
+	pGDNChunkPrep      *vk.ComputePipeline
+	pGDNChunkPrepF16   *vk.ComputePipeline
+	pGDNChunkState     *vk.ComputePipeline
+	pGDNChunkStateF16  *vk.ComputePipeline
+	pGDNChunkOut       *vk.ComputePipeline
+	pGDNChunkOutF16    *vk.ComputePipeline
+	pGDNChunkOutS8     *vk.ComputePipeline
+	pQSAIdxPoolK       *vk.ComputePipeline
+	pQSAIdxNormQ       *vk.ComputePipeline
+	pQSAQuantPoolK     *vk.ComputePipeline
+	pPrefillQSANorm    *vk.ComputePipeline
+	pQSAScorer         *vk.ComputePipeline
+	pQSAScorerS8       *vk.ComputePipeline
+	pQSAScorerS8V4     *vk.ComputePipeline
+	pQSAIdxPoolCoarseQ *vk.ComputePipeline
+	pQSACoarseScorer   *vk.ComputePipeline
+	pQSACoarseTopC     *vk.ComputePipeline
+	pQSAScorerS8IndV4  *vk.ComputePipeline
+	pQSATopK           *vk.ComputePipeline
+	pQSATopKV3         *vk.ComputePipeline
+	pQSAAttn           *vk.ComputePipeline
 
 	// Reusable CPU router/bucket/wave-reduce scratch slices (0 per-layer heap allocs!)
 	topEID    []uint16
@@ -279,18 +279,66 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		mSz := uint32(unsafe.Sizeof(spirv.MoEBucketOpPushConst{}))
 		fmV2Sz := uint32(unsafe.Sizeof(spirv.GroupedFusedMoEV2PushConst{}))
 
-		if ps.pConvF16, err = mk(spirv.ConvertF32ToFP16Shader(), qSz, "ConvertF32ToFP16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQuantBlk256S8, err = mk(spirv.QuantizePerBlock256S8Shader(), qSz, "QuantBlk256S8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQuantBlk256F16S8, err = mk(spirv.QuantizePerBlock256FP16ToS8Shader(), qSz, "QuantBlk256F16S8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQuantRowF16S8, err = mk(spirv.QuantizePerRowFP16ToS8Shader(), qSz, "QuantRowF16S8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pDequantBF16F16, err = mk(spirv.DequantBF16ToFP16Shader(), qSz, "DequantBF16ToFP16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pDequantBF16S8, err = mk(spirv.DequantBF16ToInt8Shader(), qSz, "DequantBF16S8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pDequantBF16S8256, err = mk(spirv.DequantBF16ToInt8Block256Shader(), qSz, "DequantBF16S8256"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pDequantQ8FP16, err = mk(spirv.DequantQ8_0SoAToFP16Shader(), qSz, "DequantQ8FP16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pDequantQ6FP16, err = mk(spirv.DequantQ6_KToFP16Shader(), qSz, "DequantQ6FP16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pDequantQ8S8Row, err = mk(spirv.DequantQ8_0SoAToInt8Shader(false), qSz, "DequantQ8S8Row"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pDequantQ8S8256, err = mk(spirv.DequantQ8_0SoAToInt8Shader(true), qSz, "DequantQ8S8256"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pDequantQ6S8256, err = mk(spirv.DequantQ6_KToInt8Shader(true), qSz, "DequantQ6S8256"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pConvF16, err = mk(spirv.ConvertF32ToFP16Shader(), qSz, "ConvertF32ToFP16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQuantBlk256S8, err = mk(spirv.QuantizePerBlock256S8Shader(), qSz, "QuantBlk256S8"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQuantBlk256F16S8, err = mk(spirv.QuantizePerBlock256FP16ToS8Shader(), qSz, "QuantBlk256F16S8"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQuantRowF16S8, err = mk(spirv.QuantizePerRowFP16ToS8Shader(), qSz, "QuantRowF16S8"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pDequantBF16F16, err = mk(spirv.DequantBF16ToFP16Shader(), qSz, "DequantBF16ToFP16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pDequantBF16S8, err = mk(spirv.DequantBF16ToInt8Shader(), qSz, "DequantBF16S8"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pDequantBF16S8256, err = mk(spirv.DequantBF16ToInt8Block256Shader(), qSz, "DequantBF16S8256"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pDequantQ8FP16, err = mk(spirv.DequantQ8_0SoAToFP16Shader(), qSz, "DequantQ8FP16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pDequantQ6FP16, err = mk(spirv.DequantQ6_KToFP16Shader(), qSz, "DequantQ6FP16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pDequantQ8S8Row, err = mk(spirv.DequantQ8_0SoAToInt8Shader(false), qSz, "DequantQ8S8Row"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pDequantQ8S8256, err = mk(spirv.DequantQ8_0SoAToInt8Shader(true), qSz, "DequantQ8S8256"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pDequantQ6S8256, err = mk(spirv.DequantQ6_KToInt8Shader(true), qSz, "DequantQ6S8256"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
 		for _, typ := range []gguf.TensorType{gguf.TypeIQ2_S, gguf.TypeIQ2_XXS, gguf.TypeQ2_0} {
 			p32, err := mk(spirv.GroupedFusedMoEGateUpS8V2Shader(typ, 32), fmV2Sz, "FusedMoEGuS8V2_"+typ.String()+"_q32")
 			if err != nil {
@@ -351,55 +399,231 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 			}
 			ps.pFusedMoEDnTail[typ] = pT
 		}
-		if ps.pGemmS8Row, err = mk(spirv.GemmS8Coop128x128Shader(false), gSz, "GemmS8_128x128_Row"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGemmS8256, err = mk(spirv.GemmS8Coop128x128Shader(true), gSz, "GemmS8_128x128_256"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGemmFP16F16X, err = mk(spirv.GemmFP16Coop128x128Shader(false), gSz, "GemmFP16_128x128"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGemmFP16F16XFast, err = mk(spirv.GemmFP16F16XF32OutShader(), uint32(unsafe.Sizeof(spirv.PrefillGemmF16XPushConst{})), "GemmFP16_F16X_128x128"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGemmFP16F32W, err = mk(spirv.GemmFP16Coop128x128Shader(true), gSz, "GemmFP16_128x128_F32W"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pHCDownInj, err = mk(spirv.FusedHCDownInjectSingleReadShader(), uint32(unsafe.Sizeof(spirv.PrefillGemmF16XPushConst{})), "FusedHCDownInj"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pHCUpMixQ256, err = mk(spirv.FusedHCUpMixQuant256F16XShader(), uint32(unsafe.Sizeof(spirv.FusedHCUpMixQuant256PushConst{})), "FusedHCUpMixQ256"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pGemmS8Row, err = mk(spirv.GemmS8Coop128x128Shader(false), gSz, "GemmS8_128x128_Row"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGemmS8256, err = mk(spirv.GemmS8Coop128x128Shader(true), gSz, "GemmS8_128x128_256"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGemmFP16F16X, err = mk(spirv.GemmFP16Coop128x128Shader(false), gSz, "GemmFP16_128x128"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGemmFP16F16XFast, err = mk(spirv.GemmFP16F16XF32OutShader(), uint32(unsafe.Sizeof(spirv.PrefillGemmF16XPushConst{})), "GemmFP16_F16X_128x128"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGemmFP16F32W, err = mk(spirv.GemmFP16Coop128x128Shader(true), gSz, "GemmFP16_128x128_F32W"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pHCDownInj, err = mk(spirv.FusedHCDownInjectSingleReadShader(), uint32(unsafe.Sizeof(spirv.PrefillGemmF16XPushConst{})), "FusedHCDownInj"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pHCUpMixQ256, err = mk(spirv.FusedHCUpMixQuant256F16XShader(), uint32(unsafe.Sizeof(spirv.FusedHCUpMixQuant256PushConst{})), "FusedHCUpMixQ256"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
 
-		if ps.pSwiGLUF16, err = mk(spirv.PrefillSwiGLUF16Shader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), "SwiGLUF16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pWaveReduce, err = mk(spirv.MoEWaveReduceF16Q16Shader(), uint32(unsafe.Sizeof(spirv.MoEWaveReduceQ16PushConst{})), "MoEWaveReduceF16Q16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pRouterTop10, err = mk(spirv.PrefillRouterTop10Shader(), uint32(unsafe.Sizeof(spirv.PrefillRouterTop10PushConst{})), "RouterTop10"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pDotRowF32, err = mk(spirv.PrefillDotRowF16XSigmoidShader(), mSz, "DotRowF16X"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pSwiGLUF16, err = mk(spirv.PrefillSwiGLUF16Shader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), "SwiGLUF16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pWaveReduce, err = mk(spirv.MoEWaveReduceF16Q16Shader(), uint32(unsafe.Sizeof(spirv.MoEWaveReduceQ16PushConst{})), "MoEWaveReduceF16Q16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pRouterTop10, err = mk(spirv.PrefillRouterTop10Shader(), uint32(unsafe.Sizeof(spirv.PrefillRouterTop10PushConst{})), "RouterTop10"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pDotRowF32, err = mk(spirv.PrefillDotRowF16XSigmoidShader(), mSz, "DotRowF16X"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
 
 		pleDecSz := uint32(unsafe.Sizeof(spirv.PLEDecodePushConst{}))
-		if ps.pPLEDecodeIQ4NL, err = mk(spirv.PLEDecodeIQ4NLShader(), pleDecSz, "PLEDecodeIQ4NL"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pPLEDecodeQ8_0, err = mk(spirv.PLEDecodeQ8_0Shader(), pleDecSz, "PLEDecodeQ8_0"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pPLEDecodeBF16, err = mk(spirv.PLEDecodeBF16Shader(), pleDecSz, "PLEDecodeBF16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pPLEDecodeIQ4NL, err = mk(spirv.PLEDecodeIQ4NLShader(), pleDecSz, "PLEDecodeIQ4NL"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pPLEDecodeQ8_0, err = mk(spirv.PLEDecodeQ8_0Shader(), pleDecSz, "PLEDecodeQ8_0"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pPLEDecodeBF16, err = mk(spirv.PLEDecodeBF16Shader(), pleDecSz, "PLEDecodeBF16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
 		pleSz := uint32(unsafe.Sizeof(spirv.PLEBatchPushConst{}))
-		if ps.pPLEPrep, err = mk(spirv.PrefillPLEPrepShader(), pleSz, "PLEPrep"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pPLEConvAdd, err = mk(spirv.PrefillPLEConvAddShader(), pleSz, "PLEConvAdd"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pBroadcastEmb, err = mk(spirv.PrefillBroadcastEmbShader(), uint32(unsafe.Sizeof(spirv.PrefillBroadcastEmbPushConst{})), "BroadcastEmb"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pBroadcastEmbIQ4XS, err = mk(spirv.PrefillBroadcastEmbIQ4XSShader(), uint32(unsafe.Sizeof(spirv.PrefillBroadcastEmbIQ4XSPushConst{})), "BroadcastEmbIQ4XS"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pMTPEmbNormF16, err = mk(spirv.PrefillMTPEmbNormF16Shader(), uint32(unsafe.Sizeof(spirv.PrefillMTPEmbNormPushConst{})), "MTPEmbNormF16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pCompressQ16, err = mk(spirv.CompressQ16Shader(), uint32(unsafe.Sizeof(spirv.Q16PushConst{})), "CompressQ16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pHCWriteNormQ16, err = mk(spirv.PrefillHCWriteNormQ16Shader(), uint32(unsafe.Sizeof(spirv.PrefillHCWriteNormPushConst{})), "HCWriteNormQ16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGDNConv, err = mk(spirv.PrefillGDNConvL2Shader(), uint32(unsafe.Sizeof(spirv.PrefillGDNConvPushConst{})), "GDNConvL2"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGDNConvHist, err = mk(spirv.PrefillGDNConvHistUpdateShader(), uint32(unsafe.Sizeof(spirv.PrefillGDNConvPushConst{})), "GDNConvHist"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pPLEPrep, err = mk(spirv.PrefillPLEPrepShader(), pleSz, "PLEPrep"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pPLEConvAdd, err = mk(spirv.PrefillPLEConvAddShader(), pleSz, "PLEConvAdd"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pBroadcastEmb, err = mk(spirv.PrefillBroadcastEmbShader(), uint32(unsafe.Sizeof(spirv.PrefillBroadcastEmbPushConst{})), "BroadcastEmb"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pBroadcastEmbIQ4XS, err = mk(spirv.PrefillBroadcastEmbIQ4XSShader(), uint32(unsafe.Sizeof(spirv.PrefillBroadcastEmbIQ4XSPushConst{})), "BroadcastEmbIQ4XS"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pMTPEmbNormF16, err = mk(spirv.PrefillMTPEmbNormF16Shader(), uint32(unsafe.Sizeof(spirv.PrefillMTPEmbNormPushConst{})), "MTPEmbNormF16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pCompressQ16, err = mk(spirv.CompressQ16Shader(), uint32(unsafe.Sizeof(spirv.Q16PushConst{})), "CompressQ16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pHCWriteNormQ16, err = mk(spirv.PrefillHCWriteNormQ16Shader(), uint32(unsafe.Sizeof(spirv.PrefillHCWriteNormPushConst{})), "HCWriteNormQ16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGDNConv, err = mk(spirv.PrefillGDNConvL2Shader(), uint32(unsafe.Sizeof(spirv.PrefillGDNConvPushConst{})), "GDNConvL2"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGDNConvHist, err = mk(spirv.PrefillGDNConvHistUpdateShader(), uint32(unsafe.Sizeof(spirv.PrefillGDNConvPushConst{})), "GDNConvHist"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
 		gdnChkSz := uint32(unsafe.Sizeof(spirv.GDNChunkPushConst{}))
-		if ps.pGDNChunkPrep, err = mk(spirv.GDNChunkPrepShader(), gdnChkSz, "GDNChunkPrep"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGDNChunkPrepF16, err = mk(spirv.GDNChunkPrepF16Shader(), gdnChkSz, "GDNChunkPrepF16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGDNChunkState, err = mk(spirv.GDNChunkStateShader(), gdnChkSz, "GDNChunkState"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGDNChunkStateF16, err = mk(spirv.GDNChunkStateF16Shader(), gdnChkSz, "GDNChunkStateF16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGDNChunkOut, err = mk(spirv.GDNChunkOutNormShader(), gdnChkSz, "GDNChunkOutNorm"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGDNChunkOutF16, err = mk(spirv.GDNChunkOutNormF16Shader(), gdnChkSz, "GDNChunkOutNormF16"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pGDNChunkOutS8, err = mk(spirv.GDNChunkOutNormS8Shader(), gdnChkSz, "GDNChunkOutNormS8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSAIdxPoolK, err = mk(spirv.QSAIdxPoolKShader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolPushConst{})), "QSAIdxPoolK"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSAIdxNormQ, err = mk(spirv.QSAIdxNormQShader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolPushConst{})), "QSAIdxNormQ"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSAQuantPoolK, err = mk(spirv.QSAQuantPoolKS8Shader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolPushConst{})), "QSAQuantPoolKS8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pPrefillQSANorm, err = mk(spirv.PrefillQSANormRoPEKVShader(), uint32(unsafe.Sizeof(spirv.QSANormRoPEKVBatchPushConst{})), "PrefillQSANormRoPEKV"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSAScorer, err = mk(spirv.QSABlockScorerCoopV2Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerCoopV2"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSAScorerS8, err = mk(spirv.QSABlockScorerS8CoopV3Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerS8CoopV3"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSAScorerS8V4, err = mk(spirv.QSABlockScorerS8CoopV4Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerS8CoopV4"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSAIdxPoolCoarseQ, err = mk(spirv.QSAIdxPoolCoarseQShader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolCoarseQPushConst{})), "QSAIdxPoolCoarseQ"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSACoarseScorer, err = mk(spirv.QSACoarseScorerS8Shader(), uint32(unsafe.Sizeof(spirv.QSACoarseScorerPushConst{})), "QSACoarseScorerS8"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSACoarseTopC, err = mk(spirv.QSACoarseTopCShader(), uint32(unsafe.Sizeof(spirv.QSACoarseTopCPushConst{})), "QSACoarseTopC"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSAScorerS8IndV4, err = mk(spirv.QSABlockScorerS8IndirectV4Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerS8IndV4"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSATopK, err = mk(spirv.QSATopKSelectV2Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSATopKV2"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSATopKV3, err = mk(spirv.QSATopKSelectV3Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSATopKV3"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
-		if ps.pQSAAttn, err = mk(spirv.QSAPrefillAttnV5Shader(), uint32(unsafe.Sizeof(spirv.QSAAttentionBatchPushConst{})), "QSAAttnV5"); err != nil { e.pf = ps; e.closePrefill(); return nil, err }
+		if ps.pGDNChunkPrep, err = mk(spirv.GDNChunkPrepShader(), gdnChkSz, "GDNChunkPrep"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGDNChunkPrepF16, err = mk(spirv.GDNChunkPrepF16Shader(), gdnChkSz, "GDNChunkPrepF16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGDNChunkState, err = mk(spirv.GDNChunkStateShader(), gdnChkSz, "GDNChunkState"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGDNChunkStateF16, err = mk(spirv.GDNChunkStateF16Shader(), gdnChkSz, "GDNChunkStateF16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGDNChunkOut, err = mk(spirv.GDNChunkOutNormShader(), gdnChkSz, "GDNChunkOutNorm"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGDNChunkOutF16, err = mk(spirv.GDNChunkOutNormF16Shader(), gdnChkSz, "GDNChunkOutNormF16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pGDNChunkOutS8, err = mk(spirv.GDNChunkOutNormS8Shader(), gdnChkSz, "GDNChunkOutNormS8"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSAIdxPoolK, err = mk(spirv.QSAIdxPoolKShader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolPushConst{})), "QSAIdxPoolK"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSAIdxNormQ, err = mk(spirv.QSAIdxNormQShader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolPushConst{})), "QSAIdxNormQ"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSAQuantPoolK, err = mk(spirv.QSAQuantPoolKS8Shader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolPushConst{})), "QSAQuantPoolKS8"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pPrefillQSANorm, err = mk(spirv.PrefillQSANormRoPEKVShader(), uint32(unsafe.Sizeof(spirv.QSANormRoPEKVBatchPushConst{})), "PrefillQSANormRoPEKV"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSAScorer, err = mk(spirv.QSABlockScorerCoopV2Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerCoopV2"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSAScorerS8, err = mk(spirv.QSABlockScorerS8CoopV3Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerS8CoopV3"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSAScorerS8V4, err = mk(spirv.QSABlockScorerS8CoopV4Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerS8CoopV4"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSAIdxPoolCoarseQ, err = mk(spirv.QSAIdxPoolCoarseQShader(), uint32(unsafe.Sizeof(spirv.QSAIdxPoolCoarseQPushConst{})), "QSAIdxPoolCoarseQ"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSACoarseScorer, err = mk(spirv.QSACoarseScorerS8Shader(), uint32(unsafe.Sizeof(spirv.QSACoarseScorerPushConst{})), "QSACoarseScorerS8"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSACoarseTopC, err = mk(spirv.QSACoarseTopCShader(), uint32(unsafe.Sizeof(spirv.QSACoarseTopCPushConst{})), "QSACoarseTopC"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSAScorerS8IndV4, err = mk(spirv.QSABlockScorerS8IndirectV4Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSAScorerS8IndV4"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSATopK, err = mk(spirv.QSATopKSelectV2Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSATopKV2"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSATopKV3, err = mk(spirv.QSATopKSelectV3Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), "QSATopKV3"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pQSAAttn, err = mk(spirv.QSAPrefillAttnV5Shader(), uint32(unsafe.Sizeof(spirv.QSAAttentionBatchPushConst{})), "QSAAttnV5"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
 		e.elasticMu.Lock()
 		e.pf = ps
 		e.elasticMu.Unlock()
@@ -1020,6 +1244,7 @@ func (e *Engine) cmdSwiGLUSafe(cb *vk.CommandBuffer, gateBDA, upBDA, outBDA uint
 //   - Compact deduplicated 4-ring O_DIRECT io_uring PLE -> GPU IQ4_NL decode,
 //   - Register-resident 512-thread GDN Chunk Scan,
 //   - GPU QSA Block Scorer + 2-Pass Top-K (0-ULP short-circuit <= 2051) + 12:1 GQA INT8/UINT8 CoopMatrix Attention.
+//
 // Returns final token logits [VocabSize] when computeLastLogits == true, and populates st.LastR[:HCD] (plus MTP KV when enabled).
 func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogits bool, espOn bool) ([]float32, error) {
 	if err := e.waitPendingCommit(); err != nil {
@@ -1030,6 +1255,42 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 	}
 	if len(tokens) == 0 {
 		return nil, fmt.Errorf("PrefillChunk: empty tokens")
+	}
+	// Priority 3: Head-align st.Pos to CompressRatio (4-token) boundary on long-context incremental
+	// prefills so gpuIdxAligned stays true (enabling GPU INT8 Coarse-to-Fine Indexer, Queue-2 KVPageScatter
+	// async overlap, and Hot-Page Selective Staging instead of falling back to CPU Indexer + FP32 brute-force).
+	if e.Cfg.CompressRatio > 1 && st.Pos > 0 {
+		headRem := (e.Cfg.CompressRatio - st.Pos%e.Cfg.CompressRatio) % e.Cfg.CompressRatio
+		if headRem > 0 && len(tokens) >= 64 && len(tokens) > headRem && (st.Pos+len(tokens)) > (e.Cfg.IdxTopK+e.Cfg.CompressRatio-1) {
+			var prevLastR []float32
+			if e.mtp != nil && !e.disableSpeculative && len(st.LastR) >= e.Cfg.HCD {
+				prevLastR = make([]float32, e.Cfg.HCD)
+				copy(prevLastR, st.LastR[:e.Cfg.HCD])
+			}
+			headBasePos := st.Pos
+			headPart := tokens[:headRem]
+			if _, err := e.ForwardBatch(st, headPart, false, espOn, true); err != nil {
+				return nil, fmt.Errorf("PrefillChunk head-align (%d tokens): %w", headRem, err)
+			}
+			if err := e.waitPendingCommit(); err != nil {
+				return nil, err
+			}
+			if e.mtp != nil && !e.disableSpeculative {
+				if len(e.mtp.pendToks) > 0 {
+					_ = e.mtp.FlushPendingKV()
+				}
+				if len(prevLastR) == e.Cfg.HCD && headBasePos > 0 {
+					_ = e.mtp.PopulateKV(headPart[0], prevLastR, headBasePos-1)
+				}
+				if headRem > 1 {
+					_ = e.mtp.PopulateKVBatch(headPart[1:], st.LastR[:(headRem-1)*e.Cfg.HCD], headBasePos)
+				}
+			}
+			if headRem > 1 {
+				copy(st.LastR[:e.Cfg.HCD], st.LastR[(headRem-1)*e.Cfg.HCD:headRem*e.Cfg.HCD])
+			}
+			tokens = tokens[headRem:]
+		}
 	}
 	ps, err := e.ensurePrefillReady(len(tokens))
 	if err != nil {
