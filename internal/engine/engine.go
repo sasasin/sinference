@@ -518,10 +518,12 @@ type Engine struct {
 	pfAutoSpilledSegs    int              // VRAM expert segments temporarily borrowed by large Prefill (restored on Decode entry)
 	spillSegs            map[int]*SpillSegment
 	nextSpillID          int
-	elasticBounceBuf     *vk.Buffer
-	elasticBounceMem     []byte
+	elasticBounceBuf     [2]*vk.Buffer
+	elasticBounceMem     [2][]byte
 	elasticPool          *vk.CommandPool
-	elasticCB            *vk.CommandBuffer
+	elasticCB            [2]*vk.CommandBuffer
+	elasticSem           *vk.TimelineSemaphore
+	elasticSemSeq        uint64
 	spillCompactions     int64
 	spillReclaimedBytes  int64
 

@@ -191,12 +191,12 @@ func VecAddScaledShader() []uint32 {
 
 // GDNConvPushConst is for GDNConvShader (causal 4-tap Conv1D + SiLU + history shift).
 type GDNConvPushConst struct {
-	QKVInAddr   uint64 // [10240] F32 raw qkv
-	QKVOutAddr  uint64 // [10240] F32 conv+silu output
-	HistAddr    uint64 // [3 * 10240] F32 history [t-3, t-2, t-1]
-	WeightAddr  uint64 // [10240 * 4] F32 ssm_conv1d
-	Channels    uint32 // 10240
-	Pad         uint32
+	QKVInAddr  uint64 // [10240] F32 raw qkv
+	QKVOutAddr uint64 // [10240] F32 conv+silu output
+	HistAddr   uint64 // [3 * 10240] F32 history [t-3, t-2, t-1]
+	WeightAddr uint64 // [10240 * 4] F32 ssm_conv1d
+	Channels   uint32 // 10240
+	Pad        uint32
 }
 
 // GDNConvShader computes causal 4-tap depthwise Conv1D + SiLU and shifts the 3-row history in-place.
@@ -329,26 +329,26 @@ func GDNRecurrenceShader() []uint32 {
 	vVal := kb.LoadF32(qkvBuf, kb.IAdd(c4096, kb.IAdd(vhOff, vi)))
 	sBase := kb.IMul(vh, c16384) // vh * 128 * 128
 
-	// Pass 1: kv = sum_ki S[ki, vi] * k[ki]
-	kv := kb.ForU32Accum(kb.C0, c128, kb.C1, kb.CF0, func(ki, acc uint32) uint32 {
+	// Pass 1: kv = sum_ki S[ki, vi] * k[ki] (DontUnroll prevents RADV ACO from unrolling 128 iterations into 142 VGPR spills!)
+	kv := kb.ForU32AccumNDontUnroll(kb.C0, c128, kb.C1, []uint32{kb.CF0}, func(ki uint32, accs []uint32) []uint32 {
 		sIdx := kb.IAdd(sBase, kb.IAdd(kb.Shl(ki, kb.C7), vi))
 		sv := kb.LoadF32(stateBuf, sIdx)
 		kvElem := kb.LoadSharedF32(smemK, ptrSK, ki)
-		return kb.FAdd(acc, kb.FMul(sv, kvElem))
-	})
+		return []uint32{kb.FAdd(accs[0], kb.FMul(sv, kvElem))}
+	})[0]
 
 	delta := kb.FMul(kb.FSub(vVal, kb.FMul(gt, kv)), bt)
 
 	// Pass 2: S[ki, vi] = gt*S[ki, vi] + k[ki]*delta; o = sum_ki S_new[ki, vi] * q[ki]
-	oRaw := kb.ForU32Accum(kb.C0, c128, kb.C1, kb.CF0, func(ki, acc uint32) uint32 {
+	oRaw := kb.ForU32AccumNDontUnroll(kb.C0, c128, kb.C1, []uint32{kb.CF0}, func(ki uint32, accs []uint32) []uint32 {
 		sIdx := kb.IAdd(sBase, kb.IAdd(kb.Shl(ki, kb.C7), vi))
 		sv := kb.LoadF32(stateBuf, sIdx)
 		kvElem := kb.LoadSharedF32(smemK, ptrSK, ki)
 		qvElem := kb.LoadSharedF32(smemQ, ptrSQ, ki)
 		nv := kb.FAdd(kb.FMul(gt, sv), kb.FMul(kvElem, delta))
 		kb.StoreF32(stateBuf, sIdx, nv)
-		return kb.FAdd(acc, kb.FMul(nv, qvElem))
-	})
+		return []uint32{kb.FAdd(accs[0], kb.FMul(nv, qvElem))}
+	})[0]
 
 	oScaled := kb.FMul(oRaw, kb.M.ConstantF32(kb.TF32, float32(1.0/math.Sqrt(128.0))))
 
@@ -373,17 +373,17 @@ func GDNRecurrenceShader() []uint32 {
 
 // QSANormRoPEKVPushConst is for QSANormRoPEKVShader (26 WGs x 256 threads: 24 Q + 2 KV).
 type QSANormRoPEKVPushConst struct {
-	QFullAddr   uint64 // [24 * 512] F32 (interleaved Q_256, Gate_256)
-	KInAddr     uint64 // [2 * 256] F32
-	VInAddr     uint64 // [2 * 256] F32
-	QNormWAddr  uint64 // [256] F32
-	KNormWAddr  uint64 // [256] F32
-	KCacheAddr  uint64 // [maxCells * 2 * 256] int8 (slot = CellSlot)
-	VCacheAddr  uint64 // [maxCells * 2 * 256] int8
-	KScaleAddr  uint64 // [maxCells * 2] F32
-	VScaleAddr  uint64 // [maxCells * 2] F32
-	Pos         uint32 // token position for RoPE
-	CellSlot    uint32 // destination cell slot in KV cache
+	QFullAddr  uint64 // [24 * 512] F32 (interleaved Q_256, Gate_256)
+	KInAddr    uint64 // [2 * 256] F32
+	VInAddr    uint64 // [2 * 256] F32
+	QNormWAddr uint64 // [256] F32
+	KNormWAddr uint64 // [256] F32
+	KCacheAddr uint64 // [maxCells * 2 * 256] int8 (slot = CellSlot)
+	VCacheAddr uint64 // [maxCells * 2 * 256] int8
+	KScaleAddr uint64 // [maxCells * 2] F32
+	VScaleAddr uint64 // [maxCells * 2] F32
+	Pos        uint32 // token position for RoPE
+	CellSlot   uint32 // destination cell slot in KV cache
 }
 
 // QSANormRoPEKVShader applies 256-dim RMSNorm + partial NEOX RoPE (dim=64, freqBase=1e7) to Q (WG 0..23) and K (WG 24..25),

@@ -34,7 +34,7 @@ func TestPhase6ElasticVRAMSpillCompactionAndRAMGrow(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:          testShard1,
 		Shard2Path:          testShard2,
-		PLEPath:          testPLE,
+		PLEPath:             testPLE,
 		ProfilePath:         testProfile,
 		KeepVRAMMiB:         2048,
 		MaxVRAMSegments:     10,   // 5 GiB Tier 1 VRAM
@@ -70,8 +70,8 @@ func TestPhase6ElasticVRAMSpillCompactionAndRAMGrow(t *testing.T) {
 		}
 	}
 
-	// Trigger a short Prefill (>17 tokens) so Prefill own_region Workspace + ReBAR ring are allocated!
-	longPrompt := "Please read carefully and answer concisely in one sentence without extra preamble: What is the capital city of Japan?"
+	// Trigger a Prefill (>= MinPrefillTokens=64) so Prefill own_region Workspace + ReBAR ring are allocated!
+	longPrompt := "Please read the following short geography context carefully and answer concisely in one sentence without extra preamble. Context: Japan is an island country in East Asia located in the northwest Pacific Ocean, known for its rich history, modern technology, high-speed rail network, and diverse cuisine across Hokkaido, Honshu, Shikoku, and Kyushu. Question: What is the capital city of Japan?"
 	checkInfer("baseline-prefill", longPrompt, "Tokyo")
 
 	snap0 := eng.ElasticSnapshot()
