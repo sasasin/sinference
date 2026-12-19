@@ -20,16 +20,18 @@ import (
 
 // PrefillProfile accumulates per-stage wall milliseconds when attached to Engine.ProfilePrefill.
 type PrefillProfile struct {
-	Chunks   int
-	Tokens   int
-	EmbMS    float64
-	PLEMS    float64
-	GDNMS    float64
-	QSAMS    float64
-	QSAIdxMS float64
-	RouterMS float64
-	MoEMS    float64
-	LMHeadMS float64
+	Chunks    int
+	Tokens    int
+	ReadyMS   float64
+	SpillSegs int
+	EmbMS     float64
+	PLEMS     float64
+	GDNMS     float64
+	QSAMS     float64
+	QSAIdxMS  float64
+	RouterMS  float64
+	MoEMS     float64
+	LMHeadMS  float64
 }
 
 type prefillState struct {
@@ -701,7 +703,8 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		keepReserve = e.keepVRAMMiB << 20
 	}
 	// Cap auto-spill reserve at 512 MiB so large Load-time KeepVRAMMiB (e.g. 5120 MiB intentionally left free
-	// for Prefill own_region!) doesn't double-count and panic-spill 9 hot VRAM expert segments!
+	// for Prefill own_region!) doesn't double-count and panic-spill 9 hot VRAM expert segments, while keeping
+	// >=768 MiB headroom for >32K kvPfStage + QSAScoreBuffers so AMDGPU TTM never evicts ws to GTT!
 	if keepReserve > (512 << 20) {
 		keepReserve = 512 << 20
 	}
@@ -718,7 +721,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 				wantRingBytes = 128 * maxSlotBytes
 			}
 		}
-		// Include 256 MiB AMDGPU driver/pipeline slack so 256-slot ring + 16K ws fit cleanly!
+		// Include 256 MiB AMDGPU driver/pipeline slack so ring + ws + >32K kvPfStage fit cleanly in VRAM!
 		needAvail := prefill.EstimateWorkspaceBytes(spillTargetT) + wantRingBytes + keepReserve + (256 << 20)
 		if availVRAM < needAvail {
 			deficit := needAvail - availVRAM
@@ -832,9 +835,9 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	if didAutoSpill && targetT > spillTargetT {
 		targetT = spillTargetT
 	}
-	// Avoid repeated ~140 ms VRAM+pinned workspace reallocations when prompts grow from 8K..16K -> 24K+:
-	// snap 12K..16K requests to 16384 so Turn 2 (16068 tok) allocates 16384 once and never tears down on Turn 3!
-	if !e.ownRegionShed && e.keepVRAMMiB > 0 && targetT >= 12288 && targetT < 16384 {
+	// Avoid repeated ~140 ms VRAM+pinned workspace reallocations when prompts grow from 8K..16K -> 24K+
+	// (only when no auto-spill was needed; under auto-spill, keep exact spillTargetT to avoid over-spilling!).
+	if !e.ownRegionShed && !didAutoSpill && e.keepVRAMMiB > 0 && targetT >= 12288 && targetT < 16384 {
 		targetT = 16384
 	}
 	// Avoid repeated ~140 ms VRAM+pinned workspace reallocations when prompts grow from 2K -> 4K -> 18K:
@@ -1285,6 +1288,44 @@ func (e *Engine) startPLECompactRead(pleToks []int32, baseOff, T int) chan pleCo
 //   - GPU QSA Block Scorer + 2-Pass Top-K (0-ULP short-circuit <= 2051) + 12:1 GQA INT8/UINT8 CoopMatrix Attention.
 //
 // Returns final token logits [VocabSize] when computeLastLogits == true, and populates st.LastR[:HCD] (plus MTP KV when enabled).
+// planPrefillSpans partitions totalTokens into 4-token-aligned chunks <= maxChunk.
+// When disk-backed PLE is active and totalTokens >= 6K, uses a single head-start chunk 0
+// (adding at most +1 chunk so MoE streaming overhead stays bounded at +1x ~350 ms) sized so
+// chunk 0's PLE read hides behind ensurePrefillReady() and chunk 0's GPU execution completely
+// hides chunk 1's PLE read, while reducing max workspace size & auto-spill count on 8K..64K (0-ULP).
+func planPrefillSpans(totalTokens, maxChunk int, hasPLE bool) []prefill.ChunkSpan {
+	if !hasPLE || totalTokens < 6144 || maxChunk < 4096 {
+		return prefill.PlanChunks(totalTokens, maxChunk)
+	}
+	var head0 int
+	switch {
+	case totalTokens < 12288:
+		// 6K..12K (e.g. 8K -> [2048, 6144]): 2K PLE hides behind ready, 2K GPU hides 6K PLE, ws=6K!
+		head0 = 2048
+	case totalTokens < 24576:
+		// 12K..24K (e.g. 16K -> [6144, 10240], 18K -> [6144, 12288]): 6K PLE hides behind ready, 6K GPU hides 10K-12K PLE, ws=10K-12K!
+		head0 = 6144
+	default:
+		// >=24K (e.g. 32K -> [8K, 12K, 12K], 64K -> [8K, 4x14.3K], 128K -> [8K, 8x15.4K], 960K -> [8K, 60x16.2K]):
+		// 8K PLE (~650 ms) hides behind ready, 8K GPU (~1.4s) completely hides 14K-16K PLE (~1.2-1.3s)!
+		if maxChunk >= 8192 {
+			head0 = 8192
+		} else {
+			head0 = 4096
+		}
+	}
+	if head0 >= totalTokens || totalTokens-head0 < 2048 {
+		return prefill.PlanChunks(totalTokens, maxChunk)
+	}
+	out := make([]prefill.ChunkSpan, 0, 1+(totalTokens-head0+maxChunk-1)/maxChunk)
+	out = append(out, prefill.ChunkSpan{Start: 0, End: head0})
+	tail := prefill.PlanChunks(totalTokens-head0, maxChunk)
+	for _, sp := range tail {
+		out = append(out, prefill.ChunkSpan{Start: head0 + sp.Start, End: head0 + sp.End})
+	}
+	return out
+}
+
 func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogits bool, espOn bool) ([]float32, error) {
 	if err := e.waitPendingCommit(); err != nil {
 		return nil, err
@@ -1340,6 +1381,29 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 	plePrefixLen := 0
 	var preChunk0Ch chan pleCompactRes
 	preChunk0Len := 0
+	predMax := 16384
+	if e.pf != nil && e.pf.ws != nil && e.pf.ws.MaxTokens() > predMax {
+		predMax = e.pf.ws.MaxTokens()
+	}
+	if st.residentCells >= 512 && predMax > st.residentCells-4 {
+		predMax = ((st.residentCells - 4) / 4) * 4
+		if predMax < 256 {
+			predMax = 256
+		}
+	}
+	predSpans := planPrefillSpans(len(tokens), predMax, hasPLE)
+	needWSTokens := len(tokens)
+	if len(predSpans) > 0 {
+		maxSpan := 0
+		for _, sp := range predSpans {
+			if d := sp.End - sp.Start; d > maxSpan {
+				maxSpan = d
+			}
+		}
+		if maxSpan > 0 && maxSpan < needWSTokens {
+			needWSTokens = maxSpan
+		}
+	}
 	if hasPLE {
 		plePrefixLen = len(st.Tokens)
 		if plePrefixLen > 2 {
@@ -1350,19 +1414,6 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 			copy(pleToks[:plePrefixLen], st.Tokens[len(st.Tokens)-plePrefixLen:])
 		}
 		copy(pleToks[plePrefixLen:], tokens)
-
-		// Predict chunk 0 length to overlap its PLE I/O with ensurePrefillReady() (e.g. VRAM auto-spill / alloc).
-		predMax := 16384
-		if e.pf != nil && e.pf.ws != nil {
-			predMax = e.pf.ws.MaxTokens()
-		}
-		if st.residentCells >= 512 && predMax > st.residentCells-4 {
-			predMax = ((st.residentCells - 4) / 4) * 4
-			if predMax < 256 {
-				predMax = 256
-			}
-		}
-		predSpans := prefill.PlanChunks(len(tokens), predMax)
 		if len(predSpans) > 0 {
 			preChunk0Len = predSpans[0].End - predSpans[0].Start
 			preChunk0Ch = e.startPLECompactRead(pleToks, plePrefixLen, preChunk0Len)
@@ -1378,9 +1429,20 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 		}
 	}()
 
-	ps, err := e.ensurePrefillReady(len(tokens))
+	var tReady time.Time
+	if e.ProfilePrefill != nil {
+		tReady = time.Now()
+	}
+	prevSpilled := e.pfAutoSpilledSegs
+	ps, err := e.ensurePrefillReady(needWSTokens)
 	if err != nil {
 		return nil, err
+	}
+	if e.ProfilePrefill != nil {
+		e.ProfilePrefill.ReadyMS += float64(time.Since(tReady).Microseconds()) / 1000.0
+		if d := e.pfAutoSpilledSegs - prevSpilled; d > 0 {
+			e.ProfilePrefill.SpillSegs += d
+		}
 	}
 	maxChunk := ps.ws.MaxTokens()
 	if st.residentCells >= 512 && maxChunk > st.residentCells-4 {
@@ -1389,7 +1451,7 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 			maxChunk = 256
 		}
 	}
-	spans := prefill.PlanChunks(len(tokens), maxChunk)
+	spans := planPrefillSpans(len(tokens), maxChunk, hasPLE)
 	if hasPLE && len(spans) > 0 {
 		ch0Len := spans[0].End - spans[0].Start
 		if preChunk0Ch != nil && preChunk0Len == ch0Len {

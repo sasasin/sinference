@@ -280,6 +280,11 @@ type PLEReader struct {
 
 	compactMu      sync.Mutex
 	compactWorkers []compactWorker
+
+	// Lightweight off-heap direct-mapped hot PLE row cache (zero Go GC overhead; freed on Close).
+	cacheKeys []uint64 // [pleCacheEntries] stores rowID+1 (0 = empty)
+	cacheData []byte   // off-heap anonymous mmap [pleCacheEntries * rowBytes]
+	cacheRaw  []byte   // backing mmap slice for Munmap on Close
 }
 
 func NewPLEReader(plePath string, baseOffset uint64, rowBytes uint64, maxBatch int) (*PLEReader, error) {
@@ -329,6 +334,12 @@ func (p *PLEReader) Close() {
 		}
 	}
 	p.compactWorkers = nil
+	if p.cacheRaw != nil {
+		_ = syscall.Munmap(p.cacheRaw)
+		p.cacheRaw = nil
+		p.cacheData = nil
+		p.cacheKeys = nil
+	}
 	p.compactMu.Unlock()
 	if p.bounce != nil {
 		_ = syscall.Munmap(p.bounce)

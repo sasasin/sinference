@@ -854,6 +854,14 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 			spSeg.Used = liveBytes
 			spSeg.LiveCount = len(items)
 			spSeg.TotalCount = len(items)
+			if contiguous {
+				spSeg.Contiguous = true
+				spItems := make([]spillExpertItem, len(items))
+				for i, it := range items {
+					spItems[i] = spillExpertItem{flat: it.flat, off: it.vOff, aG: it.aG, aU: it.aU}
+				}
+				spSeg.Items = spItems
+			}
 			if e.spillSegs == nil {
 				e.spillSegs = make(map[int]*SpillSegment)
 			}
@@ -990,9 +998,15 @@ func (e *Engine) reclaimAutoSpilledPrefillVRAMForSession(st *SessionState, stPos
 			e.prepareElasticOpLocked()
 			didPrep = true
 		}
-		restored, _, _, err := e.growVRAMOneSegmentCoreLocked(false, false, false)
-		if err != nil || restored == 0 {
+		restored, okFast, err := e.restoreOneContiguousSpillLocked()
+		if err != nil {
 			break
+		}
+		if !okFast {
+			restored, _, _, err = e.growVRAMOneSegmentCoreLocked(false, false, false)
+			if err != nil || restored == 0 {
+				break
+			}
 		}
 		grewSegs++
 		if availEst >= SegmentBytes {
@@ -1020,6 +1034,57 @@ func (e *Engine) reclaimAutoSpilledPrefillVRAMForSession(st *SessionState, stPos
 	if len(e.spillSegs) == 0 {
 		e.pfAutoSpilledSegs = 0
 	}
+}
+
+// restoreOneContiguousSpillLocked fast-restores one intact contiguous prefill auto-spill segment
+// (highest ID = LIFO, matching tail-shrink order) directly via sequential copyHostToVRAMLocked,
+// avoiding the 24K-expert scan/sort and ~900 per-expert scatter copies of growVRAMOneSegmentCoreLocked.
+func (e *Engine) restoreOneContiguousSpillLocked() (restored int, ok bool, err error) {
+	var bestID int
+	var bestSp *SpillSegment
+	for id, sp := range e.spillSegs {
+		if sp == nil || !sp.Contiguous || sp.Mem == nil || sp.LiveCount != sp.TotalCount || sp.TotalCount == 0 || sp.Used == 0 || sp.Used > SegmentBytes || len(sp.Items) != sp.TotalCount {
+			continue
+		}
+		if bestSp == nil || id > bestID {
+			bestID = id
+			bestSp = sp
+		}
+	}
+	if bestSp == nil {
+		return 0, false, nil
+	}
+	b, err := e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	if err != nil {
+		b, err = e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		if err != nil {
+			return 0, true, fmt.Errorf("alloc VRAM fast-restore segment: %w", err)
+		}
+	}
+	if err := e.copyHostToVRAMLocked(b.BDA, bestSp.Mem[:bestSp.Used]); err != nil {
+		e.vkCtx.DestroyBuffer(b)
+		return 0, true, err
+	}
+	newSegIdx := len(e.vramSegs)
+	e.vramSegs = append(e.vramSegs, &VRAMSegment{Buf: b, Used: bestSp.Used})
+	e.locMu.Lock()
+	for _, it := range bestSp.Items {
+		loc := &e.expertLocs[it.flat]
+		loc.Tier = TierVRAM
+		loc.SegIdx = newSegIdx
+		loc.Offset = it.off
+		loc.BDAGate = b.BDA + it.off
+		loc.BDAUp = b.BDA + it.off + it.aG
+		loc.BDADown = b.BDA + it.off + it.aG + it.aU
+	}
+	e.locMu.Unlock()
+	if e.pfAutoSpilledSegs > 0 {
+		e.pfAutoSpilledSegs--
+	}
+	bestSp.LiveCount = 0
+	bestSp.Free()
+	delete(e.spillSegs, bestID)
+	return len(bestSp.Items), true, nil
 }
 
 func (e *Engine) growVRAMOneSegmentLocked() (restored int, compactedSegs int, reclaimedBytes uint64, err error) {
