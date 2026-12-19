@@ -1251,6 +1251,30 @@ func (e *Engine) cmdSwiGLUSafe(cb *vk.CommandBuffer, gateBDA, upBDA, outBDA uint
 	}
 }
 
+type pleCompactRes struct {
+	uniqRaw   []byte
+	mapIdx    []uint32
+	uniqCount int
+	err       error
+}
+
+// startPLECompactRead launches an asynchronous deduplicated O_DIRECT io_uring read for T tokens
+// starting at offset baseOff inside the immutable pleToks slice (which includes up to 2 preceding
+// history tokens so pleHashRows matches st.Tokens identically with zero data races).
+func (e *Engine) startPLECompactRead(pleToks []int32, baseOff, T int) chan pleCompactRes {
+	ch := make(chan pleCompactRes, 1)
+	go func() {
+		allRows := make([]uint64, T*16)
+		for t := 0; t < T; t++ {
+			r16 := e.pleHashRows(pleToks, baseOff+t)
+			copy(allRows[t*16:(t+1)*16], r16[:])
+		}
+		uRaw, mIdx, uCnt, err := e.pleReader.ReadRowsCompact(allRows)
+		ch <- pleCompactRes{uniqRaw: uRaw, mapIdx: mIdx, uniqCount: uCnt, err: err}
+	}()
+	return ch
+}
+
 // PrefillChunk executes an arbitrary-length prompt token slice through the Phase 5 CoopMatrix Prefill pipeline:
 //   - Balanced chunking (up to 20,480 tokens/chunk when VRAM permits),
 //   - INT8 Per-Row (XCACHE) + Per-256-Block (K=6144) Dense CoopMatrix GEMM + BF16 Router protection,
@@ -1307,6 +1331,52 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 			tokens = tokens[headRem:]
 		}
 	}
+	// Build an immutable token slice with up to 2 preceding history tokens so PLE n-gram hashing
+	// can safely prefetch chunk 0 during ensurePrefillReady() and pipeline chunk i+1 during chunk i's
+	// Layers 2..47 (~2.8s GPU compute completely hides ~1.0s BF16 PLE O_DIRECT NVMe read!).
+	hasPLE := e.Cfg.PLELayer < e.Cfg.BlockCount && e.layers[e.Cfg.PLELayer].hasPLE && e.pleReader != nil
+	var pleToks []int32
+	plePrefixLen := 0
+	var preChunk0Ch chan pleCompactRes
+	preChunk0Len := 0
+	if hasPLE {
+		plePrefixLen = len(st.Tokens)
+		if plePrefixLen > 2 {
+			plePrefixLen = 2
+		}
+		pleToks = make([]int32, plePrefixLen+len(tokens))
+		if plePrefixLen > 0 {
+			copy(pleToks[:plePrefixLen], st.Tokens[len(st.Tokens)-plePrefixLen:])
+		}
+		copy(pleToks[plePrefixLen:], tokens)
+
+		// Predict chunk 0 length to overlap its PLE I/O with ensurePrefillReady() (e.g. VRAM auto-spill / alloc).
+		predMax := 16384
+		if e.pf != nil && e.pf.ws != nil {
+			predMax = e.pf.ws.MaxTokens()
+		}
+		if st.residentCells >= 512 && predMax > st.residentCells-4 {
+			predMax = ((st.residentCells - 4) / 4) * 4
+			if predMax < 256 {
+				predMax = 256
+			}
+		}
+		predSpans := prefill.PlanChunks(len(tokens), predMax)
+		if len(predSpans) > 0 {
+			preChunk0Len = predSpans[0].End - predSpans[0].Start
+			preChunk0Ch = e.startPLECompactRead(pleToks, plePrefixLen, preChunk0Len)
+		}
+	}
+	var curPLECh chan pleCompactRes
+	defer func() {
+		if preChunk0Ch != nil {
+			<-preChunk0Ch
+		}
+		if curPLECh != nil {
+			<-curPLECh
+		}
+	}()
+
 	ps, err := e.ensurePrefillReady(len(tokens))
 	if err != nil {
 		return nil, err
@@ -1319,6 +1389,19 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 		}
 	}
 	spans := prefill.PlanChunks(len(tokens), maxChunk)
+	if hasPLE && len(spans) > 0 {
+		ch0Len := spans[0].End - spans[0].Start
+		if preChunk0Ch != nil && preChunk0Len == ch0Len {
+			curPLECh = preChunk0Ch
+			preChunk0Ch = nil
+		} else {
+			if preChunk0Ch != nil {
+				<-preChunk0Ch
+				preChunk0Ch = nil
+			}
+			curPLECh = e.startPLECompactRead(pleToks, plePrefixLen+spans[0].Start, ch0Len)
+		}
+	}
 	var lastLogits []float32
 	lastCPBucket := 0
 	if e.checkpointIntv > 0 {
@@ -1331,7 +1414,18 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 			}
 		}
 		isLast := (ci == len(spans)-1)
-		lg, err := e.prefillSingleChunk(ps, st, tokens[sp.Start:sp.End], computeLastLogits && isLast, espOn)
+		inPLE := curPLECh
+		curPLECh = nil
+		var onPLEConsumed func()
+		if hasPLE && !isLast {
+			nextSp := spans[ci+1]
+			onPLEConsumed = func() {
+				// Start chunk ci+1's PLE read immediately after chunk ci consumes its PLE at Layer 1,
+				// overlapping 100% of NVMe O_DIRECT I/O with Layers 2..47 GPU execution!
+				curPLECh = e.startPLECompactRead(pleToks, plePrefixLen+nextSp.Start, nextSp.End-nextSp.Start)
+			}
+		}
+		lg, err := e.prefillSingleChunk(ps, st, tokens[sp.Start:sp.End], computeLastLogits && isLast, espOn, inPLE, onPLEConsumed)
 		if err != nil {
 			return nil, fmt.Errorf("PrefillChunk[%d:%d]: %w", sp.Start, sp.End, err)
 		}
@@ -1352,7 +1446,7 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 	return lastLogits, nil
 }
 
-func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens []int32, computeLastLogits bool, espOn bool) ([]float32, error) {
+func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens []int32, computeLastLogits bool, espOn bool, prefetchedPLE chan pleCompactRes, onPLEConsumed func()) ([]float32, error) {
 	cfg := &e.Cfg
 	ws := ps.ws
 	T := len(tokens)
@@ -1368,31 +1462,19 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		t0 = time.Now()
 	}
 
-	// 1. Launch async deduplicated 4-ring O_DIRECT io_uring PLE Shard 3 read IMMEDIATELY (hashing + I/O overlapped with Emb + Layer 0!)
+	// 1. Use pre-launched async PLE read when pipelined from PrefillChunk, or launch immediately as fallback.
 	needMTP := (e.mtp != nil && !e.disableSpeculative)
 	// Populate chunk-boundary token[0] paired with previous chunk's st.LastR while GPU is idle (avoids sync bubble after Layer 47!)
 	if needMTP && basePos > 0 && len(st.LastR) >= cfg.HCD {
 		_ = e.mtp.PopulateKV(tokens[0], st.LastR[:cfg.HCD], basePos-1)
 	}
-	type pleCompactRes struct {
-		uniqRaw   []byte
-		mapIdx    []uint32
-		uniqCount int
-		err       error
-	}
 	var pleCh chan pleCompactRes
 	if cfg.PLELayer < cfg.BlockCount && e.layers[cfg.PLELayer].hasPLE {
-		toksSnap := st.Tokens
-		pleCh = make(chan pleCompactRes, 1)
-		go func() {
-			allRows := make([]uint64, T*16)
-			for t := 0; t < T; t++ {
-				r16 := e.pleHashRows(toksSnap, oldTokLen+t)
-				copy(allRows[t*16:(t+1)*16], r16[:])
-			}
-			uRaw, mIdx, uCnt, err := e.pleReader.ReadRowsCompact(allRows)
-			pleCh <- pleCompactRes{uniqRaw: uRaw, mapIdx: mIdx, uniqCount: uCnt, err: err}
-		}()
+		if prefetchedPLE != nil {
+			pleCh = prefetchedPLE
+		} else {
+			pleCh = e.startPLECompactRead(st.Tokens, oldTokLen, T)
+		}
 		defer func() {
 			if pleCh != nil {
 				<-pleCh
@@ -1723,7 +1805,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		var pleRawBytes uint64
 		if gl.hasPLE {
 			var tPLECPU time.Time
-			if e.GPUProf != nil {
+			if e.GPUProf != nil || prof != nil {
 				tPLECPU = time.Now()
 			}
 			res := <-pleCh
@@ -1731,13 +1813,24 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			if res.err != nil {
 				return nil, fmt.Errorf("PLE compact read: %w", res.err)
 			}
+			// Trigger next chunk's PLE prefetch immediately while we stage & run Layers 1..47!
+			if onPLEConsumed != nil {
+				onPLEConsumed()
+				onPLEConsumed = nil
+			}
 			// Stage compact raw PLE rows (IQ4_NL / Q8_0 / BF16) + mapIdx into ws.HostR (40 KB/tok >> max 5.2 KB/tok BF16 -> 0 extra VRAM!)
 			pleRawBytes = align64(uint64(len(res.uniqRaw)))
 			copy(ws.HHostRBytes[:len(res.uniqRaw)], res.uniqRaw)
 			mapDst := unsafe.Slice((*uint32)(unsafe.Pointer(&ws.HHostRBytes[pleRawBytes])), len(res.mapIdx))
 			copy(mapDst, res.mapIdx)
-			if e.GPUProf != nil {
-				e.GPUProf.RecordCPU("Prefill/PLE", "IORingWait+Stage", float64(time.Since(tPLECPU).Microseconds()))
+			if e.GPUProf != nil || prof != nil {
+				dtUS := float64(time.Since(tPLECPU).Microseconds())
+				if e.GPUProf != nil {
+					e.GPUProf.RecordCPU("Prefill/PLE", "IORingWait+Stage", dtUS)
+				}
+				if prof != nil {
+					prof.PLEMS += dtUS / 1000.0
+				}
 			}
 		}
 		recordPLE := func(cb *vk.CommandBuffer) {

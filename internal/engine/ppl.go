@@ -77,7 +77,7 @@ func (e *Engine) EvalPerplexity(st *SessionState, tokens []int32, espOn bool) (P
 
 	for _, sp := range spans {
 		chunkToks := tokens[sp.Start:sp.End]
-		if _, err := e.prefillSingleChunk(ps, st, chunkToks, false, espOn); err != nil {
+		if _, err := e.prefillSingleChunk(ps, st, chunkToks, false, espOn, nil, nil); err != nil {
 			return PPLResult{}, fmt.Errorf("EvalPerplexity chunk[%d:%d]: %w", sp.Start, sp.End, err)
 		}
 		// Each position t in [sp.Start, sp.End) predicts tokens[t+1] if t+1 < len(tokens).
