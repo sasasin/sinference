@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/lifecycle"
+	"github.com/sasasin/sinference/internal/tokenizer"
 	"github.com/sasasin/sinference/internal/vision"
 )
 
@@ -185,6 +187,41 @@ func (s *Server) parseResult(eng *engine.Engine, res *engine.GenerateResult, ena
 		return ParseTokenOutput(eng.Tokenizer, res.Tokens, enableThink)
 	}
 	return ParseAssistantOutput(s.resultRawText(eng, res), enableThink)
+}
+
+func formatStopToken(eng *engine.Engine, stopTok int32) string {
+	if stopTok == 0 {
+		return "none"
+	}
+	if eng != nil && eng.Tokenizer != nil {
+		return fmt.Sprintf("%d(%q)", stopTok, string(eng.Tokenizer.DecodeTokenBytes(stopTok)))
+	}
+	switch stopTok {
+	case tokenizer.TokenEOS:
+		return fmt.Sprintf("%d(\"<|im_end|>\")", stopTok)
+	case tokenizer.TokenBOS:
+		return fmt.Sprintf("%d(\"<|endoftext|>\")", stopTok)
+	default:
+		return strconv.Itoa(int(stopTok))
+	}
+}
+
+func (s *Server) logRequestCompletion(endpoint, reqID string, stream bool, eng *engine.Engine, sp engine.SamplingParams, res *engine.GenerateResult, apiFinish string) {
+	if res == nil {
+		return
+	}
+	tail := res.Tokens
+	if len(tail) > 8 {
+		tail = tail[len(tail)-8:]
+	}
+	src := res.StopSource
+	if src == "" {
+		src = "-"
+	}
+	log.Printf("[req] id=%s ep=%s stream=%v prompt=%d cached=%d gen=%d prefill_ms=%.1f decode_ms=%.1f finish=%s raw_finish=%s stop_tok=%s stop_src=%s temp=%.2f top_k=%d top_p=%.2f tail_toks=%v",
+		reqID, endpoint, stream, res.PromptTokens, res.CachedPrefix, len(res.Tokens),
+		res.PrefillMS, res.DecodeMS, apiFinish, res.FinishReason,
+		formatStopToken(eng, res.StopToken), src, sp.Temperature, sp.TopK, sp.TopP, tail)
 }
 
 func (s *Server) decodeRequestBody(w http.ResponseWriter, r *http.Request, dst any) (int, error) {
@@ -804,6 +841,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			msg["tool_calls"] = tcs
 		}
+		s.logRequestCompletion("/v1/chat/completions", reqID, false, eng, sp, res, finish)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id": reqID, "object": "chat.completion", "created": created, "model": ModelID,
 			"choices": []map[string]any{{"index": 0, "message": msg, "finish_reason": finish}},
@@ -902,6 +940,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				},
 			})
 		}
+		s.logRequestCompletion("/v1/chat/completions", reqID, true, eng, sp, res, fin)
 	}
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	if flusher != nil {
@@ -1106,6 +1145,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		parsed := s.parseResult(eng, res, enableThink, stopStrs)
+		s.logRequestCompletion("/v1/responses", respID, false, eng, sp, res, "completed")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id": respID, "object": "response", "status": "completed", "model": ModelID,
 			"output_text": parsed.Content,
@@ -1223,6 +1263,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			"usage":       map[string]any{"input_tokens": res.PromptTokens, "output_tokens": len(res.Tokens), "total_tokens": res.PromptTokens + len(res.Tokens)},
 		},
 	})
+	s.logRequestCompletion("/v1/responses", respID, true, eng, sp, res, "completed")
 }
 
 type anthropicRequest struct {
@@ -1437,6 +1478,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		if res.StoppedString != "" {
 			respObj["stop_sequence"] = res.StoppedString
 		}
+		s.logRequestCompletion("/v1/messages", msgID, false, eng, sp, res, stopReason)
 		writeJSON(w, http.StatusOK, respObj)
 		return
 	}
@@ -1571,4 +1613,5 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		"usage": map[string]any{"output_tokens": outToks},
 	})
 	sendEvt("message_stop", map[string]any{"type": "message_stop"})
+	s.logRequestCompletion("/v1/messages", msgID, true, eng, sp, res, stopReason)
 }
