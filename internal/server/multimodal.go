@@ -37,11 +37,24 @@ func decodeBase64Image(raw string) ([]byte, error) {
 // extractMultimodalContent parses OpenAI (chat/completions, responses) and Anthropic (messages) content blocks,
 // encoding any embedded base64 images via vis into <|vision_start|><|image_pad|>...<|vision_end|> spans.
 func extractMultimodalContent(raw any, vis *vision.Encoder) (string, []encodedImage, error) {
+	parts, imgs, err := extractMultimodalParts(raw, vis)
+	if err != nil {
+		return "", nil, err
+	}
+	return joinPromptSegments(parts), imgs, nil
+}
+
+// extractMultimodalParts returns structured PromptSegments where only encoded image spans
+// have ParseSpecial=true, keeping user text segments at ParseSpecial=false.
+func extractMultimodalParts(raw any, vis *vision.Encoder) ([]PromptSegment, []encodedImage, error) {
 	switch v := raw.(type) {
 	case string:
-		return v, nil, nil
+		if v == "" {
+			return nil, nil, nil
+		}
+		return []PromptSegment{{Text: v, ParseSpecial: false}}, nil, nil
 	case []any:
-		var sb strings.Builder
+		var pb promptSegmentBuilder
 		var imgs []encodedImage
 		for _, item := range v {
 			m, ok := item.(map[string]any)
@@ -58,60 +71,60 @@ func extractMultimodalContent(raw any, vis *vision.Encoder) (string, []encodedIm
 					urlStr = s
 				}
 				if urlStr == "" {
-					return "", nil, fmt.Errorf("image_url block missing url")
+					return nil, nil, fmt.Errorf("image_url block missing url")
 				}
 				if !strings.HasPrefix(urlStr, "data:") {
-					return "", nil, fmt.Errorf("only data: base64 image URLs are supported (got %q)", urlStr[:min(len(urlStr), 32)])
+					return nil, nil, fmt.Errorf("only data: base64 image URLs are supported (got %q)", urlStr[:min(len(urlStr), 32)])
 				}
 				if vis == nil {
-					return "", nil, fmt.Errorf("vision encoder is not loaded (start with --mmproj or POST /v1/vision/load)")
+					return nil, nil, fmt.Errorf("vision encoder is not loaded (start with --mmproj or POST /v1/vision/load)")
 				}
 				imgBytes, err := decodeBase64Image(urlStr)
 				if err != nil {
-					return "", nil, fmt.Errorf("decode image_url base64: %w", err)
+					return nil, nil, fmt.Errorf("decode image_url base64: %w", err)
 				}
 				embeds, mw, mh, err := vis.EncodeImageBytes(imgBytes)
 				if err != nil {
-					return "", nil, fmt.Errorf("encode image: %w", err)
+					return nil, nil, fmt.Errorf("encode image: %w", err)
 				}
 				imgs = append(imgs, encodedImage{GridW: mw, GridH: mh, Embeds: embeds})
-				sb.WriteString("<|vision_start|>")
-				sb.WriteString(strings.Repeat("<|image_pad|>", len(embeds)))
-				sb.WriteString("<|vision_end|>")
+				pb.addSpecial("<|vision_start|>")
+				pb.addSpecial(strings.Repeat("<|image_pad|>", len(embeds)))
+				pb.addSpecial("<|vision_end|>")
 			case "image":
 				src, _ := m["source"].(map[string]any)
 				if src == nil {
-					return "", nil, fmt.Errorf("anthropic image block missing source")
+					return nil, nil, fmt.Errorf("anthropic image block missing source")
 				}
 				srcType, _ := src["type"].(string)
 				if srcType != "base64" {
-					return "", nil, fmt.Errorf("only base64 anthropic image source is supported (got %q)", srcType)
+					return nil, nil, fmt.Errorf("only base64 anthropic image source is supported (got %q)", srcType)
 				}
 				dataStr, _ := src["data"].(string)
 				if vis == nil {
-					return "", nil, fmt.Errorf("vision encoder is not loaded (start with --mmproj or POST /v1/vision/load)")
+					return nil, nil, fmt.Errorf("vision encoder is not loaded (start with --mmproj or POST /v1/vision/load)")
 				}
 				imgBytes, err := decodeBase64Image(dataStr)
 				if err != nil {
-					return "", nil, fmt.Errorf("decode anthropic image base64: %w", err)
+					return nil, nil, fmt.Errorf("decode anthropic image base64: %w", err)
 				}
 				embeds, mw, mh, err := vis.EncodeImageBytes(imgBytes)
 				if err != nil {
-					return "", nil, fmt.Errorf("encode image: %w", err)
+					return nil, nil, fmt.Errorf("encode image: %w", err)
 				}
 				imgs = append(imgs, encodedImage{GridW: mw, GridH: mh, Embeds: embeds})
-				sb.WriteString("<|vision_start|>")
-				sb.WriteString(strings.Repeat("<|image_pad|>", len(embeds)))
-				sb.WriteString("<|vision_end|>")
+				pb.addSpecial("<|vision_start|>")
+				pb.addSpecial(strings.Repeat("<|image_pad|>", len(embeds)))
+				pb.addSpecial("<|vision_end|>")
 			default:
 				if t, ok := m["text"].(string); ok {
-					sb.WriteString(t)
+					pb.addText(t)
 				}
 			}
 		}
-		return sb.String(), imgs, nil
+		return pb.segs, imgs, nil
 	default:
-		return "", nil, nil
+		return nil, nil, nil
 	}
 }
 
