@@ -176,6 +176,17 @@ func (s *Server) resultRawText(eng *engine.Engine, res *engine.GenerateResult) s
 	return eng.Tokenizer.Decode(res.Tokens, false)
 }
 
+func (s *Server) useTokenStreamParser(eng *engine.Engine, stopStrs []string) bool {
+	return len(stopStrs) == 0 && eng != nil && eng.Tokenizer != nil
+}
+
+func (s *Server) parseResult(eng *engine.Engine, res *engine.GenerateResult, enableThink bool, stopStrs []string) ParsedOutput {
+	if s.useTokenStreamParser(eng, stopStrs) && (s.hooks == nil || s.hooks.decode == nil) && len(res.Tokens) > 0 && res.StoppedString == "" {
+		return ParseTokenOutput(eng.Tokenizer, res.Tokens, enableThink)
+	}
+	return ParseAssistantOutput(s.resultRawText(eng, res), enableThink)
+}
+
 func (s *Server) decodeRequestBody(w http.ResponseWriter, r *http.Request, dst any) (int, error) {
 	r.Body = http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
@@ -776,7 +787,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			s.writeOpenAIError(w, http.StatusInternalServerError, "server_error", "", err.Error())
 			return
 		}
-		parsed := ParseAssistantOutput(s.resultRawText(eng, res), enableThink)
+		parsed := s.parseResult(eng, res, enableThink, stopStrs)
 		finish := res.FinishReason
 		msg := map[string]any{"role": "assistant", "content": parsed.Content}
 		if parsed.Reasoning != "" {
@@ -846,6 +857,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	tokenMode := s.useTokenStreamParser(eng, stopStrs)
 	res, err := s.runGenerate(eng, engine.GenerateRequest{
 		Ctx:          r.Context(),
 		PromptTokens: promptIDs,
@@ -854,11 +866,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		Sampling:     sp,
 		ESPOn:        req.ExperimentalSpeedProjection,
 		StopStrings:  stopStrs,
-		OnToken: func(_ int32, text string) bool {
+		OnToken: func(tok int32, text string) bool {
 			if r.Context().Err() != nil {
 				return false
 			}
-			emitEvents(spParser.Feed(text))
+			if tokenMode {
+				emitEvents(spParser.FeedToken(tok, text))
+			} else {
+				emitEvents(spParser.Feed(text))
+			}
 			return true
 		},
 	})
@@ -1089,7 +1105,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			s.writeOpenAIError(w, http.StatusInternalServerError, "server_error", "", err.Error())
 			return
 		}
-		parsed := ParseAssistantOutput(s.resultRawText(eng, res), enableThink)
+		parsed := s.parseResult(eng, res, enableThink, stopStrs)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id": respID, "object": "response", "status": "completed", "model": ModelID,
 			"output_text": parsed.Content,
@@ -1161,14 +1177,19 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	tokenMode := s.useTokenStreamParser(eng, stopStrs)
 	res, err := s.runGenerate(eng, engine.GenerateRequest{
 		Ctx: r.Context(), PromptTokens: promptIDs, ImageSpans: imgSpans,
 		MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP, StopStrings: stopStrs,
-		OnToken: func(_ int32, text string) bool {
+		OnToken: func(tok int32, text string) bool {
 			if r.Context().Err() != nil {
 				return false
 			}
-			emitEvents(spParser.Feed(text))
+			if tokenMode {
+				emitEvents(spParser.FeedToken(tok, text))
+			} else {
+				emitEvents(spParser.Feed(text))
+			}
 			return true
 		},
 	})
@@ -1387,7 +1408,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			s.writeAnthropicError(w, http.StatusInternalServerError, "api_error", err.Error())
 			return
 		}
-		parsed := ParseAssistantOutput(s.resultRawText(eng, res), enableThink)
+		parsed := s.parseResult(eng, res, enableThink, req.StopSequences)
 		var content []map[string]any
 		if parsed.Reasoning != "" {
 			content = append(content, map[string]any{"type": "thinking", "thinking": parsed.Reasoning})
@@ -1499,14 +1520,19 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	tokenMode := s.useTokenStreamParser(eng, req.StopSequences)
 	res, err := s.runGenerate(eng, engine.GenerateRequest{
 		Ctx: r.Context(), PromptTokens: promptIDs, ImageSpans: imgSpans,
 		MaxTokens: maxTok, Sampling: sp, ESPOn: req.ESP, StopStrings: req.StopSequences,
-		OnToken: func(_ int32, text string) bool {
+		OnToken: func(tok int32, text string) bool {
 			if r.Context().Err() != nil {
 				return false
 			}
-			emitEvents(spParser.Feed(text))
+			if tokenMode {
+				emitEvents(spParser.FeedToken(tok, text))
+			} else {
+				emitEvents(spParser.Feed(text))
+			}
 			return true
 		},
 	})

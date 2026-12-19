@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/sasasin/sinference/internal/engine"
+	"github.com/sasasin/sinference/internal/tokenizer"
 	"github.com/sasasin/sinference/internal/vision"
 )
 
@@ -420,4 +421,249 @@ func TestStreamParserProseToolCallMentionStreamsImmediately(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStreamParserNeverReentersThinkFromContent(t *testing.T) {
+	// Reproduces session 01a28b99 L091: prose after </think> quotes "<think>" in Markdown code.
+	raw := "回答の構成を決める。\n</think>\n\n" +
+		"- 末尾は `<|im_start|>assistant\\n` で開き、`enableThinking` なら `<think>\n…\n` をそのまま開く\n\n" +
+		"## 3. トークン化と入力チェック\n\n`encodePrompt` でトークン化します。"
+
+	wantContent := "- 末尾は `<|im_start|>assistant\\n` で開き、`enableThinking` なら `<think>\n…\n` をそのまま開く\n\n" +
+		"## 3. トークン化と入力チェック\n\n`encodePrompt` でトークン化します。"
+
+	for _, cs := range []int{1, 2, 5, 13, len(raw)} {
+		reasoning, content, calls, hasCalls := runStreamParserChunked(raw, true, cs)
+		if hasCalls || len(calls) != 0 {
+			t.Fatalf("chunk=%d: unexpected calls=%+v", cs, calls)
+		}
+		if strings.TrimSpace(reasoning) != "回答の構成を決める。" {
+			t.Fatalf("chunk=%d: reasoning polluted by content <think>: %q", cs, reasoning)
+		}
+		if strings.TrimSpace(content) != wantContent {
+			t.Fatalf("chunk=%d: content=%q want=%q", cs, content, wantContent)
+		}
+	}
+
+	// Non-thinking mode must also treat literal <think> as plain content.
+	nonThinkRaw := "Templates open `<think>` when enabled."
+	reasoning, content, _, _ := runStreamParserChunked(nonThinkRaw, false, 3)
+	if reasoning != "" || content != nonThinkRaw {
+		t.Fatalf("non-thinking mode: reasoning=%q content=%q", reasoning, content)
+	}
+}
+
+func TestParseToolCallBlockRejectsPlaceholderToolNames(t *testing.T) {
+	// Reproduces session 01a28b99 L089: prose example "<tool_call><function=…></function></tool_call>"
+	// must not fire ToolCall(name="…").
+	invalidBlocks := []string{
+		"Explanation: `<tool_call>\n<function=…>\n</function>\n</tool_call>` formats calls.",
+		"Explanation: `<tool_call>\n<function=example name>\n</function>\n</tool_call>`.",
+		"Explanation: `<tool_call>{\"name\":\"…\",\"arguments\":{}}</tool_call>`.",
+		"Explanation: `<tool_call>\n<function=--->\n</function>\n</tool_call>`.",
+	}
+	for _, raw := range invalidBlocks {
+		parsed := ParseAssistantOutput(raw, false)
+		if len(parsed.ToolCalls) != 0 {
+			t.Fatalf("raw=%q should not parse as tool call, got %+v", raw, parsed.ToolCalls)
+		}
+		if parsed.Content != raw {
+			t.Fatalf("raw=%q should remain intact in content, got %q", raw, parsed.Content)
+		}
+	}
+
+	// Valid identifier styles must still parse.
+	for _, name := range []string{"bash", "mcp__playwright__browser_click", "ns.tool-v1:run/2"} {
+		raw := "<tool_call>\n<function=" + name + ">\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>"
+		parsed := ParseAssistantOutput(raw, false)
+		if len(parsed.ToolCalls) != 1 || parsed.ToolCalls[0].Name != name {
+			t.Fatalf("valid name %q failed to parse: %+v", name, parsed.ToolCalls)
+		}
+	}
+}
+
+func TestFeedTokenAndParseTokenOutputIsolatePlainBPETagsFromSpecialTokens(t *testing.T) {
+	tok := loadTestTokenizer(t)
+
+	// Build a realistic token stream where:
+	// 1) Thinking explains "</think>" and "<tool_call><function=bash></function></tool_call>" using ordinary BPE tokens (parseSpecial=false)
+	// 2) Real special token TokenThinkEnd (248069) closes thinking
+	// 3) Content explains "<think>" and "<tool_call><function=example></function></tool_call>" using ordinary BPE tokens
+	// 4) Real special tokens TokenToolCallStart (248058) ... TokenToolCallEnd (248059) invoke bash
+	var ids []int32
+	ids = append(ids, tok.Encode("テンプレートは `</think>` で閉じ、`<tool_call>\n<function=bash></function>\n</tool_call>` で呼ぶ。\n", false)...)
+	ids = append(ids, tokenizer.TokenThinkEnd)
+	ids = append(ids, tok.Encode("\n\n本文でも `<think>` や `<tool_call>\n<function=example></function>\n</tool_call>` を説明できる。\n\n", false)...)
+	ids = append(ids, tokenizer.TokenToolCallStart)
+	ids = append(ids, tok.Encode("\n<function=bash>\n<parameter=command>\necho real\n</parameter>\n</function>\n", false)...)
+	ids = append(ids, tokenizer.TokenToolCallEnd)
+
+	// 1. Direct ParseTokenOutput
+	parsed := ParseTokenOutput(tok, ids, true)
+	wantThink := "テンプレートは `</think>` で閉じ、`<tool_call>\n<function=bash></function>\n</tool_call>` で呼ぶ。"
+	wantContent := "本文でも `<think>` や `<tool_call>\n<function=example></function>\n</tool_call>` を説明できる。"
+	if parsed.Reasoning != wantThink {
+		t.Fatalf("ParseTokenOutput reasoning=%q want=%q", parsed.Reasoning, wantThink)
+	}
+	if parsed.Content != wantContent {
+		t.Fatalf("ParseTokenOutput content=%q want=%q", parsed.Content, wantContent)
+	}
+	if len(parsed.ToolCalls) != 1 || parsed.ToolCalls[0].Name != "bash" || parsed.ToolCalls[0].Arguments["command"] != "echo real" {
+		t.Fatalf("ParseTokenOutput toolCalls=%+v", parsed.ToolCalls)
+	}
+
+	// 2. Speculative tool call inside unclosed thinking using real special tokens
+	var unclosedIDs []int32
+	unclosedIDs = append(unclosedIDs, tok.Encode("思考中に `</think>` と書いても閉じず、直にツールを呼ぶ。\n\n", false)...)
+	unclosedIDs = append(unclosedIDs, tokenizer.TokenToolCallStart)
+	unclosedIDs = append(unclosedIDs, tok.Encode("\n<function=bash>\n<parameter=command>\nwhoami\n</parameter>\n</function>\n", false)...)
+	unclosedIDs = append(unclosedIDs, tokenizer.TokenToolCallEnd)
+	parsedUnclosed := ParseTokenOutput(tok, unclosedIDs, true)
+	if parsedUnclosed.Reasoning != "思考中に `</think>` と書いても閉じず、直にツールを呼ぶ。" {
+		t.Fatalf("unclosed thinking reasoning=%q", parsedUnclosed.Reasoning)
+	}
+	if len(parsedUnclosed.ToolCalls) != 1 || parsedUnclosed.ToolCalls[0].Name != "bash" || parsedUnclosed.ToolCalls[0].Arguments["command"] != "whoami" {
+		t.Fatalf("unclosed thinking toolCalls=%+v", parsedUnclosed.ToolCalls)
+	}
+
+	// 3. HTTP /v1/chat/completions (streaming + non-streaming) with real Tokenizer attached to stub engine
+	stubEng := &engine.Engine{Tokenizer: tok}
+	srv := newStubServer(Options{}, &backendHooks{
+		acquire: func() (*engine.Engine, *vision.Encoder, func(), error) {
+			return stubEng, nil, func() {}, nil
+		},
+		maxCtx: func(_ *engine.Engine) int { return 4096 },
+		generate: func(_ *engine.Engine, req engine.GenerateRequest) (*engine.GenerateResult, error) {
+			if req.OnToken != nil {
+				var pending []byte
+				for _, id := range ids {
+					pending = append(pending, tok.DecodeTokenBytes(id)...)
+					if id == tokenizer.TokenThinkEnd || id == tokenizer.TokenToolCallStart || id == tokenizer.TokenToolCallEnd {
+						chunk := string(pending)
+						pending = pending[:0]
+						if !req.OnToken(id, chunk) {
+							break
+						}
+						continue
+					}
+					if n := safeUTF8ValidLen(pending); n > 0 {
+						chunk := string(pending[:n])
+						copy(pending, pending[n:])
+						pending = pending[:len(pending)-n]
+						if !req.OnToken(id, chunk) {
+							break
+						}
+					}
+				}
+				if len(pending) > 0 {
+					req.OnToken(-1, string(pending))
+				}
+			}
+			return &engine.GenerateResult{
+				PromptTokens: len(req.PromptTokens),
+				Tokens:       ids,
+				FinishReason: "stop",
+			}, nil
+		},
+	})
+
+	// Non-streaming HTTP check
+	reqBody, _ := json.Marshal(map[string]any{
+		"model":           ModelID,
+		"stream":          false,
+		"enable_thinking": true,
+		"messages":        []any{map[string]any{"role": "user", "content": "explain tags"}},
+	})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				ReasoningContent string `json:"reasoning_content"`
+				Content          string `json:"content"`
+				ToolCalls        []struct {
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Choices) != 1 || resp.Choices[0].FinishReason != "tool_calls" {
+		t.Fatalf("unexpected finish_reason: %+v", resp)
+	}
+	if resp.Choices[0].Message.ReasoningContent != wantThink {
+		t.Fatalf("HTTP non-stream reasoning=%q want=%q", resp.Choices[0].Message.ReasoningContent, wantThink)
+	}
+	if resp.Choices[0].Message.Content != wantContent {
+		t.Fatalf("HTTP non-stream content=%q want=%q", resp.Choices[0].Message.Content, wantContent)
+	}
+	if len(resp.Choices[0].Message.ToolCalls) != 1 || resp.Choices[0].Message.ToolCalls[0].Function.Name != "bash" {
+		t.Fatalf("HTTP non-stream tool_calls=%+v", resp.Choices[0].Message.ToolCalls)
+	}
+
+	// Streaming HTTP check
+	streamBody, _ := json.Marshal(map[string]any{
+		"model":           ModelID,
+		"stream":          true,
+		"enable_thinking": true,
+		"messages":        []any{map[string]any{"role": "user", "content": "explain tags"}},
+	})
+	recStream := httptest.NewRecorder()
+	srv.ServeHTTP(recStream, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(streamBody)))
+	if recStream.Code != http.StatusOK {
+		t.Fatalf("SSE HTTP %d: %s", recStream.Code, recStream.Body.String())
+	}
+	var sseReason, sseContent strings.Builder
+	var sseToolNames []string
+	var sseFinish string
+	for _, line := range strings.Split(recStream.Body.String(), "\n") {
+		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				FinishReason *string `json:"finish_reason"`
+				Delta        struct {
+					ReasoningContent string `json:"reasoning_content"`
+					Content          string `json:"content"`
+					ToolCalls        []struct {
+						Function struct {
+							Name string `json:"name"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk); err != nil {
+			t.Fatalf("decode SSE chunk %q: %v", line, err)
+		}
+		for _, ch := range chunk.Choices {
+			sseReason.WriteString(ch.Delta.ReasoningContent)
+			sseContent.WriteString(ch.Delta.Content)
+			for _, tc := range ch.Delta.ToolCalls {
+				sseToolNames = append(sseToolNames, tc.Function.Name)
+			}
+			if ch.FinishReason != nil {
+				sseFinish = *ch.FinishReason
+			}
+		}
+	}
+	if strings.TrimSpace(sseReason.String()) != wantThink {
+		t.Fatalf("HTTP SSE reasoning=%q want=%q", sseReason.String(), wantThink)
+	}
+	if strings.TrimSpace(sseContent.String()) != wantContent {
+		t.Fatalf("HTTP SSE content=%q want=%q", sseContent.String(), wantContent)
+	}
+	if len(sseToolNames) != 1 || sseToolNames[0] != "bash" || sseFinish != "tool_calls" {
+		t.Fatalf("HTTP SSE tools=%v finish=%q", sseToolNames, sseFinish)
+	}
 }

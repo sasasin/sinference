@@ -6,9 +6,28 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
+
+func safeUTF8ValidLen(b []byte) int {
+	lim := len(b)
+	if lim == 0 {
+		return 0
+	}
+	start := lim - 1
+	for start >= 0 && start >= lim-3 && !utf8.RuneStart(b[start]) {
+		start--
+	}
+	if start >= 0 && utf8.RuneStart(b[start]) {
+		r, sz := utf8.DecodeRune(b[start:lim])
+		if r == utf8.RuneError && sz == 1 && !utf8.FullRune(b[start:lim]) {
+			return start
+		}
+	}
+	return lim
+}
 
 // ToolCall represents a parsed structured tool invocation.
 type ToolCall struct {
@@ -51,6 +70,73 @@ func ParseAssistantOutput(raw string, startedInThink bool) ParsedOutput {
 	return out
 }
 
+// ParseTokenOutput parses generated token IDs using token-level special-token boundaries,
+// so plain BPE text like "</think>" or "<tool_call>" written in prose/code explanations
+// never triggers premature thinking closure or fake tool calls.
+func ParseTokenOutput(tok *tokenizer.Tokenizer, ids []int32, startedInThink bool) ParsedOutput {
+	p := NewStreamParser(startedInThink)
+	var reasoningBuf, contentBuf strings.Builder
+	var out ParsedOutput
+	collect := func(evts []StreamEvent) {
+		for _, ev := range evts {
+			switch ev.Kind {
+			case StreamEventReasoning:
+				reasoningBuf.WriteString(ev.Text)
+			case StreamEventContent:
+				contentBuf.WriteString(ev.Text)
+			case StreamEventToolCall:
+				out.ToolCalls = append(out.ToolCalls, ev.ToolCall)
+			}
+		}
+	}
+	var utf8Pending []byte
+	for _, id := range ids {
+		utf8Pending = append(utf8Pending, tok.DecodeTokenBytes(id)...)
+		if len(utf8Pending) == 0 {
+			continue
+		}
+		if id == tokenizer.TokenThinkEnd || id == tokenizer.TokenToolCallStart || id == tokenizer.TokenToolCallEnd {
+			chunk := string(utf8Pending)
+			utf8Pending = utf8Pending[:0]
+			collect(p.FeedToken(id, chunk))
+			continue
+		}
+		if n := safeUTF8ValidLen(utf8Pending); n > 0 {
+			chunk := string(utf8Pending[:n])
+			copy(utf8Pending, utf8Pending[n:])
+			utf8Pending = utf8Pending[:len(utf8Pending)-n]
+			collect(p.FeedToken(id, chunk))
+		}
+	}
+	if len(utf8Pending) > 0 {
+		collect(p.FeedToken(-1, string(utf8Pending)))
+	}
+	collect(p.Flush())
+	out.Reasoning = strings.TrimSpace(reasoningBuf.String())
+	out.Content = strings.TrimSpace(contentBuf.String())
+	return out
+}
+
+// isValidToolName validates that a parsed tool name is a plausible ASCII function identifier
+// (e.g. "bash", "mcp__playwright__click", "ns.tool-v1") rather than prose placeholders like "…".
+func isValidToolName(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	hasAlnum := false
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'):
+			hasAlnum = true
+		case c == '_' || c == '-' || c == '.' || c == ':' || c == '/':
+		default:
+			return false
+		}
+	}
+	return hasAlnum
+}
+
 func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
 	block = strings.TrimSpace(block)
 	// Format 1: Qwen3.8 XML: <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
@@ -61,7 +147,7 @@ func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
 			return ToolCall{}, false
 		}
 		name := strings.TrimSpace(after[:gt])
-		if name == "" {
+		if !isValidToolName(name) {
 			return ToolCall{}, false
 		}
 		body := after[gt+1:]
@@ -109,7 +195,8 @@ func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
 	}
-	if err := json.Unmarshal([]byte(block), &j); err == nil && j.Name != "" {
+	if err := json.Unmarshal([]byte(block), &j); err == nil && isValidToolName(strings.TrimSpace(j.Name)) {
+		j.Name = strings.TrimSpace(j.Name)
 		if j.Arguments == nil {
 			j.Arguments = map[string]any{}
 		}
