@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -665,5 +666,70 @@ func TestFeedTokenAndParseTokenOutputIsolatePlainBPETagsFromSpecialTokens(t *tes
 	}
 	if len(sseToolNames) != 1 || sseToolNames[0] != "bash" || sseFinish != "tool_calls" {
 		t.Fatalf("HTTP SSE tools=%v finish=%q", sseToolNames, sseFinish)
+	}
+}
+
+func TestServerRequestCompletionDiagnosticLog(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	srv := newStubServer(Options{}, &backendHooks{
+		acquire: func() (*engine.Engine, *vision.Encoder, func(), error) {
+			return nil, nil, func() {}, nil
+		},
+		encode: func(_ *engine.Engine, _ string) []int32 {
+			return make([]int32, 128)
+		},
+		maxCtx: func(_ *engine.Engine) int { return 4096 },
+		generate: func(_ *engine.Engine, req engine.GenerateRequest) (*engine.GenerateResult, error) {
+			if req.OnToken != nil {
+				req.OnToken(10, "hello")
+			}
+			return &engine.GenerateResult{
+				PromptTokens: 128,
+				CachedPrefix: 64,
+				Tokens:       []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+				Text:         "hello",
+				PrefillMS:    12.5,
+				DecodeMS:     34.2,
+				FinishReason: "stop",
+				StopToken:    tokenizer.TokenEOS,
+				StopSource:   "spec_gpu+mtp",
+			}, nil
+		},
+	})
+
+	body, _ := json.Marshal(map[string]any{
+		"model":    ModelID,
+		"stream":   true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+
+	line := logBuf.String()
+	for _, want := range []string{
+		"[req] id=chatcmpl-1 ep=/v1/chat/completions stream=true",
+		"prompt=128 cached=64 gen=10",
+		"finish=stop raw_finish=stop",
+		`stop_tok=248046("<|im_end|>")`,
+		"stop_src=spec_gpu+mtp",
+		"tail_toks=[3 4 5 6 7 8 9 10]",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("diagnostic log missing %q:\n%s", want, line)
+		}
+	}
+
+	if got := formatStopToken(nil, tokenizer.TokenBOS); got != `248044("<|endoftext|>")` {
+		t.Fatalf("formatStopToken(TokenBOS)=%q", got)
+	}
+	if got := formatStopToken(nil, 0); got != "none" {
+		t.Fatalf("formatStopToken(0)=%q", got)
 	}
 }

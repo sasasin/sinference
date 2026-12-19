@@ -2828,6 +2828,8 @@ type GenerateResult struct {
 	Tokens        []int32
 	Text          string // UTF-8-clean emitted text (truncated before StoppedString when matched)
 	StoppedString string // non-empty when generation stopped due to matching a StopStrings entry
+	StopToken     int32  // stop token ID (e.g. TokenEOS=248046 or TokenBOS=248044) when stopped by isStop
+	StopSource    string // diagnostic source of termination (e.g. spec_gpu+mtp, t1_gpu, first_token, stop_string, max_tokens)
 	PromptTokens  int
 	CachedPrefix  int
 	PrefillMS     float64
@@ -3185,6 +3187,8 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	tDecode := time.Now()
 	var gen []int32
 	finishReason := "length"
+	var stopToken int32
+	stopSource := ""
 	emitter := newTokenStreamEmitter(req.StopStrings, req.OnToken)
 	hasPenalties := req.Sampling.HasPenalties()
 	var genCounts map[int32]int
@@ -3216,6 +3220,8 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	firstTok := SampleWithPenalties(logits, genCounts, req.Sampling, inThinking, uint64(st.Pos))
 	if isStop(firstTok) {
 		finishReason = "stop"
+		stopToken = firstTok
+		stopSource = "first_token"
 	} else {
 		gen = append(gen, firstTok)
 		addGenCount(firstTok)
@@ -3223,6 +3229,11 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		stoppedEarly := false
 		if !emitter.Push(firstTok, e.Tokenizer.DecodeTokenBytes(firstTok)) {
 			finishReason = "stop"
+			if emitter.aborted {
+				stopSource = "client_abort"
+			} else {
+				stopSource = "stop_string"
+			}
 			stoppedEarly = true
 		}
 
@@ -3258,6 +3269,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			}
 			if e.maxCtx > 0 && st.Pos >= e.maxCtx {
 				finishReason = "length"
+				stopSource = "max_ctx"
 				break
 			}
 			rem := maxTok - len(gen)
@@ -3400,7 +3412,9 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				basePos := uint64(st.Pos)
 
 				var vr speculative.VerifyResult
+				specPath := "spec_cpu"
 				if isPureGreedy {
+					specPath = "spec_greedy"
 					if _, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, true, false, false, topIDsBuf[:len(win)]); err != nil {
 						return nil, fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
 					}
@@ -3410,6 +3424,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 						e.ProfileDecode.VerifyMS += float64(time.Since(tVer).Microseconds()) / 1000.0
 					}
 				} else if e.canUseGPUSampling(req.Sampling, penCount) {
+					specPath = "spec_gpu"
 					e.prepareGPUSampleParam(req.Sampling, len(win), drafts, basePos+1, inThinking, hasThinkTempSplit, true, penCount, penIdx)
 					if _, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, false, true, false, nil); err != nil {
 						return nil, fmt.Errorf("spec verify batch gpu-sample (T=%d): %w", len(win), err)
@@ -3468,10 +3483,18 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					}
 				}
 
+				if usedSuffixDraft {
+					specPath += "+suffix"
+				} else {
+					specPath += "+mtp"
+				}
+
 				// Emit all verified tokens (checking stop tokens, stop strings & maxTok)
 				for _, tok := range vr.EmittedTokens {
 					if isStop(tok) {
 						finishReason = "stop"
+						stopToken = tok
+						stopSource = specPath
 						stoppedEarly = true
 						break
 					}
@@ -3480,10 +3503,16 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					inThinking = UpdateThinkingState(inThinking, tok)
 					if !emitter.Push(tok, e.Tokenizer.DecodeTokenBytes(tok)) {
 						finishReason = "stop"
+						if emitter.aborted {
+							stopSource = "client_abort"
+						} else {
+							stopSource = "stop_string"
+						}
 						stoppedEarly = true
 						break
 					}
 					if len(gen) >= maxTok {
+						stopSource = "max_tokens"
 						stoppedEarly = true
 						break
 					}
@@ -3507,12 +3536,15 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				// Standard T=1 step (fast path!)
 				suffix.Append([]int32{baseTok})
 				var nextID int32
+				t1Path := "t1_cpu"
 				if isPureGreedy {
+					t1Path = "t1_greedy"
 					if _, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, true, false, false, topIDsBuf[:1]); err != nil {
 						return nil, fmt.Errorf("decode step: %w", err)
 					}
 					nextID = topIDsBuf[0]
 				} else if e.canUseGPUSampling(req.Sampling, penCount) {
+					t1Path = "t1_gpu"
 					e.prepareGPUSampleParam(req.Sampling, 1, nil, uint64(st.Pos)+1, inThinking, hasThinkTempSplit, false, penCount, penIdx)
 					if _, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, false, true, false, nil); err != nil {
 						return nil, fmt.Errorf("decode step gpu-sample: %w", err)
@@ -3535,6 +3567,8 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				}
 				if isStop(nextID) {
 					finishReason = "stop"
+					stopToken = nextID
+					stopSource = t1Path
 					break
 				}
 				gen = append(gen, nextID)
@@ -3542,11 +3576,19 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				inThinking = UpdateThinkingState(inThinking, nextID)
 				if !emitter.Push(nextID, e.Tokenizer.DecodeTokenBytes(nextID)) {
 					finishReason = "stop"
+					if emitter.aborted {
+						stopSource = "client_abort"
+					} else {
+						stopSource = "stop_string"
+					}
 					break
 				}
 				baseTok = nextID
 			}
 		}
+	}
+	if finishReason == "length" && stopSource == "" {
+		stopSource = "max_tokens"
 	}
 	emitter.Flush()
 	decodeMS := float64(time.Since(tDecode).Microseconds()) / 1000.0
@@ -3561,6 +3603,8 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		Tokens:        gen,
 		Text:          emitter.emitted.String(),
 		StoppedString: emitter.stoppedStr,
+		StopToken:     stopToken,
+		StopSource:    stopSource,
 		PromptTokens:  len(req.PromptTokens),
 		CachedPrefix:  common,
 		PrefillMS:     prefillMS,
