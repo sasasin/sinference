@@ -660,10 +660,12 @@ func (e *Engine) initKVStreamingResources() error {
 	return nil
 }
 
-func (e *Engine) freeKVPrefillStage() {
+func (e *Engine) freeKVPrefillStage() uint64 {
+	var freed uint64
 	if e.vkCtx != nil {
 		for _, b := range []*vk.Buffer{e.kvPfStageK, e.kvPfStageV, e.kvPfStageKSc, e.kvPfStageVSc} {
 			if b != nil {
+				freed += b.Size
 				e.vkCtx.DestroyBuffer(b)
 			}
 		}
@@ -674,6 +676,7 @@ func (e *Engine) freeKVPrefillStage() {
 	e.kvPfStageKBDA, e.kvPfStageVBDA, e.kvPfStageKScBDA, e.kvPfStageVScBDA = 0, 0, 0, 0
 	e.kvPfStageReadyP = 0
 	e.kvPfStageLayer = -1
+	return freed
 }
 
 // bindKVPrefillStage binds compact GDDR6 KV staging for QSA layer l:
