@@ -296,8 +296,9 @@ func TestPiSessionFrontendBench(t *testing.T) {
 
 	var exported []piExportedTurn
 	var prevIDs []int32
-	var totalJSONMS, totalRenderMS, totalTokMS float64
-	var maxTokMS float64
+	var segCache PromptSegmentCache
+	var totalJSONMS, totalRenderMS, totalTokMS, totalCacheTokMS float64
+	var maxTokMS, maxCacheTokMS float64
 
 	for _, ti := range turns {
 		t0 := time.Now()
@@ -331,6 +332,18 @@ func TestPiSessionFrontendBench(t *testing.T) {
 		ids := EncodePromptSegments(tok, segs)
 		tokMS := float64(time.Since(t2).Microseconds()) / 1000.0
 
+		t3 := time.Now()
+		cachedIDs := segCache.Encode(tok, segs)
+		cacheTokMS := float64(time.Since(t3).Microseconds()) / 1000.0
+		if len(cachedIDs) != len(ids) {
+			t.Fatalf("turn %d PromptSegmentCache len mismatch: got %d want %d", ti.turn, len(cachedIDs), len(ids))
+		}
+		for i := range ids {
+			if cachedIDs[i] != ids[i] {
+				t.Fatalf("turn %d PromptSegmentCache mismatch at %d: got %d want %d", ti.turn, i, cachedIDs[i], ids[i])
+			}
+		}
+
 		common := 0
 		lim := len(prevIDs)
 		if len(ids) < lim {
@@ -344,14 +357,18 @@ func TestPiSessionFrontendBench(t *testing.T) {
 		totalJSONMS += jsonMS
 		totalRenderMS += renderMS
 		totalTokMS += tokMS
+		totalCacheTokMS += cacheTokMS
 		if tokMS > maxTokMS {
 			maxTokMS = tokMS
 		}
+		if cacheTokMS > maxCacheTokMS {
+			maxCacheTokMS = cacheTokMS
+		}
 
 		if ti.turn <= 5 || ti.turn%15 == 0 || ti.turn == len(turns) {
-			t.Logf("T%03d | req=%6.1fKB | rec_in=%6d got_in=%6d (diff=%+5d) | common=%6d delta=%5d | json=%5.1fms render=%4.1fms tokenize=%6.1fms total_host=%6.1fms",
+			t.Logf("T%03d | req=%6.1fKB | rec_in=%6d got_in=%6d (diff=%+5d) | common=%6d delta=%5d | json=%5.1fms render=%4.1fms tok_cold=%5.1fms tok_cache=%4.2fms",
 				ti.turn, float64(len(ti.reqBytes))/1024.0, ti.recordedInput, len(ids), len(ids)-ti.recordedInput,
-				common, delta, jsonMS, renderMS, tokMS, jsonMS+renderMS+tokMS)
+				common, delta, jsonMS, renderMS, tokMS, cacheTokMS)
 		}
 
 		exported = append(exported, piExportedTurn{
@@ -373,7 +390,8 @@ func TestPiSessionFrontendBench(t *testing.T) {
 	t.Logf("=== Frontend Summary across %d turns ===", len(exported))
 	t.Logf("Total JSON+MsgParse: %.1f ms (avg %.1f ms/turn)", totalJSONMS, totalJSONMS/float64(len(exported)))
 	t.Logf("Total ChatML Render: %.1f ms (avg %.1f ms/turn)", totalRenderMS, totalRenderMS/float64(len(exported)))
-	t.Logf("Total Tokenize:      %.1f ms (avg %.1f ms/turn, max %.1f ms)", totalTokMS, totalTokMS/float64(len(exported)), maxTokMS)
+	t.Logf("Total Tokenize (cold fast BPE): %.1f ms (avg %.1f ms/turn, max %.1f ms)", totalTokMS, totalTokMS/float64(len(exported)), maxTokMS)
+	t.Logf("Total Tokenize (segment cache): %.1f ms (avg %.2f ms/turn, max %.2f ms)", totalCacheTokMS, totalCacheTokMS/float64(len(exported)), maxCacheTokMS)
 	t.Logf("Total Host Frontend: %.1f ms (%.2f s)", totalJSONMS+totalRenderMS+totalTokMS, (totalJSONMS+totalRenderMS+totalTokMS)/1000.0)
 
 	// Bucket summary by prompt length

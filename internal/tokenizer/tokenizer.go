@@ -28,6 +28,11 @@ type specialEntry struct {
 	id   int32
 }
 
+type mergeEntry struct {
+	rank     int
+	mergedID int32
+}
+
 // Tokenizer implements the qwen35 GPT-2 byte-level BPE tokenizer.
 type Tokenizer struct {
 	tokens     []string
@@ -39,6 +44,12 @@ type Tokenizer struct {
 
 	byteToRune [256]rune
 	runeToByte map[rune]byte
+
+	// Fast integer-ID BPE tables (zero string allocations in hot Encode path)
+	rawVocab    map[string]int32
+	byteTokenID [256]int32
+	mergePairs  map[uint64]mergeEntry
+	fastBPEOK   bool
 }
 
 // LoadFromGGUF builds a Tokenizer from Shard 1 GGUF metadata.
@@ -59,12 +70,30 @@ func LoadFromGGUF(f *gguf.File) (*Tokenizer, error) {
 		vocab:      make(map[string]int32, len(tokens)),
 		merges:     make(map[string]int, len(mergesRaw)),
 		runeToByte: make(map[rune]byte, 256),
+		rawVocab:   make(map[string]int32, len(tokens)),
+		mergePairs: make(map[uint64]mergeEntry, len(mergesRaw)),
 	}
 	tok.initByteTables()
 
+	var rawBuf []byte
 	for i, s := range tokens {
 		id := int32(i)
 		tok.vocab[s] = id
+		if len(s) > 0 {
+			rawBuf = rawBuf[:0]
+			allMapped := true
+			for _, r := range s {
+				if b, ok := tok.runeToByte[r]; ok {
+					rawBuf = append(rawBuf, b)
+				} else {
+					allMapped = false
+					break
+				}
+			}
+			if allMapped {
+				tok.rawVocab[string(rawBuf)] = id
+			}
+		}
 		if i < len(tokenTypes) && (tokenTypes[i] == 3 || tokenTypes[i] == 4) && len(s) > 0 {
 			tok.specials = append(tok.specials, specialEntry{text: s, id: id})
 			if len(s) > tok.specialMax {
@@ -80,9 +109,39 @@ func LoadFromGGUF(f *gguf.File) (*Tokenizer, error) {
 		return tok.specials[i].id < tok.specials[j].id
 	})
 
+	fastOK := true
+	for b := 0; b < 256; b++ {
+		if id, ok := tok.vocab[string(tok.byteToRune[b])]; ok {
+			tok.byteTokenID[b] = id
+		} else {
+			tok.byteTokenID[b] = -1
+			fastOK = false
+		}
+	}
+
 	for rank, m := range mergesRaw {
 		tok.merges[m] = rank
+		if fastOK {
+			sp := strings.IndexByte(m, ' ')
+			if sp <= 0 || sp+1 >= len(m) {
+				fastOK = false
+				continue
+			}
+			a, b := m[:sp], m[sp+1:]
+			idA, okA := tok.vocab[a]
+			idB, okB := tok.vocab[b]
+			idM, okM := tok.vocab[a+b]
+			if !okA || !okB || !okM {
+				fastOK = false
+				continue
+			}
+			key := uint64(uint32(idA))<<32 | uint64(uint32(idB))
+			if prev, exists := tok.mergePairs[key]; !exists || rank < prev.rank {
+				tok.mergePairs[key] = mergeEntry{rank: rank, mergedID: idM}
+			}
+		}
 	}
+	tok.fastBPEOK = fastOK
 	return tok, nil
 }
 
@@ -180,6 +239,64 @@ func (t *Tokenizer) encodeNormal(text string, out *[]int32) {
 }
 
 func (t *Tokenizer) bpeEncodePiece(piece string, out *[]int32) {
+	n := len(piece)
+	if n == 0 {
+		return
+	}
+	if t.fastBPEOK {
+		if n == 1 {
+			*out = append(*out, t.byteTokenID[piece[0]])
+			return
+		}
+		if id, ok := t.rawVocab[piece]; ok {
+			*out = append(*out, id)
+			return
+		}
+		var stackBuf [64]int32
+		var ids []int32
+		if n <= len(stackBuf) {
+			ids = stackBuf[:n]
+		} else {
+			ids = make([]int32, n)
+		}
+		for i := 0; i < n; i++ {
+			ids[i] = t.byteTokenID[piece[i]]
+		}
+		for len(ids) > 1 {
+			bestRank := int(^uint(0) >> 1)
+			bestIdx := -1
+			var bestMerged int32
+			for i := 0; i < len(ids)-1; i++ {
+				key := uint64(uint32(ids[i]))<<32 | uint64(uint32(ids[i+1]))
+				if me, ok := t.mergePairs[key]; ok && me.rank < bestRank {
+					bestRank = me.rank
+					bestIdx = i
+					bestMerged = me.mergedID
+				}
+			}
+			if bestIdx < 0 {
+				break
+			}
+			a, b := ids[bestIdx], ids[bestIdx+1]
+			dst := ids[:0]
+			for i := 0; i < len(ids); {
+				if i+1 < len(ids) && ids[i] == a && ids[i+1] == b {
+					dst = append(dst, bestMerged)
+					i += 2
+				} else {
+					dst = append(dst, ids[i])
+					i++
+				}
+			}
+			ids = dst
+		}
+		*out = append(*out, ids...)
+		return
+	}
+	t.bpeEncodePieceSlow(piece, out)
+}
+
+func (t *Tokenizer) bpeEncodePieceSlow(piece string, out *[]int32) {
 	// Convert UTF-8 bytes to GPT-2 unicode symbols
 	syms := make([]string, len(piece))
 	for i := 0; i < len(piece); i++ {
