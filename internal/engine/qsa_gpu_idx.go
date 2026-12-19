@@ -40,10 +40,16 @@ func (e *Engine) initGPUDecodeIdx() error {
 		return fmt.Errorf("QSADecodePoolTailS8: %w", err)
 	}
 	e.registerPipeline(e.pipeDecIdxPoolTail, "Decode_QSAIdxPoolTailS8")
-	if e.pipeDecIdxScorer, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeScorerS8Shader(), uint32(unsafe.Sizeof(spirv.QSADecodeScorerS8PushConst{})), 32); err != nil {
-		return fmt.Errorf("QSADecodeScorerS8: %w", err)
+	if e.pipeDecIdxScorer, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeScorerSDotShader(), uint32(unsafe.Sizeof(spirv.QSADecodeScorerS8PushConst{})), 32); err == nil {
+		e.useSDotDecodeIdx = true
+		e.registerPipeline(e.pipeDecIdxScorer, "Decode_QSAIdxScorerSDot")
+	} else {
+		if e.pipeDecIdxScorer, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeScorerS8Shader(), uint32(unsafe.Sizeof(spirv.QSADecodeScorerS8PushConst{})), 32); err != nil {
+			return fmt.Errorf("QSADecodeScorerS8: %w", err)
+		}
+		e.useSDotDecodeIdx = false
+		e.registerPipeline(e.pipeDecIdxScorer, "Decode_QSAIdxScorerS8")
 	}
-	e.registerPipeline(e.pipeDecIdxScorer, "Decode_QSAIdxScorerS8")
 	if e.pipeDecIdxTopK, err = e.vkCtx.CreateComputePipeline(spirv.QSATopKSelectV2Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), 32); err != nil {
 		return fmt.Errorf("Decode_QSATopKV2: %w", err)
 	}
@@ -274,6 +280,181 @@ func (e *Engine) ensureSessionIdxPoolS8(st *SessionState, l int, needBlocks int)
 	return nil
 }
 
+// hasGTTIdxPoolS8 returns true if any QSA layer's packed S8 block indexer pool is currently
+// residing in SysRAM GTT rather than GDDR6 VRAM.
+func (e *Engine) hasGTTIdxPoolS8(st *SessionState) bool {
+	if st == nil {
+		return false
+	}
+	for l := 0; l < e.Cfg.BlockCount && l < len(st.idxPoolS8Buf); l++ {
+		if e.layers[l].isQSA && st.idxPoolS8Buf[l] != nil && !st.idxPoolS8VRAM[l] {
+			return true
+		}
+	}
+	return false
+}
+
+// promoteSessionIdxPoolS8ToVRAMLocked promotes any GTT-fallback per-layer S8 indexer pools into
+// GDDR6 ReBAR VRAM after transient Prefill buffers are freed, eliminating PCIe bottlenecks during
+// long-context Decode (~35 MB/layer x 12 = 420 MB/step). Caller must hold e.elasticMu.
+func (e *Engine) promoteSessionIdxPoolS8ToVRAMLocked(st *SessionState, availEst *uint64, keepReserve uint64, didPrep *bool) (promoted int, shrunkSegs int, usedBytes uint64) {
+	if st == nil || e.vkCtx == nil || e.kvCB == nil || e.pipeCopyVec4 == nil {
+		return 0, 0, 0
+	}
+	type cand struct {
+		layer  int
+		capB   int
+		synced int
+		sz     uint64
+		oldBuf *vk.Buffer
+	}
+	var cands []cand
+	var totalNeed uint64
+	for l := 0; l < e.Cfg.BlockCount && l < len(st.idxPoolS8Buf); l++ {
+		if !e.layers[l].isQSA || st.idxPoolS8Buf[l] == nil || st.idxPoolS8VRAM[l] {
+			continue
+		}
+		sz := align64(uint64(st.idxPoolS8Cap[l]) * 36 * 4)
+		cands = append(cands, cand{
+			layer:  l,
+			capB:   st.idxPoolS8Cap[l],
+			synced: st.idxPoolS8Synced[l],
+			sz:     sz,
+			oldBuf: st.idxPoolS8Buf[l],
+		})
+		totalNeed += sz
+	}
+	if len(cands) == 0 {
+		return 0, 0, 0
+	}
+
+	// For >=128K contexts, 12x GTT idxPoolS8 scans cost ~5-8 ms/step on PCIe whereas shedding
+	// 1-2 cold tail expert segments (512 MiB -> SysRAM, 0 SSD drops) costs <0.2 ms/step.
+	if st.Pos >= 131072 && *availEst < keepReserve+totalNeed {
+		minKeepSegs := int(ceilSegmentBytes(e.vramFloorBytes) / SegmentBytes)
+		if minKeepSegs < 8 {
+			minKeepSegs = 8
+		}
+		deficit := keepReserve + totalNeed - *availEst
+		wantSegs := int((deficit + SegmentBytes - 1) / SegmentBytes)
+		if wantSegs > 3 {
+			wantSegs = 3
+		}
+		sysKeepBytes := e.elasticSysRAMKeepMiB << 20
+		for i := 0; i < wantSegs; i++ {
+			if len(e.vramSegs) <= minKeepSegs || ReadMemAvailableBytes() <= sysKeepBytes+(1<<30) {
+				break
+			}
+			if !*didPrep {
+				e.prepareElasticOpLocked()
+				*didPrep = true
+			}
+			if _, sd, err := e.shrinkTailVRAMSegmentLocked(e.elasticSysRAMKeepMiB); err == nil {
+				shrunkSegs++
+				*availEst += SegmentBytes
+				if sd > 0 {
+					break
+				}
+			} else {
+				break
+			}
+		}
+	}
+
+	type readySwap struct {
+		c      cand
+		newBuf *vk.Buffer
+		newU32 []uint32
+		newF32 []float32
+	}
+	swaps := make([]readySwap, 0, len(cands))
+	for _, c := range cands {
+		if *availEst < keepReserve+c.sz {
+			break
+		}
+		buf, err := e.vkCtx.CreateBuffer(c.sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		if err != nil {
+			break
+		}
+		ptr, err := e.vkCtx.MapBuffer(buf)
+		if err != nil {
+			e.vkCtx.DestroyBuffer(buf)
+			break
+		}
+		swaps = append(swaps, readySwap{
+			c:      c,
+			newBuf: buf,
+			newU32: unsafe.Slice((*uint32)(ptr), c.capB*36),
+			newF32: unsafe.Slice((*float32)(ptr), c.capB*36),
+		})
+		*availEst -= c.sz
+		usedBytes += c.sz
+	}
+	if len(swaps) == 0 {
+		return 0, shrunkSegs, 0
+	}
+
+	if !*didPrep {
+		e.prepareElasticOpLocked()
+		*didPrep = true
+	}
+	_ = e.waitKVPrefetch()
+
+	// Copy all promoted layers in ONE batched GPU command buffer (~15 ms total for 425 MB!).
+	copied := false
+	if err := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); err == nil {
+		for _, sw := range swaps {
+			if sw.c.synced > 0 {
+				e.cmdCopyBytes(e.kvCB, sw.c.oldBuf.BDA, sw.newBuf.BDA, uint64(sw.c.synced)*36*4)
+			}
+		}
+		if errE := e.vkCtx.EndCmd(e.kvCB); errE == nil {
+			if errS := e.vkCtx.SubmitAndWait(e.kvQueue, e.kvCB); errS == nil {
+				copied = true
+			}
+		}
+	}
+	if !copied {
+		for _, sw := range swaps {
+			e.vkCtx.DestroyBuffer(sw.newBuf)
+			*availEst += sw.c.sz
+		}
+		return 0, shrunkSegs, 0
+	}
+	for _, sw := range swaps {
+		l := sw.c.layer
+		e.vkCtx.DestroyBuffer(sw.c.oldBuf)
+		st.idxPoolS8Buf[l] = sw.newBuf
+		st.hIdxPoolS8U32[l] = sw.newU32
+		st.hIdxPoolS8F32[l] = sw.newF32
+		st.idxPoolS8VRAM[l] = true
+		promoted++
+	}
+	st.idxPoolS8Gen++
+	return promoted, shrunkSegs, usedBytes
+}
+
+// promoteSessionIdxPoolS8ToVRAM is the standalone lock-acquiring wrapper invoked when a Decode
+// step grows idxPoolS8Buf onto GTT outside of Prefill reclaim.
+func (e *Engine) promoteSessionIdxPoolS8ToVRAM(st *SessionState) {
+	if e.ownRegionShed || !e.hasGTTIdxPoolS8(st) {
+		return
+	}
+	e.elasticMu.Lock()
+	defer e.elasticMu.Unlock()
+	keepReserve := uint64(384 << 20)
+	if e.keepVRAMMiB > 384 {
+		keepReserve = e.keepVRAMMiB << 20
+	}
+	_, availEst := e.QueryVRAMFreeBytes()
+	didPrep := false
+	_, shrunk, _ := e.promoteSessionIdxPoolS8ToVRAMLocked(st, &availEst, keepReserve, &didPrep)
+	if shrunk > 0 {
+		e.refreshTierMetricsLocked()
+		e.syncAllExpertTable()
+	}
+}
+
 // syncSessionIdxPoolS8PackOnly quantizes & packs [cur..totalB-1] into an ALREADY-ALLOCATED st.idxPoolS8Buf[l]
 // using pure CPU + mapped memory writes (zero Vulkan API calls -> safe to overlap asynchronously behind GDN layers!).
 func (e *Engine) syncSessionIdxPoolS8PackOnly(st *SessionState, l int, maxWorkers int) bool {
@@ -453,6 +634,10 @@ func (e *Engine) prepareGPUDecodeIdxStep(st *SessionState, basePos, T int) error
 			}
 		}
 	}
+	if st.idxPoolPromoteTriedGen != st.idxPoolS8Gen && e.hasGTTIdxPoolS8(st) {
+		e.promoteSessionIdxPoolS8ToVRAM(st)
+		st.idxPoolPromoteTriedGen = st.idxPoolS8Gen
+	}
 	return nil
 }
 
@@ -485,6 +670,12 @@ func (e *Engine) cmdGPUDecodeIdx(cb *vk.CommandBuffer, st *SessionState, l int, 
 	}
 	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxPoolTail, unsafe.Pointer(&pcTail), uint32(unsafe.Sizeof(pcTail)), uint32((T+3)/4+1), 1, 1)
 
+	qs8BDA := uint64(0)
+	scorerQAddr := e.scDecIdxQDev.BDA
+	if e.useSDotDecodeIdx && e.scDecIdxQS8 != nil {
+		qs8BDA = e.scDecIdxQS8.BDA
+		scorerQAddr = e.scDecIdxQS8.BDA
+	}
 	pcNQ := spirv.QSADecodeIdxNormQPushConst{
 		QAddr:           e.scDecIdxQDev.BDA,
 		NormWAddr:       gl.idxQNormGPU,
@@ -495,13 +686,14 @@ func (e *Engine) cmdGPUDecodeIdx(cb *vk.CommandBuffer, st *SessionState, l int, 
 		T:               uint32(T),
 		Eps:             float32(cfg.RMSNormEps),
 		RoPEMScale:      e.ropeMScale,
+		QS8Addr:         qs8BDA,
 		HistZeroAddr:    e.scDecIdxHist.BDA,
 	}
 	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint32(unsafe.Sizeof(pcNQ)), 1, uint32(T), 1)
 	e.vkCtx.CmdBarrierCompute(cb)
 
 	pcSc := spirv.QSADecodeScorerS8PushConst{
-		IdxQAddr:        e.scDecIdxQDev.BDA,
+		IdxQAddr:        scorerQAddr,
 		PoolS8Addr:      st.idxPoolS8Buf[l].BDA,
 		ScoresAddr:      e.scDecIdxScores.BDA,
 		GroupMaxAddr:    e.scDecIdxGroupMax.BDA,

@@ -2054,6 +2054,12 @@ func (m *MTPDrafter) cmdMTPGPUIdx(cb *vk.CommandBuffer, pos int, liveBasePosBDA 
 	ringB := uint32(m.resCells / cfg.CompressRatio)
 	nBlocks := uint32((pos + 1) / cfg.CompressRatio)
 
+	qs8BDA := uint64(0)
+	scorerQAddr := e.scDecIdxQDev.BDA
+	if e.useSDotDecodeIdx && e.scDecIdxQS8 != nil {
+		qs8BDA = e.scDecIdxQS8.BDA
+		scorerQAddr = e.scDecIdxQS8.BDA
+	}
 	pcNQ := spirv.QSADecodeIdxNormQPushConst{
 		QAddr:           e.scDecIdxQDev.BDA,
 		NormWAddr:       m.idxQNormGPU,
@@ -2063,13 +2069,14 @@ func (m *MTPDrafter) cmdMTPGPUIdx(cb *vk.CommandBuffer, pos int, liveBasePosBDA 
 		T:               1,
 		Eps:             float32(cfg.RMSNormEps),
 		RoPEMScale:      e.ropeMScale,
+		QS8Addr:         qs8BDA,
 		HistZeroAddr:    e.scDecIdxHist.BDA,
 	}
 	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint32(unsafe.Sizeof(pcNQ)), 1, 1, 1)
 	e.vkCtx.CmdBarrierCompute(cb)
 
 	pcSc := spirv.QSADecodeScorerS8PushConst{
-		IdxQAddr:        e.scDecIdxQDev.BDA,
+		IdxQAddr:        scorerQAddr,
 		PoolS8Addr:      m.idxPoolS8Buf.BDA,
 		ScoresAddr:      m.scIdxScores.BDA,
 		GroupMaxAddr:    m.scIdxGroupMax.BDA,

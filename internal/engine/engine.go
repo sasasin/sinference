@@ -277,8 +277,9 @@ type SessionState struct {
 	hIdxPoolS8F32   [][]float32
 	idxPoolS8Cap    []int
 	idxPoolS8Synced []int
-	idxPoolS8VRAM   []bool
-	idxPoolS8Gen    uint64
+	idxPoolS8VRAM          []bool
+	idxPoolS8Gen           uint64
+	idxPoolPromoteTriedGen uint64
 
 	residentCells int
 	residentPages int
@@ -610,6 +611,7 @@ type Engine struct {
 	pipeDecIdxTopKHist   *vk.ComputePipeline
 	pipeDecIdxTopKFilter *vk.ComputePipeline
 	pipeDecIdxTopKFinish *vk.ComputePipeline
+	useSDotDecodeIdx     bool
 	scDecIdxQDev         *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 128] f32 (32 KiB)
 	scDecIdxQS8          *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 36] u32 packed S8 Q + scale (9 KiB)
 	scDecIdxHist         *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 2052] u32 Multi-WG Top-K histogram & counters (128 KiB)

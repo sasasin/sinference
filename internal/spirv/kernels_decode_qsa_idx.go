@@ -596,6 +596,189 @@ func QSADecodeScorerS8Shader() []uint32 {
 	return kb.EndMain()
 }
 
+// QSADecodeScorerSDotShader computes symmetric-S8 Q x S8 K Decode QSA block scores across T=1..16 tokens
+// using RDNA4 hardware v_dot4_i32_i8 (OpSDot) with ZERO LDS and ZERO WorkgroupBarriers!
+//   - 4 lanes per block (c = lane&3 matches the 4 per-32-dim Q scale chunks, blkInWave = lane>>2 -> 8 blocks = 1 Group per Wave32!)
+//   - 100% 16B-aligned LoadVec4U32 x 2 = 128B coalesced K loads per block (saturates GDDR6 640 GB/s)
+//   - Zero LDS / zero barriers -> W/SM=16 max occupancy; 8x OpSDot per 32-dim chunk eliminates T=4/T=16 VALU bottleneck!
+//   - Expects IdxQAddr to point to packed per-32-dim S8 Q [T, 4, 36] u32 (from QSADecodeIdxNormQShader.QS8Addr).
+// Grid = (512, 1, 1), local_size_x = 256 (8 Wave32s/WG = 64 blocks = 8 Groups/WG).
+func QSADecodeScorerSDotShader() []uint32 {
+	const localX = 256 // 8 Wave32s
+	pcTypes := []uint32{
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32,
+	}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 44, 48, 52, 56, 60}
+	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
+	kb.M.Capability(CapDotProduct)
+	kb.M.Capability(CapDotProductInput4x8Packed)
+
+	kb.BeginMain(localX)
+
+	tPtrFnU32 := kb.M.TypePointer(StorageFunction, kb.TU32)
+	vBasePos := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vBasePos, StorageFunction)
+	vNBlocks := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vNBlocks, StorageFunction)
+
+	wgX := kb.WGIdX()
+	lid := kb.LocalIdx()
+	lane := kb.SubLane()
+	waveID := kb.Shr(lid, kb.C5) // 0..7
+
+	qAddr := kb.LoadPC(0, kb.TU64)
+	qV4Buf := kb.U64ToBuf(kb.PtrBufVec4U32, qAddr)
+	qF32Buf := kb.U64ToBuf(kb.PtrBufF32, qAddr)
+	poolAddr := kb.LoadPC(1, kb.TU64)
+	poolV4Buf := kb.U64ToBuf(kb.PtrBufVec4U32, poolAddr)
+	poolF32 := kb.U64ToBuf(kb.PtrBufF32, poolAddr)
+	scV4Buf := kb.U64ToBuf(kb.PtrBufVec4U32, kb.LoadPC(2, kb.TU64))
+	gmBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	liveBPAddr := kb.LoadPC(4, kb.TU64)
+	pcBasePos := kb.LoadPC(5, kb.TU32)
+	T := kb.LoadPC(6, kb.TU32)
+	pcNBlocks := kb.LoadPC(7, kb.TU32)
+	pcStride := kb.LoadPC(8, kb.TU32)
+	ringBlocks := kb.LoadPC(9, kb.TU32)
+
+	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
+	kb.M.Op(OpStore, vBasePos, pcBasePos)
+	kb.M.Op(OpStore, vNBlocks, pcNBlocks)
+	kb.If(kb.INeU64(liveBPAddr, cU64Zero), func() {
+		lbBuf := kb.U64ToBuf(kb.PtrBufU32, liveBPAddr)
+		lb := kb.LoadU32(lbBuf, kb.C0)
+		kb.M.Op(OpStore, vBasePos, lb)
+		kb.M.Op(OpStore, vNBlocks, kb.Shr(kb.IAdd(lb, T), kb.C2))
+	})
+	basePos := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, basePos, vBasePos)
+	nBlocks := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TU32, nBlocks, vNBlocks)
+
+	// Sliding window calculation when RingBlocks > 0 (MTP 32K ring up to 1M ctx!)
+	useRing := kb.UGt(ringBlocks, kb.C0)
+	ringSafe := kb.Select(kb.TU32, useRing, ringBlocks, kb.C1)
+	resCells := kb.Shl(ringBlocks, kb.C2)
+	endPos := kb.IAdd(basePos, T)
+	needSlide := kb.LogAnd(useRing, kb.UGt(endPos, resCells))
+	slideDiff := kb.Select(kb.TU32, needSlide, kb.ISub(endPos, resCells), kb.C0)
+	minBlk := kb.Select(kb.TU32, needSlide, kb.Shr(kb.IAdd(slideDiff, kb.C3), kb.C2), kb.C0)
+	winBlocks := kb.Select(kb.TU32, kb.UGt(nBlocks, minBlk), kb.ISub(nBlocks, minBlk), kb.C0)
+	nGroups := kb.Shr(kb.IAdd(winBlocks, kb.C7), kb.C3)
+	nWgTiles := kb.Shr(kb.IAdd(nGroups, kb.C7), kb.C3) // 8 groups (64 blocks) per WG tile
+
+	c6 := kb.M.ConstantU32(kb.TU32, 6)
+	c9 := kb.M.ConstantU32(kb.TU32, 9)
+	c24 := kb.M.ConstantU32(kb.TU32, 24)
+	c32 := kb.C32
+	c36 := kb.M.ConstantU32(kb.TU32, 36)
+	c512 := kb.M.ConstantU32(kb.TU32, 512)
+	cfClampHi := kb.M.ConstantF32(kb.TF32, 65504.0)
+
+	stride := kb.Select(kb.TU32, kb.UGt(pcStride, kb.C0), pcStride, c512)
+	cChunk := kb.BitAnd(lane, kb.C3)     // 0..3: 32-dim chunk index
+	cChunkV4 := kb.Shl(cChunk, kb.C1)    // 0, 2, 4, 6: Vec4U32 offset within 32-word block
+	cScOff := kb.IAdd(c32, cChunk)       // 32..35: f32 Q scale word offset
+	blkInWave := kb.Shr(lane, kb.C2)     // 0..7: block within 8-block group
+	isLane0 := kb.IEq(lane, kb.C0)
+	tLast := kb.Select(kb.TU32, kb.UGt(T, kb.C0), kb.ISub(T, kb.C1), kb.C0)
+
+	sadd := func(a, b uint32) uint32 {
+		r := kb.M.NewID()
+		kb.M.Op(OpIAdd, kb.TS32, r, a, b)
+		return r
+	}
+
+	kb.If(kb.LogAnd(kb.UGt(T, kb.C0), kb.ULt(wgX, nWgTiles)), func() {
+		kb.ForU32DontUnroll(wgX, nWgTiles, stride, func(wgTile uint32) {
+			waveGrp := kb.IAdd(kb.Shl(wgTile, kb.C3), waveID) // wgTile*8 + waveID
+			myLocB := kb.IAdd(kb.Shl(waveGrp, kb.C3), blkInWave)
+			myValid := kb.ULt(myLocB, winBlocks)
+			myGlob := kb.IAdd(minBlk, myLocB)
+			myEffB := kb.Select(kb.TU32, useRing, kb.UMod(myGlob, ringSafe), myGlob)
+			mySafeB := kb.Select(kb.TU32, myValid, myEffB, kb.C0)
+
+			// 100% 16B-aligned coalesced K load: 2x Vec4U32 (32B/lane -> 128B/block) + block scale
+			kV4Base := kb.IAdd(kb.IMul(mySafeB, c9), cChunkV4)
+			kv0 := kb.LoadVec4U32(poolV4Buf, kV4Base)
+			kv1 := kb.LoadVec4U32(poolV4Buf, kb.IAdd(kV4Base, kb.C1))
+			k0 := kb.Extract(kb.TU32, kv0, 0)
+			k1 := kb.Extract(kb.TU32, kv0, 1)
+			k2 := kb.Extract(kb.TU32, kv0, 2)
+			k3 := kb.Extract(kb.TU32, kv0, 3)
+			k4 := kb.Extract(kb.TU32, kv1, 0)
+			k5 := kb.Extract(kb.TU32, kv1, 1)
+			k6 := kb.Extract(kb.TU32, kv1, 2)
+			k7 := kb.Extract(kb.TU32, kv1, 3)
+			myKSc := kb.Select(kb.TF32, myValid, kb.LoadF32(poolF32, kb.IAdd(kb.IMul(mySafeB, c36), c32)), kb.CF0)
+
+			scoreToken := func(ti uint32) uint32 {
+				thBase := kb.Shl(ti, kb.C2)
+				sum := kb.CF0
+				for h := uint32(0); h < 4; h++ {
+					th := kb.IAdd(thBase, kb.M.ConstantU32(kb.TU32, h))
+					qV4Base := kb.IAdd(kb.IMul(th, c9), cChunkV4)
+					qv0 := kb.LoadVec4U32(qV4Buf, qV4Base)
+					qv1 := kb.LoadVec4U32(qV4Buf, kb.IAdd(qV4Base, kb.C1))
+					qSc := kb.LoadF32(qF32Buf, kb.IAdd(kb.IMul(th, c36), cScOff))
+
+					d := kb.SDotPacked4x8(kb.Extract(kb.TU32, qv0, 0), k0)
+					d = sadd(d, kb.SDotPacked4x8(kb.Extract(kb.TU32, qv0, 1), k1))
+					d = sadd(d, kb.SDotPacked4x8(kb.Extract(kb.TU32, qv0, 2), k2))
+					d = sadd(d, kb.SDotPacked4x8(kb.Extract(kb.TU32, qv0, 3), k3))
+					d = sadd(d, kb.SDotPacked4x8(kb.Extract(kb.TU32, qv1, 0), k4))
+					d = sadd(d, kb.SDotPacked4x8(kb.Extract(kb.TU32, qv1, 1), k5))
+					d = sadd(d, kb.SDotPacked4x8(kb.Extract(kb.TU32, qv1, 2), k6))
+					d = sadd(d, kb.SDotPacked4x8(kb.Extract(kb.TU32, qv1, 3), k7))
+
+					df := kb.FMul(kb.S32ToF32(d), qSc)
+					df = kb.FAdd(df, kb.SubgroupShuffleXorF32(df, kb.C1))
+					df = kb.FAdd(df, kb.SubgroupShuffleXorF32(df, kb.C2))
+					sum = kb.FAdd(sum, kb.FMax(df, kb.CF0))
+				}
+				return sum
+			}
+
+			emitOut := func(ti, rawSum uint32) {
+				s := kb.ExtF32(GLSLFClamp, kb.FMul(rawSum, myKSc), kb.CF0, cfClampHi)
+				gm1 := kb.FMax(s, kb.SubgroupShuffleXorF32(s, kb.C4))
+				gm2 := kb.FMax(gm1, kb.SubgroupShuffleXorF32(gm1, kb.C8))
+				gm := kb.FMax(gm2, kb.SubgroupShuffleXorF32(gm2, kb.C16))
+				sOdd := kb.SubgroupShuffleXorF32(s, kb.C4)
+				p0 := kb.PackHalf2x16(s, sOdd)
+				p1 := kb.SubgroupShuffleXorU32(p0, kb.C8)
+				p2 := kb.SubgroupShuffleXorU32(p0, kb.C16)
+				p3 := kb.SubgroupShuffleXorU32(p0, c24)
+				kb.If(kb.LogAnd(isLane0, kb.ULt(waveGrp, nGroups)), func() {
+					outIdx := kb.IAdd(kb.IMul(ti, nGroups), waveGrp)
+					kb.StoreF32(gmBuf, outIdx, gm)
+					pv4 := kb.M.NewID()
+					kb.M.Op(OpCompositeConstruct, kb.TVec4U32, pv4, p0, p1, p2, p3)
+					kb.StoreVec4U32(scV4Buf, outIdx, pv4)
+				})
+			}
+
+			kb.IfElse(kb.IEq(T, kb.C1), func() {
+				emitOut(kb.C0, scoreToken(kb.C0))
+			}, func() {
+				kb.ForU32DontUnroll(kb.C0, T, kb.C4, func(t0 uint32) {
+					for u := uint32(0); u < 4; u++ {
+						tu := kb.IAdd(t0, kb.M.ConstantU32(kb.TU32, u))
+						ti := kb.Select(kb.TU32, kb.ULt(tu, T), tu, tLast)
+						s := scoreToken(ti)
+						kb.If(kb.ULt(tu, T), func() {
+							emitOut(tu, s)
+						})
+					}
+				})
+			})
+			_ = c6
+		})
+	})
+	return kb.EndMain()
+}
+
 // QSADecodeTopKPushConst is the shared 96-byte push constant for the 3-stage Multi-WG Decode Top-K kernels:
 //   Stage 1: QSADecodeTopKHistShader   Grid=(64, T, 1) — parallel GroupMax FP16-bit histogram
 //   Stage 2: QSADecodeTopKFilterShader Grid=(64, T, 1) — parallel lower-bound pruning & candidate compaction

@@ -902,14 +902,22 @@ func (e *Engine) GrowVRAMOneSegment() (restored int, compactedSegs int, reclaime
 // back into Tier-1 VRAM before Decode, while keeping lightweight resident <=2K ws + <=128 ring warm on
 // multi-turn incremental prefills (eliminating per-turn Vulkan buffer destroy/reallocate thrash!).
 func (e *Engine) reclaimAutoSpilledPrefillVRAM(stPos int) {
+	e.reclaimAutoSpilledPrefillVRAMForSession(e.activeSession, stPos)
+}
+
+func (e *Engine) reclaimAutoSpilledPrefillVRAMForSession(st *SessionState, stPos int) {
 	if e.ownRegionShed {
 		return
 	}
 	e.elasticMu.Lock()
 	defer e.elasticMu.Unlock()
+	if st == nil {
+		st = e.activeSession
+	}
 	hasKVStage := e.kvPfStageK != nil
 	hasAutoSpill := e.pfAutoSpilledSegs > 0 && len(e.spillSegs) > 0 && len(e.vramSegs) < e.vramMaxSegs
-	if !hasKVStage && !hasAutoSpill {
+	hasGTTIdx := e.hasGTTIdxPoolS8(st)
+	if !hasKVStage && !hasAutoSpill && !hasGTTIdx {
 		if len(e.spillSegs) == 0 {
 			e.pfAutoSpilledSegs = 0
 		}
@@ -923,7 +931,7 @@ func (e *Engine) reclaimAutoSpilledPrefillVRAM(stPos int) {
 		_ = e.waitKVPrefetch()
 		freedBytes += e.freeKVPrefillStage()
 	}
-	if !hasAutoSpill {
+	if !hasAutoSpill && !hasGTTIdx {
 		if len(e.spillSegs) == 0 {
 			e.pfAutoSpilledSegs = 0
 		}
@@ -959,12 +967,19 @@ func (e *Engine) reclaimAutoSpilledPrefillVRAM(stPos int) {
 		keepReserve = e.keepVRAMMiB << 20
 	}
 	// Account for delayed AMDGPU sysfs / TTM BO reclamation right after freeing large prefill buffers so
-	// spilled hot experts are restored immediately before Decode instead of lingering into Decode!
+	// spilled hot experts and GTT-fallback QSA indexer pools are restored immediately before Decode!
 	_, freeAfter := e.QueryVRAMFreeBytes()
 	availEst := freeAfter
 	if freedBytes > 0 && freeBefore+freedBytes > availEst {
 		availEst = freeBefore + freedBytes
 	}
+
+	// Priority: promote any GTT-fallback QSA S8 indexer pools to GDDR6 VRAM before restoring cold expert
+	// segments (~450 MiB total saves ~5-8 ms/step on 960K Decode vs <0.2 ms/step for 1 tail expert segment).
+	if st != nil {
+		st.idxPoolPromoteTriedGen = 0
+	}
+	_, shrunkForIdx, _ := e.promoteSessionIdxPoolS8ToVRAMLocked(st, &availEst, keepReserve, &didPrep)
 
 	grewSegs := 0
 	for e.pfAutoSpilledSegs > 0 && len(e.spillSegs) > 0 && len(e.vramSegs) < e.vramMaxSegs {
@@ -991,9 +1006,11 @@ func (e *Engine) reclaimAutoSpilledPrefillVRAM(stPos int) {
 			}
 		}
 	}
-	if grewSegs > 0 {
+	if grewSegs > 0 || shrunkForIdx > 0 {
 		// Run auto-compaction and GPU expert BDA table sync ONCE after the whole batch instead of per segment!
-		_, _, _ = e.compactSpillLocked()
+		if grewSegs > 0 {
+			_, _, _ = e.compactSpillLocked()
+		}
 		vramCnt, _, _, _, _ := e.refreshTierMetricsLocked()
 		e.syncAllExpertTable()
 		if len(e.vramSegs) >= e.vramMaxSegs || vramCnt >= e.Cfg.BlockCount*e.Cfg.ExpertCount {
