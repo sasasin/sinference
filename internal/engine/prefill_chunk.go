@@ -1295,6 +1295,7 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 	if len(tokens) == 0 {
 		return nil, fmt.Errorf("PrefillChunk: empty tokens")
 	}
+	st.kvPromoteStep = 0
 	// Priority 3: Head-align st.Pos to CompressRatio (4-token) boundary on long-context incremental
 	// prefills so gpuIdxAligned stays true (enabling GPU INT8 Coarse-to-Fine Indexer, Queue-2 KVPageScatter
 	// async overlap, and Hot-Page Selective Staging instead of falling back to CPU Indexer + FP32 brute-force).

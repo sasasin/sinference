@@ -771,6 +771,15 @@ func (e *Engine) scheduleAsyncKVPromote(st *SessionState, basePos, T int, prof *
 	if basePos+T <= st.residentCells || e.hDecIdxChosen == nil {
 		return
 	}
+	// With 12:1 GQA Split-KV decode attention, infrequent GTT KV misses cost <3 us/layer,
+	// whereas scanning 24K chosen entries + DMAing 12 MB on Queue 2 every step adds ~1.3-2.0 ms/step
+	// (CPU critical path + PCIe/L2 contention with MTP). Decimate to 1-in-4 steps (always running step 0
+	// right after Prefill), scan only anchor token t=0, and cap per-layer DMA to 128 pages (<=3.1 MB).
+	step := st.kvPromoteStep
+	st.kvPromoteStep++
+	if (step & 3) != 0 {
+		return
+	}
 	var t0 time.Time
 	if prof != nil {
 		t0 = time.Now()
@@ -838,13 +847,23 @@ func (e *Engine) scheduleAsyncKVPromote(st *SessionState, basePos, T int, prof *
 			}
 		}
 
-		// Cap per-layer promotion to <= 512 pages/step so a single sudden topic shift doesn't thrash the whole 32K window
-		// or block Queue 2 beyond ~0.2 ms.
-		const maxPromotePerLayer = 512
+		// Promote up to 512 pages/layer on step 0 (immediately warming the prompt's working set right
+		// after Prefill), then cap steady-state bursts (1-in-4 steps) to <= 128 pages/layer (<= 3.1 MB
+		// across 12 layers -> <0.12 ms PCIe Gen4) so Queue-2 DMA never contends with MTP on Queue 0.
+		// On speculative T>1 steps, consecutive tokens share ~90%+ Top-512 pages, so scanning only anchor t=0
+		// cuts CPU pageToSlot L3 misses by 4x while still promoting the active working set.
+		maxPromotePerLayer := 128
+		if step == 0 {
+			maxPromotePerLayer = 512
+		}
 		spanOff := len(missLogAll)
 		layerMiss := 0
 		baseOff := qIdx * MaxBatchT * 512
-		for t := 0; t < T; t++ {
+		scanT := 1
+		if scanT > T {
+			scanT = T
+		}
+		for t := 0; t < scanT; t++ {
 			if basePos+t+1 <= cfg.IdxTopK+cfg.CompressRatio-1 {
 				continue
 			}

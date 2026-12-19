@@ -280,6 +280,7 @@ type SessionState struct {
 	idxPoolS8VRAM          []bool
 	idxPoolS8Gen           uint64
 	idxPoolPromoteTriedGen uint64
+	kvPromoteStep          uint64
 
 	residentCells int
 	residentPages int
@@ -2610,6 +2611,7 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 		st.suffix.Reset()
 	}
 	st.Pos = 0
+	st.kvPromoteStep = 0
 	st.Tokens = st.Tokens[:0]
 	st.ESPOn = espOn
 	st.ImageDigest = ""
