@@ -223,7 +223,7 @@ func DequantQ8_0SoAToInt8Shader(per256 bool) []uint32 {
 // Grid = (Rows, 1, 1) for kBlock=0; (Cols/kBlock, Rows, 1) for kBlock=256 or 512.
 // For kBlock=256: zero-LDS, zero-barrier Wave32 (localX=32) with unit-stride 128B coalesced LoadU32/StoreU32!
 func DequantQ8_0SoAToInt8BlockShader(kBlock uint32) []uint32 {
-	if kBlock == 256 {
+	if kBlock == 256 || kBlock == 512 {
 		const localX = 32
 		kb := NewKernelBuilder(localX, []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}, []uint32{0, 8, 16, 24, 28}, true)
 		kb.BeginMain(localX)
@@ -245,6 +245,17 @@ func DequantQ8_0SoAToInt8BlockShader(kBlock uint32) []uint32 {
 		rowBytes := kb.IMulU64(kb.U32ToU64(nb32), kb.U32ToU64(c34))
 		scaleBytes := kb.U32ToU64(kb.Shl(nb32, kb.C1))
 
+		nWords := 2
+		blkU32Shift := kb.C6
+		blkB32Shift := kb.C3
+		blkColsShift := kb.C8
+		if kBlock == 512 {
+			nWords = 4
+			blkU32Shift = kb.C7
+			blkB32Shift = kb.C4
+			blkColsShift = kb.M.ConstantU32(kb.TU32, 9)
+		}
+
 		kb.If(kb.ULt(row, rows), func() {
 			wAddr := kb.LoadPC(0, kb.TU64)
 			rowBase := kb.IAddU64(wAddr, kb.IMulU64(kb.U32ToU64(row), rowBytes))
@@ -253,53 +264,41 @@ func DequantQ8_0SoAToInt8BlockShader(kBlock uint32) []uint32 {
 			dstU32Buf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
 			scBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 
-			// 1 Wave32 = 1 exact 256-elem block:
-			//   w0 at blk*64 + lane      (cols 0..127, 128B unit-stride coalesced load)
-			//   w1 at blk*64 + 32 + lane (cols 128..255, 128B unit-stride coalesced load)
-			u32Base := kb.IAdd(kb.Shl(blk, kb.C6), lane)
-			w0 := kb.LoadU32(qsU32Buf, u32Base)
-			w1 := kb.LoadU32(qsU32Buf, kb.IAdd(u32Base, kb.C32))
-			b32_0 := kb.IAdd(kb.Shl(blk, kb.C3), kb.Shr(lane, kb.C3))
-			b32_1 := kb.IAdd(b32_0, kb.C4)
-			d0 := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, b32_0))
-			d1 := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, b32_1))
-
-			f0 := kb.FMul(d0, kb.S32ToF32(kb.BitFieldSExtract(w0, kb.C0, kb.C8)))
-			f1 := kb.FMul(d0, kb.S32ToF32(kb.BitFieldSExtract(w0, kb.C8, kb.C8)))
-			f2 := kb.FMul(d0, kb.S32ToF32(kb.BitFieldSExtract(w0, kb.C16, kb.C8)))
-			f3 := kb.FMul(d0, kb.S32ToF32(kb.BitFieldSExtract(w0, c24, kb.C8)))
-			f4 := kb.FMul(d1, kb.S32ToF32(kb.BitFieldSExtract(w1, kb.C0, kb.C8)))
-			f5 := kb.FMul(d1, kb.S32ToF32(kb.BitFieldSExtract(w1, kb.C8, kb.C8)))
-			f6 := kb.FMul(d1, kb.S32ToF32(kb.BitFieldSExtract(w1, kb.C16, kb.C8)))
-			f7 := kb.FMul(d1, kb.S32ToF32(kb.BitFieldSExtract(w1, c24, kb.C8)))
-
-			m0 := kb.FMax(kb.FMax(kb.FAbs(f0), kb.FAbs(f1)), kb.FMax(kb.FAbs(f2), kb.FAbs(f3)))
-			m1 := kb.FMax(kb.FMax(kb.FAbs(f4), kb.FAbs(f5)), kb.FMax(kb.FAbs(f6), kb.FAbs(f7)))
-			maxAbs := kb.SubgroupFMax(kb.FMax(m0, m1))
+			// 1 Wave32 = 1 exact kBlock (256 or 512 elems): 2 or 4 unit-stride 128B coalesced u32 loads/stores!
+			u32Base := kb.IAdd(kb.Shl(blk, blkU32Shift), lane)
+			b32Base := kb.IAdd(kb.Shl(blk, blkB32Shift), kb.Shr(lane, kb.C3))
+			fVals := make([]uint32, nWords*4)
+			m := kb.CF0
+			for wi := 0; wi < nWords; wi++ {
+				w := kb.LoadU32(qsU32Buf, kb.IAdd(u32Base, kb.M.ConstantU32(kb.TU32, uint32(wi*32))))
+				d := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, kb.IAdd(b32Base, kb.M.ConstantU32(kb.TU32, uint32(wi*4)))))
+				f0 := kb.FMul(d, kb.S32ToF32(kb.BitFieldSExtract(w, kb.C0, kb.C8)))
+				f1 := kb.FMul(d, kb.S32ToF32(kb.BitFieldSExtract(w, kb.C8, kb.C8)))
+				f2 := kb.FMul(d, kb.S32ToF32(kb.BitFieldSExtract(w, kb.C16, kb.C8)))
+				f3 := kb.FMul(d, kb.S32ToF32(kb.BitFieldSExtract(w, c24, kb.C8)))
+				fVals[wi*4+0], fVals[wi*4+1], fVals[wi*4+2], fVals[wi*4+3] = f0, f1, f2, f3
+				m = kb.FMax(m, kb.FMax(kb.FMax(kb.FAbs(f0), kb.FAbs(f1)), kb.FMax(kb.FAbs(f2), kb.FAbs(f3))))
+			}
+			maxAbs := kb.SubgroupFMax(m)
 
 			sc := kb.FMul(maxAbs, cfInv127)
 			invSc := kb.Select(kb.TF32, kb.FGt(maxAbs, cfTiny), kb.FDiv(cf127, maxAbs), kb.CF0)
 			kb.If(kb.IEq(lane, kb.C0), func() {
-				nb256 := kb.Shr(cols, kb.C8)
-				kb.StoreF32(scBuf, kb.IAdd(kb.IMul(row, nb256), blk), sc)
+				nbBlk := kb.Shr(cols, blkColsShift)
+				kb.StoreF32(scBuf, kb.IAdd(kb.IMul(row, nbBlk), blk), sc)
 			})
 
-			pk0 := pack4S32ToS8U32(kb,
-				f32ToClampedS8(kb, kb.FMul(f0, invSc), cfNeg127, cf127),
-				f32ToClampedS8(kb, kb.FMul(f1, invSc), cfNeg127, cf127),
-				f32ToClampedS8(kb, kb.FMul(f2, invSc), cfNeg127, cf127),
-				f32ToClampedS8(kb, kb.FMul(f3, invSc), cfNeg127, cf127),
-			)
-			pk1 := pack4S32ToS8U32(kb,
-				f32ToClampedS8(kb, kb.FMul(f4, invSc), cfNeg127, cf127),
-				f32ToClampedS8(kb, kb.FMul(f5, invSc), cfNeg127, cf127),
-				f32ToClampedS8(kb, kb.FMul(f6, invSc), cfNeg127, cf127),
-				f32ToClampedS8(kb, kb.FMul(f7, invSc), cfNeg127, cf127),
-			)
 			dstRowU32 := kb.IMul(row, kb.Shr(cols, kb.C2))
 			dstOff := kb.IAdd(dstRowU32, u32Base)
-			kb.StoreU32(dstU32Buf, dstOff, pk0)
-			kb.StoreU32(dstU32Buf, kb.IAdd(dstOff, kb.C32), pk1)
+			for wi := 0; wi < nWords; wi++ {
+				pk := pack4S32ToS8U32(kb,
+					f32ToClampedS8(kb, kb.FMul(fVals[wi*4+0], invSc), cfNeg127, cf127),
+					f32ToClampedS8(kb, kb.FMul(fVals[wi*4+1], invSc), cfNeg127, cf127),
+					f32ToClampedS8(kb, kb.FMul(fVals[wi*4+2], invSc), cfNeg127, cf127),
+					f32ToClampedS8(kb, kb.FMul(fVals[wi*4+3], invSc), cfNeg127, cf127),
+				)
+				kb.StoreU32(dstU32Buf, kb.IAdd(dstOff, kb.M.ConstantU32(kb.TU32, uint32(wi*32))), pk)
+			}
 		})
 		return kb.EndMain()
 	}
@@ -401,12 +400,20 @@ func DequantQ8_0SoAToInt8BlockShader(kBlock uint32) []uint32 {
 			kb.M.Op(OpSConvert, kb.TS8, qs8, qs32)
 			kb.StoreS8(dstBuf, kb.IAdd(dstRowOff, col), qs8)
 		} else {
-			// Pass 1: find row maxAbs directly from fp16 scales * 127 (or exact max(|d*q|))
-			maxPart := kb.ForU32Accum(lid, cols, c256, kb.CF0, func(col, curMax uint32) uint32 {
-				b32 := kb.Shr(col, kb.C5)
-				d := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, b32))
-				vf := kb.FAbs(kb.FMul(d, kb.LoadS8AsF32(qsS8Buf, col)))
-				return kb.FMax(curMax, vf)
+			// Per-row 32-bit coalesced LoadU32/StoreU32 (4x fewer memory ops vs scalar byte path!)
+			qsU32Buf := kb.U64ToBuf(kb.PtrBufU32, kb.IAddU64(rowBase, scaleBytes))
+			dstU32Buf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+			colsU32 := kb.Shr(cols, kb.C2)
+			dstRowU32 := kb.IMul(row, colsU32)
+			c24 := kb.M.ConstantU32(kb.TU32, 24)
+			maxPart := kb.ForU32Accum(lid, colsU32, c256, kb.CF0, func(colU32, curMax uint32) uint32 {
+				w := kb.LoadU32(qsU32Buf, colU32)
+				d := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, kb.Shr(colU32, kb.C3)))
+				f0 := kb.FAbs(kb.FMul(d, kb.S32ToF32(kb.BitFieldSExtract(w, kb.C0, kb.C8))))
+				f1 := kb.FAbs(kb.FMul(d, kb.S32ToF32(kb.BitFieldSExtract(w, kb.C8, kb.C8))))
+				f2 := kb.FAbs(kb.FMul(d, kb.S32ToF32(kb.BitFieldSExtract(w, kb.C16, kb.C8))))
+				f3 := kb.FAbs(kb.FMul(d, kb.S32ToF32(kb.BitFieldSExtract(w, c24, kb.C8))))
+				return kb.FMax(curMax, kb.FMax(kb.FMax(f0, f1), kb.FMax(f2, f3)))
 			})
 			subM := kb.SubgroupFMax(maxPart)
 			kb.If(kb.IEq(lane, kb.C0), func() { kb.StoreSharedF32(smem, ptrSmem, subID, subM) })
@@ -420,16 +427,16 @@ func DequantQ8_0SoAToInt8BlockShader(kBlock uint32) []uint32 {
 			kb.If(kb.IEq(lid, kb.C0), func() {
 				kb.StoreF32(scBuf, row, sc)
 			})
-			kb.ForU32(lid, cols, c256, func(col uint32) {
-				b32 := kb.Shr(col, kb.C5)
-				d := kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, b32))
-				vf := kb.FMul(d, kb.LoadS8AsF32(qsS8Buf, col))
-				qf := kb.ExtF32(GLSLFClamp, kb.ExtF32(GLSLRoundEven, kb.FMul(vf, invSc)), cfNeg127, cf127)
-				qs32 := kb.M.NewID()
-				kb.M.Op(OpConvertFToS, kb.TS32, qs32, qf)
-				qs8 := kb.M.NewID()
-				kb.M.Op(OpSConvert, kb.TS8, qs8, qs32)
-				kb.StoreS8(dstBuf, kb.IAdd(dstRowOff, col), qs8)
+			kb.ForU32(lid, colsU32, c256, func(colU32 uint32) {
+				w := kb.LoadU32(qsU32Buf, colU32)
+				dInv := kb.FMul(kb.UnpackFP16Low(kb.LoadU16AsU32(scalesBuf, kb.Shr(colU32, kb.C3))), invSc)
+				pk := pack4S32ToS8U32(kb,
+					f32ToClampedS8(kb, kb.FMul(dInv, kb.S32ToF32(kb.BitFieldSExtract(w, kb.C0, kb.C8))), cfNeg127, cf127),
+					f32ToClampedS8(kb, kb.FMul(dInv, kb.S32ToF32(kb.BitFieldSExtract(w, kb.C8, kb.C8))), cfNeg127, cf127),
+					f32ToClampedS8(kb, kb.FMul(dInv, kb.S32ToF32(kb.BitFieldSExtract(w, kb.C16, kb.C8))), cfNeg127, cf127),
+					f32ToClampedS8(kb, kb.FMul(dInv, kb.S32ToF32(kb.BitFieldSExtract(w, c24, kb.C8))), cfNeg127, cf127),
+				)
+				kb.StoreU32(dstU32Buf, kb.IAdd(dstRowU32, colU32), pk)
 			})
 		}
 	})

@@ -441,7 +441,7 @@ func gdnChunkPrep(qkvIsF16 bool) []uint32 {
 	}
 	kb.WorkgroupBarrier()
 
-	// 6. ALL 8 WAVES compute W = T @ (beta*exp(G)*K) (4 N-blocks/wave, ZERO smemC, direct OpCompositeExtract!)
+	// 6. ALL 8 WAVES compute W = T @ (beta*exp(G)*K) (4 N-blocks/wave, ZERO smemC, direct OpCompositeExtract + StoreU32NT!)
 	chunkU32Base := kb.Shl(kb.IAdd(kb.IMul(c, c48), h), kb.M.ConstantU32(kb.TU32, 12)) // * 4096 u32s (64*64)
 	nbStart := kb.Shl(waveC, kb.C2)                                                    // 0 or 4
 	colPair16 := kb.Shr(rnLane, kb.C1)                                                 // 0..7 u32s
@@ -474,7 +474,7 @@ func gdnChunkPrep(qkvIsF16 bool) []uint32 {
 				pk := kb.PackHalf2x16(v0, v1)
 				kb.If(isEvenCol, func() {
 					rr := kb.IAdd(brOff, kb.IAdd(rmBase, kb.M.ConstantU32(kb.TU32, e)))
-					kb.StoreU32(dstU32Buf, kb.IAdd(chunkU32Base, kb.IAdd(kb.Shl(rr, kb.C6), dstCol)), pk)
+					kb.StoreU32NT(dstU32Buf, kb.IAdd(chunkU32Base, kb.IAdd(kb.Shl(rr, kb.C6), dstCol)), pk)
 				})
 			}
 		}
@@ -490,7 +490,7 @@ func gdnChunkPrep(qkvIsF16 bool) []uint32 {
 			ti := kb.IAdd(t0, ri)
 			ok := kb.ULt(ti, T)
 			tiSafe := kb.Select(kb.TU32, ok, ti, kb.C0)
-			vv := kb.LoadVec4U32(qkvV4U32, kb.IAdd(kb.IMul(tiSafe, c1280), kb.IAdd(vHeadF16Off, colV8)))
+			vv := kb.LoadVec4U32NT(qkvV4U32, kb.IAdd(kb.IMul(tiSafe, c1280), kb.IAdd(vHeadF16Off, colV8)))
 			bi := kb.Select(kb.TF32, ok, kb.LoadSharedF32(smemBet, ptrSBet, ri), kb.CF0)
 			smBase := kb.IAdd(kb.IMul(ri, c66), colU32_8)
 			for wi := uint32(0); wi < 4; wi++ {
@@ -508,7 +508,7 @@ func gdnChunkPrep(qkvIsF16 bool) []uint32 {
 			ti := kb.IAdd(t0, ri)
 			ok := kb.ULt(ti, T)
 			tiSafe := kb.Select(kb.TU32, ok, ti, kb.C0)
-			vv := kb.LoadVec4F32(qkvV4, kb.IAdd(kb.IMul(tiSafe, c2560), kb.IAdd(vHeadV4Off, lane)))
+			vv := kb.LoadVec4F32NT(qkvV4, kb.IAdd(kb.IMul(tiSafe, c2560), kb.IAdd(vHeadV4Off, lane)))
 			bi := kb.Select(kb.TF32, ok, kb.LoadSharedF32(smemBet, ptrSBet, ri), kb.CF0)
 			smBase := kb.IAdd(kb.IMul(ri, c66), colU32)
 			p0 := kb.PackHalf2x16(clampF16(kb.FMul(kb.Extract(kb.TF32, vv, 0), bi)), clampF16(kb.FMul(kb.Extract(kb.TF32, vv, 1), bi)))

@@ -237,9 +237,10 @@ func groupedFusedMoEGateUpS8V2(gType gguf.TensorType, quantBlk int, mTile int) [
 	tMatCS32 := kb.M.TypeCoopMatrix(kb.TS32, kb.CScopeSub, c16, c16, cUseC)
 	cNullS32 := kb.M.ConstantNull(tMatCS32)
 
-	// LDS: M128 = 28.5 KB (2 WGs/CU x 8 waves = 16 waves/CU); M256 = 38.4 KB (1 WG/CU x 16 waves = 16 waves/CU)!
-	smemA, ptrSA := kb.DeclareWorkgroupU32(uint32(mTile) * 18)
-	smemB, ptrSB := kb.DeclareWorkgroupU32(128 * 18)
+	// LDS: M128 <= 30.2 KB (2 WGs/CU x 8 waves = 16 waves/CU); M256 <= 41.5 KB (1 WG/CU x 16 waves = 16 waves/CU)!
+	// Stride 20 u32s = 80 B (16B aligned -> unlocks ds_write_b128 + ds_read_b128, bank-conflict free!)
+	smemA, ptrSA := kb.DeclareWorkgroupU32(uint32(mTile) * 20)
+	smemB, ptrSB := kb.DeclareWorkgroupU32(128 * 20)
 	smemTok, ptrSTok := kb.DeclareWorkgroupU32(uint32(mTile))
 	smemXSc, ptrSXSc := kb.DeclareWorkgroupF32(uint32(mTile))
 	smemD, ptrSD := kb.DeclareWorkgroupF32(128)
@@ -378,7 +379,7 @@ func groupedFusedMoEGateUpS8V2(gType gguf.TensorType, quantBlk int, mTile int) [
 		xV4Buf := kb.U64ToBuf(kb.PtrBufVec4U32, xS8Addr)
 		kDiv16 := kb.Shr(K, kb.C4)
 		nBlk256 := kb.Shr(K, kb.C8)
-		c18 := kb.M.ConstantU32(kb.TU32, 18) // stride = 18 u32s (72 B, 8B aligned, bank-conflict free!)
+		c18 := kb.M.ConstantU32(kb.TU32, 20) // stride = 20 u32s (80 B = 16B aligned -> ds_write_b128 + ds_read_b128!)
 		c15 := kb.M.ConstantU32(kb.TU32, 15)
 		c63 := kb.M.ConstantU32(kb.TU32, 63)
 
@@ -723,14 +724,14 @@ func groupedFusedMoEGateUpS8V2(gType gguf.TensorType, quantBlk int, mTile int) [
 					pB0 := kb.M.NewID()
 					kb.M.Op(OpAccessChain, ptrSB, pB0, smemB, kb.IAdd(subBOff, kOff))
 					pB1 := kb.M.NewID()
-					kb.M.Op(OpAccessChain, ptrSB, pB1, smemB, kb.IAdd(subBOff, kb.M.ConstantU32(kb.TU32, 16*18+ks*4)))
+					kb.M.Op(OpAccessChain, ptrSB, pB1, smemB, kb.IAdd(subBOff, kb.M.ConstantU32(kb.TU32, 16*20+ks*4)))
 					b0 := kb.M.NewID()
 					kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b0, pB0, cColMajor, c18)
 					b1 := kb.M.NewID()
 					kb.M.Op(OpCooperativeMatrixLoadKHR, tMatB, b1, pB1, cColMajor, c18)
 					for hm := uint32(0); hm < 4; hm++ {
 						pA := kb.M.NewID()
-						kb.M.Op(OpAccessChain, ptrSA, pA, smemA, kb.IAdd(subMOff, kb.M.ConstantU32(kb.TU32, hm*16*18+ks*4)))
+						kb.M.Op(OpAccessChain, ptrSA, pA, smemA, kb.IAdd(subMOff, kb.M.ConstantU32(kb.TU32, hm*16*20+ks*4)))
 						a := kb.M.NewID()
 						kb.M.Op(OpCooperativeMatrixLoadKHR, tMatA, a, pA, cRowMajor, c18)
 						n0 := kb.M.NewID()
@@ -1048,7 +1049,7 @@ func groupedFusedMoEDownS8V2(dType gguf.TensorType, mTile int, iq4Scale64 bool) 
 	var ksCount uint32 = 2
 	if isK64 {
 		kStep = 64
-		smStride = 18 // 18 u32s = 72 B (8B aligned, bank-conflict free, <= 21.8 KB -> 3 WGs/CU possible!)
+		smStride = 18 // 18 u32s = 72 B (8B aligned, bank-conflict free, M128 <= 21.5 KB & M256 <= 31.7 KB -> keeps 2 WGs/CU!)
 		ksCount = 4
 	}
 
@@ -1731,8 +1732,8 @@ func MoEWaveReduceF16Shader() []uint32 {
 
 		dstIdx0 := kb.IAdd(kb.IMul(tok, colsV4), kb.Shl(d8, kb.C1))
 		dstIdx1 := kb.IAdd(dstIdx0, kb.C1)
-		v0 := kb.LoadVec4F32(dstV4F32, dstIdx0)
-		v1 := kb.LoadVec4F32(dstV4F32, dstIdx1)
+		v0 := kb.LoadVec4F32NT(dstV4F32, dstIdx0)
+		v1 := kb.LoadVec4F32NT(dstV4F32, dstIdx1)
 		initAccs := []uint32{
 			kb.Extract(kb.TF32, v0, 0), kb.Extract(kb.TF32, v0, 1), kb.Extract(kb.TF32, v0, 2), kb.Extract(kb.TF32, v0, 3),
 			kb.Extract(kb.TF32, v1, 0), kb.Extract(kb.TF32, v1, 1), kb.Extract(kb.TF32, v1, 2), kb.Extract(kb.TF32, v1, 3),
@@ -1815,8 +1816,8 @@ func MoEWaveReduceF16Q16Shader() []uint32 {
 
 		dstIdx0 := kb.IAdd(kb.IMul(tok, colsV4), kb.Shl(d8, kb.C1))
 		dstIdx1 := kb.IAdd(dstIdx0, kb.C1)
-		v0 := kb.LoadVec4F32(dstV4F32, dstIdx0)
-		v1 := kb.LoadVec4F32(dstV4F32, dstIdx1)
+		v0 := kb.LoadVec4F32NT(dstV4F32, dstIdx0)
+		v1 := kb.LoadVec4F32NT(dstV4F32, dstIdx1)
 		initAccs := []uint32{
 			kb.Extract(kb.TF32, v0, 0), kb.Extract(kb.TF32, v0, 1), kb.Extract(kb.TF32, v0, 2), kb.Extract(kb.TF32, v0, 3),
 			kb.Extract(kb.TF32, v1, 0), kb.Extract(kb.TF32, v1, 1), kb.Extract(kb.TF32, v1, 2), kb.Extract(kb.TF32, v1, 3),
@@ -1857,7 +1858,7 @@ func MoEWaveReduceF16Q16Shader() []uint32 {
 			invSc := kb.Select(kb.TF32, kb.FGt(maxAbs, cfTiny), kb.FDiv(cfMax, maxAbs), kb.CF0)
 
 			kb.If(kb.IEq(kb.BitAnd(lane, kb.C3), kb.C0), func() {
-				kb.StoreF32(dmQ16Sc, kb.IAdd(kb.IMul(tok, nGroups), kb.Shr(d8, kb.C2)), sc)
+				kb.StoreF32NT(dmQ16Sc, kb.IAdd(kb.IMul(tok, nGroups), kb.Shr(d8, kb.C2)), sc)
 			})
 			toU16 := func(v uint32) uint32 {
 				qf := kb.ExtF32(GLSLFClamp, kb.ExtF32(GLSLRoundEven, kb.FMul(v, invSc)), cfMin, cfMax)

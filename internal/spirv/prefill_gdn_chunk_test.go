@@ -616,3 +616,139 @@ func TestPrefillGDNOutNormS8R9700(t *testing.T) {
 	t.Logf("Bench GDN OutNorm+Quant 16K (1L -> 36L): OutF16+Quant=%.2f ms (36L=%.1f ms) -> FusedS8=%.2f ms (36L=%.1f ms) | SAVED=%.1f ms (%.2fx)!",
 		refMS, refMS*36, s8MS, s8MS*36, (refMS-s8MS)*36, refMS/s8MS)
 }
+
+func TestPrefillGDNConvL2F16ExactR9700(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+	ctx.SetCapturePipelineStats(true)
+	pool, err := ctx.CreateCommandPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyCommandPool(pool)
+	cb, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pcSz := uint32(unsafe.Sizeof(PrefillGDNConvPushConst{}))
+	pRef, err := ctx.CreateComputePipeline(PrefillGDNConvL2Shader(), pcSz, 32)
+	if err != nil {
+		t.Fatalf("compile PrefillGDNConvL2: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pRef)
+
+	spvF16 := PrefillGDNConvL2F16Shader()
+	validateSPIRVIfToolAvailable(t, "PrefillGDNConvL2F16", spvF16)
+	pF16, err := ctx.CreateComputePipeline(spvF16, pcSz, 32)
+	if err != nil {
+		t.Fatalf("compile PrefillGDNConvL2F16: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pF16)
+
+	if stats, _, err := ctx.GetPipelineStats(pF16); err == nil {
+		var vgpr, spill, code, lds, waves int64
+		for _, s := range stats {
+			switch s.Name {
+			case "VGPRs":
+				vgpr = int64(s.ValueFloat())
+			case "Spilled VGPRs":
+				spill = int64(s.ValueFloat())
+			case "Code size":
+				code = int64(s.ValueFloat())
+			case "LDS size":
+				lds = int64(s.ValueFloat())
+			case "Subgroups per SIMD":
+				waves = int64(s.ValueFloat())
+			}
+		}
+		t.Logf("RADV Stats PrefillGDNConvL2F16: VGPR=%3d Spill=%d CodeB=%5d LDS=%5d W/SM=%2d", vgpr, spill, code, lds, waves)
+		if spill > 0 {
+			t.Fatalf("PrefillGDNConvL2F16 has %d VGPR spills", spill)
+		}
+	}
+
+	mkHost := func(bytes uint64) *vk.Buffer {
+		b, err := ctx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ctx.MapBuffer(b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	f32ToF16 := func(f float32) uint16 {
+		bits := math.Float32bits(f)
+		sign := uint16((bits >> 16) & 0x8000)
+		exp := int((bits>>23)&0xFF) - 127
+		frac := bits & 0x7FFFFF
+		if exp > 15 {
+			return sign | 0x7C00
+		}
+		if exp < -14 {
+			return sign
+		}
+		return sign | uint16((exp+15)<<10) | uint16(frac>>13)
+	}
+
+	rng := rand.New(rand.NewSource(20261226))
+	for _, T := range []uint32{1, 17, 64, 277} {
+		inB := mkHost(uint64(T) * 10240 * 2)
+		outRefB := mkHost(uint64(T) * 10240 * 2)
+		outF16B := mkHost(uint64(T) * 10240 * 2)
+		histB := mkHost(3 * 10240 * 4)
+		wB := mkHost(10240 * 4 * 4)
+
+		inS := unsafe.Slice((*uint16)(inB.Mapped), T*10240)
+		for i := range inS {
+			inS[i] = f32ToF16(float32(rng.NormFloat64() * 0.75))
+		}
+		histS := unsafe.Slice((*float32)(histB.Mapped), 3*10240)
+		for i := range histS {
+			histS[i] = float32(rng.NormFloat64() * 0.5)
+		}
+		wS := unsafe.Slice((*float32)(wB.Mapped), 10240*4)
+		for i := range wS {
+			wS[i] = float32(rng.NormFloat64() * 0.4)
+		}
+
+		pcRef := PrefillGDNConvPushConst{
+			QKVInAddr: inB.BDA, QKVOutAddr: outRefB.BDA, HistAddr: histB.BDA, WeightAddr: wB.BDA, T: T, Pad: 3,
+		}
+		pcF16 := PrefillGDNConvPushConst{
+			QKVInAddr: inB.BDA, QKVOutAddr: outF16B.BDA, HistAddr: histB.BDA, WeightAddr: wB.BDA, T: T, Pad: 0,
+		}
+
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pRef, unsafe.Pointer(&pcRef), pcSz, 80, (T+15)/16, 1)
+		ctx.CmdBindDispatch(cb, pF16, unsafe.Pointer(&pcF16), pcSz, 80, (T+63)/64, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+
+		gotRef := unsafe.Slice((*uint16)(outRefB.Mapped), T*10240)
+		gotF16 := unsafe.Slice((*uint16)(outF16B.Mapped), T*10240)
+		diffs := 0
+		for i := range gotRef {
+			if gotRef[i] != gotF16[i] {
+				if diffs < 5 {
+					t.Errorf("T=%d idx=%d (tok=%d ch=%d): ref=0x%04x got=0x%04x", T, i, i/10240, i%10240, gotRef[i], gotF16[i])
+				}
+				diffs++
+			}
+		}
+		for _, b := range []*vk.Buffer{inB, outRefB, outF16B, histB, wB} {
+			ctx.DestroyBuffer(b)
+		}
+		if diffs > 0 {
+			t.Fatalf("PrefillGDNConvL2F16 T=%d: %d/%d bit diffs vs PrefillGDNConvL2(Pad=3)", T, diffs, T*10240)
+		}
+		t.Logf("PrefillGDNConvL2F16 T=%d: 0/%d bit diffs (0-ULP BIT-EXACT PASS)", T, T*10240)
+	}
+}

@@ -88,6 +88,7 @@ const (
 	GLSLExp2           uint32 = 29
 	GLSLLog            uint32 = 28
 	GLSLSqrt           uint32 = 31
+	GLSLUMin           uint32 = 38
 	GLSLFMax           uint32 = 40
 	GLSLFma            uint32 = 50
 	GLSLPackHalf2x16   uint32 = 58
@@ -646,6 +647,15 @@ func (kb *KernelBuilder) ExtF32(inst uint32, args ...uint32) uint32 {
 	kb.M.Op(OpExtInst, w...)
 	return r
 }
+
+func (kb *KernelBuilder) ExtU32(inst uint32, args ...uint32) uint32 {
+	r := kb.M.NewID()
+	w := append([]uint32{kb.TU32, r, kb.GLSL, inst}, args...)
+	kb.M.Op(OpExtInst, w...)
+	return r
+}
+
+func (kb *KernelBuilder) UMin(a, b uint32) uint32 { return kb.ExtU32(GLSLUMin, a, b) }
 
 func (kb *KernelBuilder) Exp(a uint32) uint32     { return kb.ExtF32(GLSLExp, a) }
 func (kb *KernelBuilder) Exp2(a uint32) uint32    { return kb.ExtF32(GLSLExp2, a) }
