@@ -464,6 +464,13 @@ func (e *Engine) sessSysBDASig(sess *SessionState) uint64 {
 			return 0
 		}
 		sig ^= ks.sysDirBuf.BDA ^ (uint64(l+1) << 40)
+		if e.kvQuant.IsSealKV() {
+			if l >= len(sess.sealLayers) || sess.sealLayers[l] == nil || sess.sealLayers[l].meanBuf == nil {
+				return 0
+			}
+			sl := sess.sealLayers[l]
+			sig ^= sl.sinkBuf.BDA ^ (sl.winBuf.BDA << 1) ^ (sl.meanBuf.BDA << 2)
+		}
 	}
 	return sig
 }
@@ -612,44 +619,75 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 			e.cmdMatVecBatch(cb, gl.idxKProj, e.scX.BDA, idxKDst, bt, 1.0, 0)
 			e.vkCtx.CmdBarrierCompute(cb)
 
-			pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
-				QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
-				QNormWAddr: gl.attnQNorm, KNormWAddr: gl.attnKNorm,
-				KCacheAddr: sess.qsaKCache[l].BDA, VCacheAddr: sess.qsaVCache[l].BDA,
-				KScaleAddr: sess.qsaKScale[l].BDA, VScaleAddr: sess.qsaVScale[l].BDA,
-				BasePos: 0xFFFFFFFF, ResidentCells: uint32(sess.residentCells),
-				BasePosPtr:      e.scLiveBasePos.BDA,
-				PageToSlotAddr:  ks.pageToSlotBuf.BDA,
-				RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
-				RoPEMScale:      e.ropeMScale,
-				KVFlags:         e.kvFlags,
-			}
-			e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1)
-			e.vkCtx.CmdBarrierCompute(cb)
+			if e.kvQuant.IsSealKV() {
+				sl := sess.sealLayers[l]
+				pcPrep := spirv.SealKVPrepPushConst{
+					QFullAddr:       e.scQFull.BDA,
+					KInAddr:         e.scKCur.BDA,
+					VInAddr:         e.scVCur.BDA,
+					QNormWAddr:      gl.attnQNorm,
+					KNormWAddr:      gl.attnKNorm,
+					SinkKVAddr:      sl.sinkBuf.BDA,
+					WinKVAddr:       sl.winBuf.BDA,
+					StageKVAddr:     0,
+					RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+					Pos3DAddr:       0,
+					BasePos:         0xFFFFFFFF,
+					T:               uint32(bt),
+					RoPEMScale:      e.ropeMScale,
+					Flags:           1, // pre-rotate Q once for 12:1 GQA SplitKV!
+					BasePosPtr:      e.scLiveBasePos.BDA,
+				}
+				e.vkCtx.CmdBindDispatch(cb, e.pipeSealPrep, unsafe.Pointer(&pcPrep), uint32(unsafe.Sizeof(pcPrep)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(bt), 1)
+				e.vkCtx.CmdBarrierCompute(cb)
 
-			sysK, sysV, sysKSc, sysVSc, attnKVFlags := ks.sysBDAs(e.kvFlags)
-			pcGath := e.kvDirectTransferPC(sess, l, ks.pageToSlotBuf.BDA, 0, 0, bt)
-			pcGath.BasePosPtr = e.scLiveBasePos.BDA
-			e.vkCtx.CmdBindDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), 5, 1, 1)
+				selBDA := e.scSelIdent.BDA
+				if longCtxGPU {
+					e.cmdGPUDecodeIdx(cb, sess, l, bt, idxKDst, e.scLiveBasePos.BDA, 0, 0)
+					selBDA = e.scSel.BDA
+				}
+				e.cmdSealKVAttentionDecode(cb, sess, l, e.scQFull.BDA, selBDA, e.scWidths.BDA, e.scQSAOut.BDA, QSASelStride, bt, e.scLiveSealEnd.BDA+uint64(qIdx)*4)
+				e.vkCtx.CmdBarrierCompute(cb)
+			} else {
+				pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+					QFullAddr: e.scQFull.BDA, KInAddr: e.scKCur.BDA, VInAddr: e.scVCur.BDA,
+					QNormWAddr: gl.attnQNorm, KNormWAddr: gl.attnKNorm,
+					KCacheAddr: sess.qsaKCache[l].BDA, VCacheAddr: sess.qsaVCache[l].BDA,
+					KScaleAddr: sess.qsaKScale[l].BDA, VScaleAddr: sess.qsaVScale[l].BDA,
+					BasePos: 0xFFFFFFFF, ResidentCells: uint32(sess.residentCells),
+					BasePosPtr:      e.scLiveBasePos.BDA,
+					PageToSlotAddr:  ks.pageToSlotBuf.BDA,
+					RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+					RoPEMScale:      e.ropeMScale,
+					KVFlags:         e.kvFlags,
+				}
+				e.vkCtx.CmdBindDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1)
+				e.vkCtx.CmdBarrierCompute(cb)
 
-			selBDA := e.scSelIdent.BDA
-			if longCtxGPU {
-				e.cmdGPUDecodeIdx(cb, sess, l, bt, idxKDst, e.scLiveBasePos.BDA, 0, 0)
-				selBDA = e.scSel.BDA
-			}
+				sysK, sysV, sysKSc, sysVSc, attnKVFlags := ks.sysBDAs(e.kvFlags)
+				pcGath := e.kvDirectTransferPC(sess, l, ks.pageToSlotBuf.BDA, 0, 0, bt)
+				pcGath.BasePosPtr = e.scLiveBasePos.BDA
+				e.vkCtx.CmdBindDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), 5, 1, 1)
 
-			pcAttn := spirv.QSAAttentionBatchPushConst{
-				QFullAddr: e.scQFull.BDA,
-				KCacheAddr: sess.qsaKCache[l].BDA, VCacheAddr: sess.qsaVCache[l].BDA,
-				KScaleAddr: sess.qsaKScale[l].BDA, VScaleAddr: sess.qsaVScale[l].BDA,
-				SelAddr: selBDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
-				SelStride:      QSASelStride,
-				PageToSlotAddr: ks.pageToSlotBuf.BDA,
-				KVFlags:        attnKVFlags,
-				SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
+				selBDA := e.scSelIdent.BDA
+				if longCtxGPU {
+					e.cmdGPUDecodeIdx(cb, sess, l, bt, idxKDst, e.scLiveBasePos.BDA, 0, 0)
+					selBDA = e.scSel.BDA
+				}
+
+				pcAttn := spirv.QSAAttentionBatchPushConst{
+					QFullAddr: e.scQFull.BDA,
+					KCacheAddr: sess.qsaKCache[l].BDA, VCacheAddr: sess.qsaVCache[l].BDA,
+					KScaleAddr: sess.qsaKScale[l].BDA, VScaleAddr: sess.qsaVScale[l].BDA,
+					SelAddr: selBDA, WidthsAddr: e.scWidths.BDA, OutAddr: e.scQSAOut.BDA,
+					SelStride:      QSASelStride,
+					PageToSlotAddr: ks.pageToSlotBuf.BDA,
+					KVFlags:        attnKVFlags,
+					SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
+				}
+				e.cmdQSAAttentionDecode(cb, &pcAttn, bt)
+				e.vkCtx.CmdBarrierCompute(cb)
 			}
-			e.cmdQSAAttentionDecode(cb, &pcAttn, bt)
-			e.vkCtx.CmdBarrierCompute(cb)
 
 			e.cmdMatVecBatch(cb, gl.attnOutput, e.scQSAOut.BDA, e.scPrevOut.BDA, bt, 1.0, 0)
 			e.vkCtx.CmdBarrierCompute(cb)

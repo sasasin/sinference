@@ -1,3 +1,14 @@
+// Copyright 2026 The SealKV Authors (derived from sealkv/codebook.py in
+// https://github.com/Dao-AILab/sealkv-kv-quant-inference, commit b14f5c5a4f69509e5a3bbfba4e23798498c2fac1).
+//
+// Licensed under the Apache License, Version 2.0 (see THIRD_PARTY_NOTICES.md).
+//
+// Notice of modifications (Apache-2.0 Section 4(b)):
+// Ported and re-implemented from Python/PyTorch (`sealkv/codebook.py`) into pure Go
+// for sinference, adding bit-exact IEEE-754 float32->bfloat16 rounding and SHA-256
+// verification helpers while preserving exact bit-level equivalence with
+// `sealkv/data/codebook_L10_bf16.bin`.
+
 package spirv
 
 import (

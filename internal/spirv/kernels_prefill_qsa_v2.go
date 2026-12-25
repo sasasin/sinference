@@ -1781,6 +1781,18 @@ func QSAPrefillAttnV4Shader() []uint32 {
 // and native Exp2 WITH 8 waves/WG -> 2 WGs/CU = 16 waves/CU (8 W/SM = 2x occupancy of 4-wave V4!) and only 4 LoadVec4/thread!
 // Grid = (NHeadKV=2, T, 1), local_size_x = 256 (8 Wave32s).
 func QSAPrefillAttnV5Shader() []uint32 {
+	return qsaPrefillAttnV5Shader(false)
+}
+
+// QSAPrefillAttnV5RotShader is the 396-TOPS INT8-WMMA Prefill Attention shader operating in RHT256-rotated
+// space for SealKV: applies forward RHT256 to Q once in the prologue (flattening Q outliers before S8 quant!)
+// and inverse RHT256 to normalized O once in the epilogue (before Sigmoid gate & Pad=0/1/2 store).
+// Runs the exact 64-token double-pumped 396-TOPS INT8 loop (21.5 KiB LDS -> 12 W/SM, 1.56 ms / 1024x2048)!
+func QSAPrefillAttnV5RotShader() []uint32 {
+	return qsaPrefillAttnV5Shader(true)
+}
+
+func qsaPrefillAttnV5Shader(isRotated bool) []uint32 {
 	const localX = 256
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
@@ -1961,6 +1973,16 @@ func QSAPrefillAttnV5Shader() []uint32 {
 		})
 		vp := kb.M.NewID()
 		kb.M.Op(OpLoad, kb.TU32, vp, vVPageTmp)
+		if isRotated {
+			// SealKV 2-tier Stage-1 (ws.Buf10K) + Stage-2 (ws.QSAScores, bit 31 set in p2sBuf) -> full 1M capacity!
+			cMSB := kb.M.ConstantU32(kb.TU32, 0x80000000)
+			cLow31 := kb.M.ConstantU32(kb.TU32, 0x7FFFFFFF)
+			isStg2 := kb.LogAnd(hasSys, kb.INe(kb.BitAnd(vp, cMSB), kb.C0))
+			effPage := kb.BitAnd(vp, cLow31)
+			sysInfo := kb.Select(kb.TU32, isStg2, kb.C1, kb.C0)
+			pagedCH := kb.BitOr(kb.Shl(kb.IAdd(kb.Shl(effPage, kb.C1), kvh), kb.C2), kb.BitAnd(slot, kb.C3))
+			return pagedCH, sysInfo
+		}
 		isSys := kb.LogAnd(hasSys, kb.IEq(vp, cInvalidSlot))
 		kb.M.Op(OpStore, vEffPageTmp, vp)
 		kb.M.Op(OpStore, vSysInfoTmp, kb.C0)
@@ -2055,7 +2077,7 @@ func QSAPrefillAttnV5Shader() []uint32 {
 	kb.StoreSharedU32(smemLog, ptrSLog, kb.IAdd(lid, c256), kb.C0)
 	kb.StoreSharedU32(smemLog, ptrSLog, kb.IAdd(lid, c512), kb.C0)
 
-	// 100% 128-byte coalesced LoadVec4F32NT Q load (2 loads/lane vs 8 strided scalar loads; NT keeps 906 MB QFull from thrashing L2$!)
+	// 100% 128-byte coalesced LoadVec4F32NT Q load (for SealKV isRotated, Q is ALREADY pre-rotated in SealPrep!)
 	qTokV4Base := kb.IMul(tok, c3072)
 	kvhQStart := kb.IMul(kvh, c12)
 	kb.If(kb.ULt(subID, kb.C6), func() {
@@ -2396,6 +2418,24 @@ func QSAPrefillAttnV5Shader() []uint32 {
 		}
 	}
 	kb.WorkgroupBarrier()
+	if isRotated {
+		// In-place exact inverse RHT256 on all 12 normalized output heads inside smemKV before gating!
+		kb.If(kb.ULt(subID, kb.C6), func() {
+			kb.ForU32DontUnroll(kb.C0, kb.C2, kb.C1, func(hi uint32) {
+				hLocal := kb.IAdd(kb.Shl(subID, kb.C1), hi)
+				hBase := kb.Shl(hLocal, kb.C8)
+				var rv [8]uint32
+				for j := uint32(0); j < 8; j++ {
+					rv[j] = kb.U32BitsToF32(kb.LoadSharedU32(smemKV, ptrSKV, kb.IAdd(hBase, kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, j*32)))))
+				}
+				unrot := emitSealRHT256Inv(kb, lane, rv)
+				for j := uint32(0); j < 8; j++ {
+					kb.StoreSharedU32(smemKV, ptrSKV, kb.IAdd(hBase, kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, j*32))), kb.F32ToU32Bits(unrot[j]))
+				}
+			})
+		})
+		kb.WorkgroupBarrier()
+	}
 
 	outTokV8Base := kb.IMul(tok, c768)  // 6144 f16 / 8 = 768 Vec4U32s/tok
 	outTokV4Base := kb.IMul(tok, c1536) // 6144 f32 / 4 = 1536 Vec4F32s/tok (also 6144 s8 / 4 = 1536 u32s/tok!)

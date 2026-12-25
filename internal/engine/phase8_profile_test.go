@@ -15,15 +15,20 @@ func TestPhase8PipelineStaticStats(t *testing.T) {
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}
+	kvQuant := strings.TrimSpace(os.Getenv("SINFERENCE_KV_QUANT"))
+	if kvQuant == "" {
+		kvQuant = "int8"
+	}
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
 		Shard2Path:           testShard2,
-		PLEPath:           testPLE,
+		PLEPath:              testPLE,
 		ProfilePath:          testProfile,
 		ESPPath:              testESP,
 		MaxVRAMSegments:      2,
 		CopyRAMExperts:       false,
 		KVResidentCells:      2048,
+		KVQuant:              kvQuant,
 		DisableSpeculative:   true,
 		CapturePipelineStats: true,
 	})

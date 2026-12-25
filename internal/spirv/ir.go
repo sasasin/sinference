@@ -720,6 +720,12 @@ func (kb *KernelBuilder) SubgroupShuffleXorF32(v, mask uint32) uint32 {
 	return r
 }
 
+func (kb *KernelBuilder) SubgroupShuffleF32(v, laneIdx uint32) uint32 {
+	r := kb.M.NewID()
+	kb.M.Op(OpGroupNonUniformShuffle, kb.TF32, r, kb.CScopeSub, v, laneIdx)
+	return r
+}
+
 func (kb *KernelBuilder) SubgroupShuffleU32(v, laneIdx uint32) uint32 {
 	r := kb.M.NewID()
 	kb.M.Op(OpGroupNonUniformShuffle, kb.TU32, r, kb.CScopeSub, v, laneIdx)

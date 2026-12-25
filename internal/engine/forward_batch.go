@@ -517,7 +517,8 @@ func (e *Engine) forwardBatchCore(
 	}
 	shortCtxAll := (basePos + T) <= (cfg.IdxTopK + cfg.CompressRatio - 1)
 	longCtxGPU1CB := !shortCtxAll && e.gpuDecodeIdxEnabled() && len(e.ramSegs) > 0 && T <= MaxBatchT
-	if useMega && usePreRec && (shortCtxAll || longCtxGPU1CB) && batchPos3DAddr == 0 && e.kvQuant == KVQuantINT8 && computeLogits {
+	useSingleCB := len(e.ramSegs) > 0 && T <= MaxBatchT
+	if useMega && usePreRec && (shortCtxAll || longCtxGPU1CB) && batchPos3DAddr == 0 && (e.kvQuant == KVQuantINT8 || (e.kvQuant.IsSealKV() && useSingleCB)) && computeLogits {
 		mode := 1
 		if greedyArgmax && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil {
 			mode = 0
@@ -529,38 +530,43 @@ func (e *Engine) forwardBatchCore(
 			tChain = time.Now()
 		}
 		// 1. Ensure all 12 QSA layers have SysRAM backing & write pages [pStart..pEnd] resident in VRAM!
-		for l := 0; l < cfg.BlockCount; l++ {
-			if !e.layers[l].isQSA {
-				continue
+		if e.kvQuant.IsSealKV() {
+			if errPre := e.preSealPendingDecodeBlocks(st, basePos, T); errPre != nil {
+				return nil, errPre
 			}
-			pStart, pEnd, errKVW := e.ensureKVWritePages(st, l, basePos, T)
-			if errKVW != nil {
-				return nil, errKVW
-			}
-			ks := st.kvLayers[l]
-			if shortCtxAll {
-				var shortMiss []int32
-				for p := 0; p < pStart; p++ {
-					if ks.pageToSlot[p] < 0 {
-						shortMiss = append(shortMiss, int32(p))
+		} else {
+			for l := 0; l < cfg.BlockCount; l++ {
+				if !e.layers[l].isQSA {
+					continue
+				}
+				pStart, pEnd, errKVW := e.ensureKVWritePages(st, l, basePos, T)
+				if errKVW != nil {
+					return nil, errKVW
+				}
+				ks := st.kvLayers[l]
+				if shortCtxAll {
+					var shortMiss []int32
+					for p := 0; p < pStart; p++ {
+						if ks.pageToSlot[p] < 0 {
+							shortMiss = append(shortMiss, int32(p))
+						}
+					}
+					if len(shortMiss) > 0 {
+						var mSlots []uint32
+						for _, lp := range shortMiss {
+							vs, _ := ks.PinOrAlloc(lp)
+							mSlots = append(mSlots, uint32(vs))
+						}
+						if err := e.stageMissPagesToVRAM(st, l, shortMiss, mSlots, false); err != nil {
+							return nil, err
+						}
 					}
 				}
-				if len(shortMiss) > 0 {
-					var mSlots []uint32
-					for _, lp := range shortMiss {
-						vs, _ := ks.PinOrAlloc(lp)
-						mSlots = append(mSlots, uint32(vs))
-					}
-					if err := e.stageMissPagesToVRAM(st, l, shortMiss, mSlots, false); err != nil {
-						return nil, err
-					}
+				if pEnd+1 > ks.touchedPages {
+					ks.touchedPages = pEnd + 1
 				}
-			}
-			if pEnd+1 > ks.touchedPages {
-				ks.touchedPages = pEnd + 1
 			}
 		}
-		useSingleCB := len(e.ramSegs) > 0 && T <= MaxBatchT
 		var errChain error
 		if !shortCtxAll {
 			if errPrep := e.prepareGPUDecodeIdxStep(st, basePos, T); errPrep != nil {

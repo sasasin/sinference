@@ -22,6 +22,10 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 		t.Skipf("model not present: %v", err)
 	}
 
+	kvQuant := strings.TrimSpace(os.Getenv("SINFERENCE_KV_QUANT"))
+	if kvQuant == "" {
+		kvQuant = "int8"
+	}
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
@@ -31,6 +35,7 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 		KeepVRAMMiB:        5120,
 		CopyRAMExperts:     false,
 		KVResidentCells:    32768,
+		KVQuant:            kvQuant,
 		MaxContextLength:   1048576, // 1M YaRN context
 		DisableSpeculative: true,
 	})
@@ -40,8 +45,8 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 	defer eng.Close()
 
 	snap0 := eng.ElasticSnapshot()
-	t.Logf("[Issue17 Env] maxCtx=%d kvRes=%d VRAM=%d exp (%d/%d segs, free=%dMiB) RAM=%d exp (avail=%dMiB)",
-		eng.maxCtx, eng.kvResCells, snap0.VRAMExperts, snap0.VRAMSegs, snap0.VRAMMaxSegs,
+	t.Logf("[Issue17 Env] kvQuant=%s maxCtx=%d kvRes=%d VRAM=%d exp (%d/%d segs, free=%dMiB) RAM=%d exp (avail=%dMiB)",
+		eng.kvQuant.String(), eng.maxCtx, eng.kvResCells, snap0.VRAMExperts, snap0.VRAMSegs, snap0.VRAMMaxSegs,
 		snap0.VRAMFreeBytes>>20, snap0.RAMExperts, snap0.RAMAvailBytes>>20)
 
 	paragraphs := []string{
@@ -111,7 +116,16 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 				continue
 			}
 			if st.kvLayers[l] != nil {
-				st.kvLayers[l].RollbackToPos(targetPos)
+				if eng.kvQuant.IsSealKV() && l < len(st.sealLayers) && st.sealLayers[l] != nil {
+					newSealed := 128
+					if targetPos >= 128+256+16 {
+						newSealed = ((targetPos - 256) / 16) * 16
+					}
+					st.sealLayers[l].sealedEnd = newSealed
+					st.kvLayers[l].RollbackToPos(newSealed)
+				} else {
+					st.kvLayers[l].RollbackToPos(targetPos)
+				}
 			}
 			if len(st.idxPooled[l]) > targetB*kd {
 				st.idxPooled[l] = st.idxPooled[l][:targetB*kd]

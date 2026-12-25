@@ -307,12 +307,15 @@ func KVCompactEvictedPagesShader() []uint32 {
 	kb.M.Op(OpVariable, tPtrFnU32, vDstPos, StorageFunction)
 	vHot := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vHot, StorageFunction)
+	vIsEv := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vIsEv, StorageFunction)
 
 	lid := kb.LocalIdx()
 	lane := kb.SubLane()
 	subID := kb.Shr(lid, kb.C5)
 	usedBitsBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
-	p2sBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+	p2sAddr := kb.LoadPC(1, kb.TU64)
+	p2sBuf := kb.U64ToBuf(kb.PtrBufU32, p2sAddr)
 	outLogBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
 	indBuf := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(3, kb.TU64))
 	pStart := kb.LoadPC(4, kb.TU32)
@@ -336,6 +339,7 @@ func KVCompactEvictedPagesShader() []uint32 {
 	cInvalid := kb.M.ConstantU32(kb.TU32, 0xFFFFFFFF)
 	cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
 	hasSkip := kb.INeU64(skipBitsAddr, cU64Zero)
+	hasP2S := kb.INeU64(p2sAddr, cU64Zero)
 	hasP2Stage := kb.INeU64(p2StageAddr, cU64Zero)
 	hasCap := kb.INe(stageCapP, kb.C0)
 	hasMinRefs := kb.LogAnd(kb.UGt(minRefs, kb.C0), kb.INeU64(refCntAddr, cU64Zero))
@@ -383,7 +387,14 @@ func KVCompactEvictedPagesShader() []uint32 {
 					kb.If(kb.INe(kb.BitAnd(bits, mask), kb.C0), func() {
 						p := kb.IAdd(pBase, bit)
 						kb.If(kb.ULt(p, pStart), func() {
-							kb.If(kb.IEq(kb.LoadU32(p2sBuf, p), cInvalid), func() {
+							kb.IfElse(hasP2S, func() {
+								kb.M.Op(OpStore, vIsEv, kb.Select(kb.TU32, kb.IEq(kb.LoadU32(p2sBuf, p), cInvalid), kb.C1, kb.C0))
+							}, func() {
+								kb.M.Op(OpStore, vIsEv, kb.C1)
+							})
+							isEvU := kb.M.NewID()
+							kb.M.Op(OpLoad, kb.TU32, isEvU, vIsEv)
+							kb.If(kb.INe(isEvU, kb.C0), func() {
 								kb.M.Op(OpStore, vHot, kb.C1) // 1=hot(stage), 0=cold(0xFFFFFFFF), 2=already staged in Pass 1(skip)
 								kb.If(hasMinRefs, func() {
 									rc := kb.LoadU32(refCntBuf, p)

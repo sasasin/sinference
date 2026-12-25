@@ -50,7 +50,8 @@ type SealKVPrepPushConst struct {
 	BasePos         uint32
 	T               uint32
 	RoPEMScale      float32
-	Pad             uint32
+	Flags           uint32 // bit 0 = also apply RHT256 forward rotation to Q in-place (for fast V5Rot / SplitKV!)
+	BasePosPtr      uint64 // optional ReBAR [1] u32 live basePos for 1-CB Megakernel (0 = use BasePos)
 }
 
 // QSANormRoPEKVSealPrepShader applies Q/K RMSNorm + partial YaRN RoPE(64) + RHT256 rotation on K & V,
@@ -61,9 +62,9 @@ func QSANormRoPEKVSealPrepShader() []uint32 {
 	pcTypes := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeF32, PCTypeU32,
+		PCTypeU32, PCTypeU32, PCTypeF32, PCTypeU32, PCTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 84, 88, 92}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 84, 88, 92, 96}
 	kb := NewKernelBuilder(localX, pcTypes, pcOffs, true)
 	kb.BeginMain(localX)
 
@@ -71,6 +72,8 @@ func QSANormRoPEKVSealPrepShader() []uint32 {
 	tPtrFnF32 := kb.M.TypePointer(StorageFunction, kb.TF32)
 	vRopePos := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnU32, vRopePos, StorageFunction)
+	vBasePos := kb.M.NewID()
+	kb.M.Op(OpVariable, tPtrFnU32, vBasePos, StorageFunction)
 	vFreq := kb.M.NewID()
 	kb.M.Op(OpVariable, tPtrFnF32, vFreq, StorageFunction)
 
@@ -94,12 +97,23 @@ func QSANormRoPEKVSealPrepShader() []uint32 {
 		stageU32 := kb.U64ToBuf(kb.PtrBufU32, stageAddr)
 		invFreqAddr := kb.LoadPC(8, kb.TU64)
 		pos3DAddr := kb.LoadPC(9, kb.TU64)
-		basePos := kb.LoadPC(10, kb.TU32)
+		basePosPC := kb.LoadPC(10, kb.TU32)
 		tokCount := kb.LoadPC(11, kb.TU32)
 		mscalePC := kb.LoadPC(12, kb.TF32)
+		prepFlags := kb.LoadPC(13, kb.TU32)
+		basePosPtr := kb.LoadPC(14, kb.TU64)
+		rotQInPlace := kb.INe(kb.BitAnd(prepFlags, kb.C1), kb.C0)
+
+		cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
+		kb.M.Op(OpStore, vBasePos, basePosPC)
+		kb.If(kb.INeU64(basePosPtr, cU64Zero), func() {
+			bpBuf := kb.U64ToBuf(kb.PtrBufU32, basePosPtr)
+			kb.M.Op(OpStore, vBasePos, kb.LoadU32(bpBuf, kb.C0))
+		})
+		basePos := kb.M.NewID()
+		kb.M.Op(OpLoad, kb.TU32, basePos, vBasePos)
 
 		pos := kb.IAdd(basePos, tok)
-		cU64Zero := kb.M.ConstantU64(kb.TU64, 0)
 		hasStage := kb.INeU64(stageAddr, cU64Zero)
 
 		c24 := kb.M.ConstantU32(kb.TU32, 24)
@@ -144,10 +158,18 @@ func QSANormRoPEKVSealPrepShader() []uint32 {
 			r0 := kb.FSub(kb.FMul(v[0], cv), kb.FMul(v[1], sv))
 			r1 := kb.FAdd(kb.FMul(v[0], sv), kb.FMul(v[1], cv))
 			v[0], v[1] = r0, r1
-			for j := uint32(0); j < 8; j++ {
-				d := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, j*32))
-				kb.StoreF32(qFullBuf, kb.IAdd(qBase, d), v[j])
-			}
+			kb.IfElse(rotQInPlace, func() {
+				qRot := emitSealRHT256Fwd(kb, lane, v)
+				for j := uint32(0); j < 8; j++ {
+					d := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, j*32))
+					kb.StoreF32(qFullBuf, kb.IAdd(qBase, d), qRot[j])
+				}
+			}, func() {
+				for j := uint32(0); j < 8; j++ {
+					d := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, j*32))
+					kb.StoreF32(qFullBuf, kb.IAdd(qBase, d), v[j])
+				}
+			})
 		}, func() {
 			kvh := kb.ISub(h, c24)
 			kvBase := kb.IAdd(kb.IMul(tok, c512), kb.IMul(kvh, c256))
@@ -423,8 +445,8 @@ type SealKVViterbiPushConst struct {
 	SysDirAddr     uint64 // [KVSysMaxSegs*4] u64 segmented SysRAM directory (optional)
 	StartTok       uint32 // first logical token index (= StartBlock * 16)
 	Side           uint32 // 0 = K, 1 = V
-	Pad0           uint32
-	Pad1           uint32
+	TotalJobs      uint32 // optional persistent grid-stride total jobs (0 = 1 job per WG)
+	GridStride     uint32 // optional persistent grid-stride step (= launched gridX)
 }
 
 // SealKVViterbiEncodeShader implements exact two-pass tail-biting Viterbi L=10 CPTC encoding

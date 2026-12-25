@@ -65,6 +65,10 @@ func TestPiSessionProfileBench(t *testing.T) {
 		plePath = envPLE
 	}
 
+	kvQuant := strings.TrimSpace(os.Getenv("SINFERENCE_KV_QUANT"))
+	if kvQuant == "" {
+		kvQuant = "int8"
+	}
 	tLoad := time.Now()
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
@@ -78,7 +82,7 @@ func TestPiSessionProfileBench(t *testing.T) {
 		CopyRAMExperts:       true,
 		KVResidentCells:      32768,
 		MaxContextLength:     1048576,
-		KVQuant:              "int8",
+		KVQuant:              kvQuant,
 		Adapt:                DefaultAdaptConfig(),
 		CapturePipelineStats: true,
 	})

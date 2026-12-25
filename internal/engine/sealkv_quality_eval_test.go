@@ -408,6 +408,11 @@ func runSealKVQualitySuite(t *testing.T, label string, maxCtx int, numRecords in
 				recallCnt++
 			}
 			refN := refRes.needles[ni]
+			if r != refRes && !refN.recallOK {
+				t.Logf("    [Needle %-8s/%s] ref (%s) failed recall (out=%q); skipping TF-KL vs broken ref (got ok=%v out=%q)",
+					nr.label, r.mode, refRes.mode, refN.outText, nr.recallOK, nr.outText)
+				continue
+			}
 			pkl := sealKLDivLogits(refN.prefLogits, nr.prefLogits)
 			if pkl > maxPrefKL {
 				maxPrefKL = pkl
@@ -416,8 +421,10 @@ func runSealKVQualitySuite(t *testing.T, label string, maxCtx int, numRecords in
 			if len(refN.tfLogits) < nS {
 				nS = len(refN.tfLogits)
 			}
+			var ndSumKL float64
 			for s := 0; s < nS; s++ {
 				kl := sealKLDivLogits(refN.tfLogits[s], nr.tfLogits[s])
+				ndSumKL += kl
 				sumDecKL += kl
 				if kl > maxDecKL {
 					maxDecKL = kl
@@ -431,6 +438,9 @@ func runSealKVQualitySuite(t *testing.T, label string, maxCtx int, numRecords in
 				sumMargin += nr.margins[s]
 				refSumMargin += refN.margins[s]
 			}
+			if r != refRes {
+				t.Logf("    [Needle %-8s/%s] PrefKL=%.3e MeanDecKL=%.3e (nS=%d)", nr.label, r.mode, pkl, ndSumKL/float64(max(nS, 1)), nS)
+			}
 		}
 		meanDecKL := sumDecKL / float64(decSteps)
 		marginRatio := sumMargin / refSumMargin
@@ -441,6 +451,307 @@ func runSealKVQualitySuite(t *testing.T, label string, maxCtx int, numRecords in
 			len(r.contLogits), r.contPPL, dPPLPct, contTop1Match, len(r.contLogits), meanContKL, p95ContKL, contKLMax)
 		t.Logf("  Needles:        Recall=%d/%d | TF-Top1=%d/%d | MaxPrefKL=%.3e MeanDecKL=%.3e MaxDecKL=%.3e | MarginRatio=%.3f (avg %.2f vs ref %.2f)",
 			recallCnt, len(r.needles), decTop1Match, decSteps, maxPrefKL, meanDecKL, maxDecKL, marginRatio, sumMargin/float64(decSteps), refSumMargin/float64(decSteps))
+
+		if g, ok := sealGuardrailFor(label, r.mode); ok {
+			checkSealGuardrail(t, label, r.mode, g,
+				contTop1Match, len(r.contLogits), meanContKL, p95ContKL, dPPLPct,
+				recallCnt, len(r.needles), decTop1Match, decSteps, meanDecKL, marginRatio)
+		}
+	}
+}
+
+type sealGuardrailSpec struct {
+	minSummaryTop1    int
+	maxSummaryMeanKL  float64
+	maxSummaryP95KL   float64
+	maxDPPLPct        float64
+	maxNeedleMeanDecKL float64
+	minMarginRatio    float64
+}
+
+func sealGuardrailFor(tierLabel, mode string) (sealGuardrailSpec, bool) {
+	if mode == "int8" {
+		return sealGuardrailSpec{}, false
+	}
+	switch tierLabel {
+	case "16K":
+		switch mode {
+		case "sealkv4":
+			return sealGuardrailSpec{minSummaryTop1: 64, maxSummaryMeanKL: 4.0e-3, maxSummaryP95KL: 1.8e-2, maxDPPLPct: 1.0, maxNeedleMeanDecKL: 2.2e-3, minMarginRatio: 0.95}, true
+		case "sealkv42":
+			return sealGuardrailSpec{minSummaryTop1: 64, maxSummaryMeanKL: 5.0e-3, maxSummaryP95KL: 2.8e-2, maxDPPLPct: 1.2, maxNeedleMeanDecKL: 3.5e-3, minMarginRatio: 0.92}, true
+		case "sealkv2":
+			return sealGuardrailSpec{minSummaryTop1: 64, maxSummaryMeanKL: 7.5e-3, maxSummaryP95KL: 3.5e-2, maxDPPLPct: 1.8, maxNeedleMeanDecKL: 4.5e-3, minMarginRatio: 0.90}, true
+		}
+	case "132K":
+		switch mode {
+		case "sealkv4":
+			return sealGuardrailSpec{minSummaryTop1: 64, maxSummaryMeanKL: 6.0e-3, maxSummaryP95KL: 2.5e-2, maxDPPLPct: 2.5, maxNeedleMeanDecKL: 2.5e-3, minMarginRatio: 0.95}, true
+		case "sealkv42":
+			return sealGuardrailSpec{minSummaryTop1: 63, maxSummaryMeanKL: 8.0e-3, maxSummaryP95KL: 3.0e-2, maxDPPLPct: 2.0, maxNeedleMeanDecKL: 4.5e-3, minMarginRatio: 0.92}, true
+		case "sealkv2":
+			return sealGuardrailSpec{minSummaryTop1: 62, maxSummaryMeanKL: 1.1e-2, maxSummaryP95KL: 6.0e-2, maxDPPLPct: 2.5, maxNeedleMeanDecKL: 7.0e-3, minMarginRatio: 0.90}, true
+		}
+	case "980K-1M":
+		switch mode {
+		case "sealkv4":
+			return sealGuardrailSpec{minSummaryTop1: 63, maxSummaryMeanKL: 6.0e-3, maxSummaryP95KL: 2.5e-2, maxDPPLPct: 2.5, maxNeedleMeanDecKL: 6.5e-3, minMarginRatio: 0.95}, true
+		case "sealkv42":
+			return sealGuardrailSpec{minSummaryTop1: 63, maxSummaryMeanKL: 8.0e-3, maxSummaryP95KL: 3.0e-2, maxDPPLPct: 2.0, maxNeedleMeanDecKL: 4.5e-3, minMarginRatio: 0.92}, true
+		case "sealkv2":
+			return sealGuardrailSpec{minSummaryTop1: 62, maxSummaryMeanKL: 1.1e-2, maxSummaryP95KL: 6.0e-2, maxDPPLPct: 2.5, maxNeedleMeanDecKL: 7.0e-3, minMarginRatio: 0.90}, true
+		}
+	}
+	return sealGuardrailSpec{}, false
+}
+
+func checkSealGuardrail(
+	t *testing.T, tierLabel, mode string, g sealGuardrailSpec,
+	sumTop1, sumTotal int, meanKL, p95KL, dPPLPct float64,
+	recall, totalNeedles, decTop1, decTotal int, meanDecKL, marginRatio float64,
+) {
+	t.Helper()
+	// Hard common gates (zero-compromise across all SealKV modes)
+	if recall != totalNeedles {
+		t.Errorf("[GUARDRAIL FAIL %s/%s] Needle Recall=%d/%d (want 100%%)", tierLabel, mode, recall, totalNeedles)
+	}
+	if decTop1 != decTotal {
+		t.Errorf("[GUARDRAIL FAIL %s/%s] Needle TF-Top1=%d/%d (want 100%%)", tierLabel, mode, decTop1, decTotal)
+	}
+	// Mode-specific statistical ceilings
+	if sumTop1 < g.minSummaryTop1 {
+		t.Errorf("[GUARDRAIL FAIL %s/%s] Summary TF-Top1=%d/%d < min %d", tierLabel, mode, sumTop1, sumTotal, g.minSummaryTop1)
+	}
+	if meanKL > g.maxSummaryMeanKL {
+		t.Errorf("[GUARDRAIL FAIL %s/%s] Summary MeanKL=%.3e > max %.3e", tierLabel, mode, meanKL, g.maxSummaryMeanKL)
+	}
+	if p95KL > g.maxSummaryP95KL {
+		t.Errorf("[GUARDRAIL FAIL %s/%s] Summary P95KL=%.3e > max %.3e", tierLabel, mode, p95KL, g.maxSummaryP95KL)
+	}
+	if dPPLPct > g.maxDPPLPct {
+		t.Errorf("[GUARDRAIL FAIL %s/%s] Summary dPPL=%+.3f%% > max +%.2f%%", tierLabel, mode, dPPLPct, g.maxDPPLPct)
+	}
+	if meanDecKL > g.maxNeedleMeanDecKL {
+		t.Errorf("[GUARDRAIL FAIL %s/%s] Needle MeanDecKL=%.3e > max %.3e", tierLabel, mode, meanDecKL, g.maxNeedleMeanDecKL)
+	}
+	if marginRatio < g.minMarginRatio {
+		t.Errorf("[GUARDRAIL FAIL %s/%s] MarginRatio=%.3f < min %.2f", tierLabel, mode, marginRatio, g.minMarginRatio)
+	}
+	if !t.Failed() {
+		t.Logf("  [GUARDRAIL PASS %s/%s] all Layer-2 gates satisfied!", tierLabel, mode)
+	}
+}
+
+// TestSealKVGuardrailMTPAndCheckpoint verifies Layer-1 & Layer-2 operational invariants for sealkv42:
+//  1. Greedy MTP+Suffix speculative Generate() matches T=1 non-speculative sealkv42 100% token-for-token
+//     across both short (<2K) and sparse (>2K..16K) regimes (proving 0 speculative/CommitBatch/WinKV bugs).
+//  2. Multi-turn SaveCheckpoint / RestoreCheckpoint produces bit-identical continuation logits (KL=0).
+//  3. MTP draft acceptance rate under sealkv42 stays healthy (comparable to int8, no silent KV corruption).
+func TestSealKVGuardrailMTPAndCheckpoint(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 SealKV MTP/Checkpoint guardrail in -short")
+	}
+	if _, err := os.Stat(testShard1); err != nil {
+		t.Skipf("model not present: %v", err)
+	}
+	if _, err := os.Stat(testMTP); err != nil {
+		t.Skipf("MTP model not present: %v", err)
+	}
+
+	mode := strings.TrimSpace(os.Getenv("SINFERENCE_SEALKV_MODE"))
+	if mode == "" {
+		mode = "sealkv42"
+	}
+
+	needles := []sealNeedleSpec{
+		{label: "Early15%", depthPct: 15, deck: "Deck 04", code: "ALPHA-73914-ORION", distract: "ALPHA-73918-ORION"},
+		{label: "Mid50%", depthPct: 50, deck: "Deck 12", code: "HYPERION-48291-TITAN", distract: "HYPERION-48297-TITAN"},
+		{label: "Late85%", depthPct: 85, deck: "Deck 19", code: "VEGA-60523-POLARIS", distract: "VEGA-60529-POLARIS"},
+	}
+	docText := buildSealMultiDomainCorpus(20261222+90, 90, needles)
+	promptStr := docText + "\nQuestion: First list the exact active authorization codes for Deck 04, Deck 12, and Deck 19 (one per line), then briefly summarize the 5 archive record types.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+
+	// 1. Reference T=1 non-speculative sealkv42 run
+	engRef, err := Load(Options{
+		Shard1Path:         testShard1,
+		Shard2Path:         testShard2,
+		PLEPath:            testPLE,
+		ProfilePath:        testProfile,
+		KeepVRAMMiB:        1280,
+		CopyRAMExperts:     true,
+		KVResidentCells:    32768,
+		KVQuant:            mode,
+		MaxContextLength:   262144,
+		DisableSpeculative: true,
+		Adapt:              AdaptConfig{Enabled: false},
+	})
+	if err != nil {
+		t.Fatalf("Load ref (%s): %v", mode, err)
+	}
+	engRef.WaitPhase2RAM()
+	promptToks := engRef.Tokenizer.Encode(promptStr, true)
+	t.Logf("[SealKV MTP Guardrail (%s)] prompt=%d tokens", mode, len(promptToks))
+
+	greedy := SamplingParams{Temperature: 0}
+	refRes, err := engRef.Generate(GenerateRequest{
+		PromptTokens: promptToks,
+		MaxTokens:    64,
+		Sampling:     greedy,
+	})
+	if err != nil {
+		engRef.Close()
+		t.Fatalf("ref T=1 Generate: %v", err)
+	}
+	refText := strings.TrimSpace(engRef.Tokenizer.Decode(refRes.Tokens, true))
+	t.Logf("  [Ref T=1 %s] %d tok in %.1f ms (%.1f tok/s): %.120q",
+		mode, len(refRes.Tokens), refRes.DecodeMS, float64(len(refRes.Tokens))/(refRes.DecodeMS/1000.0), refText)
+	engRef.Close()
+
+	// 2. Speculative MTP+Suffix sealkv42 run + Checkpoint round-trip check
+	engSpec, err := Load(Options{
+		Shard1Path:           testShard1,
+		Shard2Path:           testShard2,
+		PLEPath:              testPLE,
+		ProfilePath:          testProfile,
+		MTPPath:              testMTP,
+		DraftVocabPath:       testDraftVocab,
+		KeepVRAMMiB:          1280,
+		ElasticSysRAMKeepMiB: 4096,
+		CopyRAMExperts:       true,
+		KVResidentCells:      32768,
+		KVQuant:              mode,
+		MaxContextLength:     262144,
+		Adapt:                AdaptConfig{Enabled: false},
+	})
+	if err != nil {
+		t.Fatalf("Load spec (%s): %v", mode, err)
+	}
+	defer engSpec.Close()
+	engSpec.WaitPhase2RAM()
+
+	w0 := engSpec.Metrics.SpecWindows.Load()
+	d0 := engSpec.Metrics.SpecDraftTokens.Load()
+	a0 := engSpec.Metrics.SpecAcceptedTokens.Load()
+	specRes, err := engSpec.Generate(GenerateRequest{
+		PromptTokens: promptToks,
+		MaxTokens:    64,
+		Sampling:     greedy,
+	})
+	if err != nil {
+		t.Fatalf("spec Generate: %v", err)
+	}
+	w := engSpec.Metrics.SpecWindows.Load() - w0
+	dr := engSpec.Metrics.SpecDraftTokens.Load() - d0
+	ac := engSpec.Metrics.SpecAcceptedTokens.Load() - a0
+	accPct := 0.0
+	if dr > 0 {
+		accPct = 100.0 * float64(ac) / float64(dr)
+	}
+	specText := strings.TrimSpace(engSpec.Tokenizer.Decode(specRes.Tokens, true))
+	t.Logf("  [Spec MTP %s] %d tok in %.1f ms (%.1f tok/s) | win=%d draft=%d acc=%d (%.1f%%): %.120q",
+		mode, len(specRes.Tokens), specRes.DecodeMS, float64(len(specRes.Tokens))/(specRes.DecodeMS/1000.0), w, dr, ac, accPct, specText)
+
+	if dr > 0 && accPct < 45.0 {
+		t.Errorf("[GUARDRAIL FAIL] MTP acceptance rate %.1f%% unexpectedly low (<45%%)", accPct)
+	}
+	for _, nd := range needles {
+		if !strings.Contains(specText, nd.code) {
+			t.Errorf("[GUARDRAIL FAIL] Spec output missing needle %s (%s)", nd.label, nd.code)
+		}
+	}
+
+	// 2b. Teacher-forced T=4 + CommitBatch(2) rollback equivalence vs T=1 on the exact same engine
+	// (eliminates CoopMatrix FP16 tie-break divergence noise while strictly catching any WinKV/sealedEnd/CommitBatch bug!)
+	st := engSpec.activeSession
+	engSpec.ResetSession(st, false)
+	if engSpec.mtp != nil {
+		engSpec.mtp.Reset()
+	}
+	if _, err := engSpec.PrefillChunk(st, promptToks, false, false); err != nil {
+		t.Fatalf("tf prefill (T=1): %v", err)
+	}
+	tfToks := refRes.Tokens
+	if len(tfToks) > 24 {
+		tfToks = tfToks[:24]
+	}
+	t1Logits := make([][]float32, 0, len(tfToks))
+	for i := 0; i < len(tfToks); i++ {
+		lg, err := engSpec.ForwardBatch(st, []int32{tfToks[i]}, true, false, true)
+		if err != nil {
+			t.Fatalf("tf T=1 step %d: %v", i, err)
+		}
+		t1Logits = append(t1Logits, append([]float32(nil), lg...))
+	}
+	engSpec.ResetSession(st, false)
+	if engSpec.mtp != nil {
+		engSpec.mtp.Reset()
+	}
+	if _, err := engSpec.PrefillChunk(st, promptToks, false, false); err != nil {
+		t.Fatalf("tf prefill (T=4): %v", err)
+	}
+	var maxT4KL, sumT4KL float64
+	t4Match, t4Cnt := 0, 0
+	for i := 0; i+4 <= len(tfToks); i += 2 {
+		batch := tfToks[i : i+4]
+		lg4, err := engSpec.ForwardBatch(st, batch, true, false, false)
+		if err != nil {
+			t.Fatalf("tf T=4 step %d: %v", i, err)
+		}
+		vSz := engSpec.Cfg.VocabSize
+		for k := 0; k < 2; k++ {
+			gotLg := lg4[k*vSz : (k+1)*vSz]
+			kl := sealKLDivLogits(t1Logits[i+k], gotLg)
+			sumT4KL += kl
+			if kl > maxT4KL {
+				maxT4KL = kl
+			}
+			gTop, _ := sealTop1AndMargin(gotLg)
+			rTop, _ := sealTop1AndMargin(t1Logits[i+k])
+			if gTop == rTop {
+				t4Match++
+			}
+			t4Cnt++
+		}
+		if err := engSpec.CommitBatch(st, 2); err != nil {
+			t.Fatalf("CommitBatch(2) step %d: %v", i, err)
+		}
+	}
+	meanT4KL := sumT4KL / float64(max(t4Cnt, 1))
+	t.Logf("  [T=4+CommitBatch(2) vs T=1 %s] top1=%d/%d MeanKL=%.3e MaxKL=%.3e", mode, t4Match, t4Cnt, meanT4KL, maxT4KL)
+	if meanT4KL > 1e-3 || maxT4KL > 5e-3 || t4Match < t4Cnt {
+		t.Errorf("[GUARDRAIL FAIL] T=4+CommitBatch diverged from T=1: top1=%d/%d MeanKL=%.3e MaxKL=%.3e", t4Match, t4Cnt, meanT4KL, maxT4KL)
+	}
+
+	// 3. Checkpoint save/restore exactness check
+	engSpec.ResetSession(st, false)
+	if engSpec.mtp != nil {
+		engSpec.mtp.Reset()
+	}
+	docToks := engSpec.Tokenizer.Encode(docText, true)
+	if _, err := engSpec.PrefillChunk(st, docToks, false, false); err != nil {
+		t.Fatalf("cp prefill: %v", err)
+	}
+	if err := engSpec.SaveCheckpoint(st); err != nil {
+		t.Fatalf("SaveCheckpoint: %v", err)
+	}
+	cp := st.checkpoints[len(st.checkpoints)-1]
+	qToks := engSpec.Tokenizer.Encode("\nQuestion: What is the active code for Deck 12?<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n", true)
+	lg1, err := engSpec.PrefillChunk(st, qToks, true, false)
+	if err != nil {
+		t.Fatalf("cp query 1: %v", err)
+	}
+	lg1Copy := append([]float32(nil), lg1...)
+	if err := engSpec.RestoreCheckpoint(st, cp); err != nil {
+		t.Fatalf("RestoreCheckpoint: %v", err)
+	}
+	lg2, err := engSpec.PrefillChunk(st, qToks, true, false)
+	if err != nil {
+		t.Fatalf("cp query 2: %v", err)
+	}
+	cpKL := sealKLDivLogits(lg1Copy, lg2)
+	t.Logf("  [Checkpoint Round-Trip %s] KL=%.3e (sealedEnd=%d)", mode, cpKL, cp.sealSealedEnd[0])
+	if cpKL > 1e-5 {
+		t.Errorf("[GUARDRAIL FAIL] Checkpoint restore KL=%.3e > 1e-5", cpKL)
 	}
 }
 

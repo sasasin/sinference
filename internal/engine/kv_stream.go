@@ -736,15 +736,27 @@ func (e *Engine) bindKVPrefillStage(ws *prefill.Workspace, T, pStart int, selInB
 		return false
 	}
 	lay := e.kvQuant.pageLayout()
+	if e.kvQuant.IsSealKV() {
+		if e.sealUseINT8Rot() {
+			lay = KVQuantINT8.pageLayout()
+		} else {
+			// SealKV Prefill stages decoded pages into ws.Buf10K as lossless rotated FP16 (4,096 B/page K + 4,096 B/page V)!
+			lay = kvPageLayout{kBytes: 4096, vBytes: 4096, kScBytes: 0, vScBytes: 0}
+		}
+	}
 	pageBytes := lay.kBytes + lay.vBytes + lay.kScBytes + lay.vScBytes
-	if e.kvQuant == KVQuantINT8 && ws != nil && ws.Buf10K != nil && e.kvSelPageToStage != nil && e.kvPfStageDesc != nil {
+	if (e.kvQuant == KVQuantINT8 || e.kvQuant.IsSealKV()) && ws != nil && ws.Buf10K != nil && e.kvSelPageToStage != nil && e.kvPfStageDesc != nil {
 		stageOff := uint64(0)
 		if !selInBuf6K {
 			stageOff = align64(uint64(T)*prefill.QSASelStride*4) + align64(uint64(T)*4)
 		}
 		if ws.Buf10K.Size > stageOff+256 {
 			capP := int((ws.Buf10K.Size - stageOff - 256) / pageBytes)
-			if capP >= 16384 || capP >= pStart {
+			minCap := 16384
+			if e.kvQuant.IsSealKV() {
+				minCap = 4096
+			}
+			if capP >= minCap || capP >= pStart {
 				if capP > pStart {
 					capP = pStart
 				}
@@ -760,6 +772,10 @@ func (e *Engine) bindKVPrefillStage(ws *prefill.Workspace, T, pStart int, selInB
 				return true
 			}
 		}
+	}
+	if e.kvQuant.IsSealKV() {
+		// Never allocate separate VRAM for SealKV stage; fall back cleanly to pipeSealAttnV5 if ws.Buf10K is tiny.
+		return false
 	}
 	if !e.ensureKVPrefillStage(pStart) {
 		return false
