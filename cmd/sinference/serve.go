@@ -75,7 +75,7 @@ func runServe(args []string, errOut io.Writer) int {
 	maxVRAMSegs := fs.Int("max-vram-segs", 0, "[advanced] manual upper cap on 512 MiB Tier-1 VRAM expert segments (0 = uncapped within VRAM keep)")
 	copyRAM := fs.Bool("copy-ram-experts", true, "[advanced] Phase 2 background O_DIRECT copy of complement experts into off-heap mmap segments")
 	kvCells := fs.Int("kv-resident", 32768, "[advanced] fixed VRAM resident KV cells per QSA layer (manual override)")
-	kvQuant := fs.String("kv-quant", "int8", "[advanced] KV cache quantization mode: int8 (default), k8v4 (-22.3% mem), q4_0 (-44.6% mem)")
+	kvQuant := fs.String("kv-quant", "int8", "[advanced] KV cache quantization mode: int8 (default), k8v4 (-22.3% mem), q4_0 (-44.6% mem), sealkv4 (-46.0% mem), sealkv42 (-58.3% mem), sealkv2 (-70.6% mem)")
 	optIn := fs.Int("optin", 1, "[advanced] Prefill quality/speed mode: 1 = fast INT8/Q16 OPTIN (default), 0 = strict deterministic FP32/FP16 Prefill")
 	cpuWorkers := fs.Int("cpu-workers", 0, "[advanced] physical-core AVX2 miss workers (0 = auto)")
 	auxCPUs := fs.String("aux-cpus", "auto", "[advanced] auxiliary logical CPU set for background threads (auto, off, or list like 12-23)")
@@ -268,9 +268,9 @@ func validateMemoryFlags(pressureUnloadSec, maxVRAMSegs, kvResident, maxCtx int,
 		return fmt.Errorf("-max-ctx must be >= 2048 (got %d)", maxCtx)
 	}
 	switch strings.ToLower(strings.TrimSpace(kvQuant)) {
-	case "int8", "k8v4", "q4_0":
+	case "int8", "k8v4", "q4_0", "sealkv4", "sealkv42", "sealkv2":
 	default:
-		return fmt.Errorf("-kv-quant must be one of int8, k8v4, q4_0 (got %q)", kvQuant)
+		return fmt.Errorf("-kv-quant must be one of int8, k8v4, q4_0, sealkv4, sealkv42, sealkv2 (got %q)", kvQuant)
 	}
 	return nil
 }

@@ -2245,66 +2245,79 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 
 			// Ensure VRAM slots for newly written KV pages [pStart..pEnd] (preserving partial head page from SysRAM if basePos%4!=0!)
 			ks := st.kvLayers[l]
-			pStart, pEnd, errKVW := e.ensureKVWritePages(st, l, basePos, T)
-			if errKVW != nil {
-				return nil, errKVW
-			}
-			nWriteP := pEnd - pStart + 1
-			if err := e.ensureKVIndexMaps(nWriteP); err != nil {
-				return nil, err
-			}
-			for pi := 0; pi < nWriteP; pi++ {
-				e.hKVSlotMap[pi] = uint32(ks.pageToSlot[pStart+pi])
-			}
-			// Fast path (totalPos <= residentCells): verify prefix pages [0..pStart-1] are mapped (100% hit -> 0.00 ms!)
-			if (basePos + T) <= st.residentCells {
-				var prefMiss []int32
-				for p := 0; p < pStart; p++ {
-					if ks.pageToSlot[p] < 0 {
-						prefMiss = append(prefMiss, int32(p))
-					}
+			pStart := basePos / 4
+			var nWriteP int
+			var pcGath spirv.KVPageTransferPushConst
+			deferPCIeUplink := false
+			if e.kvQuant.IsSealKV() {
+				e.vkCtx.CmdBarrierCompute(e.cbA)
+				if errSeal := e.cmdSealKVPrepAndSeal(e.cbA, st, l, gl, basePos, T, ws.Buf12K.BDA, kCurBDA, vCurBDA, chunkPos3DAddr, false); errSeal != nil {
+					return nil, errSeal
 				}
-				if len(prefMiss) > 0 {
-					var mSlots []uint32
-					for _, lp := range prefMiss {
-						vs, _ := ks.PinOrAlloc(lp)
-						mSlots = append(mSlots, uint32(vs))
-					}
-					if err := e.stageMissPagesToVRAM(st, l, prefMiss, mSlots, false); err != nil {
-						return nil, err
-					}
-				}
-			}
-
-			// PrefillQSANormRoPEKV: Zero-LDS, zero-barrier 8-heads/WG Q/K RMSNorm + YaRN/3D M-RoPE + Paged KV write!
-			pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
-				QFullAddr: ws.Buf12K.BDA, KInAddr: kCurBDA, VInAddr: vCurBDA,
-				QNormWAddr: gl.attnQNorm, KNormWAddr: gl.attnKNorm,
-				KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
-				KScaleAddr: st.qsaKScale[l].BDA, VScaleAddr: st.qsaVScale[l].BDA,
-				BasePos: uint32(basePos), ResidentCells: uint32(st.residentCells),
-				PageToSlotAddr:  ks.pageToSlotBuf.BDA,
-				RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
-				RoPEMScale:      e.ropeMScale,
-				KVFlags:         e.kvFlags,
-				Pos3DAddr:       chunkPos3DAddr,
-			}
-			if e.kvQuant == KVQuantINT8 {
-				e.vkCtx.CmdBindDispatch(e.cbA, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
 			} else {
-				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSANormQuant, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
-			}
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-			// Direct Zero-Copy GPU Write-Through: gather newly written KV pages straight into SysRAM GTT backing store!
-			// On long-context GPU-indexer paths, defer GPU->Host PCIe writes (KVGather + QSAPooledK mirror) right
-			// before QSAAttnV5 (no barrier) to overlap full-duplex PCIe uplink with QSAAttnV5's 25 ms GDDR6/downlink window!
-			pcGath := e.kvDirectTransferPC(st, l, e.kvSlotMapBuf.BDA, 0, pStart, nWriteP)
-			deferPCIeUplink := gpuIdxAligned && !shortCtx
-			if !deferPCIeUplink {
-				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), uint32(nWriteP), 1, 1)
-			}
-			if pStart+nWriteP > ks.touchedPages {
-				ks.touchedPages = pStart + nWriteP
+				var pEnd int
+				var errKVW error
+				pStart, pEnd, errKVW = e.ensureKVWritePages(st, l, basePos, T)
+				if errKVW != nil {
+					return nil, errKVW
+				}
+				nWriteP = pEnd - pStart + 1
+				if err := e.ensureKVIndexMaps(nWriteP); err != nil {
+					return nil, err
+				}
+				for pi := 0; pi < nWriteP; pi++ {
+					e.hKVSlotMap[pi] = uint32(ks.pageToSlot[pStart+pi])
+				}
+				// Fast path (totalPos <= residentCells): verify prefix pages [0..pStart-1] are mapped (100% hit -> 0.00 ms!)
+				if (basePos + T) <= st.residentCells {
+					var prefMiss []int32
+					for p := 0; p < pStart; p++ {
+						if ks.pageToSlot[p] < 0 {
+							prefMiss = append(prefMiss, int32(p))
+						}
+					}
+					if len(prefMiss) > 0 {
+						var mSlots []uint32
+						for _, lp := range prefMiss {
+							vs, _ := ks.PinOrAlloc(lp)
+							mSlots = append(mSlots, uint32(vs))
+						}
+						if err := e.stageMissPagesToVRAM(st, l, prefMiss, mSlots, false); err != nil {
+							return nil, err
+						}
+					}
+				}
+
+				// PrefillQSANormRoPEKV: Zero-LDS, zero-barrier 8-heads/WG Q/K RMSNorm + YaRN/3D M-RoPE + Paged KV write!
+				pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+					QFullAddr: ws.Buf12K.BDA, KInAddr: kCurBDA, VInAddr: vCurBDA,
+					QNormWAddr: gl.attnQNorm, KNormWAddr: gl.attnKNorm,
+					KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
+					KScaleAddr: st.qsaKScale[l].BDA, VScaleAddr: st.qsaVScale[l].BDA,
+					BasePos: uint32(basePos), ResidentCells: uint32(st.residentCells),
+					PageToSlotAddr:  ks.pageToSlotBuf.BDA,
+					RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+					RoPEMScale:      e.ropeMScale,
+					KVFlags:         e.kvFlags,
+					Pos3DAddr:       chunkPos3DAddr,
+				}
+				if e.kvQuant == KVQuantINT8 {
+					e.vkCtx.CmdBindDispatch(e.cbA, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
+				} else {
+					e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSANormQuant, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
+				}
+				e.vkCtx.CmdBarrierCompute(e.cbA)
+				// Direct Zero-Copy GPU Write-Through: gather newly written KV pages straight into SysRAM GTT backing store!
+				// On long-context GPU-indexer paths, defer GPU->Host PCIe writes (KVGather + QSAPooledK mirror) right
+				// before QSAAttnV5 (no barrier) to overlap full-duplex PCIe uplink with QSAAttnV5's 25 ms GDDR6/downlink window!
+				pcGath = e.kvDirectTransferPC(st, l, e.kvSlotMapBuf.BDA, 0, pStart, nWriteP)
+				deferPCIeUplink = gpuIdxAligned && !shortCtx
+				if !deferPCIeUplink {
+					e.vkCtx.CmdBindDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), uint32(nWriteP), 1, 1)
+				}
+				if pStart+nWriteP > ks.touchedPages {
+					ks.touchedPages = pStart + nWriteP
+				}
 			}
 
 			if gpuIdxAligned {
@@ -2412,7 +2425,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						ps.pQSACoarseTopC != nil && ps.pQSAScorerS8IndV4 != nil &&
 						ws.QSAGroupMax != nil && ws.QSAGroupMax.Size >= (32<<20)
 
-					useSelectiveStage := e.optInFast && (basePos+T) > st.residentCells && pStart > 0 && ks.sysSegCount > 0 && pStart <= ks.touchedPages && e.kvSelUsedBits != nil && e.bindKVPrefillStage(ws, T, pStart, selInBuf6K)
+					useSelectiveStage := !e.kvQuant.IsSealKV() && e.optInFast && (basePos+T) > st.residentCells && pStart > 0 && ks.sysSegCount > 0 && pStart <= ks.touchedPages && e.kvSelUsedBits != nil && e.bindKVPrefillStage(ws, T, pStart, selInBuf6K)
 					batchT := ws.QSAScoreBatchTokens()
 					if useCoarseToFine {
 						batchT = qsaCoarseFineBatchT
@@ -2924,7 +2937,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							pooledF32BDA = ws.QSAPooledKDev.BDA
 						}
 					}
-					useSelectiveStage := e.optInFast && (basePos+T) > st.residentCells && pStart > 0 && ks.sysSegCount > 0 && pStart <= ks.touchedPages && e.kvSelUsedBits != nil && e.bindKVPrefillStage(ws, T, pStart, selInBuf6K)
+					useSelectiveStage := !e.kvQuant.IsSealKV() && e.optInFast && (basePos+T) > st.residentCells && pStart > 0 && ks.sysSegCount > 0 && pStart <= ks.touchedPages && e.kvSelUsedBits != nil && e.bindKVPrefillStage(ws, T, pStart, selInBuf6K)
 					var usedBitsBDA uint64
 					if useSelectiveStage {
 						usedBitsBDA = e.kvSelUsedBits.BDA
@@ -3504,7 +3517,12 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState
 		SysVScaleAddr:  sysVSc,
 		OutScaleAddr:   outScAddr,
 	}
-	if useExactFP32Attn {
+	if e.kvQuant.IsSealKV() {
+		qAddr := ws.Buf12K.BDA + uint64(tOff)*uint64(cfg.NHead*2*cfg.HeadDim)*4
+		sAddr := selBDA + uint64(tOff)*prefill.QSASelStride*4
+		wAddr := widthsBDA + uint64(tOff)*4
+		e.cmdSealKVAttention(cb, st, l, qAddr, sAddr, wAddr, outAddr, prefill.QSASelStride, uint32(subT), padFlag)
+	} else if useExactFP32Attn {
 		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(subT), 1)
 	} else if e.kvQuant == KVQuantINT8 {
 		e.vkCtx.CmdBindDispatch(cb, ps.pQSAAttn, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHeadKV), uint32(subT), 1)

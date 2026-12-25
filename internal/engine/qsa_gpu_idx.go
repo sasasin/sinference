@@ -868,9 +868,14 @@ func (e *Engine) scheduleAsyncKVPromote(st *SessionState, basePos, T int, prof *
 				continue
 			}
 			row := e.hDecIdxChosen[baseOff+t*512 : baseOff+(t+1)*512]
+			sealMinP, sealMaxP := 0, ks.touchedPages
+			if e.kvQuant.IsSealKV() && l < len(st.sealLayers) && st.sealLayers[l] != nil {
+				sealMinP = spirv.SealKVSinkTokens / 4
+				sealMaxP = st.sealLayers[l].sealedEnd / 4
+			}
 			for _, b32 := range row {
 				p := int(b32)
-				if p < 0 || p >= ks.touchedPages || p >= len(e.qsaNeedGen) {
+				if p < sealMinP || p >= sealMaxP || p >= ks.touchedPages || p >= len(e.qsaNeedGen) {
 					continue
 				}
 				if e.qsaNeedGen[p] == gen {

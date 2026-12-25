@@ -35,9 +35,10 @@ type PrefixCheckpoint struct {
 	// zero 300+ MiB Go heap copies!)
 	idxDead      [12][]float32
 	idxPoolCount [12]int
-	idxKTail     [12][][]float32 // trailing (Pos % 4) unpooled raw K rows
-	idxKRawLen   int
-	mtpIdxKTail  [][]float32 // trailing unpooled raw K rows for MTP Drafter
+	idxKTail      [12][][]float32 // trailing (Pos % 4) unpooled raw K rows
+	idxKRawLen    int
+	mtpIdxKTail   [][]float32 // trailing unpooled raw K rows for MTP Drafter
+	sealSealedEnd [12]int     // SealKV sealed token boundary per QSA layer
 }
 
 func mmapOffHeapBytes(sz uint64) ([]byte, error) {
@@ -106,6 +107,9 @@ func (e *Engine) checkpointGPUSlabBytes(st *SessionState) uint64 {
 		if !e.layers[l].isQSA {
 			total += align64(st.gdnStateBufs[l].Size)
 			total += align64(st.gdnHistBufs[l].Size)
+		} else if l < len(st.sealLayers) && st.sealLayers[l] != nil {
+			total += align64(st.sealLayers[l].sinkBuf.Size)
+			total += align64(st.sealLayers[l].winBuf.Size)
 		}
 	}
 	return total
@@ -194,6 +198,12 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 			off += align64(st.gdnStateBufs[l].Size)
 			e.cmdCopyBytes(e.cbA, st.gdnHistBufs[l].BDA, e.cpStageBuf.BDA+off, st.gdnHistBufs[l].Size)
 			off += align64(st.gdnHistBufs[l].Size)
+		} else if l < len(st.sealLayers) && st.sealLayers[l] != nil {
+			sl := st.sealLayers[l]
+			e.cmdCopyBytes(e.cbA, sl.sinkBuf.BDA, e.cpStageBuf.BDA+off, sl.sinkBuf.Size)
+			off += align64(sl.sinkBuf.Size)
+			e.cmdCopyBytes(e.cbA, sl.winBuf.BDA, e.cpStageBuf.BDA+off, sl.winBuf.Size)
+			off += align64(sl.winBuf.Size)
 		}
 	}
 	if err := e.vkCtx.EndCmd(e.cbA); err != nil {
@@ -229,6 +239,9 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 			continue
 		}
 		qi := e.qsaLayerIdx[l]
+		if l < len(st.sealLayers) && st.sealLayers[l] != nil {
+			cp.sealSealedEnd[qi] = st.sealLayers[l].sealedEnd
+		}
 		cp.idxDead[qi] = append([]float32(nil), st.idxDead[l]...)
 		nP := len(st.idxPooled[l]) / kd
 		cp.idxPoolCount[qi] = nP
@@ -330,6 +343,12 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 			off += align64(st.gdnStateBufs[l].Size)
 			e.cmdCopyBytes(e.cbA, e.cpStageBuf.BDA+off, st.gdnHistBufs[l].BDA, st.gdnHistBufs[l].Size)
 			off += align64(st.gdnHistBufs[l].Size)
+		} else if l < len(st.sealLayers) && st.sealLayers[l] != nil {
+			sl := st.sealLayers[l]
+			e.cmdCopyBytes(e.cbA, e.cpStageBuf.BDA+off, sl.sinkBuf.BDA, sl.sinkBuf.Size)
+			off += align64(sl.sinkBuf.Size)
+			e.cmdCopyBytes(e.cbA, e.cpStageBuf.BDA+off, sl.winBuf.BDA, sl.winBuf.Size)
+			off += align64(sl.winBuf.Size)
 		}
 	}
 	if err := e.vkCtx.EndCmd(e.cbA); err != nil {
@@ -380,7 +399,12 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 				st.idxKRaw[l].Append(nil)
 			}
 		}
-		if st.kvLayers[l] != nil {
+		if l < len(st.sealLayers) && st.sealLayers[l] != nil {
+			st.sealLayers[l].sealedEnd = cp.sealSealedEnd[qi]
+			if st.kvLayers[l] != nil {
+				st.kvLayers[l].RollbackToPos(cp.sealSealedEnd[qi])
+			}
+		} else if st.kvLayers[l] != nil {
 			st.kvLayers[l].RollbackToPos(cp.Pos)
 		}
 	}
