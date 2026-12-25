@@ -496,11 +496,14 @@ func QSAPrefillAttnCoopShader() []uint32 {
 	cfInvSqrt256 := kb.M.ConstantF32(kb.TF32, float32(1.0/math.Sqrt(256.0)))
 	cfNegInf := kb.M.ConstantF32(kb.TF32, -3.4028234e38)
 
-	// Initialize online softmax state M[0..15] = -inf, L[0..15] = 0, pad smemQ rows 12..15 = 0
+	// Initialize online softmax state M[0..15] = -inf, L[0..15] = 0, pad smemQ/smemSc rows 12..15 = 0
+	// (never touch smemSc[0..11] here — raced with Waves 1..3 writing qSc!)
 	kb.If(kb.ULt(lid, c16), func() {
 		kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c48, lid), cfNegInf)
 		kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c64, lid), kb.CF0)
-		kb.StoreSharedF32(smemSc, ptrSSc, lid, kb.CF0)
+		kb.If(kb.UGe(lid, kb.M.ConstantU32(kb.TU32, 12)), func() {
+			kb.StoreSharedF32(smemSc, ptrSSc, lid, kb.CF0)
+		})
 	})
 	kb.ForU32(lid, c256, c128, func(i uint32) {
 		kb.StoreSharedU32(smemQ, ptrSQ, kb.IAdd(kb.M.ConstantU32(kb.TU32, 12*64), i), kb.C0)

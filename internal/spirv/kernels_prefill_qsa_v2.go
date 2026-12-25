@@ -756,9 +756,11 @@ func QSAPrefillAttnV2Shader() []uint32 {
 	cfInvSqrt256 := kb.M.ConstantF32(kb.TF32, float32(1.0/math.Sqrt(256.0)))
 	cfNegInf := kb.M.ConstantF32(kb.TF32, -3.4028234e38)
 
-	// Init online softmax state & zero-pad rows 12..15
+	// Init online softmax state & zero-pad rows 12..15 (never touch smemSc[0..11] here — raced with Waves 1..5 writing qSc!)
 	kb.If(kb.ULt(lid, c16), func() {
-		kb.StoreSharedF32(smemSc, ptrSSc, lid, kb.CF0)
+		kb.If(kb.UGe(lid, kb.M.ConstantU32(kb.TU32, 12)), func() {
+			kb.StoreSharedF32(smemSc, ptrSSc, lid, kb.CF0)
+		})
 		kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c16, lid), cfNegInf)
 		kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c32, lid), kb.CF0)
 	})
@@ -1162,9 +1164,11 @@ func QSAPrefillAttnV3Shader() []uint32 {
 	cfInvSqrt256 := kb.M.ConstantF32(kb.TF32, float32(1.0/math.Sqrt(256.0)))
 	cfNegInf := kb.M.ConstantF32(kb.TF32, -3.4028234e38)
 
-	// Init online softmax state & zero-pad rows 12..15
+	// Init online softmax state & zero-pad rows 12..15 (never touch smemSc[0..11] here — raced with Waves 1..5 writing qSc!)
 	kb.If(kb.ULt(lid, c16), func() {
-		kb.StoreSharedF32(smemSc, ptrSSc, lid, kb.CF0)
+		kb.If(kb.UGe(lid, kb.M.ConstantU32(kb.TU32, 12)), func() {
+			kb.StoreSharedF32(smemSc, ptrSSc, lid, kb.CF0)
+		})
 		kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c16, lid), cfNegInf)
 		kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c32, lid), kb.CF0)
 	})
@@ -1536,9 +1540,11 @@ func QSAPrefillAttnV4Shader() []uint32 {
 	cfScaleLog2 := kb.M.ConstantF32(kb.TF32, float32(math.Log2E/math.Sqrt(256.0)))
 	cfNegInf := kb.M.ConstantF32(kb.TF32, -3.4028234e38)
 
-	// Init online softmax state & zero-pad smemP rows 12..15
+	// Init online softmax state & zero-pad smemP rows 12..15 (never touch smemSc[0..11] here — raced with Waves 1..5 writing qSc!)
 	kb.If(kb.ULt(lid, c16), func() {
-		kb.StoreSharedF32(smemSc, ptrSSc, lid, kb.CF0)
+		kb.If(kb.UGe(lid, kb.M.ConstantU32(kb.TU32, 12)), func() {
+			kb.StoreSharedF32(smemSc, ptrSSc, lid, kb.CF0)
+		})
 		kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c16, lid), cfNegInf)
 		kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c32, lid), kb.CF0)
 	})
@@ -2061,8 +2067,11 @@ func qsaPrefillAttnV5Shader(isRotated bool) []uint32 {
 	cfScaleLog2 := kb.M.ConstantF32(kb.TF32, float32(math.Log2E/math.Sqrt(256.0)))
 	cfNegInf := kb.M.ConstantF32(kb.TF32, -3.4028234e38)
 
+	// Never touch smemSc[0..11] here — Wave 0 writing 0.0 raced with Waves 1..5 writing qSc[2..11]!
 	kb.If(kb.ULt(lid, c16), func() {
-		kb.StoreSharedF32(smemSc, ptrSSc, lid, kb.CF0)
+		kb.If(kb.UGe(lid, c12), func() {
+			kb.StoreSharedF32(smemSc, ptrSSc, lid, kb.CF0)
+		})
 		kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c16, lid), cfNegInf)
 		kb.StoreSharedF32(smemSc, ptrSSc, kb.IAdd(c32, lid), kb.CF0)
 	})

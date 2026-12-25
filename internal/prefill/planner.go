@@ -358,6 +358,11 @@ type Workspace struct {
 
 // EstimateWorkspaceBytes returns the pure DEVICE_LOCAL VRAM bytes required by NewWorkspace(maxT).
 func EstimateWorkspaceBytes(maxT int) uint64 {
+	return EstimateWorkspaceBytesExtra(maxT, 0)
+}
+
+// EstimateWorkspaceBytesExtra returns the pure DEVICE_LOCAL VRAM bytes required by NewWorkspaceWithExtraBuf10K.
+func EstimateWorkspaceBytesExtra(maxT int, extraBuf10K uint64) uint64 {
 	if maxT < 64 {
 		maxT = 64
 	}
@@ -375,11 +380,17 @@ func EstimateWorkspaceBytes(maxT int) uint64 {
 		12288*2560*2 + // WFP16 (60 MiB)
 			MoEGroupMaxJobs*48 + MoEGroupMaxTiles*8, // Grouped Fused MoE descriptors (~180 KB)
 	)
-	return T*perTok + fixed
+	return T*perTok + fixed + align64(extraBuf10K)
 }
 
 // NewWorkspace allocates the dedicated `own_region` Prefill workspace for up to maxT tokens.
 func NewWorkspace(vkCtx *vk.Context, maxT int) (*Workspace, error) {
+	return NewWorkspaceWithExtraBuf10K(vkCtx, maxT, 0)
+}
+
+// NewWorkspaceWithExtraBuf10K allocates the Prefill workspace with optional extra bytes appended to Buf10K
+// (used by SealKV >=512K sessions so 2-tier Stage-1 + Stage-2 holds 252K+ pages for 1-chunk 960K+18K!).
+func NewWorkspaceWithExtraBuf10K(vkCtx *vk.Context, maxT int, extraBuf10K uint64) (*Workspace, error) {
 	if maxT < 64 {
 		maxT = 64
 	}
@@ -479,7 +490,7 @@ func NewWorkspace(vkCtx *vk.Context, maxT int) (*Workspace, error) {
 		w.Close()
 		return nil, err
 	}
-	if w.Buf10K, err = allocDev(T * 10240 * 4); err != nil {
+	if w.Buf10K, err = allocDev(T*10240*4 + align64(extraBuf10K)); err != nil {
 		w.Close()
 		return nil, err
 	}

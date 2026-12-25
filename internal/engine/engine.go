@@ -3157,7 +3157,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			// Only coalesce a tiny 1..MaxBatchT remainder when it would otherwise force an extra
 			// full-model PCIe expert streaming pass (account for head-start chunk 0 when PLE is active).
 			remLen := len(toPrefill)
-			if hasPLE && len(toPrefill) >= 6144 && predMax >= 4096 {
+			if hasPLE && e.pleType == gguf.TypeBF16 && (e.pf == nil || e.pf.ws == nil || e.pf.ws.MaxTokens() < len(toPrefill)) && len(toPrefill) > predMax && predMax >= 4096 {
 				if ps := planPrefillSpans(len(toPrefill), predMax, true); len(ps) >= 2 {
 					remLen = len(toPrefill) - (ps[0].End - ps[0].Start)
 				}

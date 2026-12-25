@@ -219,16 +219,29 @@ func TestGemmS8Coop128x128R9700(t *testing.T) {
 	qp, _ := ctx.CreateTimestampPool(4)
 	defer ctx.DestroyQueryPool(qp)
 
-	bench := func(name string, p *vk.ComputePipeline, bm, bn, bk uint32) {
+	allocDevF32 := func(n int, val float32) *vk.Buffer {
+		b, err := ctx.CreateBuffer(uint64(n)*4, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		if err != nil {
+			b = mkHost(n * 4)
+		} else if _, err := ctx.MapBuffer(b); err != nil {
+			t.Fatal(err)
+		}
+		sl := unsafe.Slice((*float32)(b.Mapped), n)
+		for i := range sl {
+			sl[i] = val
+		}
+		return b
+	}
+	bench := func(name string, p *vk.ComputePipeline, bm, bn, bk, fl uint32) {
 		dX := allocDev(uint64(bm) * uint64(bk))
 		dW := allocDev(uint64(bn) * uint64(bk))
 		dY := allocDev(uint64(bm) * uint64(bn) * 4)
-		dXS := allocDev(uint64(bm) * uint64(bk/256) * 4)
-		dWS := allocDev(uint64(bn) * uint64(bk/256) * 4)
+		dXS := allocDevF32(int(bm*(bk/256)), 0.01)
+		dWS := allocDevF32(int(bn*(bk/256)), 0.01)
 		defer func() {
 			ctx.DestroyBuffer(dX); ctx.DestroyBuffer(dW); ctx.DestroyBuffer(dY); ctx.DestroyBuffer(dXS); ctx.DestroyBuffer(dWS)
 		}()
-		pc := PrefillGemmPushConst{XAddr: dX.BDA, WAddr: dW.BDA, YAddr: dY.BDA, XScaleAddr: dXS.BDA, WScaleAddr: dWS.BDA, M: bm, N: bn, K: bk, Scale: 1.0}
+		pc := PrefillGemmPushConst{XAddr: dX.BDA, WAddr: dW.BDA, YAddr: dY.BDA, XScaleAddr: dXS.BDA, WScaleAddr: dWS.BDA, M: bm, N: bn, K: bk, Scale: 1.0, Flags: fl}
 		run := func() float64 {
 			_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
 			ctx.CmdResetQueries(cb, qp, 0, 4)
@@ -247,11 +260,13 @@ func TestGemmS8Coop128x128R9700(t *testing.T) {
 		tops := (2.0 * float64(bm) * float64(bn) * float64(bk)) / (ms * 1e9)
 		t.Logf("Bench %-22s (%dx%dx%d): %.2f ms -> %.1f TOPS!", name, bm, bn, bk, ms, tops)
 	}
-	bench("128x128_Row attnQKV", pGRow, 18432, 10240, 2560)
-	bench("128x128_256 attnQKV", pG256, 18432, 10240, 2560)
-	bench("128x128_256 ssmOut", pG256, 18432, 2560, 6144)
-	bench("128x128_256 attnGate", pG256, 18432, 6144, 2560)
-	bench("128x128_Row attnGate", pGRow, 18432, 6144, 2560)
+	bench("128x128_256 attnQKV_F16", pG256, 18432, 10240, 2560, 4)
+	bench("128x128_Row attnQKV_F16", pGRow, 18432, 10240, 2560, 4)
+	bench("128x128_256 ssmOut", pG256, 18432, 2560, 6144, 0)
+	bench("128x128_Row ssmOut", pGRow, 18432, 2560, 6144, 0)
+	bench("128x128_256 attnGate", pG256, 18432, 6144, 2560, 0)
+	bench("128x128_Row attnGate", pGRow, 18432, 6144, 2560, 0)
+	bench("128x128_Row ffnDnSh", pGRow, 18432, 2560, 1280, 0)
 
 	g512SPV := GemmS8Coop128x128BlockShader(512)
 	validateSPIRVIfToolAvailable(t, "GemmS8_128x128_512", g512SPV)
@@ -261,9 +276,9 @@ func TestGemmS8Coop128x128R9700(t *testing.T) {
 	}
 	defer ctx.DestroyComputePipeline(pG512)
 	logStats("GemmS8_128x128_512", pG512)
-	bench("128x128_512 attnQKV", pG512, 18432, 10240, 2560)
-	bench("128x128_512 ssmOut", pG512, 18432, 2560, 6144)
-	bench("128x128_512 attnGate", pG512, 18432, 6144, 2560)
+	bench("128x128_512 attnQKV_F16", pG512, 18432, 10240, 2560, 4)
+	bench("128x128_512 ssmOut", pG512, 18432, 2560, 6144, 0)
+	bench("128x128_512 attnGate", pG512, 18432, 6144, 2560, 0)
 
 	g64SPV := GemmS8Coop64x128Per256Shader()
 	validateSPIRVIfToolAvailable(t, "GemmS8_64x128_256", g64SPV)

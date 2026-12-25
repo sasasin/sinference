@@ -951,3 +951,152 @@ func TestPrefillQSAScorerS8V3R9700(t *testing.T) {
 	t.Logf("164K Peak-Clock (1024x46592, x216): V2_F32=%.3f (%.1f ms) | V2_F16Q=%.3f (%.1f ms) | V3_S8_64x128_F32K=%.3f (%.1f ms) | V3_S8_64x128_S8K=%.3f (%.1f ms) -> %.2fx FASTER!",
 		msV2F32, msV2F32*216, msV2F16, msV2F16*216, msV3F32K, msV3F32K*216, msV3S8K, msV3S8K*216, msV2F16/msV3S8K)
 }
+
+// TestQSAPrefillAttnV5SmemScDeterminismR9700 is a regression test for the smemSc[0..11] LDS data race
+// across QSAPrefillAttnCoop/V2/V3/V4/V5/V5Rot, where Wave 0 zeroed smemSc[0..11] concurrently with
+// Waves 1..5 writing qSc[2..11]. Saturates all 64 CUs across 6 back-to-back runs and asserts 0-bit
+// determinism and full agreement across all 24 query heads.
+func TestQSAPrefillAttnV5SmemScDeterminismR9700(t *testing.T) {
+	ctx, err := vk.NewContext()
+	if err != nil {
+		t.Skipf("Vulkan unavailable: %v", err)
+	}
+	defer ctx.Close()
+	pool, err := ctx.CreateCommandPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.DestroyCommandPool(pool)
+	cb, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pcSz := uint32(unsafe.Sizeof(QSAAttentionBatchPushConst{}))
+	pV5, err := ctx.CreateComputePipeline(QSAPrefillAttnV5Shader(), pcSz, 32)
+	if err != nil {
+		t.Fatalf("compile QSAPrefillAttnV5: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pV5)
+	pV5Rot, err := ctx.CreateComputePipeline(QSAPrefillAttnV5RotShader(), pcSz, 32)
+	if err != nil {
+		t.Fatalf("compile QSAPrefillAttnV5Rot: %v", err)
+	}
+	defer ctx.DestroyComputePipeline(pV5Rot)
+
+	mkHost := func(bytes uint64) *vk.Buffer {
+		b, err := ctx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ctx.MapBuffer(b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	const (
+		T      = 256
+		res    = 512
+		width  = 256
+		stride = 260
+	)
+	qFull := mkHost(T * 12288 * 4)
+	kCache := mkHost(res * 2 * 256)
+	vCache := mkHost(res * 2 * 256)
+	kSc := mkHost(res * 2 * 4)
+	vSc := mkHost(res * 2 * 4)
+	sel := mkHost(T * stride * 4)
+	widths := mkHost(T * 4)
+	outA := mkHost(T * 6144 * 4)
+	outB := mkHost(T * 6144 * 4)
+	defer func() {
+		for _, b := range []*vk.Buffer{qFull, kCache, vCache, kSc, vSc, sel, widths, outA, outB} {
+			ctx.DestroyBuffer(b)
+		}
+	}()
+
+	rng := rand.New(rand.NewSource(9700))
+	for i, s := 0, unsafe.Slice((*float32)(qFull.Mapped), T*12288); i < len(s); i++ {
+		s[i] = float32(rng.NormFloat64() * 0.6)
+	}
+	for i, s := 0, unsafe.Slice((*int8)(kCache.Mapped), res*2*256); i < len(s); i++ {
+		s[i] = int8(rng.Intn(255) - 127)
+	}
+	for i, s := 0, unsafe.Slice((*int8)(vCache.Mapped), res*2*256); i < len(s); i++ {
+		s[i] = int8(rng.Intn(255) - 127)
+	}
+	for i, s := 0, unsafe.Slice((*float32)(kSc.Mapped), res*2); i < len(s); i++ {
+		s[i] = float32(0.015 + rng.Float64()*0.02)
+	}
+	for i, s := 0, unsafe.Slice((*float32)(vSc.Mapped), res*2); i < len(s); i++ {
+		s[i] = float32(0.015 + rng.Float64()*0.02)
+	}
+	selS := unsafe.Slice((*uint32)(sel.Mapped), T*stride)
+	wS := unsafe.Slice((*uint32)(widths.Mapped), T)
+	for ti := 0; ti < T; ti++ {
+		wS[ti] = width
+		for j := 0; j < width; j++ {
+			selS[ti*stride+j] = uint32((j*3 + ti*5) % res)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		pipe *vk.ComputePipeline
+	}{
+		{"V5", pV5},
+		{"V5Rot", pV5Rot},
+	} {
+		pcA := QSAAttentionBatchPushConst{
+			QFullAddr: qFull.BDA, KCacheAddr: kCache.BDA, VCacheAddr: vCache.BDA,
+			KScaleAddr: kSc.BDA, VScaleAddr: vSc.BDA, SelAddr: sel.BDA, WidthsAddr: widths.BDA,
+			OutAddr: outA.BDA, SelStride: stride,
+		}
+		pcB := pcA
+		pcB.OutAddr = outB.BDA
+
+		// Reference run into outA
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, tc.pipe, unsafe.Pointer(&pcA), pcSz, 2, T, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+		refBits := append([]uint32(nil), unsafe.Slice((*uint32)(outA.Mapped), T*6144)...)
+
+		// Verify all 24 query heads have non-zero output (zeroed qSc would collapse output to uniform mean / 0 variance)
+		refF32 := unsafe.Slice((*float32)(outA.Mapped), T*6144)
+		for h := 0; h < 24; h++ {
+			var norm2 float64
+			for d := 0; d < 256; d++ {
+				v := float64(refF32[h*256+d])
+				norm2 += v * v
+			}
+			if norm2 < 1e-6 || math.IsNaN(norm2) {
+				t.Fatalf("%s head %d collapsed (norm2=%g)", tc.name, h, norm2)
+			}
+		}
+
+		// Repeat 6 times back-to-back into outB and assert 0 bit differences
+		for rep := 0; rep < 6; rep++ {
+			_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+			ctx.CmdBindDispatch(cb, tc.pipe, unsafe.Pointer(&pcB), pcSz, 2, T, 1)
+			_ = ctx.EndCmd(cb)
+			if err := ctx.SubmitAndWait(0, cb); err != nil {
+				t.Fatal(err)
+			}
+			gotBits := unsafe.Slice((*uint32)(outB.Mapped), T*6144)
+			diffs := 0
+			for i := range refBits {
+				if refBits[i] != gotBits[i] {
+					diffs++
+				}
+			}
+			if diffs > 0 {
+				t.Fatalf("%s rep %d non-deterministic smemSc race: %d/%d bit diffs", tc.name, rep, diffs, len(refBits))
+			}
+		}
+		t.Logf("QSAPrefillAttn%s T=%d x 6 reps: 0/%d bit diffs (smemSc DETERMINISM PASS)", tc.name, T, len(refBits))
+	}
+}

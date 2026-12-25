@@ -91,6 +91,7 @@ type prefillState struct {
 	pCompressQ16       *vk.ComputePipeline
 	pHCWriteNormQ16    *vk.ComputePipeline
 	pGDNConv           *vk.ComputePipeline
+	pGDNConvF16        *vk.ComputePipeline
 	pGDNConvHist       *vk.ComputePipeline
 	pGDNChunkPrep      *vk.ComputePipeline
 	pGDNChunkPrepF16   *vk.ComputePipeline
@@ -155,7 +156,7 @@ func (e *Engine) closePrefill() {
 			ps.pGemmS8Row, ps.pGemmS8256, ps.pGemmFP16F16X, ps.pGemmFP16F16XFast, ps.pGemmFP16F32W, ps.pHCDownInj, ps.pHCDownInjSmall, ps.pHCUpMixQ256,
 			ps.pSwiGLUF16, ps.pWaveReduce, ps.pRouterTop10, ps.pDotRowF32,
 			ps.pPLEDecodeIQ4NL, ps.pPLEDecodeQ8_0, ps.pPLEDecodeBF16, ps.pPLEPrep, ps.pPLEConvAdd, ps.pBroadcastEmb, ps.pBroadcastEmbIQ4XS, ps.pMTPEmbNormF16, ps.pCompressQ16, ps.pHCWriteNormQ16,
-			ps.pGDNConv, ps.pGDNConvHist, ps.pGDNChunkPrep, ps.pGDNChunkPrepF16, ps.pGDNChunkState, ps.pGDNChunkStateF16, ps.pGDNChunkOut, ps.pGDNChunkOutF16, ps.pGDNChunkOutS8,
+			ps.pGDNConv, ps.pGDNConvF16, ps.pGDNConvHist, ps.pGDNChunkPrep, ps.pGDNChunkPrepF16, ps.pGDNChunkState, ps.pGDNChunkStateF16, ps.pGDNChunkOut, ps.pGDNChunkOutF16, ps.pGDNChunkOutS8,
 			ps.pQSAIdxPoolK, ps.pQSAIdxNormQ, ps.pQSAQuantPoolK, ps.pPrefillQSANorm, ps.pQSAScorer, ps.pQSAScorerS8, ps.pQSAScorerS8V4, ps.pQSAIdxPoolCoarseQ, ps.pQSACoarseScorer, ps.pQSACoarseTopC, ps.pQSAScorerS8IndV4, ps.pQSATopK, ps.pQSATopKV3, ps.pQSAAttn,
 		} {
 			if p != nil {
@@ -521,6 +522,11 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 			e.closePrefill()
 			return nil, err
 		}
+		if ps.pGDNConvF16, err = mk(spirv.PrefillGDNConvL2F16Shader(), uint32(unsafe.Sizeof(spirv.PrefillGDNConvPushConst{})), "GDNConvL2F16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
 		if ps.pGDNConvHist, err = mk(spirv.PrefillGDNConvHistUpdateShader(), uint32(unsafe.Sizeof(spirv.PrefillGDNConvPushConst{})), "GDNConvHist"); err != nil {
 			e.pf = ps
 			e.closePrefill()
@@ -708,9 +714,16 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	if keepReserve > (512 << 20) {
 		keepReserve = 512 << 20
 	}
+	extraBuf10K := uint64(0)
+	if e.kvQuant.IsSealKV() && e.maxCtx >= 512*1024 {
+		// Append 108 MiB to ws.Buf10K so 2-tier Stage-1 (Buf10K 863 MiB = 207.4K pages) + Stage-2
+		// (Buf6K free tail 188 MiB = 45.2K pages) = 252.6K pages >= 250.4K pages -> 1-chunk 960K+18K!
+		extraBuf10K = 108 << 20
+	}
+	estWS := func(t int) uint64 { return prefill.EstimateWorkspaceBytesExtra(t, extraBuf10K) }
 	spillTargetT := desiredT
-	if spillTargetT > 16384 {
-		spillTargetT = 16384
+	if spillTargetT > 18432 {
+		spillTargetT = 18432
 	}
 	if desiredT >= 4096 && !e.ownRegionShed {
 		wantRingBytes := uint64(0)
@@ -721,8 +734,13 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 				wantRingBytes = 128 * maxSlotBytes
 			}
 		}
-		// Include 256 MiB AMDGPU driver/pipeline slack so ring + ws + >32K kvPfStage fit cleanly in VRAM!
-		needAvail := prefill.EstimateWorkspaceBytes(spillTargetT) + wantRingBytes + keepReserve + (256 << 20)
+		// Include 768 MiB AMDGPU driver/pipeline/TTM slack (+256 MiB for >=512K SealKV staging/codebook buffers)
+		// so ring + ws + >32K kvPfStage + QSAScores stay comfortably in GDDR6 (zero AMDGPU TTM GTT spillover!).
+		ttmSlack := uint64(768 << 20)
+		if e.kvQuant.IsSealKV() && e.maxCtx >= 512*1024 {
+			ttmSlack += 256 << 20
+		}
+		needAvail := estWS(spillTargetT) + wantRingBytes + keepReserve + ttmSlack
 		if availVRAM < needAvail {
 			deficit := needAvail - availVRAM
 			wantSegs := int((deficit + SegmentBytes - 1) / SegmentBytes)
@@ -794,10 +812,10 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 			ps.ringAutoUpgraded = true
 		}
 		// Reserve room for workspace + margin so ring never starves workspace!
-		wsReserve := prefill.EstimateWorkspaceBytes(desiredT)
+		wsReserve := estWS(desiredT)
 		if didAutoSpill {
-			wsReserve = prefill.EstimateWorkspaceBytes(spillTargetT)
-		} else if fullWS := prefill.EstimateWorkspaceBytes(prefill.DefaultChunkTokens); !e.ownRegionShed && availVRAM > fullWS+(512<<20) {
+			wsReserve = estWS(spillTargetT)
+		} else if fullWS := estWS(prefill.DefaultChunkTokens); !e.ownRegionShed && availVRAM > fullWS+(512<<20) {
 			wsReserve = fullWS
 		}
 		ringSlots := 32
@@ -848,15 +866,16 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		preSnapReserve := uint64(512 << 20)
 		if e.maxCtx >= 262144 {
 			// On >=256K sessions, snap 16K..18K requests to 18432 (not 20480) so 18K bulk turns stay 1-chunk
-			// while keeping >=400 MiB VRAM headroom for 1M QSAScores + idxPoolS8Buf (zero AMDGPU TTM spillover!).
+			// while keeping >=1024 MiB VRAM headroom for 1M QSAScores + idxPoolS8Buf + SealKV staging
+			// (zero AMDGPU TTM GTT spillover on VRAM expert segments!).
 			if targetT >= 12288 && targetT < 18432 {
 				preSnapTarget = 18432
-				preSnapReserve = 768 << 20
+				preSnapReserve = 1024 << 20
 			} else {
 				preSnapReserve = 1792 << 20
 			}
 		}
-		if fullWS := prefill.EstimateWorkspaceBytes(preSnapTarget); availVRAM > fullWS+preSnapReserve {
+		if fullWS := estWS(preSnapTarget); availVRAM > fullWS+preSnapReserve {
 			targetT = preSnapTarget
 		}
 	}
@@ -875,20 +894,20 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	} else if availVRAM > (512 << 20) {
 		safeBudget = availVRAM - (256 << 20)
 	}
-	for targetT > 256 && prefill.EstimateWorkspaceBytes(targetT) > safeBudget {
+	for targetT > 256 && estWS(targetT) > safeBudget {
 		targetT -= 256
 	}
 	if targetT < 256 {
 		targetT = 256
 	}
-	ws, err := prefill.NewWorkspace(e.vkCtx, targetT)
+	ws, err := prefill.NewWorkspaceWithExtraBuf10K(e.vkCtx, targetT, extraBuf10K)
 	if err != nil {
 		// Step down gracefully (12K -> 8K -> 4K -> 2K -> 1K -> 256) instead of collapsing straight to 256!
 		for _, fb := range []int{12288, 8192, 4096, 2048, 1024, 256} {
 			if fb >= targetT {
 				continue
 			}
-			ws, err = prefill.NewWorkspace(e.vkCtx, fb)
+			ws, err = prefill.NewWorkspaceWithExtraBuf10K(e.vkCtx, fb, 0)
 			if err == nil {
 				targetT = fb
 				break
@@ -1289,25 +1308,22 @@ func (e *Engine) startPLECompactRead(pleToks []int32, baseOff, T int) chan pleCo
 //
 // Returns final token logits [VocabSize] when computeLastLogits == true, and populates st.LastR[:HCD] (plus MTP KV when enabled).
 // planPrefillSpans partitions totalTokens into 4-token-aligned chunks <= maxChunk.
-// When disk-backed PLE is active and totalTokens >= 6K, uses a single head-start chunk 0
-// (adding at most +1 chunk so MoE streaming overhead stays bounded at +1x ~350 ms) sized so
-// chunk 0's PLE read hides behind ensurePrefillReady() and chunk 0's GPU execution completely
-// hides chunk 1's PLE read, while reducing max workspace size & auto-spill count on 8K..64K (0-ULP).
-func planPrefillSpans(totalTokens, maxChunk int, hasPLE bool) []prefill.ChunkSpan {
-	if !hasPLE || totalTokens < 6144 || maxChunk < 4096 {
+// When slow disk-backed BF16 PLE is cold-starting without a pre-sized workspace, uses a head-start
+// chunk 0 so chunk 0's PLE read hides behind ensurePrefillReady() and chunk 0's GPU execution hides
+// chunk 1's PLE read. When the prompt already fits in 1 chunk on a warm workspace (or fast IQ4_NL/Q8_0 PLE),
+// avoids splitting into an extra chunk so MoE 48-layer weights & ReBAR PCIe streaming run ONLY ONCE!
+func planPrefillSpans(totalTokens, maxChunk int, allowHeadStart bool) []prefill.ChunkSpan {
+	if !allowHeadStart || totalTokens < 6144 || maxChunk < 4096 {
 		return prefill.PlanChunks(totalTokens, maxChunk)
 	}
+	// Never add an extra chunk on multi-chunk prompts unless strictly hiding cold BF16 PLE startup.
 	var head0 int
 	switch {
 	case totalTokens < 12288:
-		// 6K..12K (e.g. 8K -> [2048, 6144]): 2K PLE hides behind ready, 2K GPU hides 6K PLE, ws=6K!
 		head0 = 2048
 	case totalTokens < 24576:
-		// 12K..24K (e.g. 16K -> [6144, 10240], 18K -> [6144, 12288]): 6K PLE hides behind ready, 6K GPU hides 10K-12K PLE, ws=10K-12K!
 		head0 = 6144
 	default:
-		// >=24K (e.g. 32K -> [8K, 12K, 12K], 64K -> [8K, 4x14.3K], 128K -> [8K, 8x15.4K], 960K -> [8K, 60x16.2K]):
-		// 8K PLE (~650 ms) hides behind ready, 8K GPU (~1.4s) completely hides 14K-16K PLE (~1.2-1.3s)!
 		if maxChunk >= 8192 {
 			head0 = 8192
 		} else {
@@ -1381,7 +1397,7 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 	plePrefixLen := 0
 	var preChunk0Ch chan pleCompactRes
 	preChunk0Len := 0
-	predMax := 16384
+	predMax := 18432
 	if e.pf != nil && e.pf.ws != nil && e.pf.ws.MaxTokens() > predMax {
 		predMax = e.pf.ws.MaxTokens()
 	}
@@ -1391,7 +1407,12 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 			predMax = 256
 		}
 	}
-	predSpans := planPrefillSpans(len(tokens), predMax, hasPLE)
+	// Only enable head-start chunk splitting when disk-backed BF16 PLE would otherwise block cold startup
+	// (workspace not yet sized for totalTokens). On warm workspaces or compact IQ4_NL/Q8_0 PLE, keeping
+	// 18K in 1 single chunk eliminates a full redundant pass over 48x512 MoE weights & PCIe ReBAR streaming!
+	wsWarmForPrompt := e.pf != nil && e.pf.ws != nil && e.pf.ws.MaxTokens() >= len(tokens)
+	allowHeadStart := hasPLE && e.pleType == gguf.TypeBF16 && !wsWarmForPrompt && len(tokens) > predMax
+	predSpans := planPrefillSpans(len(tokens), predMax, allowHeadStart)
 	needWSTokens := len(tokens)
 	if len(predSpans) > 0 {
 		maxSpan := 0
@@ -1451,7 +1472,7 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 			maxChunk = 256
 		}
 	}
-	spans := planPrefillSpans(len(tokens), maxChunk, hasPLE)
+	spans := planPrefillSpans(len(tokens), maxChunk, allowHeadStart)
 	if e.kvQuant.IsSealKV() && e.optInFast && e.sealUseINT8Rot() && ps.ws.Buf10K != nil && ps.ws.Buf12K != nil {
 		// Exact dynamic Stage-1 (ws.Buf10K) + Stage-2 (max of ws.Buf12K free tail / ws.Buf6K free tail)
 		// capacity guard: keeps full chunks all the way up to ~800K-1M (zero splits on 960K+18K at wsMaxT=18K!),
@@ -1474,6 +1495,9 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 						s2Bytes = b6
 					}
 				}
+			}
+			if ps.ws.QSAScores != nil && ps.ws.QSAScores.Size > s2Bytes {
+				s2Bytes = ps.ws.QSAScores.Size
 			}
 			cap2 := 0
 			if s2Bytes > 256 {
@@ -2069,6 +2093,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		useQ16FFN := e.optInFast && (l >= 1 && l <= 46)
 
 		// --- Mixer (GDN or QSA) + HC_FFN + Router + Shared Expert ---
+		var deferredSealQ2CB *vk.CommandBuffer
 		if !gl.isQSA {
 			if prof != nil {
 				t0 = time.Now()
@@ -2133,12 +2158,16 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			if e.GPUProf != nil {
 				e.GPUProf.SetScope("Prefill/GDN_Scan", l)
 			}
-			// 4. Fused 16-tok Parallel GDN Conv1D+L2Norm (Buf12K -> Buf10K) + HistUpdate + 3-Stage Chunkwise Parallel WY GDN!
+			// 4. Fused 64-tok Parallel GDN Conv1D+L2Norm (Buf12K -> Buf10K) + HistUpdate + 3-Stage Chunkwise Parallel WY GDN!
 			pcConv := spirv.PrefillGDNConvPushConst{
 				QKVInAddr: ws.Buf12K.BDA, QKVOutAddr: ws.Buf10K.BDA,
 				HistAddr: st.gdnHistBufs[l].BDA, WeightAddr: gl.ssmConv1D, T: uint32(T), Pad: convPad,
 			}
-			e.vkCtx.CmdBindDispatch(e.cbA, ps.pGDNConv, unsafe.Pointer(&pcConv), uint32(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), uint32((T+15)/16), 1)
+			if convPad == 3 && ps.pGDNConvF16 != nil {
+				e.vkCtx.CmdBindDispatch(e.cbA, ps.pGDNConvF16, unsafe.Pointer(&pcConv), uint32(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), uint32((T+63)/64), 1)
+			} else {
+				e.vkCtx.CmdBindDispatch(e.cbA, ps.pGDNConv, unsafe.Pointer(&pcConv), uint32(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), uint32((T+15)/16), 1)
+			}
 			e.vkCtx.CmdBarrierCompute(e.cbA)
 			e.vkCtx.CmdBindDispatch(e.cbA, ps.pGDNConvHist, unsafe.Pointer(&pcConv), uint32(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), 1, 1)
 			e.vkCtx.CmdBarrierCompute(e.cbA)
@@ -2273,11 +2302,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					}
 				}
 			}
-			if e.kvQuant.IsSealKV() {
-				// Ensure previous QSA layer's async Queue-2 Viterbi seal finished before reusing e.sealStageKV!
-				if err := e.waitKVPrefetch(); err != nil {
-					return nil, err
-				}
+			// Ensure previous QSA layer's async Queue-2 KVGather / SealKV Viterbi finished before
+			// reusing e.kvSlotMapBuf (hKVSlotMap) or e.sealStageKV!
+			if err := e.waitKVPrefetch(); err != nil {
+				return nil, err
 			}
 
 			firstB := len(st.idxPooled[l]) / cfg.IdxKeyDim
@@ -2832,10 +2860,13 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					if !qsaSubmitted {
 						recordScoreRange(e.cbA, 0, T, usedBitsBDA)
 						if useCoarseToFine && computeLastLogits && T > 0 {
-							// Refine the final tile (up to 64 tokens: prompt-end question/assistant prefix) with 0-ULP exact
-							// full scoring (~1.2 ms total across 12 layers at 960K!) so GDN state and next-token logits match
-							// 0-ULP full scoring even across abrupt document->question topic transitions!
-							tailT := 64
+							// Refine the final 2 tiles (up to 128 tokens: prompt-end question/assistant prefix + GDN lead-in)
+							// with 0-ULP exact full scoring (~1.4 ms at 132K, ~2.4 ms at 960K across 12 layers!) so GDN state
+							// and next-token logits match 0-ULP full scoring across abrupt document->question topic transitions!
+							tailT := 128
+							if maxBT := ws.QSAScoreBatchTokens(); maxBT > 0 && tailT > maxBT {
+								tailT = maxBT
+							}
 							if T < tailT {
 								tailT = T
 							}
@@ -2863,7 +2894,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 								Flags:             tailFlags,
 								SuperGroupMaxAddr: ws.QSAGroupMax.BDA + gmFP16Tail,
 							}
-							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAScorerS8V4, unsafe.Pointer(&pcTail), uint32(unsafe.Sizeof(pcTail)), uint32(nSG), 1, 1)
+							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSAScorerS8V4, unsafe.Pointer(&pcTail), uint32(unsafe.Sizeof(pcTail)), uint32(nSG), uint32((tailT+63)/64), 1)
 							e.vkCtx.CmdBarrierCompute(e.cbA)
 							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSATopKV3, unsafe.Pointer(&pcTail), uint32(unsafe.Sizeof(pcTail)), uint32(tailT), 1, 1)
 							e.vkCtx.CmdBarrierCompute(e.cbA)
@@ -2977,24 +3008,31 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					}
 					if pendingSealJob.active {
 						// e.cbA has now completed on GPU (WaitTimeline returned), so sl.meanBuf and
-						// ks.pageToSlotBuf are no longer referenced by cbA. Safely grow/evict, record
-						// Queue-2 SealViterbi + KVGather, and launch asynchronously during SharedExpert + MoE!
+						// ks.pageToSlotBuf are no longer referenced by cbA. Safely grow/evict and record
+						// Queue-2 SealViterbi + KVGather. For layers l < 47, defer Queue-2 launch until
+						// AFTER Layer l's MoE finishes (wait on pendingSem) so 10 KiB-LDS Viterbi runs
+						// concurrently with Layer l+1's <=28 KiB-LDS GDN layers instead of LDS-locking
+						// Layer l's 41.5 KiB-LDS FusedMoEGuS8V2M256 (-250 ms)!
 						sealQ2CB, errRec := e.recordSealDeferredQ2(st, pendingSealJob)
 						if errRec != nil {
 							return nil, errRec
 						}
-						e.kvSemSeq++
-						kvGathSig := e.kvSemSeq
-						waitSemQ2 := e.semGPU
-						waitValQ2 := shExpSig
-						if waitValQ2 == 0 {
-							waitSemQ2 = nil
+						if l < cfg.BlockCount-1 {
+							deferredSealQ2CB = sealQ2CB
+						} else {
+							e.kvSemSeq++
+							kvGathSig := e.kvSemSeq
+							waitSemQ2 := e.semGPU
+							waitValQ2 := shExpSig
+							if waitValQ2 == 0 {
+								waitSemQ2 = nil
+							}
+							if err := e.vkCtx.SubmitTimeline(e.kvQueue, sealQ2CB, waitSemQ2, waitValQ2, vk.StageAllCommands, e.kvSem, kvGathSig, vk.StageAllCommands); err != nil {
+								return nil, err
+							}
+							e.kvPrefetchSig = kvGathSig
+							e.kvPrefetchLayer = -2
 						}
-						if err := e.vkCtx.SubmitTimeline(e.kvQueue, sealQ2CB, waitSemQ2, waitValQ2, vk.StageAllCommands, e.kvSem, kvGathSig, vk.StageAllCommands); err != nil {
-							return nil, err
-						}
-						e.kvPrefetchSig = kvGathSig
-						e.kvPrefetchLayer = -2
 					}
 				}
 				if useDiffIdxS8 {
@@ -3247,6 +3285,20 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				<-mtpEmbStageDone
 			}
 			return nil, fmt.Errorf("layer %d MoE: %w", l, moeErr)
+		}
+		if deferredSealQ2CB != nil {
+			e.kvSemSeq++
+			kvGathSig := e.kvSemSeq
+			waitSemQ2 := e.semGPU
+			waitValQ2 := pendingSem
+			if waitValQ2 == 0 {
+				waitSemQ2 = nil
+			}
+			if err := e.vkCtx.SubmitTimeline(e.kvQueue, deferredSealQ2CB, waitSemQ2, waitValQ2, vk.StageAllCommands, e.kvSem, kvGathSig, vk.StageAllCommands); err != nil {
+				return nil, err
+			}
+			e.kvPrefetchSig = kvGathSig
+			e.kvPrefetchLayer = -2
 		}
 		if mtpEmbStageDone != nil {
 			<-mtpEmbStageDone

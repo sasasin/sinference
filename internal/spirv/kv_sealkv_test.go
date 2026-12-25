@@ -410,16 +410,20 @@ func TestKVStreamSealKV(t *testing.T) {
 func TestSealKVFastKernelsEquivalenceAndBench(t *testing.T) {
 	spvV4 := SealKVViterbiEncodeV2Shader(4)
 	spvV2 := SealKVViterbiEncodeV2Shader(2)
+	spvV4Fast := SealKVViterbiEncodeV3FastShader(4)
+	spvV2Fast := SealKVViterbiEncodeV3FastShader(2)
 	spvA44 := QSAPrefillAttnSealKV_V5Shader(4, 4)
 	spvA42 := QSAPrefillAttnSealKV_V5Shader(4, 2)
 	spvA22 := QSAPrefillAttnSealKV_V5Shader(2, 2)
 
 	for name, words := range map[string][]uint32{
-		"SealViterbiV2_4": spvV4,
-		"SealViterbiV2_2": spvV2,
-		"SealPrefV5_4_4":  spvA44,
-		"SealPrefV5_4_2":  spvA42,
-		"SealPrefV5_2_2":  spvA22,
+		"SealViterbiV2_4":   spvV4,
+		"SealViterbiV2_2":   spvV2,
+		"SealViterbiV3F_4":  spvV4Fast,
+		"SealViterbiV3F_2":  spvV2Fast,
+		"SealPrefV5_4_4":    spvA44,
+		"SealPrefV5_4_2":    spvA42,
+		"SealPrefV5_2_2":    spvA22,
 	} {
 		if _, err := exec.LookPath("spirv-val"); err == nil {
 			f, err := os.CreateTemp("", name+"-*.spv")
@@ -495,6 +499,10 @@ func TestSealKVFastKernelsEquivalenceAndBench(t *testing.T) {
 	defer ctx.DestroyComputePipeline(pEnc4V2)
 	pEnc2V2 := mkPipe("SealViterbiV2_2", spvV2, uint32(unsafe.Sizeof(SealKVViterbiPushConst{})))
 	defer ctx.DestroyComputePipeline(pEnc2V2)
+	pEnc4V3 := mkPipe("SealViterbiV3F_4", spvV4Fast, uint32(unsafe.Sizeof(SealKVViterbiPushConst{})))
+	defer ctx.DestroyComputePipeline(pEnc4V3)
+	pEnc2V3 := mkPipe("SealViterbiV3F_2", spvV2Fast, uint32(unsafe.Sizeof(SealKVViterbiPushConst{})))
+	defer ctx.DestroyComputePipeline(pEnc2V3)
 
 	pAttn44Ref := mkPipe("SealAttn44Ref", QSAAttentionSealKVShader(4, 4), uint32(unsafe.Sizeof(SealKVAttnPushConst{})))
 	defer ctx.DestroyComputePipeline(pAttn44Ref)
@@ -564,6 +572,8 @@ func TestSealKVFastKernelsEquivalenceAndBench(t *testing.T) {
 	kC2Ref, vC2Ref, kS2Ref, vS2Ref := mkHost(nResPages*512), mkHost(nResPages*512), mkHost(nResPages*32), mkHost(nResPages*32)
 	kC4V2, vC4V2, kS4V2, vS4V2 := mkHost(nResPages*1024), mkHost(nResPages*1024), mkHost(nResPages*32), mkHost(nResPages*32)
 	kC2V2, vC2V2, kS2V2, vS2V2 := mkHost(nResPages*512), mkHost(nResPages*512), mkHost(nResPages*32), mkHost(nResPages*32)
+	kC4V3, vC4V3, kS4V3, vS4V3 := mkHost(nResPages*1024), mkHost(nResPages*1024), mkHost(nResPages*32), mkHost(nResPages*32)
+	kC2V3, vC2V3, kS2V3, vS2V3 := mkHost(nResPages*512), mkHost(nResPages*512), mkHost(nResPages*32), mkHost(nResPages*32)
 	outRef := mkHost(totalT * 6144 * 4)
 	outV5 := mkHost(totalT * 6144 * 4)
 	outV5S8 := mkHost(totalT * 6144)
@@ -575,6 +585,7 @@ func TestSealKVFastKernelsEquivalenceAndBench(t *testing.T) {
 			sinkKV, winKV, stageKV, meanBuf, resNorm, resSc,
 			kC4Ref, vC4Ref, kS4Ref, vS4Ref, kC2Ref, vC2Ref, kS2Ref, vS2Ref,
 			kC4V2, vC4V2, kS4V2, vS4V2, kC2V2, vC2V2, kS2V2, vS2V2,
+			kC4V3, vC4V3, kS4V3, vS4V3, kC2V3, vC2V3, kS2V3, vS2V3,
 			outRef, outV5, outV5S8, outV5Sc,
 		} {
 			ctx.DestroyBuffer(b)
@@ -648,6 +659,7 @@ func TestSealKVFastKernelsEquivalenceAndBench(t *testing.T) {
 	ctx.CmdBarrierCompute(cb)
 	runEnc(pEnc4Ref, pEnc2Ref, 1, 1, kC4Ref, vC4Ref, kS4Ref, vS4Ref, kC2Ref, vC2Ref, kS2Ref, vS2Ref)
 	runEnc(pEnc4V2, pEnc2V2, SealKVViterbiEncodeV2WavesPerWG(4), SealKVViterbiEncodeV2WavesPerWG(2), kC4V2, vC4V2, kS4V2, vS4V2, kC2V2, vC2V2, kS2V2, vS2V2)
+	runEnc(pEnc4V3, pEnc2V3, SealKVViterbiEncodeV2WavesPerWG(4), SealKVViterbiEncodeV2WavesPerWG(2), kC4V3, vC4V3, kS4V3, vS4V3, kC2V3, vC2V3, kS2V3, vS2V3)
 	_ = ctx.EndCmd(cb)
 	if err := ctx.SubmitAndWait(0, cb); err != nil {
 		t.Fatal(err)
@@ -664,6 +676,58 @@ func TestSealKVFastKernelsEquivalenceAndBench(t *testing.T) {
 		t.Fatalf("SealViterbiV2(2) NOT bit-exact with reference!")
 	}
 	t.Logf("[BIT-EXACT PASS] SealKVViterbiEncodeV2(4) & (2) match reference SHA-256 100%%!")
+	diffBytes := func(a, b *vk.Buffer, n int) int {
+		sa := unsafe.Slice((*byte)(a.Mapped), n)
+		sb := unsafe.Slice((*byte)(b.Mapped), n)
+		d := 0
+		for i := 0; i < n; i++ {
+			if sa[i] != sb[i] {
+				d++
+			}
+		}
+		return d
+	}
+	t.Logf("[V3Fast vs V2 byte diffs] k4=%d/%d v4=%d/%d k2=%d/%d v2=%d/%d",
+		diffBytes(kC4V2, kC4V3, nResPages*1024), nResPages*1024,
+		diffBytes(vC4V2, vC4V3, nResPages*1024), nResPages*1024,
+		diffBytes(kC2V2, kC2V3, nResPages*512), nResPages*512,
+		diffBytes(vC2V2, vC2V3, nResPages*512), nResPages*512)
+	// Compare attention output using V3Fast codes directly against V2 reference codes!
+	checkV3VsV2 := func(name string, pRef *vk.ComputePipeline, kc2, vc2, ks2, vs2, kc3, vc3, ks3, vs3 *vk.Buffer) {
+		pc2 := SealKVAttnPushConst{
+			QFullAddr: qBuf.BDA, KCacheAddr: kc2.BDA, VCacheAddr: vc2.BDA, KScaleAddr: ks2.BDA, VScaleAddr: vs2.BDA,
+			SelAddr: sel.BDA, WidthsAddr: wid.BDA, OutAddr: outRef.BDA, PageToSlotAddr: p2s.BDA,
+			SinkKVAddr: sinkKV.BDA, WinKVAddr: winKV.BDA, MeanAddr: meanBuf.BDA, CodebookAddr: cbBuf.BDA,
+			SelStride: 256, SealedEnd: sealedEnd, PadOutF16: 0,
+		}
+		pc3 := pc2
+		pc3.KCacheAddr, pc3.VCacheAddr, pc3.KScaleAddr, pc3.VScaleAddr, pc3.OutAddr = kc3.BDA, vc3.BDA, ks3.BDA, vs3.BDA, outV5.BDA
+		_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+		ctx.CmdBindDispatch(cb, pRef, unsafe.Pointer(&pc2), uint32(unsafe.Sizeof(pc2)), 24, totalT, 1)
+		ctx.CmdBindDispatch(cb, pRef, unsafe.Pointer(&pc3), uint32(unsafe.Sizeof(pc3)), 24, totalT, 1)
+		_ = ctx.EndCmd(cb)
+		if err := ctx.SubmitAndWait(0, cb); err != nil {
+			t.Fatal(err)
+		}
+		ref := unsafe.Slice((*float32)(outRef.Mapped), totalT*6144)
+		got := unsafe.Slice((*float32)(outV5.Mapped), totalT*6144)
+		var dot, nr, ng, diff2, maxD float64
+		for i := range ref {
+			r, g := float64(ref[i]), float64(got[i])
+			dot += r * g
+			nr += r * r
+			ng += g * g
+			d := math.Abs(r - g)
+			diff2 += d * d
+			if d > maxD {
+				maxD = d
+			}
+		}
+		t.Logf("[V3Fast vs V2 Attn %-6s] cos=%.7f relL2=%.5f maxDiff=%.5f", name, dot/math.Sqrt(nr*ng), math.Sqrt(diff2/nr), maxD)
+	}
+	checkV3VsV2("K4V4", pAttn44Ref, kC4V2, vC4V2, kS4V2, vS4V2, kC4V3, vC4V3, kS4V3, vS4V3)
+	checkV3VsV2("K4V2", pAttn42Ref, kC4V2, vC2V2, kS4V2, vS2V2, kC4V3, vC2V3, kS4V3, vS2V3)
+	checkV3VsV2("K2V2", pAttn22Ref, kC2V2, vC2V2, kS2V2, vS2V2, kC2V3, vC2V3, kS2V3, vS2V3)
 
 	// 2. Verify QSAPrefillAttnSealKV_V5 vs reference across all 3 modes (4,4 / 4,2 / 2,2) + Sink/Sealed/Window + Pad=2 S8!
 	checkMode := func(name string, pRef, pV5 *vk.ComputePipeline, kc, vc, ks, vs *vk.Buffer) {
@@ -736,6 +800,9 @@ func TestSealKVFastKernelsEquivalenceAndBench(t *testing.T) {
 	checkMode("K4V4", pAttn44Ref, pAttn44V5, kC4V2, vC4V2, kS4V2, vS4V2)
 	checkMode("K4V2", pAttn42Ref, pAttn42V5, kC4V2, vC2V2, kS4V2, vS2V2)
 	checkMode("K2V2", pAttn22Ref, pAttn22V5, kC2V2, vC2V2, kS2V2, vS2V2)
+	checkMode("K4V4_V3", pAttn44Ref, pAttn44V5, kC4V3, vC4V3, kS4V3, vS4V3)
+	checkMode("K4V2_V3", pAttn42Ref, pAttn42V5, kC4V3, vC2V3, kS4V3, vS2V3)
+	checkMode("K2V2_V3", pAttn22Ref, pAttn22V5, kC2V3, vC2V3, kS2V3, vS2V3)
 
 	// 3. GDDR6 VRAM Microbenchmark: Viterbi Ref vs V2 (4096 tok) & Prefill Attn Ref vs V5 (1024 tok x 2048 KV)!
 	mkDev := func(sz uint64) *vk.Buffer {
@@ -777,10 +844,12 @@ func TestSealKVFastKernelsEquivalenceAndBench(t *testing.T) {
 	}
 	v4RefMS := benchVit("V4_Ref", pEnc4Ref, 1, dKC4)
 	v4V2MS := benchVit("V4_V2", pEnc4V2, SealKVViterbiEncodeV2WavesPerWG(4), dKC4)
+	v4V3MS := benchVit("V4_V3Fast", pEnc4V3, SealKVViterbiEncodeV2WavesPerWG(4), dKC4)
 	v2RefMS := benchVit("V2_Ref", pEnc2Ref, 1, dKC2)
 	v2V2MS := benchVit("V2_V2", pEnc2V2, SealKVViterbiEncodeV2WavesPerWG(2), dKC2)
-	t.Logf("Viterbi Speedup: 4-bit=%.2fx (%.2f -> %.2f ms) | 2-bit=%.2fx (%.2f -> %.2f ms)",
-		v4RefMS/v4V2MS, v4RefMS, v4V2MS, v2RefMS/v2V2MS, v2RefMS, v2V2MS)
+	v2V3MS := benchVit("V2_V3Fast", pEnc2V3, SealKVViterbiEncodeV2WavesPerWG(2), dKC2)
+	t.Logf("Viterbi Speedup: 4-bit V2=%.2fx V3F=%.2fx (%.2f -> %.2f -> %.2f ms) | 2-bit V2=%.2fx V3F=%.2fx (%.2f -> %.2f -> %.2f ms)",
+		v4RefMS/v4V2MS, v4RefMS/v4V3MS, v4RefMS, v4V2MS, v4V3MS, v2RefMS/v2V2MS, v2RefMS/v2V3MS, v2RefMS, v2V2MS, v2V3MS)
 
 	// Bench Prefill Attn 4_2: 1024 query tokens x 2048 sealed KV tokens!
 	const aT = 1024
