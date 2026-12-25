@@ -15,10 +15,30 @@ import (
 type KVQuantMode uint32
 
 const (
-	KVQuantINT8 KVQuantMode = 0 // Default: per-head/per-cell INT8 K & V (4,160 B/page)
-	KVQuantK8V4 KVQuantMode = 1 // K=INT8, V=Hadamard-rotated Q4_0 (3,232 B/page, -22.3%)
-	KVQuantQ4_0 KVQuantMode = 2 // K & V=Hadamard-rotated Q4_0 (2,304 B/page, -44.6%)
+	KVQuantINT8   KVQuantMode = 0 // Default: per-head/per-cell INT8 K & V (4,160 B/page)
+	KVQuantK8V4   KVQuantMode = 1 // K=INT8, V=Hadamard-rotated Q4_0 (3,232 B/page, -22.3%)
+	KVQuantQ4_0   KVQuantMode = 2 // K & V=Hadamard-rotated Q4_0 (2,304 B/page, -44.6%)
+	KVQuantSeal4  KVQuantMode = 4 // SealKV K4V4: L=10 CPTC 4b K + 4b V + INT4 BMS (2,112 + 136 B/page, -46.0%)
+	KVQuantSeal42 KVQuantMode = 5 // SealKV K4V2: L=10 CPTC 4b K + 2b V + INT4 BMS (1,600 + 136 B/page, -58.3%)
+	KVQuantSeal2  KVQuantMode = 6 // SealKV K2V2: L=10 CPTC 2b K + 2b V + INT4 BMS (1,088 + 136 B/page, -70.6%)
 )
+
+func (m KVQuantMode) IsSealKV() bool {
+	return m == KVQuantSeal4 || m == KVQuantSeal42 || m == KVQuantSeal2
+}
+
+func (m KVQuantMode) SealBits() (kBits, vBits int) {
+	switch m {
+	case KVQuantSeal4:
+		return 4, 4
+	case KVQuantSeal42:
+		return 4, 2
+	case KVQuantSeal2:
+		return 2, 2
+	default:
+		return 0, 0
+	}
+}
 
 func ParseKVQuantMode(s string) (KVQuantMode, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
@@ -28,8 +48,14 @@ func ParseKVQuantMode(s string) (KVQuantMode, error) {
 		return KVQuantK8V4, nil
 	case "q4_0", "q4":
 		return KVQuantQ4_0, nil
+	case "sealkv4", "sealkv44", "k4v4":
+		return KVQuantSeal4, nil
+	case "sealkv42", "k4v2":
+		return KVQuantSeal42, nil
+	case "sealkv2", "sealkv22", "k2v2":
+		return KVQuantSeal2, nil
 	default:
-		return KVQuantINT8, fmt.Errorf("unsupported kv-quant mode %q (want int8, k8v4, or q4_0)", s)
+		return KVQuantINT8, fmt.Errorf("unsupported kv-quant mode %q (want int8, k8v4, q4_0, sealkv4, sealkv42, or sealkv2)", s)
 	}
 }
 
@@ -39,6 +65,12 @@ func (m KVQuantMode) String() string {
 		return "k8v4"
 	case KVQuantQ4_0:
 		return "q4_0"
+	case KVQuantSeal4:
+		return "sealkv4"
+	case KVQuantSeal42:
+		return "sealkv42"
+	case KVQuantSeal2:
+		return "sealkv2"
 	default:
 		return "int8"
 	}
@@ -47,6 +79,9 @@ func (m KVQuantMode) String() string {
 // KVFlags returns the shader KVFlags bitmask:
 // bit 0 = 1 (paged [vPage][kv_head][4][...] layout), bits 1..2 = quant mode (0=INT8, 1=K8V4, 2=Q4_0).
 func (m KVQuantMode) KVFlags() uint32 {
+	if m.IsSealKV() {
+		return 1 | (1 << 5)
+	}
 	return 1 | (uint32(m) << 1)
 }
 
@@ -65,6 +100,15 @@ func (m KVQuantMode) pageLayout() kvPageLayout {
 	case KVQuantQ4_0:
 		// K & V: 2*4*128=1024 B + 2*4*16=128 B -> 2,304 B/page (-44.6%)
 		return kvPageLayout{kBytes: 1024, vBytes: 1024, kScBytes: 128, vScBytes: 128}
+	case KVQuantSeal4:
+		// K & V: 4b CPTC = 2*4*128=1024 B + 2*4*4=32 B FP16x2 scales -> 2,112 B/page (+ 136 B/page meanBuf)
+		return kvPageLayout{kBytes: 1024, vBytes: 1024, kScBytes: 32, vScBytes: 32}
+	case KVQuantSeal42:
+		// K: 4b CPTC=1024 B, V: 2b CPTC=512 B, scales=32+32 B -> 1,600 B/page (+ 136 B/page meanBuf)
+		return kvPageLayout{kBytes: 1024, vBytes: 512, kScBytes: 32, vScBytes: 32}
+	case KVQuantSeal2:
+		// K & V: 2b CPTC=512 B, scales=32+32 B -> 1,088 B/page (+ 136 B/page meanBuf)
+		return kvPageLayout{kBytes: 512, vBytes: 512, kScBytes: 32, vScBytes: 32}
 	default:
 		// INT8: K & V: 2*4*256=2048 B + 2*4*4=32 B -> 4,160 B/page
 		return kvPageLayout{kBytes: 2048, vBytes: 2048, kScBytes: 32, vScBytes: 32}
@@ -657,6 +701,9 @@ func (e *Engine) initKVStreamingResources() error {
 	}
 	e.kvPrefetchLayer = -1
 	e.kvPfStageLayer = -1
+	if err := e.initSealKVResources(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -689,15 +736,27 @@ func (e *Engine) bindKVPrefillStage(ws *prefill.Workspace, T, pStart int, selInB
 		return false
 	}
 	lay := e.kvQuant.pageLayout()
+	if e.kvQuant.IsSealKV() {
+		if e.sealUseINT8Rot() {
+			lay = KVQuantINT8.pageLayout()
+		} else {
+			// SealKV Prefill stages decoded pages into ws.Buf10K as lossless rotated FP16 (4,096 B/page K + 4,096 B/page V)!
+			lay = kvPageLayout{kBytes: 4096, vBytes: 4096, kScBytes: 0, vScBytes: 0}
+		}
+	}
 	pageBytes := lay.kBytes + lay.vBytes + lay.kScBytes + lay.vScBytes
-	if e.kvQuant == KVQuantINT8 && ws != nil && ws.Buf10K != nil && e.kvSelPageToStage != nil && e.kvPfStageDesc != nil {
+	if (e.kvQuant == KVQuantINT8 || e.kvQuant.IsSealKV()) && ws != nil && ws.Buf10K != nil && e.kvSelPageToStage != nil && e.kvPfStageDesc != nil {
 		stageOff := uint64(0)
 		if !selInBuf6K {
 			stageOff = align64(uint64(T)*prefill.QSASelStride*4) + align64(uint64(T)*4)
 		}
 		if ws.Buf10K.Size > stageOff+256 {
 			capP := int((ws.Buf10K.Size - stageOff - 256) / pageBytes)
-			if capP >= 16384 || capP >= pStart {
+			minCap := 16384
+			if e.kvQuant.IsSealKV() {
+				minCap = 4096
+			}
+			if capP >= minCap || capP >= pStart {
 				if capP > pStart {
 					capP = pStart
 				}
@@ -713,6 +772,10 @@ func (e *Engine) bindKVPrefillStage(ws *prefill.Workspace, T, pStart int, selInB
 				return true
 			}
 		}
+	}
+	if e.kvQuant.IsSealKV() {
+		// Never allocate separate VRAM for SealKV stage; fall back cleanly to pipeSealAttnV5 if ws.Buf10K is tiny.
+		return false
 	}
 	if !e.ensureKVPrefillStage(pStart) {
 		return false
@@ -810,6 +873,7 @@ func (e *Engine) ensureKVPrefillStage(needPages int) bool {
 
 func (e *Engine) closeKVStreamingResources() {
 	_ = e.waitKVPrefetch()
+	e.closeSealKVResources()
 	e.freeKVPrefillStage()
 	if e.kvSlotMapBuf != nil {
 		e.vkCtx.DestroyBuffer(e.kvSlotMapBuf)

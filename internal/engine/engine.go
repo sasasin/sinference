@@ -264,6 +264,7 @@ type SessionState struct {
 	qsaKScale     []*vk.Buffer // [resPages * lay.kScBytes]
 	qsaVScale     []*vk.Buffer // [resPages * lay.vScBytes]
 	kvLayers      []*kvLayerStore
+	sealLayers    []*sealLayerState // non-nil per QSA layer when e.kvQuant.IsSealKV()
 	idxKRaw       []idxRawTail
 	idxPooled     [][]float32 // flat [nBlocks * IdxKeyDim] contiguous per QSA layer (demand-paged mmap -> 0 GC/realloc!)
 	idxPooledMmap [][]byte    // backing anonymous mmap per QSA layer (munmapped on DestroySession)
@@ -435,6 +436,35 @@ type Engine struct {
 	pipeKVCompactEvicted *vk.ComputePipeline
 	pipeQSANormQuant     *vk.ComputePipeline
 	pipeQSAAttnQuant     *vk.ComputePipeline
+	// SealKV (L=10 CPTC + INT4 BMS + RHT256) pipelines & shared scratch
+	pipeSealPrep       *vk.ComputePipeline
+	pipeSealMean       *vk.ComputePipeline
+	pipeSealEnc4       *vk.ComputePipeline
+	pipeSealEnc2       *vk.ComputePipeline
+	pipeSealAttn       *vk.ComputePipeline
+	pipeSealAttnV5     *vk.ComputePipeline
+	pipeSealAttnF16Rot *vk.ComputePipeline
+	pipeSealAttnV5Rot  *vk.ComputePipeline
+	pipeSealStageFP16  *vk.ComputePipeline
+	pipeSealStageI8Rot *vk.ComputePipeline
+	pipeSealDecSplitS1 *vk.ComputePipeline
+	pipeSealDecSplitS2 *vk.ComputePipeline
+	sealCodebookBuf    *vk.Buffer
+	sealStageKV        *vk.Buffer
+	sealResNorm        *vk.Buffer
+	sealResScale       *vk.Buffer
+	scLiveSealEnd      *vk.Buffer // 64 B ReBAR [12] u32 live per-QSA-layer sealedEnd for 1-CB Megakernel
+	hLiveSealEnd       []uint32
+	sealStageCapToks   int
+	sealBatchCapToks   int
+	sealPfStageMode    int // 0=none, 1=linear Stage, 2=selective Stage no-overflow (V5Rot/F16Rot), 3=selective StageFP16 + V5 fallback
+	sealStageActive    bool
+	sealStageBasePos   int
+	kvPfStage2KBDA     uint64
+	kvPfStage2VBDA     uint64
+	kvPfStage2KScBDA   uint64
+	kvPfStage2VScBDA   uint64
+	kvPfStage2CapP     int
 	kvSelUsedBits        *vk.Buffer // [ceil(maxPages/32)] u32 DEVICE_LOCAL bitmask for selective KV staging (Pass 1)
 	kvSelLogPages        *vk.Buffer // [maxPages] u32 DEVICE_LOCAL compacted evicted logical pages (Pass 1)
 	kvSelIndirect        *vk.Buffer // 64 B DEVICE_LOCAL VkDispatchIndirectCommand {gridX, 1, 1, U} (Pass 1)
@@ -2441,6 +2471,7 @@ func (e *Engine) NewSession() (*SessionState, error) {
 		qsaKScale:         make([]*vk.Buffer, e.Cfg.BlockCount),
 		qsaVScale:         make([]*vk.Buffer, e.Cfg.BlockCount),
 		kvLayers:          make([]*kvLayerStore, e.Cfg.BlockCount),
+		sealLayers:        make([]*sealLayerState, e.Cfg.BlockCount),
 		idxKRaw:           make([]idxRawTail, e.Cfg.BlockCount),
 		idxPooled:         make([][]float32, e.Cfg.BlockCount),
 		idxPooledMmap:     make([][]byte, e.Cfg.BlockCount),
@@ -2521,6 +2552,12 @@ func (e *Engine) NewSession() (*SessionState, error) {
 				e.DestroySession(st)
 				return nil, err
 			}
+			if e.kvQuant.IsSealKV() {
+				if st.sealLayers[l], err = newSealLayerState(e.vkCtx); err != nil {
+					e.DestroySession(st)
+					return nil, err
+				}
+			}
 			st.idxDead[l] = make([]float32, e.Cfg.IdxKeyDim)
 			// Reserve demand-paged anonymous virtual memory for idxPooled[l] (up to maxPages blocks):
 			// 0 physical RAM until touched, 0 bytes on Go heap (eliminates 1.5-2.9 GiB 2x append copies & GC pauses at 512K-1M!).
@@ -2573,6 +2610,10 @@ func (e *Engine) DestroySession(st *SessionState) {
 		if l < len(st.kvLayers) && st.kvLayers[l] != nil {
 			st.kvLayers[l].Close(e.vkCtx)
 			st.kvLayers[l] = nil
+		}
+		if l < len(st.sealLayers) && st.sealLayers[l] != nil {
+			st.sealLayers[l].Close(e.vkCtx)
+			st.sealLayers[l] = nil
 		}
 		if l < len(st.idxPooledMmap) && st.idxPooledMmap[l] != nil {
 			_ = syscall.Munmap(st.idxPooledMmap[l])
@@ -2641,6 +2682,9 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 			st.idxPooledSc[l] = st.idxPooledSc[l][:0]
 			if st.kvLayers[l] != nil {
 				st.kvLayers[l].Reset(e.vkCtx)
+			}
+			if l < len(st.sealLayers) && st.sealLayers[l] != nil {
+				st.sealLayers[l].Reset(e.vkCtx)
 			}
 		}
 	}

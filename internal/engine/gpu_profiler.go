@@ -233,6 +233,14 @@ type GPUProfiler struct {
 	traceEvents []chromeTraceEvent
 }
 
+// NewGPUProfiler allocates a Vulkan timestamp QueryPool attached to this engine's Vulkan context.
+func (e *Engine) NewGPUProfiler(maxQueries uint32) (*GPUProfiler, error) {
+	if e == nil || e.vkCtx == nil {
+		return nil, fmt.Errorf("engine Vulkan context not initialized")
+	}
+	return NewGPUProfiler(e.vkCtx, maxQueries)
+}
+
 // NewGPUProfiler allocates a Vulkan timestamp QueryPool for dispatch-level profiling.
 func NewGPUProfiler(ctx *vk.Context, maxQueries uint32) (*GPUProfiler, error) {
 	if maxQueries == 0 {

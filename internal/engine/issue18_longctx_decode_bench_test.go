@@ -43,15 +43,59 @@ func extendSessionToPos(t *testing.T, eng *Engine, st *SessionState, targetExtPo
 			t.Fatalf("EnsureSysPages(layer=%d, pages=%d): %v", l, targetPages+512, err)
 		}
 		// Tile real KV pages into segmented SysRAM GTT
-		for dstP := srcPages; dstP < targetPages; {
-			n := srcPages
-			if dstP+n > targetPages {
-				n = targetPages - dstP
+		if eng.kvQuant.IsSealKV() && l < len(st.sealLayers) && st.sealLayers[l] != nil {
+			sl := st.sealLayers[l]
+			srcSealedP := sl.sealedEnd / 4
+			targetSealed := ((targetExtPos - 256) / 16) * 16
+			if targetSealed < sl.sealedEnd {
+				targetSealed = sl.sealedEnd
 			}
-			ks.CopySysPages(dstP, 0, n)
-			dstP += n
+			targetSealedP := targetSealed / 4
+			// Tile sealed pages [32 .. srcSealedP) into [srcSealedP .. targetSealedP)
+			validP := srcSealedP - 32
+			if validP < 64 {
+				t.Fatalf("layer %d has only %d sealed pages before extend", l, validP)
+			}
+			for dstP := srcSealedP; dstP < targetSealedP; {
+				n := validP
+				if dstP+n > targetSealedP {
+					n = targetSealedP - dstP
+				}
+				ks.CopySysPages(dstP, 32, n)
+				dstP += n
+			}
+			ks.touchedPages = targetSealedP
+			// Tile INT4 BMS meanBuf blocks [8 .. srcSealedB) into [srcSealedB .. targetSealedB)
+			srcSealedB := sl.sealedEnd / 16
+			targetSealedB := targetSealed / 16
+			if growM := sl.EstimateMeanGrowBytes(targetSealedB + 64); growM > 0 {
+				eng.ensureSysRAMBudget(st, growM, true)
+			}
+			if err := sl.EnsureMeanBlocks(eng.vkCtx, targetSealedB+64); err != nil {
+				t.Fatalf("EnsureMeanBlocks(layer=%d, blocks=%d): %v", l, targetSealedB+64, err)
+			}
+			recU32 := 2 * 68
+			validB := srcSealedB - 8
+			for dstB := srcSealedB; dstB < targetSealedB; {
+				n := validB
+				if dstB+n > targetSealedB {
+					n = targetSealedB - dstB
+				}
+				copy(sl.hMeanU32[dstB*recU32:(dstB+n)*recU32], sl.hMeanU32[8*recU32:(8+n)*recU32])
+				dstB += n
+			}
+			sl.sealedEnd = targetSealed
+		} else {
+			for dstP := srcPages; dstP < targetPages; {
+				n := srcPages
+				if dstP+n > targetPages {
+					n = targetPages - dstP
+				}
+				ks.CopySysPages(dstP, 0, n)
+				dstP += n
+			}
+			ks.touchedPages = targetPages
 		}
-		ks.touchedPages = targetPages
 
 		// Extend idxPooled[l] with norm-preserving pairwise Givens rotations + slight scale jitter
 		// so every block is unique and Top-K scores are realistically spread across [0..targetBlocks-1].
@@ -169,6 +213,10 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 		t.Skipf("MTP model not present: %v", err)
 	}
 
+	kvQuant := strings.TrimSpace(os.Getenv("SINFERENCE_KV_QUANT"))
+	if kvQuant == "" {
+		kvQuant = "int8"
+	}
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
 		Shard2Path:           testShard2,
@@ -180,6 +228,7 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 		ElasticSysRAMKeepMiB: 4096,
 		CopyRAMExperts:       true,
 		KVResidentCells:      32768,
+		KVQuant:              kvQuant,
 		MaxContextLength:     1048576, // 1M YaRN context
 		Adapt:                DefaultAdaptConfig(),
 	})
@@ -190,8 +239,8 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 	eng.WaitPhase2RAM()
 
 	snap0 := eng.ElasticSnapshot()
-	t.Logf("[Issue18 Env] maxCtx=%d kvRes=%d VRAM=%d exp (%d/%d segs, free=%dMiB) RAM=%d exp (%d segs, avail=%dMiB)",
-		eng.maxCtx, eng.kvResCells, snap0.VRAMExperts, snap0.VRAMSegs, snap0.VRAMMaxSegs, snap0.VRAMFreeBytes>>20,
+	t.Logf("[Issue18 Env] kvQuant=%s maxCtx=%d kvRes=%d VRAM=%d exp (%d/%d segs, free=%dMiB) RAM=%d exp (%d segs, avail=%dMiB)",
+		eng.kvQuant.String(), eng.maxCtx, eng.kvResCells, snap0.VRAMExperts, snap0.VRAMSegs, snap0.VRAMMaxSegs, snap0.VRAMFreeBytes>>20,
 		snap0.RAMExperts, snap0.RAMLoadedSegs, snap0.RAMAvailBytes>>20)
 
 	// Build diverse base corpus & realistic continuation prompt

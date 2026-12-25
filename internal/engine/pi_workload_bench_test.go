@@ -25,10 +25,14 @@ func TestPiAgentWorkloadProfile(t *testing.T) {
 		t.Skipf("MTP model not present: %v", err)
 	}
 
+	kvQuant := strings.TrimSpace(os.Getenv("SINFERENCE_KV_QUANT"))
+	if kvQuant == "" {
+		kvQuant = "int8"
+	}
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
 		Shard2Path:           testShard2,
-		PLEPath:           testPLE,
+		PLEPath:              testPLE,
 		ProfilePath:          testProfile,
 		MTPPath:              testMTP,
 		DraftVocabPath:       testDraftVocab,
@@ -36,6 +40,7 @@ func TestPiAgentWorkloadProfile(t *testing.T) {
 		ElasticSysRAMKeepMiB: 4096,
 		CopyRAMExperts:       true,
 		KVResidentCells:      32768,
+		KVQuant:              kvQuant,
 		MaxContextLength:     262144,
 		Adapt:                DefaultAdaptConfig(),
 	})

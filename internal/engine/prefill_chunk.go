@@ -1452,6 +1452,76 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 		}
 	}
 	spans := planPrefillSpans(len(tokens), maxChunk, hasPLE)
+	if e.kvQuant.IsSealKV() && e.optInFast && e.sealUseINT8Rot() && ps.ws.Buf10K != nil && ps.ws.Buf12K != nil {
+		// Exact dynamic Stage-1 (ws.Buf10K) + Stage-2 (max of ws.Buf12K free tail / ws.Buf6K free tail)
+		// capacity guard: keeps full chunks all the way up to ~800K-1M (zero splits on 960K+18K at wsMaxT=18K!),
+		// and above that only splits individual chunks down to the largest sub-chunk that keeps 100% 396-TOPS V5Rot!
+		lay8 := KVQuantINT8.pageLayout()
+		pb8 := lay8.kBytes + lay8.vBytes + lay8.kScBytes + lay8.vScBytes
+		cap1 := int((ps.ws.Buf10K.Size - 256) / pb8)
+		qFullStride := uint64(e.Cfg.NHead*2*e.Cfg.HeadDim) * 4
+		sealStageCapPages := func(chunkT int) int {
+			s2Bytes := uint64(0)
+			qEnd := align64(uint64(chunkT) * qFullStride)
+			if ps.ws.Buf12K.Size > qEnd+256 {
+				s2Bytes = ps.ws.Buf12K.Size - qEnd
+			}
+			if ps.ws.Buf6K != nil {
+				selOff := align64(uint64(chunkT)*uint64(e.Cfg.NHead*e.Cfg.HeadDim)) + align64(uint64(chunkT)*uint64(e.Cfg.NHead)*4)
+				selNeed := align64(uint64(chunkT)*prefill.QSASelStride*4) + align64(uint64(chunkT)*4)
+				if ps.ws.Buf6K.Size > selOff+selNeed+256 {
+					if b6 := ps.ws.Buf6K.Size - (selOff + selNeed); b6 > s2Bytes {
+						s2Bytes = b6
+					}
+				}
+			}
+			cap2 := 0
+			if s2Bytes > 256 {
+				cap2 = int((s2Bytes - 256) / pb8)
+			}
+			return cap1 + cap2
+		}
+		needResplit := false
+		for _, sp := range spans {
+			if (st.Pos+sp.End+3)/4 > sealStageCapPages(sp.End-sp.Start) {
+				needResplit = true
+				break
+			}
+		}
+		if needResplit {
+			var splitSpans []prefill.ChunkSpan
+			for _, sp := range spans {
+				spLen := sp.End - sp.Start
+				endPages := (st.Pos + sp.End + 3) / 4
+				if endPages <= sealStageCapPages(spLen) || spLen <= 2048 {
+					splitSpans = append(splitSpans, sp)
+					continue
+				}
+				maxSub := spLen
+				for maxSub > 2048 && endPages > sealStageCapPages(maxSub) {
+					maxSub -= 256
+				}
+				if maxSub < 2048 {
+					maxSub = 2048
+				}
+				nSub := (spLen + maxSub - 1) / maxSub
+				base := sp.Start
+				for k := 0; k < nSub; k++ {
+					rem := sp.End - base
+					sub := (rem + (nSub - k) - 1) / (nSub - k)
+					if k < nSub-1 {
+						sub = (sub + 3) &^ 3
+					}
+					if sub > rem {
+						sub = rem
+					}
+					splitSpans = append(splitSpans, prefill.ChunkSpan{Start: base, End: base + sub})
+					base += sub
+				}
+			}
+			spans = splitSpans
+		}
+	}
 	if hasPLE && len(spans) > 0 {
 		ch0Len := spans[0].End - spans[0].Start
 		if preChunk0Ch != nil && preChunk0Len == ch0Len {
@@ -2170,13 +2240,43 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			selInBuf6K := false
 			selBDA := ws.Buf10K.BDA
 			widthsBDA := selBDA + align64(uint64(T)*prefill.QSASelStride*4)
+			var sealStage2BDA, sealStage2Bytes uint64
 			if e.optInFast && ws.Buf6K != nil {
 				selOff6K := align64(uint64(T) * uint64(cfg.NHead*cfg.HeadDim) * 2)
+				if e.kvQuant.IsSealKV() && os.Getenv("SINFERENCE_SEAL_ATTN_MODE") != "ref" {
+					if T <= 64 && e.pipeSealDecSplitS1 != nil && e.pipeSealDecSplitS2 != nil && e.scQSASplitPart != nil {
+						selOff6K = align64(uint64(T) * uint64(cfg.NHead*cfg.HeadDim) * 4)
+					} else if gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K {
+						selOff6K = align64(uint64(T)*uint64(cfg.NHead*cfg.HeadDim)) + align64(uint64(T)*uint64(cfg.NHead)*4)
+					}
+				}
 				selNeed := align64(uint64(T)*prefill.QSASelStride*4) + align64(uint64(T)*4)
 				if ws.Buf6K.Size >= selOff6K+selNeed {
 					selInBuf6K = true
 					selBDA = ws.Buf6K.BDA + selOff6K
 					widthsBDA = selBDA + align64(uint64(T)*prefill.QSASelStride*4)
+					tailOff := selOff6K + selNeed
+					if ws.Buf6K.Size > tailOff+256 {
+						sealStage2BDA = ws.Buf6K.BDA + tailOff
+						sealStage2Bytes = ws.Buf6K.Size - tailOff
+					}
+				}
+			}
+			if e.kvQuant.IsSealKV() && e.optInFast && ws.Buf12K != nil {
+				// ws.Buf12K free tail beyond QFull [0..T*NHead*2*HeadDim*4) is 100% idle during QSA Attention
+				// (340 MB = 81.7K INT8Rot pages at T=12288/wsMaxT=18432 -> 263K total pages > full 1M context!).
+				qFullEnd := align64(uint64(T) * uint64(cfg.NHead*2*cfg.HeadDim) * 4)
+				if ws.Buf12K.Size > qFullEnd+256 {
+					if b12Bytes := ws.Buf12K.Size - qFullEnd; b12Bytes > sealStage2Bytes {
+						sealStage2BDA = ws.Buf12K.BDA + qFullEnd
+						sealStage2Bytes = b12Bytes
+					}
+				}
+			}
+			if e.kvQuant.IsSealKV() {
+				// Ensure previous QSA layer's async Queue-2 Viterbi seal finished before reusing e.sealStageKV!
+				if err := e.waitKVPrefetch(); err != nil {
+					return nil, err
 				}
 			}
 
@@ -2245,66 +2345,108 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 
 			// Ensure VRAM slots for newly written KV pages [pStart..pEnd] (preserving partial head page from SysRAM if basePos%4!=0!)
 			ks := st.kvLayers[l]
-			pStart, pEnd, errKVW := e.ensureKVWritePages(st, l, basePos, T)
-			if errKVW != nil {
-				return nil, errKVW
-			}
-			nWriteP := pEnd - pStart + 1
-			if err := e.ensureKVIndexMaps(nWriteP); err != nil {
-				return nil, err
-			}
-			for pi := 0; pi < nWriteP; pi++ {
-				e.hKVSlotMap[pi] = uint32(ks.pageToSlot[pStart+pi])
-			}
-			// Fast path (totalPos <= residentCells): verify prefix pages [0..pStart-1] are mapped (100% hit -> 0.00 ms!)
-			if (basePos + T) <= st.residentCells {
-				var prefMiss []int32
-				for p := 0; p < pStart; p++ {
-					if ks.pageToSlot[p] < 0 {
-						prefMiss = append(prefMiss, int32(p))
+			pStart := basePos / 4
+			var nWriteP int
+			var pcGath spirv.KVPageTransferPushConst
+			deferPCIeUplink := false
+			var pendingSealJob sealDeferredJob
+			if e.kvQuant.IsSealKV() {
+				e.vkCtx.CmdBarrierCompute(e.cbA)
+				// Only defer Viterbi seal to Queue 2 when 2-tier INT8Rot staging is GUARANTEED to cover
+				// all pages [0..totalPagesAll) (otherwise fallback FP16/V5 path reads sealed cache+winBuf directly!).
+				totalPagesQ2 := (basePos + T + 3) / 4
+				deferSealToQ2 := false
+				if e.optInFast && gpuIdxAligned && T > 240 && e.kvQueue != 0 && e.kvCB != nil && e.sealUseINT8Rot() && ws.Buf10K != nil && e.kvSelPageToStage != nil && e.kvPfStageDesc != nil {
+					lay8 := KVQuantINT8.pageLayout()
+					pb8 := lay8.kBytes + lay8.vBytes + lay8.kScBytes + lay8.vScBytes
+					stageOff := uint64(0)
+					if !selInBuf6K {
+						stageOff = align64(uint64(T)*prefill.QSASelStride*4) + align64(uint64(T)*4)
+					}
+					cap1Q2 := 0
+					if ws.Buf10K.Size > stageOff+256 {
+						cap1Q2 = int((ws.Buf10K.Size - stageOff - 256) / pb8)
+					}
+					s2BytesQ2 := sealStage2Bytes
+					if ws.QSAScores != nil && ws.QSAScores.Size > s2BytesQ2 {
+						s2BytesQ2 = ws.QSAScores.Size
+					}
+					cap2Q2 := 0
+					if s2BytesQ2 > 256 {
+						cap2Q2 = int((s2BytesQ2 - 256) / pb8)
+					}
+					if totalPagesQ2 <= cap1Q2+cap2Q2 && (totalPagesQ2 <= 16384 || (pStart > 0 && e.kvSelUsedBits != nil)) {
+						deferSealToQ2 = true
 					}
 				}
-				if len(prefMiss) > 0 {
-					var mSlots []uint32
-					for _, lp := range prefMiss {
-						vs, _ := ks.PinOrAlloc(lp)
-						mSlots = append(mSlots, uint32(vs))
-					}
-					if err := e.stageMissPagesToVRAM(st, l, prefMiss, mSlots, false); err != nil {
-						return nil, err
-					}
+				var errSeal error
+				if pendingSealJob, errSeal = e.cmdSealKVPrepAndSealEx(e.cbA, st, l, gl, basePos, T, ws.Buf12K.BDA, kCurBDA, vCurBDA, chunkPos3DAddr, false, deferSealToQ2); errSeal != nil {
+					return nil, errSeal
 				}
-			}
-
-			// PrefillQSANormRoPEKV: Zero-LDS, zero-barrier 8-heads/WG Q/K RMSNorm + YaRN/3D M-RoPE + Paged KV write!
-			pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
-				QFullAddr: ws.Buf12K.BDA, KInAddr: kCurBDA, VInAddr: vCurBDA,
-				QNormWAddr: gl.attnQNorm, KNormWAddr: gl.attnKNorm,
-				KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
-				KScaleAddr: st.qsaKScale[l].BDA, VScaleAddr: st.qsaVScale[l].BDA,
-				BasePos: uint32(basePos), ResidentCells: uint32(st.residentCells),
-				PageToSlotAddr:  ks.pageToSlotBuf.BDA,
-				RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
-				RoPEMScale:      e.ropeMScale,
-				KVFlags:         e.kvFlags,
-				Pos3DAddr:       chunkPos3DAddr,
-			}
-			if e.kvQuant == KVQuantINT8 {
-				e.vkCtx.CmdBindDispatch(e.cbA, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
 			} else {
-				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSANormQuant, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
-			}
-			e.vkCtx.CmdBarrierCompute(e.cbA)
-			// Direct Zero-Copy GPU Write-Through: gather newly written KV pages straight into SysRAM GTT backing store!
-			// On long-context GPU-indexer paths, defer GPU->Host PCIe writes (KVGather + QSAPooledK mirror) right
-			// before QSAAttnV5 (no barrier) to overlap full-duplex PCIe uplink with QSAAttnV5's 25 ms GDDR6/downlink window!
-			pcGath := e.kvDirectTransferPC(st, l, e.kvSlotMapBuf.BDA, 0, pStart, nWriteP)
-			deferPCIeUplink := gpuIdxAligned && !shortCtx
-			if !deferPCIeUplink {
-				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), uint32(nWriteP), 1, 1)
-			}
-			if pStart+nWriteP > ks.touchedPages {
-				ks.touchedPages = pStart + nWriteP
+				var pEnd int
+				var errKVW error
+				pStart, pEnd, errKVW = e.ensureKVWritePages(st, l, basePos, T)
+				if errKVW != nil {
+					return nil, errKVW
+				}
+				nWriteP = pEnd - pStart + 1
+				if err := e.ensureKVIndexMaps(nWriteP); err != nil {
+					return nil, err
+				}
+				for pi := 0; pi < nWriteP; pi++ {
+					e.hKVSlotMap[pi] = uint32(ks.pageToSlot[pStart+pi])
+				}
+				// Fast path (totalPos <= residentCells): verify prefix pages [0..pStart-1] are mapped (100% hit -> 0.00 ms!)
+				if (basePos + T) <= st.residentCells {
+					var prefMiss []int32
+					for p := 0; p < pStart; p++ {
+						if ks.pageToSlot[p] < 0 {
+							prefMiss = append(prefMiss, int32(p))
+						}
+					}
+					if len(prefMiss) > 0 {
+						var mSlots []uint32
+						for _, lp := range prefMiss {
+							vs, _ := ks.PinOrAlloc(lp)
+							mSlots = append(mSlots, uint32(vs))
+						}
+						if err := e.stageMissPagesToVRAM(st, l, prefMiss, mSlots, false); err != nil {
+							return nil, err
+						}
+					}
+				}
+
+				// PrefillQSANormRoPEKV: Zero-LDS, zero-barrier 8-heads/WG Q/K RMSNorm + YaRN/3D M-RoPE + Paged KV write!
+				pcQNorm := spirv.QSANormRoPEKVBatchPushConst{
+					QFullAddr: ws.Buf12K.BDA, KInAddr: kCurBDA, VInAddr: vCurBDA,
+					QNormWAddr: gl.attnQNorm, KNormWAddr: gl.attnKNorm,
+					KCacheAddr: st.qsaKCache[l].BDA, VCacheAddr: st.qsaVCache[l].BDA,
+					KScaleAddr: st.qsaKScale[l].BDA, VScaleAddr: st.qsaVScale[l].BDA,
+					BasePos: uint32(basePos), ResidentCells: uint32(st.residentCells),
+					PageToSlotAddr:  ks.pageToSlotBuf.BDA,
+					RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+					RoPEMScale:      e.ropeMScale,
+					KVFlags:         e.kvFlags,
+					Pos3DAddr:       chunkPos3DAddr,
+				}
+				if e.kvQuant == KVQuantINT8 {
+					e.vkCtx.CmdBindDispatch(e.cbA, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
+				} else {
+					e.vkCtx.CmdBindDispatch(e.cbA, e.pipeQSANormQuant, unsafe.Pointer(&pcQNorm), uint32(unsafe.Sizeof(pcQNorm)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
+				}
+				e.vkCtx.CmdBarrierCompute(e.cbA)
+				// Direct Zero-Copy GPU Write-Through: gather newly written KV pages straight into SysRAM GTT backing store!
+				// On long-context GPU-indexer paths, defer GPU->Host PCIe writes (KVGather + QSAPooledK mirror) right
+				// before QSAAttnV5 (no barrier) to overlap full-duplex PCIe uplink with QSAAttnV5's 25 ms GDDR6/downlink window!
+				pcGath = e.kvDirectTransferPC(st, l, e.kvSlotMapBuf.BDA, 0, pStart, nWriteP)
+				deferPCIeUplink = gpuIdxAligned && !shortCtx
+				if !deferPCIeUplink {
+					e.vkCtx.CmdBindDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), uint32(nWriteP), 1, 1)
+				}
+				if pStart+nWriteP > ks.touchedPages {
+					ks.touchedPages = pStart + nWriteP
+				}
 			}
 
 			if gpuIdxAligned {
@@ -2412,7 +2554,12 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						ps.pQSACoarseTopC != nil && ps.pQSAScorerS8IndV4 != nil &&
 						ws.QSAGroupMax != nil && ws.QSAGroupMax.Size >= (32<<20)
 
-					useSelectiveStage := e.optInFast && (basePos+T) > st.residentCells && pStart > 0 && ks.sysSegCount > 0 && pStart <= ks.touchedPages && e.kvSelUsedBits != nil && e.bindKVPrefillStage(ws, T, pStart, selInBuf6K)
+					totalPagesAll := (basePos + T + 3) / 4
+					pEndAll := totalPagesAll - 1
+					nChunkPAll := pEndAll - pStart + 1
+					useSealLinearStage := e.kvQuant.IsSealKV() && e.optInFast && T > 64 && e.pipeSealAttnF16Rot != nil && e.pipeSealStageFP16 != nil && totalPagesAll <= 16384 && e.bindKVPrefillStage(ws, T, totalPagesAll, selInBuf6K) && e.kvPfStageActiveCapP >= totalPagesAll
+					useSealSelStage := e.kvQuant.IsSealKV() && !useSealLinearStage && e.optInFast && T > 64 && e.pipeSealAttnF16Rot != nil && e.pipeSealStageFP16 != nil && e.kvSelUsedBits != nil && pStart > 0 && e.bindKVPrefillStage(ws, T, totalPagesAll, selInBuf6K) && (e.kvPfStageActiveCapP >= nChunkPAll+4096 || e.kvPfStageActiveCapP >= totalPagesAll)
+					useSelectiveStage := (!e.kvQuant.IsSealKV() && e.optInFast && (basePos+T) > st.residentCells && pStart > 0 && ks.sysSegCount > 0 && pStart <= ks.touchedPages && e.kvSelUsedBits != nil && e.bindKVPrefillStage(ws, T, pStart, selInBuf6K)) || useSealSelStage
 					batchT := ws.QSAScoreBatchTokens()
 					if useCoarseToFine {
 						batchT = qsaCoarseFineBatchT
@@ -2721,7 +2868,15 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSATopKV3, unsafe.Pointer(&pcTail), uint32(unsafe.Sizeof(pcTail)), uint32(tailT), 1, 1)
 							e.vkCtx.CmdBarrierCompute(e.cbA)
 						}
-						if useSelectiveStage {
+						if useSealLinearStage {
+							e.cmdSealStageFP16Linear(e.cbA, st, l, totalPagesAll)
+						} else if useSealSelStage {
+							s2BDA, s2Bytes := sealStage2BDA, sealStage2Bytes
+							if ws.QSAScores != nil && ws.QSAScores.Size > s2Bytes {
+								s2BDA, s2Bytes = ws.QSAScores.BDA, ws.QSAScores.Size
+							}
+							e.cmdSealStageFP16Selective(e.cbA, st, l, pStart, pEndAll, s2BDA, s2Bytes)
+						} else if useSelectiveStage {
 							if minRefsKV > 0 && refCntBDA != 0 {
 								e.cmdSelectiveStageEvictedKVRef(e.cbA, st, l, pStart, minRefsKV, refCntBDA)
 							} else {
@@ -2730,11 +2885,19 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						} else {
 							e.kvPfStageLayer = -1
 							e.kvPfStageReadyP = 0
+							e.sealPfStageMode = 0
 						}
 					}
 				} else {
 					e.kvPfStageLayer = -1
 					e.kvPfStageReadyP = 0
+					e.sealPfStageMode = 0
+					if e.kvQuant.IsSealKV() && e.optInFast && T > 64 && e.pipeSealAttnF16Rot != nil && e.pipeSealStageFP16 != nil {
+						totalPagesShort := (basePos + T + 3) / 4
+						if e.bindKVPrefillStage(ws, T, totalPagesShort, selInBuf6K) && e.kvPfStageActiveCapP >= totalPagesShort {
+							e.cmdSealStageFP16Linear(e.cbA, st, l, totalPagesShort)
+						}
+					}
 					if newB > 0 {
 						e.vkCtx.CmdBarrierCompute(e.cbA)
 						offB := uint64(firstB) * uint64(cfg.IdxKeyDim) * 4
@@ -2787,7 +2950,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						return nil, err
 					}
 					var kvAsyncCB *vk.CommandBuffer
-					if asyncKVGather {
+					if !pendingSealJob.active && asyncKVGather {
 						if err := e.waitKVPrefetch(); err != nil {
 							return nil, err
 						}
@@ -2811,6 +2974,27 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					preCh, shExpSig, subErr = submitWaitCBAWithPre(l, shCB, kvAsyncCB)
 					if subErr != nil {
 						return nil, subErr
+					}
+					if pendingSealJob.active {
+						// e.cbA has now completed on GPU (WaitTimeline returned), so sl.meanBuf and
+						// ks.pageToSlotBuf are no longer referenced by cbA. Safely grow/evict, record
+						// Queue-2 SealViterbi + KVGather, and launch asynchronously during SharedExpert + MoE!
+						sealQ2CB, errRec := e.recordSealDeferredQ2(st, pendingSealJob)
+						if errRec != nil {
+							return nil, errRec
+						}
+						e.kvSemSeq++
+						kvGathSig := e.kvSemSeq
+						waitSemQ2 := e.semGPU
+						waitValQ2 := shExpSig
+						if waitValQ2 == 0 {
+							waitSemQ2 = nil
+						}
+						if err := e.vkCtx.SubmitTimeline(e.kvQueue, sealQ2CB, waitSemQ2, waitValQ2, vk.StageAllCommands, e.kvSem, kvGathSig, vk.StageAllCommands); err != nil {
+							return nil, err
+						}
+						e.kvPrefetchSig = kvGathSig
+						e.kvPrefetchLayer = -2
 					}
 				}
 				if useDiffIdxS8 {
@@ -2924,7 +3108,12 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							pooledF32BDA = ws.QSAPooledKDev.BDA
 						}
 					}
-					useSelectiveStage := e.optInFast && (basePos+T) > st.residentCells && pStart > 0 && ks.sysSegCount > 0 && pStart <= ks.touchedPages && e.kvSelUsedBits != nil && e.bindKVPrefillStage(ws, T, pStart, selInBuf6K)
+					totalPagesAll := (basePos + T + 3) / 4
+					pEndAll := totalPagesAll - 1
+					nChunkPAll := pEndAll - pStart + 1
+					useSealLinearStage := e.kvQuant.IsSealKV() && e.optInFast && T > 64 && e.pipeSealAttnF16Rot != nil && e.pipeSealStageFP16 != nil && totalPagesAll <= 16384 && e.bindKVPrefillStage(ws, T, totalPagesAll, selInBuf6K) && e.kvPfStageActiveCapP >= totalPagesAll
+					useSealSelStage := e.kvQuant.IsSealKV() && !useSealLinearStage && e.optInFast && T > 64 && e.pipeSealAttnF16Rot != nil && e.pipeSealStageFP16 != nil && e.kvSelUsedBits != nil && pStart > 0 && e.bindKVPrefillStage(ws, T, totalPagesAll, selInBuf6K) && (e.kvPfStageActiveCapP >= nChunkPAll+4096 || e.kvPfStageActiveCapP >= totalPagesAll)
+					useSelectiveStage := (!e.kvQuant.IsSealKV() && e.optInFast && (basePos+T) > st.residentCells && pStart > 0 && ks.sysSegCount > 0 && pStart <= ks.touchedPages && e.kvSelUsedBits != nil && e.bindKVPrefillStage(ws, T, pStart, selInBuf6K)) || useSealSelStage
 					var usedBitsBDA uint64
 					if useSelectiveStage {
 						usedBitsBDA = e.kvSelUsedBits.BDA
@@ -2966,11 +3155,20 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						e.vkCtx.CmdBindDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), uint32(bt), 1, 1)
 						e.vkCtx.CmdBarrierCompute(e.cbA)
 					}
-					if useSelectiveStage {
+					if useSealLinearStage {
+						e.cmdSealStageFP16Linear(e.cbA, st, l, totalPagesAll)
+					} else if useSealSelStage {
+						s2BDA, s2Bytes := sealStage2BDA, sealStage2Bytes
+						if ws.QSAScores != nil && ws.QSAScores.Size > s2Bytes {
+							s2BDA, s2Bytes = ws.QSAScores.BDA, ws.QSAScores.Size
+						}
+						e.cmdSealStageFP16Selective(e.cbA, st, l, pStart, pEndAll, s2BDA, s2Bytes)
+					} else if useSelectiveStage {
 						e.cmdSelectiveStageEvictedKV(e.cbA, st, l, pStart)
 					} else {
 						e.kvPfStageLayer = -1
 						e.kvPfStageReadyP = 0
+						e.sealPfStageMode = 0
 					}
 					if e.GPUProf != nil {
 						e.GPUProf.SetScope("Prefill/QSA_Attn", l)
@@ -3170,6 +3368,13 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		} else {
 			copy(st.LastR[:cfg.HCD], e.hR[:cfg.HCD])
 		}
+	}
+	if e.kvQuant.IsSealKV() {
+		// Wait for Layer 47's async Queue-2 Viterbi seal + KVGather (already overlapped with Layer 47 MoE + LMHead!)
+		if err := e.waitKVPrefetch(); err != nil {
+			return nil, err
+		}
+		e.sealStageActive = false
 	}
 	if prof != nil {
 		prof.LMHeadMS += float64(time.Since(t0).Microseconds()) / 1000.0
@@ -3472,13 +3677,15 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState
 			attnKVFlags = e.kvFlags
 		}
 	}
-	useFusedS8 := e.optInFast && e.kvQuant == KVQuantINT8 && (gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K)
+	sealRefMode := e.kvQuant.IsSealKV() && os.Getenv("SINFERENCE_SEAL_ATTN_MODE") == "ref"
+	useExactShortSeal := e.kvQuant.IsSealKV() && !sealRefMode && e.optInFast && totalT <= 64 && e.pipeSealDecSplitS1 != nil && e.pipeSealDecSplitS2 != nil && e.scQSASplitPart != nil
+	useFusedS8 := e.optInFast && !useExactShortSeal && (e.kvQuant == KVQuantINT8 || (e.kvQuant.IsSealKV() && !sealRefMode)) && (gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K)
 	outStrideElem := uint64(cfg.NHead * cfg.HeadDim)
 	outAddr := ws.Buf6K.BDA + uint64(tOff)*outStrideElem*2 // Pad=1 packed FP16!
 	outScAddr := uint64(0)
 	padFlag := uint32(1)
-	if useExactFP32Attn {
-		outAddr = ws.Buf6K.BDA + uint64(tOff)*outStrideElem*4 // OPTIN=0: exact FP32 output!
+	if useExactFP32Attn || useExactShortSeal {
+		outAddr = ws.Buf6K.BDA + uint64(tOff)*outStrideElem*4 // exact FP32 output!
 		padFlag = 0
 	} else if useFusedS8 {
 		outAddr = ws.Buf6K.BDA + uint64(tOff)*outStrideElem
@@ -3504,7 +3711,106 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *vk.CommandBuffer, ps *prefillState
 		SysVScaleAddr:  sysVSc,
 		OutScaleAddr:   outScAddr,
 	}
-	if useExactFP32Attn {
+	if e.kvQuant.IsSealKV() {
+		sealMode := os.Getenv("SINFERENCE_SEAL_ATTN_MODE")
+		if sealMode == "ref" {
+			qAddr := ws.Buf12K.BDA + uint64(tOff)*uint64(cfg.NHead*2*cfg.HeadDim)*4
+			sAddr := selBDA + uint64(tOff)*prefill.QSASelStride*4
+			wAddr := widthsBDA + uint64(tOff)*4
+			e.cmdSealKVAttention(cb, st, l, qAddr, sAddr, wAddr, outAddr, prefill.QSASelStride, uint32(subT), padFlag)
+		} else if useExactShortSeal {
+			// Short query turns (T <= 64): run exact FP32 SplitKV attention (identical kernel & precision to Decode!)
+			for off := 0; off < subT; off += MaxBatchT {
+				bt := subT - off
+				if bt > MaxBatchT {
+					bt = MaxBatchT
+				}
+				qA := ws.Buf12K.BDA + uint64(tOff+off)*uint64(cfg.NHead*2*cfg.HeadDim)*4
+				sA := selBDA + uint64(tOff+off)*prefill.QSASelStride*4
+				wA := widthsBDA + uint64(tOff+off)*4
+				oA := outAddr + uint64(off)*outStrideElem*4
+				e.cmdSealKVAttentionDecode(cb, st, l, qA, sA, wA, oA, prefill.QSASelStride, bt, 0)
+				if off+bt < subT {
+					e.vkCtx.CmdBarrierCompute(cb)
+				}
+			}
+		} else if sealMode != "v5" && e.sealUseINT8Rot() && e.kvPfStageLayer == l && (e.sealPfStageMode == 1 || e.sealPfStageMode == 2) && e.pipeSealAttnV5Rot != nil {
+			pcAttn.KCacheAddr = e.kvPfStageKBDA
+			pcAttn.VCacheAddr = e.kvPfStageVBDA
+			pcAttn.KScaleAddr = e.kvPfStageKScBDA
+			pcAttn.VScaleAddr = e.kvPfStageVScBDA
+			if e.sealPfStageMode == 1 {
+				pcAttn.PageToSlotAddr = 0
+			} else {
+				pcAttn.PageToSlotAddr = e.kvSelPageToStage.BDA
+			}
+			pcAttn.KVFlags = 1
+			pcAttn.SysKCacheAddr = e.kvPfStage2KBDA
+			pcAttn.SysVCacheAddr = e.kvPfStage2VBDA
+			pcAttn.SysKScaleAddr = e.kvPfStage2KScBDA
+			pcAttn.SysVScaleAddr = e.kvPfStage2VScBDA
+			e.vkCtx.CmdBindDispatch(cb, e.pipeSealAttnV5Rot, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHeadKV), uint32(subT), 1)
+		} else if sealMode != "v5" && e.kvPfStageLayer == l && (e.sealPfStageMode == 1 || e.sealPfStageMode == 2) && e.pipeSealAttnF16Rot != nil {
+			// Lossless fast path (0K..350K): 100% of referenced pages staged as exact rotated FP16 in ws.Buf10K -> pure QSAPrefillAttnF16Rot!
+			p2StageAddr := uint64(0)
+			if e.sealPfStageMode == 2 {
+				p2StageAddr = e.kvSelPageToStage.BDA
+			}
+			pcF16 := spirv.SealAttnF16RotPushConst{
+				QFullAddr:         ws.Buf12K.BDA + uint64(tOff)*uint64(cfg.NHead*2*cfg.HeadDim)*4,
+				StageKAddr:        e.kvPfStageKBDA,
+				StageVAddr:        e.kvPfStageVBDA,
+				SelAddr:           selBDA + uint64(tOff)*prefill.QSASelStride*4,
+				WidthsAddr:        widthsBDA + uint64(tOff)*4,
+				OutAddr:           outAddr,
+				OutScaleAddr:      outScAddr,
+				PageToStageAddr:   p2StageAddr,
+				SelStrideAndFlags: spirv.PackSealV5StrideFlags(prefill.QSASelStride, padFlag, false),
+			}
+			e.vkCtx.CmdBindDispatch(cb, e.pipeSealAttnF16Rot, unsafe.Pointer(&pcF16), uint32(unsafe.Sizeof(pcF16)), uint32(cfg.NHeadKV), uint32(subT), 1)
+		} else if e.pipeSealAttnV5 != nil {
+			sl := st.sealLayers[l]
+			var meanAddr, sysOrDescAddr uint64
+			if sl.meanBuf != nil {
+				meanAddr = sl.meanBuf.BDA
+			}
+			compactStage := e.kvPfStageLayer == l && e.sealPfStageMode == 3 && e.kvPfStageDesc != nil
+			if compactStage {
+				sysOrDescAddr = e.kvPfStageDesc.BDA
+			} else if ks.sysSegCount > 0 && ks.sysDirBuf != nil {
+				sysOrDescAddr = ks.sysDirBuf.BDA
+			}
+			strideFlagsV5 := spirv.PackSealV5StrideFlags(prefill.QSASelStride, padFlag, compactStage)
+			if e.sealPreRotQEnabled() {
+				strideFlagsV5 |= 1 << 21
+			}
+			pcV5 := spirv.SealKVAttnV5PushConst{
+				QFullAddr:         ws.Buf12K.BDA + uint64(tOff)*uint64(cfg.NHead*2*cfg.HeadDim)*4,
+				KCacheAddr:        st.qsaKCache[l].BDA,
+				VCacheAddr:        st.qsaVCache[l].BDA,
+				KScaleAddr:        st.qsaKScale[l].BDA,
+				VScaleAddr:        st.qsaVScale[l].BDA,
+				SelAddr:           selBDA + uint64(tOff)*prefill.QSASelStride*4,
+				WidthsAddr:        widthsBDA + uint64(tOff)*4,
+				OutAddr:           outAddr,
+				OutScaleAddr:      outScAddr,
+				PageToSlotAddr:    ks.pageToSlotBuf.BDA,
+				SysOrDescAddr:     sysOrDescAddr,
+				SinkKVAddr:        sl.sinkBuf.BDA,
+				WinKVAddr:         sl.winBuf.BDA,
+				MeanAddr:          meanAddr,
+				CodebookAddr:      e.sealCodebookBuf.BDA,
+				SelStrideAndFlags: strideFlagsV5,
+				SealedEnd:         uint32(sl.sealedEnd),
+			}
+			e.vkCtx.CmdBindDispatch(cb, e.pipeSealAttnV5, unsafe.Pointer(&pcV5), uint32(unsafe.Sizeof(pcV5)), uint32(cfg.NHeadKV), uint32(subT), 1)
+		} else {
+			qAddr := ws.Buf12K.BDA + uint64(tOff)*uint64(cfg.NHead*2*cfg.HeadDim)*4
+			sAddr := selBDA + uint64(tOff)*prefill.QSASelStride*4
+			wAddr := widthsBDA + uint64(tOff)*4
+			e.cmdSealKVAttention(cb, st, l, qAddr, sAddr, wAddr, outAddr, prefill.QSASelStride, uint32(subT), padFlag)
+		}
+	} else if useExactFP32Attn {
 		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHead), uint32(subT), 1)
 	} else if e.kvQuant == KVQuantINT8 {
 		e.vkCtx.CmdBindDispatch(cb, ps.pQSAAttn, unsafe.Pointer(&pcAttn), uint32(unsafe.Sizeof(pcAttn)), uint32(cfg.NHeadKV), uint32(subT), 1)
@@ -3520,7 +3826,14 @@ func (e *Engine) recordPrefillQSAPostAttn(cb *vk.CommandBuffer, ps *prefillState
 		// OPTIN=0: ws.Buf6K holds exact FP32 QSAOut -> FP16 CoopMatrix without S8 quantization!
 		e.cmdPrefillDenseFP16(cb, ps, gl.attnOutput, ws.Buf6K.BDA, ws.PrevOut.BDA, T, 0)
 	} else if gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K {
-		if e.optInFast && e.kvQuant == KVQuantINT8 {
+		useExactShortSeal := e.kvQuant.IsSealKV() && e.optInFast && T <= 64 && e.pipeSealDecSplitS1 != nil && e.pipeSealDecSplitS2 != nil && e.scQSASplitPart != nil && os.Getenv("SINFERENCE_SEAL_ATTN_MODE") != "ref"
+		if useExactShortSeal {
+			outS8BDA := ws.Buf10K.BDA
+			outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.attnOutput.cols))
+			e.cmdQuantBlk256S8(cb, ps, ws.Buf6K.BDA, outS8BDA, outScBDA, T, int(gl.attnOutput.cols))
+			e.vkCtx.CmdBarrierCompute(cb)
+			e.cmdPrefillDenseS8(cb, ps, gl.attnOutput, 0, outS8BDA, outScBDA, ws.PrevOut.BDA, T, 0, 256)
+		} else if e.optInFast && (e.kvQuant == KVQuantINT8 || (e.kvQuant.IsSealKV() && os.Getenv("SINFERENCE_SEAL_ATTN_MODE") != "ref")) {
 			// Fused S8 + scales already written directly into ws.Buf6K by QSAPrefillAttnV5 (Pad=2)!
 			outS8BDA := ws.Buf6K.BDA
 			outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.attnOutput.cols))
