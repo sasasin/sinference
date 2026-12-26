@@ -521,3 +521,133 @@ func TestElasticEventLogsOnlyOnMovementAndPressureUnload(t *testing.T) {
 		}
 	}
 }
+
+type fakePLEBackend struct {
+	fakeBackend
+	pleSlabs       int
+	pleMaxSlabs    int
+	canGrowPLE     bool
+	shrinkPLECalls int
+	growPLECalls   int
+}
+
+func (f *fakePLEBackend) Snapshot() Snapshot {
+	s := f.fakeBackend.Snapshot()
+	s.PLECacheEnabled = true
+	s.PLESlabs = f.pleSlabs
+	s.PLEMaxSlabs = f.pleMaxSlabs
+	s.PLEMappedBytes = uint64(f.pleSlabs) * (128 << 20)
+	s.CanGrowPLE = f.canGrowPLE && f.pleSlabs < f.pleMaxSlabs
+	s.AtRAMFloor = s.RAMMappedBytes == 0 && s.SpillBytes == 0 && s.PLEMappedBytes == 0
+	return s
+}
+
+func (f *fakePLEBackend) ShrinkPLE(deficitMiB uint64) (int, uint64) {
+	f.shrinkPLECalls++
+	want := int((deficitMiB + 127) / 128)
+	if want < 1 {
+		want = 1
+	}
+	if want > f.pleSlabs {
+		want = f.pleSlabs
+	}
+	f.pleSlabs -= want
+	freedMiB := uint64(want) * 128
+	f.ramAvailMiB += freedMiB
+	return want, freedMiB << 20
+}
+
+func (f *fakePLEBackend) GrowPLEOne() (int, string) {
+	f.growPLECalls++
+	if !f.canGrowPLE || f.pleSlabs >= f.pleMaxSlabs {
+		return 0, ""
+	}
+	f.pleSlabs++
+	if f.ramAvailMiB >= 128 {
+		f.ramAvailMiB -= 128
+	}
+	return 1, "2g"
+}
+
+func TestControllerPLEElasticArbitration(t *testing.T) {
+	fb := &fakePLEBackend{
+		fakeBackend: fakeBackend{
+			loaded:        true,
+			vramTotalMiB:  32768,
+			vramFreeMiB:   4000,
+			vramSegs:      10,
+			vramFloorSegs: 2,
+			vramMaxSegs:   10,
+			ramAvailMiB:   30000, // plenty of free SysRAM (30 GiB!)
+			ramLoadedSegs: 10,
+			ramTotalSegs:  10,
+		},
+		pleSlabs:    4,  // 512 MiB
+		pleMaxSlabs: 32, // 4 GiB max
+		canGrowPLE:  false,
+	}
+	ctrl := NewController(Config{
+		VRAMKeepMiB:       1280,
+		SysRAMKeepMiB:     4096, // low=3584, target=4096, high=5120, pleHigh=6144
+		PressureUnloadSec: 10,
+	}, fb)
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	// 1. Even with 30 GiB free SysRAM, when CanGrowPLE==false (no eviction demand), MUST NOT grow!
+	for s := 0; s <= 10; s++ {
+		if act := ctrl.Step(t0.Add(time.Duration(s) * time.Second)); act != ActionNone {
+			t.Fatalf("t=%ds: unexpected grow without demand: %s", s, act)
+		}
+	}
+	if fb.pleSlabs != 4 {
+		t.Fatalf("pleSlabs=%d, want 4", fb.pleSlabs)
+	}
+
+	// 2. With demand, if ramAvail is between rHigh (5120) and pleHigh (6144), MUST NOT grow PLE yet!
+	fb.canGrowPLE = true
+	fb.ramAvailMiB = 5600
+	for s := 11; s <= 16; s++ {
+		if act := ctrl.Step(t0.Add(time.Duration(s) * time.Second)); act != ActionNone {
+			t.Fatalf("t=%ds: PLE grew below pleHigh headroom: %s", s, act)
+		}
+	}
+
+	// 3. Above pleHigh (6144), if MoE RAM still needs to grow, MoE RAM MUST take priority over PLE!
+	fb.ramAvailMiB = 8000
+	fb.ramLoadedSegs = 9 // 1 MoE segment still unloaded
+	ctrl.Step(t0.Add(17 * time.Second))
+	if act := ctrl.Step(t0.Add(20 * time.Second)); act != ActionGrowRAM {
+		t.Fatalf("expected MoE GrowRAM before PLE GrowPLE, got %s", act)
+	}
+	// Now MoE RAM is full (10/10); after step_gap(1s), PLE grows by 1 slab (128 MiB)!
+	if act := ctrl.Step(t0.Add(21 * time.Second)); act != ActionGrowPLE {
+		t.Fatalf("expected ActionGrowPLE once VRAM & MoE RAM are full, got %s", act)
+	}
+	if fb.pleSlabs != 5 {
+		t.Fatalf("pleSlabs=%d, want 5", fb.pleSlabs)
+	}
+
+	// 4. SysRAM pressure (ramAvail=3500 < low=3584, deficit=596 MiB): MUST shrink PLE FIRST, zero MoE shrink!
+	fb.ramAvailMiB = 3500
+	ctrl.Step(t0.Add(22 * time.Second))
+	if act := ctrl.Step(t0.Add(25 * time.Second)); act != ActionShrinkPLE {
+		t.Fatalf("expected ActionShrinkPLE first under mild SysRAM pressure, got %s", act)
+	}
+	if fb.shrinkRAMCalls != 0 {
+		t.Fatalf("MoE ShrinkRAM called (%d) while PLE slabs were enough!", fb.shrinkRAMCalls)
+	}
+	if fb.pleSlabs != 0 {
+		t.Fatalf("expected all 5 PLE slabs (640 MiB >= 596 MiB) shrunk, got pleSlabs=%d", fb.pleSlabs)
+	}
+
+	// 5. Severe SysRAM pressure (deficit exceeds remaining PLE): shrinks PLE then falls through to MoE in same tick!
+	fb.pleSlabs = 2 // 256 MiB
+	fb.ramAvailMiB = 3000 // deficit = 1096 MiB -> 256 MiB PLE + 2x512 MiB MoE
+	ctrl.Step(t0.Add(26 * time.Second))
+	if act := ctrl.Step(t0.Add(29 * time.Second)); act != ActionShrinkRAM {
+		t.Fatalf("expected fallthrough ActionShrinkRAM after exhausting PLE, got %s", act)
+	}
+	if fb.pleSlabs != 0 || fb.ramLoadedSegs != 8 {
+		t.Fatalf("expected pleSlabs=0 and ramLoadedSegs=8, got ple=%d ram=%d", fb.pleSlabs, fb.ramLoadedSegs)
+	}
+}

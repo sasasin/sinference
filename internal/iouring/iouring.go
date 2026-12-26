@@ -281,10 +281,34 @@ type PLEReader struct {
 	compactMu      sync.Mutex
 	compactWorkers []compactWorker
 
-	// Lightweight off-heap direct-mapped hot PLE row cache (zero Go GC overhead; freed on Close).
+	// Lightweight off-heap direct-mapped hot PLE row cache (legacy ReadRowsCompact path; freed on Close).
 	cacheKeys []uint64 // [pleCacheEntries] stores rowID+1 (0 = empty)
 	cacheData []byte   // off-heap anonymous mmap [pleCacheEntries * rowBytes]
 	cacheRaw  []byte   // backing mmap slice for Munmap on Close
+
+	// 128 MiB independent slab + 64-byte 4-way set-associative PLE hot cache (ReadSets / ReadSetsCompact).
+	slabCache *PLESlabCache
+}
+
+// SetSlabCache attaches (or detaches) a dynamic 128 MiB slab PLE hot cache.
+func (p *PLEReader) SetSlabCache(sc *PLESlabCache) {
+	if p == nil {
+		return
+	}
+	p.compactMu.Lock()
+	if p.slabCache != nil && p.slabCache != sc {
+		p.slabCache.Close()
+	}
+	p.slabCache = sc
+	p.compactMu.Unlock()
+}
+
+// SlabCache returns the attached PLESlabCache (nil if disabled).
+func (p *PLEReader) SlabCache() *PLESlabCache {
+	if p == nil {
+		return nil
+	}
+	return p.slabCache
 }
 
 func NewPLEReader(plePath string, baseOffset uint64, rowBytes uint64, maxBatch int) (*PLEReader, error) {
@@ -339,6 +363,10 @@ func (p *PLEReader) Close() {
 		p.cacheRaw = nil
 		p.cacheData = nil
 		p.cacheKeys = nil
+	}
+	if p.slabCache != nil {
+		p.slabCache.Close()
+		p.slabCache = nil
 	}
 	p.compactMu.Unlock()
 	if p.bounce != nil {

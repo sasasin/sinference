@@ -62,11 +62,23 @@ type ElasticStats struct {
 	VRAMExperts         int    `json:"vram_experts"`
 	RAMExperts          int    `json:"ram_experts"`
 	SSDExperts          int    `json:"ssd_experts"`
-	CanGrowVRAM         bool   `json:"can_grow_vram"`
-	CanGrowRAM          bool   `json:"can_grow_ram"`
-	Phase2RAMReady      bool   `json:"phase2_ram_ready"`
-	SpillCompactions    int64  `json:"spill_compactions"`
-	SpillReclaimedBytes int64  `json:"spill_reclaimed_bytes"`
+	CanGrowVRAM         bool    `json:"can_grow_vram"`
+	CanGrowRAM          bool    `json:"can_grow_ram"`
+	Phase2RAMReady      bool    `json:"phase2_ram_ready"`
+	SpillCompactions    int64   `json:"spill_compactions"`
+	SpillReclaimedBytes int64   `json:"spill_reclaimed_bytes"`
+	PLECacheEnabled     bool    `json:"ple_cache_enabled"`
+	PLEMappedBytes      uint64  `json:"ple_mapped_bytes"`
+	PLESlabs            int     `json:"ple_slabs"`
+	PLEMaxSlabs         int     `json:"ple_max_slabs"`
+	PLE2gSlabs          int     `json:"ple_2g_slabs"`
+	PLE3gSlabs          int     `json:"ple_3g_slabs"`
+	CanGrowPLE          bool    `json:"can_grow_ple"`
+	PLESaturated        bool    `json:"ple_saturated"`
+	PLEHitRate          float64 `json:"ple_hit_rate"`
+	PLELookups          int64   `json:"ple_lookups"`
+	PLEHits             int64   `json:"ple_hits"`
+	PLEEvictions        int64   `json:"ple_evictions"`
 }
 
 // ReadMemAvailableBytes reads Linux /proc/meminfo MemAvailable in bytes.
@@ -477,11 +489,16 @@ func (e *Engine) elasticSnapshotLocked() ElasticStats {
 			spillBytes += sp.Cap
 		}
 	}
+	var pleSt iouring.PLECacheStats
+	if e.pleReader != nil && e.pleReader.SlabCache() != nil {
+		pleSt = e.pleReader.SlabCache().Stats()
+	}
 	ramMapped := uint64(ramLoadedSegs) * SegmentBytes
-	atRAMFloor := ramMapped == 0 && spillBytes == 0
+	atRAMFloor := ramMapped == 0 && spillBytes == 0 && pleSt.MappedBytes == 0
 
 	canGrowVRAM := len(e.vramSegs) < e.vramMaxSegs && (spillCnt+ramCnt+ssdCnt) > 0
 	canGrowRAM := e.Metrics.Phase2RAMReady.Load() && ramLoadedSegs < len(e.ramSegs) && ssdCnt > 0
+	canGrowPLE := e.Metrics.Phase2RAMReady.Load() && pleSt.CanGrow
 
 	return ElasticStats{
 		VRAMTotalBytes:      vTot,
@@ -511,6 +528,18 @@ func (e *Engine) elasticSnapshotLocked() ElasticStats {
 		Phase2RAMReady:      e.Metrics.Phase2RAMReady.Load(),
 		SpillCompactions:    e.spillCompactions,
 		SpillReclaimedBytes: e.spillReclaimedBytes,
+		PLECacheEnabled:     pleSt.Enabled,
+		PLEMappedBytes:      pleSt.MappedBytes,
+		PLESlabs:            pleSt.Slabs,
+		PLEMaxSlabs:         pleSt.MaxSlabs,
+		PLE2gSlabs:          pleSt.Slabs2g,
+		PLE3gSlabs:          pleSt.Slabs3g,
+		CanGrowPLE:          canGrowPLE,
+		PLESaturated:        pleSt.Saturated,
+		PLEHitRate:          pleSt.HitRate,
+		PLELookups:          pleSt.Lookups,
+		PLEHits:             pleSt.Hits,
+		PLEEvictions:        pleSt.Evictions,
 	}
 }
 
@@ -619,15 +648,45 @@ func (e *Engine) ensureSysRAMBudget(st *SessionState, needBytes uint64, allowRAM
 	if ReadMemAvailableBytes() >= wantAvail {
 		return true
 	}
-	for ReadMemAvailableBytes() < wantAvail {
+	ramAvailBefore := ReadMemAvailableBytes()
+	pleShrunk := 0
+	var pleFreedBytes uint64
+	for {
+		effAvail := ReadMemAvailableBytes()
+		if est := ramAvailBefore + pleFreedBytes; est > effAvail {
+			effAvail = est
+		}
+		if effAvail >= wantAvail {
+			break
+		}
+		shrunk, fb := e.shrinkPLESlabsDirect(1)
+		if shrunk == 0 {
+			break
+		}
+		pleShrunk += shrunk
+		pleFreedBytes += fb
+	}
+	if pleShrunk > 0 && diag.Enabled(diag.Elastic) {
+		diag.Printf(diag.Elastic, "[elastic] event=move dir=sysram->storage action=shrink_ple trigger=runtime_budget slabs=%d freed_mib=%d ram_avail_mib=%d->%d sysram_keep_mib=%d",
+			pleShrunk, pleFreedBytes>>20, ramAvailBefore>>20, ReadMemAvailableBytes()>>20, e.elasticSysRAMKeepMiB)
+	}
+	// Account for Linux /proc/meminfo per-CPU vmstat refresh lag immediately after munmap so we do not
+	// over-shrink Checkpoints or MoE RAM segments when PLE release already satisfied wantAvail.
+	effAvailNow := func() uint64 {
+		cur := ReadMemAvailableBytes()
+		if est := ramAvailBefore + pleFreedBytes; est > cur {
+			return est
+		}
+		return cur
+	}
+	for effAvailNow() < wantAvail {
 		if e.dropOldestCheckpoint(st) == 0 {
 			break
 		}
 	}
-	if ReadMemAvailableBytes() >= wantAvail || !allowRAMShrink {
-		return ReadMemAvailableBytes() >= wantAvail
+	if effAvailNow() >= wantAvail || !allowRAMShrink {
+		return effAvailNow() >= wantAvail
 	}
-	var ramAvailBefore uint64
 	if diag.Enabled(diag.Elastic) {
 		ramAvailBefore = ReadMemAvailableBytes()
 	}
@@ -778,8 +837,13 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 	needBytes := (liveBytes + 4095) &^ 4095
 	if len(items) > 0 && needBytes > 0 {
 		sysKeepBytes := sysRAMKeepMiB * (1 << 20)
-		// If SysRAM would drop below keep, evict oldest Prefix Checkpoints first, then coldest regular RAM segments!
+		// If SysRAM would drop below keep, evict PLE hot cache slabs first, then oldest Prefix Checkpoints, then coldest regular RAM segments!
 		if sysKeepBytes > 0 {
+			for ReadMemAvailableBytes() < sysKeepBytes+needBytes {
+				if shrunk, _ := e.shrinkPLESlabsDirect(1); shrunk == 0 {
+					break
+				}
+			}
 			for ReadMemAvailableBytes() < sysKeepBytes+needBytes {
 				if e.dropOldestCheckpoint(e.activeSession) == 0 {
 					break
@@ -1683,6 +1747,115 @@ func (e *Engine) ShrinkRAMSegments(count int) (shrunk int, freedBytes uint64) {
 	}
 	e.refreshTierMetricsLocked()
 	return shrunk, freedBytes
+}
+
+func (e *Engine) shrinkPLESlabsDirect(count int) (int, uint64) {
+	if e == nil || e.pleReader == nil || e.pleReader.SlabCache() == nil || count <= 0 {
+		return 0, 0
+	}
+	return e.pleReader.SlabCache().ShrinkSlabs(count)
+}
+
+// ShrinkPLESlabs releases 128 MiB PLE hot cache slabs (3-gram first) to recover at least deficitMiB of resident SysRAM.
+func (e *Engine) ShrinkPLESlabs(deficitMiB uint64) (shrunkSlabs int, freedBytes uint64) {
+	if e == nil || e.pleReader == nil || e.pleReader.SlabCache() == nil {
+		return 0, 0
+	}
+	if deficitMiB == 0 {
+		return e.pleReader.SlabCache().ShrinkSlabs(1)
+	}
+	return e.pleReader.SlabCache().ShrinkTargetBytes(deficitMiB << 20)
+}
+
+// GrowPLEOneSlab raises the PLE hot cache slab limit by 1 (128 MiB) when demand-driven eviction pressure exists.
+func (e *Engine) GrowPLEOneSlab() (grown int, poolKind string) {
+	if e == nil || e.pleReader == nil || e.pleReader.SlabCache() == nil {
+		return 0, ""
+	}
+	if !e.Metrics.Phase2RAMReady.Load() {
+		return 0, ""
+	}
+	return e.pleReader.SlabCache().GrowOneSlab()
+}
+
+// PLECacheStats returns live 128 MiB slab PLE hot cache telemetry.
+func (e *Engine) PLECacheStats() iouring.PLECacheStats {
+	if e == nil || e.pleReader == nil || e.pleReader.SlabCache() == nil {
+		return iouring.PLECacheStats{}
+	}
+	return e.pleReader.SlabCache().Stats()
+}
+
+// startPLECachePreload streams the opt-in persistent PLE cache file sequentially in the background
+// strictly AFTER Phase 2 SysRAM MoE loading completes (zero impact on Phase 1 READY latency).
+func (e *Engine) startPLECachePreload() {
+	if e == nil || e.pleCacheFile == "" || e.pleReader == nil || e.pleReader.SlabCache() == nil {
+		return
+	}
+	e.plePreloadOnce.Do(func() {
+		e.plePreloadWG.Add(1)
+		go func() {
+			defer e.plePreloadWG.Done()
+			if e.plePreloadCancel.Load() {
+				return
+			}
+			sc := e.pleReader.SlabCache()
+			if sc == nil {
+				return
+			}
+			// Respect SysRAMKeepMiB + 2048 MiB safety buffer (or 4096 MiB when elastic keep is disabled).
+			keepBytes := (e.elasticSysRAMKeepMiB + 2048) << 20
+			if e.elasticSysRAMKeepMiB == 0 {
+				keepBytes = 4096 << 20
+			}
+			avail := ReadMemAvailableBytes()
+			if avail <= keepBytes {
+				diag.Printf(diag.Elastic, "[elastic] event=ple_preload status=skipped reason=low_sysram ram_avail_mib=%d keep_mib=%d",
+					avail>>20, keepBytes>>20)
+				return
+			}
+			budget := int64(avail - keepBytes)
+			loaded, reason, err := sc.LoadFile(e.pleCacheFile, budget, e.pleCacheMeta, &e.plePreloadCancel)
+			if err != nil {
+				diag.Printf(diag.Elastic, "[elastic] event=ple_preload status=error file=%q err=%v", e.pleCacheFile, err)
+				return
+			}
+			if reason != "" {
+				diag.Printf(diag.Elastic, "[elastic] event=ple_preload status=ignored file=%q reason=%s", e.pleCacheFile, reason)
+				return
+			}
+			if loaded > 0 {
+				diag.Printf(diag.Elastic, "[elastic] event=ple_preload status=done file=%q sets=%d ram_avail_mib=%d->%d",
+					e.pleCacheFile, loaded, avail>>20, ReadMemAvailableBytes()>>20)
+			}
+		}()
+	})
+}
+
+// SavePLECacheIfDirty atomically persists hot PLE n-gram sets to Options.PLECacheFile when enabled.
+// When periodic is true (idle watchdog), requires >= 50,000 new inserts since the last save to avoid SSD wear.
+func (e *Engine) SavePLECacheIfDirty(periodic bool) (savedSets int, err error) {
+	if e == nil || e.pleCacheFile == "" || e.pleReader == nil || e.pleReader.SlabCache() == nil {
+		return 0, nil
+	}
+	sc := e.pleReader.SlabCache()
+	minDelta := int64(1)
+	if periodic {
+		minDelta = 50_000
+	}
+	if sc.InsertsSinceLastSave() < minDelta {
+		return 0, nil
+	}
+	saved, written, err := sc.SaveFile(e.pleCacheFile, 0, e.pleCacheMeta)
+	if err != nil {
+		diag.Printf(diag.Elastic, "[elastic] event=ple_persist status=error periodic=%v file=%q err=%v", periodic, e.pleCacheFile, err)
+		return 0, err
+	}
+	if saved > 0 {
+		diag.Printf(diag.Elastic, "[elastic] event=ple_persist status=saved periodic=%v file=%q sets=%d mib=%d",
+			periodic, e.pleCacheFile, saved, written>>20)
+	}
+	return saved, nil
 }
 
 func (e *Engine) shrinkColdestRegularRAMLocked() (uint64, bool) {

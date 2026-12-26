@@ -507,6 +507,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 	if !opts.CopyRAMExperts || len(ramPlan) == 0 {
 		directFile.Close()
 		e.Metrics.Phase2RAMReady.Store(true)
+		e.startPLECachePreload()
 		return nil
 	}
 
@@ -660,6 +661,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		wg.Wait()
 		if !e.phase2Cancel.Load() {
 			e.Metrics.Phase2RAMReady.Store(true)
+			e.startPLECachePreload()
 		}
 	}()
 

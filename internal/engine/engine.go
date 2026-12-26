@@ -72,6 +72,9 @@ type Options struct {
 	Adapt                AdaptConfig         // dynamic VRAM expert cache with ADAPT_LAG=2 (default enabled unless AdaptSwaps==0)
 	DisableSpeculative   bool                // if true, forces T=1 non-speculative decode (useful for Gate A A/B verification)
 	CapturePipelineStats bool                // if true (or SINFERENCE_PIPE_STATS=1), captures RADV compiler stats for all pipelines
+	DisablePLECache      bool                // if true, disables the 128 MiB slab PLE hot cache
+	PLECacheMaxMiB       int                 // optional upper cap for PLE hot cache data slabs in MiB (0 = auto sweet spot)
+	PLECacheFile         string              // optional opt-in path to persist/preload hot PLE n-gram sets (empty = disabled)
 }
 
 type gpuTensor struct {
@@ -370,9 +373,14 @@ type Engine struct {
 	cpuPool      *cpuexec.Pool
 	auxCPUs      []int
 	pinHostCore0 bool
-	pleReader    *iouring.PLEReader
-	pleType      gguf.TensorType
-	pleRowBytes  uint64
+	pleReader        *iouring.PLEReader
+	pleType          gguf.TensorType
+	pleRowBytes      uint64
+	pleCacheFile     string
+	pleCacheMeta     iouring.PLECacheMeta
+	plePreloadCancel atomic.Bool
+	plePreloadWG     sync.WaitGroup
+	plePreloadOnce   sync.Once
 
 	shard1  *gguf.File
 	shard2  *gguf.File
@@ -816,6 +824,29 @@ func Load(opts Options) (*Engine, error) {
 		pleFile.Close()
 		return nil, fmt.Errorf("io_uring PLE init: %w", err)
 	}
+	if !opts.DisablePLECache {
+		pleMaxMiB := -1 // auto sweet-spot default
+		if opts.PLECacheMaxMiB > 0 {
+			pleMaxMiB = opts.PLECacheMaxMiB
+		}
+		sc, errSC := iouring.NewPLESlabCache(iouring.PLECacheConfig{
+			RowBytes: pleRowBytes,
+			MaxMiB:   pleMaxMiB,
+		})
+		if errSC != nil {
+			pleReader.Close()
+			vkCtx.Close()
+			s1.Close()
+			s2.Close()
+			pleFile.Close()
+			return nil, fmt.Errorf("PLE hot cache init: %w", errSC)
+		}
+		pleReader.SetSlabCache(sc)
+	}
+	var pleFileSize uint64
+	if stPLE, errStat := os.Stat(opts.PLEPath); errStat == nil {
+		pleFileSize = uint64(stPLE.Size())
+	}
 
 	u64 := func(k string, def uint64) int {
 		if v, ok := s1.Uint64(k); ok {
@@ -915,6 +946,13 @@ func Load(opts Options) (*Engine, error) {
 		pleReader:          pleReader,
 		pleType:            pleInfo.Type,
 		pleRowBytes:        pleRowBytes,
+		pleCacheFile:       opts.PLECacheFile,
+		pleCacheMeta: iouring.PLECacheMeta{
+			PLEType:     uint32(pleInfo.Type),
+			RowBytes:    pleRowBytes,
+			PLEFileSize: pleFileSize,
+			ConfigHash:  iouring.ComputePLEConfigHash(cfg.PLEEOSTokenID, cfg.PLEMultipliers, cfg.PLEHeadSizes, cfg.PLEHeadOffsets),
+		},
 		shard1:             s1,
 		shard2:             s2,
 		pleFile:            pleFile,
@@ -1180,6 +1218,11 @@ func (e *Engine) Close() {
 	if e.cpuPool != nil {
 		e.cpuPool.Close()
 		e.cpuPool = nil
+	}
+	e.plePreloadCancel.Store(true)
+	e.plePreloadWG.Wait()
+	if e.pleCacheFile != "" {
+		e.SavePLECacheIfDirty(false)
 	}
 	if e.pleReader != nil {
 		e.pleReader.Close()
@@ -2763,7 +2806,7 @@ func (e *Engine) cmdMatVecRaw(cb *vk.CommandBuffer, typ gguf.TensorType, wBDA ui
 	e.vkCtx.CmdBindDispatch(cb, e.matVecPipes[typ], unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (rows+3)/4, 1, 1)
 }
 
-func (e *Engine) pleHashRows(tokens []int32, pos int) [16]uint64 {
+func (e *Engine) pleHashKeys(tokens []int32, pos int) (k2, k3 uint64) {
 	eos := e.Cfg.PLEEOSTokenID
 	t0 := tokens[pos]
 	prev1, prev2 := int32(-1), int32(-1)
@@ -2788,6 +2831,11 @@ func (e *Engine) pleHashRows(tokens []int32, pos int) [16]uint64 {
 	m0, m1, m2 := e.Cfg.PLEMultipliers[0], e.Cfg.PLEMultipliers[1], e.Cfg.PLEMultipliers[2]
 	mixed2 := (ctx0 * m0) ^ (ctx1 * m1)
 	mixed3 := mixed2 ^ (ctx2 * m2)
+	return mixed2, mixed3
+}
+
+func (e *Engine) pleHashRows(tokens []int32, pos int) [16]uint64 {
+	mixed2, mixed3 := e.pleHashKeys(tokens, pos)
 	var rows [16]uint64
 	for h := 0; h < 8; h++ {
 		rows[h] = e.Cfg.PLEHeadOffsets[h] + (mixed2 % e.Cfg.PLEHeadSizes[h])

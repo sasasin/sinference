@@ -57,11 +57,12 @@ type Manager struct {
 	loadMu      sync.Mutex
 	opMu        sync.RWMutex
 	mu          sync.Mutex
-	state       State
-	eng         *engine.Engine
-	vis         *vision.Encoder
-	lastActive  time.Time
-	lastLoadSec float64
+	state          State
+	eng            *engine.Engine
+	vis            *vision.Encoder
+	lastActive     time.Time
+	lastPLEPersist time.Time
+	lastLoadSec    float64
 	unloadCount int64
 	inFlight    atomic.Int64
 
@@ -124,6 +125,18 @@ func (b *managerElasticBackend) Snapshot() elastic.Snapshot {
 		Phase2RAMReady:      es.Phase2RAMReady,
 		SpillCompactions:    es.SpillCompactions,
 		SpillReclaimedBytes: es.SpillReclaimedBytes,
+		PLECacheEnabled:     es.PLECacheEnabled,
+		PLEMappedBytes:      es.PLEMappedBytes,
+		PLESlabs:            es.PLESlabs,
+		PLEMaxSlabs:         es.PLEMaxSlabs,
+		PLE2gSlabs:          es.PLE2gSlabs,
+		PLE3gSlabs:          es.PLE3gSlabs,
+		CanGrowPLE:          es.CanGrowPLE,
+		PLESaturated:        es.PLESaturated,
+		PLEHitRate:          es.PLEHitRate,
+		PLELookups:          es.PLELookups,
+		PLEHits:             es.PLEHits,
+		PLEEvictions:        es.PLEEvictions,
 	}
 }
 
@@ -170,6 +183,22 @@ func (b *managerElasticBackend) GrowRAMOne() (int, error) {
 	return eng.GrowRAMOneSegment()
 }
 
+func (b *managerElasticBackend) ShrinkPLE(deficitMiB uint64) (int, uint64) {
+	eng := b.m.EngineSnapshot()
+	if eng == nil {
+		return 0, 0
+	}
+	return eng.ShrinkPLESlabs(deficitMiB)
+}
+
+func (b *managerElasticBackend) GrowPLEOne() (int, string) {
+	eng := b.m.EngineSnapshot()
+	if eng == nil {
+		return 0, ""
+	}
+	return eng.GrowPLEOneSlab()
+}
+
 func (b *managerElasticBackend) UnloadForPressure(_ string) error {
 	// Caller holds b.m.opMu.Lock(), guaranteeing inFlight == 0.
 	return b.m.unloadWithOpMuHeld()
@@ -178,10 +207,11 @@ func (b *managerElasticBackend) UnloadForPressure(_ string) error {
 func NewManager(cfg Config) (*Manager, error) {
 	cfg.Elastic = cfg.Elastic.Normalized()
 	m := &Manager{
-		cfg:        cfg,
-		state:      StateUnloaded,
-		lastActive: time.Now(),
-		stopCh:     make(chan struct{}),
+		cfg:            cfg,
+		state:          StateUnloaded,
+		lastActive:     time.Now(),
+		lastPLEPersist: time.Now(),
+		stopCh:         make(chan struct{}),
 	}
 	m.elasticCtrl = elastic.NewController(cfg.Elastic, &managerElasticBackend{m: m})
 
@@ -239,6 +269,14 @@ func (m *Manager) idleWatchdog() {
 			// 2. Phase 6 Elastic hysteresis tick (idle-only!)
 			if m.elasticCtrl != nil {
 				_ = m.elasticCtrl.Step(now)
+			}
+			// 3. Periodic idle persistence of opt-in PLE cache file (at most once per 30m when >= 50K new sets)
+			if m.cfg.EngineOpts.PLECacheFile != "" && now.Sub(m.lastPLEPersist) >= 30*time.Minute {
+				if eng := m.EngineSnapshot(); eng != nil {
+					if saved, err := eng.SavePLECacheIfDirty(true); err == nil && saved > 0 {
+						m.lastPLEPersist = now
+					}
+				}
 			}
 			m.opMu.Unlock()
 		}

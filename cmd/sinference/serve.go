@@ -35,6 +35,7 @@ func runServe(args []string, errOut io.Writer) int {
 		})
 		printFlagGroup(errOut, fs, "Memory budget flags (all GPU/SysRAM tiers self-arbitrate inside these headrooms):", []string{
 			"elastic-vram-keep-mib", "elastic-sysram-keep-mib", "elastic-pressure-unload-s", "max-ctx",
+			"ple-cache-max-mib", "ple-cache-file",
 		})
 		printFlagGroup(errOut, fs, "Control vector / steering flags:", []string{
 			"esp", "control-vector-scaled", "control-vector-layer-range", "cvec-dir", "cvec-mode",
@@ -71,6 +72,8 @@ func runServe(args []string, errOut io.Writer) int {
 	elasticVRAMKeep := fs.Uint64("elastic-vram-keep-mib", 1280, "target free VRAM headroom reserved for OS/other apps in MiB (0 = disable elastic VRAM arbitration)")
 	elasticSysRAMKeep := fs.Uint64("elastic-sysram-keep-mib", 4096, "target MemAvailable SysRAM headroom reserved for OS/other apps in MiB (0 = disable elastic SysRAM arbitration)")
 	elasticPressureUnload := fs.Int("elastic-pressure-unload-s", 30, "early idle-unload after N seconds of extreme pressure at floor (0 = disabled)")
+	pleCacheMaxMiB := fs.Int("ple-cache-max-mib", -1, "upper cap for elastic 128 MiB PLE hot cache data slabs in MiB (-1 = auto sweet spot, 0 = disable)")
+	pleCacheFile := fs.String("ple-cache-file", "", "optional path to persist/preload hot PLE n-gram sets sequentially after Phase 2 (empty = disabled)")
 	maxCtx := fs.Int("max-ctx", 262144, "maximum context length (262144 native, 1048576 enables 1M YaRN factor=4)")
 	maxVRAMSegs := fs.Int("max-vram-segs", 0, "[advanced] manual upper cap on 512 MiB Tier-1 VRAM expert segments (0 = uncapped within VRAM keep)")
 	copyRAM := fs.Bool("copy-ram-experts", true, "[advanced] Phase 2 background O_DIRECT copy of complement experts into off-heap mmap segments")
@@ -99,6 +102,10 @@ func runServe(args []string, errOut io.Writer) int {
 
 	if err := validateMemoryFlags(*elasticPressureUnload, *maxVRAMSegs, *kvCells, *maxCtx, *kvQuant); err != nil {
 		fmt.Fprintf(errOut, "flag error: %v\n", err)
+		return 2
+	}
+	if *pleCacheMaxMiB < -1 {
+		fmt.Fprintf(errOut, "flag error: -ple-cache-max-mib must be >= -1 (got %d)\n", *pleCacheMaxMiB)
 		return 2
 	}
 	if err := validateServerFlags(*maxQueue, *queueTimeout); err != nil {
@@ -187,6 +194,9 @@ func runServe(args []string, errOut io.Writer) int {
 			AuxCPUs:              *auxCPUs,
 			DisableSpeculative:   *disableSpec,
 			Adapt:                adaptCfg,
+			DisablePLECache:      *pleCacheMaxMiB == 0,
+			PLECacheMaxMiB:       max(0, *pleCacheMaxMiB),
+			PLECacheFile:         strings.TrimSpace(*pleCacheFile),
 		},
 		MMProjPath:    *mmproj,
 		LazyLoad:      *lazyLoad,

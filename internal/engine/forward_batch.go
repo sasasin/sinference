@@ -418,19 +418,20 @@ func (e *Engine) forwardBatchCore(
 		t0 = time.Now()
 	}
 
-	// Start async O_DIRECT io_uring PLE read IMMEDIATELY (BEFORE embedding dequant!) so it overlaps with both emb prep & Layer 0!
+	// Start async PLE 8-row set read IMMEDIATELY (BEFORE embedding dequant!) so it overlaps with emb prep & Layer 0.
+	// Consults the 128 MiB slab hot cache first and falls back to O_DIRECT io_uring only for missed n-gram sets.
 	var pleRaw []byte
 	var pleDone chan error
 	if cfg.PLELayer < cfg.BlockCount && e.layers[cfg.PLELayer].hasPLE {
-		allRows := make([]uint64, T*16)
+		keys2 := make([]uint64, T)
+		keys3 := make([]uint64, T)
 		for t := 0; t < T; t++ {
-			r16 := e.pleHashRows(st.Tokens, oldTokLen+t)
-			copy(allRows[t*16:(t+1)*16], r16[:])
+			keys2[t], keys3[t] = e.pleHashKeys(st.Tokens, oldTokLen+t)
 		}
 		pleRaw = make([]byte, T*16*int(e.pleRowBytes))
 		pleDone = make(chan error, 1)
 		go func() {
-			pleDone <- e.pleReader.ReadRows(allRows, pleRaw)
+			pleDone <- e.pleReader.ReadSets(keys2, keys3, cfg.PLEHeadSizes, cfg.PLEHeadOffsets, pleRaw)
 		}()
 		defer func() {
 			if pleDone != nil {
