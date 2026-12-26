@@ -23,6 +23,15 @@ const (
 	pleMaxPoolSlabs = 64
 
 	madvDontNeed = 4
+
+	// 2 MiB pointer-free Bloom filter Doorkeeper for 3-gram scan resistance (16,777,216 bits).
+	// Prevents one-off 3-grams from evicting hot entries or triggering 64 MiB compaction storms once full.
+	pleDK3Bits           = 1 << 24
+	pleDK3Mask           = pleDK3Bits - 1
+	pleDK3ResetThreshold = 3_000_000
+
+	// Yield write lock every 256 sets during async Prefill cache fill so next-chunk RLock / Decode never stalls.
+	pleAsyncInsertChunk = 256
 )
 
 // pleBucket4 is an exact 64-byte (1 CPU cache line) 4-way set-associative index bucket stored in off-heap mmap.
@@ -110,10 +119,11 @@ type pleSlabPool struct {
 	idxMask uint64
 
 	// Independent 128 MiB off-heap data slabs
-	slabs   [pleMaxPoolSlabs]*pleSlab
-	gens    [pleMaxPoolSlabs]uint8 // monotonically incremented 1..127 on each slab allocation/reset
-	order   []uint8                // allocated slab IDs from oldest (order[0]) to active write tail (order[len-1])
-	idxCold bool                   // true when idxRaw has been MADV_DONTNEED'd while 0 slabs allocated
+	slabs    [pleMaxPoolSlabs]*pleSlab
+	gens     [pleMaxPoolSlabs]uint8 // monotonically incremented 1..127 on each slab allocation/reset
+	order    []uint8                // allocated slab IDs from oldest (order[0]) to active write tail (order[len-1])
+	idxCold  bool                   // true when idxRaw has been MADV_DONTNEED'd while 0 slabs allocated
+	everFull bool                   // true once the pool has filled its initial slab (activates 3-gram Doorkeeper)
 
 	// Live telemetry & demand-driven / self-saturation tracking (guarded by parent cache mu or atomic)
 	lookups           atomic.Int64
@@ -228,11 +238,12 @@ func (p *pleSlabPool) isLocValidLocked(loc uint32) (*pleSlab, uint32, bool) {
 	return s, slot, true
 }
 
-// lookupRLocked probes the 4-way cache line under parent RLock (safe for concurrent readers & -race clean).
-func (p *pleSlabPool) lookupRLocked(key uint64, dst []byte) bool {
+// lookupSliceRLocked probes the 4-way cache line under parent RLock and returns a zero-copy slice into the
+// backing slab (valid only while parent RLock is held!). Already-hot entries perform ZERO writes (MESI Shared).
+func (p *pleSlabPool) lookupSliceRLocked(key uint64) ([]byte, bool) {
 	if len(p.buckets) == 0 || len(p.order) == 0 {
 		p.lookups.Add(1)
-		return false
+		return nil, false
 	}
 	p.lookups.Add(1)
 	b := &p.buckets[pleBucketHash(key, p.idxMask)]
@@ -250,7 +261,6 @@ func (p *pleSlabPool) lookupRLocked(key uint64, dst []byte) bool {
 			continue
 		}
 		off := int(slot) * p.setBytes
-		copy(dst[:p.setBytes], s.data[off:off+p.setBytes])
 		// Saturating 2-bit ref count (0..3) updated atomically; already-hot keys (>=3) perform ZERO writes (MESI Shared).
 		shift := uint32(i * 8)
 		old := b.meta.Load()
@@ -258,9 +268,19 @@ func (p *pleSlabPool) lookupRLocked(key uint64, dst []byte) bool {
 			b.meta.CompareAndSwap(old, old+(1<<shift))
 		}
 		p.hits.Add(1)
-		return true
+		return s.data[off : off+p.setBytes], true
 	}
-	return false
+	return nil, false
+}
+
+// lookupRLocked probes the 4-way cache line under parent RLock (safe for concurrent readers & -race clean).
+func (p *pleSlabPool) lookupRLocked(key uint64, dst []byte) bool {
+	src, ok := p.lookupSliceRLocked(key)
+	if !ok {
+		return false
+	}
+	copy(dst[:p.setBytes], src)
+	return true
 }
 
 // probeOnlyRLocked checks whether key is resident without copying data or touching counters (used for adaptive checks).
@@ -315,6 +335,7 @@ func (p *pleSlabPool) ensureActiveSlabLocked() (*pleSlab, error) {
 		}
 	}
 	// All limitSlabs are full: recycle oldest slab in-place with Second-Chance compaction (zero extra alloc!).
+	p.everFull = true
 	oldID := p.order[0]
 	old := p.slabs[oldID]
 	oldGen := old.gen
@@ -474,6 +495,7 @@ func (p *pleSlabPool) shrinkOneLocked() (bool, uint64) {
 	if len(p.order) == 0 && len(p.idxRaw) > 0 {
 		_, _, _ = syscall.Syscall(syscall.SYS_MADVISE, uintptr(unsafe.Pointer(&p.idxRaw[0])), uintptr(len(p.idxRaw)), uintptr(madvDontNeed))
 		p.idxCold = true
+		p.everFull = false
 	}
 	// Allow future re-growth once pressure subsides.
 	p.saturated = false
@@ -580,10 +602,11 @@ type PLECacheStats struct {
 	HitRate         float64 `json:"hit_rate"`
 	HitRate2g       float64 `json:"hit_rate_2g"`
 	HitRate3g       float64 `json:"hit_rate_3g"`
-	Inserts         int64   `json:"inserts"`
-	Evictions       int64   `json:"evictions"`
-	PreloadDone     bool    `json:"preload_done"`
-	PreloadedSets   int64   `json:"preloaded_sets"`
+	Inserts            int64   `json:"inserts"`
+	Evictions          int64   `json:"evictions"`
+	DoorkeeperFiltered int64   `json:"doorkeeper_filtered"`
+	PreloadDone        bool    `json:"preload_done"`
+	PreloadedSets      int64   `json:"preloaded_sets"`
 }
 
 // PLECacheConfig configures the 128 MiB slab PLE hot cache.
@@ -616,9 +639,15 @@ type PLESlabCache struct {
 	pool2    *pleSlabPool
 	pool3    *pleSlabPool
 
+	// 2 MiB pointer-free Bloom Doorkeeper for 3-gram scan resistance (guarded by mu).
+	dk3         []uint64
+	dk3Seen     uint64
+	dk3Filtered int64
+
 	preloadDone   atomic.Bool
 	preloadedSets atomic.Int64
 	lastSaveIns   atomic.Int64
+	insSem        chan struct{} // bounds in-flight async Prefill insert goroutines to 1
 	insWG         sync.WaitGroup
 }
 
@@ -676,7 +705,136 @@ func NewPLESlabCache(cfg PLECacheConfig) (*PLESlabCache, error) {
 		setBytes: setBytes,
 		pool2:    p2,
 		pool3:    p3,
+		dk3:      make([]uint64, pleDK3Bits/64),
+		insSem:   make(chan struct{}, 1),
 	}, nil
+}
+
+// admit3gLocked enforces scan-resistant 3-gram admission via the 2 MiB Bloom Doorkeeper.
+// While the initial 3-gram slab still has free capacity (not yet full), entries are admitted directly
+// so cold-to-warm 2-pass workloads achieve immediate 2nd-pass hits. Once pool3 reaches full capacity,
+// only 3-grams seen >= 2 times (either repeated within the current batch or previously recorded in dk3)
+// are admitted, preventing one-off long-context 3-grams from causing cache pollution & compaction storms.
+func (c *PLESlabCache) admit3gLocked(key uint64, batchFreq uint32) bool {
+	p3 := c.pool3
+	if p3 == nil || p3.limitSlabs <= 0 || len(p3.buckets) == 0 {
+		return false
+	}
+	// Mark whether pool3 has filled its active slab at least once.
+	if !p3.everFull && len(p3.order) >= p3.limitSlabs && len(p3.order) > 0 {
+		if cur := p3.slabs[p3.order[len(p3.order)-1]]; cur != nil && cur.used >= p3.slotsPerSlab {
+			p3.everFull = true
+		}
+	}
+	seenBefore := false
+	if len(c.dk3) > 0 {
+		h1 := (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9
+		h1 ^= h1 >> 27
+		h2 := (key ^ (key >> 27)) * 0x94d049bb133111eb
+		h2 ^= h2 >> 31
+		b1 := h1 & pleDK3Mask
+		b2 := h2 & pleDK3Mask
+		w1, m1 := b1>>6, uint64(1)<<(b1&63)
+		w2, m2 := b2>>6, uint64(1)<<(b2&63)
+		seenBefore = (c.dk3[w1]&m1) != 0 && (c.dk3[w2]&m2) != 0
+		if !seenBefore {
+			c.dk3[w1] |= m1
+			c.dk3[w2] |= m2
+			c.dk3Seen++
+			if c.dk3Seen >= pleDK3ResetThreshold {
+				clear(c.dk3)
+				c.dk3Seen = 0
+			}
+		}
+	}
+	if !p3.everFull {
+		return true
+	}
+	if batchFreq >= 2 || seenBefore {
+		return true
+	}
+	c.dk3Filtered++
+	return false
+}
+
+// EstimateHitRate samples up to 512 positions across (keys2, keys3) using zero-copy, zero-write
+// probeOnlyRLocked checks (~0.02 ms) and returns the combined 2-gram + 3-gram hit ratio in [0.0, 1.0].
+func (c *PLESlabCache) EstimateHitRate(keys2, keys3 []uint64) float64 {
+	if c == nil || len(keys2) == 0 || len(keys3) != len(keys2) {
+		return 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	has2 := c.pool2 != nil && len(c.pool2.order) > 0
+	has3 := c.pool3 != nil && len(c.pool3.order) > 0
+	if !has2 && !has3 {
+		return 0
+	}
+	n := len(keys2)
+	step := n / 512
+	if step < 1 {
+		step = 1
+	}
+	probes := 0
+	hits := 0
+	for i := 0; i < n; i += step {
+		probes += 2
+		if has2 && c.pool2.probeOnlyRLocked(keys2[i]) {
+			hits++
+		}
+		if has3 && c.pool3.probeOnlyRLocked(keys3[i]) {
+			hits++
+		}
+	}
+	if probes == 0 {
+		return 0
+	}
+	return float64(hits) / float64(probes)
+}
+
+// CanGrow reports whether either pool currently has demand-driven eviction pressure and headroom below maxSlabs.
+func (c *PLESlabCache) CanGrow() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	can2, _ := c.pool2.canGrowLocked()
+	can3, _ := c.pool3.canGrowLocked()
+	c.mu.RUnlock()
+	return can2 || can3
+}
+
+// GrowDemandSlabs raises slab limits by up to maxSlabs total (at most 1 per pool per call) for pools
+// currently experiencing demand-driven eviction pressure, returning (grown2g, grown3g).
+func (c *PLESlabCache) GrowDemandSlabs(maxSlabs int) (grown2g, grown3g int) {
+	if c == nil || maxSlabs <= 0 {
+		return 0, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	can2, d2 := c.pool2.canGrowLocked()
+	can3, d3 := c.pool3.canGrowLocked()
+	if !can2 && !can3 {
+		return 0, 0
+	}
+	try2 := func() {
+		if can2 && grown2g+grown3g < maxSlabs && c.pool2.growOneLocked() {
+			grown2g++
+		}
+	}
+	try3 := func() {
+		if can3 && grown2g+grown3g < maxSlabs && c.pool3.growOneLocked() {
+			grown3g++
+		}
+	}
+	if d2 >= d3 {
+		try2()
+		try3()
+	} else {
+		try3()
+		try2()
+	}
+	return grown2g, grown3g
 }
 
 // WaitPendingInserts waits for any asynchronous Prefill cache-fill goroutines to complete.
@@ -687,26 +845,77 @@ func (c *PLESlabCache) WaitPendingInserts() {
 	c.insWG.Wait()
 }
 
-func (c *PLESlabCache) enqueueAsyncInsert(uniq2, uniq3 []uint64, miss2List, miss3List []int, uniqRaw []byte, nU2, sb int) {
+func (c *PLESlabCache) enqueueAsyncInsert(uniq2, uniq3 []uint64, freq3 []uint32, miss2List, miss3List []int, uniqRaw []byte, nU2, sb int, onDone func()) {
 	if c == nil || (len(miss2List) == 0 && len(miss3List) == 0) {
+		if onDone != nil {
+			onDone()
+		}
+		return
+	}
+	// Strictly cap in-flight async Prefill inserts to 1 so memory & lock contention stay bounded.
+	select {
+	case c.insSem <- struct{}{}:
+	default:
+		if onDone != nil {
+			onDone()
+		}
 		return
 	}
 	c.insWG.Add(1)
 	go func() {
-		defer c.insWG.Done()
-		c.mu.Lock()
+		defer func() {
+			<-c.insSem
+			if onDone != nil {
+				onDone()
+			}
+			c.insWG.Done()
+		}()
+		// Release exclusive lock every pleAsyncInsertChunk (256) sets so concurrent next-chunk RLock
+		// or Decode lookups never wait behind a monolithic 30,000-set fill / compaction!
 		if c.pool2 != nil {
-			for _, u := range miss2List {
-				c.pool2.insertLocked(uniq2[u], uniqRaw[u*sb:(u+1)*sb], 0)
+			for base := 0; base < len(miss2List); base += pleAsyncInsertChunk {
+				end := base + pleAsyncInsertChunk
+				if end > len(miss2List) {
+					end = len(miss2List)
+				}
+				c.mu.Lock()
+				if c.pool2 != nil {
+					for _, u := range miss2List[base:end] {
+						c.pool2.insertLocked(uniq2[u], uniqRaw[u*sb:(u+1)*sb], 0)
+					}
+				}
+				c.mu.Unlock()
+				if end < len(miss2List) {
+					runtime.Gosched()
+				}
 			}
 		}
 		if c.pool3 != nil {
-			for _, u := range miss3List {
-				si := nU2 + u
-				c.pool3.insertLocked(uniq3[u], uniqRaw[si*sb:(si+1)*sb], 0)
+			for base := 0; base < len(miss3List); base += pleAsyncInsertChunk {
+				end := base + pleAsyncInsertChunk
+				if end > len(miss3List) {
+					end = len(miss3List)
+				}
+				c.mu.Lock()
+				if c.pool3 != nil {
+					for _, u := range miss3List[base:end] {
+						var f uint32 = 1
+						if u < len(freq3) {
+							f = freq3[u]
+						}
+						if !c.admit3gLocked(uniq3[u], f) {
+							continue
+						}
+						si := nU2 + u
+						c.pool3.insertLocked(uniq3[u], uniqRaw[si*sb:(si+1)*sb], 0)
+					}
+				}
+				c.mu.Unlock()
+				if end < len(miss3List) {
+					runtime.Gosched()
+				}
 			}
 		}
-		c.mu.Unlock()
 	}()
 }
 
@@ -725,6 +934,7 @@ func (c *PLESlabCache) Close() {
 		c.pool3.close()
 		c.pool3 = nil
 	}
+	c.dk3 = nil
 }
 
 func (c *PLESlabCache) Stats() PLECacheStats {
@@ -783,6 +993,7 @@ func (c *PLESlabCache) Stats() PLECacheStats {
 	st.CanGrow = can2 || can3
 	st.Saturated = (c.pool2 == nil || c.pool2.saturated || c.pool2.limitSlabs >= c.pool2.maxSlabs) &&
 		(c.pool3 == nil || c.pool3.saturated || c.pool3.limitSlabs >= c.pool3.maxSlabs)
+	st.DoorkeeperFiltered = c.dk3Filtered
 	st.PreloadDone = c.preloadDone.Load()
 	st.PreloadedSets = c.preloadedSets.Load()
 	return st
@@ -903,7 +1114,184 @@ func ComputePLEConfigHash(eos int32, mults, headSizes, headOffsets []uint64) uin
 	return h.Sum64()
 }
 
-// --- Integrated PLEReader 8-row set read paths (Decode ReadSets & Prefill ReadSetsCompact) ---
+// --- Integrated PLEReader 8-row set read paths (Decode TryReadSetsDirect / ReadSets & Prefill ReadSetsCompactStaged) ---
+
+const pleDirectMaxBatch = 16
+
+// PLESetMisses holds deduplicated stack-resident descriptors for Decode batch PLE lookups (T <= 16).
+// Value-type struct with zero heap allocations on 100% cache hit!
+type PLESetMisses struct {
+	Uniq2  [pleDirectMaxBatch]uint64
+	Uniq3  [pleDirectMaxBatch]uint64
+	Freq3  [pleDirectMaxBatch]uint32
+	Map2   [pleDirectMaxBatch]int
+	Map3   [pleDirectMaxBatch]int
+	Miss2  [pleDirectMaxBatch]int
+	Miss3  [pleDirectMaxBatch]int
+	NU2    int
+	NU3    int
+	NMiss2 int
+	NMiss3 int
+	T      int
+}
+
+// TryReadSetsDirect probes the 128 MiB slab cache synchronously under RLock for a small Decode batch
+// (1 <= T <= 16) with ZERO goroutines, ZERO channels, ZERO heap allocations, and ZERO intermediate copies!
+// For every cached unique 2-gram / 3-gram 8-row set, onHit is invoked directly with the backing slab slice
+// (valid for the duration of onHit) plus the deduplicated token->uniq mapping slice so the caller can
+// dequantize once and fan out to duplicate tokens directly into GPU-visible memory.
+// Returns (misses, true, nil) on 100% hit; otherwise misses contains only the uncached unique sets to be
+// fetched asynchronously via ReadMissedSets.
+func (p *PLEReader) TryReadSetsDirect(
+	keys2, keys3 []uint64,
+	onHit func(is3g bool, uniqIdx int, rawSet []byte, tokMap []int) error,
+) (m PLESetMisses, allHit bool, err error) {
+	T := len(keys2)
+	if T == 0 {
+		return m, true, nil
+	}
+	if T > pleDirectMaxBatch {
+		return m, false, fmt.Errorf("TryReadSetsDirect: T=%d exceeds max %d", T, pleDirectMaxBatch)
+	}
+	m.T = T
+
+	// Stack-resident deduplication (0 heap allocs).
+	for t := 0; t < T; t++ {
+		k := keys2[t]
+		found := -1
+		for i := 0; i < m.NU2; i++ {
+			if m.Uniq2[i] == k {
+				found = i
+				break
+			}
+		}
+		if found >= 0 {
+			m.Map2[t] = found
+		} else {
+			u := m.NU2
+			m.Uniq2[u] = k
+			m.Map2[t] = u
+			m.NU2++
+		}
+	}
+	for t := 0; t < T; t++ {
+		k := keys3[t]
+		found := -1
+		for i := 0; i < m.NU3; i++ {
+			if m.Uniq3[i] == k {
+				found = i
+				break
+			}
+		}
+		if found >= 0 {
+			m.Map3[t] = found
+			m.Freq3[found]++
+		} else {
+			u := m.NU3
+			m.Uniq3[u] = k
+			m.Freq3[u] = 1
+			m.Map3[t] = u
+			m.NU3++
+		}
+	}
+
+	if p.slabCache == nil {
+		for i := 0; i < m.NU2; i++ {
+			m.Miss2[m.NMiss2] = i
+			m.NMiss2++
+		}
+		for i := 0; i < m.NU3; i++ {
+			m.Miss3[m.NMiss3] = i
+			m.NMiss3++
+		}
+		return m, false, nil
+	}
+
+	map2Slice := m.Map2[:T]
+	map3Slice := m.Map3[:T]
+
+	p.slabCache.mu.RLock()
+	for i := 0; i < m.NU2; i++ {
+		if raw, ok := p.slabCache.pool2.lookupSliceRLocked(m.Uniq2[i]); ok {
+			if err = onHit(false, i, raw, map2Slice); err != nil {
+				p.slabCache.mu.RUnlock()
+				return m, false, err
+			}
+		} else {
+			m.Miss2[m.NMiss2] = i
+			m.NMiss2++
+		}
+	}
+	for i := 0; i < m.NU3; i++ {
+		if raw, ok := p.slabCache.pool3.lookupSliceRLocked(m.Uniq3[i]); ok {
+			if err = onHit(true, i, raw, map3Slice); err != nil {
+				p.slabCache.mu.RUnlock()
+				return m, false, err
+			}
+		} else {
+			m.Miss3[m.NMiss3] = i
+			m.NMiss3++
+		}
+	}
+	p.slabCache.mu.RUnlock()
+
+	return m, m.NMiss2 == 0 && m.NMiss3 == 0, nil
+}
+
+// ReadMissedSets fetches ONLY the cache-missed unique 8-row sets recorded in m via O_DIRECT io_uring
+// into dst (layout: [m.NMiss2 x setBytes] followed by [m.NMiss3 x setBytes]) and populates the slab cache.
+func (p *PLEReader) ReadMissedSets(m *PLESetMisses, headSizes, headOffsets []uint64, dst []byte) error {
+	totalMissSets := m.NMiss2 + m.NMiss3
+	if totalMissSets == 0 {
+		return nil
+	}
+	rb := int(p.rowBytes)
+	sb := rb * 8
+	totalMissRows := totalMissSets * 8
+	if len(dst) < totalMissSets*sb {
+		return fmt.Errorf("ReadMissedSets: dst len=%d < need %d", len(dst), totalMissSets*sb)
+	}
+
+	var missRowsBuf [pleDirectMaxBatch * 16]uint64
+	missRows := missRowsBuf[:totalMissRows]
+	pos := 0
+	for i := 0; i < m.NMiss2; i++ {
+		k := m.Uniq2[m.Miss2[i]]
+		for h := 0; h < 8; h++ {
+			missRows[pos] = headOffsets[h] + (k % headSizes[h])
+			pos++
+		}
+	}
+	for i := 0; i < m.NMiss3; i++ {
+		k := m.Uniq3[m.Miss3[i]]
+		for h := 8; h < 16; h++ {
+			missRows[pos] = headOffsets[h] + (k % headSizes[h])
+			pos++
+		}
+	}
+
+	if err := p.ReadRows(missRows, dst[:totalMissSets*sb]); err != nil {
+		return err
+	}
+	if p.slabCache != nil {
+		p.slabCache.mu.Lock()
+		off := 0
+		for i := 0; i < m.NMiss2; i++ {
+			u := m.Miss2[i]
+			p.slabCache.pool2.insertLocked(m.Uniq2[u], dst[off:off+sb], 0)
+			off += sb
+		}
+		for i := 0; i < m.NMiss3; i++ {
+			u := m.Miss3[i]
+			if p.slabCache.admit3gLocked(m.Uniq3[u], m.Freq3[u]) {
+				p.slabCache.pool3.insertLocked(m.Uniq3[u], dst[off:off+sb], 0)
+			}
+			off += sb
+		}
+		p.slabCache.mu.Unlock()
+	}
+	return nil
+}
 
 // ReadSets reads T tokens x 16 PLE rows into dst (len >= T*16*rowBytes), consulting the 8-row set slab cache
 // for both 2-gram (head 0..7) and 3-gram (head 8..15) sets and issuing O_DIRECT io_uring reads only on misses.
@@ -934,6 +1322,7 @@ func (p *PLEReader) ReadSets(keys2, keys3 []uint64, headSizes, headOffsets []uin
 		}
 	}
 	uniq3Keys := make([]uint64, 0, T)
+	freq3 := make([]uint32, 0, T)
 	map3 := make([]int, T)
 	for t, k := range keys3 {
 		found := -1
@@ -945,9 +1334,11 @@ func (p *PLEReader) ReadSets(keys2, keys3 []uint64, headSizes, headOffsets []uin
 		}
 		if found >= 0 {
 			map3[t] = found
+			freq3[found]++
 		} else {
 			map3[t] = len(uniq3Keys)
 			uniq3Keys = append(uniq3Keys, k)
+			freq3 = append(freq3, 1)
 		}
 	}
 
@@ -1016,7 +1407,9 @@ func (p *PLEReader) ReadSets(keys2, keys3 []uint64, headSizes, headOffsets []uin
 				p.slabCache.pool2.insertLocked(uniq2Keys[u], raw2[u*sb:(u+1)*sb], 0)
 			}
 			for _, u := range miss3 {
-				p.slabCache.pool3.insertLocked(uniq3Keys[u], raw3[u*sb:(u+1)*sb], 0)
+				if p.slabCache.admit3gLocked(uniq3Keys[u], freq3[u]) {
+					p.slabCache.pool3.insertLocked(uniq3Keys[u], raw3[u*sb:(u+1)*sb], 0)
+				}
 			}
 			p.slabCache.mu.Unlock()
 		}
@@ -1033,20 +1426,184 @@ func (p *PLEReader) ReadSets(keys2, keys3 []uint64, headSizes, headOffsets []uin
 	return nil
 }
 
+// pleCompactStage is one slot of the 2-slot reusable off-heap mmap staging pool for Prefill PLE reads.
+// Reference-counted so the caller (Layer 1 ReBAR copy) and at most 1 background async insert goroutine
+// can share the same zero-GC off-heap buffer safely without blocking chunk i+1's prefetch.
+type pleCompactStage struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	refs    int32
+	rawMmap []byte
+	mapMmap []byte
+	mapU32  []uint32
+}
+
+func (st *pleCompactStage) acquire(needRawBytes, needMapU32 int) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.cond == nil {
+		st.cond = sync.NewCond(&st.mu)
+	}
+	for st.refs > 0 {
+		st.cond.Wait()
+	}
+	if len(st.rawMmap) < needRawBytes {
+		if st.rawMmap != nil {
+			_ = syscall.Munmap(st.rawMmap)
+			st.rawMmap = nil
+		}
+		// Round up to 4 MiB granularity to avoid repeated mmap churn across chunks.
+		allocBytes := ((needRawBytes + (4 << 20) - 1) / (4 << 20)) * (4 << 20)
+		if allocBytes < 4096 {
+			allocBytes = 4096
+		}
+		raw, err := syscall.Mmap(-1, 0, allocBytes, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+		if err != nil {
+			return fmt.Errorf("mmap PLE compact stage raw (%d MiB): %w", allocBytes>>20, err)
+		}
+		st.rawMmap = raw
+	}
+	if len(st.mapU32) < needMapU32 {
+		if st.mapMmap != nil {
+			_ = syscall.Munmap(st.mapMmap)
+			st.mapMmap = nil
+			st.mapU32 = nil
+		}
+		needMapBytes := needMapU32 * 4
+		allocMapBytes := ((needMapBytes + 65535) / 65536) * 65536
+		if allocMapBytes < 4096 {
+			allocMapBytes = 4096
+		}
+		mb, err := syscall.Mmap(-1, 0, allocMapBytes, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+		if err != nil {
+			return fmt.Errorf("mmap PLE compact stage map (%d KiB): %w", allocMapBytes>>10, err)
+		}
+		st.mapMmap = mb
+		st.mapU32 = unsafe.Slice((*uint32)(unsafe.Pointer(&mb[0])), allocMapBytes/4)
+	}
+	st.refs = 1
+	return nil
+}
+
+func (st *pleCompactStage) addRef() {
+	st.mu.Lock()
+	st.refs++
+	st.mu.Unlock()
+}
+
+func (st *pleCompactStage) release() {
+	st.mu.Lock()
+	st.refs--
+	if st.refs <= 0 {
+		st.refs = 0
+		if st.cond != nil {
+			st.cond.Broadcast()
+		}
+	}
+	st.mu.Unlock()
+}
+
+func (st *pleCompactStage) free() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.cond != nil {
+		for st.refs > 0 {
+			st.cond.Wait()
+		}
+	}
+	if st.rawMmap != nil {
+		_ = syscall.Munmap(st.rawMmap)
+		st.rawMmap = nil
+	}
+	if st.mapMmap != nil {
+		_ = syscall.Munmap(st.mapMmap)
+		st.mapMmap = nil
+		st.mapU32 = nil
+	}
+}
+
+// ReleaseCompactStages unmaps the reusable off-heap Prefill PLE staging buffers once idle
+// (e.g. when shedding Prefill workspace under memory pressure).
+func (p *PLEReader) ReleaseCompactStages() {
+	if p == nil {
+		return
+	}
+	if p.slabCache != nil {
+		p.slabCache.WaitPendingInserts()
+	}
+	for i := range p.compactStages {
+		p.compactStages[i].free()
+	}
+}
+
+// CompactPLESetResult holds off-heap staged raw 8-row PLE sets and compact [T*2] set indices
+// ([t*2+0]=2g set index, [t*2+1]=3g set index) for GPU PLEDecode with Flags=1.
+// Caller MUST invoke Release() once UniqRaw/SetMap have been copied to GPU staging.
+type CompactPLESetResult struct {
+	UniqRaw  []byte
+	SetMap   []uint32 // [T*2] uint32: 8x smaller than legacy [T*16] row map!
+	UniqSets int
+	stage    *pleCompactStage
+	released atomic.Bool
+}
+
+// Release returns the off-heap staging slot back to PLEReader (idempotent).
+func (r *CompactPLESetResult) Release() {
+	if r == nil || r.stage == nil {
+		return
+	}
+	if r.released.CompareAndSwap(false, true) {
+		r.stage.release()
+	}
+}
+
+// ReadSetsCompactStaged executes the zero-heap-alloc Prefill PLE read path:
+//  1. 8-row-set deduplication with per-set frequency tracking (feeds the 3-gram Doorkeeper).
+//  2. Reusable 2-slot off-heap anonymous mmap staging (eliminates 50-94 MiB/chunk Go heap allocs).
+//  3. Compact [T*2] set-level mapIdx (8x smaller than [T*16], matches GPU PLEDecode Flags=1).
+//  4. Parallel RLock slab cache probe + 8-worker coalesced O_DIRECT io_uring on misses + chunked async fill.
+func (p *PLEReader) ReadSetsCompactStaged(keys2, keys3 []uint64, headSizes, headOffsets []uint64) (*CompactPLESetResult, error) {
+	uRaw, mIdx, _, st, err := p.readSetsCompactCore(keys2, keys3, headSizes, headOffsets, true)
+	if err != nil {
+		return nil, err
+	}
+	sb := int(p.rowBytes) * 8
+	nSets := 0
+	if sb > 0 {
+		nSets = len(uRaw) / sb
+	}
+	return &CompactPLESetResult{
+		UniqRaw:  uRaw,
+		SetMap:   mIdx,
+		UniqSets: nSets,
+		stage:    st,
+	}, nil
+}
+
 // ReadSetsCompact deduplicates 2-gram and 3-gram 8-row sets across a Prefill chunk (8x fewer HT lookups
 // than row-level deduplication), probes the 128 MiB slab cache in parallel under RLock, reads missed rows
-// via coalesced 8-worker O_DIRECT io_uring, and returns the exact (uniqRaw, mapIdx, uniqCount) layout
-// expected by the zero-CPU-dequant GPU PLEDecode shader.
+// via coalesced 8-worker O_DIRECT io_uring, and returns the legacy (uniqRaw, mapIdx[T*16], uniqCount) layout
+// expected by row-level GPU PLEDecode (Flags=0) and unit tests.
 func (p *PLEReader) ReadSetsCompact(keys2, keys3 []uint64, headSizes, headOffsets []uint64) (uniqRaw []byte, mapIdx []uint32, uniqCount int, err error) {
+	uRaw, mIdx, uCnt, _, err := p.readSetsCompactCore(keys2, keys3, headSizes, headOffsets, false)
+	return uRaw, mIdx, uCnt, err
+}
+
+func (p *PLEReader) readSetsCompactCore(
+	keys2, keys3 []uint64,
+	headSizes, headOffsets []uint64,
+	stagedCompactMap bool,
+) (uniqRaw []byte, mapIdx []uint32, uniqCount int, stage *pleCompactStage, err error) {
 	T := len(keys2)
 	if T == 0 {
-		return nil, nil, 0, nil
+		return nil, nil, 0, nil, nil
 	}
 	rb := int(p.rowBytes)
 	sb := rb * 8
 
-	// 1. Fast open-addressing deduplication at 8-row set granularity (2*T lookups instead of 16*T!).
-	dedup := func(keys []uint64) (uniq []uint64, idx []uint32) {
+	// 1. Fast open-addressing deduplication at 8-row set granularity (2*T lookups instead of 16*T!),
+	//    also counting per-set batch frequency so repeated 3-grams within a chunk bypass Doorkeeper immediately.
+	dedup := func(keys []uint64, wantFreq bool) (uniq []uint64, idx []uint32, freq []uint32) {
 		capHT := 64
 		for capHT < len(keys)*2 {
 			capHT <<= 1
@@ -1055,6 +1612,9 @@ func (p *PLEReader) ReadSetsCompact(keys2, keys3 []uint64, headSizes, headOffset
 		htK := make([]uint64, capHT)
 		htV := make([]uint32, capHT)
 		uniq = make([]uint64, 0, len(keys)/2+16)
+		if wantFreq {
+			freq = make([]uint32, 0, len(keys)/2+16)
+		}
 		idx = make([]uint32, len(keys))
 		for i, k := range keys {
 			h := (k ^ (k >> 30)) * 0xbf58476d1ce4e5b9
@@ -1066,49 +1626,83 @@ func (p *PLEReader) ReadSetsCompact(keys2, keys3 []uint64, headSizes, headOffset
 					htK[slot] = k
 					htV[slot] = u + 1
 					uniq = append(uniq, k)
+					if wantFreq {
+						freq = append(freq, 1)
+					}
 					idx[i] = u
 					break
 				}
 				if htK[slot] == k {
-					idx[i] = v - 1
+					u := v - 1
+					idx[i] = u
+					if wantFreq {
+						freq[u]++
+					}
 					break
 				}
 				slot = (slot + 1) & mask
 			}
 		}
-		return uniq, idx
+		return uniq, idx, freq
 	}
 
-	uniq2, idx2 := dedup(keys2)
-	uniq3, idx3 := dedup(keys3)
+	uniq2, idx2, _ := dedup(keys2, false)
+	uniq3, idx3, freq3 := dedup(keys3, true)
 	nU2 := len(uniq2)
 	nU3 := len(uniq3)
 	totalSets := nU2 + nU3
 	uniqCount = totalSets * 8
-	uniqRaw = make([]byte, totalSets*sb)
+	needRawBytes := totalSets * sb
 
-	// Build GPU PLEDecode mapIdx[T*16]: set u occupies contiguous rows [u*8 .. u*8+7].
-	mapIdx = make([]uint32, T*16)
-	for t := 0; t < T; t++ {
-		b2 := idx2[t] * 8
-		b3 := uint32(nU2+int(idx3[t])) * 8
-		off := t * 16
-		mapIdx[off+0] = b2 + 0
-		mapIdx[off+1] = b2 + 1
-		mapIdx[off+2] = b2 + 2
-		mapIdx[off+3] = b2 + 3
-		mapIdx[off+4] = b2 + 4
-		mapIdx[off+5] = b2 + 5
-		mapIdx[off+6] = b2 + 6
-		mapIdx[off+7] = b2 + 7
-		mapIdx[off+8] = b3 + 0
-		mapIdx[off+9] = b3 + 1
-		mapIdx[off+10] = b3 + 2
-		mapIdx[off+11] = b3 + 3
-		mapIdx[off+12] = b3 + 4
-		mapIdx[off+13] = b3 + 5
-		mapIdx[off+14] = b3 + 6
-		mapIdx[off+15] = b3 + 7
+	if stagedCompactMap {
+		p.compactMu.Lock()
+		slot := p.nextStage
+		p.nextStage ^= 1
+		p.compactMu.Unlock()
+		stage = &p.compactStages[slot]
+		if err = stage.acquire(needRawBytes, T*2); err != nil {
+			return nil, nil, 0, nil, err
+		}
+		uniqRaw = stage.rawMmap[:needRawBytes]
+		mapIdx = stage.mapU32[:T*2]
+		// Compact 8-row set index [T*2]: GPU PLEDecode(Flags=1) derives uIdx = (setIdx<<3) | (head&7)!
+		u2Base := uint32(nU2)
+		for t := 0; t < T; t++ {
+			off := t * 2
+			mapIdx[off+0] = idx2[t]
+			mapIdx[off+1] = u2Base + idx3[t]
+		}
+	} else {
+		uniqRaw = make([]byte, needRawBytes)
+		// Legacy row-level mapIdx[T*16]: set u occupies contiguous rows [u*8 .. u*8+7].
+		mapIdx = make([]uint32, T*16)
+		for t := 0; t < T; t++ {
+			b2 := idx2[t] * 8
+			b3 := uint32(nU2+int(idx3[t])) * 8
+			off := t * 16
+			mapIdx[off+0] = b2 + 0
+			mapIdx[off+1] = b2 + 1
+			mapIdx[off+2] = b2 + 2
+			mapIdx[off+3] = b2 + 3
+			mapIdx[off+4] = b2 + 4
+			mapIdx[off+5] = b2 + 5
+			mapIdx[off+6] = b2 + 6
+			mapIdx[off+7] = b2 + 7
+			mapIdx[off+8] = b3 + 0
+			mapIdx[off+9] = b3 + 1
+			mapIdx[off+10] = b3 + 2
+			mapIdx[off+11] = b3 + 3
+			mapIdx[off+12] = b3 + 4
+			mapIdx[off+13] = b3 + 5
+			mapIdx[off+14] = b3 + 6
+			mapIdx[off+15] = b3 + 7
+		}
+	}
+
+	releaseOnErr := func() {
+		if stage != nil {
+			stage.release()
+		}
 	}
 
 	// 2. Parallel RLock cache lookup across 2-gram and 3-gram sets!
@@ -1191,7 +1785,7 @@ func (p *PLEReader) ReadSetsCompact(keys2, keys3 []uint64, headSizes, headOffset
 
 	missSets := len(miss2List) + len(miss3List)
 	if missSets == 0 {
-		return uniqRaw, mapIdx, uniqCount, nil
+		return uniqRaw, mapIdx, uniqCount, stage, nil
 	}
 
 	// 3. Expand missed sets into file-offset sorted row jobs and read via O_DIRECT io_uring WITHOUT holding slabCache lock!
@@ -1249,7 +1843,8 @@ func (p *PLEReader) ReadSetsCompact(keys2, keys3 []uint64, headSizes, headOffset
 			}
 			if bErr := p.ring.ReadBatch(reqs); bErr != nil {
 				p.compactMu.Unlock()
-				return nil, nil, 0, bErr
+				releaseOnErr()
+				return nil, nil, 0, nil, bErr
 			}
 			for i := 0; i < cnt; i++ {
 				jb := jobs[base+i]
@@ -1306,7 +1901,8 @@ func (p *PLEReader) ReadSetsCompact(keys2, keys3 []uint64, headSizes, headOffset
 		}
 		if pErr := p.ensureCompactPool(); pErr != nil {
 			p.compactMu.Unlock()
-			return nil, nil, 0, pErr
+			releaseOnErr()
+			return nil, nil, 0, nil, pErr
 		}
 		nReads := len(reads)
 		nWorkers := pleCompactWorkers
@@ -1362,30 +1958,40 @@ func (p *PLEReader) ReadSetsCompact(keys2, keys3 []uint64, headSizes, headOffset
 		for _, e := range errs {
 			if e != nil {
 				p.compactMu.Unlock()
-				return nil, nil, 0, e
+				releaseOnErr()
+				return nil, nil, 0, nil, e
 			}
 		}
 	}
 	p.compactMu.Unlock()
 
 	// 4. Insert newly fetched sets into the 128 MiB slab cache.
-	// For large cold miss batches (>256 sets), run insertion asynchronously while GPU executes Layer 1..47
-	// so first-touch 4 KiB page faults and index updates add ZERO latency to Prefill Chunk 0 TTFT!
+	// For large cold miss batches (>256 sets), run insertion asynchronously in 256-set lock chunks
+	// while GPU executes Layer 1..47 so first-touch page faults and index updates add ZERO latency
+	// to Prefill Chunk 0 TTFT and never stall chunk i+1's RLock!
 	if p.slabCache != nil {
 		if missSets > 256 {
-			p.slabCache.enqueueAsyncInsert(uniq2, uniq3, miss2List, miss3List, uniqRaw, nU2, sb)
+			var onDone func()
+			if stage != nil {
+				stage.addRef()
+				stRef := stage
+				onDone = func() { stRef.release() }
+			}
+			p.slabCache.enqueueAsyncInsert(uniq2, uniq3, freq3, miss2List, miss3List, uniqRaw, nU2, sb, onDone)
 		} else {
 			p.slabCache.mu.Lock()
 			for _, u := range miss2List {
 				p.slabCache.pool2.insertLocked(uniq2[u], uniqRaw[u*sb:(u+1)*sb], 0)
 			}
 			for _, u := range miss3List {
-				si := nU2 + u
-				p.slabCache.pool3.insertLocked(uniq3[u], uniqRaw[si*sb:(si+1)*sb], 0)
+				if p.slabCache.admit3gLocked(uniq3[u], freq3[u]) {
+					si := nU2 + u
+					p.slabCache.pool3.insertLocked(uniq3[u], uniqRaw[si*sb:(si+1)*sb], 0)
+				}
 			}
 			p.slabCache.mu.Unlock()
 		}
 	}
 
-	return uniqRaw, mapIdx, uniqCount, nil
+	return uniqRaw, mapIdx, uniqCount, stage, nil
 }

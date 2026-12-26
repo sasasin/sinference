@@ -232,6 +232,105 @@ func TestPrefillOpsQ16ESPAndGDNR9700(t *testing.T) {
 		t.Logf("PLEDecodeBF16 (T=%d, uniq=%d): maxDiff=%.2e (0-ULP!)", T, uniqCount, maxDiff)
 	})
 
+	t.Run("PLEDecodeCompactSetMap_Flags1_MatchesCPU", func(t *testing.T) {
+		const T = 8
+		const numSets = 6 // 48 contiguous rows (8 rows/set)
+		const uniqCount = numSets * 8
+		mapB, mapP := allocHost(T * 2 * 4)
+		defer ctx.DestroyBuffer(mapB)
+		setMap := unsafe.Slice((*uint32)(mapP), T*2)
+		for tok := 0; tok < T; tok++ {
+			setMap[tok*2+0] = uint32(tok % 3)       // 2-gram set 0..2
+			setMap[tok*2+1] = uint32(3 + (tok % 3)) // 3-gram set 3..5
+		}
+		lutB, lutP := allocHost(16)
+		defer ctx.DestroyBuffer(lutB)
+		copy(unsafe.Slice((*int8)(lutP), 16), quant.KValuesIQ4NL()[:])
+		outB, outP := allocHost(T * 2560 * 4)
+		defer ctx.DestroyBuffer(outB)
+		outH := unsafe.Slice((*float32)(outP), T*2560)
+
+		cases := []struct {
+			name     string
+			typ      gguf.TensorType
+			rowBytes int
+			code     []uint32
+		}{
+			{"IQ4_NL", gguf.TypeIQ4_NL, 90, PLEDecodeIQ4NLShader()},
+			{"Q8_0", gguf.TypeQ8_0, 170, PLEDecodeQ8_0Shader()},
+			{"BF16", gguf.TypeBF16, 320, PLEDecodeBF16Shader()},
+		}
+		for _, tc := range cases {
+			pPLE, err := ctx.CreateComputePipeline(tc.code, uint32(unsafe.Sizeof(PLEDecodePushConst{})), 32)
+			if err != nil {
+				t.Fatalf("%s pipeline: %v", tc.name, err)
+			}
+			rawB, rawP := allocHost(uint64(uniqCount * tc.rowBytes))
+			rawBytes := unsafe.Slice((*byte)(rawP), uniqCount*tc.rowBytes)
+			for r := 0; r < uniqCount; r++ {
+				switch tc.typ {
+				case gguf.TypeIQ4_NL:
+					for b := 0; b < 5; b++ {
+						off := r*90 + b*18
+						rawBytes[off] = 0x00
+						rawBytes[off+1] = 0x34
+						for j := 0; j < 16; j++ {
+							rawBytes[off+2+j] = byte(((r*7 + b*3 + j) & 0x0F) | (((r*5 + b + j*3) & 0x0F) << 4))
+						}
+					}
+				case gguf.TypeQ8_0:
+					for b := 0; b < 5; b++ {
+						off := r*170 + b*34
+						rawBytes[off] = 0x00
+						rawBytes[off+1] = 0x30
+						for j := 0; j < 32; j++ {
+							rawBytes[off+2+j] = byte(int8((r*11+b*7+j*5)%251 - 125))
+						}
+					}
+				case gguf.TypeBF16:
+					for d := 0; d < 160; d++ {
+						val := float32(((r*19+d*13)%200)-100) * 0.03125
+						bf := uint16(math.Float32bits(val) >> 16)
+						off := r*320 + d*2
+						rawBytes[off] = byte(bf)
+						rawBytes[off+1] = byte(bf >> 8)
+					}
+				}
+			}
+			clear(outH)
+			pc := PLEDecodePushConst{UniqRawAddr: rawB.BDA, MapIdxAddr: mapB.BDA, LutAddr: lutB.BDA, OutAddr: outB.BDA, T: T, Flags: 1}
+			_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
+			ctx.CmdBindDispatch(cb, pPLE, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), T, 1, 1)
+			_ = ctx.EndCmd(cb)
+			if err := ctx.SubmitAndWait(0, cb); err != nil {
+				ctx.DestroyBuffer(rawB)
+				ctx.DestroyComputePipeline(pPLE)
+				t.Fatalf("%s submit: %v", tc.name, err)
+			}
+			var ref [160]float32
+			for tok := 0; tok < T; tok++ {
+				for h := 0; h < 16; h++ {
+					setIdx := int(setMap[tok*2+(h>>3)])
+					u := setIdx*8 + (h & 7)
+					if err := quant.DequantizeRow(tc.typ, rawBytes[u*tc.rowBytes:(u+1)*tc.rowBytes], ref[:]); err != nil {
+						t.Fatal(err)
+					}
+					for d := 0; d < 160; d++ {
+						got := outH[tok*2560+h*160+d]
+						if math.Float32bits(got) != math.Float32bits(ref[d]) {
+							ctx.DestroyBuffer(rawB)
+							ctx.DestroyComputePipeline(pPLE)
+							t.Fatalf("%s Flags=1 mismatch tok=%d h=%d d=%d got=%v want=%v", tc.name, tok, h, d, got, ref[d])
+						}
+					}
+				}
+			}
+			ctx.DestroyBuffer(rawB)
+			ctx.DestroyComputePipeline(pPLE)
+			t.Logf("PLEDecode %s Flags=1 ([T*2] setMap, T=%d, sets=%d): 0-ULP exact!", tc.name, T, numSets)
+		}
+	})
+
 	t.Run("BroadcastEmbIQ4XS_MatchesCPU", func(t *testing.T) {
 		pEmb, err := ctx.CreateComputePipeline(PrefillBroadcastEmbIQ4XSShader(), uint32(unsafe.Sizeof(PrefillBroadcastEmbIQ4XSPushConst{})), 32)
 		if err != nil {
