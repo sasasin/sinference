@@ -1280,18 +1280,18 @@ type pleCompactRes struct {
 	err       error
 }
 
-// startPLECompactRead launches an asynchronous deduplicated O_DIRECT io_uring read for T tokens
-// starting at offset baseOff inside the immutable pleToks slice (which includes up to 2 preceding
-// history tokens so pleHashRows matches st.Tokens identically with zero data races).
+// startPLECompactRead launches an asynchronous 8-row-set deduplicated PLE hot-cache + O_DIRECT io_uring read
+// for T tokens starting at offset baseOff inside the immutable pleToks slice (which includes up to 2 preceding
+// history tokens so pleHashKeys matches st.Tokens identically with zero data races).
 func (e *Engine) startPLECompactRead(pleToks []int32, baseOff, T int) chan pleCompactRes {
 	ch := make(chan pleCompactRes, 1)
 	go func() {
-		allRows := make([]uint64, T*16)
+		keys2 := make([]uint64, T)
+		keys3 := make([]uint64, T)
 		for t := 0; t < T; t++ {
-			r16 := e.pleHashRows(pleToks, baseOff+t)
-			copy(allRows[t*16:(t+1)*16], r16[:])
+			keys2[t], keys3[t] = e.pleHashKeys(pleToks, baseOff+t)
 		}
-		uRaw, mIdx, uCnt, err := e.pleReader.ReadRowsCompact(allRows)
+		uRaw, mIdx, uCnt, err := e.pleReader.ReadSetsCompact(keys2, keys3, e.Cfg.PLEHeadSizes, e.Cfg.PLEHeadOffsets)
 		ch <- pleCompactRes{uniqRaw: uRaw, mapIdx: mIdx, uniqCount: uCnt, err: err}
 	}()
 	return ch

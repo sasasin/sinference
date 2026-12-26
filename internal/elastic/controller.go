@@ -87,11 +87,23 @@ type Snapshot struct {
 	VRAMExperts         int    `json:"vram_experts"`
 	RAMExperts          int    `json:"ram_experts"`
 	SSDExperts          int    `json:"ssd_experts"`
-	CanGrowVRAM         bool   `json:"can_grow_vram"`
-	CanGrowRAM          bool   `json:"can_grow_ram"`
-	Phase2RAMReady      bool   `json:"phase2_ram_ready"`
-	SpillCompactions    int64  `json:"spill_compactions"`
-	SpillReclaimedBytes int64  `json:"spill_reclaimed_bytes"`
+	CanGrowVRAM         bool    `json:"can_grow_vram"`
+	CanGrowRAM          bool    `json:"can_grow_ram"`
+	Phase2RAMReady      bool    `json:"phase2_ram_ready"`
+	SpillCompactions    int64   `json:"spill_compactions"`
+	SpillReclaimedBytes int64   `json:"spill_reclaimed_bytes"`
+	PLECacheEnabled     bool    `json:"ple_cache_enabled"`
+	PLEMappedBytes      uint64  `json:"ple_mapped_bytes"`
+	PLESlabs            int     `json:"ple_slabs"`
+	PLEMaxSlabs         int     `json:"ple_max_slabs"`
+	PLE2gSlabs          int     `json:"ple_2g_slabs"`
+	PLE3gSlabs          int     `json:"ple_3g_slabs"`
+	CanGrowPLE          bool    `json:"can_grow_ple"`
+	PLESaturated        bool    `json:"ple_saturated"`
+	PLEHitRate          float64 `json:"ple_hit_rate"`
+	PLELookups          int64   `json:"ple_lookups"`
+	PLEHits             int64   `json:"ple_hits"`
+	PLEEvictions        int64   `json:"ple_evictions"`
 }
 
 // Backend abstracts Engine + Lifecycle operations so the hysteresis state machine is 100% unit-testable.
@@ -105,6 +117,12 @@ type Backend interface {
 	UnloadForPressure(reason string) error
 }
 
+// PLEBackend is an optional Backend extension for elastic 128 MiB PLE hot cache arbitration (Tier 2c).
+type PLEBackend interface {
+	ShrinkPLE(deficitMiB uint64) (shrunkSlabs int, freedBytes uint64)
+	GrowPLEOne() (grown int, poolKind string)
+}
+
 // Action describes what Step() executed on a given tick (helpful for tests and observability).
 type Action string
 
@@ -115,6 +133,8 @@ const (
 	ActionGrowVRAM       Action = "grow_vram"
 	ActionShrinkRAM      Action = "shrink_ram"
 	ActionGrowRAM        Action = "grow_ram"
+	ActionShrinkPLE      Action = "shrink_ple"
+	ActionGrowPLE        Action = "grow_ple"
 	ActionPressureUnload Action = "pressure_unload"
 )
 
@@ -163,6 +183,19 @@ type Status struct {
 	OwnRegionShedCount  int64   `json:"own_region_shed_count"`
 	RAMShrinkCount      int64   `json:"ram_shrink_count"`
 	RAMGrowCount        int64   `json:"ram_grow_count"`
+	PLECacheEnabled     bool    `json:"ple_cache_enabled"`
+	PLEMappedBytes      uint64  `json:"ple_mapped_bytes"`
+	PLESlabs            int     `json:"ple_slabs"`
+	PLEMaxSlabs         int     `json:"ple_max_slabs"`
+	PLE2gSlabs          int     `json:"ple_2g_slabs"`
+	PLE3gSlabs          int     `json:"ple_3g_slabs"`
+	PLESaturated        bool    `json:"ple_saturated"`
+	PLEHitRate          float64 `json:"ple_hit_rate"`
+	PLELookups          int64   `json:"ple_lookups"`
+	PLEHits             int64   `json:"ple_hits"`
+	PLEEvictions        int64   `json:"ple_evictions"`
+	PLEShrinkCount      int64   `json:"ple_shrink_count"`
+	PLEGrowCount        int64   `json:"ple_grow_count"`
 }
 
 // Controller implements the Section 7.4 hysteresis arbitration state machine + Phase 4 extreme-pressure unload.
@@ -177,6 +210,7 @@ type Controller struct {
 	vramHighSince time.Time
 	ramLowSince   time.Time
 	ramHighSince  time.Time
+	pleHighSince  time.Time
 	lastShrinkAt  time.Time
 	lastGrowAt    time.Time
 
@@ -190,6 +224,8 @@ type Controller struct {
 	ownRegionShedCount int64
 	ramShrinkCount     int64
 	ramGrowCount       int64
+	pleShrinkCount     int64
+	pleGrowCount       int64
 }
 
 func NewController(cfg Config, backend Backend) *Controller {
@@ -281,6 +317,7 @@ func (c *Controller) Step(now time.Time) Action {
 		c.vramHighSince = time.Time{}
 		c.ramLowSince = time.Time{}
 		c.ramHighSince = time.Time{}
+		c.pleHighSince = time.Time{}
 		c.pressureSince = time.Time{}
 		c.pressureReason = ""
 		return ActionNone
@@ -387,9 +424,10 @@ func (c *Controller) Step(now time.Time) Action {
 	}
 	c.vramLowSince = time.Time{}
 
-	// 2b. Tier 2 SysRAM shrink
+	// 2b. Tier 2 SysRAM shrink (Tier 2c PLE hot cache FIRST before touching any Tier 2a MoE RAM segment!)
 	if sysKeep > 0 && !snap.AtRAMFloor && rAvailMiB < rLow {
 		c.ramHighSince = time.Time{}
+		c.pleHighSince = time.Time{}
 		if c.ramLowSince.IsZero() {
 			c.ramLowSince = now
 		}
@@ -397,6 +435,45 @@ func (c *Controller) Step(now time.Time) Action {
 			deficitMiB := uint64(0)
 			if rTarget > rAvailMiB {
 				deficitMiB = rTarget - rAvailMiB
+			}
+			// Priority 1 on SysRAM shrink: shed 128 MiB PLE hot cache slabs first (zero cost, SSD is source of truth).
+			var pleShrunk int
+			if snap.PLEMappedBytes > 0 {
+				if pb, ok := c.backend.(PLEBackend); ok {
+					var freed uint64
+					pleShrunk, freed = pb.ShrinkPLE(deficitMiB)
+					if pleShrunk > 0 {
+						c.pleShrinkCount++
+						c.lastShrinkAt = now
+						snapAfterPLE := c.backend.Snapshot()
+						if diag.Enabled(diag.Elastic) {
+							diag.Printf(diag.Elastic, "[elastic] event=move dir=sysram->storage action=%s trigger=auto slabs=%d freed_mib=%d ram_avail_mib=%d->%d sysram_keep_mib=%d ple_slabs=%d->%d/%d",
+								ActionShrinkPLE, pleShrunk, freed>>20,
+								rAvailMiB, snapAfterPLE.RAMAvailBytes>>20, sysKeep,
+								snap.PLESlabs, snapAfterPLE.PLESlabs, snapAfterPLE.PLEMaxSlabs)
+						}
+						rAvailAfter := snapAfterPLE.RAMAvailBytes >> 20
+						// Account for Linux /proc/meminfo per-CPU vmstat refresh lag immediately after munmap.
+						if est := rAvailMiB + (freed >> 20); est > rAvailAfter {
+							rAvailAfter = est
+						}
+						if rAvailAfter >= rTarget || snapAfterPLE.AtRAMFloor {
+							c.ramLowSince = time.Time{}
+							c.vramHighSince = time.Time{}
+							c.ramHighSince = time.Time{}
+							c.pleHighSince = time.Time{}
+							return ActionShrinkPLE
+						}
+						// Still below rTarget after exhausting PLE slabs: fall through to MoE ShrinkRAM in the same tick.
+						snap = snapAfterPLE
+						rAvailMiB = rAvailAfter
+						if rTarget > rAvailMiB {
+							deficitMiB = rTarget - rAvailMiB
+						} else {
+							deficitMiB = 0
+						}
+					}
+				}
 			}
 			segs := int((deficitMiB + SegmentMiB - 1) / SegmentMiB)
 			if segs < 1 {
@@ -408,6 +485,7 @@ func (c *Controller) Step(now time.Time) Action {
 				c.ramLowSince = time.Time{}
 				c.vramHighSince = time.Time{}
 				c.ramHighSince = time.Time{}
+				c.pleHighSince = time.Time{}
 				if diag.Enabled(diag.Elastic) {
 					snapAfter := c.backend.Snapshot()
 					diag.Printf(diag.Elastic, "[elastic] event=move dir=sysram->storage action=%s trigger=auto segs=%d ram_avail_mib=%d->%d sysram_keep_mib=%d ram_segs=%d->%d/%d spill_segs=%d->%d experts=vram:%d/ram:%d/spill:%d/ssd:%d",
@@ -420,14 +498,20 @@ func (c *Controller) Step(now time.Time) Action {
 				return ActionShrinkRAM
 			}
 			c.ramLowSince = time.Time{}
+			if pleShrunk > 0 {
+				return ActionShrinkPLE
+			}
 		}
 		return ActionNone
 	}
 	c.ramLowSince = time.Time{}
 
-	// 3. Grow checks (quiet = 5s after any shrink, step_gap = 1s between grows, max 1 seg = 512 MiB/step, VRAM-first!)
+	// 3. Grow checks (quiet = 5s after any shrink, step_gap = 1s between grows, VRAM -> MoE RAM -> PLE Cache!)
 	vramGrowCand := effVRAM > 0 && snap.CanGrowVRAM && vFreeMiB >= vHigh
 	ramGrowCand := sysKeep > 0 && snap.CanGrowRAM && rAvailMiB >= rHigh
+	// PLE hot cache requires an extra +1024 MiB headroom above rHigh (SysRAMKeepMiB + 2048 MiB) to prevent flapping.
+	pleHigh := rHigh + 2*SegmentMiB
+	pleGrowCand := sysKeep > 0 && snap.CanGrowPLE && rAvailMiB >= pleHigh
 
 	if vramGrowCand {
 		if c.vramHighSince.IsZero() {
@@ -442,6 +526,13 @@ func (c *Controller) Step(now time.Time) Action {
 		}
 	} else {
 		c.ramHighSince = time.Time{}
+	}
+	if pleGrowCand {
+		if c.pleHighSince.IsZero() {
+			c.pleHighSince = now
+		}
+	} else {
+		c.pleHighSince = time.Time{}
 	}
 
 	quietOK := c.lastShrinkAt.IsZero() || now.Sub(c.lastShrinkAt) >= c.cfg.QuietDuration
@@ -472,7 +563,7 @@ func (c *Controller) Step(now time.Time) Action {
 		}
 	}
 
-	// Priority 2: SysRAM grow (only after VRAM is satisfied/unable to grow further)
+	// Priority 2: SysRAM MoE grow (only after VRAM is satisfied/unable to grow further)
 	if !vramGrowCand && ramGrowCand && now.Sub(c.ramHighSince) >= c.cfg.DwellDuration {
 		if loaded, err := c.backend.GrowRAMOne(); err == nil && loaded > 0 {
 			c.ramGrowCount++
@@ -490,6 +581,25 @@ func (c *Controller) Step(now time.Time) Action {
 					snapAfter.VRAMExperts, snapAfter.RAMExperts, snapAfter.SpillExperts, snapAfter.SSDExperts)
 			}
 			return ActionGrowRAM
+		}
+	}
+
+	// Priority 3: SysRAM PLE hot cache grow (demand-driven, +128 MiB slab only after VRAM & MoE RAM are satisfied)
+	if !vramGrowCand && !ramGrowCand && pleGrowCand && now.Sub(c.pleHighSince) >= c.cfg.DwellDuration {
+		if pb, ok := c.backend.(PLEBackend); ok {
+			if grown, kind := pb.GrowPLEOne(); grown > 0 {
+				c.pleGrowCount++
+				c.lastGrowAt = now
+				if diag.Enabled(diag.Elastic) {
+					snapAfter := c.backend.Snapshot()
+					diag.Printf(diag.Elastic, "[elastic] event=move dir=storage->sysram action=%s trigger=auto pool=%s slabs=%d ram_avail_mib=%d->%d ple_slabs=%d->%d/%d hit_rate=%.2f%%",
+						ActionGrowPLE, kind, grown,
+						rAvailMiB, snapAfter.RAMAvailBytes>>20,
+						snap.PLESlabs, snapAfter.PLESlabs, snapAfter.PLEMaxSlabs,
+						snapAfter.PLEHitRate*100)
+				}
+				return ActionGrowPLE
+			}
 		}
 	}
 
@@ -558,6 +668,19 @@ func (c *Controller) Status(now time.Time) Status {
 		OwnRegionShedCount:  c.ownRegionShedCount,
 		RAMShrinkCount:      c.ramShrinkCount,
 		RAMGrowCount:        c.ramGrowCount,
+		PLECacheEnabled:     snap.PLECacheEnabled,
+		PLEMappedBytes:      snap.PLEMappedBytes,
+		PLESlabs:            snap.PLESlabs,
+		PLEMaxSlabs:         snap.PLEMaxSlabs,
+		PLE2gSlabs:          snap.PLE2gSlabs,
+		PLE3gSlabs:          snap.PLE3gSlabs,
+		PLESaturated:        snap.PLESaturated,
+		PLEHitRate:          snap.PLEHitRate,
+		PLELookups:          snap.PLELookups,
+		PLEHits:             snap.PLEHits,
+		PLEEvictions:        snap.PLEEvictions,
+		PLEShrinkCount:      c.pleShrinkCount,
+		PLEGrowCount:        c.pleGrowCount,
 	}
 }
 
