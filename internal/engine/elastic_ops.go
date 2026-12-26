@@ -581,6 +581,9 @@ func (e *Engine) shedPrefillWorkspaceLocked() uint64 {
 		e.pf.wsCapped = false
 		e.pf.ringAutoUpgraded = false
 	}
+	if e.pleReader != nil {
+		e.pleReader.ReleaseCompactStages()
+	}
 	e.ownRegionShed = true
 	return freed
 }
@@ -1776,6 +1779,58 @@ func (e *Engine) GrowPLEOneSlab() (grown int, poolKind string) {
 		return 0, ""
 	}
 	return e.pleReader.SlabCache().GrowOneSlab()
+}
+
+// maybeGrowPLECacheOnDemand proactively expands PLE hot cache slab limits at large Prefill chunk boundaries
+// (without waiting for idle ticks and regardless of PLE quant type IQ4_NL/Q8_0/BF16 or -ple-cache-file)
+// ONLY when:
+//   - Phase 2 SysRAM MoE loading has completed and no MoE RAM segments are waiting to reload (Tier priority: VRAM > MoE RAM > PLE),
+//   - At least one PLE pool currently has demand-driven eviction pressure (not saturated), AND
+//   - OS MemAvailable strictly exceeds keep + 2048 MiB (same anti-flapping margin as elastic.Controller).
+// Completely independent of kv-quant and max-ctx.
+func (e *Engine) maybeGrowPLECacheOnDemand() (grown2g, grown3g int) {
+	if e == nil || e.pleReader == nil {
+		return 0, 0
+	}
+	sc := e.pleReader.SlabCache()
+	if sc == nil || !e.Metrics.Phase2RAMReady.Load() || !sc.CanGrow() {
+		return 0, 0
+	}
+	// Preserve Tier priority: never expand PLE slabs while unloaded MoE RAM segments exist.
+	e.locMu.RLock()
+	hasUnloadedRAM := false
+	for _, s := range e.ramSegs {
+		if s != nil && s.Mem == nil && len(s.Plan) > 0 {
+			hasUnloadedRAM = true
+			break
+		}
+	}
+	e.locMu.RUnlock()
+	if hasUnloadedRAM {
+		return 0, 0
+	}
+
+	keepMiB := e.elasticSysRAMKeepMiB
+	if keepMiB == 0 {
+		keepMiB = 4096
+	}
+	pleHighBytes := (keepMiB + 2048) << 20
+	availBytes := ReadMemAvailableBytes()
+	if availBytes < pleHighBytes+iouring.PLESlabBytes {
+		return 0, 0
+	}
+	availSlabs := int((availBytes - pleHighBytes) / iouring.PLESlabBytes)
+	maxStep := 2
+	if availSlabs < maxStep {
+		maxStep = availSlabs
+	}
+	g2, g3 := sc.GrowDemandSlabs(maxStep)
+	if (g2 > 0 || g3 > 0) && diag.Enabled(diag.Elastic) {
+		st := sc.Stats()
+		diag.Printf(diag.Elastic, "[elastic] event=move dir=storage->sysram action=grow_ple trigger=prefill_demand grown_2g=%d grown_3g=%d ram_avail_mib=%d keep_mib=%d ple_limit=%d/%d hit_rate=%.2f%%",
+			g2, g3, availBytes>>20, keepMiB, st.LimitSlabs, st.MaxSlabs, st.HitRate*100)
+	}
+	return g2, g3
 }
 
 // PLECacheStats returns live 128 MiB slab PLE hot cache telemetry.

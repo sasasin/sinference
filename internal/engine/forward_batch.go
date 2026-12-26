@@ -9,6 +9,7 @@ import (
 
 	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/iouring"
 	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/spirv"
 	"github.com/sasasin/sinference/internal/vk"
@@ -418,26 +419,65 @@ func (e *Engine) forwardBatchCore(
 		t0 = time.Now()
 	}
 
-	// Start async PLE 8-row set read IMMEDIATELY (BEFORE embedding dequant!) so it overlaps with emb prep & Layer 0.
-	// Consults the 128 MiB slab hot cache first and falls back to O_DIRECT io_uring only for missed n-gram sets.
-	var pleRaw []byte
+	// Synchronously probe the 128 MiB PLE slab cache FIRST (zero goroutine, zero channel, zero copy!).
+	// On 100% cache hit, slab sets are deduplicated & dequantized directly into e.hPLEEmb inline (~1-15 us),
+	// completely eliminating goroutine spawn, heap allocs, and Layer-0 VkEvent wait overhead.
+	// Only cache-missed unique sets launch an asynchronous O_DIRECT io_uring read overlapped with emb & Layer 0.
+	var pleMisses iouring.PLESetMisses
 	var pleDone chan error
 	if cfg.PLELayer < cfg.BlockCount && e.layers[cfg.PLELayer].hasPLE {
-		keys2 := make([]uint64, T)
-		keys3 := make([]uint64, T)
-		for t := 0; t < T; t++ {
-			keys2[t], keys3[t] = e.pleHashKeys(st.Tokens, oldTokLen+t)
+		var tPLESync time.Time
+		if prof != nil {
+			tPLESync = time.Now()
 		}
-		pleRaw = make([]byte, T*16*int(e.pleRowBytes))
-		pleDone = make(chan error, 1)
-		go func() {
-			pleDone <- e.pleReader.ReadSets(keys2, keys3, cfg.PLEHeadSizes, cfg.PLEHeadOffsets, pleRaw)
-		}()
-		defer func() {
-			if pleDone != nil {
-				<-pleDone
+		var keys2Buf, keys3Buf [MaxBatchT]uint64
+		for t := 0; t < T; t++ {
+			keys2Buf[t], keys3Buf[t] = e.pleHashKeys(st.Tokens, oldTokLen+t)
+		}
+		var allHit bool
+		var errPLE error
+		pleMisses, allHit, errPLE = e.pleReader.TryReadSetsDirect(keys2Buf[:T], keys3Buf[:T], e.dequantPLESetToEmb)
+		if errPLE != nil {
+			return nil, errPLE
+		}
+		if !allHit {
+			needBytes := (pleMisses.NMiss2 + pleMisses.NMiss3) * 8 * int(e.pleRowBytes)
+			if len(e.pleMissScratch) < needBytes {
+				e.pleMissScratch = make([]byte, MaxBatchT*16*int(e.pleRowBytes))
 			}
-		}()
+			missArg := pleMisses
+			pleDone = make(chan error, 1)
+			go func() {
+				pleDone <- e.pleReader.ReadMissedSets(&missArg, cfg.PLEHeadSizes, cfg.PLEHeadOffsets, e.pleMissScratch)
+			}()
+			defer func() {
+				if pleDone != nil {
+					<-pleDone
+				}
+			}()
+		}
+		if prof != nil {
+			prof.PLEMS += float64(time.Since(tPLESync).Microseconds()) / 1000.0
+		}
+	}
+	finishPLEMisses := func() error {
+		if pleDone == nil {
+			return nil
+		}
+		var tJoin time.Time
+		if prof != nil {
+			tJoin = time.Now()
+		}
+		errPLE := <-pleDone
+		pleDone = nil
+		if errPLE != nil {
+			return errPLE
+		}
+		errDQ := e.dequantPLEMissedSets(&pleMisses, e.pleMissScratch)
+		if prof != nil {
+			prof.PLEMS += float64(time.Since(tJoin).Microseconds()) / 1000.0
+		}
+		return errDQ
 	}
 
 	// 1. Decode token embeddings (IQ4_XS) — or inject multimodal visual embeddings at <|image_pad|> — and replicate across 4 HC streams in ReBAR scR[0..T-1]
@@ -646,16 +686,9 @@ func (e *Engine) forwardBatchCore(
 					}
 				}()
 				_, _ = e.waitDoorbellAndRunCPUMissesFull(0, T, prof, true, syncMode != syncModeEvent)
-				// Join async io_uring PLE read & dequantize into e.hPLEEmb, then release GPU's Layer-0 VkEvent!
-				if pleDone != nil {
-					errPLE := <-pleDone
-					pleDone = nil
-					if errPLE != nil {
-						return nil, errPLE
-					}
-					if err := e.dequantPLEBatch(T, pleRaw); err != nil {
-						return nil, err
-					}
+				// Join any cache-missed async io_uring PLE read & dequantize into e.hPLEEmb, then release Layer-0 VkEvent!
+				if err := finishPLEMisses(); err != nil {
+					return nil, err
 				}
 				e.signalLayerDone(0)
 				if prof != nil {
@@ -723,15 +756,8 @@ func (e *Engine) forwardBatchCore(
 					return nil, err
 				}
 				hasMiss := e.waitDoorbellAndRunCPUMisses(0, T, prof)
-				if pleDone != nil {
-					errPLE := <-pleDone
-					pleDone = nil
-					if errPLE != nil {
-						return nil, errPLE
-					}
-					if err := e.dequantPLEBatch(T, pleRaw); err != nil {
-						return nil, err
-					}
+				if err := finishPLEMisses(); err != nil {
+					return nil, err
 				}
 				wmPLE := 0
 				if hasMiss {
@@ -915,14 +941,7 @@ func (e *Engine) forwardBatchCore(
 				if prof != nil {
 					t0 = time.Now()
 				}
-				if pleDone != nil {
-					errPLE := <-pleDone
-					pleDone = nil
-					if errPLE != nil {
-						return nil, errPLE
-					}
-				}
-				if err := e.dequantPLEBatch(T, pleRaw); err != nil {
+				if err := finishPLEMisses(); err != nil {
 					return nil, err
 				}
 
@@ -2239,16 +2258,52 @@ func (e *Engine) forwardBatchCore(
 	return out, nil
 }
 
-func (e *Engine) dequantPLEBatch(T int, pleRaw []byte) error {
+// dequantPLESetToEmb dequantizes one 8-row PLE set (either 2-gram heads 0..7 or 3-gram heads 8..15)
+// directly from rawSet (slab slice or O_DIRECT miss buffer) into e.hPLEEmb for the first matching token
+// and copies the decoded 1,280 floats to any duplicate tokens sharing the same n-gram set in the batch.
+func (e *Engine) dequantPLESetToEmb(is3g bool, uniqIdx int, rawSet []byte, tokMap []int) error {
 	rb := int(e.pleRowBytes)
-	for t := 0; t < T; t++ {
-		for h := 0; h < 16; h++ {
-			srcOff := (t*16 + h) * rb
-			dstOff := t*e.Cfg.D + h*160
-			if err := quant.DequantizeRow(e.pleType, pleRaw[srcOff:srcOff+rb], e.hPLEEmb[dstOff:dstOff+160]); err != nil {
-				return err
-			}
+	headBase := 0
+	if is3g {
+		headBase = 8 * 160
+	}
+	firstTok := -1
+	for t, u := range tokMap {
+		if u != uniqIdx {
+			continue
 		}
+		dstBase := t*e.Cfg.D + headBase
+		if firstTok < 0 {
+			firstTok = t
+			for h := 0; h < 8; h++ {
+				if err := quant.DequantizeRow(e.pleType, rawSet[h*rb:(h+1)*rb], e.hPLEEmb[dstBase+h*160:dstBase+(h+1)*160]); err != nil {
+					return err
+				}
+			}
+		} else {
+			srcBase := firstTok*e.Cfg.D + headBase
+			copy(e.hPLEEmb[dstBase:dstBase+8*160], e.hPLEEmb[srcBase:srcBase+8*160])
+		}
+	}
+	return nil
+}
+
+func (e *Engine) dequantPLEMissedSets(m *iouring.PLESetMisses, missRaw []byte) error {
+	sb := int(e.pleRowBytes) * 8
+	map2 := m.Map2[:m.T]
+	map3 := m.Map3[:m.T]
+	off := 0
+	for i := 0; i < m.NMiss2; i++ {
+		if err := e.dequantPLESetToEmb(false, m.Miss2[i], missRaw[off:off+sb], map2); err != nil {
+			return err
+		}
+		off += sb
+	}
+	for i := 0; i < m.NMiss3; i++ {
+		if err := e.dequantPLESetToEmb(true, m.Miss3[i], missRaw[off:off+sb], map3); err != nil {
+			return err
+		}
+		off += sb
 	}
 	return nil
 }

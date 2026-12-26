@@ -5,11 +5,22 @@ import "math"
 // PLEDecodePushConst is the push constant block for PLEDecode{IQ4NL,Q8_0,BF16}Shader (compact PCIe -> GPU PLE decode, Section 5.3 #4).
 type PLEDecodePushConst struct {
 	UniqRawAddr uint64 // [uniqCount * rowBytes] raw bytes (IQ4_NL: 90 B, Q8_0: 170 B, BF16: 320 B)
-	MapIdxAddr  uint64 // [T * 16] uint32 mapping (t, head) -> unique row index
+	MapIdxAddr  uint64 // Flags==0: [T * 16] uint32 (t, head) -> row; Flags==1: [T * 2] uint32 (t, is3g) -> 8-row set!
 	LutAddr     uint64 // [16] s8 kvalues_iq4nl (used by IQ4_NL only)
 	OutAddr     uint64 // [T, 2560] f32 pleEmb
 	T           uint32
-	Pad         uint32
+	Flags       uint32 // 0 = legacy [T*16] row map, 1 = compact [T*2] 8-row set map
+}
+
+// pleDecodeRowIdx resolves the unique row index inside UniqRaw for (t, head) supporting both
+// legacy row-level MapIdx[T*16] (Flags==0) and compact 8-row set MapIdx[T*2] (Flags!=0).
+func pleDecodeRowIdx(kb *KernelBuilder, mapU32, t, head, flags uint32) uint32 {
+	isSetMap := kb.INe(flags, kb.C0)
+	rowPos := kb.IAdd(kb.Shl(t, kb.C4), head)
+	setPos := kb.IAdd(kb.Shl(t, kb.C1), kb.Shr(head, kb.C3))
+	rawIdx := kb.LoadU32(mapU32, kb.Select(kb.TU32, isSetMap, setPos, rowPos))
+	setRowIdx := kb.IAdd(kb.Shl(rawIdx, kb.C3), kb.BitAnd(head, kb.C7))
+	return kb.Select(kb.TU32, isSetMap, setRowIdx, rawIdx)
 }
 
 // PLEDecodeIQ4NLShader decodes compact deduplicated raw IQ4_NL rows directly into pleEmb[T, 2560] on GPU!
@@ -43,7 +54,7 @@ func PLEDecodeIQ4NLShader() []uint32 {
 		c2560 := kb.M.ConstantU32(kb.TU32, 2560)
 		c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
 
-		uIdx := kb.LoadU32(mapU32, kb.IAdd(kb.Shl(t, kb.C4), head))
+		uIdx := pleDecodeRowIdx(kb, mapU32, t, head, kb.LoadPC(5, kb.TU32))
 		rowByteOff := kb.IMul(uIdx, c90)
 		outHeadBase := kb.IAdd(kb.IMul(t, c2560), kb.IMul(head, c160))
 
@@ -86,7 +97,7 @@ func PLEDecodeQ8_0Shader() []uint32 {
 		c160 := kb.M.ConstantU32(kb.TU32, 160)
 		c2560 := kb.M.ConstantU32(kb.TU32, 2560)
 
-		uIdx := kb.LoadU32(mapU32, kb.IAdd(kb.Shl(t, kb.C4), head))
+		uIdx := pleDecodeRowIdx(kb, mapU32, t, head, kb.LoadPC(5, kb.TU32))
 		rowByteOff := kb.IMul(uIdx, c170)
 		outHeadBase := kb.IAdd(kb.IMul(t, c2560), kb.IMul(head, c160))
 
@@ -125,7 +136,7 @@ func PLEDecodeBF16Shader() []uint32 {
 		c160 := kb.M.ConstantU32(kb.TU32, 160)
 		c2560 := kb.M.ConstantU32(kb.TU32, 2560)
 
-		uIdx := kb.LoadU32(mapU32, kb.IAdd(kb.Shl(t, kb.C4), head))
+		uIdx := pleDecodeRowIdx(kb, mapU32, t, head, kb.LoadPC(5, kb.TU32))
 		rowU32Off := kb.IMul(uIdx, c80)
 		outHeadBase := kb.IAdd(kb.IMul(t, c2560), kb.IMul(head, c160))
 		el16x2 := kb.Shl(el16, kb.C1)

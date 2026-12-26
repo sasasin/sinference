@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/iouring"
 	"github.com/sasasin/sinference/internal/prefill"
 	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/spirv"
@@ -1274,15 +1275,58 @@ func (e *Engine) cmdSwiGLUSafe(cb *vk.CommandBuffer, gateBDA, upBDA, outBDA uint
 }
 
 type pleCompactRes struct {
-	uniqRaw   []byte
-	mapIdx    []uint32
-	uniqCount int
-	err       error
+	staged *iouring.CompactPLESetResult
+	err    error
+}
+
+func (r *pleCompactRes) release() {
+	if r != nil && r.staged != nil {
+		r.staged.Release()
+		r.staged = nil
+	}
+}
+
+// shouldAllowPLEHeadStart decides whether to split Chunk 0 into a smaller head-start chunk to hide cold
+// BF16 PLE SSD I/O behind ensurePrefillReady(). Samples up to 512 positions in the hot slab cache via
+// zero-copy EstimateHitRate (~0.02 ms); when hit rate >= 70% (warm or preloaded cache), head-start is
+// bypassed so 32K/64K prompts run in minimal balanced chunks instead of paying an extra MoE weight pass!
+func (e *Engine) shouldAllowPLEHeadStart(pleToks []int32, baseOff, totalTokens, predMax int) bool {
+	hasPLE := e.Cfg.PLELayer < e.Cfg.BlockCount && e.layers[e.Cfg.PLELayer].hasPLE && e.pleReader != nil
+	if !hasPLE || e.pleType != gguf.TypeBF16 || totalTokens <= predMax {
+		return false
+	}
+	wsWarmForPrompt := e.pf != nil && e.pf.ws != nil && e.pf.ws.MaxTokens() >= totalTokens
+	if wsWarmForPrompt {
+		return false
+	}
+	if sc := e.pleReader.SlabCache(); sc != nil {
+		probeLen := totalTokens
+		if probeLen > predMax {
+			probeLen = predMax
+		}
+		if probeLen > 0 && baseOff+probeLen <= len(pleToks) {
+			step := probeLen / 512
+			if step < 1 {
+				step = 1
+			}
+			var k2Buf, k3Buf [512]uint64
+			n := 0
+			for i := 0; i < probeLen && n < len(k2Buf); i += step {
+				k2Buf[n], k3Buf[n] = e.pleHashKeys(pleToks, baseOff+i)
+				n++
+			}
+			if n > 0 && sc.EstimateHitRate(k2Buf[:n], k3Buf[:n]) >= 0.70 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // startPLECompactRead launches an asynchronous 8-row-set deduplicated PLE hot-cache + O_DIRECT io_uring read
-// for T tokens starting at offset baseOff inside the immutable pleToks slice (which includes up to 2 preceding
-// history tokens so pleHashKeys matches st.Tokens identically with zero data races).
+// into a reusable off-heap staging buffer with compact [T*2] set indices for T tokens starting at baseOff
+// inside the immutable pleToks slice (which includes up to 2 preceding history tokens so pleHashKeys matches
+// st.Tokens identically with zero data races).
 func (e *Engine) startPLECompactRead(pleToks []int32, baseOff, T int) chan pleCompactRes {
 	ch := make(chan pleCompactRes, 1)
 	go func() {
@@ -1291,8 +1335,8 @@ func (e *Engine) startPLECompactRead(pleToks []int32, baseOff, T int) chan pleCo
 		for t := 0; t < T; t++ {
 			keys2[t], keys3[t] = e.pleHashKeys(pleToks, baseOff+t)
 		}
-		uRaw, mIdx, uCnt, err := e.pleReader.ReadSetsCompact(keys2, keys3, e.Cfg.PLEHeadSizes, e.Cfg.PLEHeadOffsets)
-		ch <- pleCompactRes{uniqRaw: uRaw, mapIdx: mIdx, uniqCount: uCnt, err: err}
+		staged, err := e.pleReader.ReadSetsCompactStaged(keys2, keys3, e.Cfg.PLEHeadSizes, e.Cfg.PLEHeadOffsets)
+		ch <- pleCompactRes{staged: staged, err: err}
 	}()
 	return ch
 }
@@ -1407,11 +1451,21 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 			predMax = 256
 		}
 	}
-	// Only enable head-start chunk splitting when disk-backed BF16 PLE would otherwise block cold startup
-	// (workspace not yet sized for totalTokens). On warm workspaces or compact IQ4_NL/Q8_0 PLE, keeping
-	// 18K in 1 single chunk eliminates a full redundant pass over 48x512 MoE weights & PCIe ReBAR streaming!
-	wsWarmForPrompt := e.pf != nil && e.pf.ws != nil && e.pf.ws.MaxTokens() >= len(tokens)
-	allowHeadStart := hasPLE && e.pleType == gguf.TypeBF16 && !wsWarmForPrompt && len(tokens) > predMax
+	if hasPLE {
+		plePrefixLen = len(st.Tokens)
+		if plePrefixLen > 2 {
+			plePrefixLen = 2
+		}
+		pleToks = make([]int32, plePrefixLen+len(tokens))
+		if plePrefixLen > 0 {
+			copy(pleToks[:plePrefixLen], st.Tokens[len(st.Tokens)-plePrefixLen:])
+		}
+		copy(pleToks[plePrefixLen:], tokens)
+	}
+	// Adaptively enable head-start chunk splitting ONLY when cold disk-backed BF16 PLE would otherwise stall
+	// startup (workspace not yet sized AND sampled PLE cache hit rate < 70%). On warm/preloaded caches or
+	// compact IQ4_NL/Q8_0 PLE, keeping balanced chunks avoids extra MoE 48-layer passes!
+	allowHeadStart := e.shouldAllowPLEHeadStart(pleToks, plePrefixLen, len(tokens), predMax)
 	predSpans := planPrefillSpans(len(tokens), predMax, allowHeadStart)
 	needWSTokens := len(tokens)
 	if len(predSpans) > 0 {
@@ -1425,28 +1479,19 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 			needWSTokens = maxSpan
 		}
 	}
-	if hasPLE {
-		plePrefixLen = len(st.Tokens)
-		if plePrefixLen > 2 {
-			plePrefixLen = 2
-		}
-		pleToks = make([]int32, plePrefixLen+len(tokens))
-		if plePrefixLen > 0 {
-			copy(pleToks[:plePrefixLen], st.Tokens[len(st.Tokens)-plePrefixLen:])
-		}
-		copy(pleToks[plePrefixLen:], tokens)
-		if len(predSpans) > 0 {
-			preChunk0Len = predSpans[0].End - predSpans[0].Start
-			preChunk0Ch = e.startPLECompactRead(pleToks, plePrefixLen, preChunk0Len)
-		}
+	if hasPLE && len(predSpans) > 0 {
+		preChunk0Len = predSpans[0].End - predSpans[0].Start
+		preChunk0Ch = e.startPLECompactRead(pleToks, plePrefixLen, preChunk0Len)
 	}
 	var curPLECh chan pleCompactRes
 	defer func() {
 		if preChunk0Ch != nil {
-			<-preChunk0Ch
+			r := <-preChunk0Ch
+			r.release()
 		}
 		if curPLECh != nil {
-			<-curPLECh
+			r := <-curPLECh
+			r.release()
 		}
 	}()
 
@@ -1553,7 +1598,8 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 			preChunk0Ch = nil
 		} else {
 			if preChunk0Ch != nil {
-				<-preChunk0Ch
+				r := <-preChunk0Ch
+				r.release()
 				preChunk0Ch = nil
 			}
 			curPLECh = e.startPLECompactRead(pleToks, plePrefixLen+spans[0].Start, ch0Len)
@@ -1588,6 +1634,11 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 		}
 		if isLast {
 			lastLogits = lg
+		}
+		// Proactively expand PLE hot cache slabs at large Prefill chunk boundaries when SysRAM has ample
+		// headroom and eviction pressure is observed (works across all PLE quant types without idle ticks).
+		if hasPLE && (len(spans) > 1 || sp.End-sp.Start >= 4096) {
+			e.maybeGrowPLECacheOnDemand()
 		}
 		// Auto-save off-heap 16K prefix checkpoint whenever st.Pos crosses a checkpointIntv boundary!
 		if e.checkpointIntv > 0 && !isLast {
@@ -1634,7 +1685,8 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		}
 		defer func() {
 			if pleCh != nil {
-				<-pleCh
+				r := <-pleCh
+				r.release()
 			}
 		}()
 	}
@@ -1968,18 +2020,21 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			res := <-pleCh
 			pleCh = nil
 			if res.err != nil {
+				res.release()
 				return nil, fmt.Errorf("PLE compact read: %w", res.err)
 			}
-			// Trigger next chunk's PLE prefetch immediately while we stage & run Layers 1..47!
+			// Stage compact raw PLE sets (IQ4_NL / Q8_0 / BF16) + 8x-smaller [T*2] SetMap into ws.HostR
+			// using 8-worker parallel memcpy, then release the off-heap staging slot immediately!
+			pleRawBytes = align64(uint64(len(res.staged.UniqRaw)))
+			parallelCopyBytes(ws.HHostRBytes[:len(res.staged.UniqRaw)], res.staged.UniqRaw)
+			mapDst := unsafe.Slice((*uint32)(unsafe.Pointer(&ws.HHostRBytes[pleRawBytes])), len(res.staged.SetMap))
+			copy(mapDst, res.staged.SetMap)
+			res.release()
+			// Trigger next chunk's PLE prefetch immediately after releasing this chunk's staging slot!
 			if onPLEConsumed != nil {
 				onPLEConsumed()
 				onPLEConsumed = nil
 			}
-			// Stage compact raw PLE rows (IQ4_NL / Q8_0 / BF16) + mapIdx into ws.HostR (40 KB/tok >> max 5.2 KB/tok BF16 -> 0 extra VRAM!)
-			pleRawBytes = align64(uint64(len(res.uniqRaw)))
-			copy(ws.HHostRBytes[:len(res.uniqRaw)], res.uniqRaw)
-			mapDst := unsafe.Slice((*uint32)(unsafe.Pointer(&ws.HHostRBytes[pleRawBytes])), len(res.mapIdx))
-			copy(mapDst, res.mapIdx)
 			if e.GPUProf != nil || prof != nil {
 				dtUS := float64(time.Since(tPLECPU).Microseconds())
 				if e.GPUProf != nil {
@@ -1997,13 +2052,14 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				T: uint32(T), Flags: 1, // HasPrev=1, DoNorm=0, F32
 			}
 			e.vkCtx.CmdBindDispatch(cb, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFlush), uint32(unsafe.Sizeof(pcFlush)), uint32(T), 1, 1)
-			// Decode compact PLE rows (IQ4_NL / Q8_0 / BF16) -> ws.X [T, 2560] directly on GPU!
+			// Decode compact PLE sets (IQ4_NL / Q8_0 / BF16) via Flags=1 [T*2] SetMap -> ws.X [T, 2560] directly on GPU!
 			pcDec := spirv.PLEDecodePushConst{
 				UniqRawAddr: ws.HostR.BDA,
 				MapIdxAddr:  ws.HostR.BDA + pleRawBytes,
 				LutAddr:     e.lutIQ4BDA,
 				OutAddr:     ws.X.BDA,
 				T:           uint32(T),
+				Flags:       1,
 			}
 			var plePipe *vk.ComputePipeline
 			switch e.pleType {

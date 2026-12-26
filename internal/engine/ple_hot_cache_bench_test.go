@@ -584,3 +584,230 @@ func TestPLEHotCache1MContextPressureEviction(t *testing.T) {
 		})
 	}
 }
+
+// TestPLEHotCacheAdaptiveHeadStartAndDemandGrow verifies on real R9700 hardware:
+//  1. Adaptive allowHeadStart bypass on BF16 32K Prefill:
+//     Cold 32K uses head-start (3 chunks: 8K+12K+12K), while Warm 32K (>=70% sampled hit rate)
+//     bypasses head-start even though ws.MaxTokens() < 32K, executing in 2 balanced chunks (16K+16K)!
+//  2. Demand-driven proactive slab expansion at Prefill chunk boundaries WITHOUT -ple-cache-file
+//     and WITHOUT idle ticks — verified across BOTH BF16 and IQ4_NL!
+//  3. 3-gram Bloom Doorkeeper filters one-off 3-grams once full (DoorkeeperFiltered > 0).
+func TestPLEHotCacheAdaptiveHeadStartAndDemandGrow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 adaptive head-start & demand-grow test in -short")
+	}
+	if _, err := os.Stat(testShard1); err != nil {
+		t.Skipf("local model not present: %v", err)
+	}
+
+	// Collect a rich, diverse Go codebase corpus (~80K+ tokens when encoded) for realistic n-gram distribution.
+	var sb strings.Builder
+	if entries, err := os.ReadDir("."); err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".go") {
+				if b, rErr := os.ReadFile(ent.Name()); rErr == nil {
+					sb.WriteString("// File: " + ent.Name() + "\n")
+					sb.Write(b)
+					sb.WriteByte('\n')
+					if sb.Len() > 1536*1024 {
+						break
+					}
+				}
+			}
+		}
+	}
+	corpusText := sb.String()
+
+	// Part A: BF16 adaptive allowHeadStart bypass (32K: Cold 3ch -> Warm 2ch!) + BF16 Prefill demand-grow & Doorkeeper
+	if bf16Path := testutil.PLEForQuant("BF16"); func() bool { _, err := os.Stat(bf16Path); return err == nil }() {
+		t.Run("BF16_AdaptiveHeadStart_And_DemandGrow", func(t *testing.T) {
+			eng, err := Load(Options{
+				Shard1Path:           testShard1,
+				Shard2Path:           testShard2,
+				PLEPath:              bf16Path,
+				ProfilePath:          testProfile,
+				KeepVRAMMiB:          1280,
+				ElasticSysRAMKeepMiB: 4096,
+				CopyRAMExperts:       true,
+				KVResidentCells:      36864,
+				MaxContextLength:     262144,
+				KVQuant:              "sealkv42",
+				DisableSpeculative:   true,
+			})
+			if err != nil {
+				t.Fatalf("Load BF16: %v", err)
+			}
+			defer eng.Close()
+			eng.WaitPhase2RAM()
+
+			st := eng.activeSession
+			allToks := eng.Tokenizer.Encode(corpusText, true)
+			makeSlice := func(offset, n int) []int32 {
+				out := make([]int32, 0, n)
+				pos := offset % len(allToks)
+				for len(out) < n {
+					rem := n - len(out)
+					avail := len(allToks) - pos
+					if avail > rem {
+						avail = rem
+					}
+					out = append(out, allToks[pos:pos+avail]...)
+					pos = (pos + avail) % len(allToks)
+				}
+				return out
+			}
+
+			toks32K := makeSlice(0, 32768)
+
+			// 1. Cold 32K (empty PLE cache -> EstimateHitRate=0 -> allowHeadStart=true -> 3 chunks: 8K+12K+12K)
+			eng.ResetSession(st, false)
+			profCold := &PrefillProfile{}
+			eng.ProfilePrefill = profCold
+			t0 := time.Now()
+			if _, err := eng.PrefillChunk(st, toks32K, true, false); err != nil {
+				t.Fatalf("Cold 32K Prefill: %v", err)
+			}
+			coldMS := float64(time.Since(t0).Microseconds()) / 1000.0
+			eng.ProfilePrefill = nil
+			wsMaxT := 0
+			if eng.pf != nil && eng.pf.ws != nil {
+				wsMaxT = eng.pf.ws.MaxTokens()
+			}
+			eng.reclaimAutoSpilledPrefillVRAM(st.Pos)
+			if sc := eng.pleReader.SlabCache(); sc != nil {
+				sc.WaitPendingInserts()
+			}
+			t.Logf("[BF16 32K Cold] chunks=%d total=%.1fms (%.1f tok/s) PLE=%.1fms MoE=%.1fms | wsMaxT=%d",
+				profCold.Chunks, coldMS, 32768.0/(coldMS/1000.0), profCold.PLEMS, profCold.MoEMS, wsMaxT)
+			if profCold.Chunks != 3 {
+				t.Fatalf("Cold 32K expected 3 chunks (head-start), got %d", profCold.Chunks)
+			}
+
+			// 2. Warm 32K (ws.MaxTokens() is still 18432 < 32768, yet cache hit rate >= 70% -> allowHeadStart=false -> 2 chunks!)
+			eng.ResetSession(st, false)
+			profWarm := &PrefillProfile{}
+			eng.ProfilePrefill = profWarm
+			t1 := time.Now()
+			if _, err := eng.PrefillChunk(st, toks32K, true, false); err != nil {
+				t.Fatalf("Warm 32K Prefill: %v", err)
+			}
+			warmMS := float64(time.Since(t1).Microseconds()) / 1000.0
+			eng.ProfilePrefill = nil
+			eng.reclaimAutoSpilledPrefillVRAM(st.Pos)
+			stAfterWarm := eng.PLECacheStats()
+			t.Logf("[BF16 32K Warm] chunks=%d total=%.1fms (%.1f tok/s, speedup=+%.1f%%) PLE=%.1fms MoE=%.1fms | hit=%.2f%% slabs=%d/%d limit=%d",
+				profWarm.Chunks, warmMS, 32768.0/(warmMS/1000.0), (coldMS/warmMS-1)*100, profWarm.PLEMS, profWarm.MoEMS,
+				stAfterWarm.HitRate*100, stAfterWarm.Slabs, stAfterWarm.MaxSlabs, stAfterWarm.LimitSlabs)
+			if profWarm.Chunks != 2 {
+				t.Fatalf("Warm 32K expected adaptive head-start bypass to 2 chunks, got %d", profWarm.Chunks)
+			}
+
+			// 3. Proactive demand-grow WITHOUT -ple-cache-file and WITHOUT idle ticks, plus Doorkeeper scan resistance:
+			//    Stream 96K of fresh tokens (mixed repeated code + unique tail) so 1 BF16 slab (52K sets) fills & evicts.
+			eng.ResetSession(st, false)
+			toks96K := make([]int32, 98304)
+			copy(toks96K[:65536], makeSlice(32768, 65536))
+			// Add 32K high-entropy unique tail to verify Doorkeeper filters one-off 3-grams once full!
+			rng := uint64(0x517cc1b727220a95)
+			for i := 65536; i < 98304; i++ {
+				rng ^= rng << 13
+				rng ^= rng >> 7
+				rng ^= rng << 17
+				toks96K[i] = int32(2000 + rng%110000)
+			}
+			if _, err := eng.PrefillChunk(st, toks96K, true, false); err != nil {
+				t.Fatalf("96K Prefill demand-grow: %v", err)
+			}
+			if sc := eng.pleReader.SlabCache(); sc != nil {
+				sc.WaitPendingInserts()
+			}
+			// Run one more 4K chunk to trigger demand-grow check after final chunk's async inserts settle
+			eng.ResetSession(st, false)
+			if _, err := eng.PrefillChunk(st, makeSlice(0, 4096), true, false); err != nil {
+				t.Fatalf("4K post-demand Prefill: %v", err)
+			}
+			stGrown := eng.PLECacheStats()
+			t.Logf("[BF16 DemandGrow] limitSlabs=%d (init=2) slabs=%d (2g=%d 3g=%d) evictions=%d dkFiltered=%d hit=%.2f%%",
+				stGrown.LimitSlabs, stGrown.Slabs, stGrown.Slabs2g, stGrown.Slabs3g, stGrown.Evictions, stGrown.DoorkeeperFiltered, stGrown.HitRate*100)
+			if stGrown.LimitSlabs <= 2 {
+				t.Fatalf("expected proactive Prefill demand-grow to raise LimitSlabs > 2 without idle ticks, got %+v", stGrown)
+			}
+			if stGrown.DoorkeeperFiltered == 0 {
+				t.Fatalf("expected 3-gram Doorkeeper to filter one-off 3-grams after slab full, got %+v", stGrown)
+			}
+		})
+	}
+
+	// Part B: Verify demand-grow works identically on non-BF16 (IQ4_NL) without -ple-cache-file!
+	if iq4Path := testutil.PLEForQuant("IQ4_NL"); func() bool { _, err := os.Stat(iq4Path); return err == nil }() {
+		t.Run("IQ4_NL_PrefillDemandGrow", func(t *testing.T) {
+			eng, err := Load(Options{
+				Shard1Path:           testShard1,
+				Shard2Path:           testShard2,
+				PLEPath:              iq4Path,
+				ProfilePath:          testProfile,
+				KeepVRAMMiB:          1280,
+				ElasticSysRAMKeepMiB: 4096,
+				CopyRAMExperts:       true,
+				KVResidentCells:      32768,
+				MaxContextLength:     262144,
+				KVQuant:              "int8",
+				DisableSpeculative:   true,
+			})
+			if err != nil {
+				t.Fatalf("Load IQ4_NL: %v", err)
+			}
+			defer eng.Close()
+			eng.WaitPhase2RAM()
+
+			// Populate >1 IQ4_NL slab (186,413 slots/slab) of unique 2-grams via ReadSetsCompactStaged to create
+			// real eviction pressure in seconds, then run a 4K Prefill to verify maybeGrowPLECacheOnDemand expands!
+			sc := eng.pleReader.SlabCache()
+			rng := uint64(0x9e3779b97f4a7c15)
+			const batchT = 32768
+			k2 := make([]uint64, batchT)
+			k3 := make([]uint64, batchT)
+			for b := 0; b < 7; b++ {
+				for i := 0; i < batchT; i++ {
+					rng ^= rng << 13
+					rng ^= rng >> 7
+					rng ^= rng << 17
+					k2[i] = rng
+					rng ^= rng << 13
+					rng ^= rng >> 7
+					rng ^= rng << 17
+					k3[i] = rng
+				}
+				res, err := eng.pleReader.ReadSetsCompactStaged(k2, k3, eng.Cfg.PLEHeadSizes, eng.Cfg.PLEHeadOffsets)
+				if err != nil {
+					t.Fatalf("ReadSetsCompactStaged batch %d: %v", b, err)
+				}
+				res.Release()
+				sc.WaitPendingInserts()
+			}
+			stBefore := eng.PLECacheStats()
+			if !stBefore.CanGrow {
+				t.Fatalf("expected IQ4_NL CanGrow=true after filling >1 slab, got %+v", stBefore)
+			}
+			st := eng.activeSession
+			eng.ResetSession(st, false)
+			toks4K := make([]int32, 4096)
+			for i := range toks4K {
+				toks4K[i] = int32(1000 + (i*31)%30000)
+			}
+			if _, err := eng.PrefillChunk(st, toks4K, true, false); err != nil {
+				t.Fatalf("IQ4_NL 4K Prefill: %v", err)
+			}
+			stAfter := eng.PLECacheStats()
+			t.Logf("[IQ4_NL DemandGrow] limitSlabs=%d->%d slabs=%d/%d evictions=%d dkFiltered=%d",
+				stBefore.LimitSlabs, stAfter.LimitSlabs, stAfter.Slabs, stAfter.MaxSlabs, stAfter.Evictions, stAfter.DoorkeeperFiltered)
+			if stAfter.LimitSlabs <= stBefore.LimitSlabs {
+				t.Fatalf("expected IQ4_NL Prefill boundary to proactively grow LimitSlabs (%d -> %d)",
+					stBefore.LimitSlabs, stAfter.LimitSlabs)
+			}
+			if stAfter.DoorkeeperFiltered == 0 {
+				t.Fatalf("expected IQ4_NL 3-gram Doorkeeper to filter one-off 3-grams once full, got %+v", stAfter)
+			}
+		})
+	}
+}

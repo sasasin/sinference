@@ -288,6 +288,11 @@ type PLEReader struct {
 
 	// 128 MiB independent slab + 64-byte 4-way set-associative PLE hot cache (ReadSets / ReadSetsCompact).
 	slabCache *PLESlabCache
+
+	// 2-slot reusable off-heap anonymous mmap staging buffers for Prefill ReadSetsCompactStaged
+	// (eliminates 50-94 MiB/chunk Go heap allocations & bounds async insert memory).
+	compactStages [2]pleCompactStage
+	nextStage     int
 }
 
 // SetSlabCache attaches (or detaches) a dynamic 128 MiB slab PLE hot cache.
@@ -367,6 +372,9 @@ func (p *PLEReader) Close() {
 	if p.slabCache != nil {
 		p.slabCache.Close()
 		p.slabCache = nil
+	}
+	for i := range p.compactStages {
+		p.compactStages[i].free()
 	}
 	p.compactMu.Unlock()
 	if p.bounce != nil {

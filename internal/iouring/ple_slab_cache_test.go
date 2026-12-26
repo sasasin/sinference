@@ -350,9 +350,185 @@ func TestPLEReaderReadSetsAndReadSetsCompactBitExact(t *testing.T) {
 			if sc.Stats().Hits == 0 {
 				t.Fatalf("expected cache hits, got %+v", sc.Stats())
 			}
+
+			// 4. ReadSetsCompactStaged (off-heap 2-slot staging + compact [T*2] SetMap) matches ref bit-for-bit!
+			staged, err := pr.ReadSetsCompactStaged(keys2, keys3, headSizes, headOffsets)
+			if err != nil {
+				t.Fatalf("ReadSetsCompactStaged: %v", err)
+			}
+			if len(staged.SetMap) != T*2 {
+				staged.Release()
+				t.Fatalf("SetMap len=%d, want %d", len(staged.SetMap), T*2)
+			}
+			for tok := 0; tok < T; tok++ {
+				s2 := int(staged.SetMap[tok*2+0])
+				s3 := int(staged.SetMap[tok*2+1])
+				for h := 0; h < 8; h++ {
+					u := s2*8 + h
+					if !bytes.Equal(staged.UniqRaw[u*int(rb):(u+1)*int(rb)], ref[(tok*16+h)*int(rb):(tok*16+h+1)*int(rb)]) {
+						staged.Release()
+						t.Fatalf("ReadSetsCompactStaged tok=%d head=%d mismatch", tok, h)
+					}
+				}
+				for h := 8; h < 16; h++ {
+					u := s3*8 + (h - 8)
+					if !bytes.Equal(staged.UniqRaw[u*int(rb):(u+1)*int(rb)], ref[(tok*16+h)*int(rb):(tok*16+h+1)*int(rb)]) {
+						staged.Release()
+						t.Fatalf("ReadSetsCompactStaged tok=%d head=%d mismatch", tok, h)
+					}
+				}
+			}
+			staged.Release()
+
+			// 5. TryReadSetsDirect + ReadMissedSets (Decode fast path, T=16): both 100% hit and partial miss match ref!
+			const decT = 16
+			sb := int(rb) * 8
+			gotDirect := make([]byte, decT*2*sb)
+			scatterDirect := func(is3g bool, uniqIdx int, rawSet []byte, tokMap []int) error {
+				for tok, u := range tokMap {
+					if u != uniqIdx {
+						continue
+					}
+					off := tok * 2 * sb
+					if is3g {
+						off += sb
+					}
+					copy(gotDirect[off:off+sb], rawSet[:sb])
+				}
+				return nil
+			}
+			mHit, allHit, err := pr.TryReadSetsDirect(keys2[:decT], keys3[:decT], scatterDirect)
+			if err != nil || !allHit || mHit.NMiss2 != 0 || mHit.NMiss3 != 0 {
+				t.Fatalf("TryReadSetsDirect warm: allHit=%v m=%+v err=%v", allHit, mHit, err)
+			}
+			if !bytes.Equal(gotDirect, ref[:decT*2*sb]) {
+				t.Fatalf("TryReadSetsDirect warm mismatch")
+			}
+
+			// Partial miss: mix cached keys (even) and brand-new uncached keys (odd)
+			mixK2 := make([]uint64, decT)
+			mixK3 := make([]uint64, decT)
+			mixRows := make([]uint64, decT*16)
+			for i := 0; i < decT; i++ {
+				if i%2 == 0 {
+					mixK2[i] = keys2[i]
+					mixK3[i] = keys3[i]
+				} else {
+					mixK2[i] = uint64(0x123456789 + i*997)
+					mixK3[i] = uint64(0x987654321 + i*991)
+				}
+				for h := 0; h < 8; h++ {
+					mixRows[i*16+h] = headOffsets[h] + (mixK2[i] % headSizes[h])
+				}
+				for h := 8; h < 16; h++ {
+					mixRows[i*16+h] = headOffsets[h] + (mixK3[i] % headSizes[h])
+				}
+			}
+			mixRef := make([]byte, decT*2*sb)
+			if err := pr.ReadRows(mixRows, mixRef); err != nil {
+				t.Fatalf("mix ref ReadRows: %v", err)
+			}
+			clear(gotDirect)
+			mPart, allHitPart, err := pr.TryReadSetsDirect(mixK2, mixK3, scatterDirect)
+			if err != nil || allHitPart || mPart.NMiss2 == 0 || mPart.NMiss3 == 0 {
+				t.Fatalf("TryReadSetsDirect partial: allHit=%v nMiss=(%d,%d) err=%v", allHitPart, mPart.NMiss2, mPart.NMiss3, err)
+			}
+			missBuf := make([]byte, (mPart.NMiss2+mPart.NMiss3)*sb)
+			if err := pr.ReadMissedSets(&mPart, headSizes, headOffsets, missBuf); err != nil {
+				t.Fatalf("ReadMissedSets: %v", err)
+			}
+			off := 0
+			for i := 0; i < mPart.NMiss2; i++ {
+				_ = scatterDirect(false, mPart.Miss2[i], missBuf[off:off+sb], mPart.Map2[:mPart.T])
+				off += sb
+			}
+			for i := 0; i < mPart.NMiss3; i++ {
+				_ = scatterDirect(true, mPart.Miss3[i], missBuf[off:off+sb], mPart.Map3[:mPart.T])
+				off += sb
+			}
+			if !bytes.Equal(gotDirect, mixRef) {
+				t.Fatalf("TryReadSetsDirect+ReadMissedSets partial mismatch")
+			}
+
+			// Verify EstimateHitRate accurately detects warm vs cold sets
+			warmRate := sc.EstimateHitRate(keys2, keys3)
+			coldK2 := make([]uint64, 64)
+			coldK3 := make([]uint64, 64)
+			for i := range coldK2 {
+				coldK2[i] = uint64(0xfeedface0000 + i*19)
+				coldK3[i] = uint64(0xcafebabe0000 + i*23)
+			}
+			coldRate := sc.EstimateHitRate(coldK2, coldK3)
+			if warmRate < 0.95 || coldRate > 0.05 {
+				t.Fatalf("EstimateHitRate warm=%.2f cold=%.2f", warmRate, coldRate)
+			}
 		})
 	}
 	if tested == 0 {
 		t.Skip("no PLE files present")
+	}
+}
+
+func TestPLESlabCacheDoorkeeperAndGrowDemand(t *testing.T) {
+	sc, err := NewPLESlabCache(PLECacheConfig{
+		RowBytes: 320, // BF16 -> 52,428 slots/slab
+		MaxMiB:   768, // 6 slabs max (3x 2g, 3x 3g)
+	})
+	if err != nil {
+		t.Fatalf("NewPLESlabCache: %v", err)
+	}
+	defer sc.Close()
+
+	sb := 320 * 8
+	payload := make([]byte, sb)
+
+	// 1. Fill pool3 initial slab (52,428 entries) -> all admitted directly while slab has free space.
+	sc.mu.Lock()
+	for i := uint64(1); i <= 52428; i++ {
+		binary.LittleEndian.PutUint64(payload[0:8], i)
+		if !sc.admit3gLocked(i*37+1, 1) {
+			sc.mu.Unlock()
+			t.Fatalf("expected direct admission before initial slab full at i=%d", i)
+		}
+		sc.pool3.insertLocked(i*37+1, payload, 0)
+	}
+	// 2. One-off keys after slab is full MUST be filtered by Doorkeeper on 1st sighting and admitted on 2nd sighting!
+	oneOffKey := uint64(999999999)
+	if sc.admit3gLocked(oneOffKey, 1) {
+		sc.mu.Unlock()
+		t.Fatalf("expected 1st sighting of one-off 3-gram to be filtered by Doorkeeper once full")
+	}
+	if !sc.admit3gLocked(oneOffKey, 1) {
+		sc.mu.Unlock()
+		t.Fatalf("expected 2nd sighting of 3-gram to pass Doorkeeper")
+	}
+	// Batch-repeated key (batchFreq >= 2) MUST pass Doorkeeper immediately even on 1st sighting!
+	batchRepKey := uint64(888888888)
+	if !sc.admit3gLocked(batchRepKey, 2) {
+		sc.mu.Unlock()
+		t.Fatalf("expected batch-repeated (freq>=2) 3-gram to bypass Doorkeeper immediately")
+	}
+	// Trigger evictions in both pool2 and pool3 via repeated keys to verify GrowDemandSlabs expands both!
+	for i := uint64(1); i <= 65000; i++ {
+		sc.pool2.insertLocked(i*41+3, payload, 0)
+	}
+	for i := uint64(1); i <= 20000; i++ {
+		k := uint64(1000000) + i*53
+		if sc.admit3gLocked(k, 2) {
+			sc.pool3.insertLocked(k, payload, 0)
+		}
+	}
+	sc.mu.Unlock()
+
+	st := sc.Stats()
+	if st.DoorkeeperFiltered == 0 {
+		t.Fatalf("expected DoorkeeperFiltered > 0, got %+v", st)
+	}
+	if !sc.CanGrow() {
+		t.Fatalf("expected CanGrow=true after eviction pressure")
+	}
+	g2, g3 := sc.GrowDemandSlabs(2)
+	if g2 != 1 || g3 != 1 {
+		t.Fatalf("GrowDemandSlabs(2) = (%d, %d), want (1, 1)", g2, g3)
 	}
 }
