@@ -91,6 +91,9 @@ func GroupedFusedMoEGateUpS8V2M256Spec(gType gguf.TensorType, quantBlk int) rdna
 }
 
 func groupedFusedMoEGateUpS8V2Spec(gType gguf.TensorType, quantBlk int, mTile int) rdna4.KernelSpec {
+	if gType == gguf.TypeIQ2_S || gType == gguf.TypeIQ2_XXS {
+		return BuildGroupedFusedMoEGateUpRawSpec(gType, quantBlk, mTile)
+	}
 	isM256 := (mTile == 256)
 	localX := uint32(256)
 	if isM256 {
@@ -692,6 +695,9 @@ func groupedFusedMoEGateUpS8V2Spec(gType gguf.TensorType, quantBlk int, mTile in
 // GroupedFusedMoEDownS8V2Spec builds the M_tile=128 x N_tile=128 Grouped Fused MoE Down kernel.
 // Grid = (ceil(N/128) = 20, TotalMTiles, 1), localX = 256.
 func GroupedFusedMoEDownS8V2Spec(dType gguf.TensorType) rdna4.KernelSpec {
+	if dType == gguf.TypeIQ4_NL || dType == gguf.TypeQ2_0 {
+		return BuildGroupedFusedMoEDownRawSpec(dType, false)
+	}
 	const localX = 256
 	const mTile = 128
 	name := fmt.Sprintf("GroupedFusedMoEDownS8V2_%s", dType.String())
