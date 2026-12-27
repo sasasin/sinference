@@ -461,8 +461,8 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 	checkErr("MatVecQ6K_B4", runMV("MatVecQ6K_B4", rows/4, 128, pcMV), wantQ6T4, 2e-3)
 	pcCoop.WAddr = wQ6.Addr
 	pcCoop.Scale = 1.0
-	checkErr("MatVecQ6K_CoopV2_4W", runCoop("MatVecQ6K_CoopV2_4W", rows/64, 128, pcCoop), wantQ6T4, 0.15)
-	checkErr("MatVecQ6K_CoopV2_2W", runCoop("MatVecQ6K_CoopV2_2W", rows/32, 64, pcCoop), wantQ6T4, 0.15)
+	checkErr("MatVecQ6K_CoopV2_4W_16R", runCoop("MatVecQ6K_CoopV2_4W_16R", rows/64, 128, pcCoop), wantQ6T4, 0.15)
+	checkErr("MatVecQ6K_CoopV2_4W_2R", runCoop("MatVecQ6K_CoopV2_4W_2R", rows/8, 128, pcCoop), wantQ6T4, 0.15)
 
 	// 3. BF16: MatVec, Batch4, SmallRows
 	bfRaw := make([]uint16, rows*cols)

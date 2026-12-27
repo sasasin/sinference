@@ -133,12 +133,20 @@ type compiler struct {
 	lblSeq  int
 
 	// Deferred waitcnt tracking (FIFO hardware counters for loadcnt and dscnt).
-	loadSeq       uint64
-	loadWaitedSeq uint64
-	dsSeq         uint64
-	dsWaitedSeq   uint64
-	vgprLoadSeq   [256]uint64
-	vgprDSSeq     [256]uint64
+	loadSeq            uint64
+	loadWaitedSeq      uint64
+	dsSeq              uint64
+	dsWaitedSeq        uint64
+	pendingScopedStore bool
+	vgprLoadSeq        [256]uint64
+	vgprDSSeq          [256]uint64
+}
+
+func (c *compiler) flushScopedStore() {
+	if c.pendingScopedStore {
+		c.a.SWaitStoreCnt(0)
+		c.pendingScopedStore = false
+	}
 }
 
 func (c *compiler) markLoadDst(base, width uint32) {
@@ -1400,6 +1408,9 @@ func (c *compiler) emitInst(in *Inst) error {
 
 	// --- Global Memory (64-bit VGPR address = baseU64 + uint64(byteOffU32)) ---
 	case OpGlobalLoad:
+		if (in.Flags & (MemDeviceScope | MemSystemScope)) != 0 {
+			c.flushScopedStore()
+		}
 		d := c.vr(in.Dst)
 		offR := c.valV(in.Args[1], 2)
 		var vAddr, sBase uint32
@@ -1457,10 +1468,11 @@ func (c *compiler) emitInst(in *Inst) error {
 			a.GlobalStoreB128Ex(vAddr, valR, sBase, 0, th, scope)
 		}
 		if (in.Flags & (MemDeviceScope | MemSystemScope)) != 0 {
-			a.SWaitStoreCnt(0)
+			c.pendingScopedStore = true
 		}
 
 	case OpGlobalAtomic:
+		c.flushScopedStore()
 		baseR, offR, valR := c.valV(in.Args[0], 4), c.valV(in.Args[1], 6), c.valV(in.Args[2], 8)
 		vt0 := c.vt(0)
 		a.VAddCoU32(vt0, rdna4.RegVccLo, rdna4.VReg(baseR), rdna4.VReg(offR))
@@ -1560,13 +1572,14 @@ func (c *compiler) emitInst(in *Inst) error {
 		a.SWaitDSCnt(0)
 
 	case OpWorkgroupBarrier:
-		c.flushLoadWait()
+		c.flushScopedStore()
 		a.SWaitDSCnt(0)
 		c.dsWaitedSeq = c.dsSeq
 		a.SBarrier()
 
 	case OpMemoryBarrier:
 		a.SWaitStoreCnt(0)
+		c.pendingScopedStore = false
 		a.SWaitLoadCnt(0)
 		a.SWaitDSCnt(0)
 		c.loadWaitedSeq = c.loadSeq
@@ -1727,6 +1740,7 @@ func (c *compiler) emitInst(in *Inst) error {
 		c.popCFSGPR()
 
 	case OpLoop:
+		c.flushScopedStore()
 		sLoopSave := c.pushCFSGPR()
 		sBreak := c.pushCFSGPR()
 		sCont := c.pushCFSGPR()

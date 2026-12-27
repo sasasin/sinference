@@ -77,6 +77,12 @@ func BatchMultiExpertGateUpSwiGLUV2Spec(gateType gguf.TensorType) rdna4.KernelSp
 }
 
 func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) rdna4.KernelSpec {
+	if gateType == gguf.TypeIQ2_S {
+		return BuildMoEGateUpV2IQ2SRawSpec(uniqueMode)
+	}
+	if gateType == gguf.TypeIQ2_XXS {
+		return BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode)
+	}
 	const localX = 128
 	maxK := 1
 	modeName := "Multi"
@@ -637,6 +643,12 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) rdna4.KernelSp
 // BatchUniqueExpertDownV2Spec computes MoE Down projection for deduplicated VRAM-hit experts (up to 4 tokens/expert).
 // Supports IQ4_NL, Q2_0, Q5_0, Q8_0. Grid = (ceil(Rows/16), NumUnique or Indirect, 1), localX = 128.
 func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
+	if downType == gguf.TypeIQ4_NL {
+		return BuildMoEUniqDownV2IQ4NLRawSpec()
+	}
+	if downType == gguf.TypeQ2_0 {
+		return BuildMoEUniqDownV2Q20RawSpec()
+	}
 	const localX = 128
 	kb := NewKB(fmt.Sprintf("MoE_UniqDownV2_%d", downType), localX, moeV2ArgTypes, moeV2ArgOffs)
 
@@ -1106,6 +1118,12 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 // BatchMultiExpertDownAccumV2Spec computes weighted Down+Accum across per-hit (T=1 & MTP) MoE experts.
 // Supports Q2_0, IQ4_NL, Q5_0, Q8_0. Grid = (ceil(Rows/16), T, 1), localX = 128.
 func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
+	if downType == gguf.TypeQ2_0 {
+		return BuildMoEMultiDownV2Q20RawSpec()
+	}
+	if downType == gguf.TypeIQ4_NL {
+		return BuildMoEMultiDownV2IQ4NLRawSpec()
+	}
 	const localX = 128
 	kb := NewKB(fmt.Sprintf("MoE_MultiDownAccumV2_%d", downType), localX, moeV2ArgTypes, moeV2ArgOffs)
 
