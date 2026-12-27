@@ -15,11 +15,13 @@ func (b *Builder) Compile() (rdna4.KernelSpec, error) {
 		a:        rdna4.NewAsm(),
 		vReg:     make([]int, len(b.vals)),
 		sReg:     make([]int, len(b.vals)),
+		argSReg:  make([]int, len(b.vals)),
 		localReg: make([]int, len(b.locals)),
 	}
 	for i := range c.vReg {
 		c.vReg[i] = -1
 		c.sReg[i] = -1
+		c.argSReg[i] = -1
 	}
 	for i := range c.localReg {
 		c.localReg[i] = -1
@@ -81,11 +83,19 @@ type cfFrame struct {
 	loopStepLbl  string
 }
 
+type argLoadEntry struct {
+	off  uint32
+	is64 bool
+	sreg uint32
+}
+
 type compiler struct {
 	b        *Builder
 	a        *rdna4.Asm
 	vReg     []int // Val -> base VGPR (or -1)
 	sReg     []int // Val(TBool) -> SGPR (or -1)
+	argSReg  []int // Val(OpArgLoad) -> prologue SGPR (or -1)
+	argLoads []argLoadEntry
 	localReg []int // LocalID -> base VGPR (or SGPR if TBool)
 
 	vtBase  uint32 // start of compiler scratch VGPRs (12 regs: vt0..vt11)
@@ -210,7 +220,35 @@ func (c *compiler) allocateRegisters() error {
 	}
 	walk(c.b.root)
 
-	// Build VGPR and SGPR live intervals
+	// Assign persistent prologue SGPRs (starting at s6) for all unique OpArgLoad offsets
+	// so kernarg pointers & scalars consume ZERO VGPRs!
+	nextArgS := uint32(6)
+	argMap := make(map[uint64]uint32) // key = (off<<1) | is64
+	for v := 1; v < nVals; v++ {
+		if !c.b.vals[v].isArg || valStart[v] < 0 {
+			continue
+		}
+		is64 := c.b.vals[v].typ == TU64 || c.b.vals[v].typ == TF64
+		key := uint64(c.b.vals[v].argOff)<<1 | map[bool]uint64{false: 0, true: 1}[is64]
+		if sr, ok := argMap[key]; ok {
+			c.argSReg[v] = int(sr)
+			continue
+		}
+		width := uint32(1)
+		if is64 {
+			width = 2
+			nextArgS = (nextArgS + 1) &^ 1 // 2-aligned for s_load_b64 & VGLOBAL sbase!
+		}
+		if nextArgS+width <= 42 {
+			sr := nextArgS
+			nextArgS += width
+			argMap[key] = sr
+			c.argSReg[v] = int(sr)
+			c.argLoads = append(c.argLoads, argLoadEntry{off: c.b.vals[v].argOff, is64: is64, sreg: sr})
+		}
+	}
+
+	// Build VGPR and SGPR live intervals (skip rematerialized OpConst & SGPR-cached OpArgLoad!)
 	var vRanges, sRanges []liveRange
 	for v := 1; v < nVals; v++ {
 		if valStart[v] < 0 {
@@ -222,6 +260,8 @@ func (c *compiler) allocateRegisters() error {
 		}
 		if t == TBool {
 			sRanges = append(sRanges, liveRange{id: v, width: 1, isS: true, start: valStart[v], end: valEnd[v]})
+		} else if c.b.vals[v].isConst || c.argSReg[v] >= 0 {
+			continue // rematerialized on demand -> 0 persistent VGPRs!
 		} else {
 			vRanges = append(vRanges, liveRange{id: v, width: t.VGPRWidth(), start: valStart[v], end: valEnd[v]})
 		}
@@ -317,20 +357,24 @@ func (c *compiler) allocateRegisters() error {
 		return maxReg, nil
 	}
 
-	// Reserve v0 for workitem_id_x; leave 14 VGPRs above maxAllocV for scratch!
-	maxV, err := allocLinear(vRanges, 1, 240)
+	// Reserve v0 for workitem_id_x; leave 22 VGPRs above maxAllocV for scratch + const remat!
+	maxV, err := allocLinear(vRanges, 1, 232)
 	if err != nil {
 		return err
 	}
-	// Reserve s[0:1] kernarg, s2=wgIdX, s3=wgIdY, s4=wgIdZ
-	maxS, err := allocLinear(sRanges, 5, 72)
+	// Reserve s[0:1] kernarg, s2..s4 wgIdX/Y/Z, s6..nextArgS-1 cached kernargs
+	sStart := int(nextArgS)
+	if sStart < 6 {
+		sStart = 6
+	}
+	maxS, err := allocLinear(sRanges, sStart, 76)
 	if err != nil {
 		return err
 	}
 
 	// Scratch VGPRs placed cleanly right above live VGPRs (2-aligned for 64-bit pairs!)
 	c.vtBase = uint32((maxV + 2) &^ 1)
-	if c.vtBase+14 > 256 {
+	if c.vtBase+22 > 256 {
 		return fmt.Errorf("rdna4/ir(%s): VGPR scratch overflow (maxV=%d)", c.b.Name, maxV)
 	}
 	c.maxVGPR = maxV
@@ -362,6 +406,19 @@ func (c *compiler) emitKernel() error {
 			c.useS(3)
 		}
 	}
+	// Load all cached kernarg pointers & scalars once in prologue!
+	if len(c.argLoads) > 0 {
+		for _, al := range c.argLoads {
+			if al.is64 {
+				a.SLoadB64(al.sreg, 0, al.off)
+				c.useS(al.sreg + 1)
+			} else {
+				a.SLoadB32(al.sreg, 0, al.off)
+				c.useS(al.sreg)
+			}
+		}
+		a.SWaitKMCnt(0)
+	}
 
 	if err := c.emitBlock(c.b.root); err != nil {
 		return err
@@ -371,12 +428,39 @@ func (c *compiler) emitKernel() error {
 	return nil
 }
 
-func (c *compiler) vr(v Val) uint32 {
-	r := c.vReg[v]
-	if r < 0 {
-		panic(fmt.Sprintf("rdna4/ir: Val %d has no VGPR", v))
+// valV returns a VGPR holding v. If v is a rematerialized OpConst or SGPR-cached OpArgLoad,
+// it materializes v into scratch slot (14..21) on demand so constants/kernargs cost 0 persistent VGPRs!
+func (c *compiler) valV(v Val, scratchSlot uint32) uint32 {
+	if r := c.vReg[v]; r >= 0 {
+		return uint32(r)
 	}
-	return uint32(r)
+	if sr := c.argSReg[v]; sr >= 0 {
+		dst := c.vt(scratchSlot)
+		c.a.VMovB32(dst, uint32(sr))
+		if c.b.vals[v].typ.VGPRWidth() == 2 {
+			c.useV(dst + 1)
+			c.a.VMovB32(dst+1, uint32(sr+1))
+		}
+		return dst
+	}
+	if c.b.vals[v].isConst {
+		dst := c.vt(scratchSlot)
+		bits := c.b.vals[v].constBits
+		c.emitMovLitV(dst, uint32(bits))
+		if c.b.vals[v].typ.VGPRWidth() == 2 {
+			c.useV(dst + 1)
+			c.emitMovLitV(dst+1, uint32(bits>>32))
+		}
+		return dst
+	}
+	panic(fmt.Sprintf("rdna4/ir: Val %d has no VGPR/SGPR/Const", v))
+}
+
+func (c *compiler) vr(v Val) uint32 {
+	if r := c.vReg[v]; r >= 0 {
+		return uint32(r)
+	}
+	panic(fmt.Sprintf("rdna4/ir: dst Val %d has no VGPR", v))
 }
 
 func (c *compiler) sr(v Val) uint32 {
@@ -446,18 +530,13 @@ func (c *compiler) emitInst(in *Inst) error {
 			} else {
 				a.SMovB32(c.sr(in.Dst), rdna4.SImm(0))
 			}
-			return nil
-		}
-		d := c.vr(in.Dst)
-		if in.Type.VGPRWidth() == 2 {
-			c.emitMovLitV(d, uint32(in.ImmU64))
-			c.emitMovLitV(d+1, uint32(in.ImmU64>>32))
-		} else {
-			c.emitMovLitV(d, uint32(in.ImmU64))
 		}
 		return nil
 
 	case OpArgLoad:
+		if c.argSReg[in.Dst] >= 0 {
+			return nil
+		}
 		d := c.vr(in.Dst)
 		st0 := c.st(0)
 		if in.Type == TU64 || in.Type == TF64 {
@@ -516,63 +595,63 @@ func (c *compiler) emitInst(in *Inst) error {
 			a.SAndNot1B32(st1, lr, rdna4.RegExecLo)
 			a.SOrB32(lr, st0, st1)
 		} else {
-			c.emitCopyVal(lr, c.vr(in.Args[0]), t)
+			c.emitCopyVal(lr, c.valV(in.Args[0], 14), t)
 		}
 		return nil
 
 	// --- Integer 32-bit ---
 	case OpIAdd:
-		a.VAddNcU32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VAddNcU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpISub:
-		a.VSubNcU32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VSubNcU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpIMul:
-		a.VMulLoU32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VMulLoU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpUDiv:
-		c.emitUDivMod(c.vr(in.Dst), c.vt(8), c.vr(in.Args[0]), c.vr(in.Args[1]))
+		c.emitUDivMod(c.vr(in.Dst), c.vt(8), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16))
 	case OpUMod:
-		c.emitUDivMod(c.vt(8), c.vr(in.Dst), c.vr(in.Args[0]), c.vr(in.Args[1]))
+		c.emitUDivMod(c.vt(8), c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16))
 	case OpSDiv:
-		c.emitSDiv(c.vr(in.Dst), c.vr(in.Args[0]), c.vr(in.Args[1]))
+		c.emitSDiv(c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16))
 	case OpShl:
-		a.VLshlrevB32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[1])), c.vr(in.Args[0]))
+		a.VLshlrevB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[1], 16)), c.valV(in.Args[0], 14))
 	case OpShr:
-		a.VLshrrevB32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[1])), c.vr(in.Args[0]))
+		a.VLshrrevB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[1], 16)), c.valV(in.Args[0], 14))
 	case OpAShr:
-		a.VAshrrevI32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[1])), c.vr(in.Args[0]))
+		a.VAshrrevI32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[1], 16)), c.valV(in.Args[0], 14))
 	case OpBitAnd:
-		a.VAndB32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VAndB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpBitOr:
-		a.VOrB32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VOrB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpBitXor:
-		a.VXorB32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VXorB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpBitNot:
-		a.VNotB32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VNotB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpSNeg:
-		a.VSubNcU32(c.vr(in.Dst), rdna4.SImm(0), c.vr(in.Args[0]))
+		a.VSubNcU32(c.vr(in.Dst), rdna4.SImm(0), c.valV(in.Args[0], 14))
 	case OpUMin:
-		a.VMinU32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VMinU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpUMax:
-		a.VMaxU32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VMaxU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpSMin:
-		a.VMinI32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VMinI32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpSMax:
-		a.VMaxI32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VMaxI32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpBitFieldUExtract:
-		a.VBfeU32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])), rdna4.VReg(c.vr(in.Args[2])))
+		a.VBfeU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)), rdna4.VReg(c.valV(in.Args[2], 18)))
 	case OpBitFieldSExtract:
-		a.VBfeI32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])), rdna4.VReg(c.vr(in.Args[2])))
+		a.VBfeI32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)), rdna4.VReg(c.valV(in.Args[2], 18)))
 
 	// --- Integer 64-bit ---
 	case OpIAddU64:
-		d, x, y := c.vr(in.Dst), c.vr(in.Args[0]), c.vr(in.Args[1])
+		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
 		a.VAddCoU32(d, rdna4.RegVccLo, rdna4.VReg(x), rdna4.VReg(y))
 		a.VAddCoCiU32(d+1, rdna4.RegVccLo, rdna4.VReg(x+1), rdna4.VReg(y+1), rdna4.RegVccLo)
 	case OpISubU64:
-		d, x, y := c.vr(in.Dst), c.vr(in.Args[0]), c.vr(in.Args[1])
+		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
 		a.VSubCoU32(d, rdna4.RegVccLo, rdna4.VReg(x), rdna4.VReg(y))
 		a.VSubCoCiU32(d+1, rdna4.RegVccLo, rdna4.VReg(x+1), rdna4.VReg(y+1), rdna4.RegVccLo)
 	case OpIMulU64:
-		d, x, y := c.vr(in.Dst), c.vr(in.Args[0]), c.vr(in.Args[1])
+		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
 		vt0, vt1, vt2 := c.vt(0), c.vt(1), c.vt(2)
 		a.VMulLoU32(vt0, rdna4.VReg(x), rdna4.VReg(y))
 		a.VMulHiU32(vt1, rdna4.VReg(x), rdna4.VReg(y))
@@ -582,94 +661,94 @@ func (c *compiler) emitInst(in *Inst) error {
 		a.VAddNcU32(d+1, rdna4.VReg(vt1), vt2)
 		a.VMovB32(d, rdna4.VReg(vt0))
 	case OpShlU64:
-		d, x, s := c.vr(in.Dst), c.vr(in.Args[0]), c.vr(in.Args[1])
+		d, x, s := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
 		a.VLshlrevB64(d, rdna4.VReg(s), x)
 	case OpShrU64:
-		d, x, s := c.vr(in.Dst), c.vr(in.Args[0]), c.vr(in.Args[1])
+		d, x, s := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
 		a.VLshrrevB64(d, rdna4.VReg(s), rdna4.VReg(x))
 	case OpBitXorU64:
-		d, x, y := c.vr(in.Dst), c.vr(in.Args[0]), c.vr(in.Args[1])
+		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
 		a.VXorB32(d, rdna4.VReg(x), y)
 		a.VXorB32(d+1, rdna4.VReg(x+1), y+1)
 	case OpU32ToU64:
-		d, x := c.vr(in.Dst), c.vr(in.Args[0])
+		d, x := c.vr(in.Dst), c.valV(in.Args[0], 14)
 		a.VMovB32(d, rdna4.VReg(x))
 		a.VMovB32(d+1, rdna4.SImm(0))
 	case OpU64ToU32:
-		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 
 	// --- FP32 ---
 	case OpFAdd:
-		a.VAddF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VAddF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpFSub:
-		a.VSubF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VSubF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpFMul:
-		a.VMulF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VMulF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpFDiv:
-		c.emitFDiv32(c.vr(in.Dst), c.vr(in.Args[0]), c.vr(in.Args[1]))
+		c.emitFDiv32(c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16))
 	case OpFMA:
-		a.VFmaF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])), rdna4.VReg(c.vr(in.Args[2])))
+		a.VFmaF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)), rdna4.VReg(c.valV(in.Args[2], 18)))
 	case OpFNeg:
-		a.VAddF32Mod(c.vr(in.Dst), rdna4.SImm(0), rdna4.VReg(c.vr(in.Args[0])), rdna4.NegSrc1)
+		a.VAddF32Mod(c.vr(in.Dst), rdna4.SImm(0), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.NegSrc1)
 	case OpFAbs:
-		a.VAddF32Mod(c.vr(in.Dst), rdna4.SImm(0), rdna4.VReg(c.vr(in.Args[0])), rdna4.AbsSrc1)
+		a.VAddF32Mod(c.vr(in.Dst), rdna4.SImm(0), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.AbsSrc1)
 	case OpFMin:
-		a.VMinNumF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VMinNumF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpFMax:
-		a.VMaxNumF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VMaxNumF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpSqrt:
-		a.VSqrtF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VSqrtF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpRsq:
-		a.VRsqF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VRsqF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpRcp:
-		a.VRcpF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VRcpF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpExp:
 		// RDNA4 v_exp_f32 computes 2^x -> multiply by log2(e) = 1.4426950408889634 (0x3FB8AA3B)
 		vt0 := c.vt(0)
-		a.VMulF32Lit(vt0, math.Float32bits(float32(math.Log2E)), c.vr(in.Args[0]))
+		a.VMulF32Lit(vt0, math.Float32bits(float32(math.Log2E)), c.valV(in.Args[0], 14))
 		a.VExpF32(c.vr(in.Dst), rdna4.VReg(vt0))
 	case OpExp2:
-		a.VExpF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VExpF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpLog:
 		// RDNA4 v_log_f32 computes log2(x) -> multiply by ln(2) = 0.6931471805599453 (0x3F317218)
 		vt0 := c.vt(0)
-		a.VLogF32(vt0, rdna4.VReg(c.vr(in.Args[0])))
+		a.VLogF32(vt0, rdna4.VReg(c.valV(in.Args[0], 14)))
 		a.VMulF32Lit(c.vr(in.Dst), math.Float32bits(float32(math.Ln2)), vt0)
 	case OpSin:
 		// RDNA4 v_sin_f32 takes turns (x / 2pi)
 		vt0 := c.vt(0)
-		a.VMulF32Lit(vt0, math.Float32bits(float32(1.0/(2.0*math.Pi))), c.vr(in.Args[0]))
+		a.VMulF32Lit(vt0, math.Float32bits(float32(1.0/(2.0*math.Pi))), c.valV(in.Args[0], 14))
 		a.VSinF32(c.vr(in.Dst), rdna4.VReg(vt0))
 	case OpCos:
 		vt0 := c.vt(0)
-		a.VMulF32Lit(vt0, math.Float32bits(float32(1.0/(2.0*math.Pi))), c.vr(in.Args[0]))
+		a.VMulF32Lit(vt0, math.Float32bits(float32(1.0/(2.0*math.Pi))), c.valV(in.Args[0], 14))
 		a.VCosF32(c.vr(in.Dst), rdna4.VReg(vt0))
 	case OpFloor:
-		a.VFloorF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VFloorF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpTrunc:
-		a.VTruncF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VTruncF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpRndne:
-		a.VRndneF32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VRndneF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 
 	// --- FP64 ---
 	case OpFAdd64:
-		a.VAddF64(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VAddF64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpFSub64:
-		a.VAddF64Mod(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])), rdna4.NegSrc1)
+		a.VAddF64Mod(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)), rdna4.NegSrc1)
 	case OpFMul64:
-		a.VMulF64(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VMulF64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
 	case OpFDiv64:
-		c.emitFDiv64(c.vr(in.Dst), c.vr(in.Args[0]), c.vr(in.Args[1]))
+		c.emitFDiv64(c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16))
 	case OpF32ToF64:
-		a.VCvtF64F32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VCvtF64F32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpF64ToF32:
-		a.VCvtF32F64(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VCvtF32F64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpS32ToF64:
-		a.VCvtF64I32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VCvtF64I32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpU32ToF64:
-		a.VCvtF64U32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VCvtF64U32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpU64ToF64:
-		d, x := c.vr(in.Dst), c.vr(in.Args[0])
+		d, x := c.vr(in.Dst), c.valV(in.Args[0], 14)
 		vt0, vt2, vt4 := c.vt(0), c.vt(2), c.vt(4)
 		a.VCvtF64U32(vt0, rdna4.VReg(x+1))
 		// multiply hi by 2^32 (0x41F00000_00000000)
@@ -679,102 +758,102 @@ func (c *compiler) emitInst(in *Inst) error {
 		a.VCvtF64U32(vt2, rdna4.VReg(x))
 		a.VAddF64(d, rdna4.VReg(vt0), vt2)
 	case OpF64ToS32:
-		a.VCvtI32F64(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VCvtI32F64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpU64BitsToF64:
-		c.emitCopyVal(c.vr(in.Dst), c.vr(in.Args[0]), TF64)
+		c.emitCopyVal(c.vr(in.Dst), c.valV(in.Args[0], 14), TF64)
 
 	// --- Conversions & Packing ---
 	case OpS32ToF32:
-		a.VCvtF32I32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VCvtF32I32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpU32ToF32:
-		a.VCvtF32U32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VCvtF32U32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpF32ToS32:
-		a.VCvtI32F32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VCvtI32F32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpF32ToU32:
-		a.VCvtU32F32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VCvtU32F32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpBitcast:
-		c.emitCopyVal(c.vr(in.Dst), c.vr(in.Args[0]), in.Type)
+		c.emitCopyVal(c.vr(in.Dst), c.valV(in.Args[0], 14), in.Type)
 	case OpPackHalf2x16:
-		a.VCvtPkRtzF16F32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), c.vr(in.Args[1]))
+		a.VCvtPkRtzF16F32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+	case OpF32ToFP16Bits:
+		a.VCvtF16F32E64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpUnpackFP16Low:
-		a.VCvtF32F16(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])))
+		a.VCvtF32F16E64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), false)
 	case OpUnpackFP16High:
-		vt0 := c.vt(0)
-		a.VLshrrevB32(vt0, rdna4.SImm(16), c.vr(in.Args[0]))
-		a.VCvtF32F16(c.vr(in.Dst), rdna4.VReg(vt0))
+		a.VCvtF32F16E64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), true)
 	case OpUnpackBF16Low:
-		a.VLshlrevB32(c.vr(in.Dst), rdna4.SImm(16), c.vr(in.Args[0]))
+		a.VLshlrevB32(c.vr(in.Dst), rdna4.SImm(16), c.valV(in.Args[0], 14))
 	case OpUnpackBF16High:
-		a.VAndB32Lit(c.vr(in.Dst), 0xFFFF0000, c.vr(in.Args[0]))
+		a.VAndB32Lit(c.vr(in.Dst), 0xFFFF0000, c.valV(in.Args[0], 14))
 	case OpSDotPacked4x8:
-		a.VDot4I32I8(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])), rdna4.VReg(c.vr(in.Args[2])))
+		a.VDot4I32I8(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)), rdna4.VReg(c.valV(in.Args[2], 18)))
 
 	// --- Vectors ---
 	case OpVecConstruct:
 		d := c.vr(in.Dst)
 		for i, arg := range in.Args {
-			a.VMovB32(d+uint32(i), rdna4.VReg(c.vr(arg)))
+			a.VMovB32(d+uint32(i), rdna4.VReg(c.valV(arg, 14)))
 		}
 	case OpVecExtract:
-		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])+in.ImmU32))
+		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)+in.ImmU32))
 
 	// --- Comparisons (all write directly into SGPR sdst via VOPC_E64!) ---
 	case OpIEq:
-		a.VCmpE64(0x4A, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x4A, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpINe:
-		a.VCmpE64(0x4D, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x4D, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpULt:
-		a.VCmpE64(0x49, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x49, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpULe:
-		a.VCmpE64(0x4B, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x4B, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpUGt:
-		a.VCmpE64(0x4C, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x4C, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpUGe:
-		a.VCmpE64(0x4E, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x4E, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpSLt:
-		a.VCmpE64(0x41, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x41, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpSLe:
-		a.VCmpE64(0x43, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x43, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpSGt:
-		a.VCmpE64(0x44, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x44, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpSGe:
-		a.VCmpE64(0x46, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x46, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpIEqU64:
-		x, y := c.vr(in.Args[0]), c.vr(in.Args[1])
+		x, y := c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
 		st0, st1 := c.st(0), c.st(1)
 		a.VCmpE64(0x4A, st0, rdna4.VReg(x), rdna4.VReg(y))
 		a.VCmpE64(0x4A, st1, rdna4.VReg(x+1), rdna4.VReg(y+1))
 		a.SAndB32(c.sr(in.Dst), st0, st1)
 	case OpINeU64:
-		x, y := c.vr(in.Args[0]), c.vr(in.Args[1])
+		x, y := c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
 		st0, st1 := c.st(0), c.st(1)
 		a.VCmpE64(0x4D, st0, rdna4.VReg(x), rdna4.VReg(y))
 		a.VCmpE64(0x4D, st1, rdna4.VReg(x+1), rdna4.VReg(y+1))
 		a.SOrB32(c.sr(in.Dst), st0, st1)
 	case OpFEq:
-		a.VCmpE64(0x12, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x12, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpFNe:
-		a.VCmpE64(0x1D, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x1D, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpFLt:
-		a.VCmpE64(0x11, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x11, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpFLe:
-		a.VCmpE64(0x13, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x13, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpFGt:
-		a.VCmpE64(0x14, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x14, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpFGe:
-		a.VCmpE64(0x16, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x16, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpFEq64:
-		a.VCmpE64(0x22, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x22, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpFNe64:
-		a.VCmpE64(0x2D, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x2D, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpFLt64:
-		a.VCmpE64(0x21, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x21, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpFLe64:
-		a.VCmpE64(0x23, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x23, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpFGt64:
-		a.VCmpE64(0x24, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x24, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 	case OpFGe64:
-		a.VCmpE64(0x26, c.sr(in.Dst), rdna4.VReg(c.vr(in.Args[0])), rdna4.VReg(c.vr(in.Args[1])))
+		a.VCmpE64(0x26, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
 
 	// --- Boolean & Select ---
 	case OpLogAnd:
@@ -791,7 +870,7 @@ func (c *compiler) emitInst(in *Inst) error {
 			a.SAndNot1B32(st1, c.sr(in.Args[2]), condS)
 			a.SOrB32(c.sr(in.Dst), st0, st1)
 		} else {
-			d, tR, fR := c.vr(in.Dst), c.vr(in.Args[1]), c.vr(in.Args[2])
+			d, tR, fR := c.vr(in.Dst), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
 			w := in.Type.VGPRWidth()
 			for i := 0; i < w; i++ {
 				// v_cndmask_b32_e64 dst, src0(false), src1(true), ssrc2(cond)
@@ -802,53 +881,67 @@ func (c *compiler) emitInst(in *Inst) error {
 	// --- Global Memory (64-bit VGPR address = baseU64 + uint64(byteOffU32)) ---
 	case OpGlobalLoad:
 		d := c.vr(in.Dst)
-		baseR, offR := c.vr(in.Args[0]), c.vr(in.Args[1])
-		vt0 := c.vt(0)
-		a.VAddCoU32(vt0, rdna4.RegVccLo, rdna4.VReg(baseR), rdna4.VReg(offR))
-		a.VAddCoCiU32(vt0+1, rdna4.RegVccLo, rdna4.VReg(baseR+1), rdna4.SImm(0), rdna4.RegVccLo)
+		offR := c.valV(in.Args[1], 16)
+		var vAddr, sBase uint32
+		if sr := c.argSReg[in.Args[0]]; sr >= 0 {
+			vAddr, sBase = offR, uint32(sr)
+		} else {
+			baseR := c.valV(in.Args[0], 14)
+			vt0 := c.vt(0)
+			a.VAddCoU32(vt0, rdna4.RegVccLo, rdna4.VReg(baseR), rdna4.VReg(offR))
+			a.VAddCoCiU32(vt0+1, rdna4.RegVccLo, rdna4.VReg(baseR+1), rdna4.SImm(0), rdna4.RegVccLo)
+			vAddr, sBase = vt0, rdna4.VGlobalSAddrOff
+		}
 		th, scope := memFlagsToTHScope(in.Flags, false)
 		switch in.ImmU32 {
 		case MemU8:
-			a.GlobalLoadU8(d, vt0, rdna4.VGlobalSAddrOff, 0)
+			a.GlobalLoadU8(d, vAddr, sBase, 0)
 		case MemS8:
-			a.GlobalLoadI8(d, vt0, rdna4.VGlobalSAddrOff, 0)
+			a.GlobalLoadI8(d, vAddr, sBase, 0)
 		case MemU16:
-			a.GlobalLoadU16(d, vt0, rdna4.VGlobalSAddrOff, 0)
+			a.GlobalLoadU16(d, vAddr, sBase, 0)
 		case MemS16:
-			a.GlobalLoadI16(d, vt0, rdna4.VGlobalSAddrOff, 0)
+			a.GlobalLoadI16(d, vAddr, sBase, 0)
 		case MemB32:
-			a.GlobalLoadB32Ex(d, vt0, rdna4.VGlobalSAddrOff, 0, th, scope)
+			a.GlobalLoadB32Ex(d, vAddr, sBase, 0, th, scope)
 		case MemB64:
-			a.GlobalLoadB64(d, vt0, rdna4.VGlobalSAddrOff, 0)
+			a.GlobalLoadB64(d, vAddr, sBase, 0)
 		case MemB128:
-			a.GlobalLoadB128Ex(d, vt0, rdna4.VGlobalSAddrOff, 0, th, scope)
+			a.GlobalLoadB128Ex(d, vAddr, sBase, 0, th, scope)
 		}
 		a.SWaitLoadCnt(0)
 
 	case OpGlobalStore:
-		baseR, offR, valR := c.vr(in.Args[0]), c.vr(in.Args[1]), c.vr(in.Args[2])
-		vt0 := c.vt(0)
-		a.VAddCoU32(vt0, rdna4.RegVccLo, rdna4.VReg(baseR), rdna4.VReg(offR))
-		a.VAddCoCiU32(vt0+1, rdna4.RegVccLo, rdna4.VReg(baseR+1), rdna4.SImm(0), rdna4.RegVccLo)
+		offR, valR := c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
+		var vAddr, sBase uint32
+		if sr := c.argSReg[in.Args[0]]; sr >= 0 {
+			vAddr, sBase = offR, uint32(sr)
+		} else {
+			baseR := c.valV(in.Args[0], 14)
+			vt0 := c.vt(0)
+			a.VAddCoU32(vt0, rdna4.RegVccLo, rdna4.VReg(baseR), rdna4.VReg(offR))
+			a.VAddCoCiU32(vt0+1, rdna4.RegVccLo, rdna4.VReg(baseR+1), rdna4.SImm(0), rdna4.RegVccLo)
+			vAddr, sBase = vt0, rdna4.VGlobalSAddrOff
+		}
 		th, scope := memFlagsToTHScope(in.Flags, true)
 		switch in.ImmU32 {
 		case MemU8, MemS8:
-			a.GlobalStoreB8(vt0, valR, rdna4.VGlobalSAddrOff, 0)
+			a.GlobalStoreB8(vAddr, valR, sBase, 0)
 		case MemU16, MemS16:
-			a.GlobalStoreB16(vt0, valR, rdna4.VGlobalSAddrOff, 0)
+			a.GlobalStoreB16(vAddr, valR, sBase, 0)
 		case MemB32:
-			a.GlobalStoreB32Ex(vt0, valR, rdna4.VGlobalSAddrOff, 0, th, scope)
+			a.GlobalStoreB32Ex(vAddr, valR, sBase, 0, th, scope)
 		case MemB64:
-			a.GlobalStoreB64(vt0, valR, rdna4.VGlobalSAddrOff, 0)
+			a.GlobalStoreB64(vAddr, valR, sBase, 0)
 		case MemB128:
-			a.GlobalStoreB128Ex(vt0, valR, rdna4.VGlobalSAddrOff, 0, th, scope)
+			a.GlobalStoreB128Ex(vAddr, valR, sBase, 0, th, scope)
 		}
 		if (in.Flags & (MemDeviceScope | MemSystemScope)) != 0 {
 			a.SWaitStoreCnt(0)
 		}
 
 	case OpGlobalAtomic:
-		baseR, offR, valR := c.vr(in.Args[0]), c.vr(in.Args[1]), c.vr(in.Args[2])
+		baseR, offR, valR := c.valV(in.Args[0], 14), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
 		vt0 := c.vt(0)
 		a.VAddCoU32(vt0, rdna4.RegVccLo, rdna4.VReg(baseR), rdna4.VReg(offR))
 		a.VAddCoCiU32(vt0+1, rdna4.RegVccLo, rdna4.VReg(baseR+1), rdna4.SImm(0), rdna4.RegVccLo)
@@ -876,7 +969,7 @@ func (c *compiler) emitInst(in *Inst) error {
 			// RDNA4 global_atomic_cmpswap_b32 takes vdata[0]=swap, vdata[1]=cmp
 			vt2 := c.vt(2)
 			a.VMovB32(vt2, rdna4.VReg(valR))
-			a.VMovB32(vt2+1, rdna4.VReg(c.vr(in.Args[3])))
+			a.VMovB32(vt2+1, rdna4.VReg(c.valV(in.Args[3], 20)))
 			a.GlobalAtomicCmpSwapB32(c.vr(in.Dst), vt0, vt2, rdna4.VGlobalSAddrOff, 0, true, scope)
 			a.SWaitLoadCnt(0)
 		}
@@ -884,7 +977,7 @@ func (c *compiler) emitInst(in *Inst) error {
 	// --- Shared (LDS) ---
 	case OpSharedLoad:
 		d := c.vr(in.Dst)
-		offR := c.vr(in.Args[0])
+		offR := c.valV(in.Args[0], 14)
 		baseOff := in.ImmU32
 		if baseOff > 0xFFFF {
 			vt0 := c.vt(0)
@@ -892,20 +985,24 @@ func (c *compiler) emitInst(in *Inst) error {
 			offR = vt0
 			baseOff = 0
 		}
-		switch in.Type.VGPRWidth() {
-		case 1:
-			a.DSLoadB32(d, offR, uint16(baseOff))
-		case 2:
-			a.DSLoadB64(d, offR, uint16(baseOff))
-		case 4:
-			a.DSLoadB128(d, offR, uint16(baseOff))
-		default:
-			return fmt.Errorf("unsupported OpSharedLoad width %d", in.Type.VGPRWidth())
+		if in.Type == TU16 {
+			a.DSLoadU16(d, offR, uint16(baseOff))
+		} else {
+			switch in.Type.VGPRWidth() {
+			case 1:
+				a.DSLoadB32(d, offR, uint16(baseOff))
+			case 2:
+				a.DSLoadB64(d, offR, uint16(baseOff))
+			case 4:
+				a.DSLoadB128(d, offR, uint16(baseOff))
+			default:
+				return fmt.Errorf("unsupported OpSharedLoad width %d", in.Type.VGPRWidth())
+			}
 		}
 		a.SWaitDSCnt(0)
 
 	case OpSharedStore:
-		offR, valR := c.vr(in.Args[0]), c.vr(in.Args[1])
+		offR, valR := c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
 		baseOff := in.ImmU32
 		if baseOff > 0xFFFF {
 			vt0 := c.vt(0)
@@ -913,20 +1010,24 @@ func (c *compiler) emitInst(in *Inst) error {
 			offR = vt0
 			baseOff = 0
 		}
-		switch c.b.TypeOf(in.Args[1]).VGPRWidth() {
-		case 1:
-			a.DSStoreB32(offR, valR, uint16(baseOff))
-		case 2:
-			a.DSStoreB64(offR, valR, uint16(baseOff))
-		case 4:
-			a.DSStoreB128(offR, valR, uint16(baseOff))
-		default:
-			return fmt.Errorf("unsupported OpSharedStore width")
+		if c.b.TypeOf(in.Args[1]) == TU16 {
+			a.DSStoreB16(offR, valR, uint16(baseOff))
+		} else {
+			switch c.b.TypeOf(in.Args[1]).VGPRWidth() {
+			case 1:
+				a.DSStoreB32(offR, valR, uint16(baseOff))
+			case 2:
+				a.DSStoreB64(offR, valR, uint16(baseOff))
+			case 4:
+				a.DSStoreB128(offR, valR, uint16(baseOff))
+			default:
+				return fmt.Errorf("unsupported OpSharedStore width")
+			}
 		}
 
 	case OpSharedAtomic:
 		d := c.vr(in.Dst)
-		offR, valR := c.vr(in.Args[0]), c.vr(in.Args[1])
+		offR, valR := c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
 		baseOff := in.ImmU32
 		if baseOff > 0xFFFF {
 			vt0 := c.vt(0)
@@ -949,17 +1050,17 @@ func (c *compiler) emitInst(in *Inst) error {
 	// --- Wave32 Subgroup Ops ---
 	case OpSubgroupFAdd:
 		d := c.vr(in.Dst)
-		a.VMovB32(d, rdna4.VReg(c.vr(in.Args[0])))
+		a.VMovB32(d, rdna4.VReg(c.valV(in.Args[0], 14)))
 		rdna4.EmitWave32ReduceSumF32(a, d, c.vt(0))
 
 	case OpSubgroupFMax:
 		d := c.vr(in.Dst)
-		a.VMovB32(d, rdna4.VReg(c.vr(in.Args[0])))
+		a.VMovB32(d, rdna4.VReg(c.valV(in.Args[0], 14)))
 		rdna4.EmitWave32ReduceMaxF32(a, d, c.vt(0))
 
 	case OpSubgroupUAdd:
 		d, vt0 := c.vr(in.Dst), c.vt(0)
-		a.VMovB32(d, rdna4.VReg(c.vr(in.Args[0])))
+		a.VMovB32(d, rdna4.VReg(c.valV(in.Args[0], 14)))
 		a.VMovB32DPP(vt0, d, rdna4.DPPQuadPerm(1, 0, 3, 2))
 		a.VAddNcU32(d, rdna4.VReg(d), vt0)
 		a.VMovB32DPP(vt0, d, rdna4.DPPQuadPerm(2, 3, 0, 1))
@@ -975,7 +1076,7 @@ func (c *compiler) emitInst(in *Inst) error {
 
 	case OpSubgroupUMin:
 		d, vt0 := c.vr(in.Dst), c.vt(0)
-		a.VMovB32(d, rdna4.VReg(c.vr(in.Args[0])))
+		a.VMovB32(d, rdna4.VReg(c.valV(in.Args[0], 14)))
 		a.VMovB32DPP(vt0, d, rdna4.DPPQuadPerm(1, 0, 3, 2))
 		a.VMinU32(d, rdna4.VReg(d), vt0)
 		a.VMovB32DPP(vt0, d, rdna4.DPPQuadPerm(2, 3, 0, 1))
@@ -991,26 +1092,26 @@ func (c *compiler) emitInst(in *Inst) error {
 
 	case OpSubgroupShuffle:
 		d, vt0 := c.vr(in.Dst), c.vt(0)
-		a.VLshlrevB32(vt0, rdna4.SImm(2), c.vr(in.Args[1]))
-		a.DSBpermuteB32(d, vt0, c.vr(in.Args[0]))
+		a.VLshlrevB32(vt0, rdna4.SImm(2), c.valV(in.Args[1], 16))
+		a.DSBpermuteB32(d, vt0, c.valV(in.Args[0], 14))
 		a.SWaitDSCnt(0)
 
 	case OpSubgroupShuffleXor:
 		d, vt0 := c.vr(in.Dst), c.vt(0)
 		a.VAndB32(vt0, rdna4.SImm(31), 0)
-		a.VXorB32(vt0, rdna4.VReg(c.vr(in.Args[1])), vt0)
+		a.VXorB32(vt0, rdna4.VReg(c.valV(in.Args[1], 16)), vt0)
 		a.VLshlrevB32(vt0, rdna4.SImm(2), vt0)
-		a.DSBpermuteB32(d, vt0, c.vr(in.Args[0]))
+		a.DSBpermuteB32(d, vt0, c.valV(in.Args[0], 14))
 		a.SWaitDSCnt(0)
 
 	case OpSubgroupExclusiveAddU32:
-		c.emitWave32Scan(c.vr(in.Dst), c.vr(in.Args[0]), false, true)
+		c.emitWave32Scan(c.vr(in.Dst), c.valV(in.Args[0], 14), false, true)
 
 	case OpSubgroupInclusiveAddF32:
-		c.emitWave32Scan(c.vr(in.Dst), c.vr(in.Args[0]), true, false)
+		c.emitWave32Scan(c.vr(in.Dst), c.valV(in.Args[0], 14), true, false)
 
 	case OpSubgroupBarrier:
-		a.SNop(0)
+		a.SWaitDSCnt(0)
 
 	// --- RDNA4 16x16x16 WMMA ---
 	case OpWMMAZero:
@@ -1024,7 +1125,7 @@ func (c *compiler) emitInst(in *Inst) error {
 	case OpWMMALoadGlobal:
 		c.emitWMMALoad(in, false)
 	case OpWMMAMulAdd:
-		d, ma, mb, mc := c.vr(in.Dst), c.vr(in.Args[0]), c.vr(in.Args[1]), c.vr(in.Args[2])
+		d, ma, mb, mc := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
 		switch c.b.TypeOf(in.Args[0]) {
 		case TMatA_S8:
 			a.VWmmaS8(d, ma, mb, mc)
@@ -1048,11 +1149,11 @@ func (c *compiler) emitInst(in *Inst) error {
 	case OpWMMAStoreGlobal:
 		c.emitWMMAStore(in, false)
 	case OpWMMAExtract:
-		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.vr(in.Args[0])+in.ImmU32))
+		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)+in.ImmU32))
 	case OpWMMAInsert:
-		d, src := c.vr(in.Dst), c.vr(in.Args[0])
+		d, src := c.vr(in.Dst), c.valV(in.Args[0], 14)
 		c.emitCopyVal(d, src, in.Type)
-		a.VMovB32(d+in.ImmU32, rdna4.VReg(c.vr(in.Args[1])))
+		a.VMovB32(d+in.ImmU32, rdna4.VReg(c.valV(in.Args[1], 16)))
 
 	// --- Structured Control Flow ---
 	case OpIf:
@@ -1357,10 +1458,10 @@ func (c *compiler) emitWMMALoad(in *Inst, isShared bool) {
 	if isShared {
 		ldsBase = in.ImmU32 & 0xFFFFFF
 		layout = WMMALayout(in.ImmU32 >> 24)
-		elemOffR, strideR = c.vr(in.Args[0]), c.vr(in.Args[1])
+		elemOffR, strideR = c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
 	} else {
 		layout = WMMALayout(in.ImmU32)
-		baseU64R, elemOffR, strideR = c.vr(in.Args[0]), c.vr(in.Args[1]), c.vr(in.Args[2])
+		baseU64R, elemOffR, strideR = c.valV(in.Args[0], 14), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
 	}
 
 	// Determine element byte size and whether contiguous along k (8 elems/lane)
@@ -1492,11 +1593,11 @@ func (c *compiler) emitWMMAStore(in *Inst, isShared bool) {
 	if isShared {
 		ldsBase = in.ImmU32 & 0xFFFFFF
 		layout = WMMALayout(in.ImmU32 >> 24)
-		elemOffR, strideR, matR = c.vr(in.Args[0]), c.vr(in.Args[1]), c.vr(in.Args[2])
+		elemOffR, strideR, matR = c.valV(in.Args[0], 14), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
 		matT = c.b.TypeOf(in.Args[2])
 	} else {
 		layout = WMMALayout(in.ImmU32)
-		baseU64R, elemOffR, strideR, matR = c.vr(in.Args[0]), c.vr(in.Args[1]), c.vr(in.Args[2]), c.vr(in.Args[3])
+		baseU64R, elemOffR, strideR, matR = c.valV(in.Args[0], 14), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18), c.valV(in.Args[3], 20)
 		matT = c.b.TypeOf(in.Args[3])
 	}
 

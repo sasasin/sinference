@@ -126,21 +126,29 @@ func (b *Builder) ConstBool(v bool) Val {
 
 func (b *Builder) ArgU32(off uint32) Val {
 	dst := b.newVal(TU32)
+	b.vals[dst].isArg = true
+	b.vals[dst].argOff = off
 	return b.emit(Inst{Op: OpArgLoad, Dst: dst, Type: TU32, ImmU32: off})
 }
 
 func (b *Builder) ArgS32(off uint32) Val {
 	dst := b.newVal(TS32)
+	b.vals[dst].isArg = true
+	b.vals[dst].argOff = off
 	return b.emit(Inst{Op: OpArgLoad, Dst: dst, Type: TS32, ImmU32: off})
 }
 
 func (b *Builder) ArgF32(off uint32) Val {
 	dst := b.newVal(TF32)
+	b.vals[dst].isArg = true
+	b.vals[dst].argOff = off
 	return b.emit(Inst{Op: OpArgLoad, Dst: dst, Type: TF32, ImmU32: off})
 }
 
 func (b *Builder) ArgU64(off uint32) Val {
 	dst := b.newVal(TU64)
+	b.vals[dst].isArg = true
+	b.vals[dst].argOff = off
 	return b.emit(Inst{Op: OpArgLoad, Dst: dst, Type: TU64, ImmU32: off})
 }
 
@@ -290,6 +298,7 @@ func (b *Builder) F32ToU32Bits(x Val) Val        { return b.emitOp(OpBitcast, TU
 func (b *Builder) BitcastS32(x Val) Val          { return b.emitOp(OpBitcast, TS32, x) }
 func (b *Builder) BitcastU32(x Val) Val          { return b.emitOp(OpBitcast, TU32, x) }
 func (b *Builder) PackHalf2x16(lo, hi Val) Val   { return b.emitOp(OpPackHalf2x16, TU32, lo, hi) }
+func (b *Builder) F32ToFP16Bits(x Val) Val       { return b.emitOp(OpF32ToFP16Bits, TU32, x) }
 func (b *Builder) UnpackFP16Low(u Val) Val       { return b.emitOp(OpUnpackFP16Low, TF32, u) }
 func (b *Builder) UnpackFP16High(u Val) Val      { return b.emitOp(OpUnpackFP16High, TF32, u) }
 func (b *Builder) UnpackBF16Low(u Val) Val       { return b.emitOp(OpUnpackBF16Low, TF32, u) }
@@ -520,6 +529,8 @@ func (b *Builder) DeclareShared(elemType Type, length uint32) SharedArray {
 
 func (b *Builder) sharedByteOff(arr SharedArray, idx Val) Val {
 	switch arr.ElemBytes {
+	case 2:
+		return b.Shl(idx, b.ConstU32(1))
 	case 4:
 		return b.Shl(idx, b.ConstU32(2))
 	case 8:
