@@ -307,10 +307,10 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sChunkSHLo, sSHLo, sTmp1)
 	a.SAddCoCiU32(sChunkSHHi, sSHHi, sSaveExec)
 
-	// 1. Issue U_tilde (2x GlobalLoadB128) & G (waves 0..1) BEFORE staging vRegS -> smemS!
+	// 1. Issue U_tilde (2x GlobalLoadB128NT, unique per vBlk!) & G (waves 0..1) BEFORE staging vRegS -> smemS!
 	a.SClause(1)
-	a.GlobalLoadB128(vPref0, vUOff0, sChunkUAddrLo, 0)
-	a.GlobalLoadB128(vPref1, vUOff1, sChunkUAddrLo, 0)
+	a.GlobalLoadB128Ex(vPref0, vUOff0, sChunkUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPref1, vUOff1, sChunkUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 
 	a.SCmpLtU32(sSubID, rdna4.SImm(2))
 	a.SCBranchSCC0("skip_load_g")
@@ -322,7 +322,7 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	a.GlobalLoadB32(vT0+7, vT0+0, sGLo, 0)
 	a.Label("skip_load_g")
 
-	// Stage vRegS[0..31] -> smemS (overlaps with U_tilde + G global loads!)
+	// Stage vRegS[0..31] -> smemS with hoisted SAndSaveExecB32 + SClause(7) (4 toggles vs 32!)
 	for ks := uint32(0); ks < 4; ks++ {
 		for e := uint32(0); e < 8; e++ {
 			a.VMovB32(vT0+0, rdna4.VReg(vRegS+ks*8+e))
@@ -330,11 +330,14 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 			a.VMovB32DPP(vT0+1, vT0+0, rdna4.DPPQuadPerm(1, 0, 3, 2))
 			a.VCvtF16F32E64(vT0+2, rdna4.VReg(vT0+0))
 			a.VCvtF16F32E64(vT0+3, rdna4.VReg(vT0+1))
-			a.VPackB32F16(vT0+2, rdna4.VReg(vT0+2), rdna4.VReg(vT0+3))
-			a.SAndSaveExecB32(sSaveExec, sEvenMask)
-			a.DSStoreB32(vSmSWrBase, vT0+2, ldsS+uint16(ks*32+e)*strideB)
-			a.SMovB32(rdna4.RegExecLo, sSaveExec)
+			a.VPackB32F16(vWS0+e, rdna4.VReg(vT0+2), rdna4.VReg(vT0+3))
 		}
+		a.SAndSaveExecB32(sSaveExec, sEvenMask)
+		a.SClause(7)
+		for e := uint32(0); e < 8; e++ {
+			a.DSStoreB32(vSmSWrBase, vWS0+e, ldsS+uint16(ks*32+e)*strideB)
+		}
+		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
 
 	// Commit U_tilde & G to LDS
