@@ -6,10 +6,10 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/spirv"
-	"github.com/sasasin/sinference/internal/vk"
 )
 
 func f32ToF16Bits(f float32) uint16 {
@@ -392,10 +392,8 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 		t.Fatalf("GemmFP16_F16X_128x128 maxDiff=%f", maxDiffF16)
 	}
 
-	// B4: Vulkan A/B parity check on DequantQ6_KToInt8 (per256=true) — exact bit-for-bit vs Vulkan RADV!
-	vkCtx, err := vk.NewContext()
-	if err == nil {
-		defer vkCtx.Close()
+	// B4: Exact CPU reference check on DequantQ6_KToInt8 (per256=true) via quant.DequantizeRow
+	{
 		const dRows, dCols = uint32(4), uint32(512)
 		const q6RowBytes = (dCols / 256) * 210
 		rawQ6 := make([]byte, dRows*q6RowBytes)
@@ -412,7 +410,6 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 			}
 		}
 
-		// HSA run
 		hQ6, _ := ctx.AllocHostFine(uint64(len(rawQ6)))
 		hOutS8, _ := ctx.AllocHostFine(uint64(dRows * dCols))
 		hOutSc, _ := ctx.AllocHostFine(uint64(dRows * (dCols / 256) * 4))
@@ -425,54 +422,29 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 			t.Fatalf("DequantQ6S8256 HSA: %v", err)
 		}
 
-		// Vulkan run
-		memFlags := vk.MemPropHostVisible | vk.MemPropHostCoherent
-		usage := vk.BufUsageStorage | vk.BufUsageBDA
-		vQ6, _ := vkCtx.CreateBuffer(uint64(len(rawQ6)), usage, memFlags, 0)
-		vOutS8, _ := vkCtx.CreateBuffer(uint64(dRows*dCols), usage, memFlags, 0)
-		vOutSc, _ := vkCtx.CreateBuffer(uint64(dRows*(dCols/256)*4), usage, memFlags, 0)
-		defer func() { vkCtx.DestroyBuffer(vQ6); vkCtx.DestroyBuffer(vOutS8); vkCtx.DestroyBuffer(vOutSc) }()
-		pQ6, _ := vkCtx.MapBuffer(vQ6)
-		pS8, _ := vkCtx.MapBuffer(vOutS8)
-		pSc, _ := vkCtx.MapBuffer(vOutSc)
-		copy(unsafe.Slice((*byte)(pQ6), len(rawQ6)), rawQ6)
-
-		pipe, err := vkCtx.CreateComputePipeline(spirv.DequantQ6_KToInt8Shader(true), uint32(unsafe.Sizeof(spirv.QuantPushConst{})), 32)
-		if err != nil {
-			t.Fatalf("vk CreateComputePipeline: %v", err)
-		}
-		defer vkCtx.DestroyComputePipeline(pipe)
-		cp, _ := vkCtx.CreateCommandPool()
-		defer vkCtx.DestroyCommandPool(cp)
-		cb, _ := vkCtx.AllocCommandBuffer(cp)
-		vPC := spirv.QuantPushConst{SrcAddr: vQ6.BDA, DstAddr: vOutS8.BDA, ScaleAddr: vOutSc.BDA, Rows: dRows, Cols: dCols}
-		_ = vkCtx.BeginCmd(cb, vk.CmdUsageOneTime)
-		vkCtx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&vPC), uint32(unsafe.Sizeof(vPC)), dCols/256, dRows, 1)
-		_ = vkCtx.EndCmd(cb)
-		if err := vkCtx.SubmitAndWait(0, cb); err != nil {
-			t.Fatalf("vk SubmitAndWait: %v", err)
-		}
-
-		hBytes := hOutS8.Bytes()
-		vBytes := unsafe.Slice((*byte)(pS8), dRows*dCols)
-		mismatches := 0
-		for i := range hBytes {
-			if hBytes[i] != vBytes[i] {
-				mismatches++
-			}
-		}
+		hS8 := unsafe.Slice((*int8)(hOutS8.Ptr), dRows*dCols)
 		hScs := hOutSc.F32Slice()
-		vScs := unsafe.Slice((*float32)(pSc), dRows*(dCols/256))
-		var maxScDiff float64
-		for i := range hScs {
-			if d := math.Abs(float64(hScs[i] - vScs[i])); d > maxScDiff {
-				maxScDiff = d
+		deqRow := make([]float32, dCols)
+		var maxReconErr float64
+		for r := uint32(0); r < dRows; r++ {
+			if err := quant.DequantizeRow(gguf.TypeQ6_K, rawQ6[r*q6RowBytes:(r+1)*q6RowBytes], deqRow); err != nil {
+				t.Fatalf("DequantizeRow Q6_K row %d: %v", r, err)
+			}
+			for blk := uint32(0); blk < dCols/256; blk++ {
+				sc := hScs[r*(dCols/256)+blk]
+				for c := uint32(0); c < 256; c++ {
+					recon := float32(hS8[r*dCols+blk*256+c]) * sc
+					d := math.Abs(float64(recon - deqRow[blk*256+c]))
+					if d > maxReconErr {
+						maxReconErr = d
+					}
+					if d > float64(sc)*0.55+1e-4 {
+						t.Fatalf("DequantQ6S8256 r=%d blk=%d c=%d err=%f sc=%f", r, blk, c, d, sc)
+					}
+				}
 			}
 		}
-		t.Logf("Vulkan A/B DequantQ6_KToInt8(per256): byteMismatches=%d/%d maxScaleDiff=%.9f", mismatches, len(hBytes), maxScDiff)
-		if mismatches > 0 || maxScDiff > 1e-6 {
-			t.Fatalf("DequantQ6_KToInt8 Vulkan A/B mismatch: mismatches=%d maxScDiff=%e", mismatches, maxScDiff)
-		}
+		t.Logf("CPU-ref DequantQ6_KToInt8(per256): PASS (maxReconErr=%.6f)", maxReconErr)
 	}
 
 	t.Logf("ALL Phase-2 Prefill GEMM/Quant kernels PASSED (rawS8Diff=%.7f blk256Diff=%.7f f16Diff=%.7f)",

@@ -20,11 +20,11 @@ It incorporates lookup tables, codebooks, and format-compatible definitions deri
 - `internal/quant/tables_export.go`: FP16 GPU lookup-table packing helpers (`IQ2XXSGridF16`, `IQ2SGridF16`, `IQ2XXSSignMaskF16`) over the above tables.
 
 ### Format & Layout Compatibility
-The following files contain independent Go / C / SPIR-V implementations conforming to the GGUF v3 format, GGML quantization block layouts (`Q4_0`, `Q5_0`, `Q8_0`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ2_XXS`, `IQ2_S`), and llama.cpp GGUF tensor/tokenizer metadata conventions:
+The following files contain independent Go / C / RDNA4 ISA implementations conforming to the GGUF v3 format, GGML quantization block layouts (`Q4_0`, `Q5_0`, `Q8_0`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ2_XXS`, `IQ2_S`), and llama.cpp GGUF tensor/tokenizer metadata conventions:
 - `internal/gguf/gguf.go`, `internal/gguf/writer.go`
 - `internal/quant/quant.go`, `internal/quant/q8_soa.go`, `internal/quant/q2_0.go`
 - `internal/cpuexec/cpu_kernels.c`
-- `internal/spirv/` (GGML quantization compute shaders)
+- `internal/isa/` (GGML quantization RDNA4 compute kernels)
 - `internal/mtpconvert/convert.go`
 - `internal/tokenizer/tokenizer.go`
 
@@ -56,50 +56,58 @@ SOFTWARE.
 
 ---
 
-## Khronos Group (Vulkan 1.4 / SPIR-V 1.6)
+## AMD ROCR-Runtime (HSA Runtime 1.x / AMD Extensions) & AMDGPU ABI
 
 - **Repositories & Specifications**:
-  - https://github.com/KhronosGroup/Vulkan-Headers (dual-licensed `Apache-2.0 OR MIT`; elected under the MIT License)
-  - https://github.com/KhronosGroup/SPIRV-Headers (`MIT`)
-  - Khronos Vulkan 1.4 API Specification & SPIR-V 1.6 / GLSL.std.450 Specifications (https://registry.khronos.org/, `CC-BY-4.0`)
+  - https://github.com/ROCm/ROCR-Runtime (`NCSA` / University of Illinois/NCSA Open Source License)
+  - HSA Foundation Runtime Specification 1.x (https://hsafoundation.com/)
+  - AMD RDNA4 (`gfx1201`) Instruction Set Architecture Reference Guide & LLVM AMDGPU Usage / Code Object v6 ABI (https://llvm.org/docs/AMDGPUUsage.html, `Apache-2.0 WITH LLVM-exception`)
+  - Linux Kernel `amdgpu` gfx1201 Compute MEC PM4 packet & SH register definitions (`drivers/gpu/drm/amd/include/`, MIT-licensed AMD register header definitions)
 - **Copyright**:
-  - `Vulkan-Headers`: `Copyright 2015-2026 The Khronos Group Inc.`
-  - `SPIRV-Headers`: `Copyright (c) 2014-2026 The Khronos Group Inc.`
+  - `ROCR-Runtime`: `Copyright (c) 2014-2026, Advanced Micro Devices, Inc. All rights reserved.`
 
-### ABI Structures, Constants & Opcodes
-The following files define minimal C ABI struct layouts, enum values, bitflags, or opcode numbers conforming to the public Khronos Group specifications (included with full notice below out of an abundance of caution):
-- `internal/vk/vk_abi.h`: minimal Vulkan 1.4 compute/transfer/extension ABI definitions (`VK_KHR_cooperative_matrix`, `VK_EXT_device_generated_commands`, `VK_EXT_external_memory_host`, `VK_EXT_memory_budget`, etc.).
-- `internal/spirv/builder.go`, `internal/spirv/ir.go`: SPIR-V 1.6 and `GLSL.std.450` opcodes, capabilities, decorations, and binary encoding constants.
+### ABI Structures, Constants & Machine-Code Metadata
+The following files define minimal self-contained C ABI declarations, AMDHSA Code Object v6 ELF64 / kernel descriptor layouts, RDNA4 (`gfx1201`) machine-code encodings, or Compute MEC PM4 packet constants conforming to the public specifications above (no ROCm SDK headers or LLVM libraries are required at build time; `libhsa-runtime64.so.1` is loaded dynamically via `dlopen()` at runtime):
+- `internal/hsa/hsa_abi.h`, `internal/hsa/hsa_loader.c`: minimal HSA 1.x / `hsa_ext_amd` C ABI structs, enum values, AQL packet layouts, and dynamic loader for `libhsa-runtime64.so.1`.
+- `internal/hsa/pm4.go`: Compute MEC PM4 Type-3 packet encodings (`AMD_AQL_FORMAT_PM4IB`, `DISPATCH_DIRECT`, `DISPATCH_INDIRECT`, `ACQUIRE_MEM`, `RELEASE_MEM`) and `gfx1201` SH register offsets.
+- `internal/rdna4/`: pure-Go RDNA4 (`gfx1201`) Wave32 instruction encoder, AMDHSA Code Object v6 ELF64 (`.hsaco`) emitter, and structured SSA IR compiler (`internal/rdna4/ir/`).
 
-### MIT License Text (The Khronos Group Inc.)
+### University of Illinois / NCSA Open Source License Text (ROCR-Runtime)
 
 ```text
-Copyright (c) 2014-2026 The Khronos Group Inc.
+University of Illinois/NCSA Open Source License
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and/or associated documentation files (the "Materials"),
-to deal in the Materials without restriction, including without limitation
-the rights to use, copy, modify, merge, publish, distribute, sublicense,
-and/or sell copies of the Materials, and to permit persons to whom the
-Materials are furnished to do so, subject to the following conditions:
+Copyright (c) 2014-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Materials.
+Developed by:
+    Advanced Micro Devices, Inc.
 
-MODIFICATIONS TO THIS FILE MAY MEAN IT NO LONGER ACCURATELY REFLECTS
-KHRONOS STANDARDS. THE UNMODIFIED, NORMATIVE VERSIONS OF KHRONOS
-SPECIFICATIONS AND HEADER INFORMATION ARE LOCATED AT
-https://www.khronos.org/registry/
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal with
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
 
-THE MATERIALS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
-THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE MATERIALS OR THE USE OR OTHER
-DEALINGS IN THE MATERIALS.
+    * Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimers.
+
+    * Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimers in the
+      documentation and/or other materials provided with the distribution.
+
+    * Neither the names of Advanced Micro Devices, Inc., nor the names of its
+      contributors may be used to endorse or promote products derived from this
+      Software without specific prior written permission.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
-
 ---
 
 ## Linux Kernel UAPI (`io_uring`)
@@ -149,12 +157,12 @@ SOFTWARE.
 - **Copyright**: `Copyright 2026 The SealKV Authors`
 
 ### Derived Codebook Construction
-- `internal/spirv/sealkv_codebook.go`: `BuildSealKVCodebookL10` is a Go port and re-implementation derived from `sealkv/codebook.py` in `Dao-AILab/sealkv-kv-quant-inference`, reproducing the exact 1,024-entry `L=10` BF16 CPTC codebook (`sealkv/data/codebook_L10_bf16.bin`, SHA-256 `508e632a14d78a9bac147662e749bd85015c93f8066dd3d825b413ba4c8c341d`).
+- `internal/isa/sealkv_codebook.go`: `BuildSealKVCodebookL10` is a Go port and re-implementation derived from `sealkv/codebook.py` in `Dao-AILab/sealkv-kv-quant-inference`, reproducing the exact 1,024-entry `L=10` BF16 CPTC codebook (`sealkv/data/codebook_L10_bf16.bin`, SHA-256 `508e632a14d78a9bac147662e749bd85015c93f8066dd3d825b413ba4c8c341d`).
 
 ### Algorithm & Specification Compatibility
-The following files contain independent pure-Go and SPIR-V 1.6 implementations written from scratch following the SealKV paper (`arXiv:2612.02036`) and codebook/codec specification (no upstream CUDA/HIP kernels, vLLM hooks, or NVIDIA RULER benchmark files are incorporated):
-- `internal/spirv/kernels_kv_sealkv.go`
-- `internal/spirv/kernels_kv_sealkv_fast.go`
+The following files contain independent pure-Go and RDNA4 ISA implementations written from scratch following the SealKV paper (`arXiv:2612.02036`) and codebook/codec specification (no upstream CUDA/HIP kernels, vLLM hooks, or NVIDIA RULER benchmark files are incorporated):
+- `internal/isa/kernels_kv_sealkv.go`
+- `internal/isa/kernels_kv_sealkv_fast.go`
 - `internal/engine/kv_sealkv.go`
 - `internal/engine/sealkv_quality_eval_test.go`
 

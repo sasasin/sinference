@@ -1,22 +1,22 @@
 # sinference
 
-`Qwen3.8-Flash-Next (UD-IQ2_XS)` と AMD Radeon AI PRO R9700 に特化した、外部依存ゼロの Go + Vulkan 1.4 推論エンジンです。純 Go の SPIR-V 生成により、最大 1M 文脈を単一バイナリで高速に推論します。
+`Qwen3.8-Flash-Next (UD-IQ2_XS)` と AMD Radeon AI PRO R9700 (`gfx1201`) に特化した、外部 Go 依存ゼロの Raw HSA + 純 Go RDNA4 ISA 推論エンジンです。ビルド時に ROCm SDK ヘッダも LLVM / HIP コンパイラも使わず、Go から RDNA4 のネイティブ機械語（`.hsaco`）と `PM4_IB` コマンド列を直接生成して、最大 1M 文脈を単一バイナリで高速に推論します。
 
 ## 何を解決しようとしたか
 
 `Qwen3.8-Flash-Next (UD-IQ2_XS)` は本体約 47 GB（512 Expert × 48 層）と PLE（Engram、約 28.8 GB〜）を持つ MoE モデルで、32 GiB VRAM の GPU 単体には収まりません。推論エンジン専用サーバーではない、GUI や他アプリが共存するデスクトップ機上で、VRAM / RAM を分け合いながら常駐運用したい。
 
-一般的な推論エンジンは多モデル・多 GPU 対応のため、Python / PyTorch や CUDA / ROCm の巨大な依存と抽象化層を抱えがちです。AMD 環境では ROCm / HIP 依存が重く、Vulkan バックエンドは互換重視で性能が出にくい傾向もありました。さらに、数十 GB の読み込みによる起動遅延や、2K・32K・256K〜960K と文脈が伸びるにつれ KV 転送・ブロック検索・メモリ再確保で速度が急落する「長文の崖」も実運用上の壁になります。
+一般的な推論エンジンは多モデル・多 GPU 対応のため、Python / PyTorch や巨大なコンパイラ・抽象化層を抱えがちです。また、汎用シェーダコンパイラにレジスタ割り付けや命令スケジューリングを委ねると、物理レジスタ境界で意図しない occupancy 低下や性能劣化が起きやすくなります。さらに、数十 GB の読み込みによる起動遅延や、2K・32K・256K〜960K と文脈が伸びるにつれ KV 転送・ブロック検索・メモリ再確保で速度が急落する「長文の崖」も実運用上の壁になります。
 
 品質劣化ゼロとデスクトップ常用を守ったまま、起動時間・短文速度・1M 長文速度を、実機の物理限界近くまで引き上げることが、 sinference の目標です。
 
 ## どのように解決を試みているか
 
-汎用性を捨て「1 モデル・量子化 10 種・R9700 実機（Mesa RADV）」に特化して抽象化層を排除しました。外部依存ゼロの Go 標準ライブラリを軸に、Vulkan SDK 不要の動的ローダと、純 Go で SPIR-V 1.6 を直接生成する自前 IR ビルダーを採用しています。Go 自体をシェーダ特殊化のメタ言語として使い、C++ テンプレートや外部コンパイラなしで RDNA4 の CoopMatrix（INT8 396 TOPS）や DGC（GPU 側コマンド生成）を駆動し、CPU の AVX2 計算のみ最小限の C（全体の約 4%）に分離しました。
+汎用性を捨て「1 モデル・量子化 10 種・R9700 実機（`gfx1201`）」に特化して抽象化層を排除しました。外部依存ゼロの Go 標準ライブラリを軸に、ROCm SDK ヘッダ不要の動的ローダ（`dlopen("libhsa-runtime64.so.1")`）と、純 Go で RDNA4 (`gfx1201`) 機械語および AMDHSA Code Object v6（`.hsaco`）を直接生成する自前アセンブラ・構造化 SSA IR コンパイラを採用しています。Go 自体をカーネル特殊化のメタ言語として使い、C++ テンプレートや外部コンパイラなしで RDNA4 の 16×16×16 WMMA（INT8 / FP16）や GPU 側 `PACKET3_DISPATCH_INDIRECT`・`PM4_IB` を直接駆動し、CPU の AVX2 計算と薄い HSA ローダのみ最小限の C に分離しました。
 
-メモリは VRAM（独立 512 MiB BDA）・SysRAM（オフヒープ HugePage）・NVMe SSD（純 Go `io_uring` + `O_DIRECT`）の 3 階層で管理します。起動時はホットな VRAM 層をファイル順に並列読み込みして 16〜19 秒で READY とし、残りを裏で展開します。運用中は発火頻度に応じた非同期スワップと 512 MiB 単位の自律伸縮を行います。
+メモリは VRAM（独立 512 MiB スラブ）・SysRAM（オフヒープ HugePage）・NVMe SSD（純 Go `io_uring` + `O_DIRECT`）の 3 階層で管理し、VRAM ↔ SysRAM の非同期転送には独立 SDMA エンジンを使います。起動時はホットな VRAM 層をファイル順に並列読み込みして短時間で READY とし、残りを裏で展開します。運用中は DRM sysfs の空き VRAM 予算を監視しながら、発火頻度に応じた非同期スワップと 512 MiB 単位の自律伸縮を行います。
 
-10 ns タイムスタンプと RADV コンパイラ統計を測定するプロファイラを内製し、FP32 Oracle との 0-ULP / KL 検証を守りつつ性能改善に取り組みました。48 層単一サブミット、GPU Doorbell、固定セグメント GTT、2 段 Coarse-to-Fine QSA により、Prefill は空 16K で 6,258 tok/s・960K でも約 6,000 tok/s、Decode は短文 125〜173 tok/s・960K においても投機 100 tok/s 超を達成しています。
+10 ns GPU タイムスタンプ計測と、`.hsaco` 物理資源バリデータ・SSA IR Verifier・PushConst レイアウト自動照合を内製し、FP32 Oracle との KL / 0-ULP 検証を守りつつ性能改善に取り組んでいます。48 層単一 `PM4_IB` サブミット、GPU-driven 間接ディスパッチ、固定セグメント GTT、2 段 Coarse-to-Fine QSA、SealKV 量子化キャッシュにより、短文から 1M 長文文脈まで安定したスループットと推論品質を両立しています。
 
 ## やらないこと
 
@@ -26,7 +26,7 @@
 
 - Ubuntu 26.04 (x86-64)
 - Go（1.23 以降）
-- Vulkan 1.4 対応ドライバ（`libvulkan.so.1` / Mesa RADV）
+- ROCm HSA ランタイム（`libhsa-runtime64.so.1`、ROCm 10.2 以降で検証済み。ビルド時の ROCm SDK ヘッダや `hipcc` は不要）
 - `uv`（`uvx hf download` で Hugging Face からモデルを取得するため）
 
 ## セットアップ
@@ -37,7 +37,7 @@ cd sinference
 go install ./cmd/sinference
 ```
 
-単一バイナリ `sinference`（`serve` / `mtpconvert` / `oracle` / `vkprobe` サブコマンド同梱）がインストールされます（リモートから直接入れる場合は `go install github.com/sasasin/sinference/cmd/sinference@latest`、インストールせず実行する場合は `sinference ...` を `go run ./cmd/sinference ...` に読み替えてください）。
+単一バイナリ `sinference`（`serve` / `mtpconvert` / `oracle` / `hsaprobe` サブコマンド同梱）がインストールされます（リモートから直接入れる場合は `go install github.com/sasasin/sinference/cmd/sinference@latest`、インストールせず実行する場合は `sinference ...` を `go run ./cmd/sinference ...` に読み替えてください）。
 
 以降の例では、モデルファイルをすべて `./models` ディレクトリに配置するものとして記述します（`/models/` は `.gitignore` 対象です）。なお `sinference serve` や `sinference mtpconvert` 自体は任意のパスにあるモデルファイルをコマンドラインフラグで指定できます。
 
