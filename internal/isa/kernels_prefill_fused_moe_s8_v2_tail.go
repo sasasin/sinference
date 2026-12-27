@@ -19,6 +19,9 @@ func MoEDownTailNTile(dType gguf.TensorType) uint32 {
 // GroupedFusedMoEGateUpS8V2TailSpec builds the M64 x N128 tail-tile Grouped Fused MoE GateUp kernel.
 // Grid = (N/128, TotalMTiles, 1), localX = 256. Uses GroupedFusedMoEV2PushConst.
 func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna4.KernelSpec {
+	if gType == gguf.TypeIQ2_S || gType == gguf.TypeIQ2_XXS {
+		return BuildGroupedFusedMoEGateUpRawSpec(gType, quantBlk, 64)
+	}
 	const localX = 256
 	const mTile = 64
 	name := fmt.Sprintf("GroupedFusedMoEGateUpS8V2Tail_%s_q%d", gType.String(), quantBlk)
@@ -508,8 +511,8 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 
 // GroupedFusedMoEDownS8V2TailSpec dispatches the fastest M64 tail-tile Down kernel per dtype.
 func GroupedFusedMoEDownS8V2TailSpec(dType gguf.TensorType) rdna4.KernelSpec {
-	if dType == gguf.TypeIQ4_NL {
-		return groupedFusedMoEDownS8V2TailIQ4M64N128Spec()
+	if dType == gguf.TypeIQ4_NL || dType == gguf.TypeQ2_0 {
+		return BuildGroupedFusedMoEDownRawSpec(dType, true)
 	}
 	return groupedFusedMoEDownS8V2TailM64N256Spec(dType)
 }
