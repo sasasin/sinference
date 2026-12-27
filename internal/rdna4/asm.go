@@ -159,6 +159,7 @@ func (a *Asm) SMaxU32(sdst, src0, src1 uint32)     { a.sop2(0x15, sdst, src0, sr
 func (a *Asm) SAndB32(sdst, src0, src1 uint32)     { a.sop2(0x16, sdst, src0, src1) }
 func (a *Asm) SOrB32(sdst, src0, src1 uint32)      { a.sop2(0x18, sdst, src0, src1) }
 func (a *Asm) SXorB32(sdst, src0, src1 uint32)     { a.sop2(0x1A, sdst, src0, src1) }
+func (a *Asm) SAndNot1B32(sdst, src0, src1 uint32) { a.sop2(0x22, sdst, src0, src1) } // sdst = src0 & ~src1
 func (a *Asm) SMulI32(sdst, src0, src1 uint32)     { a.sop2(0x2C, sdst, src0, src1) }
 func (a *Asm) SMulHiU32(sdst, src0, src1 uint32)   { a.sop2(0x2D, sdst, src0, src1) }
 func (a *Asm) SMulHiI32(sdst, src0, src1 uint32)   { a.sop2(0x2E, sdst, src0, src1) }
@@ -245,6 +246,12 @@ func (a *Asm) VCvtU32F32(vdst, src0 uint32)      { a.vop1(0x07, vdst, src0) }
 func (a *Asm) VCvtI32F32(vdst, src0 uint32)      { a.vop1(0x08, vdst, src0) }
 func (a *Asm) VCvtF16F32(vdst, src0 uint32)      { a.vop1(0x0A, vdst, src0) }
 func (a *Asm) VCvtF32F16(vdst, src0 uint32)      { a.vop1(0x0B, vdst, src0) }
+func (a *Asm) VCvtI32F64(vdst, src0 uint32)      { a.vop1(0x03, vdst, src0) }
+func (a *Asm) VCvtF64I32(vdst, src0 uint32)      { a.vop1(0x04, vdst, src0) }
+func (a *Asm) VCvtF32F64(vdst, src0 uint32)      { a.vop1(0x0F, vdst, src0) }
+func (a *Asm) VCvtF64F32(vdst, src0 uint32)      { a.vop1(0x10, vdst, src0) }
+func (a *Asm) VCvtU32F64(vdst, src0 uint32)      { a.vop1(0x15, vdst, src0) }
+func (a *Asm) VCvtF64U32(vdst, src0 uint32)      { a.vop1(0x16, vdst, src0) }
 func (a *Asm) VTruncF32(vdst, src0 uint32)       { a.vop1(0x21, vdst, src0) }
 func (a *Asm) VRndneF32(vdst, src0 uint32)       { a.vop1(0x23, vdst, src0) }
 func (a *Asm) VFloorF32(vdst, src0 uint32)       { a.vop1(0x24, vdst, src0) }
@@ -252,7 +259,9 @@ func (a *Asm) VExpF32(vdst, src0 uint32)         { a.vop1(0x25, vdst, src0) }
 func (a *Asm) VLogF32(vdst, src0 uint32)         { a.vop1(0x27, vdst, src0) }
 func (a *Asm) VRcpF32(vdst, src0 uint32)         { a.vop1(0x2A, vdst, src0) }
 func (a *Asm) VRsqF32(vdst, src0 uint32)         { a.vop1(0x2E, vdst, src0) }
+func (a *Asm) VRcpF64(vdst, src0 uint32)         { a.vop1(0x2F, vdst, src0) }
 func (a *Asm) VSqrtF32(vdst, src0 uint32)        { a.vop1(0x33, vdst, src0) }
+func (a *Asm) VSqrtF64(vdst, src0 uint32)        { a.vop1(0x34, vdst, src0) }
 func (a *Asm) VSinF32(vdst, src0 uint32)         { a.vop1(0x35, vdst, src0) }
 func (a *Asm) VCosF32(vdst, src0 uint32)         { a.vop1(0x36, vdst, src0) }
 func (a *Asm) VNotB32(vdst, src0 uint32)         { a.vop1(0x37, vdst, src0) }
@@ -272,6 +281,13 @@ func (a *Asm) VSubF32(vdst, src0, vsrc1 uint32)         { a.vop2(0x04, vdst, src
 func (a *Asm) VSubRevF32(vdst, src0, vsrc1 uint32)      { a.vop2(0x05, vdst, src0, vsrc1) }
 func (a *Asm) VMulF32(vdst, src0, vsrc1 uint32)         { a.vop2(0x08, vdst, src0, vsrc1) }
 func (a *Asm) VMulF32Lit(vdst, lit, vsrc1 uint32)       { a.vop2(0x08, vdst, SrcLit, vsrc1); a.emit(lit) }
+func (a *Asm) VMulI32I24(vdst, src0, vsrc1 uint32)      { a.vop2(0x09, vdst, src0, vsrc1) }
+func (a *Asm) VMulU32U24(vdst, src0, vsrc1 uint32)      { a.vop2(0x0B, vdst, src0, vsrc1) }
+func (a *Asm) VAddF64(vdst, src0, vsrc1 uint32)         { a.vop2(0x02, vdst, src0, vsrc1) }
+func (a *Asm) VMulF64(vdst, src0, vsrc1 uint32)         { a.vop2(0x06, vdst, src0, vsrc1) }
+func (a *Asm) VMinNumF64(vdst, src0, vsrc1 uint32)      { a.vop2(0x0D, vdst, src0, vsrc1) }
+func (a *Asm) VMaxNumF64(vdst, src0, vsrc1 uint32)      { a.vop2(0x0E, vdst, src0, vsrc1) }
+func (a *Asm) VLshlrevB64(vdst, shift, vsrc1 uint32)    { a.vop2(0x1F, vdst, shift, vsrc1) }
 func (a *Asm) VMinI32(vdst, src0, vsrc1 uint32)         { a.vop2(0x11, vdst, src0, vsrc1) }
 func (a *Asm) VMaxI32(vdst, src0, vsrc1 uint32)         { a.vop2(0x12, vdst, src0, vsrc1) }
 func (a *Asm) VMinU32(vdst, src0, vsrc1 uint32)         { a.vop2(0x13, vdst, src0, vsrc1) }
@@ -324,6 +340,18 @@ func (a *Asm) VCmpGtU32(src0, vsrc1 uint32) { a.vopc(0x4C, src0, vsrc1) }
 func (a *Asm) VCmpNeU32(src0, vsrc1 uint32) { a.vopc(0x4D, src0, vsrc1) }
 func (a *Asm) VCmpGeU32(src0, vsrc1 uint32) { a.vopc(0x4E, src0, vsrc1) }
 
+func (a *Asm) VCmpLtF64(src0, vsrc1 uint32)  { a.vopc(0x21, src0, vsrc1) }
+func (a *Asm) VCmpEqF64(src0, vsrc1 uint32)  { a.vopc(0x22, src0, vsrc1) }
+func (a *Asm) VCmpLeF64(src0, vsrc1 uint32)  { a.vopc(0x23, src0, vsrc1) }
+func (a *Asm) VCmpGtF64(src0, vsrc1 uint32)  { a.vopc(0x24, src0, vsrc1) }
+func (a *Asm) VCmpGeF64(src0, vsrc1 uint32)  { a.vopc(0x26, src0, vsrc1) }
+func (a *Asm) VCmpNeqF64(src0, vsrc1 uint32) { a.vopc(0x2D, src0, vsrc1) }
+
+// VOPC_E64 writes the Wave32 comparison mask directly into any SGPR sdst.
+func (a *Asm) VCmpE64(vopcOp, sdst, src0, src1 uint32) {
+	a.vop3(vopcOp&0xFF, sdst, src0, src1, 0x80, 0)
+}
+
 // =========================================================================
 // Vector ALU: VOP3 (64-bit, or 96-bit with literal)
 // =========================================================================
@@ -363,8 +391,29 @@ func (a *Asm) VFmaF32Mod(vdst, src0, src1, src2 uint32, mod VOP3Mod) {
 func (a *Asm) VAddF32Mod(vdst, src0, src1 uint32, mod VOP3Mod) {
 	a.vop3(0x103, vdst, src0, src1, 0x80, mod)
 }
+func (a *Asm) VSubF32Mod(vdst, src0, src1 uint32, mod VOP3Mod) {
+	a.vop3(0x104, vdst, src0, src1, 0x80, mod)
+}
+func (a *Asm) VAddF64Mod(vdst, src0, src1 uint32, mod VOP3Mod) {
+	a.vop3(0x102, vdst, src0, src1, 0x80, mod)
+}
+func (a *Asm) VMulF64Mod(vdst, src0, src1 uint32, mod VOP3Mod) {
+	a.vop3(0x106, vdst, src0, src1, 0x80, mod)
+}
+func (a *Asm) VFmaF64(vdst, src0, src1, src2 uint32) {
+	a.vop3(0x214, vdst, src0, src1, src2, 0)
+}
+func (a *Asm) VFmaF64Mod(vdst, src0, src1, src2 uint32, mod VOP3Mod) {
+	a.vop3(0x214, vdst, src0, src1, src2, mod)
+}
 func (a *Asm) VMaxNumF32Mod(vdst, src0, src1 uint32, mod VOP3Mod) {
 	a.vop3(0x116, vdst, src0, src1, 0x80, mod)
+}
+func (a *Asm) VLshrrevB64(vdst, shift, vsrc1 uint32) {
+	a.vop3(0x33D, vdst, shift, vsrc1, 0x80, 0)
+}
+func (a *Asm) VAshrrevI64(vdst, shift, vsrc1 uint32) {
+	a.vop3(0x33E, vdst, shift, vsrc1, 0x80, 0)
 }
 func (a *Asm) VCndMaskB32E64(vdst, src0, src1, ssrc2 uint32) {
 	a.vop3(0x101, vdst, src0, src1, ssrc2, 0)
@@ -398,6 +447,9 @@ func (a *Asm) VSubCoU32(vdst, sdst, src0, src1 uint32) {
 }
 func (a *Asm) VAddCoCiU32(vdst, sdst, src0, src1, ssrc2 uint32) {
 	a.vop3b(0x120, vdst, sdst, src0, src1, ssrc2)
+}
+func (a *Asm) VSubCoCiU32(vdst, sdst, src0, src1, ssrc2 uint32) {
+	a.vop3b(0x121, vdst, sdst, src0, src1, ssrc2)
 }
 
 func (a *Asm) VBfeU32(vdst, src0, src1, src2 uint32)    { a.vop3(0x210, vdst, src0, src1, src2, 0) }
@@ -656,6 +708,13 @@ func (a *Asm) GlobalAtomicMinU32(vdst, vaddr, vdata, sbase uint32, off int32, re
 	}
 	a.vglobalAtomic(0x39, vdst, vaddr, vdata, sbase, off, th, scope)
 }
+func (a *Asm) GlobalAtomicMaxI32(vdst, vaddr, vdata, sbase uint32, off int32, ret bool, scope uint32) {
+	th := THDefault
+	if ret {
+		th = THAtomicReturn
+	}
+	a.vglobalAtomic(0x3A, vdst, vaddr, vdata, sbase, off, th, scope)
+}
 func (a *Asm) GlobalAtomicMaxU32(vdst, vaddr, vdata, sbase uint32, off int32, ret bool, scope uint32) {
 	th := THDefault
 	if ret {
@@ -695,16 +754,21 @@ func (a *Asm) ds(op8, vdst, vaddr, vdata0, vdata1 uint32, off uint16) {
 	a.emit(w0, w1)
 }
 
-func (a *Asm) DSAddU32(vaddr, vdata uint32, off uint16)    { a.ds(0x00, 0, vaddr, vdata, 0, off) }
-func (a *Asm) DSMaxU32(vaddr, vdata uint32, off uint16)    { a.ds(0x08, 0, vaddr, vdata, 0, off) }
-func (a *Asm) DSStoreB32(vaddr, vdata uint32, off uint16)  { a.ds(0x0D, 0, vaddr, vdata, 0, off) }
-func (a *Asm) DSStoreB8(vaddr, vdata uint32, off uint16)   { a.ds(0x1E, 0, vaddr, vdata, 0, off) }
-func (a *Asm) DSStoreB16(vaddr, vdata uint32, off uint16)  { a.ds(0x1F, 0, vaddr, vdata, 0, off) }
-func (a *Asm) DSStoreB64(vaddr, vdata uint32, off uint16)  { a.ds(0x4D, 0, vaddr, vdata, 0, off) }
-func (a *Asm) DSStoreB128(vaddr, vdata uint32, off uint16) { a.ds(0xDF, 0, vaddr, vdata, 0, off) }
+func (a *Asm) DSAddU32(vaddr, vdata uint32, off uint16)       { a.ds(0x00, 0, vaddr, vdata, 0, off) }
+func (a *Asm) DSAddRtnU32(vdst, vaddr, vdata uint32, off uint16) { a.ds(0x20, vdst, vaddr, vdata, 0, off) }
+func (a *Asm) DSMinU32(vaddr, vdata uint32, off uint16)       { a.ds(0x07, 0, vaddr, vdata, 0, off) }
+func (a *Asm) DSMaxU32(vaddr, vdata uint32, off uint16)       { a.ds(0x08, 0, vaddr, vdata, 0, off) }
+func (a *Asm) DSOrB32(vaddr, vdata uint32, off uint16)        { a.ds(0x0A, 0, vaddr, vdata, 0, off) }
+func (a *Asm) DSStoreB32(vaddr, vdata uint32, off uint16)     { a.ds(0x0D, 0, vaddr, vdata, 0, off) }
+func (a *Asm) DSStoreB8(vaddr, vdata uint32, off uint16)      { a.ds(0x1E, 0, vaddr, vdata, 0, off) }
+func (a *Asm) DSStoreB16(vaddr, vdata uint32, off uint16)     { a.ds(0x1F, 0, vaddr, vdata, 0, off) }
+func (a *Asm) DSStoreB64(vaddr, vdata uint32, off uint16)     { a.ds(0x4D, 0, vaddr, vdata, 0, off) }
+func (a *Asm) DSStoreB128(vaddr, vdata uint32, off uint16)    { a.ds(0xDF, 0, vaddr, vdata, 0, off) }
 
 func (a *Asm) DSLoadB32(vdst, vaddr uint32, off uint16)  { a.ds(0x36, vdst, vaddr, 0, 0, off) }
+func (a *Asm) DSLoadI8(vdst, vaddr uint32, off uint16)   { a.ds(0x39, vdst, vaddr, 0, 0, off) }
 func (a *Asm) DSLoadU8(vdst, vaddr uint32, off uint16)   { a.ds(0x3A, vdst, vaddr, 0, 0, off) }
+func (a *Asm) DSLoadI16(vdst, vaddr uint32, off uint16)  { a.ds(0x3B, vdst, vaddr, 0, 0, off) }
 func (a *Asm) DSLoadU16(vdst, vaddr uint32, off uint16)  { a.ds(0x3C, vdst, vaddr, 0, 0, off) }
 func (a *Asm) DSLoadB64(vdst, vaddr uint32, off uint16)  { a.ds(0x76, vdst, vaddr, 0, 0, off) }
 func (a *Asm) DSLoadB128(vdst, vaddr uint32, off uint16) { a.ds(0xFF, vdst, vaddr, 0, 0, off) }
