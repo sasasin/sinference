@@ -16,7 +16,7 @@ func GDNChunkStateSpec() rdna4.KernelSpec {
 // GDNChunkStateF16Spec is the FP16-QKVOut specialized Stage 2 kernel.
 // Grid = (48, 4, 1), localX = 128. Uses GDNChunkPushConst.
 func GDNChunkStateF16Spec() rdna4.KernelSpec {
-	return gdnChunkStateSpec("GDNChunkStateF16", true)
+	return BuildGDNChunkStateF16RawSpec()
 }
 
 func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
@@ -837,6 +837,10 @@ func PrefillGDNConvL2Spec() rdna4.KernelSpec {
 // PrefillGDNConvL2F16Spec is the FP16-in/FP16-out 64-tok/WG Conv1D+SiLU+L2Norm kernel.
 // Grid = (80, ceil(T/64), 1), localX = 128. Uses PrefillGDNConvPushConst.
 func PrefillGDNConvL2F16Spec() rdna4.KernelSpec {
+	return BuildPrefillGDNConvL2F16RawSpec()
+}
+
+func prefillGDNConvL2F16IRSpec() rdna4.KernelSpec {
 	kb := NewKB("PrefillGDNConvL2F16", 128,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32},
 		[]uint32{0, 8, 16, 24, 32, 36})
@@ -947,6 +951,10 @@ func PrefillGDNConvL2F16Spec() rdna4.KernelSpec {
 // GDNChunkOutNormS8Spec fuses 2 adjacent V-heads of Stage 3 GDNChunkOutNormF16 + QuantizePerBlock256FP16ToS8.
 // Grid = (24, NChunks, 1), localX = 256. Uses GDNChunkPushConst (WAddr=OutS8, BetaAddr=OutSc).
 func GDNChunkOutNormS8Spec() rdna4.KernelSpec {
+	return BuildGDNChunkOutNormS8RawSpec()
+}
+
+func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 	const localX = 256
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
