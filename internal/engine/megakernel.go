@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/cpuexec"
+	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/hsa"
 )
@@ -228,14 +229,15 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 		e.closeMegakernel()
 		return fmt.Errorf("alloc mega barrier buf: %w", err)
 	}
-	if ms.moeHdrBuf, err = e.hsaCtx.AllocVRAM(64); err != nil {
-		if ms.moeHdrBuf, err = e.hsaCtx.AllocVRAM(64); err != nil {
+	zeros80 := make([]byte, 80)
+	if ms.moeHdrBuf, err = e.hsaCtx.AllocVRAM(80); err != nil {
+		if ms.moeHdrBuf, err = e.hsaCtx.AllocVRAM(80); err != nil {
 			e.mega = ms
 			e.closeMegakernel()
 			return fmt.Errorf("alloc mega MoE header buf: %w", err)
 		}
 	}
-	if err = uploader.Upload(ms.moeHdrBuf, 0, zeros); err != nil {
+	if err = uploader.Upload(ms.moeHdrBuf, 0, zeros80); err != nil {
 		e.mega = ms
 		e.closeMegakernel()
 		return fmt.Errorf("init mega MoE header buf: %w", err)
@@ -1318,7 +1320,11 @@ func (e *Engine) cmdGPURouterAndIndirectMoEEx(cb *hsa.PM4Recorder, l int, T int,
 			LutAddr: gU1, Lut2Addr: gU2,
 			TotalHits: 0xFFFFFFFF, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 		}
-		_ = e.hsaCtx.RecordDispatchIndirect(cb, e.uniqGateUpPipes[layerGateType], unsafe.Pointer(&pcGU), uint64(uint32(unsafe.Sizeof(pcGU))), ms.moeHdrBuf, 16, uint32(cfg.ExpertFFNDim/4), maxSlots, 1)
+		if layerGateType == gguf.TypeIQ2_S && cfg.ExpertFFNDim%16 == 0 && e.pipeUniqGateUpIQ2S16R != nil {
+			_ = e.hsaCtx.RecordDispatchIndirect(cb, e.pipeUniqGateUpIQ2S16R, unsafe.Pointer(&pcGU), uint64(uint32(unsafe.Sizeof(pcGU))), ms.moeHdrBuf, 64, uint32(cfg.ExpertFFNDim/16), maxSlots, 1)
+		} else {
+			_ = e.hsaCtx.RecordDispatchIndirect(cb, e.uniqGateUpPipes[layerGateType], unsafe.Pointer(&pcGU), uint64(uint32(unsafe.Sizeof(pcGU))), ms.moeHdrBuf, 16, uint32(cfg.ExpertFFNDim/4), maxSlots, 1)
+		}
 		e.hsaCtx.RecordBarrierCompute(cb)
 
 		pcDn := isa.BatchMultiExpertPushConst{
