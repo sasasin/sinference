@@ -268,6 +268,11 @@ func TestAsmAllEncodingsAgainstLLVMObjdump(t *testing.T) {
 	a.DSBpermuteB32(1, 2, 3)
 	a.DSSwizzleB32(1, 2, 0x80B1)
 
+	// True16-safe VOP3 FP16 conversions on VGPR >= 128
+	a.VCvtF32F16E64(1, VReg(130), false)
+	a.VCvtF32F16E64(1, VReg(130), true)
+	a.VCvtF16F32E64(130, VReg(2))
+
 	a.SEndPgm()
 
 	code, err := a.Finalize()
@@ -277,7 +282,7 @@ func TestAsmAllEncodingsAgainstLLVMObjdump(t *testing.T) {
 
 	elf := BuildHSACO(KernelSpec{
 		Name:        "isa_verify",
-		VGPRCount:   32,
+		VGPRCount:   144,
 		SGPRCount:   32,
 		LDSBytes:    4096,
 		KernargSize: 32,
@@ -328,6 +333,9 @@ func TestAsmAllEncodingsAgainstLLVMObjdump(t *testing.T) {
 		"ds_load_b128 v[1:4], v5 offset:16",
 		"ds_store_b128 v2, v[4:7] offset:16",
 		"ds_bpermute_b32 v1, v2, v3",
+		"v_cvt_f32_f16_e64 v1, v130.l",
+		"v_cvt_f32_f16_e64 v1, v130.h",
+		"v_cvt_f16_f32_e64 v130.l, v2",
 		"s_endpgm",
 	}
 	for _, want := range mustContain {
