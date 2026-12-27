@@ -803,7 +803,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 		dnCases := []dnCase{
 			{gguf.TypeIQ4_NL, 32, 40, 64, "GroupedFusedMoEDownS8V2Tail_IQ4_NL", 128},
 			{gguf.TypeQ2_0, 64, 40, 64, "GroupedFusedMoEDownS8V2Tail_Q2_0", 256},
-			{gguf.TypeQ5_0, 32, 40, 64, "GroupedFusedMoEDownS8V2Tail_Q5_0", 256},
+			{gguf.TypeQ5_0, 32, 40, 64, "GroupedFusedMoEDownS8V2Tail_Q5_0", 128},
 			{gguf.TypeIQ4_NL, 32, 140, 128, "GroupedFusedMoEDownS8V2_IQ4_NL", 128},
 			{gguf.TypeQ2_0, 64, 140, 128, "GroupedFusedMoEDownS8V2_Q2_0", 128},
 			{gguf.TypeQ5_0, 32, 140, 128, "GroupedFusedMoEDownS8V2_Q5_0", 128},

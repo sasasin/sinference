@@ -901,6 +901,10 @@ func GemmFP16Coop128x128Spec(wIsF32 bool) rdna4.KernelSpec {
 // Grid = (ceil(N/128), ceil(M/128), 1), localX = 256.
 // =========================================================================
 func GemmFP16F16XF32OutSpec() rdna4.KernelSpec {
+	return BuildGemmFP16F16X128x128RawSpec()
+}
+
+func gemmFP16F16XF32OutIRSpec() rdna4.KernelSpec {
 	b := ir.NewBuilder("GemmFP16_F16X_128x128", 256, 64)
 	smemA := b.DeclareShared(ir.TU32, 128*20)
 	smemB := b.DeclareShared(ir.TU32, 128*20)
