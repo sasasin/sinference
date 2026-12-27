@@ -299,7 +299,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 		copy(unsafe.Slice((*uint16)(bW.Ptr), len(wF16)), wF16)
 
 		pc1 := PrefillGemmF16XPushConst{XAddr: bX.Addr, WAddr: bW.Addr, YAddr: bY1.Addr, Y2Addr: bI1.Addr, M: M, N: N, K: K, Flags: 8}
-		dispatch("FusedHCDownInjectSingleRead", 384, (M+47)/48, 1, 1, unsafe.Pointer(&pc1), int(unsafe.Sizeof(pc1)))
+		dispatch("FusedHCDownInjectSingleRead", 512, (M+63)/64, 1, 1, unsafe.Pointer(&pc1), int(unsafe.Sizeof(pc1)))
 
 		pc2 := PrefillGemmF16XPushConst{XAddr: bX.Addr, WAddr: bW.Addr, YAddr: bY2.Addr, Y2Addr: bI2.Addr, M: M, N: N, K: K, Flags: 8}
 		dispatch("FusedHCDownInjectSmallT", 128, (M+15)/16, 21, 1, unsafe.Pointer(&pc2), int(unsafe.Sizeof(pc2)))

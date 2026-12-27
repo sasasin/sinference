@@ -93,7 +93,7 @@ func TestPrefillHCRawVsIRBitExact(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec.Reset()
-	_ = rec.DispatchDirectArgs(kRaw, 256, 1, 1, D/256, (T+31)/32, 1, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
+	_ = rec.DispatchDirectArgs(kRaw, 512, 1, 1, D/256, (T+63)/64, 1, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
 	_ = rec.Upload()
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatal(err)

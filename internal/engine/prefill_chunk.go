@@ -1207,7 +1207,7 @@ func (e *Engine) cmdPrefillHCRead(cb *hsa.PM4Recorder, ps *prefillState, T int, 
 		if T <= 1280 && ps.pHCDownInjSmall != nil {
 			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInjSmall, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), uint32((T+15)/16), (pcG.N+15)/16, 1)
 		} else {
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), uint32((T+47)/48), 1, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), uint32((T+63)/64), 1, 1)
 		}
 		e.hsaCtx.RecordBarrierCompute(cb)
 	} else {
@@ -1220,7 +1220,7 @@ func (e *Engine) cmdPrefillHCRead(cb *hsa.PM4Recorder, ps *prefillState, T int, 
 		if T <= 1280 && ps.pHCDownInjSmall != nil {
 			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInjSmall, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), uint32((T+15)/16), (pcG.N+15)/16, 1)
 		} else {
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), uint32((T+47)/48), 1, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), uint32((T+63)/64), 1, 1)
 		}
 		e.hsaCtx.RecordBarrierCompute(cb)
 	}
@@ -1234,7 +1234,7 @@ func (e *Engine) cmdPrefillHCRead(cb *hsa.PM4Recorder, ps *prefillState, T int, 
 		LoAddr: ws.Lo.Addr, WUpAddr: ws.WFP16.Addr, XNF16Addr: ws.Buf10K.Addr,
 		XOutAddr: ws.X.Addr, XS8Addr: xS8BDA, XScaleAddr: xScBDA, T: uint32(T),
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, ps.pHCUpMixQ256, unsafe.Pointer(&pcUpMix), uint64(uint32(unsafe.Sizeof(pcUpMix))), uint32(cfg.D/256), uint32((T+31)/32), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, ps.pHCUpMixQ256, unsafe.Pointer(&pcUpMix), uint64(uint32(unsafe.Sizeof(pcUpMix))), uint32(cfg.D/256), uint32((T+63)/64), 1)
 	e.hsaCtx.RecordBarrierCompute(cb)
 }
 

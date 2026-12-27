@@ -1164,7 +1164,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 				XOutAddr: bXOut.Addr, XS8Addr: bXS8.Addr, XScaleAddr: bXSc.Addr, T: T,
 			}
 			rec.Reset()
-			if err := rec.DispatchDirectArgs(k, 256, 1, 1, D/256, uint32((T+31)/32), 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+			if err := rec.DispatchDirectArgs(k, 512, 1, 1, D/256, uint32((T+63)/64), 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := rec.SubmitAndWait(q); err != nil {
