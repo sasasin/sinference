@@ -9,8 +9,8 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/quant"
-	"github.com/sasasin/sinference/internal/vk"
 )
 
 // Config holds Qwen3.8-Flash-Next Vision (27-layer ViT + qwen3vl_merger) hyperparameters.
@@ -42,15 +42,15 @@ type vitBlock struct {
 	ffnDownB   []float32
 }
 
-// Encoder holds the 27-layer ViT + qwen3vl_merger weights with Vulkan GPU compute pipelines & independent VkContext.
+// Encoder holds the 27-layer ViT + qwen3vl_merger weights with Raw HSA + RDNA4 ISA kernels & independent HSA Context.
 type Encoder struct {
 	Cfg           Config
 	LoadDurationS float64
 	VRAMBytes     uint64
 
 	mmFile   *gguf.File
-	vkCtx    *vk.Context // owns its own VkContext so Vision can be loaded/unloaded completely independently!
-	vramBufs []*vk.Buffer
+	hsaCtx   *hsa.Context // owns its own HSA Context so Vision can be loaded/unloaded completely independently
+	vramBufs []*hsa.Buffer
 	gpu      *gpuState
 
 	patchWSum []float32 // [1152 * 3 * 16 * 16] = patchW0 + patchW1
@@ -65,7 +65,7 @@ type Encoder struct {
 	blocks    []vitBlock
 }
 
-// Load opens mmproj GGUF, uploads its ~866 MiB weights into GPU VRAM, and builds the 5 Vulkan ViT compute pipelines.
+// Load opens mmproj GGUF, uploads its ~866 MiB weights into GPU VRAM, and builds the 5 RDNA4 ViT compute kernels.
 // Safe to run concurrently with Engine initialization; closes gate channel once VRAM is committed.
 func Load(mmprojPath string) (*Encoder, error) {
 	t0 := time.Now()
@@ -74,10 +74,10 @@ func Load(mmprojPath string) (*Encoder, error) {
 		return nil, fmt.Errorf("vision open %s: %w", mmprojPath, err)
 	}
 
-	vkCtx, err := vk.NewContext()
+	hsaCtx, err := hsa.NewContext()
 	if err != nil {
 		gf.Close()
-		return nil, fmt.Errorf("vision vk init: %w", err)
+		return nil, fmt.Errorf("vision hsa init: %w", err)
 	}
 
 	u64 := func(k string, def uint64) int {
@@ -117,28 +117,25 @@ func Load(mmprojPath string) (*Encoder, error) {
 	enc := &Encoder{
 		Cfg:    cfg,
 		mmFile: gf,
-		vkCtx:  vkCtx,
+		hsaCtx: hsaCtx,
 		blocks: make([]vitBlock, cfg.BlockCount),
 	}
 
-	// Upload the entire mmproj tensor data payload (~866 MiB) into a single ReBAR/DEVICE_LOCAL VRAM slab
-	// so Vision's real VRAM footprint (~866 MiB) is immediately reserved before Engine sizes Tier 1 Expert Cache!
+	// Upload the entire mmproj tensor data payload (~866 MiB) into a single VRAM slab
+	// so Vision's real VRAM footprint (~866 MiB) is immediately reserved before Engine sizes Tier 1 Expert Cache.
 	payloadSize := uint64(gf.FileSize) - gf.DataOffset
 	alignedSz := (payloadSize + 65535) &^ 65535
-	vramBuf, err := vkCtx.CreateBuffer(alignedSz, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	vramBuf, err := hsaCtx.AllocVRAM(alignedSz)
 	if err != nil {
-		vramBuf, err = vkCtx.CreateBuffer(alignedSz, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
-		if err != nil {
-			enc.Close()
-			return nil, fmt.Errorf("vision alloc VRAM (%d B): %w", alignedSz, err)
-		}
+		enc.Close()
+		return nil, fmt.Errorf("vision alloc VRAM (%d B): %w", alignedSz, err)
 	}
 	enc.vramBufs = append(enc.vramBufs, vramBuf)
 	enc.VRAMBytes = alignedSz
 
-	// Copy mmproj data directly into ReBAR VRAM (or via staging copy if non-ReBAR)
-	if ptr, err := vkCtx.MapBuffer(vramBuf); err == nil {
-		dst := unsafe.Slice((*byte)(ptr), payloadSize)
+	// Copy mmproj data directly into ReBAR VRAM (or via SDMA staging if CPU access unavailable)
+	if err := vramBuf.AllowCPUAccess(); err == nil {
+		dst := unsafe.Slice((*byte)(vramBuf.Ptr), payloadSize)
 		const chunk = 16 << 20
 		for off := uint64(0); off < payloadSize; off += chunk {
 			end := off + chunk
@@ -151,31 +148,14 @@ func Load(mmprojPath string) (*Encoder, error) {
 			}
 		}
 	} else {
-		// Non-ReBAR fallback: 16 MiB host staging buffer -> vkCmdCopyBuffer
 		const chunk = 16 << 20
-		stg, sErr := vkCtx.CreateBuffer(chunk, vk.BufUsageTransferSrc, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		stg, sErr := hsaCtx.AllocHostFine(chunk)
 		if sErr != nil {
 			enc.Close()
 			return nil, fmt.Errorf("vision staging buf: %w", sErr)
 		}
-		defer vkCtx.DestroyBuffer(stg)
-		sPtr, sErr := vkCtx.MapBuffer(stg)
-		if sErr != nil {
-			enc.Close()
-			return nil, fmt.Errorf("vision staging map: %w", sErr)
-		}
-		sBuf := unsafe.Slice((*byte)(sPtr), chunk)
-		cp, cErr := vkCtx.CreateCommandPool()
-		if cErr != nil {
-			enc.Close()
-			return nil, fmt.Errorf("vision copy pool: %w", cErr)
-		}
-		defer vkCtx.DestroyCommandPool(cp)
-		cb, cErr := vkCtx.AllocCommandBuffer(cp)
-		if cErr != nil {
-			enc.Close()
-			return nil, fmt.Errorf("vision copy cb: %w", cErr)
-		}
+		defer stg.Free()
+		sBuf := stg.Bytes()
 		for off := uint64(0); off < payloadSize; off += chunk {
 			sz := payloadSize - off
 			if sz > chunk {
@@ -185,12 +165,9 @@ func Load(mmprojPath string) (*Encoder, error) {
 				enc.Close()
 				return nil, fmt.Errorf("vision read chunk: %w", err)
 			}
-			_ = vkCtx.BeginCmd(cb, vk.CmdUsageOneTime)
-			vkCtx.CmdCopyBuffer(cb, stg, 0, vramBuf, off, sz)
-			_ = vkCtx.EndCmd(cb)
-			if err := vkCtx.SubmitAndWait(0, cb); err != nil {
+			if err := hsaCtx.SDMACopySync(unsafe.Add(vramBuf.Ptr, off), true, stg.Ptr, false, sz, 0); err != nil {
 				enc.Close()
-				return nil, fmt.Errorf("vision copy submit: %w", err)
+				return nil, fmt.Errorf("vision SDMA copy: %w", err)
 			}
 		}
 	}
@@ -327,23 +304,22 @@ func Load(mmprojPath string) (*Encoder, error) {
 	return enc, nil
 }
 
-// Close releases 100% of Vision VRAM (weights + GPU pipelines + scratch workspace) and closes the GGUF file.
+// Close releases 100% of Vision VRAM (weights + GPU executable + scratch workspace) and closes the GGUF file.
 func (e *Encoder) Close() {
 	if e == nil {
 		return
 	}
-	if e.vkCtx != nil {
-		_ = e.vkCtx.DeviceWaitIdle()
+	if e.hsaCtx != nil {
 		if e.gpu != nil {
-			e.gpu.destroy(e.vkCtx)
+			e.gpu.destroy()
 			e.gpu = nil
 		}
 		for _, b := range e.vramBufs {
-			e.vkCtx.DestroyBuffer(b)
+			b.Free()
 		}
 		e.vramBufs = nil
-		e.vkCtx.Close()
-		e.vkCtx = nil
+		e.hsaCtx.Close()
+		e.hsaCtx = nil
 	}
 	if e.mmFile != nil {
 		_ = e.mmFile.Close()
