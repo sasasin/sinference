@@ -86,10 +86,15 @@ type Context struct {
 	closed bool
 }
 
+var hsaRuntimeMu sync.Mutex
+
 // NewContext initializes libhsa-runtime64.so.1 via dlopen and discovers the gfx1201 GPU.
 func NewContext() (*Context, error) {
+	hsaRuntimeMu.Lock()
 	var env C.HsaEnv
-	if C.hsa_rt_init(&env) != 0 {
+	rc := C.hsa_rt_init(&env)
+	hsaRuntimeMu.Unlock()
+	if rc != 0 {
 		return nil, fmt.Errorf("hsa.NewContext: %s", C.GoString(&env.err[0]))
 	}
 	info := Info{
@@ -115,7 +120,9 @@ func (c *Context) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.closed {
+		hsaRuntimeMu.Lock()
 		C.hsa_rt_shutdown()
+		hsaRuntimeMu.Unlock()
 		c.closed = true
 	}
 }
