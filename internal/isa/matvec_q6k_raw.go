@@ -53,6 +53,8 @@ func buildMatVecQ6KRawCore(name string, numWaves, rowsPerWave, maxT int, dynamic
 		sNeg32           = 31
 		sRowsBytes       = 32
 		sHasNext         = 33
+		sRowSkipBytes    = 34 // (numWaves - 1) * sRowBytes for contiguous wave row striding
+		sPrefPending     = 35 // 1 once Pair420 prefetch has been issued in current pair_loop
 	)
 
 	// VGPR layout (all <= 96 VGPRs -> W/SM=16 full occupancy!):
@@ -118,19 +120,14 @@ func buildMatVecQ6KRawCore(name string, numWaves, rowsPerWave, maxT int, dynamic
 	a.VReadLaneB32(sSubID, vS1, rdna4.SImm(0))
 	a.VAndB32(vS0, rdna4.SImm(31), 0) // vS0 = lane (0..31)
 
-	// sRow = wgIdX * (numWaves * rowsPerWave) + sSubID * rowsPerWave
+	// sRow = wgIdX * (numWaves * rowsPerWave) + sSubID (interleaved across waves -> contiguous GDDR6 rows!)
 	wgRows := uint32(numWaves * rowsPerWave)
-	a.SMulI32Lit(sRow, 2, wgRows)
-	if rowsPerWave == 1 {
-		a.SAddCoU32(sRow, sRow, sSubID)
-	} else {
-		a.SMulI32Lit(sTmp0, sSubID, uint32(rowsPerWave))
-		a.SAddCoU32(sRow, sRow, sTmp0)
-	}
+	a.SMulI32Lit(sRowEnd, 2, wgRows)
+	a.SAddCoU32(sRow, sRowEnd, sSubID)
 	a.SCmpGeU32(sRow, sRows)
 	a.SCBranchSCC1("early_exit")
 
-	a.SAddCoU32(sRowEnd, sRow, rdna4.SImm(uint32(rowsPerWave)))
+	a.SAddCoU32(sRowEnd, sRowEnd, rdna4.SImm(wgRows))
 	a.SMinU32(sRowEnd, sRowEnd, sRows)
 
 	a.SLshrB32(sNPairs, sCols, rdna4.SImm(9))
@@ -139,6 +136,9 @@ func buildMatVecQ6KRawCore(name string, numWaves, rowsPerWave, maxT int, dynamic
 
 	a.SLshrB32(sTmp0, sCols, rdna4.SImm(8))
 	a.SMulI32Lit(sRowBytes, sTmp0, 210)
+	if rowsPerWave > 1 && numWaves > 1 {
+		a.SMulI32Lit(sRowSkipBytes, sRowBytes, uint32(numWaves-1))
+	}
 	a.SLshlB32(sColsBytes, sCols, rdna4.SImm(2))
 	a.SLshlB32(sRowsBytes, sRows, rdna4.SImm(2))
 	a.SMovB32Lit(sNeg32, 0xC2000000) // -32.0f
@@ -260,27 +260,48 @@ func buildMatVecQ6KRawCore(name string, numWaves, rowsPerWave, maxT int, dynamic
 		}
 	}
 
-	// 4b. Advance sP & sRowLo/Hi; prefetch next pair (p+1 of this row, OR p=0 of next row!) into vPref[0:3]
+	// 4b. Advance sP & sRowLo/Hi; decide sHasNext (1=next pair same row, 2=next row p=0, 0=none).
+	//     Crucially, for BatchT >= 3 we DEFER issuing emitLoadPair420() until right after the last X[t]
+	//     load is issued, so SWaitLoadCnt(0) on X[t] NEVER stalls on GDDR6 weight prefetch!
 	a.SAddCoU32(sP, sP, rdna4.SImm(1))
 	a.SAddCoU32Lit(sRowLo, sRowLo, 420)
 	a.SAddCoCiU32(sRowHi, sRowHi, rdna4.SImm(0))
 	a.SCmpLtU32(sP, sNPairs)
 	a.SCSelectB32(sHasNext, rdna4.SImm(1), rdna4.SImm(0))
 	if rowsPerWave > 1 {
-		// On last pair of row r, if r+1 < sRowEnd, STILL prefetch row r+1's p=0!
 		a.SCmpEqU32(sHasNext, rdna4.SImm(1))
-		a.SCBranchSCC1("do_pref")
-		a.SAddCoU32(sTmp0, sRow, rdna4.SImm(1))
+		a.SCBranchSCC1("has_next_done")
+		a.SAddCoU32(sTmp0, sRow, rdna4.SImm(uint32(numWaves)))
 		a.SCmpLtU32(sTmp0, sRowEnd)
-		a.SCBranchSCC0("skip_pref")
-		a.SMovB32(sHasNext, rdna4.SImm(2)) // 2 = prefetched next row's p=0!
-		a.Label("do_pref")
+		a.SCBranchSCC0("has_next_done")
+		if numWaves > 1 {
+			a.SAddCoU32(sRowLo, sRowLo, sRowSkipBytes)
+			a.SAddCoCiU32(sRowHi, sRowHi, rdna4.SImm(0))
+		}
+		a.SMovB32(sHasNext, rdna4.SImm(2)) // 2 = next interleaved row's p=0!
+		a.Label("has_next_done")
+	}
+
+	// If BatchT <= 2 (so no further X loads will follow), issue Pair420 prefetch RIGHT NOW!
+	a.SMovB32(sPrefPending, rdna4.SImm(0))
+	if maxT <= 2 {
+		a.SCmpEqU32(sHasNext, rdna4.SImm(0))
+		a.SCBranchSCC1("skip_pref_early")
 		emitLoadPair420()
-		a.Label("skip_pref")
+		a.SMovB32(sPrefPending, rdna4.SImm(1))
+		a.Label("skip_pref_early")
 	} else {
-		a.SCBranchSCC0("skip_pref")
+		if dynamicT {
+			a.SCmpLeU32(sBatchT, rdna4.SImm(2))
+			a.SCBranchSCC0("skip_pref_early")
+		} else {
+			a.SBranch("skip_pref_early")
+		}
+		a.SCmpEqU32(sHasNext, rdna4.SImm(0))
+		a.SCBranchSCC1("skip_pref_early")
 		emitLoadPair420()
-		a.Label("skip_pref")
+		a.SMovB32(sPrefPending, rdna4.SImm(1))
+		a.Label("skip_pref_early")
 	}
 
 	// 4c. Read all pair p Q6_K operands from per-wave LDS in one burst (uses vQ[0:5] temporarily)
@@ -309,45 +330,47 @@ func buildMatVecQ6KRawCore(name string, numWaves, rowsPerWave, maxT int, dynamic
 		a.VMulF32(vSc+i, rdna4.VReg(vD), vSc+i)
 	}
 
-	// Decode all 16 Q6_K weights into vQ[0..15]:
-	//   vQ[0..3]=q1[0..3], vQ[4..7]=q2[0..3], vQ[8..11]=q3[0..3], vQ[12..15]=q4[0..3]
+	// Decode all 16 Q6_K weights into vQ[0..15] (exact integers -32..31!).
+	// For dynamicT (CoopFP16V2), pack exact integer weights into 8 FP16x2 VGPRs vQ[0..7] (ZERO weight loss!)
+	// and use native VDot2F32F16 (cuts dot FMAs in HALF while freeing vQ[8..15] for X packing scratch!).
 	for k := uint32(0); k < 4; k++ {
 		sh := k * 8
 		a.VBfeU32(vS0, rdna4.VReg(vQl0W), rdna4.SImm(sh), rdna4.SImm(8))
 		a.VBfeU32(vS1, rdna4.VReg(vQl32W), rdna4.SImm(sh), rdna4.SImm(8))
 		a.VBfeU32(vS2, rdna4.VReg(vQhW), rdna4.SImm(sh), rdna4.SImm(8))
 
-		// q1[k] = float((ql0 & 0xF) | ((qh & 3) << 4)) - 32.0
 		a.VAndB32(vS3, rdna4.SImm(15), vS0)
 		a.VAndB32(vD, rdna4.SImm(3), vS2)
 		a.VLshlAddU32(vS3, rdna4.VReg(vD), rdna4.SImm(4), rdna4.VReg(vS3))
 		a.VCvtF32U32(vQ+0+k, rdna4.VReg(vS3))
 		a.VAddF32(vQ+0+k, sNeg32, vQ+0+k)
 
-		// q2[k] = float((ql32 & 0xF) | (((qh >> 2) & 3) << 4)) - 32.0
 		a.VAndB32(vS3, rdna4.SImm(15), vS1)
 		a.VBfeU32(vD, rdna4.VReg(vS2), rdna4.SImm(2), rdna4.SImm(2))
 		a.VLshlAddU32(vS3, rdna4.VReg(vD), rdna4.SImm(4), rdna4.VReg(vS3))
 		a.VCvtF32U32(vQ+4+k, rdna4.VReg(vS3))
 		a.VAddF32(vQ+4+k, sNeg32, vQ+4+k)
 
-		// q3[k] = float((ql0 >> 4) | (((qh >> 4) & 3) << 4)) - 32.0
 		a.VLshrrevB32(vS3, rdna4.SImm(4), vS0)
 		a.VBfeU32(vD, rdna4.VReg(vS2), rdna4.SImm(4), rdna4.SImm(2))
 		a.VLshlAddU32(vS3, rdna4.VReg(vD), rdna4.SImm(4), rdna4.VReg(vS3))
 		a.VCvtF32U32(vQ+8+k, rdna4.VReg(vS3))
 		a.VAddF32(vQ+8+k, sNeg32, vQ+8+k)
 
-		// q4[k] = float((ql32 >> 4) | ((qh >> 6) << 4)) - 32.0
 		a.VLshrrevB32(vS3, rdna4.SImm(4), vS1)
 		a.VLshrrevB32(vD, rdna4.SImm(6), vS2)
 		a.VLshlAddU32(vS3, rdna4.VReg(vD), rdna4.SImm(4), rdna4.VReg(vS3))
 		a.VCvtF32U32(vQ+12+k, rdna4.VReg(vS3))
 		a.VAddF32(vQ+12+k, sNeg32, vQ+12+k)
 	}
+	if dynamicT {
+		for p := uint32(0); p < 8; p++ {
+			a.VCvtPkRtzF16F32(vQ+p, rdna4.VReg(vQ+p*2+0), vQ+p*2+1)
+		}
+	}
 
-	// Wait ONLY for X[0] (& X[1] if preloaded) while keeping p+1's 2 weight loads in flight in GDDR6!
-	a.SCmpEqU32(sHasNext, rdna4.SImm(0))
+	// Wait ONLY for X[0] (& X[1] if preloaded), keeping Pair420 in flight if already issued!
+	a.SCmpEqU32(sPrefPending, rdna4.SImm(0))
 	a.SCBranchSCC1("wait_x0_last")
 	a.SWaitLoadCnt(2)
 	a.SBranch("wait_x0_done")
@@ -356,6 +379,29 @@ func buildMatVecQ6KRawCore(name string, numWaves, rowsPerWave, maxT int, dynamic
 	a.Label("wait_x0_done")
 
 	emitDotToken := func(t uint32, vXSrc uint32) {
+		if dynamicT {
+			// Pack 16 F32 X values into vQ[8..15] (free!) & compute 4 quadrants via 8x VDot2F32F16!
+			for p := uint32(0); p < 8; p++ {
+				a.VCvtPkRtzF16F32(vQ+8+p, rdna4.VReg(vXSrc+p*2+0), vXSrc+p*2+1)
+			}
+			a.VMovB32(vS0, rdna4.SImm(0))
+			a.VMovB32(vS1, rdna4.SImm(0))
+			a.VMovB32(vS2, rdna4.SImm(0))
+			a.VMovB32(vS3, rdna4.SImm(0))
+			a.VDot2F32F16(vS0, rdna4.VReg(vQ+0), rdna4.VReg(vQ+8), rdna4.VReg(vS0))
+			a.VDot2F32F16(vS1, rdna4.VReg(vQ+2), rdna4.VReg(vQ+10), rdna4.VReg(vS1))
+			a.VDot2F32F16(vS2, rdna4.VReg(vQ+4), rdna4.VReg(vQ+12), rdna4.VReg(vS2))
+			a.VDot2F32F16(vS3, rdna4.VReg(vQ+6), rdna4.VReg(vQ+14), rdna4.VReg(vS3))
+			a.VDot2F32F16(vS0, rdna4.VReg(vQ+1), rdna4.VReg(vQ+9), rdna4.VReg(vS0))
+			a.VDot2F32F16(vS1, rdna4.VReg(vQ+3), rdna4.VReg(vQ+11), rdna4.VReg(vS1))
+			a.VDot2F32F16(vS2, rdna4.VReg(vQ+5), rdna4.VReg(vQ+13), rdna4.VReg(vS2))
+			a.VDot2F32F16(vS3, rdna4.VReg(vQ+7), rdna4.VReg(vQ+15), rdna4.VReg(vS3))
+			a.VFmacF32(t, rdna4.VReg(vSc+0), vS0)
+			a.VFmacF32(t, rdna4.VReg(vSc+1), vS1)
+			a.VFmacF32(t, rdna4.VReg(vSc+2), vS2)
+			a.VFmacF32(t, rdna4.VReg(vSc+3), vS3)
+			return
+		}
 		a.VMulF32(vS0, rdna4.VReg(vQ+0), vXSrc+0)
 		a.VMulF32(vS1, rdna4.VReg(vQ+4), vXSrc+4)
 		a.VMulF32(vS2, rdna4.VReg(vQ+8), vXSrc+8)
@@ -372,10 +418,11 @@ func buildMatVecQ6KRawCore(name string, numWaves, rowsPerWave, maxT int, dynamic
 		a.VFmacF32(t, rdna4.VReg(vSc+3), vS3)
 	}
 
-	// Token 0 dot product (always executed; vX0 ready)
+	// Token 0 dot product (always executed; vX0 ready; vX1 already holds token 1 if BatchT >= 2!)
 	emitDotToken(0, vX0)
 
-	// Tokens 1 .. maxT-1 with ping-pong X prefetch (vX1 already holds token 1!)
+	// Tokens 1 .. maxT-1: ping-pong X loads BEFORE Pair420; issue Pair420 RIGHT AFTER the last X[BatchT-1]
+	// load so SWaitLoadCnt(2) waits ONLY for X while Pair420 overlaps the last 2 tokens!
 	if maxT > 1 {
 		if dynamicT {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(1))
@@ -386,12 +433,18 @@ func buildMatVecQ6KRawCore(name string, numWaves, rowsPerWave, maxT int, dynamic
 			if t&1 == 0 {
 				curX, nxtX = vX0, vX1
 			}
-			// Wait for curX FIRST (only for t>=2; t==1 already arrived before token 0).
-			// Crucially, wait BEFORE issuing X[t+1] so we NEVER stall on X[t+1]!
+			// Wait for curX (for t>=2; t==1 already arrived before token 0).
+			// If Pair420 was already issued right after the last X, use SWaitLoadCnt(2) to keep it in flight!
 			if t >= 2 {
+				a.SCmpEqU32(sPrefPending, rdna4.SImm(0))
+				a.SCBranchSCC1(fmt.Sprintf("wt_x0_%d", t))
+				a.SWaitLoadCnt(2)
+				a.SBranch(fmt.Sprintf("wt_xd_%d", t))
+				a.Label(fmt.Sprintf("wt_x0_%d", t))
 				a.SWaitLoadCnt(0)
+				a.Label(fmt.Sprintf("wt_xd_%d", t))
 			}
-			// Issue X[t+1] into nxtX (overlaps with token t's 20 FMAs!)
+			// Issue X[t+1] into nxtX (now free because token t-1 already consumed nxtX!)
 			if int(t+1) < maxT {
 				if dynamicT {
 					a.SCmpLeU32(sBatchT, rdna4.SImm(t+1))
@@ -404,9 +457,18 @@ func buildMatVecQ6KRawCore(name string, numWaves, rowsPerWave, maxT int, dynamic
 				a.GlobalLoadB128(nxtX+4, vXOff, sTokXLo, 128)
 				a.GlobalLoadB128(nxtX+8, vXOff, sTokXLo, 256)
 				a.GlobalLoadB128(nxtX+12, vXOff, sTokXLo, 384)
+				// If t+1 is the LAST token (t+2 == sBatchT) and sHasNext != 0, issue Pair420 NOW!
 				if dynamicT {
-					a.Label(fmt.Sprintf("skip_xpre_%d", t))
+					a.SCmpEqU32(sBatchT, rdna4.SImm(t+2))
+					a.SCBranchSCC0(fmt.Sprintf("skip_xpre_%d", t))
+				} else if int(t+2) != maxT {
+					a.SBranch(fmt.Sprintf("skip_xpre_%d", t))
 				}
+				a.SCmpEqU32(sHasNext, rdna4.SImm(0))
+				a.SCBranchSCC1(fmt.Sprintf("skip_xpre_%d", t))
+				emitLoadPair420()
+				a.SMovB32(sPrefPending, rdna4.SImm(1))
+				a.Label(fmt.Sprintf("skip_xpre_%d", t))
 			}
 			emitDotToken(t, curX)
 			if dynamicT && int(t+1) < maxT {
@@ -462,7 +524,7 @@ func buildMatVecQ6KRawCore(name string, numWaves, rowsPerWave, maxT int, dynamic
 	}
 
 	if rowsPerWave > 1 {
-		a.SAddCoU32(sRow, sRow, rdna4.SImm(1))
+		a.SAddCoU32(sRow, sRow, rdna4.SImm(uint32(numWaves)))
 		a.SCmpLtU32(sRow, sRowEnd)
 		a.SCBranchSCC1("row_loop")
 	}

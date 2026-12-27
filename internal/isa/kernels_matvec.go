@@ -370,6 +370,10 @@ func MatVecF32_BatchSpec(batchT int) rdna4.KernelSpec {
 // MatVecBF16_BatchSpec computes Y[t, row] = scale * (W_bf16[row] . X[t]) for batchT tokens simultaneously.
 // Grid = (ceil(Rows/4), 1, 1), localX = 128.
 func MatVecBF16_BatchSpec(batchT int) rdna4.KernelSpec {
+	return BuildMatVecBF16BatchRawSpec(batchT)
+}
+
+func matVecBF16BatchIRUnused(batchT int) rdna4.KernelSpec {
 	if batchT < 1 {
 		batchT = 1
 	}

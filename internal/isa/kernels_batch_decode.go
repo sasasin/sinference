@@ -26,6 +26,10 @@ type HCWriteNormBatchPushConst struct {
 
 // HCWriteNormBatchSpec runs Grid = (4, T, 1), local_size_x = 256.
 func HCWriteNormBatchSpec() rdna4.KernelSpec {
+	return BuildHCWriteNormBatchRawSpec()
+}
+
+func hcWriteNormBatchIRUnused() rdna4.KernelSpec {
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeF32,
@@ -457,6 +461,10 @@ type GDNRecurrenceBatchPushConst struct {
 // GDNRecurrenceBatchSpec executes all 48 value heads across T tokens causally in ONE dispatch.
 // Register-resident 512-thread design (48 WGs x 512 threads = 4 ki-strips x 128 vi).
 func GDNRecurrenceBatchSpec() rdna4.KernelSpec {
+	return BuildGDNRecurrenceBatchRawSpec()
+}
+
+func gdnRecurrenceBatchIRUnused() rdna4.KernelSpec {
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32,

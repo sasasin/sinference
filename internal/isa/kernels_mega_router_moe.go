@@ -89,6 +89,12 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 	} else if batchT == 6 {
 		localX = 192
 		numWaves = 6
+	} else if batchT == 7 {
+		localX = 224
+		numWaves = 7
+	} else if batchT == 8 {
+		localX = 256
+		numWaves = 8
 	}
 	maxSlots := uint32(maxT * 10)
 	logWaves := uint32(maxT)
@@ -103,11 +109,11 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68, 72, 80, 88}
 	kb := NewKB(fmt.Sprintf("GPURouterPlan_B%d", batchT), localX, pcTypes, pcOffs)
 
-	fastFixedT := batchT >= 1 && batchT <= 6
-	var smemLog ir.SharedArray
-	if !fastFixedT {
-		smemLog = kb.DeclareSharedF32(logWaves * 512)
-	}
+	// Use register-only Top-10 + parallel wave-prefix-sum dedup for ALL batchT (including dynamic T=0..16)!
+	// For dynamic T=0 (localX=256 = 8 waves), Step 1 loops t = subID; t < dynT; t += 8 (<=2 iters, 0 smemLog spill!)
+	// and Step 2 uses 5 parallel dedup waves (5*32 = 160 = maxSlots), eliminating the slow lid==0 serial loop!
+	fastParallel := true
+	_ = logWaves
 	smemTopID := kb.DeclareSharedU32(maxSlots)
 	smemTopVal := kb.DeclareSharedF32(maxSlots)
 	smemTopWt := kb.DeclareSharedF32(maxSlots)
@@ -121,16 +127,12 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 	smemHasMiss := kb.DeclareSharedU32(uint32(maxT))
 	smemNextSeq := kb.DeclareSharedU32(1)
 
-	var smemSlot, smemUCnt, smemUniqIdx, smemSubIdx ir.SharedArray
+	var smemUCnt, smemUniqIdx, smemSubIdx ir.SharedArray
 	var smemHitPref, smemMissPref, smemWaveTot ir.SharedArray
 	if !isSingle {
-		if !fastFixedT {
-			smemSlot = kb.DeclareSharedU32(512)
-		} else {
-			smemHitPref = kb.DeclareSharedU32(maxSlots + 1)
-			smemMissPref = kb.DeclareSharedU32(maxSlots + 1)
-			smemWaveTot = kb.DeclareSharedU32(8)
-		}
+		smemHitPref = kb.DeclareSharedU32(maxSlots + 1)
+		smemMissPref = kb.DeclareSharedU32(maxSlots + 1)
+		smemWaveTot = kb.DeclareSharedU32(24) // 3 arrays x 8 waves (hTot[0..7], mTot[8..15], uTot[16..23])
 		smemUCnt = kb.DeclareSharedU32(maxSlots)
 		smemUniqIdx = kb.DeclareSharedU32(maxSlots)
 		smemSubIdx = kb.DeclareSharedU32(maxSlots)
@@ -140,13 +142,13 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 	vNumUniq := kb.DeclareLocal(ir.TU32, kb.C0)
 	vMissCnt := kb.DeclareLocal(ir.TU32, kb.C0)
 	var vLog [16]ir.LocalVar
-	if fastFixedT {
+	if fastParallel {
 		for e := 0; e < 16; e++ {
 			vLog[e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 		}
 	}
 	var vLeader, vSub, vUCntLocal, vIsNew, vHEx, vMEx, vUEx, vMyHit, vMyMiss, vPrevCnt, vUCntTmp ir.LocalVar
-	if !isSingle && fastFixedT {
+	if !isSingle && fastParallel {
 		vLeader = kb.DeclareLocal(ir.TU32, kb.C0)
 		vSub = kb.DeclareLocal(ir.TU32, kb.C0)
 		vUCntLocal = kb.DeclareLocal(ir.TU32, kb.C1)
@@ -191,115 +193,69 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 		dynT = kb.ArgU32(8)
 	}
 	totalSlots := kb.IMul(dynT, c10)
+	_ = cNone
 
-	if !isSingle && !fastFixedT {
-		kb.ForU32(lid, c512, cLocalX, func(i ir.Val) {
-			kb.StoreShared(smemSlot, i, cNone)
+	// Step 1: Register-only Top-10 selection + parallel 10-lane softmax per token (0 smemLog LDS spill!).
+	emitTop10Tok := func(t ir.Val) {
+		rOffV4 := kb.IMul(t, c128)
+		var logIdx [16]ir.Val
+		for g := uint32(0); g < 4; g++ {
+			iv4 := kb.IAdd(lane, kb.U32(g*32))
+			v4 := kb.LoadVec4F32(routerAddr, kb.IAdd(rOffV4, iv4))
+			baseIdx := kb.Shl(iv4, kb.C2)
+			for c := uint32(0); c < 4; c++ {
+				e := g*4 + c
+				kb.StoreLocal(vLog[e], kb.Extract(v4, c))
+				logIdx[e] = kb.IAdd(baseIdx, kb.U32(c))
+			}
+		}
+
+		tBase10 := kb.IMul(t, c10)
+		kb.ForU32(kb.C0, c10, kb.C1, func(k ir.Val) {
+			bestV := kb.LoadLocal(vLog[0])
+			bestID := logIdx[0]
+			for e := 1; e < 16; e++ {
+				v := kb.LoadLocal(vLog[e])
+				better := kb.FGt(v, bestV)
+				bestV = kb.Select(better, v, bestV)
+				bestID = kb.Select(better, logIdx[e], bestID)
+			}
+			maxV := kb.SubgroupFMax(bestV)
+			candID := kb.Select(kb.FEq(bestV, maxV), bestID, c512)
+			winID := kb.SubgroupUMin(candID)
+			kb.If(kb.IEq(lane, kb.C0), func() {
+				outIdx := kb.IAdd(tBase10, k)
+				kb.StoreShared(smemTopID, outIdx, winID)
+				kb.StoreShared(smemTopVal, outIdx, maxV)
+				kb.StoreShared(smemTokIdx, outIdx, t)
+			})
+			for e := 0; e < 16; e++ {
+				cur := kb.LoadLocal(vLog[e])
+				kb.StoreLocal(vLog[e], kb.Select(kb.IEq(logIdx[e], winID), cNegInf, cur))
+			}
+		})
+		kb.SubgroupBarrier()
+
+		maxR := kb.LoadShared(smemTopVal, tBase10)
+		inTop10 := kb.ULt(lane, c10)
+		safeLane := kb.Select(inTop10, lane, kb.C0)
+		valK := kb.LoadShared(smemTopVal, kb.IAdd(tBase10, safeLane))
+		evK := kb.Select(inTop10, kb.Exp(kb.FSub(valK, maxR)), kb.CF0)
+		sumExp := kb.SubgroupFAdd(evK)
+		kb.If(inTop10, func() {
+			kb.StoreShared(smemTopWt, kb.IAdd(tBase10, lane), kb.FDiv(evK, sumExp))
+		})
+		kb.If(kb.IEq(lane, kb.C0), func() {
+			kb.StoreShared(smemShSc, t, kb.Sigmoid(kb.LoadF32(shDotAddr, t)))
 		})
 	}
-
-	// Step 1: Top-10 selection + parallel 10-lane softmax per token.
-	if fastFixedT {
+	if batchT >= 1 && batchT <= 8 {
 		kb.If(kb.ULt(subID, dynT), func() {
-			t := subID
-			rOffV4 := kb.IMul(t, c128)
-			var logIdx [16]ir.Val
-			for g := uint32(0); g < 4; g++ {
-				iv4 := kb.IAdd(lane, kb.U32(g*32))
-				v4 := kb.LoadVec4F32(routerAddr, kb.IAdd(rOffV4, iv4))
-				baseIdx := kb.Shl(iv4, kb.C2)
-				for c := uint32(0); c < 4; c++ {
-					e := g*4 + c
-					kb.StoreLocal(vLog[e], kb.Extract(v4, c))
-					logIdx[e] = kb.IAdd(baseIdx, kb.U32(c))
-				}
-			}
-
-			tBase10 := kb.IMul(t, c10)
-			kb.ForU32(kb.C0, c10, kb.C1, func(k ir.Val) {
-				bestV := kb.LoadLocal(vLog[0])
-				bestID := logIdx[0]
-				for e := 1; e < 16; e++ {
-					v := kb.LoadLocal(vLog[e])
-					better := kb.FGt(v, bestV)
-					bestV = kb.Select(better, v, bestV)
-					bestID = kb.Select(better, logIdx[e], bestID)
-				}
-				maxV := kb.SubgroupFMax(bestV)
-				candID := kb.Select(kb.FEq(bestV, maxV), bestID, c512)
-				winID := kb.SubgroupUMin(candID)
-				kb.If(kb.IEq(lane, kb.C0), func() {
-					outIdx := kb.IAdd(tBase10, k)
-					kb.StoreShared(smemTopID, outIdx, winID)
-					kb.StoreShared(smemTopVal, outIdx, maxV)
-					kb.StoreShared(smemTokIdx, outIdx, t)
-				})
-				for e := 0; e < 16; e++ {
-					cur := kb.LoadLocal(vLog[e])
-					kb.StoreLocal(vLog[e], kb.Select(kb.IEq(logIdx[e], winID), cNegInf, cur))
-				}
-			})
-			kb.SubgroupBarrier()
-
-			maxR := kb.LoadShared(smemTopVal, tBase10)
-			inTop10 := kb.ULt(lane, c10)
-			safeLane := kb.Select(inTop10, lane, kb.C0)
-			valK := kb.LoadShared(smemTopVal, kb.IAdd(tBase10, safeLane))
-			evK := kb.Select(inTop10, kb.Exp(kb.FSub(valK, maxR)), kb.CF0)
-			sumExp := kb.SubgroupFAdd(evK)
-			kb.If(inTop10, func() {
-				kb.StoreShared(smemTopWt, kb.IAdd(tBase10, lane), kb.FDiv(evK, sumExp))
-			})
-			kb.If(kb.IEq(lane, kb.C0), func() {
-				kb.StoreShared(smemShSc, t, kb.Sigmoid(kb.LoadF32(shDotAddr, t)))
-			})
+			emitTop10Tok(subID)
 		})
 	} else {
-		waveLogOff := kb.IMul(subID, c512)
 		kb.ForU32(subID, dynT, cNumWaves, func(t ir.Val) {
-			rOffV4 := kb.IMul(t, c128)
-			kb.ForU32(lane, c128, kb.C32, func(iv4 ir.Val) {
-				v4 := kb.LoadVec4F32(routerAddr, kb.IAdd(rOffV4, iv4))
-				base := kb.IAdd(waveLogOff, kb.Shl(iv4, kb.C2))
-				kb.StoreShared(smemLog, base, kb.Extract(v4, 0))
-				kb.StoreShared(smemLog, kb.IAdd(base, kb.C1), kb.Extract(v4, 1))
-				kb.StoreShared(smemLog, kb.IAdd(base, kb.C2), kb.Extract(v4, 2))
-				kb.StoreShared(smemLog, kb.IAdd(base, kb.C3), kb.Extract(v4, 3))
-			})
-			kb.SubgroupBarrier()
-
-			tBase10 := kb.IMul(t, c10)
-			kb.ForU32(kb.C0, c10, kb.C1, func(k ir.Val) {
-				bestV, bestID := kb.ForU32AccumPairF32U32(lane, c512, kb.C32, cNegInf, c512, func(i, accV, accID ir.Val) (ir.Val, ir.Val) {
-					v := kb.LoadShared(smemLog, kb.IAdd(waveLogOff, i))
-					better := kb.FGt(v, accV)
-					return kb.Select(better, v, accV), kb.Select(better, i, accID)
-				})
-				maxV := kb.SubgroupFMax(bestV)
-				candID := kb.Select(kb.FEq(bestV, maxV), bestID, c512)
-				winID := kb.SubgroupUMin(candID)
-				kb.If(kb.IEq(lane, kb.C0), func() {
-					outIdx := kb.IAdd(tBase10, k)
-					kb.StoreShared(smemTopID, outIdx, winID)
-					kb.StoreShared(smemTopVal, outIdx, maxV)
-					kb.StoreShared(smemTokIdx, outIdx, t)
-					kb.StoreShared(smemLog, kb.IAdd(waveLogOff, winID), cNegInf)
-				})
-				kb.SubgroupBarrier()
-			})
-
-			maxR := kb.LoadShared(smemTopVal, tBase10)
-			inTop10 := kb.ULt(lane, c10)
-			safeLane := kb.Select(inTop10, lane, kb.C0)
-			valK := kb.LoadShared(smemTopVal, kb.IAdd(tBase10, safeLane))
-			evK := kb.Select(inTop10, kb.Exp(kb.FSub(valK, maxR)), kb.CF0)
-			sumExp := kb.SubgroupFAdd(evK)
-			kb.If(inTop10, func() {
-				kb.StoreShared(smemTopWt, kb.IAdd(tBase10, lane), kb.FDiv(evK, sumExp))
-			})
-			kb.If(kb.IEq(lane, kb.C0), func() {
-				kb.StoreShared(smemShSc, t, kb.Sigmoid(kb.LoadF32(shDotAddr, t)))
-			})
+			emitTop10Tok(t)
 		})
 	}
 
@@ -357,8 +313,8 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 
 	kb.WorkgroupBarrier()
 
-	// Step 2: Deduplication & slot assignment.
-	if !isSingle && fastFixedT {
+	// Step 2: Parallel multi-wave deduplication & slot assignment (for all !isSingle, including dynamic T=1..16!).
+	if !isSingle {
 		kb.StoreLocal(vLeader, kb.C0)
 		kb.StoreLocal(vSub, kb.C0)
 		kb.StoreLocal(vUCntLocal, kb.C1)
@@ -366,7 +322,8 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 		kb.StoreLocal(vMyHit, kb.C0)
 		kb.StoreLocal(vMyMiss, kb.C0)
 
-		kb.If(kb.ULt(subID, kb.C2), func() {
+		dedupWaves := (maxSlots + 31) / 32 // 2 for T<=6, 3 for T=7..8, 5 for dyn T=16!
+		kb.If(kb.ULt(subID, kb.U32(dedupWaves)), func() {
 			inSlots := kb.ULt(lid, totalSlots)
 			safeI := kb.Select(inSlots, lid, kb.C0)
 			hFlag := kb.Select(inSlots, kb.LoadShared(smemIsHit, safeI), kb.C0)
@@ -421,8 +378,8 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 
 			kb.If(kb.IEq(lane, kb.C0), func() {
 				kb.StoreShared(smemWaveTot, subID, hTot)
-				kb.StoreShared(smemWaveTot, kb.IAdd(kb.C2, subID), mTot)
-				kb.StoreShared(smemWaveTot, kb.IAdd(kb.C4, subID), uTot)
+				kb.StoreShared(smemWaveTot, kb.IAdd(kb.C8, subID), mTot)
+				kb.StoreShared(smemWaveTot, kb.IAdd(kb.U32(16), subID), uTot)
 			})
 		})
 		kb.WorkgroupBarrier()
@@ -432,10 +389,15 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 			kb.StoreShared(smemMissPref, kb.C0, kb.C0)
 		})
 		kb.If(kb.ULt(lid, totalSlots), func() {
-			isW1 := kb.IEq(subID, kb.C1)
-			hOff := kb.Select(isW1, kb.LoadShared(smemWaveTot, kb.C0), kb.C0)
-			mOff := kb.Select(isW1, kb.LoadShared(smemWaveTot, kb.C2), kb.C0)
-			uOff := kb.Select(isW1, kb.LoadShared(smemWaveTot, kb.C4), kb.C0)
+			hOff := kb.C0
+			mOff := kb.C0
+			uOff := kb.C0
+			for w := uint32(0); w < dedupWaves-1; w++ {
+				gtW := kb.UGt(subID, kb.U32(w))
+				hOff = kb.Select(gtW, kb.IAdd(hOff, kb.LoadShared(smemWaveTot, kb.U32(w))), hOff)
+				mOff = kb.Select(gtW, kb.IAdd(mOff, kb.LoadShared(smemWaveTot, kb.U32(8+w))), mOff)
+				uOff = kb.Select(gtW, kb.IAdd(uOff, kb.LoadShared(smemWaveTot, kb.U32(16+w))), uOff)
+			}
 			hFlag := kb.LoadLocal(vMyHit)
 			mFlag := kb.LoadLocal(vMyMiss)
 
@@ -478,9 +440,14 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 			kb.StoreU32(rangeAddr, kb.IAdd(rg32, kb.C3), kb.C0)
 		})
 		kb.If(kb.IEq(lid, kb.C0), func() {
-			totHits := kb.IAdd(kb.LoadShared(smemWaveTot, kb.C0), kb.LoadShared(smemWaveTot, kb.C1))
-			missCnt := kb.IAdd(kb.LoadShared(smemWaveTot, kb.C2), kb.LoadShared(smemWaveTot, kb.C3))
-			numUniq := kb.IAdd(kb.LoadShared(smemWaveTot, kb.C4), kb.LoadShared(smemWaveTot, kb.C5))
+			totHits := kb.LoadShared(smemWaveTot, kb.C0)
+			missCnt := kb.LoadShared(smemWaveTot, kb.C8)
+			numUniq := kb.LoadShared(smemWaveTot, kb.U32(16))
+			for w := uint32(1); w < dedupWaves; w++ {
+				totHits = kb.IAdd(totHits, kb.LoadShared(smemWaveTot, kb.U32(w)))
+				missCnt = kb.IAdd(missCnt, kb.LoadShared(smemWaveTot, kb.U32(8+w)))
+				numUniq = kb.IAdd(numUniq, kb.LoadShared(smemWaveTot, kb.U32(16+w)))
+			}
 			kb.StoreLocal(vTotHits, totHits)
 			kb.StoreLocal(vMissCnt, missCnt)
 			kb.StoreLocal(vNumUniq, numUniq)
@@ -504,91 +471,51 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 			kb.StoreU32(outAddr, kb.C3, numUniq, ir.MemSystemScope)
 		})
 	} else {
+		// isSingle (batchT == 1): 10 slots only -> fast lid==0 loop
 		kb.If(kb.IEq(lid, kb.C0), func() {
 			kb.StoreLocal(vTotHits, kb.C0)
 			kb.StoreLocal(vNumUniq, kb.C0)
 			kb.StoreLocal(vMissCnt, kb.C0)
 
-			kb.ForU32(kb.C0, dynT, kb.C1, func(t ir.Val) {
-				startHit := kb.LoadLocal(vTotHits)
-				startMiss := kb.LoadLocal(vMissCnt)
-				tBase10 := kb.IMul(t, c10)
-
-				kb.ForU32(kb.C0, c10, kb.C1, func(k ir.Val) {
-					idx10 := kb.IAdd(tBase10, k)
-					isHit := kb.INe(kb.LoadShared(smemIsHit, idx10), kb.C0)
-					kb.IfElse(isHit, func() {
-						hit := kb.LoadLocal(vTotHits)
-						kb.StoreShared(smemHitIdx, idx10, hit)
-						kb.StoreLocal(vTotHits, kb.IAdd(hit, kb.C1))
-
-						if !isSingle {
-							eid := kb.LoadShared(smemTopID, idx10)
-							curSlot := kb.LoadShared(smemSlot, eid)
-							kb.If(kb.INe(curSlot, cNone), func() {
-								cnt := kb.LoadShared(smemUCnt, curSlot)
-								kb.If(kb.UGe(cnt, kb.C4), func() {
-									kb.StoreShared(smemSlot, eid, cNone)
-								})
-							})
-							curSlot2 := kb.LoadShared(smemSlot, eid)
-							kb.IfElse(kb.IEq(curSlot2, cNone), func() {
-								u := kb.LoadLocal(vNumUniq)
-								kb.StoreLocal(vNumUniq, kb.IAdd(u, kb.C1))
-								kb.StoreShared(smemSlot, eid, u)
-								kb.StoreShared(smemUCnt, u, kb.C1)
-								kb.StoreShared(smemUniqIdx, idx10, u)
-								kb.StoreShared(smemSubIdx, idx10, kb.C0)
-							}, func() {
-								c := kb.LoadShared(smemUCnt, curSlot2)
-								kb.StoreShared(smemUCnt, curSlot2, kb.IAdd(c, kb.C1))
-								kb.StoreShared(smemUniqIdx, idx10, curSlot2)
-								kb.StoreShared(smemSubIdx, idx10, c)
-							})
-						}
-					}, func() {
-						m := kb.LoadLocal(vMissCnt)
-						kb.StoreShared(smemHitIdx, idx10, m)
-						kb.StoreLocal(vMissCnt, kb.IAdd(m, kb.C1))
-					})
+			kb.ForU32(kb.C0, c10, kb.C1, func(k ir.Val) {
+				isHit := kb.INe(kb.LoadShared(smemIsHit, k), kb.C0)
+				kb.IfElse(isHit, func() {
+					hit := kb.LoadLocal(vTotHits)
+					kb.StoreShared(smemHitIdx, k, hit)
+					kb.StoreLocal(vTotHits, kb.IAdd(hit, kb.C1))
+				}, func() {
+					m := kb.LoadLocal(vMissCnt)
+					kb.StoreShared(smemHitIdx, k, m)
+					kb.StoreLocal(vMissCnt, kb.IAdd(m, kb.C1))
 				})
-
-				endHit := kb.LoadLocal(vTotHits)
-				endMiss := kb.LoadLocal(vMissCnt)
-				kb.StoreShared(smemHasMiss, t, kb.Select(kb.UGt(endMiss, startMiss), kb.C1, kb.C0))
-				sg := kb.LoadShared(smemShSc, t)
-				rg32 := kb.Shl(t, kb.C2)
-				kb.StoreU32(rangeAddr, rg32, startHit)
-				kb.StoreU32(rangeAddr, kb.IAdd(rg32, kb.C1), endHit)
-				kb.StoreF32(rangeAddr, kb.IAdd(rg32, kb.C2), sg)
-				kb.StoreU32(rangeAddr, kb.IAdd(rg32, kb.C3), kb.C0)
 			})
 
 			totHits := kb.LoadLocal(vTotHits)
-			numUniq := kb.LoadLocal(vNumUniq)
 			missCnt := kb.LoadLocal(vMissCnt)
+			kb.StoreShared(smemHasMiss, kb.C0, kb.Select(kb.UGt(missCnt, kb.C0), kb.C1, kb.C0))
+			sg := kb.LoadShared(smemShSc, kb.C0)
+			kb.StoreU32(rangeAddr, kb.C0, kb.C0)
+			kb.StoreU32(rangeAddr, kb.C1, totHits)
+			kb.StoreF32(rangeAddr, kb.C2, sg)
+			kb.StoreU32(rangeAddr, kb.C3, kb.C0)
 
 			kb.StoreU32(hdrAddr, kb.C0, totHits)
-			kb.StoreU32(hdrAddr, kb.C1, numUniq)
+			kb.StoreU32(hdrAddr, kb.C1, kb.C0)
 			kb.StoreU32(hdrAddr, kb.C2, dynT)
 			kb.StoreU32(hdrAddr, kb.C3, missCnt)
 
 			c160 := kb.U32(160)
 			c9 := kb.U32(9)
-			gyGU := numUniq
-			if isSingle {
-				gyGU = totHits
-			}
 			kb.StoreU32(hdrAddr, kb.C4, c160)
-			kb.StoreU32(hdrAddr, kb.C5, gyGU)
+			kb.StoreU32(hdrAddr, kb.C5, totHits)
 			kb.StoreU32(hdrAddr, kb.C6, kb.C1)
 			kb.StoreU32(hdrAddr, kb.C7, c160)
-			kb.StoreU32(hdrAddr, kb.C8, numUniq)
+			kb.StoreU32(hdrAddr, kb.C8, kb.C0)
 			kb.StoreU32(hdrAddr, c9, kb.C1)
 
 			kb.StoreU32(outAddr, kb.C1, missCnt, ir.MemSystemScope)
 			kb.StoreU32(outAddr, kb.C2, totHits, ir.MemSystemScope)
-			kb.StoreU32(outAddr, kb.C3, numUniq, ir.MemSystemScope)
+			kb.StoreU32(outAddr, kb.C3, kb.C0, ir.MemSystemScope)
 		})
 	}
 

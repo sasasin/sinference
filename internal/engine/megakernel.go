@@ -47,8 +47,8 @@ type megaState struct {
 	pipeRouterShDot [8]*hsa.Kernel // T = 1..8 full-grid 512-WG Router + ShDot!
 	pipeShGateUp    [6]*hsa.Kernel // T = 1..6 full-grid 160-WG pure-FP32 LDS-tiled SharedGate+Up+SwiGLU!
 	pipeConvL2      *hsa.Kernel    // zero-global-barrier fused GDNConv + GDNL2Norm!
-	pipeGPURoute    [6]*hsa.Kernel // T = 1..6 GPU Top-10 Router + VRAM Hit/Uniq Plan + Doorbell!
-	pipeGPURouteDyn *hsa.Kernel    // Dynamic T = 7..16 GPU Top-10 Router + Doorbell (WideSuffix!)
+	pipeGPURoute    [8]*hsa.Kernel // T = 1..8 GPU Top-10 Router + VRAM Hit/Uniq Plan + Doorbell!
+	pipeGPURouteDyn *hsa.Kernel    // Dynamic T = 9..16 GPU Top-10 Router + Doorbell (WideSuffix!)
 	pipeWaitCPUMiss *hsa.Kernel    // Conditional indirect WaitCPUMiss (0-WG skip on 0-miss, CAS+Ack on >0-miss!)
 
 	barBuf        *hsa.Buffer // 64 B pure DEVICE_LOCAL zero-initialized once
@@ -195,13 +195,13 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 				return fmt.Errorf("DecodeSharedGateUpSwiGLU(T=%d): %w", bt, err)
 			}
 			e.registerPipeline(ms.pipeShGateUp[bt-1], fmt.Sprintf("Decode_ShGateUpSwi_T%d", bt))
-			if ms.pipeGPURoute[bt-1], err = e.hsaCtx.LoadSpec(isa.GPURouterPlanSpec(bt)); err != nil {
-				e.mega = ms
-				e.closeMegakernel()
-				return fmt.Errorf("GPURouterPlan(T=%d): %w", bt, err)
-			}
-			e.registerPipeline(ms.pipeGPURoute[bt-1], fmt.Sprintf("Mega_GPURouter_T%d", bt))
 		}
+		if ms.pipeGPURoute[bt-1], err = e.hsaCtx.LoadSpec(isa.GPURouterPlanSpec(bt)); err != nil {
+			e.mega = ms
+			e.closeMegakernel()
+			return fmt.Errorf("GPURouterPlan(T=%d): %w", bt, err)
+		}
+		e.registerPipeline(ms.pipeGPURoute[bt-1], fmt.Sprintf("Mega_GPURouter_T%d", bt))
 		if ms.pipeHCUpMix[bt-1], err = e.hsaCtx.LoadSpec(isa.DecodeHCUpMixSpec(bt, false)); err != nil {
 			e.mega = ms
 			e.closeMegakernel()
@@ -992,7 +992,7 @@ func (e *Engine) closeMegakernel() {
 	}
 	for bt := 0; bt < 8; bt++ {
 		for _, p := range []*hsa.Kernel{
-			ms.pipeHCUpMix[bt], ms.pipeHCUpMixHost[bt], ms.pipeRouterShDot[bt],
+			ms.pipeHCUpMix[bt], ms.pipeHCUpMixHost[bt], ms.pipeRouterShDot[bt], ms.pipeGPURoute[bt],
 		} {
 			if p != nil {
 				p.Destroy()
@@ -1001,7 +1001,7 @@ func (e *Engine) closeMegakernel() {
 	}
 	for bt := 0; bt < 6; bt++ {
 		for _, p := range []*hsa.Kernel{
-			ms.pipeHCDownSiLU[bt], ms.pipeShGateUp[bt], ms.pipeGPURoute[bt],
+			ms.pipeHCDownSiLU[bt], ms.pipeShGateUp[bt],
 		} {
 			if p != nil {
 				p.Destroy()
@@ -1137,7 +1137,7 @@ func (e *Engine) cmdFusedHCRead(cb *hsa.PM4Recorder, T int, normBDA uint64, down
 		if writeHostX {
 			pipe = ms.pipeHCUpMixHost[bt-1]
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, pipe, unsafe.Pointer(&pcUp), uint64(uint32(unsafe.Sizeof(pcUp))), uint32(cfg.D/4), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, pipe, unsafe.Pointer(&pcUp), uint64(uint32(unsafe.Sizeof(pcUp))), uint32(cfg.D/16), 1, 1)
 	}
 	e.hsaCtx.RecordBarrierCompute(cb)
 }
@@ -1166,7 +1166,7 @@ func (e *Engine) cmdFusedFFNPrep(cb *hsa.PM4Recorder, l int, T int) {
 			WShDotAddr:    gl.ffnGateInpShexpGPU.bda,
 			ShDotOutAddr:  e.scShGateDot.Addr + uint64(t0)*4,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeRouterShDot[bt-1], unsafe.Pointer(&pcRtr), uint64(uint32(unsafe.Sizeof(pcRtr))), uint32(cfg.ExpertCount), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeRouterShDot[bt-1], unsafe.Pointer(&pcRtr), uint64(uint32(unsafe.Sizeof(pcRtr))), uint32(cfg.ExpertCount/4), 1, 1)
 	}
 	for t0 := 0; t0 < T; t0 += 6 {
 		bt := T - t0
@@ -1299,7 +1299,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoEEx(cb *hsa.PM4Recorder, l int, T int,
 		WinSeqAddr:    winSeqBDA,
 	}
 	rtrPipe := ms.pipeGPURouteDyn
-	if T <= 6 {
+	if T <= 8 {
 		rtrPipe = ms.pipeGPURoute[T-1]
 	}
 	_ = e.hsaCtx.RecordDispatch(cb, rtrPipe, unsafe.Pointer(&pcRtr), uint64(uint32(unsafe.Sizeof(pcRtr))), 1, 1, 1)
