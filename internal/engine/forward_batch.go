@@ -91,6 +91,21 @@ func (e *Engine) shard2ExpertPtrs(layer int, eid uint64) (unsafe.Pointer, unsafe
 // For T >= 2 (T=2..16), large Q8_0 SoA & Q6_K matrices automatically route to Wave32 16x16x16 CoopMatrix MMVQ (ONE pass over W!).
 func (e *Engine) cmdMatVecBatch(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA uint64, batchT int, scale float32, accum uint32) {
 	l1, l2 := e.lutFor(gt.typ)
+	if batchT == 1 && gt.typ == gguf.TypeQ6_K && gt.cols%512 == 0 {
+		pc := isa.MatVecPushConst{
+			WAddr: gt.bda, XAddr: xBDA, YAddr: yBDA,
+			LutAddr: l1, Lut2Addr: l2,
+			Rows: gt.rows, Cols: gt.cols, Scale: scale, Accum: accum,
+		}
+		if gt.rows >= 16384 && e.pipeQ6T1_32R != nil {
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_32R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+31)/32, 1, 1)
+			return
+		}
+		if gt.rows >= 1024 && e.pipeQ6T1_16R != nil {
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_16R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+15)/16, 1, 1)
+			return
+		}
+	}
 	if batchT >= 2 && batchT <= 16 {
 		if gt.typ == gguf.TypeQ8_0 && gt.rows >= 1024 && gt.cols%128 == 0 {
 			pc := isa.MatVecCoopPushConst{
@@ -1998,7 +2013,11 @@ func (e *Engine) forwardBatchCore(
 					LutAddr: gL1, Lut2Addr: gL2,
 					TotalHits: uint32(numUnique), Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 				}
-				_ = e.hsaCtx.RecordDispatch(e.cbB, e.uniqGateUpPipes[layerGateType], unsafe.Pointer(&pcGU), uint64(uint32(unsafe.Sizeof(pcGU))), uint32(cfg.ExpertFFNDim/4), uint32(numUnique), 1)
+				if layerGateType == gguf.TypeIQ2_S && cfg.ExpertFFNDim%16 == 0 && e.pipeUniqGateUpIQ2S16R != nil {
+					_ = e.hsaCtx.RecordDispatch(e.cbB, e.pipeUniqGateUpIQ2S16R, unsafe.Pointer(&pcGU), uint64(uint32(unsafe.Sizeof(pcGU))), uint32(cfg.ExpertFFNDim/16), uint32(numUnique), 1)
+				} else {
+					_ = e.hsaCtx.RecordDispatch(e.cbB, e.uniqGateUpPipes[layerGateType], unsafe.Pointer(&pcGU), uint64(uint32(unsafe.Sizeof(pcGU))), uint32(cfg.ExpertFFNDim/4), uint32(numUnique), 1)
+				}
 				e.hsaCtx.RecordBarrierCompute(e.cbB)
 				dL1, dL2 := e.lutFor(layerDownType)
 				pcDn := isa.BatchMultiExpertPushConst{

@@ -34,18 +34,20 @@ type MegaRouteOut struct {
 	Misses    [160]MegaMissEntry
 }
 
-// MegaMoEHeader is a 64-byte pure DEVICE_LOCAL header + indirect dispatch commands written by GPURouterPlanSpec.
+// MegaMoEHeader is an 80-byte pure DEVICE_LOCAL header + indirect dispatch commands written by GPURouterPlanSpec.
 type MegaMoEHeader struct {
 	TotalHits    uint32    // 0
 	NumUnique    uint32    // 4
 	BatchT       uint32    // 8
 	MissCount    uint32    // 12
-	IndirectGU   [3]uint32 // 16: {guGX, numUniqOrHits, 1}
-	IndirectDn   [3]uint32 // 28: {dnGX, numUniq, 1}
+	IndirectGU   [3]uint32 // 16: {guGX=160, numUniqOrHits, 1}
+	IndirectDn   [3]uint32 // 28: {dnGX=160, numUniq, 1}
 	NextSeq      uint32    // 40: expected cpuDoneSeq value for WaitCPUMissSpec
 	FenceSink    uint32    // 44: PCIe fence reduction sink
 	IndirectWait [3]uint32 // 48: {missCnt==0 ? 0 : 1, 1, 1}
 	Pad          uint32    // 60
+	IndirectGU16 [3]uint32 // 64: {gu16GX=40, numUniq, 1} (for 16-row/WG UniqGateUpV2_IQ2_S_16R)
+	Pad2         uint32    // 76
 }
 
 const (
@@ -458,6 +460,7 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 			kb.StoreU32(hdrAddr, kb.C3, missCnt)
 
 			c160 := kb.U32(160)
+			c40 := kb.U32(40)
 			c9 := kb.U32(9)
 			kb.StoreU32(hdrAddr, kb.C4, c160)
 			kb.StoreU32(hdrAddr, kb.C5, numUniq)
@@ -465,6 +468,9 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 			kb.StoreU32(hdrAddr, kb.C7, c160)
 			kb.StoreU32(hdrAddr, kb.C8, numUniq)
 			kb.StoreU32(hdrAddr, c9, kb.C1)
+			kb.StoreU32(hdrAddr, kb.C16, c40)
+			kb.StoreU32(hdrAddr, kb.U32(17), numUniq)
+			kb.StoreU32(hdrAddr, kb.U32(18), kb.C1)
 
 			kb.StoreU32(outAddr, kb.C1, missCnt, ir.MemSystemScope)
 			kb.StoreU32(outAddr, kb.C2, totHits, ir.MemSystemScope)

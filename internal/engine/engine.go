@@ -413,6 +413,9 @@ type Engine struct {
 	pipeQ6Coop32         *hsa.Kernel
 	pipeQ6CoopWMMA       *hsa.Kernel
 	pipeQ6CoopWMMA16     *hsa.Kernel
+	pipeQ6T1_16R          *hsa.Kernel
+	pipeQ6T1_32R          *hsa.Kernel
+	pipeUniqGateUpIQ2S16R *hsa.Kernel
 	pipeHCNorm           *hsa.Kernel
 	pipeHCNormBatch      *hsa.Kernel
 	pipeSiLUDiv4         *hsa.Kernel
@@ -1175,6 +1178,9 @@ func (e *Engine) Close() {
 		e.pipeQ6Coop32.Destroy()
 		e.pipeQ6CoopWMMA.Destroy()
 		e.pipeQ6CoopWMMA16.Destroy()
+		e.pipeQ6T1_16R.Destroy()
+		e.pipeQ6T1_32R.Destroy()
+		e.pipeUniqGateUpIQ2S16R.Destroy()
 		e.pipeHCNorm.Destroy()
 		e.pipeHCNormBatch.Destroy()
 		e.pipeSiLUDiv4.Destroy()
@@ -1313,6 +1319,12 @@ func (e *Engine) compilePipelines() error {
 		e.registerPipeline(pu, "UniqGateUpV2_"+gt.String())
 		e.uniqGateUpPipes[gt] = pu
 	}
+	if p16, err := e.hsaCtx.LoadSpec(isa.BuildMoEUniqGateUpV2IQ2S16RRawSpec()); err != nil {
+		return fmt.Errorf("UniqGateUpV2_IQ2_S_16R: %w", err)
+	} else {
+		e.registerPipeline(p16, "UniqGateUpV2_IQ2_S_16R")
+		e.pipeUniqGateUpIQ2S16R = p16
+	}
 	for _, gt := range []gguf.TensorType{gguf.TypeIQ4_NL, gguf.TypeQ8_0} {
 		p, err := e.hsaCtx.LoadSpec(isa.BatchMultiExpertGateUpSwiGLUV2Spec(gt))
 		if err != nil {
@@ -1418,6 +1430,14 @@ func (e *Engine) compilePipelines() error {
 		return fmt.Errorf("MatVecQ6_K_CoopWMMA16: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeQ6CoopWMMA16, "MatVecQ6K_CoopWMMA16")
+	if e.pipeQ6T1_16R, errPipe = e.hsaCtx.LoadSpec(isa.BuildMatVecQ6KT1FastSpec(4)); errPipe != nil {
+		return fmt.Errorf("MatVecQ6K_T1_16R: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeQ6T1_16R, "MatVecQ6K_T1_16R")
+	if e.pipeQ6T1_32R, errPipe = e.hsaCtx.LoadSpec(isa.BuildMatVecQ6KT1FastSpec(8)); errPipe != nil {
+		return fmt.Errorf("MatVecQ6K_T1_32R: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeQ6T1_32R, "MatVecQ6K_T1_32R")
 
 	var err error
 	if e.pipeHCNorm, err = e.hsaCtx.LoadSpec(isa.HCWriteNormSpec()); err != nil {
@@ -2753,6 +2773,16 @@ func (e *Engine) cmdMatVec(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA uint64,
 		Rows: gt.rows, Cols: gt.cols,
 		Scale: scale, Accum: accum,
 	}
+	if gt.typ == gguf.TypeQ6_K && gt.cols%512 == 0 {
+		if gt.rows >= 16384 && e.pipeQ6T1_32R != nil {
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_32R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+31)/32, 1, 1)
+			return
+		}
+		if gt.rows >= 1024 && e.pipeQ6T1_16R != nil {
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_16R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+15)/16, 1, 1)
+			return
+		}
+	}
 	_ = e.hsaCtx.RecordDispatch(cb, e.matVecPipes[gt.typ], unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+3)/4, 1, 1)
 }
 
@@ -2763,6 +2793,16 @@ func (e *Engine) cmdMatVecRaw(cb *hsa.PM4Recorder, typ gguf.TensorType, wBDA uin
 		LutAddr: l1, Lut2Addr: l2,
 		Rows: rows, Cols: cols,
 		Scale: scale, Accum: accum,
+	}
+	if typ == gguf.TypeQ6_K && cols%512 == 0 {
+		if rows >= 16384 && e.pipeQ6T1_32R != nil {
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_32R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (rows+31)/32, 1, 1)
+			return
+		}
+		if rows >= 1024 && e.pipeQ6T1_16R != nil {
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_16R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (rows+15)/16, 1, 1)
+			return
+		}
 	}
 	_ = e.hsaCtx.RecordDispatch(cb, e.matVecPipes[typ], unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (rows+3)/4, 1, 1)
 }

@@ -84,7 +84,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		vXOff = b + 49
 		vTmp0 = b + 50
 		vTmp1 = b + 51
-		vgprCount = ((b + 52 + 7) / 8) * 8 // <= 72 VGPRs for batchT<=8 (still W/SM=16!)
+		vgprCount = ((b + 52 + 7) / 8) * 8 // T=4: 56, T=6: 64, T=8: 72 (all W/SM=16!)
 	}
 
 	ldsBytes := uint32(batchT * 16)
@@ -262,89 +262,49 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 				a.VFmacF32(0, rdna4.VReg(vR+k), vX0+w*4+k)
 			}
 		}
-	} else if batchT <= 4 {
-		a.VCvtF32F16E64(vCurD, rdna4.VReg(vCurD), false)
-		emitZeroDots()
-		emitLoadToks(vX0, 0, 0)
-		emitLoadToks(vX1, 0, 1)
-		emitDecodeWord(0)
-		a.SWaitLoadCnt(0)
-		emitFMAToks(vX0, 0)
-
-		emitLoadToks(vX0, 0, 2)
-		emitDecodeWord(1)
-		emitFMAToks(vX1, 0)
-
-		a.SWaitLoadCnt(0)
-		emitLoadToks(vX1, 0, 3)
-		a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-		a.SCBranchSCC1("bat_skip_pref")
-		emitLoad2048(vPrefQ, vPrefD)
-		a.Label("bat_skip_pref")
-
-		emitDecodeWord(2)
-		emitFMAToks(vX0, 0)
-
-		emitDecodeWord(3)
-		a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-		a.SCBranchSCC1("bat_wait0")
-		a.SWaitLoadCnt(2)
-		a.SBranch("bat_wait_done")
-		a.Label("bat_wait0")
-		a.SWaitLoadCnt(0)
-		a.Label("bat_wait_done")
-		emitFMAToks(vX1, 0)
-		emitApplyScaleDots()
 	} else {
-		// batchT in 5..16: zero-stall ping-pong + deferred GDDR6 weight prefetch!
+		// L0-resident 4-token chunking (<= 32 KB active X per chunk -> fits 100% in RDNA4 32 KB L0 cache!):
+		// Process tokens in chunks of 4 across w=0..3 reusing vCurQ[0..3] in VGPRs (64 VGPRs for T=6!),
+		// issuing GDDR6 emitLoad2048 at w=2 of the final chunk.
 		a.VCvtF32F16E64(vCurD, rdna4.VReg(vCurD), false)
 		emitZeroDots()
-		emitLoadToks(vX0, 0, 0)
-		emitLoadToks(vX1, 4, 0)
-		emitDecodeWord(0)
-		a.SWaitLoadCnt(0)
+		for tBase := uint32(0); tBase < uint32(batchT); tBase += 4 {
+			isLast := int(tBase+4) >= batchT
+			emitLoadToks(vX0, tBase, 0)
+			emitLoadToks(vX1, tBase, 1)
+			emitDecodeWord(0)
+			a.SWaitLoadCnt(0)
+			emitFMAToks(vX0, tBase)
 
-		for w := uint32(0); w < 4; w++ {
-			if w > 0 {
-				emitDecodeWord(w)
-				a.SWaitLoadCnt(0)
-				emitLoadToks(vX1, 4, w)
-				if w == 3 && batchT <= 8 {
-					a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-					a.SCBranchSCC1("b_skip_pref")
-					emitLoad2048(vPrefQ, vPrefD)
-					a.Label("b_skip_pref")
-				}
-			}
-			emitFMAToks(vX0, 0)
-			for tBase := uint32(8); tBase < uint32(batchT); tBase += 4 {
-				emitLoadToks(vX0, tBase, w)
-				a.SWaitLoadCnt(0)
-				emitFMAToks(vX0, tBase)
-			}
-			if w == 3 && batchT > 8 {
+			emitLoadToks(vX0, tBase, 2)
+			emitDecodeWord(1)
+			emitFMAToks(vX1, tBase)
+
+			a.SWaitLoadCnt(0)
+			emitLoadToks(vX1, tBase, 3)
+			if isLast {
 				a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-				a.SCBranchSCC1("b_skip_pref")
+				a.SCBranchSCC1("bat_skip_pref")
 				emitLoad2048(vPrefQ, vPrefD)
-				a.Label("b_skip_pref")
+				a.Label("bat_skip_pref")
 			}
-			if w > 0 {
-				if w == 3 {
-					a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-					a.SCBranchSCC1("b_wait0")
-					a.SWaitLoadCnt(2)
-					a.SBranch("b_wait_done")
-					a.Label("b_wait0")
-					a.SWaitLoadCnt(0)
-					a.Label("b_wait_done")
-				} else {
-					a.SWaitLoadCnt(0)
-				}
+
+			emitDecodeWord(2)
+			emitFMAToks(vX0, tBase)
+
+			emitDecodeWord(3)
+			if isLast {
+				a.SCmpEqU32(sHasNext, rdna4.SImm(0))
+				a.SCBranchSCC1("bat_wait0")
+				a.SWaitLoadCnt(2)
+				a.SBranch("bat_wait_done")
+				a.Label("bat_wait0")
+				a.SWaitLoadCnt(0)
+				a.Label("bat_wait_done")
+			} else {
+				a.SWaitLoadCnt(0)
 			}
-			if w < 3 {
-				emitLoadToks(vX0, 0, w+1)
-			}
-			emitFMAToks(vX1, 4)
+			emitFMAToks(vX1, tBase)
 		}
 		emitApplyScaleDots()
 	}
