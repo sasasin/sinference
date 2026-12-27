@@ -152,39 +152,40 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 	//     +59      : vWScRdOff (LDS byte offset for lane's wSc0)
 	//     +60..+63 : vT0..vT3
 	base := nHM * 16 // 32 or 64
-	bExtra := uint32(0)
-	if isQ2 {
-		bExtra = 8 // 4 K-steps of B0 (8 VGPRs) & B1 (8 VGPRs) -> 1 scale-accum per 64-K tile!
-	}
+	// 4 S32 accumulators (vC0, vC1, vC2, vC3 = 32 VGPRs) run 2 hm blocks together (distance=4 WMMAs -> ZERO RAW stalls!):
+	//   Tail IQ4_NL/Q5_0: 112 VGPRs (13 w/SIMD); Normal IQ4_NL/Q5_0/Q2_0 & Tail Q2_0: 144 VGPRs (10 w/SIMD -> 5 WGs/WGP!).
 	vC0 := base + 0
 	vC1 := base + 8
-	vB0 := base + 16
-	vB1 := base + 20 + bExtra/2
-	vA := base + 24 + bExtra
-	vANxt := base + 28 + bExtra
-	vPrefX0 := base + 32 + bExtra
-	vPrefX1 := base + 36 + bExtra
-	vPrefW := base + 40 + bExtra
-	vPrefXSc := base + 45 + bExtra
-	vWSc0 := base + 46 + bExtra
-	vWSc1 := base + 47 + bExtra
-	vLid := base + 48 + bExtra
-	vSmWrX0 := base + 49 + bExtra
-	vSmWrW := base + 50 + bExtra
-	vSmRdA := base + 51 + bExtra
-	vSmRdB := base + 52 + bExtra
-	vXOff0 := base + 53 + bExtra
-	vXOff1 := base + 54 + bExtra
-	vWOff := base + 55 + bExtra
-	vXScOff := base + 56 + bExtra
-	vPrefW5 := base + 57 + bExtra // 6th word of Q5_0 prefetch (replaces vWRowMask which now lives in sWRowMask!)
-	vXScRdOff := base + 58 + bExtra
-	vWScRdOff := base + 59 + bExtra
-	vT0 := base + 60 + bExtra
-	vT1 := base + 61 + bExtra
-	vT2 := base + 62 + bExtra
-	vT3 := base + 63 + bExtra
-	vgprCount := base + 64 + bExtra // 96, 128, or 136 (->144 for Q2_0 -> still 2 WGs/CU!)
+	vC2 := base + 16
+	vC3 := base + 24
+	cExtra := uint32(16)
+	vB0 := base + cExtra + 16
+	vB1 := base + cExtra + 20
+	vA := base + cExtra + 24
+	vANxt := base + cExtra + 28
+	vPrefX0 := base + cExtra + 32
+	vPrefX1 := base + cExtra + 36
+	vPrefW := base + cExtra + 40
+	vPrefXSc := base + cExtra + 45
+	vWSc0 := base + cExtra + 46
+	vWSc1 := base + cExtra + 47
+	vLid := base + cExtra + 48
+	vSmWrX0 := base + cExtra + 49
+	vSmWrW := base + cExtra + 50
+	vSmRdA := base + cExtra + 51
+	vSmRdB := base + cExtra + 52
+	vXOff0 := base + cExtra + 53
+	vXOff1 := base + cExtra + 54
+	vWOff := base + cExtra + 55
+	vXScOff := base + cExtra + 56
+	vPrefW5 := base + cExtra + 57
+	vXScRdOff := base + cExtra + 58
+	vWScRdOff := base + cExtra + 59
+	vT0 := base + cExtra + 60
+	vT1 := base + cExtra + 61
+	vT2 := base + cExtra + 62
+	vT3 := base + cExtra + 63
+	vgprCount := base + cExtra + 64 // 112 or 144 -> ALWAYS fits 5 WGs/WGP!
 
 	a := rdna4.NewAsm()
 	a.VMovB32(vLid, rdna4.VReg(0))
@@ -751,107 +752,108 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 		}
 	}
 
-	// Unified WMMA + pipelined scale-accum + split-barrier!
-	// For Q2_0 (!isDual32): SINGLE scale-accum per 64-K tile (all 4 K-steps of B0/B1 resident in 16 VGPRs -> 2x less scale-accum!)
-	// For IQ4_NL/Q5_0 (isDual32): 2 sub-blocks (sb=0..1) because block size is 32.
+	// Unified 4-accumulator (2-hm interleaved) WMMA + pipelined scale-accum + split-barrier!
+	// Distance=4 WMMAs per accumulator -> ZERO WMMA RAW stalls (matches GemmS8/GateUp)!
+	emitScaleAccumPair := func(hmBase uint32, xScOff uint16, doSplitBarrier, isLastPair bool) {
+		for pi := uint32(0); pi < 2; pi++ {
+			hm := hmBase + pi
+			c0, c1 := vC0, vC1
+			if pi == 1 {
+				c0, c1 = vC2, vC3
+			}
+			xHmOff := xScOff + uint16(hm*64)
+			a.SClause(1)
+			a.DSLoadB128(vANxt, vXScRdOff, xHmOff)
+			a.DSLoadB128(vT0, vXScRdOff, xHmOff+16)
+			for e := uint32(0); e < 8; e++ {
+				a.VCvtF32I32(c0+e, rdna4.VReg(c0+e))
+				a.VCvtF32I32(c1+e, rdna4.VReg(c1+e))
+			}
+			a.SWaitDSCnt(0)
+			if doSplitBarrier && isLastPair && pi == 1 {
+				a.SBarrierSignal()
+			}
+			acc0 := hm * 16
+			acc1 := hm*16 + 8
+			if mTile == 64 {
+				for e := uint32(0); e < 4; e++ {
+					a.VMulF32(vPrefX1+0, rdna4.VReg(vANxt+e), vWSc0)
+					a.VMulF32(vPrefX1+1, rdna4.VReg(vANxt+e), vWSc1)
+					a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vPrefX1+0)
+					a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vPrefX1+1)
+				}
+				for e := uint32(0); e < 4; e++ {
+					a.VMulF32(vPrefX1+0, rdna4.VReg(vT0+e), vWSc0)
+					a.VMulF32(vPrefX1+1, rdna4.VReg(vT0+e), vWSc1)
+					a.VFmacF32(acc0+4+e, rdna4.VReg(c0+4+e), vPrefX1+0)
+					a.VFmacF32(acc1+4+e, rdna4.VReg(c1+4+e), vPrefX1+1)
+				}
+			} else {
+				for e := uint32(0); e < 4; e++ {
+					a.VMulF32(c0+e, rdna4.VReg(c0+e), vANxt+e)
+					a.VMulF32(c1+e, rdna4.VReg(c1+e), vANxt+e)
+					a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vWSc0)
+					a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vWSc1)
+				}
+				for e := uint32(0); e < 4; e++ {
+					a.VMulF32(c0+4+e, rdna4.VReg(c0+4+e), vT0+e)
+					a.VMulF32(c1+4+e, rdna4.VReg(c1+4+e), vT0+e)
+					a.VFmacF32(acc0+4+e, rdna4.VReg(c0+4+e), vWSc0)
+					a.VFmacF32(acc1+4+e, rdna4.VReg(c1+4+e), vWSc1)
+				}
+			}
+			if doSplitBarrier && isLastPair && pi == 1 {
+				a.SBarrierWait()
+			}
+		}
+	}
+
 	emitDownWMMA := func(doSplitBarrier bool) {
+		nPairs := nHM / 2 // 1 (Tail IQ4_NL/Q5_0) or 2 (Normal & Tail Q2_0)
 		if isQ2 {
-			// Load wSc0, wSc1 + all 4 K-steps of B0 & B1 + hm=0 A[0..1] in ONE burst!
-			a.SClause(9)
+			// Load wSc0, wSc1 ONCE; ping-pong B (vB0/vB1) & A (vA/vANxt) across ks=0..3 -> 144 VGPRs (5 WGs/WGP!)
+			a.SClause(1)
 			a.DSLoadB32(vWSc0, vWScRdOff, 0)
 			a.DSLoadB32(vWSc1, vWScRdOff, 64)
-			a.DSLoadB64(vB0+0, vSmRdB, 0)
-			a.DSLoadB64(vB0+2, vSmRdB, 16)
-			a.DSLoadB64(vB0+4, vSmRdB, 32)
-			a.DSLoadB64(vB0+6, vSmRdB, 48)
-			a.DSLoadB64(vB1+0, vSmRdB, 16*uint16(smStrideB)+0)
-			a.DSLoadB64(vB1+2, vSmRdB, 16*uint16(smStrideB)+16)
-			a.DSLoadB64(vB1+4, vSmRdB, 16*uint16(smStrideB)+32)
-			a.DSLoadB64(vB1+6, vSmRdB, 16*uint16(smStrideB)+48)
 
-			a.SClause(1)
-			a.DSLoadB64(vA+0, vSmRdA, 0)
-			a.DSLoadB64(vA+2, vSmRdA, 16)
-
-			for hm := uint32(0); hm < nHM; hm++ {
-				hmOff := uint16(hm * 16 * smStrideB)
+			for pair := uint32(0); pair < nPairs; pair++ {
+				hmBase := pair * 2
+				hm0Off := uint16(hmBase * 16 * smStrideB)
+				hm1Off := uint16((hmBase + 1) * 16 * smStrideB)
+				a.SClause(3)
+				a.DSLoadB64(vB0+0, vSmRdB, 0)
+				a.DSLoadB64(vB0+2, vSmRdB, 16*uint16(smStrideB))
+				a.DSLoadB64(vA+0, vSmRdA, hm0Off)
+				a.DSLoadB64(vA+2, vSmRdA, hm1Off)
 				for e := uint32(0); e < 8; e++ {
 					a.VMovB32(vC0+e, rdna4.SImm(0))
 					a.VMovB32(vC1+e, rdna4.SImm(0))
+					a.VMovB32(vC2+e, rdna4.SImm(0))
+					a.VMovB32(vC3+e, rdna4.SImm(0))
 				}
-				a.SWaitDSCnt(0)
-
-				a.SClause(1)
-				a.DSLoadB64(vANxt+0, vSmRdA, hmOff+32)
-				a.DSLoadB64(vANxt+2, vSmRdA, hmOff+48)
-
-				a.VWmmaS8(vC0, vA+0, vB0+0, vC0)
-				a.VWmmaS8(vC1, vA+0, vB1+0, vC1)
-				a.VWmmaS8(vC0, vA+2, vB0+2, vC0)
-				a.VWmmaS8(vC1, vA+2, vB1+2, vC1)
-
-				a.SWaitDSCnt(0)
-				isLastHM := (hm + 1 == nHM)
-				if !isLastHM {
-					nxtHmOff := uint16((hm + 1) * 16 * smStrideB)
-					a.SClause(1)
-					a.DSLoadB64(vA+0, vSmRdA, nxtHmOff+0)
-					a.DSLoadB64(vA+2, vSmRdA, nxtHmOff+16)
-				}
-
-				a.VWmmaS8(vC0, vANxt+0, vB0+4, vC0)
-				a.VWmmaS8(vC1, vANxt+0, vB1+4, vC1)
-				a.VWmmaS8(vC0, vANxt+2, vB0+6, vC0)
-				a.VWmmaS8(vC1, vANxt+2, vB1+6, vC1)
-
-				// vANxt[0..3] is now DEAD! Load xSc[0..7] ONCE per 64-K block!
-				xHmOff := uint16(hm * 64)
-				a.SClause(1)
-				a.DSLoadB128(vANxt, vXScRdOff, xHmOff)
-				a.DSLoadB128(vT0, vXScRdOff, xHmOff+16)
-
-				for e := uint32(0); e < 8; e++ {
-					a.VCvtF32I32(vC0+e, rdna4.VReg(vC0+e))
-					a.VCvtF32I32(vC1+e, rdna4.VReg(vC1+e))
-				}
-				a.SWaitDSCnt(0)
-				if doSplitBarrier && isLastHM {
-					a.SBarrierSignal()
-				}
-
-				acc0 := hm * 16
-				acc1 := hm*16 + 8
-				if mTile == 64 {
-					for e := uint32(0); e < 4; e++ {
-						a.VMulF32(vPrefX1+0, rdna4.VReg(vANxt+e), vWSc0)
-						a.VMulF32(vPrefX1+1, rdna4.VReg(vANxt+e), vWSc1)
-						a.VFmacF32(acc0+e, rdna4.VReg(vC0+e), vPrefX1+0)
-						a.VFmacF32(acc1+e, rdna4.VReg(vC1+e), vPrefX1+1)
+				// ks = 0..3 with ping-pong (vB0,vA) <-> (vB1,vANxt) and 4-accumulator distance!
+				for ks := uint16(0); ks < 4; ks++ {
+					curB, nxtB := vB0, vB1
+					curA, nxtA := vA, vANxt
+					if ks&1 == 1 {
+						curB, nxtB = vB1, vB0
+						curA, nxtA = vANxt, vA
 					}
-					for e := uint32(0); e < 4; e++ {
-						a.VMulF32(vPrefX1+0, rdna4.VReg(vT0+e), vWSc0)
-						a.VMulF32(vPrefX1+1, rdna4.VReg(vT0+e), vWSc1)
-						a.VFmacF32(acc0+4+e, rdna4.VReg(vC0+4+e), vPrefX1+0)
-						a.VFmacF32(acc1+4+e, rdna4.VReg(vC1+4+e), vPrefX1+1)
+					a.SWaitDSCnt(0)
+					if ks < 3 {
+						nOff := (ks + 1) * 16
+						a.SClause(3)
+						a.DSLoadB64(nxtB+0, vSmRdB, nOff)
+						a.DSLoadB64(nxtB+2, vSmRdB, 16*uint16(smStrideB)+nOff)
+						a.DSLoadB64(nxtA+0, vSmRdA, hm0Off+nOff)
+						a.DSLoadB64(nxtA+2, vSmRdA, hm1Off+nOff)
 					}
-				} else {
-					for e := uint32(0); e < 4; e++ {
-						a.VMulF32(vC0+e, rdna4.VReg(vC0+e), vANxt+e)
-						a.VMulF32(vC1+e, rdna4.VReg(vC1+e), vANxt+e)
-						a.VFmacF32(acc0+e, rdna4.VReg(vC0+e), vWSc0)
-						a.VFmacF32(acc1+e, rdna4.VReg(vC1+e), vWSc1)
-					}
-					for e := uint32(0); e < 4; e++ {
-						a.VMulF32(vC0+4+e, rdna4.VReg(vC0+4+e), vT0+e)
-						a.VMulF32(vC1+4+e, rdna4.VReg(vC1+4+e), vT0+e)
-						a.VFmacF32(acc0+4+e, rdna4.VReg(vC0+4+e), vWSc0)
-						a.VFmacF32(acc1+4+e, rdna4.VReg(vC1+4+e), vWSc1)
-					}
+					a.VWmmaS8(vC0, curA+0, curB+0, vC0)
+					a.VWmmaS8(vC1, curA+0, curB+2, vC1)
+					a.VWmmaS8(vC2, curA+2, curB+0, vC2)
+					a.VWmmaS8(vC3, curA+2, curB+2, vC3)
 				}
-
-				if doSplitBarrier && isLastHM {
-					a.SBarrierWait()
-				}
+				emitScaleAccumPair(hmBase, 0, doSplitBarrier, pair+1 == nPairs)
 			}
 			return
 		}
@@ -864,7 +866,7 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 				xScOff = uint16(mTile * 4)
 			}
 
-			// Load wSc0, wSc1 + B0[0..1], B1[0..1] + A_hm0[0..1] in ONE burst!
+			// Load wSc0, wSc1 + B0[0..1], B1[0..1] + pair 0 ks=0 A[hm0,hm1] in ONE burst!
 			a.SClause(7)
 			a.DSLoadB32(vWSc0, vWScRdOff, wScOff)
 			a.DSLoadB32(vWSc1, vWScRdOff, wScOff+64)
@@ -873,86 +875,41 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 			a.DSLoadB64(vB1+0, vSmRdB, 16*uint16(smStrideB)+kBaseOff)
 			a.DSLoadB64(vB1+2, vSmRdB, 16*uint16(smStrideB)+kBaseOff+16)
 			a.DSLoadB64(vA+0, vSmRdA, kBaseOff)
-			a.DSLoadB64(vA+2, vSmRdA, kBaseOff+16)
+			a.DSLoadB64(vA+2, vSmRdA, 16*uint16(smStrideB)+kBaseOff)
 
-			for hm := uint32(0); hm < nHM; hm++ {
-				curA, nxtA := vA, vANxt
-				if hm&1 == 1 {
-					curA, nxtA = vANxt, vA
-				}
-				// Zero vC0[0:7], vC1[0:7] while LDS loads arrive!
+			for pair := uint32(0); pair < nPairs; pair++ {
+				hmBase := pair * 2
+				hm0Off := uint16(hmBase*16*smStrideB) + kBaseOff
+				hm1Off := uint16((hmBase+1)*16*smStrideB) + kBaseOff
 				for e := uint32(0); e < 8; e++ {
 					a.VMovB32(vC0+e, rdna4.SImm(0))
 					a.VMovB32(vC1+e, rdna4.SImm(0))
+					a.VMovB32(vC2+e, rdna4.SImm(0))
+					a.VMovB32(vC3+e, rdna4.SImm(0))
 				}
-				a.SWaitDSCnt(0)
-
-				// Issue next hm's A loads (2x DSLoadB64) BEFORE this hm's 4 WMMAs!
-				isLastHM := (hm + 1 == nHM)
-				if !isLastHM {
-					nxtHmOff := uint16((hm+1)*16*smStrideB) + kBaseOff
+				if pair > 0 {
 					a.SClause(1)
-					a.DSLoadB64(nxtA+0, vSmRdA, nxtHmOff)
-					a.DSLoadB64(nxtA+2, vSmRdA, nxtHmOff+16)
-				}
-				// Issue xSc[0..7] (2x DSLoadB128) into vT0..vT3? Wait: we only have 4 vT regs;
-				// use 2x DSLoadB128 into curA+0..3 (NO, curA is used by WMMAs!).
-				// So issue 4 WMMAs FIRST, and on last sb & last hm emit split-barrier!
-				a.VWmmaS8(vC0, curA+0, vB0+0, vC0)
-				a.VWmmaS8(vC1, curA+0, vB1+0, vC1)
-				a.VWmmaS8(vC0, curA+2, vB0+2, vC0)
-				a.VWmmaS8(vC1, curA+2, vB1+2, vC1)
-
-				// curA[0..3] is now DEAD! Load xSc[0..3] into curA[0..3] & xSc[4..7] into vT0..vT3!
-				xHmOff := xScOff + uint16(hm*64)
-				a.SClause(1)
-				a.DSLoadB128(curA, vXScRdOff, xHmOff)
-				a.DSLoadB128(vT0, vXScRdOff, xHmOff+16)
-
-				// Convert c0[0..7] & c1[0..7] from S32 -> F32 while xSc loads arrive!
-				for e := uint32(0); e < 8; e++ {
-					a.VCvtF32I32(vC0+e, rdna4.VReg(vC0+e))
-					a.VCvtF32I32(vC1+e, rdna4.VReg(vC1+e))
+					a.DSLoadB64(vA+0, vSmRdA, hm0Off)
+					a.DSLoadB64(vA+2, vSmRdA, hm1Off)
 				}
 				a.SWaitDSCnt(0)
-				if doSplitBarrier && sb == 1 && isLastHM {
-					a.SBarrierSignal()
-				}
+				// Issue ks=1 A[hm0,hm1] BEFORE ks=0's 4 WMMAs!
+				a.SClause(1)
+				a.DSLoadB64(vANxt+0, vSmRdA, hm0Off+16)
+				a.DSLoadB64(vANxt+2, vSmRdA, hm1Off+16)
 
-				acc0 := hm * 16
-				acc1 := hm*16 + 8
-				if mTile == 64 {
-					// Exact IEEE FMA order matching IR: fma(float(c), xSc * wSc, acc) using unused vPrefX1!
-					for e := uint32(0); e < 4; e++ {
-						a.VMulF32(vPrefX1+0, rdna4.VReg(curA+e), vWSc0)
-						a.VMulF32(vPrefX1+1, rdna4.VReg(curA+e), vWSc1)
-						a.VFmacF32(acc0+e, rdna4.VReg(vC0+e), vPrefX1+0)
-						a.VFmacF32(acc1+e, rdna4.VReg(vC1+e), vPrefX1+1)
-					}
-					for e := uint32(0); e < 4; e++ {
-						a.VMulF32(vPrefX1+0, rdna4.VReg(vT0+e), vWSc0)
-						a.VMulF32(vPrefX1+1, rdna4.VReg(vT0+e), vWSc1)
-						a.VFmacF32(acc0+4+e, rdna4.VReg(vC0+4+e), vPrefX1+0)
-						a.VFmacF32(acc1+4+e, rdna4.VReg(vC1+4+e), vPrefX1+1)
-					}
-				} else {
-					for e := uint32(0); e < 4; e++ {
-						a.VMulF32(vC0+e, rdna4.VReg(vC0+e), curA+e)
-						a.VMulF32(vC1+e, rdna4.VReg(vC1+e), curA+e)
-						a.VFmacF32(acc0+e, rdna4.VReg(vC0+e), vWSc0)
-						a.VFmacF32(acc1+e, rdna4.VReg(vC1+e), vWSc1)
-					}
-					for e := uint32(0); e < 4; e++ {
-						a.VMulF32(vC0+4+e, rdna4.VReg(vC0+4+e), vT0+e)
-						a.VMulF32(vC1+4+e, rdna4.VReg(vC1+4+e), vT0+e)
-						a.VFmacF32(acc0+4+e, rdna4.VReg(vC0+4+e), vWSc0)
-						a.VFmacF32(acc1+4+e, rdna4.VReg(vC1+4+e), vWSc1)
-					}
-				}
+				a.VWmmaS8(vC0, vA+0, vB0+0, vC0)
+				a.VWmmaS8(vC1, vA+0, vB1+0, vC1)
+				a.VWmmaS8(vC2, vA+2, vB0+0, vC2)
+				a.VWmmaS8(vC3, vA+2, vB1+0, vC3)
 
-				if doSplitBarrier && sb == 1 && isLastHM {
-					a.SBarrierWait()
-				}
+				a.SWaitDSCnt(0)
+				a.VWmmaS8(vC0, vANxt+0, vB0+2, vC0)
+				a.VWmmaS8(vC1, vANxt+0, vB1+2, vC1)
+				a.VWmmaS8(vC2, vANxt+2, vB0+2, vC2)
+				a.VWmmaS8(vC3, vANxt+2, vB1+2, vC3)
+
+				emitScaleAccumPair(hmBase, xScOff, doSplitBarrier && sb == 1, pair+1 == nPairs)
 			}
 		}
 	}
@@ -1120,7 +1077,7 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 		KernargSize: 88,
 		MaxWGSize:   256,
 		EnableWGIdY: true,
-		WGPModeZero: true,
+		WGPModeZero: false, // WGP mode (128 KB LDS -> 5 WGs/WGP = 40 waves/WGP = 10 w/SIMD vs 2 WGs/CU = 8 w/SIMD!)
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},

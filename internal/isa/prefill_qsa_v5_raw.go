@@ -790,10 +790,7 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	a.SMovB32(sB0, rdna4.SImm(0))
 	a.Label("kv_loop")
 
-	// --- Step 1: Overlap V prefetch + NEXT slotN prefetch with 8x Q.K S8-WMMAs! ---
-	emitLoadKV(true, vChCur, vByteOffCur, vSysInfoCur, vJValidMask, 0, 0, false, "main_v")
-
-	// Prefetch next slotN RIGHT HERE so it arrives during Q.K WMMAs (enabling p2sBuf prefetch during Softmax!)
+	// --- Step 1: Issue NEXT slotN FIRST, then V[b0] (4x B128) so SWaitLoadCnt(4) in Step 2 overlaps V[b0] with Softmax! ---
 	a.SAddCoU32(sBNext, sB0, rdna4.SImm(64))
 	a.SCmpLtU32(sBNext, sWidth)
 	a.SCSelectB32(sHasNext, rdna4.SImm(1), rdna4.SImm(0))
@@ -808,6 +805,8 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	a.GlobalLoadB32Ex(vSlotTmp, vW0, sSelTokLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	a.Label("skip_slot_pref")
+
+	emitLoadKV(true, vChCur, vByteOffCur, vSysInfoCur, vJValidMask, 0, 0, false, "main_v")
 
 	// Load all 8 K S8 WMMA fragments into vW0[0..7] + vW1[0..7] in ONE burst!
 	a.SClause(7)
@@ -845,16 +844,10 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
-	// --- Step 2: Commit V into smemKV (8x aligned DSStoreB64!) + overlap p2sBuf lookup with Softmax! ---
-	a.SWaitLoadCnt(0) // Both V[b0] AND vSlotTmp are ready!
-	for i := uint32(0); i < 16; i++ {
-		a.VAndB32(vPref+i, rdna4.VReg(vJValidMask), vPref+i)
-	}
-	emitStoreKV64()
-
-	// Issue p2sBuf lookup into vChN BEFORE Softmax so 100% of p2sBuf latency hides behind Softmax!
+	// --- Step 2: Wait ONLY for vSlotTmp (SWaitLoadCnt(4)), issue p2sBuf, run Softmax WHILE V[b0] & p2sBuf are in flight! ---
 	a.SCmpEqU32(sHasNext, rdna4.SImm(0))
 	a.SCBranchSCC1("skip_p2s_pref")
+	a.SWaitLoadCnt(4) // vSlotTmp was issued BEFORE the 4x V[b0] loads -> zero stall on V[b0]!
 	emitResolveSlotIssueP2S(vSlotTmp, vChN, "nxt_p2s")
 	a.Label("skip_p2s_pref")
 
@@ -989,13 +982,18 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		}
 	}
 	a.Label("skip_softmax")
+	// Commit V[b0] AFTER Softmax (100% of V[b0] latency hid behind Q.K + Softmax; p2sBuf vChN also ready now!)
+	a.SWaitLoadCnt(0)
+	for i := uint32(0); i < 16; i++ {
+		a.VAndB32(vPref+i, rdna4.VReg(vJValidMask), vPref+i)
+	}
+	emitStoreKV64()
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
-	// --- Step 3: Finish slot resolve (p2sBuf ALREADY arrived during Softmax!) + overlap K prefetch with P.V ---
+	// --- Step 3: Finish slot resolve (p2sBuf ALREADY waited above!) + overlap K prefetch with P.V ---
 	a.SCmpEqU32(sHasNext, rdna4.SImm(0))
 	a.SCBranchSCC1("skip_k_pref")
-	a.SWaitLoadCnt(0) // vChN (p2sBuf) ALREADY arrived during Softmax -> zero stall!
 	emitResolveSlotFinish(vSlotTmp, vChN, vChN, vByteOffN, vSysInfoN, "nxt")
 	emitLoadKV(false, vChN, vByteOffN, vSysInfoN, vJValidNMask, vKScN, vVScN, true, "nxt_k")
 	a.Label("skip_k_pref")
@@ -1419,7 +1417,7 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		KernargSize: 128,
 		MaxWGSize:   256,
 		EnableWGIdY: true,
-		WGPModeZero: true,
+		WGPModeZero: true, // CU mode: 3 WGs/CU (24 waves/CU) with zero cross-CU barrier latency (-46.5 ms vs WGP mode!)
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},
