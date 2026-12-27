@@ -456,6 +456,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		LDSBytes:    ldsBytes,
 		KernargSize: 32,
 		MaxWGSize:   128,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},
@@ -811,6 +812,7 @@ func BuildDecodeHCUpMixRawSpec(batchT int, writeHostX bool) rdna4.KernelSpec {
 		LDSBytes:    ldsBytes,
 		KernargSize: 40,
 		MaxWGSize:   128,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},
@@ -1048,6 +1050,7 @@ func BuildDecodeRouterShDotRawSpec(batchT int) rdna4.KernelSpec {
 		LDSBytes:    0,
 		KernargSize: 40,
 		MaxWGSize:   64,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},

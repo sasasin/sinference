@@ -603,6 +603,7 @@ func buildMatVecQ8SoARawCore(name string, rowsPerWave, maxT int, dynamicT bool) 
 		LDSBytes:      0,
 		KernargSize:   kSize,
 		MaxWGSize:     128,
+		WGPModeZero: true,
 		Code:          words,
 		KernargFields: fields,
 	}

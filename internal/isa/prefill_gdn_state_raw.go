@@ -627,6 +627,7 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 		KernargSize:   104,
 		MaxWGSize:     localX,
 		EnableWGIdY:   true,
+		WGPModeZero: true,
 		Code:          words,
 		KernargFields: gdnChunkKernargFields(),
 	}

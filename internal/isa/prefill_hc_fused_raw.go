@@ -383,6 +383,7 @@ func BuildFusedHCDownInjectSingleReadRawSpec() rdna4.KernelSpec {
 		LDSBytes:    ldsBytes,
 		KernargSize: 64,
 		MaxWGSize:   localX,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},
@@ -952,6 +953,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 		KernargSize: 56,
 		MaxWGSize:   localX,
 		EnableWGIdY: true,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},

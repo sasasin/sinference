@@ -377,6 +377,7 @@ func BuildHCWriteNormBatchRawSpec() rdna4.KernelSpec {
 		KernargSize: 88,
 		MaxWGSize:   256,
 		EnableWGIdY: true,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},
@@ -881,6 +882,7 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 		LDSBytes:    6160,
 		KernargSize: 96,
 		MaxWGSize:   512,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},

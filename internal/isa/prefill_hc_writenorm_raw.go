@@ -574,6 +574,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 		LDSBytes:    ldsBytes,
 		KernargSize: 88,
 		MaxWGSize:   localX,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},

@@ -923,7 +923,7 @@ func BuildGemmS8ProdSpec(per256 bool) rdna4.KernelSpec {
 		KernargSize: 64,
 		MaxWGSize:   256,
 		EnableWGIdY: true,
-		WGPModeZero: false, // WGP mode (4 SIMDs/WGP) for max occupancy at 120/176 VGPRs
+		WGPModeZero: true, // CU mode (single-CU LDS & zero cross-CU barriers, matches RADV ACO)
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1}, // XAddr

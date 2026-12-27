@@ -94,12 +94,23 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		sFTiny             = 58
 		sNDiv4             = 59
 		sNBlkQ             = 60
+		sC00FF00FF         = 61
+		sCFF00FF00         = 62
+		sC00100010         = 63
+		sC00204081         = 64
+		sC01010101         = 65
 	)
 
-	// LDS layout (72-B = 18 u32 stride: 8-B aligned for DSLoadB64 & DSStoreB64, bank-conflict-free!):
-	//   Tail M64xN128 IQ2_S total = 4608 + 18432 + 256 + 256 + 1024 + 8192 = 32,768 B (2 WGs/WGP!)
-	//   M256 IQ2_XXS        total = 18432 + 9216 + 1024 + 1024 + 512 + 2176 = 32,384 B (2 WGs/WGP!)
-	const smStrideB uint32 = 72
+	// LDS layout:
+	//   M256 & M128: 80-B (20 u32) stride = 16-B aligned for 128-bit DSStoreB128!
+	//     M256 IQ2_S = 41,472 B (2 WGs/WGP in WGP mode, 1 WG/CU in CU mode)
+	//     M128 IQ2_S = 30,208 B (2 WGs/CU in CU mode!)
+	//   Tail M64xN128: 72-B (18 u32) stride = 8-B aligned for DSStoreB64
+	//     Tail IQ2_S = 32,768 B (EXACTLY 2 WGs/CU in CU mode!)
+	smStrideB := uint32(80)
+	if isTail {
+		smStrideB = 72
+	}
 	ldsA := uint16(0)
 	ldsB := uint16(uint32(mTile) * smStrideB)
 	ldsTok := ldsB + uint16(nMerged*smStrideB)
@@ -115,60 +126,57 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		ldsBytes = uint32(ldsSigns) + 128 // 32 x U32
 	}
 
-	// VGPR layout (EXACTLY 128 VGPRs for ALL 3 geometries -> W/SM=12 vs 7 in IR!):
+	// VGPR layout (EXACTLY 192 VGPRs -> 2 WGs/WGP for M256, 2 WGs/CU for M128/Tail = 8 waves/SIMD!):
 	//   v[0:63]    : accF32[0..7] (4 M-blocks x 2 N-blocks x 8 F32)
-	//   v[64:79]   : vC0[0:7] (64..71), vC1[0:7] (72..79) — WMMA S32 scratch (reused per hm!)
-	//   v[80:95]   : vB0[0:3] (80..83), vB1[0:3] (84..87), vA[0:3] (88..91), vANxt[0:3] (92..95)
-	//   v[96:103]  : vPrefX0[0:3] (96..99), vPrefX1[0:3] (100..103)
-	//   v[104:107] : vMeta0..vMeta3 (b256 metadata: qh/sc for IQ2_S; or scratch for IQ2_XXS)
-	//   v[108:109] : vWSc0, vWSc1
-	//   v[110]     : vWRowMask (0xFFFFFFFF if wRowGlob < N else 0)
-	//   v[111]     : vLid
-	//   v[112:127] : invariants & temps:
-	//     v112 = vSmWrX0
-	//     v113 = vSmWrW
-	//     v114 = vSmRdA
-	//     v115 = vSmRdB
-	//     v116 = vXOff0 (byte offset in XS8)
-	//     v117 = vXOff1 (byte offset in XS8; unused for mTile==64)
-	//     v118 = vWOff  (wRowSafeLoc * rowBytes)
-	//     v119 = vXScOff (tok * nBlk256 * 4)
-	//     v120 = vXScRdOff (LDS byte offset for lane's xSc[0..7])
-	//     v121 = vWScRdOff (LDS byte offset for lane's wSc0)
-	//     v122..127 = vT0..vT5
+	//   v[64:127]  : vCS32[0..7]  (4 M-blocks x 2 N-blocks x 8 S32 — persistent across all 4x64-K sub-tiles!
+	//                             4x fewer scale-accums, xSc LDS loads, & vC zeroings! Dead in LUT preload & epilogue.)
+	//   v[128:135] : vB0[0:7] (4 K-steps of B0 in WMMA; scratch in commit/epilogue)
+	//   v[136:143] : vB1[0:7] (4 K-steps of B1 in WMMA; scratch in commit/epilogue)
+	//   v[144:147] : vA[0:3]    (ping A in WMMA)
+	//   v[148:151] : vANxt[0:3] (pong A in WMMA)
+	//   v[152:155] : vPrefX0[0:3] (software-pipelined X load 0!)
+	//   v[156:159] : vPrefX1[0:3] (software-pipelined X load 1!)
+	//   v[160:167] : vPrefW[0:7]  (software-pipelined W loads for subIdx+1!)
+	//   v[168:171] : vMeta0..vMeta3 (b256 metadata: qh/sc for IQ2_S)
+	//   v[172:173] : vWSc0, vWSc1
+	//   v[174]     : vWRowMask
+	//   v[175]     : vLid
+	//   v[176:185] : vSmWrX0, vSmWrW, vSmRdA, vSmRdB, vXOff0, vXOff1, vWOff, vXScOff, vXScRdOff, vWScRdOff
+	//   v[186:191] : vT0..vT5
 	const (
-		vC0       = 64
-		vC1       = 72
-		vB0       = 80
-		vB1       = 84
-		vA        = 88
-		vANxt     = 92
-		vPrefX0   = 96
-		vPrefX1   = 100
-		vMeta0    = 104
-		vMeta1    = 105
-		vMeta2    = 106
-		vMeta3    = 107
-		vWSc0     = 108
-		vWSc1     = 109
-		vWRowMask = 110
-		vLid      = 111
-		vSmWrX0   = 112
-		vSmWrW    = 113
-		vSmRdA    = 114
-		vSmRdB    = 115
-		vXOff0    = 116
-		vXOff1    = 117
-		vWOff     = 118
-		vXScOff   = 119
-		vXScRdOff = 120
-		vWScRdOff = 121
-		vT0       = 122
-		vT1       = 123
-		vT2       = 124
-		vT3       = 125
-		vT4       = 126
-		vT5       = 127
+		vCS32     = 64  // 64..127 (64 VGPRs; also vC0=64 in LUT preload & epilogue!)
+		vC0       = 64  // alias for LUT preload & epilogue (vCS32 is dead there)
+		vB0       = 128 // 128..135
+		vB1       = 136 // 136..143
+		vA        = 144 // 144..147
+		vANxt     = 148 // 148..151
+		vPrefX0   = 152 // 152..155
+		vPrefX1   = 156 // 156..159
+		vPrefW    = 160 // 160..167
+		vMeta0    = 168
+		vMeta1    = 169
+		vMeta2    = 170
+		vMeta3    = 171
+		vWSc0     = 172
+		vWSc1     = 173
+		vWRowMask = 174
+		vLid      = 175
+		vSmWrX0   = 176
+		vSmWrW    = 177
+		vSmRdA    = 178
+		vSmRdB    = 179
+		vXOff0    = 180
+		vXOff1    = 181
+		vWOff     = 182
+		vXScOff   = 183
+		vXScRdOff = 184
+		vWScRdOff = 185
+		vT0       = 186
+		vT1       = 187
+		vT2       = 188
+		vT3       = 189
+		vT4       = 190
+		vT5       = 191
 	)
 
 	a := rdna4.NewAsm()
@@ -289,6 +297,11 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 	a.SMovB32Lit(sF127, 0x42FE0000)   // 127.0
 	a.SMovB32Lit(sFNeg127, 0xC2FE0000) // -127.0
 	a.SMovB32Lit(sFTiny, 0x0DA24260)  // 1e-30
+	a.SMovB32Lit(sC00FF00FF, 0x00FF00FF)
+	a.SMovB32Lit(sCFF00FF00, 0xFF00FF00)
+	a.SMovB32Lit(sC00100010, 0x00100010)
+	a.SMovB32Lit(sC00204081, 0x00204081)
+	a.SMovB32Lit(sC01010101, 0x01010101)
 	a.SLshrB32(sNDiv4, sN, rdna4.SImm(2))
 	if quantBlk == 64 {
 		a.SLshrB32(sNBlkQ, sN, rdna4.SImm(6))
@@ -427,124 +440,81 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 	// =========================================================================
 	// 5. Helpers: SWAR 4-weight decode, X load/commit, W decode, and WMMA+Scale
 	// =========================================================================
-	// emitSWAR4: dst = swar_decode(vGw, vSc3, vS4) using vT3, vT4, vT5 as scratch
+	// emitSWAR4: dst = swar_decode(vGw, vSc3, vS4) using vT3, vT4, vT5 as scratch.
+	// Uses full-rate 1-cycle VMadU32U24 + VMulU32U24 (4x faster than quarter-rate VMulLoU32!):
+	//   even, odd <= 0x00FF00FF (< 2^24), sc3 <= 93 (< 2^24), s4 <= 15, 0x00204081 < 2^24 -> 100% BIT-EXACT!
 	emitSWAR4 := func(vDst, vGw, vSc3, vS4 uint32) {
-		// even = gw & 0x00FF00FF; odd = (gw >> 8) & 0x00FF00FF
-		a.VAndB32Lit(vT3, 0x00FF00FF, vGw)
+		a.VAndB32(vT3, sC00FF00FF, vGw)
 		a.VLshrrevB32(vT4, rdna4.SImm(8), vGw)
-		a.VAndB32Lit(vT4, 0x00FF00FF, vT4)
+		a.VAndB32(vT4, sC00FF00FF, vT4)
 		// pE = ((even * sc3 + 0x00100010) >> 5) & 0x00FF00FF
-		a.VMulLoU32(vT3, rdna4.VReg(vT3), rdna4.VReg(vSc3))
-		a.VAddNcU32Lit(vT3, 0x00100010, vT3)
+		a.VMadU32U24(vT3, rdna4.VReg(vT3), rdna4.VReg(vSc3), sC00100010)
 		a.VLshrrevB32(vT3, rdna4.SImm(5), vT3)
-		a.VAndB32Lit(vT3, 0x00FF00FF, vT3)
+		a.VAndB32(vT3, sC00FF00FF, vT3)
 		// pO = ((odd * sc3 + 0x00100010) << 3) & 0xFF00FF00
-		a.VMulLoU32(vT4, rdna4.VReg(vT4), rdna4.VReg(vSc3))
-		a.VAddNcU32Lit(vT4, 0x00100010, vT4)
+		a.VMadU32U24(vT4, rdna4.VReg(vT4), rdna4.VReg(vSc3), sC00100010)
 		a.VLshlrevB32(vT4, rdna4.SImm(3), vT4)
-		a.VAndB32Lit(vT4, 0xFF00FF00, vT4)
+		a.VAndB32(vT4, sCFF00FF00, vT4)
 		a.VOrB32(vT3, rdna4.VReg(vT3), vT4) // p
 		// t = (s4 * 0x00204081) & 0x01010101; mask = (t << 8) - t; dst = (p ^ mask) + t
-		a.VMulLoU32Lit(vT4, rdna4.VReg(vS4), 0x00204081)
-		a.VAndB32Lit(vT4, 0x01010101, vT4) // t
+		a.VMulU32U24(vT4, sC00204081, vS4)
+		a.VAndB32(vT4, sC01010101, vT4) // t
 		a.VLshlrevB32(vT5, rdna4.SImm(8), vT4)
 		a.VSubNcU32(vT5, rdna4.VReg(vT5), vT4) // mask
 		a.VXorB32(vT3, rdna4.VReg(vT3), vT5)
 		a.VAddNcU32(vDst, rdna4.VReg(vT3), vT4)
 	}
 
-	// emitWMMA64: runs all 32 S8 WMMAs (4 M-blocks x 2 N-blocks x 4 K-steps) with ONLY 1 scale-accum per hm!
-	// Keeps all 4 K-steps of B0 (vB0[0..7]=v[80:87]) & B1 (vB1[0..7]=v[88:95]) resident in 16 VGPRs,
-	// and ping-pongs A[0..1] / A[2..3] in vPrefX0[0..3] (v[96:99]) & vPrefX1[0..3] (v[100:103]) (both dead during WMMA!).
-	// Zero extra VGPRs (stays 128 VGPRs), cuts scale-accum & xSc LDS loads by 2x!
+	// emitWMMA64: runs all 32 S8 WMMAs accumulating DIRECTLY into persistent vCS32[0..63]!
+	// ZERO vC zeroing, ZERO scale-accum, ZERO xSc LDS loads inside the 4x sub-tile loop!
+	// Keeps vPrefX0/vPrefX1/vPrefW completely untouched so next sub-tile global loads overlap 100%!
 	emitWMMA64 := func(doSplitBarrier bool) {
-		const (
-			vB0All = 80  // 80..87 (4 K-steps x 2 VGPRs)
-			vB1All = 88  // 88..95 (4 K-steps x 2 VGPRs)
-			vAPing = 96  // 96..99 (2 K-steps x 2 VGPRs)
-			vAPong = 100 // 100..103 (2 K-steps x 2 VGPRs)
-		)
-		// Load wSc0, wSc1 + all 4 K-steps of B0 & B1 + hm=0 A[0..1] in ONE burst!
+		// Load all 4 K-steps of B0 & B1 + hm=0 A[0..1] in ONE burst!
 		a.SClause(9)
-		a.DSLoadB32(vWSc0, vWScRdOff, 0)
-		a.DSLoadB32(vWSc1, vWScRdOff, 64)
-		a.DSLoadB64(vB0All+0, vSmRdB, 0)
-		a.DSLoadB64(vB0All+2, vSmRdB, 16)
-		a.DSLoadB64(vB0All+4, vSmRdB, 32)
-		a.DSLoadB64(vB0All+6, vSmRdB, 48)
-		a.DSLoadB64(vB1All+0, vSmRdB, 16*uint16(smStrideB)+0)
-		a.DSLoadB64(vB1All+2, vSmRdB, 16*uint16(smStrideB)+16)
-		a.DSLoadB64(vB1All+4, vSmRdB, 16*uint16(smStrideB)+32)
-		a.DSLoadB64(vB1All+6, vSmRdB, 16*uint16(smStrideB)+48)
-
-		a.SClause(1)
-		a.DSLoadB64(vAPing+0, vSmRdA, 0)
-		a.DSLoadB64(vAPing+2, vSmRdA, 16)
+		a.DSLoadB64(vB0+0, vSmRdB, 0)
+		a.DSLoadB64(vB0+2, vSmRdB, 16)
+		a.DSLoadB64(vB0+4, vSmRdB, 32)
+		a.DSLoadB64(vB0+6, vSmRdB, 48)
+		a.DSLoadB64(vB1+0, vSmRdB, 16*uint16(smStrideB)+0)
+		a.DSLoadB64(vB1+2, vSmRdB, 16*uint16(smStrideB)+16)
+		a.DSLoadB64(vB1+4, vSmRdB, 16*uint16(smStrideB)+32)
+		a.DSLoadB64(vB1+6, vSmRdB, 16*uint16(smStrideB)+48)
+		a.DSLoadB64(vA+0, vSmRdA, 0)
+		a.DSLoadB64(vA+2, vSmRdA, 16)
 
 		for hm := uint32(0); hm < 4; hm++ {
 			hmOff := uint16(hm * 16 * smStrideB)
-			// Zero vC0[0:7], vC1[0:7] while LDS loads arrive!
-			for e := uint32(0); e < 8; e++ {
-				a.VMovB32(vC0+e, rdna4.SImm(0))
-				a.VMovB32(vC1+e, rdna4.SImm(0))
-			}
+			c0 := vCS32 + hm*16
+			c1 := vCS32 + hm*16 + 8
 			a.SWaitDSCnt(0)
 
-			// Issue A[2..3] for THIS hm into vAPong BEFORE issuing WMMAs 0..3!
+			// Issue A[2..3] for THIS hm into vANxt BEFORE issuing WMMAs 0..3!
 			a.SClause(1)
-			a.DSLoadB64(vAPong+0, vSmRdA, hmOff+32)
-			a.DSLoadB64(vAPong+2, vSmRdA, hmOff+48)
+			a.DSLoadB64(vANxt+0, vSmRdA, hmOff+32)
+			a.DSLoadB64(vANxt+2, vSmRdA, hmOff+48)
 
-			a.VWmmaS8(vC0, vAPing+0, vB0All+0, vC0)
-			a.VWmmaS8(vC1, vAPing+0, vB1All+0, vC1)
-			a.VWmmaS8(vC0, vAPing+2, vB0All+2, vC0)
-			a.VWmmaS8(vC1, vAPing+2, vB1All+2, vC1)
+			a.VWmmaS8(c0, vA+0, vB0+0, c0)
+			a.VWmmaS8(c1, vA+0, vB1+0, c1)
+			a.VWmmaS8(c0, vA+2, vB0+2, c0)
+			a.VWmmaS8(c1, vA+2, vB1+2, c1)
 
-			// Wait for A[2..3] (vAPong), then issue next hm's A[0..1] into vAPing (dead now!)
+			// Wait for A[2..3] (vANxt), then issue next hm's A[0..1] into vA (dead now!)
 			a.SWaitDSCnt(0)
 			isLastHM := (hm == 3)
 			if !isLastHM {
 				nxtHmOff := uint16((hm + 1) * 16 * smStrideB)
 				a.SClause(1)
-				a.DSLoadB64(vAPing+0, vSmRdA, nxtHmOff+0)
-				a.DSLoadB64(vAPing+2, vSmRdA, nxtHmOff+16)
-			}
-
-			a.VWmmaS8(vC0, vAPong+0, vB0All+4, vC0)
-			a.VWmmaS8(vC1, vAPong+0, vB1All+4, vC1)
-			a.VWmmaS8(vC0, vAPong+2, vB0All+6, vC0)
-			a.VWmmaS8(vC1, vAPong+2, vB1All+6, vC1)
-
-			// vAPong[0..3] is now DEAD! Load xSc[0..7] via 2x DSLoadB128 into vAPong & vT0..vT3!
-			xHmOff := uint16(hm * 64)
-			a.SClause(1)
-			a.DSLoadB128(vAPong, vXScRdOff, xHmOff)
-			a.DSLoadB128(vT0, vXScRdOff, xHmOff+16)
-
-			// Convert c0[0..7] & c1[0..7] S32 -> F32 while xSc loads arrive!
-			for e := uint32(0); e < 8; e++ {
-				a.VCvtF32I32(vC0+e, rdna4.VReg(vC0+e))
-				a.VCvtF32I32(vC1+e, rdna4.VReg(vC1+e))
-			}
-			a.SWaitDSCnt(0)
-			if doSplitBarrier && isLastHM {
+				a.DSLoadB64(vA+0, vSmRdA, nxtHmOff+0)
+				a.DSLoadB64(vA+2, vSmRdA, nxtHmOff+16)
+			} else if doSplitBarrier {
+				// ALL LDS reads from smemA & smemB are COMPLETE! Overlap barrier with final 4 WMMAs!
 				a.SBarrierSignal()
 			}
 
-			acc0 := hm * 16
-			acc1 := hm*16 + 8
-			for e := uint32(0); e < 4; e++ {
-				a.VMulF32(vT4, rdna4.VReg(vAPong+e), vWSc0)
-				a.VMulF32(vT5, rdna4.VReg(vAPong+e), vWSc1)
-				a.VFmacF32(acc0+e, rdna4.VReg(vC0+e), vT4)
-				a.VFmacF32(acc1+e, rdna4.VReg(vC1+e), vT5)
-			}
-			for e := uint32(0); e < 4; e++ {
-				a.VMulF32(vT4, rdna4.VReg(vT0+e), vWSc0)
-				a.VMulF32(vT5, rdna4.VReg(vT0+e), vWSc1)
-				a.VFmacF32(acc0+4+e, rdna4.VReg(vC0+4+e), vT4)
-				a.VFmacF32(acc1+4+e, rdna4.VReg(vC1+4+e), vT5)
-			}
+			a.VWmmaS8(c0, vANxt+0, vB0+4, c0)
+			a.VWmmaS8(c1, vANxt+0, vB1+4, c1)
+			a.VWmmaS8(c0, vANxt+2, vB0+6, c0)
+			a.VWmmaS8(c1, vANxt+2, vB1+6, c1)
 
 			if doSplitBarrier && isLastHM {
 				a.SBarrierWait()
@@ -552,14 +522,435 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		}
 	}
 
+	// emitScaleAccum256: runs ONCE per 256-K block after subIdx==3 WMMAs!
+	// Converts persistent vCS32[0..63] -> F32, multiplies by xSc*wSc, and accumulates into accF32[0..63].
+	emitScaleAccum256 := func() {
+		a.SClause(1)
+		a.DSLoadB32(vWSc0, vWScRdOff, 0)
+		a.DSLoadB32(vWSc1, vWScRdOff, 64)
+		for hm := uint32(0); hm < 4; hm++ {
+			c0 := vCS32 + hm*16
+			c1 := vCS32 + hm*16 + 8
+			acc0 := hm * 16
+			acc1 := hm*16 + 8
+			xHmOff := uint16(hm * 64)
+			a.SClause(1)
+			a.DSLoadB128(vA, vXScRdOff, xHmOff)
+			a.DSLoadB128(vANxt, vXScRdOff, xHmOff+16)
+			for e := uint32(0); e < 8; e++ {
+				a.VCvtF32I32(c0+e, rdna4.VReg(c0+e))
+				a.VCvtF32I32(c1+e, rdna4.VReg(c1+e))
+			}
+			a.SWaitDSCnt(0)
+			if hm == 3 {
+				// All LDS reads for this b256 block are DONE! Split-barrier overlaps final 16 FMAs!
+				a.SBarrierSignal()
+			}
+			for e := uint32(0); e < 4; e++ {
+				a.VMulF32(vT4, rdna4.VReg(vA+e), vWSc0)
+				a.VMulF32(vT5, rdna4.VReg(vA+e), vWSc1)
+				a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vT4)
+				a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vT5)
+			}
+			for e := uint32(0); e < 4; e++ {
+				a.VMulF32(vT4, rdna4.VReg(vANxt+e), vWSc0)
+				a.VMulF32(vT5, rdna4.VReg(vANxt+e), vWSc1)
+				a.VFmacF32(acc0+4+e, rdna4.VReg(c0+4+e), vT4)
+				a.VFmacF32(acc1+4+e, rdna4.VReg(c1+4+e), vT5)
+			}
+			if hm == 3 {
+				a.SBarrierWait()
+			}
+		}
+	}
+
+	// emitPrefetchSub: issues X (vPrefX0/1) & W (vPrefW) global loads for sub-tile sSubArg WITHOUT waiting!
+	// Clobbers ONLY vPrefX0, vPrefX1, vPrefW, vT0..vT3, sPtrLo/Hi, sTmp0..1 (leaves vCS32/vB0/vB1/vA/vANxt intact!).
+	emitPrefetchSub := func(sSubArg uint32, tag string) {
+		a.SLshlB32(sTmp0, sSubArg, rdna4.SImm(6))
+		a.SAddCoU32(sTmp0, sKOuter, sTmp0) // kBase
+		a.SAddCoU32(sPtrLo, sXS8Lo, sTmp0)
+		a.SAddCoCiU32(sPtrHi, sXS8Hi, rdna4.SImm(0))
+		if !isTail {
+			a.SClause(1)
+			a.GlobalLoadB128(vPrefX0, vXOff0, sPtrLo, 0)
+			a.GlobalLoadB128(vPrefX1, vXOff1, sPtrLo, 0)
+		} else {
+			a.GlobalLoadB128(vPrefX0, vXOff0, sPtrLo, 0)
+		}
+
+		if isIQ2S {
+			if isM256 {
+				a.SMulI32Lit(sTmp0, sB256, 82)
+				a.SLshlB32(sTmp1, sSubArg, rdna4.SImm(3))
+				a.SAddCoU32(sTmp0, sTmp0, sTmp1)
+				a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
+				a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
+				a.VAndB32(vT0, rdna4.SImm(3), vLid)
+				a.VLshlrevB32(vT1, rdna4.SImm(1), vT0)
+				a.VAddNcU32(vT1, rdna4.VReg(vWOff), vT1)
+				a.SClause(1)
+				a.GlobalLoadU16(vPrefW+0, vT1, sPtrLo, 2)  // qs16
+				a.GlobalLoadU16(vPrefW+1, vT1, sPtrLo, 34) // sg16
+			} else if !isTail {
+				a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
+				a.SMulI32Lit(sTmp0, sTmp0, 164)
+				a.SLshlB32(sTmp1, sSubArg, rdna4.SImm(3))
+				a.SAddCoU32(sTmp0, sTmp0, sTmp1)
+				a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
+				a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
+				a.VAndB32(vT0, rdna4.SImm(1), vLid)
+				a.VLshlAddU32(vT1, rdna4.VReg(vT0), rdna4.SImm(2), rdna4.VReg(vWOff))
+				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
+				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
+				a.SCBranchSCC0(tag + "_m128_odd")
+				a.SClause(1)
+				a.GlobalLoadB64(vPrefW+0, vT1, sPtrLo, 0)
+				a.GlobalLoadB64(vPrefW+2, vT1, sPtrLo, 32)
+				a.SBranch(tag + "_m128_ld")
+				a.Label(tag + "_m128_odd")
+				a.SClause(1)
+				a.GlobalLoadB32(vPrefW+0, vT1, sPtrLo, 84)
+				a.GlobalLoadB32(vPrefW+1, vT1, sPtrLo, 116)
+				a.Label(tag + "_m128_ld")
+			} else {
+				a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
+				a.SMulI32Lit(sTmp0, sTmp0, 164)
+				a.SLshlB32(sTmp1, sSubArg, rdna4.SImm(3))
+				a.SAddCoU32(sTmp0, sTmp0, sTmp1)
+				a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
+				a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
+				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
+				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
+				a.SCBranchSCC0(tag + "_tail_odd")
+				a.SClause(1)
+				a.GlobalLoadB128(vPrefW+0, vWOff, sPtrLo, 0)
+				a.GlobalLoadB128(vPrefW+4, vWOff, sPtrLo, 32)
+				a.SBranch(tag + "_tail_ld")
+				a.Label(tag + "_tail_odd")
+				a.SClause(1)
+				a.GlobalLoadB64(vPrefW+0, vWOff, sPtrLo, 84)
+				a.GlobalLoadB64(vPrefW+2, vWOff, sPtrLo, 116)
+				a.Label(tag + "_tail_ld")
+			}
+		} else {
+			if isM256 {
+				a.SMulI32Lit(sTmp0, sB256, 66)
+				a.SLshlB32(sTmp1, sSubArg, rdna4.SImm(4))
+				a.SAddCoU32(sTmp0, sTmp0, sTmp1)
+				a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
+				a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
+				a.VAndB32(vT0, rdna4.SImm(3), vLid)
+				a.VLshrrevB32(vT1, rdna4.SImm(1), vT0)
+				a.VAndB32(vT2, rdna4.SImm(1), vT0)
+				a.VLshlAddU32(vT1, rdna4.VReg(vT1), rdna4.SImm(3), rdna4.VReg(vWOff))
+				a.VLshlAddU32(vT3, rdna4.VReg(vT2), rdna4.SImm(1), rdna4.VReg(vT1))
+				a.SClause(2)
+				a.GlobalLoadU16(vPrefW+0, vT3, sPtrLo, 2)
+				a.GlobalLoadU16(vPrefW+1, vT1, sPtrLo, 6)
+				a.GlobalLoadU16(vPrefW+2, vT1, sPtrLo, 8)
+			} else if !isTail {
+				a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
+				a.SMulI32Lit(sTmp0, sTmp0, 132)
+				a.SLshlB32(sTmp1, sSubArg, rdna4.SImm(4))
+				a.SAddCoU32(sTmp0, sTmp0, sTmp1)
+				a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
+				a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
+				a.VAndB32(vT0, rdna4.SImm(1), vLid)
+				a.VLshlAddU32(vT1, rdna4.VReg(vT0), rdna4.SImm(3), rdna4.VReg(vWOff))
+				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
+				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
+				a.SCBranchSCC0(tag + "_m128x_odd")
+				a.SClause(1)
+				a.GlobalLoadB64(vPrefW+0, vT1, sPtrLo, 0)
+				a.GlobalLoadU16(vPrefW+2, vT1, sPtrLo, 8)
+				a.SBranch(tag + "_m128x_ld")
+				a.Label(tag + "_m128x_odd")
+				a.GlobalLoadB64(vPrefW+0, vT1, sPtrLo, 68)
+				a.Label(tag + "_m128x_ld")
+			} else {
+				a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
+				a.SMulI32Lit(sTmp0, sTmp0, 132)
+				a.SLshlB32(sTmp1, sSubArg, rdna4.SImm(4))
+				a.SAddCoU32(sTmp0, sTmp0, sTmp1)
+				a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
+				a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
+				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
+				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
+				a.SCBranchSCC0(tag + "_tailx_odd")
+				a.SClause(1)
+				a.GlobalLoadB128(vPrefW+0, vWOff, sPtrLo, 0)
+				a.GlobalLoadU16(vPrefW+4, vWOff, sPtrLo, 16)
+				a.SBranch(tag + "_tailx_ld")
+				a.Label(tag + "_tailx_odd")
+				a.GlobalLoadB128(vPrefW+0, vWOff, sPtrLo, 68)
+				a.Label(tag + "_tailx_ld")
+			}
+		}
+	}
+
+	// emitCommitSub: commits prefetched X (vPrefX0/1) & decodes/commits W (vPrefW) into smemA/smemB!
+	// Uses vB0, vB1, vA, vANxt as scratch (NEVER touches vCS32[64..127]!).
+	emitCommitSub := func(sSubArg uint32, tag string) {
+		// Commit X to smemA (128-bit DSStoreB128 on M256/M128, DSStoreB64 on Tail!)
+		if !isTail {
+			a.SClause(1)
+			a.DSStoreB128(vSmWrX0, vPrefX0, ldsA)
+			a.DSStoreB128(vSmWrX0, vPrefX1, ldsA+uint16((mTile/2)*int(smStrideB)))
+		} else {
+			a.SClause(1)
+			a.DSStoreB64(vSmWrX0, vPrefX0+0, ldsA)
+			a.DSStoreB64(vSmWrX0, vPrefX0+2, ldsA+8)
+		}
+
+		if isIQ2S {
+			if isM256 {
+				a.VAndB32(vT0, rdna4.SImm(3), vLid) // wSub4
+				a.VAndB32Lit(vT2, 0x1C, vLid)       // (lane & 31) & ~3
+				a.VOrB32(vT2, sSubArg, vT2)
+				a.VLshlrevB32(vT2, rdna4.SImm(2), vT2)
+				a.SClause(1)
+				a.DSBpermuteB32(vPrefW+2, vT2, vMeta0) // qh16
+				a.DSBpermuteB32(vPrefW+3, vT2, vMeta1) // sc16
+				a.SWaitDSCnt(0)
+
+				a.VLshrrevB32(vT2, rdna4.SImm(1), vT0)
+				a.VLshlrevB32(vT2, rdna4.SImm(3), vT2)
+				a.VBfeU32(vPrefW+2, rdna4.VReg(vPrefW+2), rdna4.VReg(vT2), rdna4.SImm(8))
+				a.VBfeU32(vPrefW+3, rdna4.VReg(vPrefW+3), rdna4.VReg(vT2), rdna4.SImm(8))
+
+				a.VAndB32(vT2, rdna4.SImm(1), vT0)
+				a.VLshlrevB32(vT2, rdna4.SImm(2), vT2)
+				a.VBfeU32(vPrefW+3, rdna4.VReg(vPrefW+3), rdna4.VReg(vT2), rdna4.SImm(4))
+				a.VLshlAddU32(vPrefW+3, rdna4.VReg(vPrefW+3), rdna4.SImm(1), rdna4.SImm(1))
+				a.VLshlAddU32(vPrefW+3, rdna4.VReg(vPrefW+3), rdna4.SImm(1), rdna4.VReg(vPrefW+3))
+				a.VLshrrevB32(vPrefW+2, rdna4.VReg(vT2), vPrefW+2)
+
+				for grp := uint32(0); grp < 2; grp++ {
+					a.VBfeU32(vT0, rdna4.VReg(vPrefW+0), rdna4.SImm(grp*8), rdna4.SImm(8))
+					a.VBfeU32(vT1, rdna4.VReg(vPrefW+2), rdna4.SImm(grp*2), rdna4.SImm(2))
+					a.VLshlAddU32(vT0, rdna4.VReg(vT1), rdna4.SImm(8), rdna4.VReg(vT0))
+					a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
+					a.DSLoadB64(vA+grp*2, vT0, ldsGrid)
+				}
+				a.SWaitDSCnt(0)
+				for grp := uint32(0); grp < 2; grp++ {
+					a.VBfeU32(vT0, rdna4.VReg(vPrefW+1), rdna4.SImm(grp*8), rdna4.SImm(4))
+					a.VBfeU32(vT1, rdna4.VReg(vPrefW+1), rdna4.SImm(grp*8+4), rdna4.SImm(4))
+					emitSWAR4(vANxt+grp*2+0, vA+grp*2+0, vPrefW+3, vT0)
+					emitSWAR4(vANxt+grp*2+1, vA+grp*2+1, vPrefW+3, vT1)
+				}
+				// 128-bit DSStoreB128 (80-B stride = 16-B aligned!)
+				a.DSStoreB128(vSmWrW, vANxt, ldsB)
+			} else if !isTail {
+				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
+				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
+				a.SCBranchSCC0(tag + "_m128_c_odd")
+				a.VAlignBitB32(vPrefW+0, rdna4.VReg(vPrefW+1), rdna4.VReg(vPrefW+0), rdna4.SImm(16))
+				a.VAlignBitB32(vPrefW+1, rdna4.VReg(vPrefW+3), rdna4.VReg(vPrefW+2), rdna4.SImm(16))
+				a.Label(tag + "_m128_c_odd")
+
+				a.VAndB32(vT0, rdna4.SImm(1), vLid)
+				a.SCmpLtU32(sSubArg, rdna4.SImm(2))
+				a.SCSelectB32(sTmp0, rdna4.SImm(0), rdna4.SImm(1))
+				a.SAndB32(sTmp1, sSubArg, rdna4.SImm(1))
+				a.SLshlB32(sTmp1, sTmp1, rdna4.SImm(4))
+				a.VLshlAddU32(vT2, rdna4.VReg(vT0), rdna4.SImm(3), sTmp1)
+				a.SCmpEqU32(sTmp0, rdna4.SImm(0))
+				a.SCBranchSCC0(tag + "_m128_hi")
+				a.VBfeU32(vPrefW+2, rdna4.VReg(vMeta0), rdna4.VReg(vT2), rdna4.SImm(8))
+				a.VBfeU32(vPrefW+3, rdna4.VReg(vMeta2), rdna4.VReg(vT2), rdna4.SImm(8))
+				a.SBranch(tag + "_m128_ms")
+				a.Label(tag + "_m128_hi")
+				a.VBfeU32(vPrefW+2, rdna4.VReg(vMeta1), rdna4.VReg(vT2), rdna4.SImm(8))
+				a.VBfeU32(vPrefW+3, rdna4.VReg(vMeta3), rdna4.VReg(vT2), rdna4.SImm(8))
+				a.Label(tag + "_m128_ms")
+
+				a.VAndB32(vT0, rdna4.SImm(15), vPrefW+3)
+				a.VLshlAddU32(vT0, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.SImm(1))
+				a.VLshlAddU32(vPrefW+4, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.VReg(vT0))
+				a.VLshrrevB32(vT0, rdna4.SImm(4), vPrefW+3)
+				a.VLshlAddU32(vT0, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.SImm(1))
+				a.VLshlAddU32(vPrefW+5, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.VReg(vT0))
+
+				for grp := uint32(0); grp < 4; grp++ {
+					a.VBfeU32(vT0, rdna4.VReg(vPrefW+0), rdna4.SImm(grp*8), rdna4.SImm(8))
+					a.VBfeU32(vT1, rdna4.VReg(vPrefW+2), rdna4.SImm(grp*2), rdna4.SImm(2))
+					a.VLshlAddU32(vT0, rdna4.VReg(vT1), rdna4.SImm(8), rdna4.VReg(vT0))
+					a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
+					a.DSLoadB64(vB0+grp*2, vT0, ldsGrid)
+				}
+				a.SWaitDSCnt(0)
+				for pair := uint32(0); pair < 2; pair++ {
+					scReg := uint32(vPrefW + 4)
+					if pair == 1 {
+						scReg = vPrefW + 5
+					}
+					for sub := uint32(0); sub < 2; sub++ {
+						grp := pair*2 + sub
+						a.VBfeU32(vT0, rdna4.VReg(vPrefW+1), rdna4.SImm(grp*8), rdna4.SImm(4))
+						a.VBfeU32(vT1, rdna4.VReg(vPrefW+1), rdna4.SImm(grp*8+4), rdna4.SImm(4))
+						emitSWAR4(vA+sub*2+0, vB0+grp*2+0, scReg, vT0)
+						emitSWAR4(vA+sub*2+1, vB0+grp*2+1, scReg, vT1)
+					}
+					a.DSStoreB128(vSmWrW, vA, ldsB+uint16(pair*16))
+				}
+			} else {
+				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
+				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
+				a.SCBranchSCC0(tag + "_tail_c_odd")
+				a.VAlignBitB32(vPrefW+0, rdna4.VReg(vPrefW+1), rdna4.VReg(vPrefW+0), rdna4.SImm(16))
+				a.VAlignBitB32(vPrefW+1, rdna4.VReg(vPrefW+2), rdna4.VReg(vPrefW+1), rdna4.SImm(16))
+				a.VAlignBitB32(vPrefW+2, rdna4.VReg(vPrefW+5), rdna4.VReg(vPrefW+4), rdna4.SImm(16))
+				a.VAlignBitB32(vPrefW+3, rdna4.VReg(vPrefW+6), rdna4.VReg(vPrefW+5), rdna4.SImm(16))
+				a.Label(tag + "_tail_c_odd")
+
+				a.SCmpLtU32(sSubArg, rdna4.SImm(2))
+				a.SCSelectB32(sTmp0, rdna4.SImm(0), rdna4.SImm(1))
+				a.SAndB32(sTmp1, sSubArg, rdna4.SImm(1))
+				a.SLshlB32(sTmp1, sTmp1, rdna4.SImm(4))
+				a.SCmpEqU32(sTmp0, rdna4.SImm(0))
+				a.SCBranchSCC0(tag + "_tail_hi")
+				a.VLshrrevB32(vPrefW+4, sTmp1, vMeta0)
+				a.VLshrrevB32(vPrefW+5, sTmp1, vMeta2)
+				a.SBranch(tag + "_tail_ms")
+				a.Label(tag + "_tail_hi")
+				a.VLshrrevB32(vPrefW+4, sTmp1, vMeta1)
+				a.VLshrrevB32(vPrefW+5, sTmp1, vMeta3)
+				a.Label(tag + "_tail_ms")
+
+				for h := uint32(0); h < 2; h++ {
+					qsReg := vPrefW + h
+					sgReg := vPrefW + 2 + h
+					a.VBfeU32(vT0, rdna4.VReg(vPrefW+5), rdna4.SImm(h*8), rdna4.SImm(4))
+					a.VLshlAddU32(vT0, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.SImm(1))
+					a.VLshlAddU32(vPrefW+6, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.VReg(vT0))
+					a.VBfeU32(vT0, rdna4.VReg(vPrefW+5), rdna4.SImm(h*8+4), rdna4.SImm(4))
+					a.VLshlAddU32(vT0, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.SImm(1))
+					a.VLshlAddU32(vPrefW+7, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.VReg(vT0))
+
+					for grp := uint32(0); grp < 4; grp++ {
+						a.VBfeU32(vT0, rdna4.VReg(qsReg), rdna4.SImm(grp*8), rdna4.SImm(8))
+						a.VBfeU32(vT1, rdna4.VReg(vPrefW+4), rdna4.SImm(h*8+grp*2), rdna4.SImm(2))
+						a.VLshlAddU32(vT0, rdna4.VReg(vT1), rdna4.SImm(8), rdna4.VReg(vT0))
+						a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
+						a.DSLoadB64(vB0+grp*2, vT0, ldsGrid)
+					}
+					a.SWaitDSCnt(0)
+					for grp := uint32(0); grp < 4; grp++ {
+						scReg := uint32(vPrefW + 6)
+						if grp >= 2 {
+							scReg = vPrefW + 7
+						}
+						a.VBfeU32(vT0, rdna4.VReg(sgReg), rdna4.SImm(grp*8), rdna4.SImm(4))
+						a.VBfeU32(vT1, rdna4.VReg(sgReg), rdna4.SImm(grp*8+4), rdna4.SImm(4))
+						emitSWAR4(vA+0, vB0+grp*2+0, scReg, vT0)
+						emitSWAR4(vA+1, vB0+grp*2+1, scReg, vT1)
+						a.DSStoreB64(vSmWrW, vA, ldsB+uint16(h*32+grp*8))
+					}
+				}
+			}
+		} else {
+			if isM256 {
+				a.VAndB32(vT2, rdna4.SImm(1), vLid) // wQuad
+				a.VLshlAddU32(vPrefW+1, rdna4.VReg(vPrefW+2), rdna4.SImm(16), rdna4.VReg(vPrefW+1))
+				a.VLshrrevB32(vPrefW+3, rdna4.SImm(28), vPrefW+1)
+				a.VLshlAddU32(vPrefW+3, rdna4.VReg(vPrefW+3), rdna4.SImm(1), rdna4.SImm(1))
+				a.VLshlAddU32(vPrefW+3, rdna4.VReg(vPrefW+3), rdna4.SImm(1), rdna4.VReg(vPrefW+3))
+				a.VMulLoU32Lit(vPrefW+2, rdna4.VReg(vT2), 14)
+
+				for grp := uint32(0); grp < 2; grp++ {
+					a.VBfeU32(vT0, rdna4.VReg(vPrefW+0), rdna4.SImm(grp*8), rdna4.SImm(8))
+					a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
+					a.DSLoadB64(vA+grp*2, vT0, ldsGrid)
+					a.VAddNcU32(vT1, rdna4.SImm(grp*7), vPrefW+2)
+					a.VBfeU32(vT1, rdna4.VReg(vPrefW+1), rdna4.VReg(vT1), rdna4.SImm(7))
+					a.DSLoadU8(vPrefW+4+grp, vT1, ldsSigns)
+				}
+				a.SWaitDSCnt(0)
+				for grp := uint32(0); grp < 2; grp++ {
+					a.VAndB32(vT0, rdna4.SImm(15), vPrefW+4+grp)
+					a.VLshrrevB32(vT1, rdna4.SImm(4), vPrefW+4+grp)
+					emitSWAR4(vANxt+grp*2+0, vA+grp*2+0, vPrefW+3, vT0)
+					emitSWAR4(vANxt+grp*2+1, vA+grp*2+1, vPrefW+3, vT1)
+				}
+				a.DSStoreB128(vSmWrW, vANxt, ldsB)
+			} else if !isTail {
+				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
+				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
+				a.SCBranchSCC0(tag + "_m128x_c_odd")
+				a.VAlignBitB32(vPrefW+0, rdna4.VReg(vPrefW+1), rdna4.VReg(vPrefW+0), rdna4.SImm(16))
+				a.VAlignBitB32(vPrefW+1, rdna4.VReg(vPrefW+2), rdna4.VReg(vPrefW+1), rdna4.SImm(16))
+				a.Label(tag + "_m128x_c_odd")
+
+				a.VLshrrevB32(vPrefW+3, rdna4.SImm(28), vPrefW+1)
+				a.VLshlAddU32(vPrefW+3, rdna4.VReg(vPrefW+3), rdna4.SImm(1), rdna4.SImm(1))
+				a.VLshlAddU32(vPrefW+3, rdna4.VReg(vPrefW+3), rdna4.SImm(1), rdna4.VReg(vPrefW+3))
+
+				for grp := uint32(0); grp < 4; grp++ {
+					a.VBfeU32(vT0, rdna4.VReg(vPrefW+0), rdna4.SImm(grp*8), rdna4.SImm(8))
+					a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
+					a.DSLoadB64(vB0+grp*2, vT0, ldsGrid)
+					a.VBfeU32(vT1, rdna4.VReg(vPrefW+1), rdna4.SImm(grp*7), rdna4.SImm(7))
+					a.DSLoadU8(vPrefW+4+grp, vT1, ldsSigns)
+				}
+				a.SWaitDSCnt(0)
+				for pair := uint32(0); pair < 2; pair++ {
+					for sub := uint32(0); sub < 2; sub++ {
+						grp := pair*2 + sub
+						a.VAndB32(vT0, rdna4.SImm(15), vPrefW+4+grp)
+						a.VLshrrevB32(vT1, rdna4.SImm(4), vPrefW+4+grp)
+						emitSWAR4(vA+sub*2+0, vB0+grp*2+0, vPrefW+3, vT0)
+						emitSWAR4(vA+sub*2+1, vB0+grp*2+1, vPrefW+3, vT1)
+					}
+					a.DSStoreB128(vSmWrW, vA, ldsB+uint16(pair*16))
+				}
+			} else {
+				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
+				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
+				a.SCBranchSCC0(tag + "_tailx_c_odd")
+				for k := uint32(0); k < 4; k++ {
+					a.VAlignBitB32(vPrefW+k, rdna4.VReg(vPrefW+k+1), rdna4.VReg(vPrefW+k), rdna4.SImm(16))
+				}
+				a.Label(tag + "_tailx_c_odd")
+
+				for h := uint32(0); h < 2; h++ {
+					aux0 := vPrefW + h*2
+					aux1 := vPrefW + h*2 + 1
+					a.VLshrrevB32(vB1+0, rdna4.SImm(28), aux1)
+					a.VLshlAddU32(vB1+0, rdna4.VReg(vB1+0), rdna4.SImm(1), rdna4.SImm(1))
+					a.VLshlAddU32(vB1+0, rdna4.VReg(vB1+0), rdna4.SImm(1), rdna4.VReg(vB1+0))
+
+					for grp := uint32(0); grp < 4; grp++ {
+						a.VBfeU32(vT0, rdna4.VReg(aux0), rdna4.SImm(grp*8), rdna4.SImm(8))
+						a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
+						a.DSLoadB64(vB0+grp*2, vT0, ldsGrid)
+						a.VBfeU32(vT1, rdna4.VReg(aux1), rdna4.SImm(grp*7), rdna4.SImm(7))
+						a.DSLoadU8(vB1+4+grp, vT1, ldsSigns)
+					}
+					a.SWaitDSCnt(0)
+					for grp := uint32(0); grp < 4; grp++ {
+						a.VAndB32(vT0, rdna4.SImm(15), vB1+4+grp)
+						a.VLshrrevB32(vT1, rdna4.SImm(4), vB1+4+grp)
+						emitSWAR4(vA+0, vB0+grp*2+0, vB1+0, vT0)
+						emitSWAR4(vA+1, vB0+grp*2+1, vB1+0, vT1)
+						a.DSStoreB64(vSmWrW, vA, ldsB+uint16(h*32+grp*8))
+					}
+				}
+			}
+		}
+	}
+
 	// =========================================================================
-	// 6. Outer K-Loop (kOuter = 0; kOuter < K; kOuter += 256)
+	// 6. Software-Pipelined Outer K-Loop (kOuter = 0; kOuter < K; kOuter += 256)
+	//    Issues xSc + b256 metadata + subIdx=0 X&W in ONE merged load burst (1 wait vs 3!),
+	//    then overlaps subIdx=1,2,3 X&W global loads 100% with 32 S8 WMMAs!
 	// =========================================================================
 	a.SMovB32(sKOuter, rdna4.SImm(0))
 	a.SMovB32(sB256, rdna4.SImm(0))
 
 	a.Label("kouter_loop")
-	// 6a. Load smemXSc[0..mTile-1] for block sB256 (masked to 0 for OOB rows!)
+	// 6a. Issue XSc load into vB0+0 (NO wait yet!)
 	a.SLshlB32(sTmp0, sB256, rdna4.SImm(2))
 	a.SAddCoU32(sPtrLo, sXScLo, sTmp0)
 	a.SAddCoCiU32(sPtrHi, sXScHi, rdna4.SImm(0))
@@ -567,47 +958,24 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 	a.VCmpGtU32(sTmp1, vLid)
 	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
 	a.SCBranchExecZ("skip_xsc_ld")
-	a.GlobalLoadB32(vT0, vXScOff, sPtrLo, 0)
-	a.SWaitLoadCnt(0)
-	a.VCndMaskB32E64(vT0, rdna4.SImm(0), rdna4.VReg(vT0), sSaveExec2)
-	a.VLshlrevB32(vT1, rdna4.SImm(2), vLid)
-	a.DSStoreB32(vT1, vT0, ldsXSc)
+	a.GlobalLoadB32(vB0+0, vXScOff, sPtrLo, 0)
 	a.Label("skip_xsc_ld")
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
-	// 6b. Load b256 block scale d -> smemD, plus IQ2_S metadata (qh, scales) into vMeta0..vMeta3!
+	// 6b. Issue b256 block scale d (into vB0+1) & IQ2_S metadata (into vMeta0..3 / vB1+0..4) (NO wait yet!)
 	if isIQ2S {
-		// blkByteOff = sB256 * 82 -> sPtr = sWGateBase + sB256 * 82
-		a.SMulI32Lit(sTmp0, sB256, 82)
-		a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
-		a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
-
 		if isM256 {
-			// M256: 4 threads/row (wSub4 = lid & 3). Load d (wSub4==0), qh[wSub4*2..+1], sc[wSub4*2..+1] via GlobalLoadU16!
-			a.VAndB32(vT0, rdna4.SImm(3), vLid)    // wSub4 (0..3)
-			a.VLshlrevB32(vT1, rdna4.SImm(1), vT0) // wSub4 * 2 B
+			a.SMulI32Lit(sTmp0, sB256, 82)
+			a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
+			a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
+			a.VAndB32(vT0, rdna4.SImm(3), vLid)
+			a.VLshlrevB32(vT1, rdna4.SImm(1), vT0)
 			a.VAddNcU32(vT1, rdna4.VReg(vWOff), vT1)
 			a.SClause(2)
-			a.GlobalLoadU16(vMeta0, vT1, sPtrLo, 66) // qh16[wSub4]
-			a.GlobalLoadU16(vMeta1, vT1, sPtrLo, 74) // sc16[wSub4]
-			a.GlobalLoadU16(vT2, vWOff, sPtrLo, 0)   // d (only wSub4==0 stores)
-			a.SWaitLoadCnt(0)
-			// Store d into smemD[wRowMerged] (wSub4 == 0 -> lanes 0,4,8,... = 0x11111111)
-			a.SMovB32Lit(sTmp0, 0x11111111)
-			a.SAndSaveExecB32(sSaveExec, sTmp0)
-			a.VCvtF32F16E64(vT2, rdna4.VReg(vT2), false)
-			a.VMulF32(vT2, sFourThirds, vT2)
-			a.VAndB32(vT2, rdna4.VReg(vWRowMask), vT2)
-			a.VLshrrevB32(vT3, rdna4.SImm(2), vLid) // wRowMerged
-			a.VLshlrevB32(vT3, rdna4.SImm(2), vT3)
-			a.DSStoreB32(vT3, vT2, ldsD)
-			a.SMovB32(rdna4.RegExecLo, sSaveExec)
+			a.GlobalLoadU16(vMeta0, vT1, sPtrLo, 66)
+			a.GlobalLoadU16(vMeta1, vT1, sPtrLo, 74)
+			a.GlobalLoadU16(vB0+1, vWOff, sPtrLo, 0)
 		} else {
-			// M128 (2 threads/row) & Tail M64 (1 thread/row):
-			// Load d (+0), qh[0..7] (+66..73), scales[0..7] (+74..81) using 4-B aligned GlobalLoadB128/B32!
-			// pairByte = (sB256 >> 1) * 164; isOdd = sB256 & 1
-			//   even (0..81):  d at +0 (u16), meta at +64 (B128: bytes 64..79 -> qh[0..7] at 66..73, sc[0..5] at 74..79) + +80 (U16: sc[6..7])
-			//   odd  (82..163): d at +82 (u16), meta at +148 (B128: bytes 148..163 -> qh[0..7] at 148..155, sc[0..7] at 156..163!)
 			a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
 			a.SMulI32Lit(sTmp0, sTmp0, 164)
 			a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
@@ -615,506 +983,120 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 			a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
 			a.SCmpEqU32(sTmp1, rdna4.SImm(0))
 			a.SCBranchSCC0("iq2s_meta_odd")
-			// even block:
 			a.SClause(2)
-			a.GlobalLoadU16(vT2, vWOff, sPtrLo, 0)      // d
-			a.GlobalLoadB128(vC0, vWOff, sPtrLo, 64)    // bytes 64..79
-			a.GlobalLoadU16(vC0+4, vWOff, sPtrLo, 80)   // bytes 80..81
-			a.SWaitLoadCnt(0)
-			a.VAlignBitB32(vMeta0, rdna4.VReg(vC0+1), rdna4.VReg(vC0+0), rdna4.SImm(16)) // qh[0..3]
-			a.VAlignBitB32(vMeta1, rdna4.VReg(vC0+2), rdna4.VReg(vC0+1), rdna4.SImm(16)) // qh[4..7]
-			a.VAlignBitB32(vMeta2, rdna4.VReg(vC0+3), rdna4.VReg(vC0+2), rdna4.SImm(16)) // sc[0..3]
-			a.VAlignBitB32(vMeta3, rdna4.VReg(vC0+4), rdna4.VReg(vC0+3), rdna4.SImm(16)) // sc[4..7]
-			a.SBranch("iq2s_meta_done")
+			a.GlobalLoadU16(vB0+1, vWOff, sPtrLo, 0)
+			a.GlobalLoadB128(vB1+0, vWOff, sPtrLo, 64)
+			a.GlobalLoadU16(vB1+4, vWOff, sPtrLo, 80)
+			a.SBranch("iq2s_meta_issued")
 			a.Label("iq2s_meta_odd")
-			// odd block: bytes 148..163 are ALREADY 4-B aligned!
 			a.SClause(1)
-			a.GlobalLoadU16(vT2, vWOff, sPtrLo, 82)
+			a.GlobalLoadU16(vB0+1, vWOff, sPtrLo, 82)
 			a.GlobalLoadB128(vMeta0, vWOff, sPtrLo, 148)
-			a.SWaitLoadCnt(0)
-			a.Label("iq2s_meta_done")
-
-			// Store d into smemD[wRowMerged]
-			a.VCvtF32F16E64(vT2, rdna4.VReg(vT2), false)
-			a.VMulF32(vT2, sFourThirds, vT2)
-			a.VAndB32(vT2, rdna4.VReg(vWRowMask), vT2)
-			if !isTail {
-				// M128: wHalf == 0 only (lanes 0,2,4,... = 0x55555555)
-				a.SMovB32Lit(sTmp0, 0x55555555)
-				a.SAndSaveExecB32(sSaveExec, sTmp0)
-				a.VLshrrevB32(vT3, rdna4.SImm(1), vLid)
-				a.VLshlrevB32(vT3, rdna4.SImm(2), vT3)
-				a.DSStoreB32(vT3, vT2, ldsD)
-				a.SMovB32(rdna4.RegExecLo, sSaveExec)
-			} else {
-				a.VLshlrevB32(vT3, rdna4.SImm(2), vLid)
-				a.DSStoreB32(vT3, vT2, ldsD)
-			}
+			a.Label("iq2s_meta_issued")
 		}
 	} else {
-		// IQ2_XXS: only need d at sB256 * 66!
 		a.SMulI32Lit(sTmp0, sB256, 66)
 		a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
 		a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
 		if isM256 {
 			a.SMovB32Lit(sTmp0, 0x11111111)
 			a.SAndSaveExecB32(sSaveExec, sTmp0)
-			a.GlobalLoadU16(vT2, vWOff, sPtrLo, 0)
-			a.SWaitLoadCnt(0)
-			a.VCvtF32F16E64(vT2, rdna4.VReg(vT2), false)
-			a.VMulF32(vT2, sFourThirds, vT2)
-			a.VAndB32(vT2, rdna4.VReg(vWRowMask), vT2)
-			a.VLshrrevB32(vT3, rdna4.SImm(2), vLid)
-			a.VLshlrevB32(vT3, rdna4.SImm(2), vT3)
-			a.DSStoreB32(vT3, vT2, ldsD)
+			a.GlobalLoadU16(vB0+1, vWOff, sPtrLo, 0)
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 		} else if !isTail {
 			a.SMovB32Lit(sTmp0, 0x55555555)
 			a.SAndSaveExecB32(sSaveExec, sTmp0)
-			a.GlobalLoadU16(vT2, vWOff, sPtrLo, 0)
-			a.SWaitLoadCnt(0)
-			a.VCvtF32F16E64(vT2, rdna4.VReg(vT2), false)
-			a.VMulF32(vT2, sFourThirds, vT2)
-			a.VAndB32(vT2, rdna4.VReg(vWRowMask), vT2)
-			a.VLshrrevB32(vT3, rdna4.SImm(1), vLid)
-			a.VLshlrevB32(vT3, rdna4.SImm(2), vT3)
-			a.DSStoreB32(vT3, vT2, ldsD)
+			a.GlobalLoadU16(vB0+1, vWOff, sPtrLo, 0)
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 		} else {
-			a.GlobalLoadU16(vT2, vWOff, sPtrLo, 0)
-			a.SWaitLoadCnt(0)
-			a.VCvtF32F16E64(vT2, rdna4.VReg(vT2), false)
-			a.VMulF32(vT2, sFourThirds, vT2)
-			a.VAndB32(vT2, rdna4.VReg(vWRowMask), vT2)
-			a.VLshlrevB32(vT3, rdna4.SImm(2), vLid)
-			a.DSStoreB32(vT3, vT2, ldsD)
+			a.GlobalLoadU16(vB0+1, vWOff, sPtrLo, 0)
 		}
 	}
 
-	// =========================================================================
-	// 6c. Inner 4x 64-K Sub-Tile Loop (subIdx = 0..3 -> 256 cols)
-	// =========================================================================
+	// 6c. Issue subIdx = 0 X & W loads BEFORE the single SWaitLoadCnt(0) (overlaps all 3 load groups!)
 	a.SMovB32(sSubIdx, rdna4.SImm(0))
-	a.Label("sub_loop")
-	// Issue X loads for kBase = kOuter + subIdx*64 FIRST (overlaps with W loads!)
-	a.SLshlB32(sTmp0, sSubIdx, rdna4.SImm(6))
-	a.SAddCoU32(sTmp0, sKOuter, sTmp0) // kBase
-	a.SAddCoU32(sPtrLo, sXS8Lo, sTmp0)
-	a.SAddCoCiU32(sPtrHi, sXS8Hi, rdna4.SImm(0))
-	if !isTail {
-		a.SClause(1)
-		a.GlobalLoadB128(vPrefX0, vXOff0, sPtrLo, 0)
-		a.GlobalLoadB128(vPrefX1, vXOff1, sPtrLo, 0)
-	} else {
-		a.GlobalLoadB128(vPrefX0, vXOff0, sPtrLo, 0)
+	emitPrefetchSub(sSubIdx, "p0")
+
+	// Zero vCS32[0..63] WHILE XSc + meta + subIdx=0 loads are in flight!!
+	for r := uint32(0); r < 64; r++ {
+		a.VMovB32(vCS32+r, rdna4.SImm(0))
 	}
 
-	// Load & decode W for this 64-K sub-tile into smemB!
-	if isIQ2S {
-		if isM256 {
-			// M256 (4 threads/row): wSub4 = lid&3, wHalf = wSub4>>1, wQuad = wSub4&1
-			//   Gather qh16/sc16 from lane (lane&~3)|subIdx via DSBpermuteB32!
-			//   ib32 = subIdx*2 + wHalf; byteOff = 2 + ib32*4 + wQuad*2 = 2 + subIdx*8 + wSub4*2!
-			a.SMulI32Lit(sTmp0, sB256, 82)
-			a.SLshlB32(sTmp1, sSubIdx, rdna4.SImm(3)) // subIdx * 8 B
-			a.SAddCoU32(sTmp0, sTmp0, sTmp1)
-			a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
-			a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
+	// Single merged wait for XSc + d + meta + subIdx=0 X & W!
+	a.SWaitLoadCnt(0)
 
-			a.VAndB32(vT0, rdna4.SImm(3), vLid)    // wSub4 (0..3)
-			a.VLshlrevB32(vT1, rdna4.SImm(1), vT0) // wSub4 * 2 B
-			a.VAddNcU32(vT1, rdna4.VReg(vWOff), vT1)
-			a.SClause(1)
-			a.GlobalLoadU16(vC0+0, vT1, sPtrLo, 2)  // qs16
-			a.GlobalLoadU16(vC0+1, vT1, sPtrLo, 34) // sg16
+	// Commit XSc into smemXSc
+	a.SMovB32Lit(sTmp1, uint32(mTile))
+	a.VCmpGtU32(sTmp1, vLid)
+	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+	a.SCBranchExecZ("skip_xsc_st")
+	a.VCndMaskB32E64(vB0+0, rdna4.SImm(0), rdna4.VReg(vB0+0), sSaveExec2)
+	a.VLshlrevB32(vT1, rdna4.SImm(2), vLid)
+	a.DSStoreB32(vT1, vB0+0, ldsXSc)
+	a.Label("skip_xsc_st")
+	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
-			// Shuffle qh16 & sc16 from srcLane = (lane & ~3) | subIdx (byte addr = srcLane * 4)
-			a.VAndB32Lit(vT2, 0x1C, vLid) // (lane & 31) & ~3
-			a.VOrB32(vT2, sSubIdx, vT2)
-			a.VLshlrevB32(vT2, rdna4.SImm(2), vT2)
-			a.SClause(1)
-			a.DSBpermuteB32(vC0+2, vT2, vMeta0) // qh16
-			a.DSBpermuteB32(vC0+3, vT2, vMeta1) // sc16
-			a.SWaitDSCnt(0)
-
-			// Extract byte wHalf (0 or 1 -> shift 0 or 8) & quad nibble (wQuad*4 -> 0 or 4)
-			a.VLshrrevB32(vT2, rdna4.SImm(1), vT0) // wHalf
-			a.VLshlrevB32(vT2, rdna4.SImm(3), vT2) // wHalf * 8
-			a.VBfeU32(vC0+2, rdna4.VReg(vC0+2), rdna4.VReg(vT2), rdna4.SImm(8)) // qhB
-			a.VBfeU32(vC0+3, rdna4.VReg(vC0+3), rdna4.VReg(vT2), rdna4.SImm(8)) // scB
-
-			a.VAndB32(vT2, rdna4.SImm(1), vT0)     // wQuad
-			a.VLshlrevB32(vT2, rdna4.SImm(2), vT2) // wQuad * 4
-			a.VBfeU32(vC0+3, rdna4.VReg(vC0+3), rdna4.VReg(vT2), rdna4.SImm(4)) // scNib
-			a.VLshlAddU32(vC0+3, rdna4.VReg(vC0+3), rdna4.SImm(1), rdna4.SImm(1)) // 2*scNib + 1
-			a.VLshlAddU32(vC0+3, rdna4.VReg(vC0+3), rdna4.SImm(1), rdna4.VReg(vC0+3)) // sc3 = 3*(2*scNib+1)
-			a.VLshrrevB32(vC0+2, rdna4.VReg(vT2), vC0+2) // qh4
-
-			a.SWaitLoadCnt(0)
-			// Commit X to smemA (4x DSStoreB64!)
-			a.SClause(3)
-			a.DSStoreB64(vSmWrX0, vPrefX0+0, ldsA)
-			a.DSStoreB64(vSmWrX0, vPrefX0+2, ldsA+8)
-			a.DSStoreB64(vSmWrX0, vPrefX1+0, ldsA+uint16(128*smStrideB))
-			a.DSStoreB64(vSmWrX0, vPrefX1+2, ldsA+uint16(128*smStrideB+8))
-
-			// 2 groups x 8 weights -> 2x DSLoadB64(smemGrid) -> 2x emitSWAR4 -> 2x DSStoreB64(smemB)!
-			for grp := uint32(0); grp < 2; grp++ {
-				a.VBfeU32(vT0, rdna4.VReg(vC0+0), rdna4.SImm(grp*8), rdna4.SImm(8))
-				a.VBfeU32(vT1, rdna4.VReg(vC0+2), rdna4.SImm(grp*2), rdna4.SImm(2))
-				a.VLshlAddU32(vT0, rdna4.VReg(vT1), rdna4.SImm(8), rdna4.VReg(vT0))
-				a.VLshlrevB32(vT0, rdna4.SImm(3), vT0) // * 8 B
-				a.DSLoadB64(vA+grp*2, vT0, ldsGrid)
-			}
-			a.SWaitDSCnt(0)
-			for grp := uint32(0); grp < 2; grp++ {
-				a.VBfeU32(vT0, rdna4.VReg(vC0+1), rdna4.SImm(grp*8), rdna4.SImm(4))
-				a.VBfeU32(vT1, rdna4.VReg(vC0+1), rdna4.SImm(grp*8+4), rdna4.SImm(4))
-				emitSWAR4(vANxt+grp*2+0, vA+grp*2+0, vC0+3, vT0)
-				emitSWAR4(vANxt+grp*2+1, vA+grp*2+1, vC0+3, vT1)
-			}
-			a.SClause(1)
-			a.DSStoreB64(vSmWrW, vANxt+0, ldsB)
-			a.DSStoreB64(vSmWrW, vANxt+2, ldsB+8)
-		} else if !isTail {
-			// M128 (2 threads/row, wHalf = lid & 1): 4 groups (32 weights) per thread!
-			//   ib32 = subIdx*2 + wHalf; qs at +2 + ib32*4 (4 B), sg at +34 + ib32*4 (4 B)
-			//   4-B aligned load via pairByte = (sB256>>1)*164:
-			//     even: qs at +(ib32*4) (B64 -> align16), sg at +(32+ib32*4) (B64 -> align16)
-			//     odd : qs at +(84+ib32*4) (B32!), sg at +(116+ib32*4) (B32!)
-			a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
-			a.SMulI32Lit(sTmp0, sTmp0, 164)
-			a.SLshlB32(sTmp1, sSubIdx, rdna4.SImm(3))
-			a.SAddCoU32(sTmp0, sTmp0, sTmp1)
-			a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
-			a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
-
-			a.VAndB32(vT0, rdna4.SImm(1), vLid)    // wHalf (0..1)
-			a.VLshlAddU32(vT1, rdna4.VReg(vT0), rdna4.SImm(2), rdna4.VReg(vWOff)) // vWOff + wHalf*4
-			a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
-			a.SCmpEqU32(sTmp1, rdna4.SImm(0))
-			a.SCBranchSCC0("m128_iq2s_odd")
-			a.SClause(1)
-			a.GlobalLoadB64(vC0+0, vT1, sPtrLo, 0)  // qs even
-			a.GlobalLoadB64(vC0+2, vT1, sPtrLo, 32) // sg even
-			a.SWaitLoadCnt(0)
-			a.VAlignBitB32(vC0+0, rdna4.VReg(vC0+1), rdna4.VReg(vC0+0), rdna4.SImm(16))
-			a.VAlignBitB32(vC0+1, rdna4.VReg(vC0+3), rdna4.VReg(vC0+2), rdna4.SImm(16))
-			a.SBranch("m128_iq2s_have")
-			a.Label("m128_iq2s_odd")
-			a.SClause(1)
-			a.GlobalLoadB32(vC0+0, vT1, sPtrLo, 84)  // qs odd (4-B aligned!)
-			a.GlobalLoadB32(vC0+1, vT1, sPtrLo, 116) // sg odd (4-B aligned!)
-			a.SWaitLoadCnt(0)
-			a.Label("m128_iq2s_have")
-
-			// Commit X to smemA (4x DSStoreB64!)
-			a.SClause(3)
-			a.DSStoreB64(vSmWrX0, vPrefX0+0, ldsA)
-			a.DSStoreB64(vSmWrX0, vPrefX0+2, ldsA+8)
-			a.DSStoreB64(vSmWrX0, vPrefX1+0, ldsA+uint16(64*smStrideB))
-			a.DSStoreB64(vSmWrX0, vPrefX1+2, ldsA+uint16(64*smStrideB+8))
-
-			// Extract qhB & scB from vMeta0..3 for ib32 = subIdx*2 + wHalf:
-			//   loHalf = subIdx < 2 -> select(vMeta0, vMeta1); bitShift = (subIdx&1)*16 + wHalf*8
-			a.SCmpLtU32(sSubIdx, rdna4.SImm(2))
-			a.SCSelectB32(sTmp0, rdna4.SImm(0), rdna4.SImm(1))
-			a.SAndB32(sTmp1, sSubIdx, rdna4.SImm(1))
-			a.SLshlB32(sTmp1, sTmp1, rdna4.SImm(4)) // (subIdx & 1) * 16
-			a.VLshlAddU32(vT2, rdna4.VReg(vT0), rdna4.SImm(3), sTmp1) // byteShift
-			a.SCmpEqU32(sTmp0, rdna4.SImm(0))
-			a.SCBranchSCC0("m128_hi_meta")
-			a.VBfeU32(vC0+2, rdna4.VReg(vMeta0), rdna4.VReg(vT2), rdna4.SImm(8)) // qhB
-			a.VBfeU32(vC0+3, rdna4.VReg(vMeta2), rdna4.VReg(vT2), rdna4.SImm(8)) // scB
-			a.SBranch("m128_meta_sel")
-			a.Label("m128_hi_meta")
-			a.VBfeU32(vC0+2, rdna4.VReg(vMeta1), rdna4.VReg(vT2), rdna4.SImm(8))
-			a.VBfeU32(vC0+3, rdna4.VReg(vMeta3), rdna4.VReg(vT2), rdna4.SImm(8))
-			a.Label("m128_meta_sel")
-
-			// sc3Lo in vC0+4, sc3Hi in vC0+5
-			a.VAndB32(vT0, rdna4.SImm(15), vC0+3)
-			a.VLshlAddU32(vT0, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.SImm(1))
-			a.VLshlAddU32(vC0+4, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.VReg(vT0))
-			a.VLshrrevB32(vT0, rdna4.SImm(4), vC0+3)
-			a.VLshlAddU32(vT0, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.SImm(1))
-			a.VLshlAddU32(vC0+5, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.VReg(vT0))
-
-			// 4 groups -> 4x DSLoadB64(smemGrid) -> 4x DSStoreB64(smemB)!
-			for grp := uint32(0); grp < 4; grp++ {
-				a.VBfeU32(vT0, rdna4.VReg(vC0+0), rdna4.SImm(grp*8), rdna4.SImm(8))
-				a.VBfeU32(vT1, rdna4.VReg(vC0+2), rdna4.SImm(grp*2), rdna4.SImm(2))
-				a.VLshlAddU32(vT0, rdna4.VReg(vT1), rdna4.SImm(8), rdna4.VReg(vT0))
-				a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
-				a.DSLoadB64(vB0+grp*2, vT0, ldsGrid) // uses vB0..vB1 (8 VGPRs!)
-			}
-			a.SWaitDSCnt(0)
-			for grp := uint32(0); grp < 4; grp++ {
-				scReg := uint32(vC0 + 4)
-				if grp >= 2 {
-					scReg = vC0 + 5
-				}
-				a.VBfeU32(vT0, rdna4.VReg(vC0+1), rdna4.SImm(grp*8), rdna4.SImm(4))
-				a.VBfeU32(vT1, rdna4.VReg(vC0+1), rdna4.SImm(grp*8+4), rdna4.SImm(4))
-				emitSWAR4(vA+0, vB0+grp*2+0, scReg, vT0)
-				emitSWAR4(vA+1, vB0+grp*2+1, scReg, vT1)
-				a.DSStoreB64(vSmWrW, vA, ldsB+uint16(grp*8))
-			}
-		} else {
-			// Tail M64 (1 thread/row): 8 groups (64 weights) per thread = 2x ib32 (ib32 = subIdx*2 + 0, +1)!
-			a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
-			a.SMulI32Lit(sTmp0, sTmp0, 164)
-			a.SLshlB32(sTmp1, sSubIdx, rdna4.SImm(3))
-			a.SAddCoU32(sTmp0, sTmp0, sTmp1)
-			a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
-			a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
-
-			a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
-			a.SCmpEqU32(sTmp1, rdna4.SImm(0))
-			a.SCBranchSCC0("tail_iq2s_odd")
-			// even: 8 B of qs at +2..+9 -> B128 at +0 (bytes 0..15 -> u0,u1,u2); 8 B of sg at +34..+41 -> B128 at +32!
-			a.SClause(1)
-			a.GlobalLoadB128(vC0+0, vWOff, sPtrLo, 0)
-			a.GlobalLoadB128(vC0+4, vWOff, sPtrLo, 32)
-			a.SWaitLoadCnt(0)
-			a.VAlignBitB32(vC0+0, rdna4.VReg(vC0+1), rdna4.VReg(vC0+0), rdna4.SImm(16)) // qs0
-			a.VAlignBitB32(vC0+1, rdna4.VReg(vC0+2), rdna4.VReg(vC0+1), rdna4.SImm(16)) // qs1
-			a.VAlignBitB32(vC0+2, rdna4.VReg(vC0+5), rdna4.VReg(vC0+4), rdna4.SImm(16)) // sg0
-			a.VAlignBitB32(vC0+3, rdna4.VReg(vC0+6), rdna4.VReg(vC0+5), rdna4.SImm(16)) // sg1
-			a.SBranch("tail_iq2s_have")
-			a.Label("tail_iq2s_odd")
-			// odd: 8 B of qs at +84..+91 (4-B aligned!), 8 B of sg at +116..+123 (4-B aligned!) -> 2x B64!
-			a.SClause(1)
-			a.GlobalLoadB64(vC0+0, vWOff, sPtrLo, 84)
-			a.GlobalLoadB64(vC0+2, vWOff, sPtrLo, 116)
-			a.SWaitLoadCnt(0)
-			a.Label("tail_iq2s_have")
-
-			// Commit X to smemA (2x DSStoreB64!)
-			a.SClause(1)
-			a.DSStoreB64(vSmWrX0, vPrefX0+0, ldsA)
-			a.DSStoreB64(vSmWrX0, vPrefX0+2, ldsA+8)
-
-			// Select 16-bit qh16 (vC0+4) and sc16 (vC0+5) for subIdx from vMeta0..3
-			a.SCmpLtU32(sSubIdx, rdna4.SImm(2))
-			a.SCSelectB32(sTmp0, rdna4.SImm(0), rdna4.SImm(1))
-			a.SAndB32(sTmp1, sSubIdx, rdna4.SImm(1))
-			a.SLshlB32(sTmp1, sTmp1, rdna4.SImm(4)) // 0 or 16
-			a.SCmpEqU32(sTmp0, rdna4.SImm(0))
-			a.SCBranchSCC0("tail_hi_meta")
-			a.VLshrrevB32(vC0+4, sTmp1, vMeta0)
-			a.VLshrrevB32(vC0+5, sTmp1, vMeta2)
-			a.SBranch("tail_meta_sel")
-			a.Label("tail_hi_meta")
-			a.VLshrrevB32(vC0+4, sTmp1, vMeta1)
-			a.VLshrrevB32(vC0+5, sTmp1, vMeta3)
-			a.Label("tail_meta_sel")
-
-			// Decode half h=0 (qs0, sg0, low byte of qh16/sc16) & h=1 (qs1, sg1, high byte)
-			for h := uint32(0); h < 2; h++ {
-				qsReg := vC0 + h
-				sgReg := vC0 + 2 + h
-				// sc3Lo -> vC0+6, sc3Hi -> vC0+7
-				a.VBfeU32(vT0, rdna4.VReg(vC0+5), rdna4.SImm(h*8), rdna4.SImm(4))
-				a.VLshlAddU32(vT0, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.SImm(1))
-				a.VLshlAddU32(vC0+6, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.VReg(vT0))
-				a.VBfeU32(vT0, rdna4.VReg(vC0+5), rdna4.SImm(h*8+4), rdna4.SImm(4))
-				a.VLshlAddU32(vT0, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.SImm(1))
-				a.VLshlAddU32(vC0+7, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.VReg(vT0))
-
-				for grp := uint32(0); grp < 4; grp++ {
-					a.VBfeU32(vT0, rdna4.VReg(qsReg), rdna4.SImm(grp*8), rdna4.SImm(8))
-					a.VBfeU32(vT1, rdna4.VReg(vC0+4), rdna4.SImm(h*8+grp*2), rdna4.SImm(2))
-					a.VLshlAddU32(vT0, rdna4.VReg(vT1), rdna4.SImm(8), rdna4.VReg(vT0))
-					a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
-					a.DSLoadB64(vB0+grp*2, vT0, ldsGrid)
-				}
-				a.SWaitDSCnt(0)
-				for grp := uint32(0); grp < 4; grp++ {
-					scReg := uint32(vC0 + 6)
-					if grp >= 2 {
-						scReg = vC0 + 7
-					}
-					a.VBfeU32(vT0, rdna4.VReg(sgReg), rdna4.SImm(grp*8), rdna4.SImm(4))
-					a.VBfeU32(vT1, rdna4.VReg(sgReg), rdna4.SImm(grp*8+4), rdna4.SImm(4))
-					emitSWAR4(vA+0, vB0+grp*2+0, scReg, vT0)
-					emitSWAR4(vA+1, vB0+grp*2+1, scReg, vT1)
-					a.DSStoreB64(vSmWrW, vA, ldsB+uint16(h*32+grp*8))
-				}
-			}
-		}
+	// Finalize IQ2_S even-block metadata unpack (if !isM256) & commit d into smemD!
+	if isIQ2S && !isM256 {
+		a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
+		a.SCmpEqU32(sTmp1, rdna4.SImm(0))
+		a.SCBranchSCC0("iq2s_meta_done")
+		a.VAlignBitB32(vMeta0, rdna4.VReg(vB1+1), rdna4.VReg(vB1+0), rdna4.SImm(16))
+		a.VAlignBitB32(vMeta1, rdna4.VReg(vB1+2), rdna4.VReg(vB1+1), rdna4.SImm(16))
+		a.VAlignBitB32(vMeta2, rdna4.VReg(vB1+3), rdna4.VReg(vB1+2), rdna4.SImm(16))
+		a.VAlignBitB32(vMeta3, rdna4.VReg(vB1+4), rdna4.VReg(vB1+3), rdna4.SImm(16))
+		a.Label("iq2s_meta_done")
+	}
+	if isM256 {
+		a.SMovB32Lit(sTmp0, 0x11111111)
+		a.SAndSaveExecB32(sSaveExec, sTmp0)
+		a.VCvtF32F16E64(vB0+1, rdna4.VReg(vB0+1), false)
+		a.VMulF32(vB0+1, sFourThirds, vB0+1)
+		a.VAndB32(vB0+1, rdna4.VReg(vWRowMask), vB0+1)
+		a.VLshrrevB32(vT3, rdna4.SImm(2), vLid)
+		a.VLshlrevB32(vT3, rdna4.SImm(2), vT3)
+		a.DSStoreB32(vT3, vB0+1, ldsD)
+		a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	} else if !isTail {
+		a.SMovB32Lit(sTmp0, 0x55555555)
+		a.SAndSaveExecB32(sSaveExec, sTmp0)
+		a.VCvtF32F16E64(vB0+1, rdna4.VReg(vB0+1), false)
+		a.VMulF32(vB0+1, sFourThirds, vB0+1)
+		a.VAndB32(vB0+1, rdna4.VReg(vWRowMask), vB0+1)
+		a.VLshrrevB32(vT3, rdna4.SImm(1), vLid)
+		a.VLshlrevB32(vT3, rdna4.SImm(2), vT3)
+		a.DSStoreB32(vT3, vB0+1, ldsD)
+		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	} else {
-		// IQ2_XXS (66 B/block = 2 B d + 8 x 8 B sub-blocks)
-		if isM256 {
-			// M256: 4 threads/row (wHalf = (lid&3)>>1, wQuad = lid&1)
-			//   ib32 = subIdx*2 + wHalf; subByte = 2 + ib32*8 = 2 + subIdx*16 + wHalf*8
-			//   qs16 at subByte + wQuad*2; aux1 at subByte + 4 (2x U16)
-			a.SMulI32Lit(sTmp0, sB256, 66)
-			a.SLshlB32(sTmp1, sSubIdx, rdna4.SImm(4)) // subIdx * 16 B
-			a.SAddCoU32(sTmp0, sTmp0, sTmp1)
-			a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
-			a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
-
-			a.VAndB32(vT0, rdna4.SImm(3), vLid)
-			a.VLshrrevB32(vT1, rdna4.SImm(1), vT0) // wHalf
-			a.VAndB32(vT2, rdna4.SImm(1), vT0)     // wQuad
-			a.VLshlAddU32(vT1, rdna4.VReg(vT1), rdna4.SImm(3), rdna4.VReg(vWOff)) // vWOff + wHalf*8
-			a.VLshlAddU32(vT3, rdna4.VReg(vT2), rdna4.SImm(1), rdna4.VReg(vT1))   // + wQuad*2
-			a.SClause(2)
-			a.GlobalLoadU16(vC0+0, vT3, sPtrLo, 2) // qs16
-			a.GlobalLoadU16(vC0+1, vT1, sPtrLo, 6) // aux1 lo16
-			a.GlobalLoadU16(vC0+2, vT1, sPtrLo, 8) // aux1 hi16
-			a.SWaitLoadCnt(0)
-
-			// Commit X
-			a.SClause(3)
-			a.DSStoreB64(vSmWrX0, vPrefX0+0, ldsA)
-			a.DSStoreB64(vSmWrX0, vPrefX0+2, ldsA+8)
-			a.DSStoreB64(vSmWrX0, vPrefX1+0, ldsA+uint16(128*smStrideB))
-			a.DSStoreB64(vSmWrX0, vPrefX1+2, ldsA+uint16(128*smStrideB+8))
-
-			a.VLshlAddU32(vC0+1, rdna4.VReg(vC0+2), rdna4.SImm(16), rdna4.VReg(vC0+1)) // aux1
-			a.VLshrrevB32(vC0+3, rdna4.SImm(28), vC0+1)                                // scNib
-			a.VLshlAddU32(vC0+3, rdna4.VReg(vC0+3), rdna4.SImm(1), rdna4.SImm(1))
-			a.VLshlAddU32(vC0+3, rdna4.VReg(vC0+3), rdna4.SImm(1), rdna4.VReg(vC0+3)) // sc3
-			a.VMulLoU32Lit(vC0+2, rdna4.VReg(vT2), 14)                                 // sgnBase = wQuad * 14
-
-			for grp := uint32(0); grp < 2; grp++ {
-				a.VBfeU32(vT0, rdna4.VReg(vC0+0), rdna4.SImm(grp*8), rdna4.SImm(8))
-				a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
-				a.DSLoadB64(vA+grp*2, vT0, ldsGrid)
-				a.VAddNcU32(vT1, rdna4.SImm(grp*7), vC0+2)
-				a.VBfeU32(vT1, rdna4.VReg(vC0+1), rdna4.VReg(vT1), rdna4.SImm(7))
-				a.DSLoadU8(vC0+4+grp, vT1, ldsSigns)
-			}
-			a.SWaitDSCnt(0)
-			for grp := uint32(0); grp < 2; grp++ {
-				a.VAndB32(vT0, rdna4.SImm(15), vC0+4+grp)
-				a.VLshrrevB32(vT1, rdna4.SImm(4), vC0+4+grp)
-				emitSWAR4(vANxt+grp*2+0, vA+grp*2+0, vC0+3, vT0)
-				emitSWAR4(vANxt+grp*2+1, vA+grp*2+1, vC0+3, vT1)
-			}
-			a.SClause(1)
-			a.DSStoreB64(vSmWrW, vANxt+0, ldsB)
-			a.DSStoreB64(vSmWrW, vANxt+2, ldsB+8)
-		} else if !isTail {
-			// M128 (2 threads/row, wHalf = lid&1): 1 sub-block (8 B: aux0, aux1) per thread!
-			a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
-			a.SMulI32Lit(sTmp0, sTmp0, 132)
-			a.SLshlB32(sTmp1, sSubIdx, rdna4.SImm(4))
-			a.SAddCoU32(sTmp0, sTmp0, sTmp1)
-			a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
-			a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
-
-			a.VAndB32(vT0, rdna4.SImm(1), vLid)
-			a.VLshlAddU32(vT1, rdna4.VReg(vT0), rdna4.SImm(3), rdna4.VReg(vWOff))
-			a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
-			a.SCmpEqU32(sTmp1, rdna4.SImm(0))
-			a.SCBranchSCC0("m128_xxs_odd")
-			a.SClause(1)
-			a.GlobalLoadB64(vC0+0, vT1, sPtrLo, 0)  // bytes 0..7
-			a.GlobalLoadU16(vC0+2, vT1, sPtrLo, 8)  // bytes 8..9 (0 OOB even for K=256!)
-			a.SWaitLoadCnt(0)
-			a.VAlignBitB32(vC0+0, rdna4.VReg(vC0+1), rdna4.VReg(vC0+0), rdna4.SImm(16))
-			a.VAlignBitB32(vC0+1, rdna4.VReg(vC0+2), rdna4.VReg(vC0+1), rdna4.SImm(16))
-			a.SBranch("m128_xxs_have")
-			a.Label("m128_xxs_odd")
-			a.GlobalLoadB64(vC0+0, vT1, sPtrLo, 68) // 4-B aligned!
-			a.SWaitLoadCnt(0)
-			a.Label("m128_xxs_have")
-
-			// Commit X
-			a.SClause(3)
-			a.DSStoreB64(vSmWrX0, vPrefX0+0, ldsA)
-			a.DSStoreB64(vSmWrX0, vPrefX0+2, ldsA+8)
-			a.DSStoreB64(vSmWrX0, vPrefX1+0, ldsA+uint16(64*smStrideB))
-			a.DSStoreB64(vSmWrX0, vPrefX1+2, ldsA+uint16(64*smStrideB+8))
-
-			a.VLshrrevB32(vC0+3, rdna4.SImm(28), vC0+1)
-			a.VLshlAddU32(vC0+3, rdna4.VReg(vC0+3), rdna4.SImm(1), rdna4.SImm(1))
-			a.VLshlAddU32(vC0+3, rdna4.VReg(vC0+3), rdna4.SImm(1), rdna4.VReg(vC0+3))
-
-			for grp := uint32(0); grp < 4; grp++ {
-				a.VBfeU32(vT0, rdna4.VReg(vC0+0), rdna4.SImm(grp*8), rdna4.SImm(8))
-				a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
-				a.DSLoadB64(vB0+grp*2, vT0, ldsGrid)
-				a.VBfeU32(vT1, rdna4.VReg(vC0+1), rdna4.SImm(grp*7), rdna4.SImm(7))
-				a.DSLoadU8(vC0+4+grp, vT1, ldsSigns)
-			}
-			a.SWaitDSCnt(0)
-			for grp := uint32(0); grp < 4; grp++ {
-				a.VAndB32(vT0, rdna4.SImm(15), vC0+4+grp)
-				a.VLshrrevB32(vT1, rdna4.SImm(4), vC0+4+grp)
-				emitSWAR4(vA+0, vB0+grp*2+0, vC0+3, vT0)
-				emitSWAR4(vA+1, vB0+grp*2+1, vC0+3, vT1)
-				a.DSStoreB64(vSmWrW, vA, ldsB+uint16(grp*8))
-			}
-		} else {
-			// Tail M64 (1 thread/row): 2 sub-blocks (16 B: aux0_0, aux1_0, aux0_1, aux1_1) per thread!
-			a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
-			a.SMulI32Lit(sTmp0, sTmp0, 132)
-			a.SLshlB32(sTmp1, sSubIdx, rdna4.SImm(4))
-			a.SAddCoU32(sTmp0, sTmp0, sTmp1)
-			a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
-			a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
-
-			a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
-			a.SCmpEqU32(sTmp1, rdna4.SImm(0))
-			a.SCBranchSCC0("tail_xxs_odd")
-			// even: bytes 2..17 -> B128 at +0 + U16 at +16 (0 OOB!)
-			a.SClause(1)
-			a.GlobalLoadB128(vC0+0, vWOff, sPtrLo, 0)
-			a.GlobalLoadU16(vC0+4, vWOff, sPtrLo, 16)
-			a.SWaitLoadCnt(0)
-			for k := uint32(0); k < 4; k++ {
-				a.VAlignBitB32(vC0+k, rdna4.VReg(vC0+k+1), rdna4.VReg(vC0+k), rdna4.SImm(16))
-			}
-			a.SBranch("tail_xxs_have")
-			a.Label("tail_xxs_odd")
-			// odd: bytes 68..83 (4-B aligned!) -> ONE single GlobalLoadB128!
-			a.GlobalLoadB128(vC0+0, vWOff, sPtrLo, 68)
-			a.SWaitLoadCnt(0)
-			a.Label("tail_xxs_have")
-
-			// Commit X
-			a.SClause(1)
-			a.DSStoreB64(vSmWrX0, vPrefX0+0, ldsA)
-			a.DSStoreB64(vSmWrX0, vPrefX0+2, ldsA+8)
-
-			for h := uint32(0); h < 2; h++ {
-				aux0 := vC0 + h*2
-				aux1 := vC0 + h*2 + 1
-				a.VLshrrevB32(vC1+0, rdna4.SImm(28), aux1)
-				a.VLshlAddU32(vC1+0, rdna4.VReg(vC1+0), rdna4.SImm(1), rdna4.SImm(1))
-				a.VLshlAddU32(vC1+0, rdna4.VReg(vC1+0), rdna4.SImm(1), rdna4.VReg(vC1+0)) // sc3
-
-				for grp := uint32(0); grp < 4; grp++ {
-					a.VBfeU32(vT0, rdna4.VReg(aux0), rdna4.SImm(grp*8), rdna4.SImm(8))
-					a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
-					a.DSLoadB64(vB0+grp*2, vT0, ldsGrid)
-					a.VBfeU32(vT1, rdna4.VReg(aux1), rdna4.SImm(grp*7), rdna4.SImm(7))
-					a.DSLoadU8(vC1+4+grp, vT1, ldsSigns)
-				}
-				a.SWaitDSCnt(0)
-				for grp := uint32(0); grp < 4; grp++ {
-					a.VAndB32(vT0, rdna4.SImm(15), vC1+4+grp)
-					a.VLshrrevB32(vT1, rdna4.SImm(4), vC1+4+grp)
-					emitSWAR4(vA+0, vB0+grp*2+0, vC1+0, vT0)
-					emitSWAR4(vA+1, vB0+grp*2+1, vC1+0, vT1)
-					a.DSStoreB64(vSmWrW, vA, ldsB+uint16(h*32+grp*8))
-				}
-			}
-		}
+		a.VCvtF32F16E64(vB0+1, rdna4.VReg(vB0+1), false)
+		a.VMulF32(vB0+1, sFourThirds, vB0+1)
+		a.VAndB32(vB0+1, rdna4.VReg(vWRowMask), vB0+1)
+		a.VLshlrevB32(vT3, rdna4.SImm(2), vLid)
+		a.DSStoreB32(vT3, vB0+1, ldsD)
 	}
 
-	// Barrier before WMMA, run 32 S8 WMMAs + scale-accum with split-barrier!
+	// Commit subIdx = 0 X & W into smemA & smemB
+	emitCommitSub(sSubIdx, "c0")
 	a.SWaitDSCnt(0)
 	a.SBarrier()
+
+	// 6d. Pipelined Inner Loop (sSubIdx = 1, 2, 3): overlap next subIdx global loads with 32 S8 WMMAs!
+	a.SMovB32(sSubIdx, rdna4.SImm(1))
+	a.Label("sub_loop")
+	emitPrefetchSub(sSubIdx, "pm")
 	emitWMMA64(true)
+	a.SWaitLoadCnt(0)
+	emitCommitSub(sSubIdx, "cm")
+	a.SWaitDSCnt(0)
+	a.SBarrier()
 
 	a.SAddCoU32(sSubIdx, sSubIdx, rdna4.SImm(1))
 	a.SCmpLtU32(sSubIdx, rdna4.SImm(4))
 	a.SCBranchSCC1("sub_loop")
+
+	// 6e. Tail subIdx = 3 WMMA + ONCE-per-256 scale-accum (with split-barrier!)
+	emitWMMA64(false)
+	emitScaleAccum256()
 
 	// Next b256 block
 	a.SAddCoU32(sB256, sB256, rdna4.SImm(1))
@@ -1454,12 +1436,13 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 	}
 	spec := rdna4.KernelSpec{
 		Name:        name,
-		VGPRCount:   128,
-		SGPRCount:   64,
+		VGPRCount:   192,
+		SGPRCount:   72,
 		LDSBytes:    ldsBytes,
 		KernargSize: 88,
 		MaxWGSize:   localX,
 		EnableWGIdY: true,
+		WGPModeZero: true, // CU mode: 1 WG/CU (16 waves/CU = 8 w/SIMD) for M256, 2 WGs/CU (16 waves/CU = 8 w/SIMD) for M128/Tail!
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},

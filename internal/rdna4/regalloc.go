@@ -128,13 +128,9 @@ func (k *KernargLayout) Size() uint32 {
 // zero-LDS hardware DPP + v_permlanex16_b32. On return, every lane holds the
 // full wave sum in vVal (clobbers vTmp).
 func EmitWave32ReduceSumF32(a *Asm, vVal, vTmp uint32) {
-	// Butterfly within each 16-lane half via DPP (quad + row_shr/row_shl, or
-	// simple quad_perm + row_shr:4 + row_shr:8 + permlanex16 broadcast).
-	// Butterfly ensures every lane gets the exact same sum!
-	a.VMovB32DPP(vTmp, vVal, DPPQuadPerm(1, 0, 3, 2))
-	a.VAddF32(vVal, VReg(vVal), vTmp)
-	a.VMovB32DPP(vTmp, vVal, DPPQuadPerm(2, 3, 0, 1))
-	a.VAddF32(vVal, VReg(vVal), vTmp)
+	// Butterfly within each 16-lane half via fused VAddF32DPP + swizzle + permlanex16.
+	a.VAddF32DPP(vVal, vVal, vVal, DPPQuadPerm(1, 0, 3, 2))
+	a.VAddF32DPP(vVal, vVal, vVal, DPPQuadPerm(2, 3, 0, 1))
 	// Swap 4-lane halves within 8-lane groups (swizzle XOR 4 = 0x101F)
 	a.DSSwizzleB32(vTmp, vVal, 0x101F)
 	a.SWaitDSCnt(0)
@@ -151,10 +147,8 @@ func EmitWave32ReduceSumF32(a *Asm, vVal, vTmp uint32) {
 // EmitWave32ReduceMaxF32 reduces vVal (max) across all 32 lanes of a Wave32.
 // On return, every lane holds the full wave maximum in vVal (clobbers vTmp).
 func EmitWave32ReduceMaxF32(a *Asm, vVal, vTmp uint32) {
-	a.VMovB32DPP(vTmp, vVal, DPPQuadPerm(1, 0, 3, 2))
-	a.VMaxNumF32(vVal, VReg(vVal), vTmp)
-	a.VMovB32DPP(vTmp, vVal, DPPQuadPerm(2, 3, 0, 1))
-	a.VMaxNumF32(vVal, VReg(vVal), vTmp)
+	a.VMaxNumF32DPP(vVal, vVal, vVal, DPPQuadPerm(1, 0, 3, 2))
+	a.VMaxNumF32DPP(vVal, vVal, vVal, DPPQuadPerm(2, 3, 0, 1))
 	a.DSSwizzleB32(vTmp, vVal, 0x101F)
 	a.SWaitDSCnt(0)
 	a.VMaxNumF32(vVal, VReg(vVal), vTmp)
