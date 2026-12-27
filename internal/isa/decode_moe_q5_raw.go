@@ -361,6 +361,7 @@ func BuildMoEUniqDownV2Q50RawSpec() rdna4.KernelSpec {
 		KernargSize:   64,
 		MaxWGSize:     128,
 		EnableWGIdY:   true,
+		WGPModeZero: true,
 		Code:          words,
 		KernargFields: moeV2KernargFields(),
 	}

@@ -379,6 +379,7 @@ func BuildMoEWaveReduceF16Q16RawSpec() rdna4.KernelSpec {
 		KernargSize: 72,
 		MaxWGSize:   localX,
 		EnableWGIdY: true,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},

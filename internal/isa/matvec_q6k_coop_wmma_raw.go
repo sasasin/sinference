@@ -585,6 +585,7 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 		LDSBytes:    11840,
 		KernargSize: 64,
 		MaxWGSize:   128,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},

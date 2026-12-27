@@ -565,6 +565,7 @@ func buildMatVecQ6KRawCore(name string, numWaves, rowsPerWave, maxT int, dynamic
 		LDSBytes:      ldsBytes,
 		KernargSize:   kSize,
 		MaxWGSize:     uint32(numWaves * 32),
+		WGPModeZero: true,
 		Code:          words,
 		KernargFields: fields,
 	}

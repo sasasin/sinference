@@ -287,6 +287,7 @@ func BuildMatVecBF16BatchRawSpec(batchT int) rdna4.KernelSpec {
 		LDSBytes:    0,
 		KernargSize: 56,
 		MaxWGSize:   128,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},

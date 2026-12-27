@@ -611,6 +611,7 @@ func BuildMoEGateUpV2IQ2SRawSpec(uniqueMode bool) rdna4.KernelSpec {
 		KernargSize:   64,
 		MaxWGSize:     128,
 		EnableWGIdY:   true,
+		WGPModeZero: true,
 		Code:          words,
 		KernargFields: moeV2KernargFields(),
 	}
@@ -1001,6 +1002,7 @@ func BuildMoEUniqDownV2IQ4NLRawSpec() rdna4.KernelSpec {
 		KernargSize:   64,
 		MaxWGSize:     128,
 		EnableWGIdY:   true,
+		WGPModeZero: true,
 		Code:          words,
 		KernargFields: moeV2KernargFields(),
 	}
@@ -1337,6 +1339,7 @@ func BuildMoEUniqDownV2Q20RawSpec() rdna4.KernelSpec {
 		KernargSize:   64,
 		MaxWGSize:     128,
 		EnableWGIdY:   true,
+		WGPModeZero: true,
 		Code:          words,
 		KernargFields: moeV2KernargFields(),
 	}
@@ -1768,6 +1771,7 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 		KernargSize:   64,
 		MaxWGSize:     128,
 		EnableWGIdY:   true,
+		WGPModeZero: true,
 		Code:          words,
 		KernargFields: moeV2KernargFields(),
 	}
@@ -2109,6 +2113,7 @@ func BuildMoEMultiDownV2Q20RawSpec() rdna4.KernelSpec {
 		KernargSize:   64,
 		MaxWGSize:     128,
 		EnableWGIdY:   true,
+		WGPModeZero: true,
 		Code:          words,
 		KernargFields: moeV2KernargFields(),
 	}
@@ -2493,6 +2498,7 @@ func BuildMoEMultiDownV2IQ4NLRawSpec() rdna4.KernelSpec {
 		KernargSize:   64,
 		MaxWGSize:     128,
 		EnableWGIdY:   true,
+		WGPModeZero: true,
 		Code:          words,
 		KernargFields: moeV2KernargFields(),
 	}

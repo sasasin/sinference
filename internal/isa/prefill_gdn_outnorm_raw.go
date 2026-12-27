@@ -787,6 +787,7 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 		KernargSize:   104,
 		MaxWGSize:     localX,
 		EnableWGIdY:   true,
+		WGPModeZero:   false, // WGP mode (128KB LDS -> 3 WGs/WGP vs 2 WGs/CU)
 		Code:          words,
 		KernargFields: gdnChunkKernargFields(),
 	}

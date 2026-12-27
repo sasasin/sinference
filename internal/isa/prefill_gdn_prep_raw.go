@@ -869,6 +869,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 		KernargSize:   104,
 		MaxWGSize:     localX,
 		EnableWGIdY:   true,
+		WGPModeZero:   false, // WGP mode (128KB LDS -> 4 WGs/WGP vs 2 WGs/CU)
 		Code:          words,
 		KernargFields: gdnChunkKernargFields(),
 	}
@@ -1247,6 +1248,7 @@ func BuildPrefillGDNConvL2F16RawSpec() rdna4.KernelSpec {
 		KernargSize: 40,
 		MaxWGSize:   localX,
 		EnableWGIdY: true,
+		WGPModeZero: false, // WGP mode (128KB LDS -> 4 WGs/WGP vs 2 WGs/CU)
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},

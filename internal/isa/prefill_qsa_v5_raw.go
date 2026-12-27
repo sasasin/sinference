@@ -122,25 +122,25 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		sLeaderMask        = 67
 		sHasNext           = 68
 		sBNext             = 69
+		sPermX4Lo          = 70 // 0x32107654 (VPermLane16B32 XOR 4 lo)
+		sPermX4Hi          = 71 // 0xBA98FEDC (VPermLane16B32 XOR 4 hi)
+		sPermX8Lo          = 72 // 0xFEDCBA98 (VPermLane16B32 XOR 8 lo)
+		sPermX8Hi          = 73 // 0x76543210 (VPermLane16B32 XOR 8 hi)
 	)
 
-	// LDS layout (25,088 B = 24.5 KB -> 2 WGs/WGP = 16 waves/WGP!):
-	//   smemKV   : 64 rows x 272 B (68 u32: 64 u32 data + kSc at +256 + vSc at +260 + 2 u32 pad) = 17,408 B
-	//   smemLog0 : 12 rows x 64 u32 = 3,072 B (subHalf==0 plain DSStoreB32!)
-	//   smemLog1 : 12 rows x 64 u32 = 3,072 B (subHalf==1 plain DSStoreB32!)
-	//   smemP    : 16 rows x 72 B (18 u32, 8-B aligned for DSLoadB64!) = 1,152 B
-	//   smemSc   : 96 F32 = 384 B (16-B aligned for DSLoadB128!):
-	//                [0..15]  qSc,   [16..31] m,       [32..47] l,
-	//                [48..63] alpha, [64..79] pvScale0,[80..95] pvScale1
+	// LDS layout (21,504 B = 21.0 KB <= 21,845 B -> 3 WGs/CU = 24 waves/CU in CU mode!):
+	//   smemKV  : 64 rows x 264 B (66 u32: 64 u32 data + kSc at +256 + vSc at +260, 8-B aligned, ZERO bank conflicts!) = 16,896 B
+	//   smemLog : 12 rows x 64 u32 = 3,072 B (atomic DSAddU32, re-zeroed in-place in Softmax!)
+	//   smemP   : 16 rows x 72 B (18 u32, 8-B aligned for DSLoadB64!) = 1,152 B
+	//   smemSc  : 96 F32 = 384 B (16-B aligned at 21,120 B for DSLoadB128!)
 	const (
-		kvStrideB uint32 = 272 // 68 u32, 16-B aligned for DSStoreB128!
+		kvStrideB uint32 = 264 // 66 u32, 8-B aligned (DSStoreB64/DSLoadB64), bank-conflict-free!
 		pStrideB  uint32 = 72  // 18 u32, 8-B aligned for DSLoadB64!
 		ldsKV     uint16 = 0
-		ldsLog0   uint16 = 17408
-		ldsLog1   uint16 = 20480
-		ldsP      uint16 = 23552
-		ldsSc     uint16 = 24704
-		ldsBytes  uint32 = 25088
+		ldsLog    uint16 = 16896
+		ldsP      uint16 = 19968
+		ldsSc     uint16 = 21120
+		ldsBytes  uint32 = 21504
 	)
 
 	// VGPR layout (112 VGPRs -> W/SM=13, 3x above the 4 waves/SIMD LDS ceiling!):
@@ -297,6 +297,10 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	a.SMovB32Lit(sPerm0145, 0x05040100)                                    // VPermB32 final pack
 	a.SMovB32Lit(sLo16Mask, 0x0000FFFF)
 	a.SMovB32Lit(sLeaderMask, 0x11111111)
+	a.SMovB32Lit(sPermX4Lo, 0x32107654)
+	a.SMovB32Lit(sPermX4Hi, 0xBA98FEDC)
+	a.SMovB32Lit(sPermX8Lo, 0xFEDCBA98)
+	a.SMovB32Lit(sPermX8Hi, 0x76543210)
 
 	// Per-thread & per-wave coordinates
 	a.VAndB32(vLane, rdna4.SImm(31), vLid)
@@ -324,12 +328,10 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	a.VAddNcU32(vW3, sTmp2, vW1)             // subHalf*128 + halfK
 	a.VMadU32U24Lit(vSmKVRdQ, rdna4.VReg(vW2), kvStrideB, rdna4.VReg(vW3))
 
-	// vSmLogWr = ldsLog0 + subHalf*3072 + rmBase*256 + j64Wave*4
-	a.SMulI32Lit(sTmp0, sTmp1, 3072)
-	a.SAddCoU32Lit(sTmp0, sTmp0, uint32(ldsLog0))
-	a.VLshlrevB32(vW3, rdna4.SImm(8), vW1)                  // rmBase * 256
+	// vSmLogWr = ldsLog + rmBase*256 + j64Wave*4
+	a.VLshlrevB32(vW3, rdna4.SImm(8), vW1)                              // rmBase * 256
 	a.VLshlAddU32(vW3, rdna4.VReg(vW2), rdna4.SImm(2), rdna4.VReg(vW3)) // + j64Wave * 4
-	a.VAddNcU32(vSmLogWr, sTmp0, vW3)
+	a.VAddNcU32Lit(vSmLogWr, uint32(ldsLog), vW3)
 
 	// vSmPRd = ldsP + rnLane*72 + halfK
 	a.VMadU32U24Lit(vSmPRd, rdna4.VReg(vW0), pStrideB, rdna4.VReg(vW1))
@@ -350,6 +352,47 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	// vSel01 = (rn&3) | ((4 + (rn&3)) << 8) for 4x4 byte transpose!
 	a.VAddNcU32(vW3, rdna4.SImm(4), vW2)
 	a.VLshlAddU32(vSel01, rdna4.VReg(vW3), rdna4.SImm(8), rdna4.VReg(vW2))
+
+	// Helper: ZERO-LDS Wave32 reduce max/sum using VMaxNumF32DPP/VAddF32DPP + VPermLane16B32 + VPermLaneX16B32!
+	emitFastWaveMax := func(vVal, vTmp uint32) {
+		a.VMaxNumF32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(1, 0, 3, 2))
+		a.VMaxNumF32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(2, 3, 0, 1))
+		a.VPermLane16B32(vTmp, vVal, sPermX4Lo, sPermX4Hi)
+		a.VMaxNumF32(vVal, rdna4.VReg(vVal), vTmp)
+		a.VPermLane16B32(vTmp, vVal, sPermX8Lo, sPermX8Hi)
+		a.VMaxNumF32(vVal, rdna4.VReg(vVal), vTmp)
+		a.VPermLaneX16B32(vTmp, vVal, rdna4.SImm(0), rdna4.SImm(0))
+		a.VMaxNumF32(vVal, rdna4.VReg(vVal), vTmp)
+	}
+	emitFastWaveSum := func(vVal, vTmp uint32) {
+		a.VAddF32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(1, 0, 3, 2))
+		a.VAddF32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(2, 3, 0, 1))
+		a.VPermLane16B32(vTmp, vVal, sPermX4Lo, sPermX4Hi)
+		a.VAddF32(vVal, rdna4.VReg(vVal), vTmp)
+		a.VPermLane16B32(vTmp, vVal, sPermX8Lo, sPermX8Hi)
+		a.VAddF32(vVal, rdna4.VReg(vVal), vTmp)
+		a.VPermLaneX16B32(vTmp, vVal, rdna4.SImm(0), rdna4.SImm(0))
+		a.VAddF32(vVal, rdna4.VReg(vVal), vTmp)
+	}
+	// Helper: 1-step NR fast FDiv(numSrc, vDen) (< 0.5 ULP for 8-bit P quantization, 2x fewer ops!)
+	emitFastDiv := func(vDst, numSrc, vDen, r, errV uint32) {
+		a.VRcpF32(r, rdna4.VReg(vDen))
+		a.VFmaF32Mod(errV, rdna4.VReg(vDen), rdna4.VReg(r), rdna4.SFltPos1, rdna4.NegSrc0)
+		a.VFmaF32(r, rdna4.VReg(errV), rdna4.VReg(r), rdna4.VReg(r))
+		a.VMulF32(vDst, numSrc, r)
+	}
+	// Helper: 8-byte aligned DSStoreB64 x 8 into 264-B-strided smemKV (ZERO misaligned DSStoreB128!)
+	emitStoreKV64 := func() {
+		a.SClause(7)
+		a.DSStoreB64(vSmKVWr, vPref+0, ldsKV)
+		a.DSStoreB64(vSmKVWr, vPref+2, ldsKV+8)
+		a.DSStoreB64(vSmKVWr, vPref+4, ldsKV+64)
+		a.DSStoreB64(vSmKVWr, vPref+6, ldsKV+72)
+		a.DSStoreB64(vSmKVWr, vPref+8, ldsKV+128)
+		a.DSStoreB64(vSmKVWr, vPref+10, ldsKV+136)
+		a.DSStoreB64(vSmKVWr, vPref+12, ldsKV+192)
+		a.DSStoreB64(vSmKVWr, vPref+14, ldsKV+200)
+	}
 
 	// Helper: exact IEEE-754 FDiv(numSrc, vDen) -> vDst using 3 scratch VGPRs (s0, s1, s2)
 	emitExactDiv := func(vDst, numSrc, vDen, r, errV, q uint32) {
@@ -376,6 +419,13 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	a.VMadU32U24Lit(vW0, rdna4.VReg(vW0), kvStrideB, rdna4.VReg(vW1))
 	a.VMovB32(vW2, rdna4.SImm(0))
 	a.DSStoreB32(vW0, vW2, ldsKV)
+
+	// Zero smemLog[0..767] ONCE before kv_loop (3 x 256 u32s = 3,072 B; Softmax re-zeros in place!)
+	a.VLshlrevB32(vW0, rdna4.SImm(2), vLid)
+	a.SClause(2)
+	a.DSStoreB32(vW0, vW2, ldsLog)
+	a.DSStoreB32(vW0, vW2, ldsLog+1024)
+	a.DSStoreB32(vW0, vW2, ldsLog+2048)
 
 	// Zero smemP rows 12..15 (72 u32s)
 	a.SMovB32Lit(sTmp0, 72)
@@ -506,19 +556,24 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	// =========================================================================
 	// 2. Helpers: Resolve (slot -> ch, sysInfo) + Issue K/V/Sc Loads (Fast SGPR & Slow SysRAM)
 	// =========================================================================
-	// emitResolveSlot: input vSlot (on colPart==0 lanes!), output vChOut, vByteOffOut, vSysOut (broadcast to all 4 lanes in group!).
-	// Clobbers vW0..vW4.
-	emitResolveSlot := func(vSlot, vChOut, vByteOffOut, vSysOut uint32, tag string) {
-		// Only colPart==0 lanes (0x11111111) execute the address lookup!
+	// emitResolveSlotFinish: finishes slot->(ch,byteOff,sysInfo) assuming p2sBuf load (if sHasP2S!=0)
+	// was ALREADY issued into vW1 (or vSysInfoN as temp) and waited!
+	// emitResolveSlot: synchronous version for prologue.
+	emitResolveSlotIssueP2S := func(vSlot, vVpDst uint32, tag string) {
 		a.SAndSaveExecB32(sSaveExec, sLeaderMask)
 		a.VLshrrevB32(vW0, rdna4.SImm(2), vSlot) // logPage = slot >> 2
-		a.VMovB32(vW1, rdna4.VReg(vW0))          // vp = logPage
+		a.VMovB32(vVpDst, rdna4.VReg(vW0))       // default vp = logPage
 		a.SCmpEqU32(sHasP2S, rdna4.SImm(0))
 		a.SCBranchSCC1(tag + "_no_p2s")
 		a.VLshlrevB32(vW2, rdna4.SImm(2), vW0)
-		a.GlobalLoadB32(vW1, vW2, sP2SLo, 0)
-		a.SWaitLoadCnt(0)
+		a.GlobalLoadB32(vVpDst, vW2, sP2SLo, 0)
 		a.Label(tag + "_no_p2s")
+		a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	}
+	emitResolveSlotFinish := func(vSlot, vVpSrc, vChOut, vByteOffOut, vSysOut uint32, tag string) {
+		a.SAndSaveExecB32(sSaveExec, sLeaderMask)
+		a.VLshrrevB32(vW0, rdna4.SImm(2), vSlot) // logPage = slot >> 2
+		a.VMovB32(vW1, rdna4.VReg(vVpSrc))       // vp (already loaded!)
 
 		a.VMovB32(vSysOut, rdna4.SImm(0)) // default sysInfo = 0
 		if isRotated {
@@ -585,6 +640,11 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		a.VMovB32DPP(vChOut, vChOut, rdna4.DPPQuadPerm(0, 0, 0, 0))
 		a.VMovB32DPP(vSysOut, vSysOut, rdna4.DPPQuadPerm(0, 0, 0, 0))
 		a.VLshlAddU32(vByteOffOut, rdna4.VReg(vChOut), rdna4.SImm(8), rdna4.VReg(vColPartB))
+	}
+	emitResolveSlot := func(vSlot, vChOut, vByteOffOut, vSysOut uint32, tag string) {
+		emitResolveSlotIssueP2S(vSlot, vChOut, tag)
+		a.SWaitLoadCnt(0)
+		emitResolveSlotFinish(vSlot, vChOut, vChOut, vByteOffOut, vSysOut, tag)
 	}
 
 	// emitLoadKV: loads 4x GlobalLoadB128 into vPref[0..15] from K (isV=false) or V (isV=true).
@@ -713,11 +773,7 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	for i := uint32(0); i < 16; i++ {
 		a.VAndB32(vPref+i, rdna4.VReg(vJValidMask), vPref+i)
 	}
-	a.SClause(3)
-	a.DSStoreB128(vSmKVWr, vPref+0, ldsKV)
-	a.DSStoreB128(vSmKVWr, vPref+4, ldsKV+64)
-	a.DSStoreB128(vSmKVWr, vPref+8, ldsKV+128)
-	a.DSStoreB128(vSmKVWr, vPref+12, ldsKV+192)
+	emitStoreKV64()
 	a.SAndSaveExecB32(sSaveExec, sLeaderMask)
 	a.VAndB32(vKScN, rdna4.VReg(vJValidMask), vKScN)
 	a.VAndB32(vVScN, rdna4.VReg(vJValidMask), vVScN)
@@ -734,8 +790,24 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	a.SMovB32(sB0, rdna4.SImm(0))
 	a.Label("kv_loop")
 
-	// --- Step 1: Overlap V prefetch with 8x Q.K S8-WMMAs -> plain DSStoreB32 to smemLog0/1! ---
+	// --- Step 1: Overlap V prefetch + NEXT slotN prefetch with 8x Q.K S8-WMMAs! ---
 	emitLoadKV(true, vChCur, vByteOffCur, vSysInfoCur, vJValidMask, 0, 0, false, "main_v")
+
+	// Prefetch next slotN RIGHT HERE so it arrives during Q.K WMMAs (enabling p2sBuf prefetch during Softmax!)
+	a.SAddCoU32(sBNext, sB0, rdna4.SImm(64))
+	a.SCmpLtU32(sBNext, sWidth)
+	a.SCSelectB32(sHasNext, rdna4.SImm(1), rdna4.SImm(0))
+	a.SCmpEqU32(sHasNext, rdna4.SImm(0))
+	a.SCBranchSCC1("skip_slot_pref")
+	a.VAddNcU32(vW0, sBNext, vTokJ)
+	a.VCmpGtU32(sWidth, vW0)
+	a.VCndMaskB32E64(vJValidNMask, rdna4.SImm(0), rdna4.SNeg(-1), rdna4.RegVccLo)
+	a.VAndB32(vW0, rdna4.VReg(vJValidNMask), vW0) // siSafeN
+	a.SAndSaveExecB32(sSaveExec, sLeaderMask)
+	a.VLshlrevB32(vW0, rdna4.SImm(2), vW0)
+	a.GlobalLoadB32Ex(vSlotTmp, vW0, sSelTokLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	a.Label("skip_slot_pref")
 
 	// Load all 8 K S8 WMMA fragments into vW0[0..7] + vW1[0..7] in ONE burst!
 	a.SClause(7)
@@ -757,48 +829,34 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		a.VWmmaS8(vC, vQHi+(4+ks)*2, vW1+ks*2, vC)
 	}
 
-	// Plain DSStoreB32 into smemLog0 (subHalf==0) or smemLog1 (subHalf==1) — ZERO atomics!
+	// Atomic S32 DSAddU32 into single 3 KB smemLog (fits 3 WGs/CU = 24 waves/CU!)
 	// e=0..3: h in {0..3, 8..11} -> ALL 32 lanes valid!
 	a.SClause(3)
 	for e := uint32(0); e < 4; e++ {
-		a.DSStoreB32(vSmLogWr, vC+e, uint16(e*256))
+		a.DSAddU32(vSmLogWr, vC+e, uint16(e*256))
 	}
 	// e=4..7: h in {4..7} for lanes 0..15 (sLo16Mask) only!
 	a.SAndSaveExecB32(sSaveExec, sLo16Mask)
 	a.SClause(3)
 	for e := uint32(4); e < 8; e++ {
-		a.DSStoreB32(vSmLogWr, vC+e, uint16(e*256))
+		a.DSAddU32(vSmLogWr, vC+e, uint16(e*256))
 	}
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
-	// --- Step 2: Commit V into smemKV (4x DSStoreB128!) + next slotN prefetch + Softmax ---
-	a.SWaitLoadCnt(0)
+	// --- Step 2: Commit V into smemKV (8x aligned DSStoreB64!) + overlap p2sBuf lookup with Softmax! ---
+	a.SWaitLoadCnt(0) // Both V[b0] AND vSlotTmp are ready!
 	for i := uint32(0); i < 16; i++ {
 		a.VAndB32(vPref+i, rdna4.VReg(vJValidMask), vPref+i)
 	}
-	a.SClause(3)
-	a.DSStoreB128(vSmKVWr, vPref+0, ldsKV)
-	a.DSStoreB128(vSmKVWr, vPref+4, ldsKV+64)
-	a.DSStoreB128(vSmKVWr, vPref+8, ldsKV+128)
-	a.DSStoreB128(vSmKVWr, vPref+12, ldsKV+192)
+	emitStoreKV64()
 
-	// Prefetch next slotN while waves 0..5 run Softmax!
-	a.SAddCoU32(sBNext, sB0, rdna4.SImm(64))
-	a.SCmpLtU32(sBNext, sWidth)
-	a.SCSelectB32(sHasNext, rdna4.SImm(1), rdna4.SImm(0))
+	// Issue p2sBuf lookup into vChN BEFORE Softmax so 100% of p2sBuf latency hides behind Softmax!
 	a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-	a.SCBranchSCC1("skip_slot_pref")
-	a.VAddNcU32(vW0, sBNext, vTokJ)
-	a.VCmpGtU32(sWidth, vW0)
-	a.VCndMaskB32E64(vJValidNMask, rdna4.SImm(0), rdna4.SNeg(-1), rdna4.RegVccLo)
-	a.VAndB32(vW0, rdna4.VReg(vJValidNMask), vW0) // siSafeN
-	a.SAndSaveExecB32(sSaveExec, sLeaderMask)
-	a.VLshlrevB32(vW0, rdna4.SImm(2), vW0)
-	a.GlobalLoadB32Ex(vSlotTmp, vW0, sSelTokLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
-	a.Label("skip_slot_pref")
+	a.SCBranchSCC1("skip_p2s_pref")
+	emitResolveSlotIssueP2S(vSlotTmp, vChN, "nxt_p2s")
+	a.Label("skip_p2s_pref")
 
 	// Softmax (waves 0..5 handle 2 heads each: h = subID*2 + hi)
 	a.SCmpLtU32(sSubID, rdna4.SImm(6))
@@ -826,24 +884,24 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		if hi == 1 {
 			a.SAddCoU32(sTmp0, sTmp0, rdna4.SImm(1))
 		}
-		// Load qScH, oldM, oldL (all uniform!) + log0/log1[idx0, idx1] in ONE burst!
+		// Load qScH, oldM, oldL + summed smemLog[idx0, idx1], then re-zero smemLog in place!
 		a.SLshlB32(sTmp1, sTmp0, rdna4.SImm(2)) // h * 4
 		a.VMovB32(vW3+0, sTmp1)
 		a.SLshlB32(sTmp2, sTmp0, rdna4.SImm(8)) // h * 256 B
 		a.VLshlAddU32(vW3+1, rdna4.VReg(vLane), rdna4.SImm(2), sTmp2)
-		a.SClause(6)
+		a.SClause(4)
 		a.DSLoadB32(vW0+0, vW3+0, ldsSc)      // qScH
 		a.DSLoadB32(vW0+1, vW3+0, ldsSc+16*4) // oldM
 		a.DSLoadB32(vW0+2, vW3+0, ldsSc+32*4) // oldL
-		a.DSLoadB32(vW1+0, vW3+1, ldsLog0)
-		a.DSLoadB32(vW1+1, vW3+1, ldsLog1)
-		a.DSLoadB32(vW1+2, vW3+1, ldsLog0+128)
-		a.DSLoadB32(vW1+3, vW3+1, ldsLog1+128)
+		a.DSLoadB32(vW1+0, vW3+1, ldsLog)
+		a.DSLoadB32(vW1+2, vW3+1, ldsLog+128)
+		a.VMovB32(vW1+1, rdna4.SImm(0))
 		a.SWaitDSCnt(0)
+		a.SClause(1)
+		a.DSStoreB32(vW3+1, vW1+1, ldsLog)
+		a.DSStoreB32(vW3+1, vW1+1, ldsLog+128)
 
-		// s0 = float(log0_0 + log1_0), s1 = float(log0_1 + log1_1)
-		a.VAddNcU32(vW1+0, rdna4.VReg(vW1+0), vW1+1)
-		a.VAddNcU32(vW1+2, rdna4.VReg(vW1+2), vW1+3)
+		// s0 = float(log0), s1 = float(log1)
 		a.VCvtF32I32(vW1+0, rdna4.VReg(vW1+0))
 		a.VCvtF32I32(vW1+2, rdna4.VReg(vW1+2))
 
@@ -857,9 +915,9 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		a.VCmpNeU32(rdna4.SImm(0), vW2+5)
 		a.VCndMaskB32E64(vW1+2, sFNegInf, rdna4.VReg(vW1+2), rdna4.RegVccLo) // lv1
 
-		// newM = max(oldM, waveMax(max(lv0, lv1)))
+		// newM = max(oldM, waveMax(max(lv0, lv1))) — ZERO-LDS VPermLane16B32 reduce!
 		a.VMaxNumF32(vW0+3, rdna4.VReg(vW1+0), vW1+2)
-		rdna4.EmitWave32ReduceMaxF32(a, vW0+3, vW1+4)
+		emitFastWaveMax(vW0+3, vW1+4)
 		a.VMaxNumF32(vW0+3, rdna4.VReg(vW0+1), vW0+3) // newM
 
 		// alpha = exp2(oldM - newM); p0 = ok0 ? exp2(lv0 - newM) : 0; p1 = ok1 ? exp2(lv1 - newM) : 0
@@ -872,9 +930,9 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		a.VExpF32(vW1+2, rdna4.VReg(vW1+2))
 		a.VAndB32(vW1+2, rdna4.VReg(vW2+5), vW1+2) // p1
 
-		// newL = oldL * alpha + waveSum(p0 + p1)
+		// newL = oldL * alpha + waveSum(p0 + p1) — ZERO-LDS VPermLane16B32 reduce!
 		a.VAddF32(vW0+5, rdna4.VReg(vW1+0), vW1+2)
-		rdna4.EmitWave32ReduceSumF32(a, vW0+5, vW1+4)
+		emitFastWaveSum(vW0+5, vW1+4)
 		a.VFmacF32(vW0+5, rdna4.VReg(vW0+2), vW0+4) // newL
 
 		// pv0 = p0 * vSc0, pv1 = p1 * vSc1
@@ -882,16 +940,16 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		a.VMulF32(vW1+2, rdna4.VReg(vW1+2), vW2+3) // pv1
 		a.VMovB32(vW0+6, rdna4.VReg(vW1+0))
 		a.VMovB32(vW0+7, rdna4.VReg(vW1+2))
-		rdna4.EmitWave32ReduceMaxF32(a, vW0+6, vW1+4) // pvMax0
-		rdna4.EmitWave32ReduceMaxF32(a, vW0+7, vW1+4) // pvMax1
+		emitFastWaveMax(vW0+6, vW1+4) // pvMax0
+		emitFastWaveMax(vW0+7, vW1+4) // pvMax1
 
-		// pvScale0/1 = pvMax * inv255; invPV0/1 = (pvMax > tiny) ? exactDiv(255, pvMax) : 0
+		// pvScale0/1 = pvMax * inv255; invPV0/1 = (pvMax > tiny) ? fastDiv(255, pvMax) : 0
 		a.VMulF32(vW1+5, sFInv255, vW0+6) // pvScale0
 		a.VMulF32(vW1+6, sFInv255, vW0+7) // pvScale1
-		emitExactDiv(vW1+1, sF255, vW0+6, vW4+0, vW4+1, vW4+2)
+		emitFastDiv(vW1+1, sF255, vW0+6, vW4+0, vW4+1)
 		a.VCmpLtF32(sFTiny, vW0+6)
 		a.VCndMaskB32E64(vW1+1, rdna4.SImm(0), rdna4.VReg(vW1+1), rdna4.RegVccLo) // invPV0
-		emitExactDiv(vW1+3, sF255, vW0+7, vW4+0, vW4+1, vW4+2)
+		emitFastDiv(vW1+3, sF255, vW0+7, vW4+0, vW4+1)
 		a.VCmpLtF32(sFTiny, vW0+7)
 		a.VCndMaskB32E64(vW1+3, rdna4.SImm(0), rdna4.VReg(vW1+3), rdna4.RegVccLo) // invPV1
 
@@ -934,11 +992,11 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
-	// --- Step 3: Overlap next K prefetch with P.V U8xS8 WMMA (4x4 VPermB32 transpose + hoisted DSLoadB128 scales!) ---
+	// --- Step 3: Finish slot resolve (p2sBuf ALREADY arrived during Softmax!) + overlap K prefetch with P.V ---
 	a.SCmpEqU32(sHasNext, rdna4.SImm(0))
 	a.SCBranchSCC1("skip_k_pref")
-	a.SWaitLoadCnt(0) // wait for vSlotTmp!
-	emitResolveSlot(vSlotTmp, vChN, vByteOffN, vSysInfoN, "nxt")
+	a.SWaitLoadCnt(0) // vChN (p2sBuf) ALREADY arrived during Softmax -> zero stall!
+	emitResolveSlotFinish(vSlotTmp, vChN, vChN, vByteOffN, vSysInfoN, "nxt")
 	emitLoadKV(false, vChN, vByteOffN, vSysInfoN, vJValidNMask, vKScN, vVScN, true, "nxt_k")
 	a.Label("skip_k_pref")
 
@@ -1032,11 +1090,7 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	for i := uint32(0); i < 16; i++ {
 		a.VAndB32(vPref+i, rdna4.VReg(vJValidNMask), vPref+i)
 	}
-	a.SClause(3)
-	a.DSStoreB128(vSmKVWr, vPref+0, ldsKV)
-	a.DSStoreB128(vSmKVWr, vPref+4, ldsKV+64)
-	a.DSStoreB128(vSmKVWr, vPref+8, ldsKV+128)
-	a.DSStoreB128(vSmKVWr, vPref+12, ldsKV+192)
+	emitStoreKV64()
 	a.SAndSaveExecB32(sSaveExec, sLeaderMask)
 	a.VAndB32(vKScN, rdna4.VReg(vJValidNMask), vKScN)
 	a.VAndB32(vVScN, rdna4.VReg(vJValidNMask), vVScN)
@@ -1360,11 +1414,12 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	spec := rdna4.KernelSpec{
 		Name:        name,
 		VGPRCount:   112,
-		SGPRCount:   72,
+		SGPRCount:   80,
 		LDSBytes:    ldsBytes,
 		KernargSize: 128,
 		MaxWGSize:   256,
 		EnableWGIdY: true,
+		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},
