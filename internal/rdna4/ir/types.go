@@ -8,6 +8,7 @@ type Type uint8
 const (
 	TVoid Type = iota
 	TBool      // 1 SGPR (32-bit Wave32 lane bitmask)
+	TU16       // 1 VGPR (low 16 bits, 2 bytes in shared/global memory)
 	TU32       // 1 VGPR
 	TS32       // 1 VGPR
 	TU64       // 2 VGPRs (lo, hi)
@@ -39,7 +40,7 @@ func (t Type) VGPRWidth() int {
 	switch t {
 	case TVoid, TBool:
 		return 0
-	case TU32, TS32, TF32:
+	case TU16, TU32, TS32, TF32:
 		return 1
 	case TU64, TF64, TVec2F32, TVec2U32, TMatA_S8, TMatB_S8, TMatA_U8, TMatA_FP8, TMatB_FP8:
 		return 2
@@ -55,6 +56,8 @@ func (t Type) VGPRWidth() int {
 // ByteSize returns the memory storage size in bytes for scalar/vector types.
 func (t Type) ByteSize() uint32 {
 	switch t {
+	case TU16:
+		return 2
 	case TU32, TS32, TF32:
 		return 4
 	case TU64, TF64, TVec2F32, TVec2U32:
@@ -188,6 +191,7 @@ const (
 	OpF32ToU32
 	OpBitcast
 	OpPackHalf2x16
+	OpF32ToFP16Bits
 	OpUnpackFP16Low
 	OpUnpackFP16High
 	OpUnpackBF16Low
@@ -327,4 +331,6 @@ type valMeta struct {
 	typ       Type
 	isConst   bool
 	constBits uint64
+	isArg     bool
+	argOff    uint32
 }
