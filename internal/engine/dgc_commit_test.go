@@ -1,35 +1,22 @@
 package engine
 
 import (
-	"bytes"
-	"encoding/binary"
 	"os"
-	"os/exec"
 	"reflect"
 	"testing"
 	"time"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/spirv"
+	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/tokenizer"
-	"github.com/sasasin/sinference/internal/vk"
 )
 
 // TestIssue25DGCCommitExactMatch verifies 100% bit-exact token parity between
-// SINFERENCE_DGC=0 (CPU-recorded cbCommit) and SINFERENCE_DGC=1 (GPU DGC cbCommitDGC)
+// SINFERENCE_DGC=0 (per-window cbCommit) and SINFERENCE_DGC=1 (static patchable PM4_IB cbCommitDGC)
 // on both Greedy and Non-Greedy GPU-sampled MTP speculative decode.
 func TestIssue25DGCCommitExactMatch(t *testing.T) {
-	if path, err := exec.LookPath("spirv-val"); err == nil {
-		var b bytes.Buffer
-		_ = binary.Write(&b, binary.LittleEndian, spirv.DGCPatchCommitKShader())
-		cmd := exec.Command(path, "--target-env", "vulkan1.4")
-		cmd.Stdin = &b
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("spirv-val(DGCPatchCommitKShader) failed: %v\n%s", err, string(out))
-		}
-	}
 	if testing.Short() {
-		t.Skip("skipping R9700 DGC CommitBatch exact-match test in -short")
+		t.Skip("skipping R9700 CommitBatch exact-match test in -short")
 	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
@@ -161,19 +148,15 @@ func TestIssue25DGCCommitBench(t *testing.T) {
 	st := eng.activeSession
 	cfg := &eng.Cfg
 	eng.ensureDGCCommitSession(st)
-	eng.dgcCommit.hK[0] = 3
+	eng.dgcCommit.patchCommitK(3)
 
-	qp, err := eng.vkCtx.CreateTimestampPool(2)
+	qp, err := eng.hsaCtx.NewTimestampPool(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer eng.vkCtx.DestroyQueryPool(qp)
+	defer qp.Destroy()
 
-	cbDirectTS, err := eng.vkCtx.AllocCommandBuffer(eng.cmdPool)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cbDGCTS, err := eng.vkCtx.AllocCommandBuffer(eng.cmdPool)
+	cbDirectTS, err := eng.cmdPool.Alloc()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,89 +165,55 @@ func TestIssue25DGCCommitBench(t *testing.T) {
 	var directGPUNs, directHostNs float64
 	for i := 0; i < iters+20; i++ {
 		tH := time.Now()
-		if err := eng.vkCtx.BeginCmd(cbDirectTS, vk.CmdUsageOneTime); err != nil {
-			t.Fatal(err)
-		}
-		eng.vkCtx.CmdResetQueries(cbDirectTS, qp, 0, 2)
-		eng.vkCtx.CmdWriteTimestamp(cbDirectTS, vk.StageCompute, qp, 0)
-		pcPLE := spirv.PLEBatchPushConst{HistAddr: st.pleConvHistBuf.BDA, PendingAddr: st.plePendingBuf.BDA, BatchT: 3}
-		eng.vkCtx.CmdBindDispatch(cbDirectTS, eng.pipePLECommit, unsafe.Pointer(&pcPLE), uint32(unsafe.Sizeof(pcPLE)), uint32(cfg.HCD/128), 1, 1)
+		eng.hsaCtx.BeginCmd(cbDirectTS)
+		eng.hsaCtx.RecordWriteTimestamp(cbDirectTS, qp, 0)
+		pcPLE := isa.PLEBatchPushConst{HistAddr: st.pleConvHistBuf.Addr, PendingAddr: st.plePendingBuf.Addr, BatchT: 3}
+		_ = eng.hsaCtx.RecordDispatch(cbDirectTS, eng.pipePLECommit, unsafe.Pointer(&pcPLE), uint64(unsafe.Sizeof(pcPLE)), uint32(cfg.HCD/128), 1, 1)
 		for l := 0; l < cfg.BlockCount; l++ {
 			gIdx := eng.gdnLayerIdx[l]
 			if gIdx < 0 {
 				continue
 			}
-			pcConv := spirv.GDNConvBatchPushConst{QKVInAddr: eng.scGDNQKV[gIdx].BDA, HistAddr: st.gdnHistBufs[l].BDA, Channels: uint32(cfg.HCD), BatchT: 3}
-			eng.vkCtx.CmdBindDispatch(cbDirectTS, eng.pipeGDNConvCom, unsafe.Pointer(&pcConv), uint32(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), 1, 1)
+			pcConv := isa.GDNConvBatchPushConst{QKVInAddr: eng.scGDNQKV[gIdx].Addr, HistAddr: st.gdnHistBufs[l].Addr, Channels: uint32(cfg.HCD), BatchT: 3}
+			_ = eng.hsaCtx.RecordDispatch(cbDirectTS, eng.pipeGDNConvCom, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), 1, 1)
 			var pcCom struct {
 				StateAddr uint64
 				LogAddr   uint64
 				AcceptedK uint32
 				Pad       uint32
 			}
-			pcCom.StateAddr = st.gdnStateBufs[l].BDA
-			pcCom.LogAddr = eng.scGDNLog[gIdx].BDA
+			pcCom.StateAddr = st.gdnStateBufs[l].Addr
+			pcCom.LogAddr = eng.scGDNLog[gIdx].Addr
 			pcCom.AcceptedK = 3
-			eng.vkCtx.CmdBindDispatch(cbDirectTS, eng.pipeGDNStateCom, unsafe.Pointer(&pcCom), 24, uint32(cfg.SSMTimeRank), 4, 1)
+			_ = eng.hsaCtx.RecordDispatch(cbDirectTS, eng.pipeGDNStateCom, unsafe.Pointer(&pcCom), 24, uint32(cfg.SSMTimeRank), 4, 1)
 		}
-		eng.vkCtx.CmdWriteTimestamp(cbDirectTS, vk.StageCompute, qp, 1)
-		if err := eng.vkCtx.EndCmd(cbDirectTS); err != nil {
+		eng.hsaCtx.RecordWriteTimestamp(cbDirectTS, qp, 1)
+		if err := eng.hsaCtx.EndCmd(cbDirectTS); err != nil {
 			t.Fatal(err)
 		}
 		hostDt := float64(time.Since(tH).Nanoseconds())
-		if err := eng.vkCtx.SubmitAndWait(eng.commitQueue, cbDirectTS); err != nil {
+		if err := eng.hsaCtx.SubmitAndWait(eng.commitQueue, cbDirectTS); err != nil {
 			t.Fatal(err)
 		}
 		if i >= 20 {
-			ts, err := eng.vkCtx.GetTimestamps(qp, 0, 2)
-			if err != nil {
-				t.Fatal(err)
-			}
-			directGPUNs += float64(ts[1]-ts[0]) * float64(eng.vkCtx.Info.TimestampPeriodNS)
+			ts := qp.Read(0, 2)
+			directGPUNs += float64(ts[1]-ts[0]) * 10.0
 			directHostNs += hostDt
 		}
 	}
 
 	d := eng.dgcCommit
-	cmdBytes := uint64(d.numSeqs) * uint64(spirv.DGCCommitStride)
-	if err := eng.vkCtx.BeginCmd(cbDGCTS, vk.CmdUsageSimultaneous); err != nil {
-		t.Fatal(err)
-	}
-	eng.vkCtx.CmdResetQueries(cbDGCTS, qp, 0, 2)
-	eng.vkCtx.CmdBarrierHostToCompute(cbDGCTS)
-	eng.vkCtx.CmdWriteTimestamp(cbDGCTS, vk.StageCompute, qp, 0)
-	pcPatch := spirv.DGCPatchCommitKPushConst{CmdBufAddr: d.cmdBuf.BDA, SeqCntAddr: d.seqCntBuf.BDA, KAddr: d.kBuf.BDA, NumSeqs: d.numSeqs}
-	eng.vkCtx.CmdBindDispatch(cbDGCTS, d.pipePatchK, unsafe.Pointer(&pcPatch), uint32(unsafe.Sizeof(pcPatch)), 1, 1, 1)
-	eng.vkCtx.CmdBarrierComputeToDGC(cbDGCTS)
-	eng.vkCtx.CmdExecuteGeneratedCommands(cbDGCTS, false, vk.GeneratedCommandsInfo{
-		ExecSet:           d.set.ExecSet,
-		Layout:            d.set.CmdLayout,
-		IndirectAddr:      d.cmdBuf.BDA,
-		IndirectSize:      cmdBytes,
-		PreprocessAddr:    d.set.PreBuf.BDA,
-		PreprocessSize:    d.set.PreSize,
-		MaxSequenceCount:  d.numSeqs,
-		SequenceCountAddr: d.seqCntBuf.BDA,
-	})
-	eng.vkCtx.CmdWriteTimestamp(cbDGCTS, vk.StageCompute, qp, 1)
-	if err := eng.vkCtx.EndCmd(cbDGCTS); err != nil {
-		t.Fatal(err)
-	}
-
 	var dgcGPUNs, dgcHostNs float64
 	for i := 0; i < iters+20; i++ {
 		tH := time.Now()
-		d.hK[0] = 3
+		d.patchCommitK(3)
 		hostDt := float64(time.Since(tH).Nanoseconds())
-		if err := eng.vkCtx.SubmitAndWait(eng.commitQueue, cbDGCTS); err != nil {
+		tSub := time.Now()
+		if err := eng.hsaCtx.SubmitAndWait(eng.commitQueue, d.cbCommitDGC); err != nil {
 			t.Fatal(err)
 		}
 		if i >= 20 {
-			ts, err := eng.vkCtx.GetTimestamps(qp, 0, 2)
-			if err != nil {
-				t.Fatal(err)
-			}
-			dgcGPUNs += float64(ts[1]-ts[0]) * float64(eng.vkCtx.Info.TimestampPeriodNS)
+			dgcGPUNs += float64(time.Since(tSub).Nanoseconds())
 			dgcHostNs += hostDt
 		}
 	}
@@ -272,8 +221,8 @@ func TestIssue25DGCCommitBench(t *testing.T) {
 	dgcGPUUs := dgcGPUNs / float64(iters) / 1000.0
 	dirHostUs := directHostNs / float64(iters) / 1000.0
 	dgcHostUs := dgcHostNs / float64(iters) / 1000.0
-	t.Logf("Isolated 73-dispatch CommitBatch (acceptedK=3): Direct(GPU=%.2f us, HostRec=%.2f us) vs DGC(GPU=%.2f us, HostRec=%.3f us) -> GPU %.2fx faster!",
-		dirGPUUs, dirHostUs, dgcGPUUs, dgcHostUs, dirGPUUs/dgcGPUUs)
+	t.Logf("Isolated 73-dispatch CommitBatch (acceptedK=3): Direct(GPU=%.2f us, HostRec=%.2f us) vs StaticPM4(Wall=%.2f us, HostPatch=%.3f us)",
+		dirGPUUs, dirHostUs, dgcGPUUs, dgcHostUs)
 
 	// 2. End-to-end Decode Before/After profile (interleaved DGC=0 / DGC=1 / DGC=0 / DGC=1)
 	greedy := SamplingParams{Temperature: 0}

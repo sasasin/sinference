@@ -148,7 +148,7 @@ func TestSubcommandDispatch(t *testing.T) {
 		{"oracle removed shard3", []string{"oracle", "-shard3", "foo.gguf"}, 2, "flag provided but not defined: -shard3"},
 		{"help mtpconvert", []string{"help", "mtpconvert"}, 0, "Usage: sinference mtpconvert"},
 		{"help oracle", []string{"help", "oracle"}, 0, "Usage: sinference oracle"},
-		{"help vkprobe", []string{"help", "vkprobe"}, 0, "Usage: sinference vkprobe"},
+		{"help hsaprobe", []string{"help", "hsaprobe"}, 0, "Usage: sinference hsaprobe"},
 		{"unknown cmd", []string{"bogus"}, 2, `unknown command "bogus"`},
 		{"serve missing required", []string{"serve"}, 2, "-shard1 is required"},
 		{"serve bool space arg", []string{"serve", "-lazy-load", "true", "-idle-unload", "600"}, 2, "unexpected positional arguments"},

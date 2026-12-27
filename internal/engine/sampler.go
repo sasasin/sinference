@@ -4,7 +4,7 @@ import (
 	"math"
 	"sort"
 
-	"github.com/sasasin/sinference/internal/spirv"
+	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
@@ -95,7 +95,7 @@ func VerifyDraftTokenStochasticWithPenalties(logits []float32, counts map[int32]
 
 // VerifyDraftTokenStochasticFullDistWithPenalties runs full-distribution Leviathan/Chen rejection sampling
 // against draft distribution qDist (or Dirac-delta when qDist == nil || qDist.Count == 0) with active penalties.
-func VerifyDraftTokenStochasticFullDistWithPenalties(logits []float32, counts map[int32]int, draftTok int32, qDist *spirv.DraftDistStep, params SamplingParams, inThinking bool, pos uint64) (bool, int32) {
+func VerifyDraftTokenStochasticFullDistWithPenalties(logits []float32, counts map[int32]int, draftTok int32, qDist *isa.DraftDistStep, params SamplingParams, inThinking bool, pos uint64) (bool, int32) {
 	restore := applyPenaltiesTemporarily(logits, counts, params)
 	defer restore()
 	return VerifyDraftTokenStochasticFullDist(logits, draftTok, qDist, params, inThinking, pos)
@@ -385,7 +385,7 @@ func VerifyDraftTokenStochastic(logits []float32, draftTok int32, params Samplin
 //   - On rejection, resamples from exact normalized residual norm(max(0, p(x) - q(x))).
 //
 // Falls back to Dirac-delta VerifyDraftTokenStochastic when qDist is nil or empty.
-func VerifyDraftTokenStochasticFullDist(logits []float32, draftTok int32, qDist *spirv.DraftDistStep, params SamplingParams, inThinking bool, pos uint64) (accepted bool, tok int32) {
+func VerifyDraftTokenStochasticFullDist(logits []float32, draftTok int32, qDist *isa.DraftDistStep, params SamplingParams, inThinking bool, pos uint64) (accepted bool, tok int32) {
 	if qDist == nil || qDist.Count == 0 || qDist.DraftProb <= 0 {
 		return VerifyDraftTokenStochastic(logits, draftTok, params, inThinking, pos)
 	}
@@ -409,8 +409,8 @@ func VerifyDraftTokenStochasticFullDist(logits []float32, draftTok int32, qDist 
 	}
 
 	qCnt := int(qDist.Count)
-	if qCnt > spirv.GPUSampleMaxTopK {
-		qCnt = spirv.GPUSampleMaxTopK
+	if qCnt > isa.GPUSampleMaxTopK {
+		qCnt = isa.GPUSampleMaxTopK
 	}
 	remSum := 0.0
 	lastPos := cands[0].id

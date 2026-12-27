@@ -39,7 +39,7 @@ func extendSessionToPos(t *testing.T, eng *Engine, st *SessionState, targetExtPo
 		if growBytes := ks.EstimateSysGrowBytes(targetPages + 512); growBytes > 0 {
 			eng.ensureSysRAMBudget(st, growBytes, true)
 		}
-		if err := ks.EnsureSysPages(eng.vkCtx, targetPages+512); err != nil {
+		if err := ks.EnsureSysPages(eng.hsaCtx, targetPages+512); err != nil {
 			t.Fatalf("EnsureSysPages(layer=%d, pages=%d): %v", l, targetPages+512, err)
 		}
 		// Tile real KV pages into segmented SysRAM GTT
@@ -71,7 +71,7 @@ func extendSessionToPos(t *testing.T, eng *Engine, st *SessionState, targetExtPo
 			if growM := sl.EstimateMeanGrowBytes(targetSealedB + 64); growM > 0 {
 				eng.ensureSysRAMBudget(st, growM, true)
 			}
-			if err := sl.EnsureMeanBlocks(eng.vkCtx, targetSealedB+64); err != nil {
+			if err := sl.EnsureMeanBlocks(eng.hsaCtx, targetSealedB+64); err != nil {
 				t.Fatalf("EnsureMeanBlocks(layer=%d, blocks=%d): %v", l, targetSealedB+64, err)
 			}
 			recU32 := 2 * 68
@@ -296,7 +296,7 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 		}
 	}
 
-	gp, err := NewGPUProfiler(eng.vkCtx, 65536)
+	gp, err := NewGPUProfiler(eng.hsaCtx, 65536)
 	if err != nil {
 		t.Fatalf("NewGPUProfiler: %v", err)
 	}

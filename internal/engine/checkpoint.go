@@ -5,8 +5,6 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
-
-	"github.com/sasasin/sinference/internal/vk"
 )
 
 const (
@@ -120,27 +118,23 @@ func (e *Engine) ensureCheckpointStageBuf(sz uint64) error {
 		return nil
 	}
 	if e.cpStageBuf != nil {
-		e.vkCtx.DestroyBuffer(e.cpStageBuf)
+		e.cpStageBuf.Free()
 		e.cpStageBuf = nil
 		e.hCPStage = nil
 	}
-	b, err := e.vkCtx.CreateBuffer(align64(sz), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	b, err := e.hsaCtx.AllocHostFine(align64(sz))
 	if err != nil {
 		return err
 	}
-	p, err := e.vkCtx.MapBuffer(b)
-	if err != nil {
-		e.vkCtx.DestroyBuffer(b)
-		return err
-	}
+	p := b.Ptr
 	e.cpStageBuf = b
 	e.hCPStage = unsafe.Slice((*byte)(p), sz)
 	return nil
 }
 
 func (e *Engine) closeCheckpointResources() {
-	if e.cpStageBuf != nil && e.vkCtx != nil {
-		e.vkCtx.DestroyBuffer(e.cpStageBuf)
+	if e.cpStageBuf != nil && e.hsaCtx != nil {
+		e.cpStageBuf.Free()
 		e.cpStageBuf = nil
 		e.hCPStage = nil
 	}
@@ -159,7 +153,7 @@ func clearSessionCheckpoints(st *SessionState) {
 // SaveCheckpoint captures an off-heap snapshot of SessionState at st.Pos (~4-7 ms on R9700).
 // If a checkpoint at the exact same Pos already exists, replaces it in place.
 func (e *Engine) SaveCheckpoint(st *SessionState) error {
-	if st == nil || st.Pos <= 0 || e.vkCtx == nil {
+	if st == nil || st.Pos <= 0 || e.hsaCtx == nil {
 		return nil
 	}
 	if err := e.waitPendingCommit(); err != nil {
@@ -184,32 +178,30 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 	}
 
 	// 1. Copy all GPU recurrent/conv state into HOST_CACHED staging buffer in ONE CB (~4 ms at 28 GB/s!)
-	if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
-		return err
-	}
+	e.hsaCtx.BeginCmd(e.cbA)
 	var off uint64
 	if st.pleConvHistBuf != nil {
-		e.cmdCopyBytes(e.cbA, st.pleConvHistBuf.BDA, e.cpStageBuf.BDA+off, st.pleConvHistBuf.Size)
+		e.cmdCopyBytes(e.cbA, st.pleConvHistBuf.Addr, e.cpStageBuf.Addr+off, st.pleConvHistBuf.Size)
 		off += align64(st.pleConvHistBuf.Size)
 	}
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if !e.layers[l].isQSA {
-			e.cmdCopyBytes(e.cbA, st.gdnStateBufs[l].BDA, e.cpStageBuf.BDA+off, st.gdnStateBufs[l].Size)
+			e.cmdCopyBytes(e.cbA, st.gdnStateBufs[l].Addr, e.cpStageBuf.Addr+off, st.gdnStateBufs[l].Size)
 			off += align64(st.gdnStateBufs[l].Size)
-			e.cmdCopyBytes(e.cbA, st.gdnHistBufs[l].BDA, e.cpStageBuf.BDA+off, st.gdnHistBufs[l].Size)
+			e.cmdCopyBytes(e.cbA, st.gdnHistBufs[l].Addr, e.cpStageBuf.Addr+off, st.gdnHistBufs[l].Size)
 			off += align64(st.gdnHistBufs[l].Size)
 		} else if l < len(st.sealLayers) && st.sealLayers[l] != nil {
 			sl := st.sealLayers[l]
-			e.cmdCopyBytes(e.cbA, sl.sinkBuf.BDA, e.cpStageBuf.BDA+off, sl.sinkBuf.Size)
+			e.cmdCopyBytes(e.cbA, sl.sinkBuf.Addr, e.cpStageBuf.Addr+off, sl.sinkBuf.Size)
 			off += align64(sl.sinkBuf.Size)
-			e.cmdCopyBytes(e.cbA, sl.winBuf.BDA, e.cpStageBuf.BDA+off, sl.winBuf.Size)
+			e.cmdCopyBytes(e.cbA, sl.winBuf.Addr, e.cpStageBuf.Addr+off, sl.winBuf.Size)
 			off += align64(sl.winBuf.Size)
 		}
 	}
-	if err := e.vkCtx.EndCmd(e.cbA); err != nil {
+	if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
 		return err
 	}
-	if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
+	if err := e.hsaCtx.SubmitAndWait(0, e.cbA); err != nil {
 		return err
 	}
 
@@ -298,7 +290,7 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 
 // RestoreCheckpoint rolls SessionState back to checkpoint cp (restoring GDN/PLE/Indexer/KV/MTP in ~4-7 ms).
 func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error {
-	if st == nil || cp == nil || e.vkCtx == nil {
+	if st == nil || cp == nil || e.hsaCtx == nil {
 		return nil
 	}
 	if err := e.waitPendingCommit(); err != nil {
@@ -329,32 +321,30 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 	parallelCopyBytes(e.hCPStage[:slabBytes], cp.gpuSlab)
 
 	// 1. Upload all GPU recurrent/conv state back to VRAM in ONE CB (~4 ms!)
-	if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
-		return err
-	}
+	e.hsaCtx.BeginCmd(e.cbA)
 	var off uint64
 	if st.pleConvHistBuf != nil {
-		e.cmdCopyBytes(e.cbA, e.cpStageBuf.BDA+off, st.pleConvHistBuf.BDA, st.pleConvHistBuf.Size)
+		e.cmdCopyBytes(e.cbA, e.cpStageBuf.Addr+off, st.pleConvHistBuf.Addr, st.pleConvHistBuf.Size)
 		off += align64(st.pleConvHistBuf.Size)
 	}
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if !e.layers[l].isQSA {
-			e.cmdCopyBytes(e.cbA, e.cpStageBuf.BDA+off, st.gdnStateBufs[l].BDA, st.gdnStateBufs[l].Size)
+			e.cmdCopyBytes(e.cbA, e.cpStageBuf.Addr+off, st.gdnStateBufs[l].Addr, st.gdnStateBufs[l].Size)
 			off += align64(st.gdnStateBufs[l].Size)
-			e.cmdCopyBytes(e.cbA, e.cpStageBuf.BDA+off, st.gdnHistBufs[l].BDA, st.gdnHistBufs[l].Size)
+			e.cmdCopyBytes(e.cbA, e.cpStageBuf.Addr+off, st.gdnHistBufs[l].Addr, st.gdnHistBufs[l].Size)
 			off += align64(st.gdnHistBufs[l].Size)
 		} else if l < len(st.sealLayers) && st.sealLayers[l] != nil {
 			sl := st.sealLayers[l]
-			e.cmdCopyBytes(e.cbA, e.cpStageBuf.BDA+off, sl.sinkBuf.BDA, sl.sinkBuf.Size)
+			e.cmdCopyBytes(e.cbA, e.cpStageBuf.Addr+off, sl.sinkBuf.Addr, sl.sinkBuf.Size)
 			off += align64(sl.sinkBuf.Size)
-			e.cmdCopyBytes(e.cbA, e.cpStageBuf.BDA+off, sl.winBuf.BDA, sl.winBuf.Size)
+			e.cmdCopyBytes(e.cbA, e.cpStageBuf.Addr+off, sl.winBuf.Addr, sl.winBuf.Size)
 			off += align64(sl.winBuf.Size)
 		}
 	}
-	if err := e.vkCtx.EndCmd(e.cbA); err != nil {
+	if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
 		return err
 	}
-	if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
+	if err := e.hsaCtx.SubmitAndWait(0, e.cbA); err != nil {
 		return err
 	}
 

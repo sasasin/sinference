@@ -9,7 +9,7 @@ import (
 	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/tokenizer"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 func TestPhase6ElasticPressureUnloadAndTransparentReload(t *testing.T) {
@@ -168,18 +168,18 @@ func TestPhase6ExternalVulkanPressureAutoShrinkAndGrow(t *testing.T) {
 	mgr.elasticCtrl.SetManualReserve(targetKeep)
 	t.Logf("Calibrated keep=%d MiB (free=%d MiB); allocating 4 GiB external Vulkan DEVICE_LOCAL pressure...", targetKeep, st0.VRAMFreeMiB)
 
-	extCtx, err := vk.NewContext()
+	extCtx, err := hsa.NewContext()
 	if err != nil {
-		t.Fatalf("external vk.Init: %v", err)
+		t.Fatalf("external hsa.NewContext: %v", err)
 	}
 	defer extCtx.Close()
 
-	var extBufs []*vk.Buffer
-	for i := 0; i < 8; i++ { // 8 x 512 MiB = 4 GiB real DEVICE_LOCAL VRAM pressure!
-		b, err := extCtx.CreateBuffer(512<<20, vk.BufUsageStorage, vk.MemPropDeviceLocal, 0)
+	var extBufs []*hsa.Buffer
+	for i := 0; i < 8; i++ { // 8 x 512 MiB = 4 GiB real GDDR6 VRAM pressure!
+		b, err := extCtx.AllocVRAM(512 << 20)
 		if err != nil {
 			for _, eb := range extBufs {
-				extCtx.DestroyBuffer(eb)
+				eb.Free()
 			}
 			t.Fatalf("alloc external pressure buf %d: %v", i, err)
 		}
@@ -200,14 +200,14 @@ func TestPhase6ExternalVulkanPressureAutoShrinkAndGrow(t *testing.T) {
 		st0.VRAMSegs, stShrunk.VRAMSegs, stShrunk.SpillSegs, stShrunk.VRAMFreeMiB, stShrunk.VRAMShrinkCount)
 	if stShrunk.VRAMSegs >= 8 || stShrunk.VRAMShrinkCount == 0 || stShrunk.SpillSegs == 0 {
 		for _, eb := range extBufs {
-			extCtx.DestroyBuffer(eb)
+			eb.Free()
 		}
 		t.Fatalf("expected automatic VRAM shrink with spill under external GPU pressure, got %+v", stShrunk)
 	}
 
 	// Release external 4 GiB GPU pressure -> watchdog MUST automatically grow VRAM back to 8/8 (1 seg per step_gap)!
 	for _, eb := range extBufs {
-		extCtx.DestroyBuffer(eb)
+		eb.Free()
 	}
 	extBufs = nil
 	t.Logf("Released 4 GiB external GPU pressure; waiting for automatic 1-seg/step VRAM recovery...")

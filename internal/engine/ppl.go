@@ -8,8 +8,7 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/prefill"
-	"github.com/sasasin/sinference/internal/spirv"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/isa"
 )
 
 // PPLResult holds exact next-token cross-entropy metrics over a token sequence.
@@ -134,18 +133,16 @@ func (e *Engine) evalChunkNLL(ps *prefillState, T int, nextTargets []int32, espO
 			fl |= 128
 		}
 	}
-	if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
-		return 0, 0, err
-	}
-	pcFl := spirv.PrefillHCWriteNormPushConst{
-		RFullAddr: ws.RFull.BDA, PrevOutAddr: ws.PrevOut.BDA, PrevInjAddr: ws.PrevInj.BDA,
+	e.hsaCtx.BeginCmd(e.cbA)
+	pcFl := isa.PrefillHCWriteNormPushConst{
+		RFullAddr: ws.RFull.Addr, PrevOutAddr: ws.PrevOut.Addr, PrevInjAddr: ws.PrevInj.Addr,
 		ESPDirAddr: espAddr, ESPScale: espSc, T: uint32(T), Flags: fl,
 	}
-	e.vkCtx.CmdBindDispatch(e.cbA, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFl), uint32(unsafe.Sizeof(pcFl)), uint32(T), 1, 1)
-	if err := e.vkCtx.EndCmd(e.cbA); err != nil {
+	_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFl), uint64(uint32(unsafe.Sizeof(pcFl))), uint32(T), 1, 1)
+	if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
 		return 0, 0, err
 	}
-	if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
+	if err := e.hsaCtx.SubmitAndWait(0, e.cbA); err != nil {
 		return 0, 0, err
 	}
 
@@ -159,17 +156,15 @@ func (e *Engine) evalChunkNLL(ps *prefillState, T int, nextTargets []int32, espO
 		if bt > MaxBatchT {
 			bt = MaxBatchT
 		}
-		if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
-			return 0, 0, err
-		}
-		e.cmdCopyBytes(e.cbA, ws.RFull.BDA+uint64(base)*rRowBytes, e.scR.BDA, uint64(bt)*rRowBytes)
-		e.vkCtx.CmdBarrierCompute(e.cbA)
+		e.hsaCtx.BeginCmd(e.cbA)
+		e.cmdCopyBytes(e.cbA, ws.RFull.Addr+uint64(base)*rRowBytes, e.scR.Addr, uint64(bt)*rRowBytes)
+		e.hsaCtx.RecordBarrierCompute(e.cbA)
 		e.recordHCReadBatch(e.cbA, bt, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, 0, false, -1)
-		e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.BDA, e.scLogits.BDA, bt, 1.0, 0)
-		if err := e.vkCtx.EndCmd(e.cbA); err != nil {
+		e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.Addr, e.scLogits.Addr, bt, 1.0, 0)
+		if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
 			return 0, 0, err
 		}
-		if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
+		if err := e.hsaCtx.SubmitAndWait(0, e.cbA); err != nil {
 			return 0, 0, err
 		}
 

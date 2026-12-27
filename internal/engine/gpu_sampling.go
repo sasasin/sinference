@@ -4,9 +4,9 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/speculative"
-	"github.com/sasasin/sinference/internal/spirv"
+	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/tokenizer"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 // canUseGPUSampling reports whether the current sampling parameters and penalty cardinality
@@ -27,10 +27,10 @@ func (e *Engine) canUseGPUSampling(sp SamplingParams, penCount int) bool {
 		return false
 	}
 	needsTopK := sp.Temperature > 0 || sp.ThinkingTemperature > 0
-	if needsTopK && (sp.TopK <= 0 || sp.TopK > spirv.GPUSampleMaxTopK) {
+	if needsTopK && (sp.TopK <= 0 || sp.TopK > isa.GPUSampleMaxTopK) {
 		return false
 	}
-	if sp.HasPenalties() && penCount+MaxBatchT > spirv.GPUSampleMaxPenalties {
+	if sp.HasPenalties() && penCount+MaxBatchT > isa.GPUSampleMaxPenalties {
 		return false
 	}
 	return true
@@ -58,17 +58,17 @@ func (e *Engine) prepareGPUSampleParam(
 	}
 	var flags uint32
 	if inThinking {
-		flags |= spirv.GPUSampleFlagInThinking
+		flags |= isa.GPUSampleFlagInThinking
 	}
 	if hasThinkTempSplit {
-		flags |= spirv.GPUSampleFlagHasThinkTempSplit
+		flags |= isa.GPUSampleFlagHasThinkTempSplit
 	}
 	hasPen := sp.HasPenalties()
 	if hasPen {
-		flags |= spirv.GPUSampleFlagHasPenalties
+		flags |= isa.GPUSampleFlagHasPenalties
 	}
 	if isSpeculative {
-		flags |= spirv.GPUSampleFlagIsSpeculative
+		flags |= isa.GPUSampleFlagIsSpeculative
 	}
 
 	totalPen := basePenCount
@@ -97,7 +97,7 @@ func (e *Engine) prepareGPUSampleParam(
 		}
 	}
 
-	p := spirv.GPUSampleParam{
+	p := isa.GPUSampleParam{
 		Temperature:         sp.Temperature,
 		ThinkingTemperature: sp.ThinkingTemperature,
 		TopP:                sp.TopP,
@@ -138,28 +138,28 @@ func (e *Engine) readGPUSampleResult() speculative.VerifyResult {
 		CommitCount:         int(out.CommitCount),
 		LastRIndex:          int(out.LastRIndex),
 		NextBaseTok:         int32(out.NextBaseTok),
-		EndThinking:         (out.Flags & spirv.GPUSampleOutFlagEndThinking) != 0,
-		TruncatedAtThinkEnd: (out.Flags & spirv.GPUSampleOutFlagTruncatedAtThinkEnd) != 0,
+		EndThinking:         (out.Flags & isa.GPUSampleOutFlagEndThinking) != 0,
+		TruncatedAtThinkEnd: (out.Flags & isa.GPUSampleOutFlagTruncatedAtThinkEnd) != 0,
 	}
 }
 
 // cmdGPUSampleVerify records pure-VRAM LMHead + SamplePenalty + SampleTopKStage1 + SampleVerifyStage2
 // using constant grids and live GPUSampleParam BDA so pre-recorded CBs require zero re-recording.
-func (e *Engine) cmdGPUSampleVerify(cb *vk.CommandBuffer, bt int) {
-	e.cmdMatVecBatch(cb, e.outputWeight, e.scX.BDA, e.scLogitsDev.BDA, bt, 1.0, 0)
-	e.vkCtx.CmdBarrierCompute(cb)
+func (e *Engine) cmdGPUSampleVerify(cb *hsa.PM4Recorder, bt int) {
+	e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogitsDev.Addr, bt, 1.0, 0)
+	e.hsaCtx.RecordBarrierCompute(cb)
 
-	pc := spirv.GPUSamplePushConst{
-		LogitsAddr:  e.scLogitsDev.BDA,
-		PartAddr:    e.scTopKPart.BDA,
-		ParamAddr:   e.scSampleParam.BDA,
-		PenaltyAddr: e.scPenaltyEntries.BDA,
-		OutAddr:     e.scSampleOut.BDA,
+	pc := isa.GPUSamplePushConst{
+		LogitsAddr:  e.scLogitsDev.Addr,
+		PartAddr:    e.scTopKPart.Addr,
+		ParamAddr:   e.scSampleParam.Addr,
+		PenaltyAddr: e.scPenaltyEntries.Addr,
+		OutAddr:     e.scSampleOut.Addr,
 	}
 	pcSz := uint32(unsafe.Sizeof(pc))
-	e.vkCtx.CmdBindDispatch(cb, e.pipeSamplePenalty, unsafe.Pointer(&pc), pcSz, spirv.GPUSampleStage1WGs, uint32(bt), 1)
-	e.vkCtx.CmdBarrierCompute(cb)
-	e.vkCtx.CmdBindDispatch(cb, e.pipeSampleTopKS1, unsafe.Pointer(&pc), pcSz, spirv.GPUSampleStage1WGs, uint32(bt), 1)
-	e.vkCtx.CmdBarrierCompute(cb)
-	e.vkCtx.CmdBindDispatch(cb, e.pipeSampleVerifyS2, unsafe.Pointer(&pc), pcSz, 1, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSamplePenalty, unsafe.Pointer(&pc), uint64(pcSz), isa.GPUSampleStage1WGs, uint32(bt), 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSampleTopKS1, unsafe.Pointer(&pc), uint64(pcSz), isa.GPUSampleStage1WGs, uint32(bt), 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSampleVerifyS2, unsafe.Pointer(&pc), uint64(pcSz), 1, 1, 1)
 }

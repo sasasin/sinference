@@ -176,7 +176,7 @@ func TestPLEHotCacheProfileAndArbitration(t *testing.T) {
 		}
 
 		// 2. Warm realistic prose/code Prefill (2 passes; measure pass 2 + GPUProfiler 10ns breakdown!)
-		gp, err := NewGPUProfiler(eng.vkCtx, 32768)
+		gp, err := NewGPUProfiler(eng.hsaCtx, 32768)
 		if err != nil {
 			t.Fatalf("[%s] NewGPUProfiler: %v", label, err)
 		}

@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/sasasin/sinference/internal/tokenizer"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 func logitsKL(ref, cand []float32) (kl float64, maxDiff float64, refTop1, candTop1 int) {
@@ -70,15 +70,15 @@ func TestPhase7MegakernelGateAAndLayerSpeed(t *testing.T) {
 	defer eng.Close()
 
 	// --- 1. Direct Layer-2 GDN GPU Timestamp A/B (Phase 4 27-dispatch vs Phase 7 1-dispatch Resident Megakernel!) ---
-	ctx := eng.vkCtx
-	qp, err := ctx.CreateTimestampPool(4)
+	ctx := eng.hsaCtx
+	qp, err := ctx.NewTimestampPool(4)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ctx.DestroyQueryPool(qp)
+	defer qp.Destroy()
 
 	cb := eng.cbA
-	measureCB := func(target *vk.CommandBuffer) float64 {
+	measureCB := func(target *hsa.PM4Recorder) float64 {
 		// Warmup clocks
 		for w := 0; w < 60; w++ {
 			_ = ctx.SubmitAndWait(0, target)
@@ -86,20 +86,18 @@ func TestPhase7MegakernelGateAAndLayerSpeed(t *testing.T) {
 		const reps = 40
 		var sumUs float64
 		for r := 0; r < reps; r++ {
-			_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
-			ctx.CmdResetQueries(cb, qp, 0, 2)
-			ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+			ctx.BeginCmd(cb)
+			ctx.RecordWriteTimestamp(cb, qp, 0)
 			_ = ctx.EndCmd(cb)
 			_ = ctx.SubmitAndWait(0, cb)
 
-			// Measure inside one pair submit? Easier: record a timing CB wrapping the exact dispatch(es)
 			_ = ctx.SubmitAndWait(0, target)
-			_ = ctx.BeginCmd(cb, vk.CmdUsageOneTime)
-			ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+			ctx.BeginCmd(cb)
+			ctx.RecordWriteTimestamp(cb, qp, 1)
 			_ = ctx.EndCmd(cb)
 			_ = ctx.SubmitAndWait(0, cb)
-			ts, _ := ctx.GetTimestamps(qp, 0, 2)
-			sumUs += float64(ts[1]-ts[0]) * float64(ctx.Info.TimestampPeriodNS) / 1e3
+			ts := qp.Read(0, 2)
+			sumUs += hsa.PM4TicksToUS(ts[1] - ts[0])
 		}
 		return sumUs / float64(reps)
 	}
@@ -107,15 +105,14 @@ func TestPhase7MegakernelGateAAndLayerSpeed(t *testing.T) {
 
 	measureInline := func(T int, mega bool) float64 {
 		commit := (T == 1)
-		_ = ctx.BeginCmd(cb, vk.CmdUsageSimultaneous)
-		ctx.CmdResetQueries(cb, qp, 0, 2)
-		ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, qp, 0)
+		ctx.BeginCmd(cb)
+		ctx.RecordWriteTimestamp(cb, qp, 0)
 		if mega {
 			eng.cmdMegaGDNPartA(cb, eng.activeSession, 2, T, commit, false)
 		} else {
 			eng.recordGDNLayerPartA(cb, eng.activeSession, 2, T, commit, false)
 		}
-		ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, 1)
+		ctx.RecordWriteTimestamp(cb, qp, 1)
 		_ = ctx.EndCmd(cb)
 		for w := 0; w < 80; w++ {
 			_ = ctx.SubmitAndWait(0, cb)
@@ -124,8 +121,8 @@ func TestPhase7MegakernelGateAAndLayerSpeed(t *testing.T) {
 		var sum float64
 		for r := 0; r < reps; r++ {
 			_ = ctx.SubmitAndWait(0, cb)
-			ts, _ := ctx.GetTimestamps(qp, 0, 2)
-			sum += float64(ts[1]-ts[0]) * float64(ctx.Info.TimestampPeriodNS) / 1e3
+			ts := qp.Read(0, 2)
+			sum += hsa.PM4TicksToUS(ts[1] - ts[0])
 		}
 		return sum / float64(reps)
 	}

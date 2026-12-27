@@ -14,7 +14,6 @@ import (
 
 	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/iouring"
-	"github.com/sasasin/sinference/internal/vk"
 )
 
 const (
@@ -227,18 +226,12 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		return err
 	}
 
-	budgets, err := e.vkCtx.QueryMemoryBudget()
+	budget, err := e.hsaCtx.QueryVRAMBudget()
 	if err != nil {
 		return err
 	}
-	availVRAM := uint64(0)
-	totalVRAM := uint64(0)
-	if len(budgets) > 1 {
-		totalVRAM = budgets[1].Size
-		if budgets[1].Budget > budgets[1].Usage {
-			availVRAM = budgets[1].Budget - budgets[1].Usage
-		}
-	}
+	availVRAM := budget.FreeBytes
+	totalVRAM := budget.TotalBytes
 	keepBytes := opts.KeepVRAMMiB * (1 << 20)
 	maxSegs := 0
 	if availVRAM > keepBytes {
@@ -359,9 +352,9 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		}
 
 		if curVRAMUsed+blobSz > SegmentBytes && len(e.vramSegs) < maxSegs {
-			b, err := e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+			b, err := e.hsaCtx.AllocVRAM(SegmentBytes)
 			if err != nil {
-				b, err = e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+				b, err = e.hsaCtx.AllocVRAM(SegmentBytes)
 			}
 			if err == nil {
 				e.vramSegs = append(e.vramSegs, &VRAMSegment{Buf: b})
@@ -485,7 +478,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			}
 
 			// Mark all experts in this segment live in Tier 1 VRAM
-			baseBDA := e.vramSegs[segIdx].Buf.BDA
+			baseBDA := e.vramSegs[segIdx].Buf.Addr
 			for _, ent := range entries {
 				loc := &e.expertLocs[ent.flat]
 				loc.Tier = TierVRAM

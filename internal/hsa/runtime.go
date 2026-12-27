@@ -1,0 +1,742 @@
+package hsa
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"github.com/sasasin/sinference/internal/rdna4"
+)
+
+// DispatchHook receives optional profiling callbacks during PM4 command recording.
+// When Context.Hook == nil, recording has zero hook overhead.
+type DispatchHook interface {
+	OnBeginCmd(rec *PM4Recorder)
+	OnEndCmd(rec *PM4Recorder)
+	OnPreDispatch(rec *PM4Recorder, k *Kernel, gx, gy, gz uint32)
+	OnPostDispatch(rec *PM4Recorder, k *Kernel, gx, gy, gz uint32)
+	OnBarrier(rec *PM4Recorder)
+	OnCopyBuffer(rec *PM4Recorder, size uint64)
+}
+
+// SetIndirectGate temporarily redirects RecordDispatch calls to RecordDispatchIndirect
+// using buf and the byte offset returned by alloc(gx, gy, gz). Pass nil to restore direct dispatch.
+func (c *Context) SetIndirectGate(buf *Buffer, alloc func(gx, gy, gz uint32) uint64) {
+	c.indirectGateBuf = buf
+	c.indirectGateAlloc = alloc
+}
+
+// Queue returns (creating lazily) the hardware AQL queue for logical index qIdx (0..7).
+func (c *Context) Queue(qIdx uint32) (*Queue, error) {
+	if qIdx >= uint32(len(c.queues)) {
+		qIdx = qIdx % uint32(len(c.queues))
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.queues[qIdx] != nil {
+		return c.queues[qIdx], nil
+	}
+	q, err := c.CreateQueue(1024, false)
+	if err != nil {
+		return nil, fmt.Errorf("hsa.Context.Queue(%d): %w", qIdx, err)
+	}
+	c.queues[qIdx] = q
+	return q, nil
+}
+
+// WaitIdle drains all active hardware AQL queues on this Context.
+func (c *Context) WaitIdle() error {
+	for i := range c.queues {
+		c.mu.Lock()
+		q := c.queues[i]
+		c.mu.Unlock()
+		if q == nil {
+			continue
+		}
+		sig, err := c.CreateSignal(1)
+		if err != nil {
+			return err
+		}
+		c.queueMu[i].Lock()
+		err = q.EnqueueBarrierAND(nil, sig)
+		c.queueMu[i].Unlock()
+		if err == nil {
+			err = sig.WaitZero(c.TimeoutTicks(30), true)
+		}
+		sig.Destroy()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// BeginCmd resets rec and notifies Context.Hook (if attached).
+func (c *Context) BeginCmd(rec *PM4Recorder) {
+	rec.Reset()
+	if c.Hook != nil {
+		c.Hook.OnBeginCmd(rec)
+	}
+}
+
+// EndCmd finalizes rec (uploading its PM4 IB to executable VRAM) and notifies Context.Hook.
+func (c *Context) EndCmd(rec *PM4Recorder) error {
+	if c.Hook != nil {
+		c.Hook.OnEndCmd(rec)
+	}
+	if rec.Dwords() == 0 {
+		// Empty CB (e.g. skipped barrier-only step): emit a single CS_PARTIAL_FLUSH so IB is valid.
+		rec.CSPartialFlush()
+	}
+	return rec.Upload()
+}
+
+// RecordDispatch records a direct compute dispatch (or indirect-gated dispatch when SetIndirectGate is active).
+func (c *Context) RecordDispatch(rec *PM4Recorder, k *Kernel, argsPtr unsafe.Pointer, argsSize uint64, gx, gy, gz uint32) error {
+	if c.indirectGateBuf != nil && c.indirectGateAlloc != nil {
+		off := c.indirectGateAlloc(gx, gy, gz)
+		return c.RecordDispatchIndirect(rec, k, argsPtr, argsSize, c.indirectGateBuf, off, gx, gy, gz)
+	}
+	if c.Hook != nil {
+		c.Hook.OnPreDispatch(rec, k, gx, gy, gz)
+	}
+	lx := k.LocalX
+	if lx == 0 {
+		lx = 256
+	}
+	if err := rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, gz, argsPtr, argsSize); err != nil {
+		return err
+	}
+	if c.Hook != nil {
+		c.Hook.OnPostDispatch(rec, k, gx, gy, gz)
+	}
+	return nil
+}
+
+// RecordDispatchIndirect records a GPU-driven PACKET3_DISPATCH_INDIRECT reading {gx, gy, gz} from indBuf+indOff.
+func (c *Context) RecordDispatchIndirect(rec *PM4Recorder, k *Kernel, argsPtr unsafe.Pointer, argsSize uint64, indBuf *Buffer, indOff uint64, estGX, estGY, estGZ uint32) error {
+	if c.Hook != nil {
+		c.Hook.OnPreDispatch(rec, k, estGX, estGY, estGZ)
+	}
+	lx := k.LocalX
+	if lx == 0 {
+		lx = 256
+	}
+	if err := rec.DispatchIndirectArgs(k, lx, 1, 1, indBuf.Addr+indOff, argsPtr, argsSize); err != nil {
+		return err
+	}
+	if c.Hook != nil {
+		c.Hook.OnPostDispatch(rec, k, estGX, estGY, estGZ)
+	}
+	return nil
+}
+
+// RecordBarrierCompute drains compute waves and invalidates L1/K/V caches.
+func (c *Context) RecordBarrierCompute(rec *PM4Recorder) {
+	rec.BarrierCompute(false)
+	if c.Hook != nil {
+		c.Hook.OnBarrier(rec)
+	}
+}
+
+// RecordBarrierIndirect flushes L2 so CP PACKET3_DISPATCH_INDIRECT sees GPU-written {gx, gy, gz}.
+func (c *Context) RecordBarrierIndirect(rec *PM4Recorder) {
+	rec.BarrierCompute(true)
+	if c.Hook != nil {
+		c.Hook.OnBarrier(rec)
+	}
+}
+
+// RecordBarrierHostToCompute invalidates GL2/L1 so GPU sees recent CPU writes.
+func (c *Context) RecordBarrierHostToCompute(rec *PM4Recorder) {
+	rec.BarrierCompute(true)
+	if c.Hook != nil {
+		c.Hook.OnBarrier(rec)
+	}
+}
+
+// SubmitAndWait submits rec on logical queue qIdx and waits for hardware completion.
+func (c *Context) SubmitAndWait(qIdx uint32, rec *PM4Recorder) error {
+	if err := rec.Upload(); err != nil {
+		return err
+	}
+	q, err := c.Queue(qIdx)
+	if err != nil {
+		return err
+	}
+	sig, err := c.CreateSignal(1)
+	if err != nil {
+		return err
+	}
+	defer sig.Destroy()
+
+	slot := qIdx % uint32(len(c.queues))
+	c.queueMu[slot].Lock()
+	err = q.DispatchPM4IBAsync(rec.ibBuf.Ptr, uint32(len(rec.dw)), true, FenceSystem, FenceSystem, sig)
+	c.queueMu[slot].Unlock()
+	if err != nil {
+		return err
+	}
+	return sig.WaitZero(c.TimeoutTicks(60), true)
+}
+
+// SubmitPairAndWait submits rec1 followed immediately by rec2 on queue qIdx in one hardware chain and waits.
+func (c *Context) SubmitPairAndWait(qIdx uint32, rec1, rec2 *PM4Recorder) error {
+	if err := rec1.Upload(); err != nil {
+		return err
+	}
+	if err := rec2.Upload(); err != nil {
+		return err
+	}
+	q, err := c.Queue(qIdx)
+	if err != nil {
+		return err
+	}
+	sig, err := c.CreateSignal(1)
+	if err != nil {
+		return err
+	}
+	defer sig.Destroy()
+
+	slot := qIdx % uint32(len(c.queues))
+	c.queueMu[slot].Lock()
+	err = q.DispatchPM4IBAsync(rec1.ibBuf.Ptr, uint32(len(rec1.dw)), true, FenceSystem, FenceSystem, nil)
+	if err == nil {
+		err = q.DispatchPM4IBAsync(rec2.ibBuf.Ptr, uint32(len(rec2.dw)), true, FenceSystem, FenceSystem, sig)
+	}
+	c.queueMu[slot].Unlock()
+	if err != nil {
+		return err
+	}
+	return sig.WaitZero(c.TimeoutTicks(60), true)
+}
+
+// =========================================================================
+// Timeline (Cross-Queue GPU Hardware Sync via HSA Signals + Barrier-AND)
+// =========================================================================
+
+type timelineEntry struct {
+	sig     *Signal
+	qIdx    uint32
+	waitTL  *Timeline
+	waitSig *Signal
+}
+
+type retiredSignal struct {
+	sig         *Signal
+	retireAfter uint64
+}
+
+type orphanBarrier struct {
+	compSig *Signal
+	waitSig *Signal
+}
+
+// Timeline provides monotonic uint64 timeline semantics backed by pooled HSA hardware Signals.
+type Timeline struct {
+	ctx        *Context
+	mu         sync.Mutex
+	completed  uint64
+	maxIssued  uint64
+	pending    map[uint64]timelineEntry
+	waitRefs   map[*Signal]int // signals referenced by in-flight cross-queue BARRIER_AND packets until dependent completion
+	orphans    []orphanBarrier // fire-and-forget cross-queue barrier completions (sigTL==nil, waitTL!=nil)
+	quarantine []retiredSignal
+	pool       []*Signal
+}
+
+func (c *Context) NewTimeline() *Timeline {
+	return &Timeline{
+		ctx:      c,
+		pending:  make(map[uint64]timelineEntry, 16),
+		waitRefs: make(map[*Signal]int, 16),
+	}
+}
+
+// checkRecycleSafeLocked enforces the signal lifetime invariant: a hardware Signal may only be
+// recycled or destroyed when its value is 0 (GPU completed), it is not in pending, and no
+// cross-queue BARRIER_AND holds an active wait reference on it.
+func (t *Timeline) checkRecycleSafeLocked(s *Signal) error {
+	if s == nil {
+		return fmt.Errorf("hsa.Timeline: nil signal")
+	}
+	if v := s.LoadAcquire(); v != 0 {
+		return fmt.Errorf("hsa.Timeline: attempted reuse/destroy of incomplete signal (val=%d != 0)", v)
+	}
+	for k, e := range t.pending {
+		if e.sig == s {
+			return fmt.Errorf("hsa.Timeline: attempted reuse/destroy of signal still pending at timeline val=%d", k)
+		}
+	}
+	if refs := t.waitRefs[s]; refs > 0 {
+		return fmt.Errorf("hsa.Timeline: attempted reuse/destroy of signal with %d active cross-queue wait refs", refs)
+	}
+	return nil
+}
+
+// AssertDrained returns an error if any pending timeline signal is still non-zero or referenced.
+func (t *Timeline) AssertDrained() error {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k, e := range t.pending {
+		if v := e.sig.LoadAcquire(); v != 0 {
+			return fmt.Errorf("hsa.Timeline.AssertDrained: timeline val=%d (q=%d) still incomplete (sig=%d)", k, e.qIdx, v)
+		}
+	}
+	for _, refs := range t.waitRefs {
+		if refs > 0 {
+			return fmt.Errorf("hsa.Timeline.AssertDrained: %d active cross-queue wait refs remain", refs)
+		}
+	}
+	return nil
+}
+
+func (t *Timeline) releaseWaitRefLocked(s *Signal) {
+	if t.waitRefs == nil || s == nil {
+		return
+	}
+	if t.waitRefs[s] <= 1 {
+		delete(t.waitRefs, s)
+	} else {
+		t.waitRefs[s]--
+	}
+}
+
+func (t *Timeline) allocSignalLocked() (*Signal, error) {
+	if n := len(t.pool); n > 0 {
+		s := t.pool[n-1]
+		t.pool = t.pool[:n-1]
+		if err := t.checkRecycleSafeLocked(s); err != nil {
+			return nil, err
+		}
+		s.StoreRelease(1)
+		return s, nil
+	}
+	return t.ctx.CreateSignal(1)
+}
+
+func (t *Timeline) Destroy() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, e := range t.pending {
+		e.sig.Destroy()
+	}
+	t.pending = nil
+	t.waitRefs = nil
+	for _, o := range t.orphans {
+		o.compSig.Destroy()
+	}
+	t.orphans = nil
+	for _, r := range t.quarantine {
+		r.sig.Destroy()
+	}
+	t.quarantine = nil
+	for _, s := range t.pool {
+		s.Destroy()
+	}
+	t.pool = nil
+}
+
+// SubmitTimeline submits rec on queue qIdx with optional GPU-side hardware wait on (waitTL, waitVal)
+// and hardware completion signal on (sigTL, sigVal).
+func (c *Context) SubmitTimeline(qIdx uint32, rec *PM4Recorder, waitTL *Timeline, waitVal uint64, sigTL *Timeline, sigVal uint64) error {
+	if err := rec.Upload(); err != nil {
+		return err
+	}
+	q, err := c.Queue(qIdx)
+	if err != nil {
+		return err
+	}
+
+	slot := qIdx % uint32(len(c.queues))
+
+	// Hold the target queue mutex across waitSig lookup, hardware enqueue, and pending publication.
+	// This guarantees a strict DAG: a signal only becomes visible in sigTL.pending AFTER its
+	// packet is already in the hardware AQL ring, preventing cross-queue FIFO inversion deadlocks.
+	c.queueMu[slot].Lock()
+	defer c.queueMu[slot].Unlock()
+
+	var waitSig *Signal
+	var waitPinnedTL *Timeline
+	if waitTL != nil && waitVal > 0 {
+		waitTL.mu.Lock()
+		if ent, ok := waitTL.pending[waitVal]; ok && ent.sig != nil && ent.sig.LoadAcquire() != 0 {
+			if ent.qIdx != slot {
+				// Cross-queue dependency: pin waitSig until THIS submission completes on the GPU
+				// (not just until EnqueueBarrierAND returns), so waitSig can never be recycled
+				// while the hardware BARRIER_AND packet is still in flight.
+				waitSig = ent.sig
+				waitPinnedTL = waitTL
+				waitTL.waitRefs[waitSig]++
+			}
+		}
+		waitTL.mu.Unlock()
+	}
+	unpinWait := func() {
+		if waitPinnedTL != nil && waitSig != nil {
+			waitPinnedTL.mu.Lock()
+			waitPinnedTL.releaseWaitRefLocked(waitSig)
+			waitPinnedTL.mu.Unlock()
+		}
+	}
+
+	var compSig *Signal
+	if sigTL != nil && sigVal > 0 {
+		sigTL.mu.Lock()
+		if existing, dup := sigTL.pending[sigVal]; dup && existing.sig != nil {
+			sigTL.mu.Unlock()
+			unpinWait()
+			return fmt.Errorf("hsa.SubmitTimeline: duplicate pending timeline value %d (existing q=%d, val=%d)",
+				sigVal, existing.qIdx, existing.sig.LoadAcquire())
+		}
+		compSig, err = sigTL.allocSignalLocked()
+		sigTL.mu.Unlock()
+		if err != nil {
+			unpinWait()
+			return err
+		}
+	} else if waitSig != nil {
+		// Fire-and-forget submission with a cross-queue wait: track completion on waitTL so
+		// waitSig stays pinned until the GPU actually retires the BARRIER_AND packet.
+		compSig, err = c.CreateSignal(1)
+		if err != nil {
+			unpinWait()
+			return err
+		}
+	}
+
+	if waitSig != nil {
+		if err := q.EnqueueBarrierAND([]*Signal{waitSig}, nil); err != nil {
+			if compSig != nil {
+				compSig.Destroy()
+			}
+			unpinWait()
+			return err
+		}
+	}
+	if err := q.DispatchPM4IBAsync(rec.ibBuf.Ptr, uint32(len(rec.dw)), true, FenceSystem, FenceSystem, compSig); err != nil {
+		if compSig != nil {
+			compSig.Destroy()
+		}
+		unpinWait()
+		return err
+	}
+
+	if sigTL != nil && sigVal > 0 {
+		sigTL.mu.Lock()
+		sigTL.pending[sigVal] = timelineEntry{
+			sig:     compSig,
+			qIdx:    slot,
+			waitTL:  waitPinnedTL,
+			waitSig: waitSig,
+		}
+		if sigVal > sigTL.maxIssued {
+			sigTL.maxIssued = sigVal
+		}
+		sigTL.mu.Unlock()
+	} else if compSig != nil {
+		// Fire-and-forget cross-queue barrier: track completion separately from caller-managed
+		// pending timeline values so we never collide with caller sigVal or maxIssued.
+		waitPinnedTL.mu.Lock()
+		waitPinnedTL.orphans = append(waitPinnedTL.orphans, orphanBarrier{
+			compSig: compSig,
+			waitSig: waitSig,
+		})
+		waitPinnedTL.mu.Unlock()
+	}
+	return nil
+}
+
+// WaitTimeline blocks the host until the submission for value on Timeline t completes,
+// safely retiring completed signals without skipping uncompleted out-of-order signals on other queues.
+func (c *Context) WaitTimeline(t *Timeline, value uint64, timeoutNS uint64) error {
+	if t == nil || value == 0 {
+		return nil
+	}
+	t.mu.Lock()
+	ent, ok := t.pending[value]
+	t.mu.Unlock()
+
+	if ok && ent.sig != nil {
+		if err := ent.sig.WaitZero(c.TimeoutTicksNS(timeoutNS), true); err != nil {
+			t.mu.Lock()
+			comp := t.completed
+			maxIss := t.maxIssued
+			qLen := len(t.quarantine)
+			pendKeys := make([]uint64, 0, len(t.pending))
+			for k := range t.pending {
+				pendKeys = append(pendKeys, k)
+			}
+			t.mu.Unlock()
+			return fmt.Errorf("hsa.WaitTimeline(val=%d, q=%d, completed=%d, maxIssued=%d, pending=%v, quarantine=%d): %w",
+				value, ent.qIdx, comp, maxIss, pendKeys, qLen, err)
+		}
+	}
+
+	type extRelease struct {
+		tl  *Timeline
+		sig *Signal
+	}
+	var extReleases []extRelease
+
+	t.mu.Lock()
+	for k, e := range t.pending {
+		if e.sig.LoadAcquire() == 0 {
+			delete(t.pending, k)
+			// Release cross-queue wait pin now that the GPU has completed this submission.
+			if e.waitTL != nil && e.waitSig != nil {
+				if e.waitTL == t {
+					t.releaseWaitRefLocked(e.waitSig)
+				} else {
+					extReleases = append(extReleases, extRelease{tl: e.waitTL, sig: e.waitSig})
+				}
+			}
+			// Quarantine until all submissions issued up to now have completed so no in-flight
+			// cross-queue BARRIER_AND packet can ever observe a recycled signal reset to 1.
+			t.quarantine = append(t.quarantine, retiredSignal{sig: e.sig, retireAfter: t.maxIssued})
+		}
+	}
+	// Reclaim any completed fire-and-forget cross-queue barrier pins.
+	if len(t.orphans) > 0 {
+		keepOrph := t.orphans[:0]
+		for _, o := range t.orphans {
+			if o.compSig.LoadAcquire() == 0 {
+				t.releaseWaitRefLocked(o.waitSig)
+				o.compSig.Destroy()
+			} else {
+				keepOrph = append(keepOrph, o)
+			}
+		}
+		t.orphans = keepOrph
+	}
+	// Advance watermark only up to the minimum still-pending signal (or maxIssued if none pending).
+	watermark := t.maxIssued
+	for k := range t.pending {
+		if k-1 < watermark {
+			watermark = k - 1
+		}
+	}
+	if watermark > t.completed {
+		t.completed = watermark
+	}
+	keep := t.quarantine[:0]
+	for _, o := range t.orphans {
+		o.compSig.Destroy()
+	}
+	t.orphans = nil
+	for _, r := range t.quarantine {
+		if t.completed >= r.retireAfter && t.waitRefs[r.sig] == 0 {
+			if err := t.checkRecycleSafeLocked(r.sig); err != nil {
+				t.mu.Unlock()
+				return err
+			}
+			if len(t.pool) < 64 {
+				t.pool = append(t.pool, r.sig)
+			} else {
+				r.sig.Destroy()
+			}
+		} else {
+			keep = append(keep, r)
+		}
+	}
+	t.quarantine = keep
+	t.mu.Unlock()
+
+	for _, er := range extReleases {
+		er.tl.mu.Lock()
+		er.tl.releaseWaitRefLocked(er.sig)
+		er.tl.mu.Unlock()
+	}
+	return nil
+}
+
+// =========================================================================
+// Host-to-GPU Event (Single-CB Megakernel Layer Synchronization)
+// =========================================================================
+
+// Event is a fine-grained host-coherent flag waited on by GPU inside a PM4_IB.
+type Event struct {
+	buf *Buffer
+}
+
+func (c *Context) NewEvent() (*Event, error) {
+	b, err := c.AllocHostFine(64)
+	if err != nil {
+		return nil, err
+	}
+	atomic.StoreUint32((*uint32)(b.Ptr), 0)
+	return &Event{buf: b}, nil
+}
+
+func (e *Event) Reset() {
+	if e != nil && e.buf != nil {
+		atomic.StoreUint32((*uint32)(e.buf.Ptr), 0)
+	}
+}
+
+func (e *Event) Set() {
+	if e != nil && e.buf != nil {
+		atomic.StoreUint32((*uint32)(e.buf.Ptr), 1)
+	}
+}
+
+func (e *Event) Destroy() {
+	if e != nil && e.buf != nil {
+		e.buf.Free()
+		e.buf = nil
+	}
+}
+
+func (c *Context) ensureEventWaitKernel() (*Kernel, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.eventWaitKern != nil {
+		return c.eventWaitKern, nil
+	}
+	// Minimal 1-wave volatile spin kernel:
+	//   kernarg[0..7] = uint64 flagAddr
+	//   loops global_load_b32 (TH_LOAD_NT | SCOPE_SYS) until *flagAddr != 0
+	a := rdna4.NewAsm()
+	a.SLoadB64(2, 0, 0)         // s[2:3] = flagAddr
+	a.SWaitKMCnt(0)             // wait for smem
+	a.VMovB32(0, rdna4.SImm(0)) // v0 = 0 (offset 0)
+	a.Label("spin")
+	a.GlobalLoadB32Ex(1, 0, 2, 0, rdna4.THLoadNT, rdna4.ScopeSYS)
+	a.SWaitLoadCnt(0)
+	a.VCmpEqU32(rdna4.SImm(0), 1) // vcc_lo = (0 == v1)
+	a.SCBranchVccNZ("spin")       // if v1 == 0, keep spinning
+	a.SEndPgm()
+	code, err := a.Finalize()
+	if err != nil {
+		return nil, err
+	}
+	k, err := c.LoadSpec(rdna4.KernelSpec{
+		Name:        "hsa_event_wait_host",
+		VGPRCount:   8,
+		SGPRCount:   16,
+		KernargSize: 16,
+		MaxWGSize:   32,
+		Code:        code,
+	})
+	if err != nil {
+		return nil, err
+	}
+	c.eventWaitKern = k
+	return k, nil
+}
+
+// RecordWaitEventHost stalls the GPU command stream inside rec until ev.Set() is called from the CPU,
+// without flushing GL2 (matching Vulkan CmdWaitEventHostNoFlush semantics).
+func (c *Context) RecordWaitEventHost(rec *PM4Recorder, ev *Event) error {
+	k, err := c.ensureEventWaitKernel()
+	if err != nil {
+		return err
+	}
+	var args struct {
+		FlagAddr uint64
+		Pad      uint64
+	}
+	args.FlagAddr = ev.buf.Addr
+	if err := rec.DispatchDirectArgs(k, 32, 1, 1, 1, 1, 1, unsafe.Pointer(&args), 16); err != nil {
+		return err
+	}
+	rec.CSPartialFlush()
+	return nil
+}
+
+// =========================================================================
+// Hardware 10 ns Timestamp Pool
+// =========================================================================
+
+// TimestampPool holds a host-fine array of 64-bit 100 MHz (10 ns) GPU clock timestamps.
+type TimestampPool struct {
+	Buf   *Buffer
+	Count uint32
+	U64   []uint64
+}
+
+func (c *Context) NewTimestampPool(count uint32) (*TimestampPool, error) {
+	if count == 0 {
+		count = 1024
+	}
+	b, err := c.AllocHostFine(uint64(count) * 8)
+	if err != nil {
+		return nil, err
+	}
+	u := b.U64Slice()
+	clear(u)
+	return &TimestampPool{Buf: b, Count: count, U64: u}, nil
+}
+
+func (p *TimestampPool) Destroy() {
+	if p != nil && p.Buf != nil {
+		p.Buf.Free()
+		p.Buf = nil
+		p.U64 = nil
+	}
+}
+
+func (p *TimestampPool) Read(first, count uint32) []uint64 {
+	if p == nil || first+count > p.Count {
+		return nil
+	}
+	out := make([]uint64, count)
+	copy(out, p.U64[first:first+count])
+	return out
+}
+
+// RecordWriteTimestamp records a 10 ns bottom-of-pipe GPU clock timestamp at pool[queryIdx].
+func (c *Context) RecordWriteTimestamp(rec *PM4Recorder, pool *TimestampPool, queryIdx uint32) {
+	if pool == nil || queryIdx >= pool.Count {
+		return
+	}
+	rec.WriteTimestamp(pool.Buf.Addr + uint64(queryIdx)*8)
+}
+
+// =========================================================================
+// Command Pool (Tracks PM4Recorders for Bulk Cleanup)
+// =========================================================================
+
+// CmdPool tracks allocated PM4Recorders so subsystem teardown frees all recorders cleanly.
+type CmdPool struct {
+	ctx  *Context
+	mu   sync.Mutex
+	recs []*PM4Recorder
+}
+
+func (c *Context) NewCmdPool() *CmdPool {
+	return &CmdPool{ctx: c}
+}
+
+// Alloc allocates a PM4Recorder (64 KiB IB, 32 KiB kernarg arena; both auto-grow on demand)
+// tracked by this pool.
+func (p *CmdPool) Alloc() (*PM4Recorder, error) {
+	r, err := p.ctx.NewPM4Recorder(64*1024, 32*1024)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	p.recs = append(p.recs, r)
+	p.mu.Unlock()
+	return r, nil
+}
+
+func (p *CmdPool) Destroy() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	recs := p.recs
+	p.recs = nil
+	p.mu.Unlock()
+	for _, r := range recs {
+		r.Free()
+	}
+}

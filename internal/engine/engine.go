@@ -24,9 +24,9 @@ import (
 	"github.com/sasasin/sinference/internal/prefill"
 	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/speculative"
-	"github.com/sasasin/sinference/internal/spirv"
+	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/tokenizer"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 const (
@@ -254,18 +254,18 @@ type SessionState struct {
 
 	// PLE 9-row conv history [9][10240] (both host fallback and pure DEVICE_LOCAL GPU buffers!)
 	pleConvHist    [9][]float32
-	pleConvHistBuf *vk.Buffer
-	plePendingBuf  *vk.Buffer
+	pleConvHistBuf *hsa.Buffer
+	plePendingBuf  *hsa.Buffer
 
 	// GDN states in VRAM (36 layers)
-	gdnStateBufs []*vk.Buffer // indexed by layer (nil for QSA)
-	gdnHistBufs  []*vk.Buffer // [3 * 10240] F32 per GDN layer
+	gdnStateBufs []*hsa.Buffer // indexed by layer (nil for QSA)
+	gdnHistBufs  []*hsa.Buffer // [3 * 10240] F32 per GDN layer
 
 	// QSA KV cache in VRAM (12 layers, paged [vPage][kvh][4][...]) + SysRAM full-context backing store + Block Indexer
-	qsaKCache     []*vk.Buffer // [resPages * lay.kBytes]
-	qsaVCache     []*vk.Buffer // [resPages * lay.vBytes]
-	qsaKScale     []*vk.Buffer // [resPages * lay.kScBytes]
-	qsaVScale     []*vk.Buffer // [resPages * lay.vScBytes]
+	qsaKCache     []*hsa.Buffer // [resPages * lay.kBytes]
+	qsaVCache     []*hsa.Buffer // [resPages * lay.vBytes]
+	qsaKScale     []*hsa.Buffer // [resPages * lay.kScBytes]
+	qsaVScale     []*hsa.Buffer // [resPages * lay.vScBytes]
 	kvLayers      []*kvLayerStore
 	sealLayers    []*sealLayerState // non-nil per QSA layer when e.kvQuant.IsSealKV()
 	idxKRaw       []idxRawTail
@@ -276,7 +276,7 @@ type SessionState struct {
 	idxDead       [][]float32
 
 	// GPU-visible packed S8+scale Block Indexer buffers [capB, 36 u32] (144 B/block; ReBAR VRAM or GTT fallback)
-	idxPoolS8Buf    []*vk.Buffer
+	idxPoolS8Buf    []*hsa.Buffer
 	hIdxPoolS8U32   [][]uint32
 	hIdxPoolS8F32   [][]float32
 	idxPoolS8Cap    []int
@@ -359,15 +359,15 @@ type Engine struct {
 	Tokenizer *tokenizer.Tokenizer
 	Metrics   Metrics
 
-	vkCtx            *vk.Context
-	cmdPool          *vk.CommandPool
-	cbA              *vk.CommandBuffer
-	cbB              *vk.CommandBuffer
-	cbCommit         *vk.CommandBuffer
+	hsaCtx            *hsa.Context
+	cmdPool          *hsa.CmdPool
+	cbA              *hsa.PM4Recorder
+	cbB              *hsa.PM4Recorder
+	cbCommit         *hsa.PM4Recorder
 	commitQueue      uint32
 	pendingCommitSig uint64
 	commitCBSig      uint64
-	semGPU           *vk.TimelineSemaphore
+	semGPU           *hsa.Timeline
 	semSeq           uint64
 
 	cpuPool      *cpuexec.Pool
@@ -387,81 +387,81 @@ type Engine struct {
 	pleFile *gguf.File
 
 	// Pipelines (Phase 2 fallback + Phase 4/22 optimized pure-FP32 batched T=1..6 kernels)
-	matVecPipes          map[gguf.TensorType]*vk.ComputePipeline
-	matVecBatchPipes     [6]map[gguf.TensorType]*vk.ComputePipeline
-	matVecBF16SmallPipes [6]*vk.ComputePipeline
-	matVecQ8SmallPipes   [6]*vk.ComputePipeline
-	batchGateUpPipes     map[gguf.TensorType]*vk.ComputePipeline
-	batchDownPipes       map[gguf.TensorType]*vk.ComputePipeline
-	uniqGateUpPipes      map[gguf.TensorType]*vk.ComputePipeline
-	uniqDownPipes        map[gguf.TensorType]*vk.ComputePipeline
-	pipeReduceDown       *vk.ComputePipeline
-	pipePLEApply         *vk.ComputePipeline
-	pipePLECommit        *vk.ComputePipeline
-	pipeMTPRouter        *vk.ComputePipeline
-	pipeArgmaxTop1       *vk.ComputePipeline
-	pipeArgmaxTop1S1     *vk.ComputePipeline
-	pipeArgmaxTop1S2     *vk.ComputePipeline
-	pipeArgmaxTop1S2Gate *vk.ComputePipeline
-	pipeSamplePenalty    *vk.ComputePipeline
-	pipeSampleTopKS1     *vk.ComputePipeline
-	pipeSampleVerifyS2   *vk.ComputePipeline
-	pipeMTPSampleS2Gate  *vk.ComputePipeline
-	pipeQ8Coop           *vk.ComputePipeline
-	pipeQ8CoopV4         *vk.ComputePipeline
-	pipeQ6Coop           *vk.ComputePipeline
-	pipeQ6Coop32         *vk.ComputePipeline
-	pipeHCNorm           *vk.ComputePipeline
-	pipeHCNormBatch      *vk.ComputePipeline
-	pipeSiLUDiv4         *vk.ComputePipeline
-	pipeHCMixUp          *vk.ComputePipeline
-	pipeHCMixUpBatch     *vk.ComputePipeline
-	pipeSwiGLU           *vk.ComputePipeline
-	pipeVecAdd           *vk.ComputePipeline
-	pipeGDNConv          *vk.ComputePipeline
-	pipeGDNConvBatch     *vk.ComputePipeline
-	pipeGDNConvCom       *vk.ComputePipeline
-	pipeGDNL2            *vk.ComputePipeline
-	pipeGDNL2Batch       *vk.ComputePipeline
-	pipeGDNRec           *vk.ComputePipeline
-	pipeGDNRecBatch      *vk.ComputePipeline
-	pipeGDNStateCom      *vk.ComputePipeline
-	pipeQSANorm          *vk.ComputePipeline
-	pipeQSANormBatch     *vk.ComputePipeline
-	pipeQSAAttn          *vk.ComputePipeline
-	pipeQSAAttnBatch     *vk.ComputePipeline
-	pipeQSAAttnSplitS1   *vk.ComputePipeline
-	pipeQSAAttnSplitS2   *vk.ComputePipeline
-	pipeZeroBuf          *vk.ComputePipeline
-	pipeCopyVec4         *vk.ComputePipeline
-	pipeMTPFuseR         *vk.ComputePipeline
-	pipeMTPEmbNorm       *vk.ComputePipeline
-	pipeMatVecQ4SoAT1    *vk.ComputePipeline
+	matVecPipes          map[gguf.TensorType]*hsa.Kernel
+	matVecBatchPipes     [6]map[gguf.TensorType]*hsa.Kernel
+	matVecBF16SmallPipes [6]*hsa.Kernel
+	matVecQ8SmallPipes   [6]*hsa.Kernel
+	batchGateUpPipes     map[gguf.TensorType]*hsa.Kernel
+	batchDownPipes       map[gguf.TensorType]*hsa.Kernel
+	uniqGateUpPipes      map[gguf.TensorType]*hsa.Kernel
+	uniqDownPipes        map[gguf.TensorType]*hsa.Kernel
+	pipeReduceDown       *hsa.Kernel
+	pipePLEApply         *hsa.Kernel
+	pipePLECommit        *hsa.Kernel
+	pipeMTPRouter        *hsa.Kernel
+	pipeArgmaxTop1       *hsa.Kernel
+	pipeArgmaxTop1S1     *hsa.Kernel
+	pipeArgmaxTop1S2     *hsa.Kernel
+	pipeArgmaxTop1S2Gate *hsa.Kernel
+	pipeSamplePenalty    *hsa.Kernel
+	pipeSampleTopKS1     *hsa.Kernel
+	pipeSampleVerifyS2   *hsa.Kernel
+	pipeMTPSampleS2Gate  *hsa.Kernel
+	pipeQ8Coop           *hsa.Kernel
+	pipeQ8CoopV4         *hsa.Kernel
+	pipeQ6Coop           *hsa.Kernel
+	pipeQ6Coop32         *hsa.Kernel
+	pipeHCNorm           *hsa.Kernel
+	pipeHCNormBatch      *hsa.Kernel
+	pipeSiLUDiv4         *hsa.Kernel
+	pipeHCMixUp          *hsa.Kernel
+	pipeHCMixUpBatch     *hsa.Kernel
+	pipeSwiGLU           *hsa.Kernel
+	pipeVecAdd           *hsa.Kernel
+	pipeGDNConv          *hsa.Kernel
+	pipeGDNConvBatch     *hsa.Kernel
+	pipeGDNConvCom       *hsa.Kernel
+	pipeGDNL2            *hsa.Kernel
+	pipeGDNL2Batch       *hsa.Kernel
+	pipeGDNRec           *hsa.Kernel
+	pipeGDNRecBatch      *hsa.Kernel
+	pipeGDNStateCom      *hsa.Kernel
+	pipeQSANorm          *hsa.Kernel
+	pipeQSANormBatch     *hsa.Kernel
+	pipeQSAAttn          *hsa.Kernel
+	pipeQSAAttnBatch     *hsa.Kernel
+	pipeQSAAttnSplitS1   *hsa.Kernel
+	pipeQSAAttnSplitS2   *hsa.Kernel
+	pipeZeroBuf          *hsa.Kernel
+	pipeCopyVec4         *hsa.Kernel
+	pipeMTPFuseR         *hsa.Kernel
+	pipeMTPEmbNorm       *hsa.Kernel
+	pipeMatVecQ4SoAT1    *hsa.Kernel
 
 	// Phase 14: SysRAM KV Streaming + Queue 2 Async Prefetch + 1M YaRN + Hadamard Quant KV (INT8/K8V4/Q4_0)
-	pipeKVScatter        *vk.ComputePipeline
-	pipeKVGather         *vk.ComputePipeline
-	pipeKVCompactEvicted *vk.ComputePipeline
-	pipeQSANormQuant     *vk.ComputePipeline
-	pipeQSAAttnQuant     *vk.ComputePipeline
+	pipeKVScatter        *hsa.Kernel
+	pipeKVGather         *hsa.Kernel
+	pipeKVCompactEvicted *hsa.Kernel
+	pipeQSANormQuant     *hsa.Kernel
+	pipeQSAAttnQuant     *hsa.Kernel
 	// SealKV (L=10 CPTC + INT4 BMS + RHT256) pipelines & shared scratch
-	pipeSealPrep       *vk.ComputePipeline
-	pipeSealMean       *vk.ComputePipeline
-	pipeSealEnc4       *vk.ComputePipeline
-	pipeSealEnc2       *vk.ComputePipeline
-	pipeSealAttn       *vk.ComputePipeline
-	pipeSealAttnV5     *vk.ComputePipeline
-	pipeSealAttnF16Rot *vk.ComputePipeline
-	pipeSealAttnV5Rot  *vk.ComputePipeline
-	pipeSealStageFP16  *vk.ComputePipeline
-	pipeSealStageI8Rot *vk.ComputePipeline
-	pipeSealDecSplitS1 *vk.ComputePipeline
-	pipeSealDecSplitS2 *vk.ComputePipeline
-	sealCodebookBuf    *vk.Buffer
-	sealStageKV        *vk.Buffer
-	sealResNorm        *vk.Buffer
-	sealResScale       *vk.Buffer
-	scLiveSealEnd      *vk.Buffer // 64 B ReBAR [12] u32 live per-QSA-layer sealedEnd for 1-CB Megakernel
+	pipeSealPrep       *hsa.Kernel
+	pipeSealMean       *hsa.Kernel
+	pipeSealEnc4       *hsa.Kernel
+	pipeSealEnc2       *hsa.Kernel
+	pipeSealAttn       *hsa.Kernel
+	pipeSealAttnV5     *hsa.Kernel
+	pipeSealAttnF16Rot *hsa.Kernel
+	pipeSealAttnV5Rot  *hsa.Kernel
+	pipeSealStageFP16  *hsa.Kernel
+	pipeSealStageI8Rot *hsa.Kernel
+	pipeSealDecSplitS1 *hsa.Kernel
+	pipeSealDecSplitS2 *hsa.Kernel
+	sealCodebookBuf    *hsa.Buffer
+	sealStageKV        *hsa.Buffer
+	sealResNorm        *hsa.Buffer
+	sealResScale       *hsa.Buffer
+	scLiveSealEnd      *hsa.Buffer // 64 B ReBAR [12] u32 live per-QSA-layer sealedEnd for 1-CB Megakernel
 	hLiveSealEnd       []uint32
 	sealStageCapToks   int
 	sealBatchCapToks   int
@@ -473,47 +473,47 @@ type Engine struct {
 	kvPfStage2KScBDA   uint64
 	kvPfStage2VScBDA   uint64
 	kvPfStage2CapP     int
-	kvSelUsedBits        *vk.Buffer // [ceil(maxPages/32)] u32 DEVICE_LOCAL bitmask for selective KV staging (Pass 1)
-	kvSelLogPages        *vk.Buffer // [maxPages] u32 DEVICE_LOCAL compacted evicted logical pages (Pass 1)
-	kvSelIndirect        *vk.Buffer // 64 B DEVICE_LOCAL VkDispatchIndirectCommand {gridX, 1, 1, U} (Pass 1)
-	kvSelUsedBits2       *vk.Buffer // [ceil(maxPages/32)] u32 DEVICE_LOCAL bitmask for Pass 2 disjoint tail staging
-	kvSelLogPages2       *vk.Buffer // [maxPages] u32 DEVICE_LOCAL compacted evicted logical pages (Pass 2)
-	kvSelIndirect2       *vk.Buffer // 64 B DEVICE_LOCAL VkDispatchIndirectCommand {gridX, 1, 1, U} (Pass 2)
-	kvSelPageToStage     *vk.Buffer // [maxPages] u32 DEVICE_LOCAL logicalPage -> compact kvPfStage slot (0xFFFFFFFF=SysRAM fallback)
-	kvPfStageDesc        *vk.Buffer // 64 B ReBAR [6]u64 descriptor {stageK, stageV, stageKSc, stageVSc, pageToStage, sysDir}
+	kvSelUsedBits        *hsa.Buffer // [ceil(maxPages/32)] u32 DEVICE_LOCAL bitmask for selective KV staging (Pass 1)
+	kvSelLogPages        *hsa.Buffer // [maxPages] u32 DEVICE_LOCAL compacted evicted logical pages (Pass 1)
+	kvSelIndirect        *hsa.Buffer // 64 B DEVICE_LOCAL VkDispatchIndirectCommand {gridX, 1, 1, U} (Pass 1)
+	kvSelUsedBits2       *hsa.Buffer // [ceil(maxPages/32)] u32 DEVICE_LOCAL bitmask for Pass 2 disjoint tail staging
+	kvSelLogPages2       *hsa.Buffer // [maxPages] u32 DEVICE_LOCAL compacted evicted logical pages (Pass 2)
+	kvSelIndirect2       *hsa.Buffer // 64 B DEVICE_LOCAL VkDispatchIndirectCommand {gridX, 1, 1, U} (Pass 2)
+	kvSelPageToStage     *hsa.Buffer // [maxPages] u32 DEVICE_LOCAL logicalPage -> compact kvPfStage slot (0xFFFFFFFF=SysRAM fallback)
+	kvPfStageDesc        *hsa.Buffer // 64 B ReBAR [6]u64 descriptor {stageK, stageV, stageKSc, stageVSc, pageToStage, sysDir}
 	hKVPfStageDesc       []uint64   // mapped view of kvPfStageDesc
 	kvQuant              KVQuantMode
 	kvFlags              uint32
 	maxCtx               int
 	ropeInvFreq          [32]float32
 	ropeMScale           float32
-	ropeInvFreqBuf       *vk.Buffer
+	ropeInvFreqBuf       *hsa.Buffer
 	kvQueue              uint32
-	kvPool               *vk.CommandPool
-	kvCB                 *vk.CommandBuffer
-	kvSem                *vk.TimelineSemaphore
+	kvPool               *hsa.CmdPool
+	kvCB                 *hsa.PM4Recorder
+	kvSem                *hsa.Timeline
 	kvSemSeq             uint64
 	kvPrefetchSig        uint64
 	kvPrefetchLayer      int
-	kvSlotMapBuf         *vk.Buffer
+	kvSlotMapBuf         *hsa.Buffer
 	hKVSlotMap           []uint32
-	kvLogMapBuf          *vk.Buffer
+	kvLogMapBuf          *hsa.Buffer
 	hKVLogMap            []uint32
-	kvDecSlotBuf         [12]*vk.Buffer
+	kvDecSlotBuf         [12]*hsa.Buffer
 	hKVDecSlot           [12][]uint32
 	kvPfStageCapP        int // shared single-layer DEVICE_LOCAL GDDR6 prefix stage (fallback when ws.Buf10K tail < pStart)
 	kvPfStageActiveCapP  int // active compact stage slot capacity (ws.Buf10K tail alias or kvPfStageCapP)
 	kvPfStageReadyP      int // number of prefix pages staged for kvPfStageLayer
 	kvPfStageLayer       int
-	kvPfStageK           *vk.Buffer
-	kvPfStageV           *vk.Buffer
-	kvPfStageKSc         *vk.Buffer
-	kvPfStageVSc         *vk.Buffer
+	kvPfStageK           *hsa.Buffer
+	kvPfStageV           *hsa.Buffer
+	kvPfStageKSc         *hsa.Buffer
+	kvPfStageVSc         *hsa.Buffer
 	kvPfStageKBDA        uint64 // active stage BDAs (zero-VRAM aliased inside ws.Buf10K tail for INT8, or kvPfStage* buffers)
 	kvPfStageVBDA        uint64
 	kvPfStageKScBDA      uint64
 	kvPfStageVScBDA      uint64
-	cpStageBuf           *vk.Buffer // reusable HOST_CACHED staging buffer for off-heap 16K prefix checkpoints (~112 MiB, lazy)
+	cpStageBuf           *hsa.Buffer // reusable HOST_CACHED staging buffer for off-heap 16K prefix checkpoints (~112 MiB, lazy)
 	hCPStage             []byte
 	checkpointIntv       int
 	optInFast            bool  // true = OPTIN=1 (fast INT8/Q16 Prefill); false = OPTIN=0 (deterministic FP32/FP16 Prefill)
@@ -533,7 +533,7 @@ type Engine struct {
 	ProfileDecode      *DecodeProfile
 	ProfilePrefill     *PrefillProfile
 	GPUProf            *GPUProfiler
-	namedPipes         []*vk.ComputePipeline
+	namedPipes         []*hsa.Kernel
 	shard2ExpRaw       []struct {
 		gRaw, uRaw, dRaw []byte
 		gSz, uSz, dSz    uint64
@@ -541,10 +541,10 @@ type Engine struct {
 	gdnLayerIdx []int // layer -> 0..35 index for GDN layers (-1 for QSA)
 
 	// Pre-recorded GDN Layer cbA command buffers (keyed by [batchT-1][withMiss 0..1][gdnIdx])
-	preRecGDN [5][2][36]*vk.CommandBuffer
+	preRecGDN [5][2][36]*hsa.PM4Recorder
 
 	// VRAM buffers owned by Engine
-	denseBufs  []*vk.Buffer
+	denseBufs  []*hsa.Buffer
 	vramSegs   []*VRAMSegment
 	ramSegs    []*RAMSegment
 	expertLocs []ExpertLoc // [48 * 512]
@@ -560,11 +560,11 @@ type Engine struct {
 	pfAutoSpilledSegs    int              // VRAM expert segments temporarily borrowed by large Prefill (restored on Decode entry)
 	spillSegs            map[int]*SpillSegment
 	nextSpillID          int
-	elasticBounceBuf     [2]*vk.Buffer
+	elasticBounceBuf     [2]*hsa.Buffer
 	elasticBounceMem     [2][]byte
-	elasticPool          *vk.CommandPool
-	elasticCB            [2]*vk.CommandBuffer
-	elasticSem           *vk.TimelineSemaphore
+	elasticPool          *hsa.CmdPool
+	elasticCB            [2]*hsa.PM4Recorder
+	elasticSem           *hsa.Timeline
 	elasticSemSeq        uint64
 	spillCompactions     int64
 	spillReclaimedBytes  int64
@@ -602,86 +602,86 @@ type Engine struct {
 	espScales  []float32 // [48]
 
 	// Reusable ReBAR scratch buffers (HOST_VISIBLE | DEVICE_LOCAL | HOST_COHERENT)
-	scR           *vk.Buffer
-	scRHost       *vk.Buffer
-	scXN          *vk.Buffer
-	scLo          *vk.Buffer
-	scUp          *vk.Buffer
-	scX           *vk.Buffer
-	scXHost       *vk.Buffer
-	scPrevOut     *vk.Buffer
-	scPrevInj     *vk.Buffer
-	scCPUMiss     *vk.Buffer
-	scQKVIn       *vk.Buffer
-	scQKVOut      *vk.Buffer
-	scZ           *vk.Buffer
-	scAlpha       *vk.Buffer
-	scBeta        *vk.Buffer
-	scGDNOut      *vk.Buffer
-	scQFull       *vk.Buffer
-	scKCur        *vk.Buffer
-	scVCur        *vk.Buffer
-	scQSAOut       *vk.Buffer
-	scQSASplitPart *vk.Buffer // Pure DEVICE_LOCAL [max(2*32, MaxBatchT*16), NHead, 260] F32 for GQA Split-KV attention
-	scIdxQ        *vk.Buffer
-	scIdxKRaw     *vk.Buffer
-	scSel         *vk.Buffer
-	scSelIdent    *vk.Buffer // Read-only [MaxBatchT * QSASelStride] identity 0..QSASelStride-1 for zero-rewrite shortCtx QSA!
-	scLiveBasePos *vk.Buffer // 64 B ReBAR live BasePos for pre-recorded Super47 QSA CBs!
-	scRouter      *vk.Buffer
-	scExpGate     *vk.Buffer
-	scExpUp       *vk.Buffer
-	scExpHid      *vk.Buffer
-	scShGate      *vk.Buffer
-	scShUp        *vk.Buffer
-	scShHid       *vk.Buffer
-	scPLEEmb      *vk.Buffer
-	scPLEKey      *vk.Buffer
-	scPLEVal      *vk.Buffer
-	scLogits      *vk.Buffer
-	scLogitsDev   *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT, VocabSize] F32 for zero-PCIe greedy GPU argmax!
-	scArgmaxPart  *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
-	scTop1Out     *vk.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
-	scTopKPart    *vk.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 4096 * 8] B Stage-1 Top-K partials
+	scR           *hsa.Buffer
+	scRHost       *hsa.Buffer
+	scXN          *hsa.Buffer
+	scLo          *hsa.Buffer
+	scUp          *hsa.Buffer
+	scX           *hsa.Buffer
+	scXHost       *hsa.Buffer
+	scPrevOut     *hsa.Buffer
+	scPrevInj     *hsa.Buffer
+	scCPUMiss     *hsa.Buffer
+	scQKVIn       *hsa.Buffer
+	scQKVOut      *hsa.Buffer
+	scZ           *hsa.Buffer
+	scAlpha       *hsa.Buffer
+	scBeta        *hsa.Buffer
+	scGDNOut      *hsa.Buffer
+	scQFull       *hsa.Buffer
+	scKCur        *hsa.Buffer
+	scVCur        *hsa.Buffer
+	scQSAOut       *hsa.Buffer
+	scQSASplitPart *hsa.Buffer // Pure DEVICE_LOCAL [max(2*32, MaxBatchT*16), NHead, 260] F32 for GQA Split-KV attention
+	scIdxQ        *hsa.Buffer
+	scIdxKRaw     *hsa.Buffer
+	scSel         *hsa.Buffer
+	scSelIdent    *hsa.Buffer // Read-only [MaxBatchT * QSASelStride] identity 0..QSASelStride-1 for zero-rewrite shortCtx QSA!
+	scLiveBasePos *hsa.Buffer // 64 B ReBAR live BasePos for pre-recorded Super47 QSA CBs!
+	scRouter      *hsa.Buffer
+	scExpGate     *hsa.Buffer
+	scExpUp       *hsa.Buffer
+	scExpHid      *hsa.Buffer
+	scShGate      *hsa.Buffer
+	scShUp        *hsa.Buffer
+	scShHid       *hsa.Buffer
+	scPLEEmb      *hsa.Buffer
+	scPLEKey      *hsa.Buffer
+	scPLEVal      *hsa.Buffer
+	scLogits      *hsa.Buffer
+	scLogitsDev   *hsa.Buffer // Pure DEVICE_LOCAL [MaxBatchT, VocabSize] F32 for zero-PCIe greedy GPU argmax!
+	scArgmaxPart  *hsa.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
+	scTop1Out     *hsa.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
+	scTopKPart    *hsa.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 4096 * 8] B Stage-1 Top-K partials
 
 	// GPU Decode QSA Block Indexer (Issue #18 & #35: zero-sync 2K..1M OpSDot Scorer + Multi-WG 0-ULP Top-K)
 	disableGPUDecodeIdx  bool
-	pipeDecIdxNormQ      *vk.ComputePipeline
-	pipeDecIdxPoolTail   *vk.ComputePipeline
-	pipeDecIdxScorer     *vk.ComputePipeline
-	pipeDecIdxTopK       *vk.ComputePipeline
-	pipeDecIdxTopKHist   *vk.ComputePipeline
-	pipeDecIdxTopKFilter *vk.ComputePipeline
-	pipeDecIdxTopKFinish *vk.ComputePipeline
+	pipeDecIdxNormQ      *hsa.Kernel
+	pipeDecIdxPoolTail   *hsa.Kernel
+	pipeDecIdxScorer     *hsa.Kernel
+	pipeDecIdxTopK       *hsa.Kernel
+	pipeDecIdxTopKHist   *hsa.Kernel
+	pipeDecIdxTopKFilter *hsa.Kernel
+	pipeDecIdxTopKFinish *hsa.Kernel
 	useSDotDecodeIdx     bool
-	scDecIdxQDev         *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 128] f32 (32 KiB)
-	scDecIdxQS8          *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 36] u32 packed S8 Q + scale (9 KiB)
-	scDecIdxHist         *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 2052] u32 Multi-WG Top-K histogram & counters (128 KiB)
-	scDecIdxCand         *vk.Buffer // DEVICE_LOCAL [MaxBatchT, 16384*2] u32 compacted Top-K candidates (2 MiB)
-	scDecIdxTailK        *vk.Buffer // ReBAR/HOST_CACHED [12, 3, 128] f32 (18 KiB)
+	scDecIdxQDev         *hsa.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 128] f32 (32 KiB)
+	scDecIdxQS8          *hsa.Buffer // DEVICE_LOCAL [MaxBatchT, 4, 36] u32 packed S8 Q + scale (9 KiB)
+	scDecIdxHist         *hsa.Buffer // DEVICE_LOCAL [MaxBatchT, 2052] u32 Multi-WG Top-K histogram & counters (128 KiB)
+	scDecIdxCand         *hsa.Buffer // DEVICE_LOCAL [MaxBatchT, 16384*2] u32 compacted Top-K candidates (2 MiB)
+	scDecIdxTailK        *hsa.Buffer // ReBAR/HOST_CACHED [12, 3, 128] f32 (18 KiB)
 	hDecIdxTailK         []float32
-	scDecIdxChosen       *vk.Buffer // HOST_CACHED [12, MaxBatchT, 512] u32 (384 KiB)
+	scDecIdxChosen       *hsa.Buffer // HOST_CACHED [12, MaxBatchT, 512] u32 (384 KiB)
 	hDecIdxChosen        []uint32
-	scDecIdxScores       *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] Vec4U32 (lazily grown, max 8 MiB at 1M)
-	scDecIdxGroupMax     *vk.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] f32 (lazily grown, max 2 MiB at 1M)
+	scDecIdxScores       *hsa.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] Vec4U32 (lazily grown, max 8 MiB at 1M)
+	scDecIdxGroupMax     *hsa.Buffer // DEVICE_LOCAL [MaxBatchT, capGroups] f32 (lazily grown, max 2 MiB at 1M)
 	decIdxCapBlocks      int
 	decIdxBufGen         uint64
-	scSampleParam        *vk.Buffer // HOST_COHERENT 256 B GPUSampleParam for zero-rerecord CBs
-	scPenaltyEntries     *vk.Buffer // HOST_COHERENT [GPUSampleMaxPenalties * 8] B (tokID, baseCnt) pairs
-	scSampleOut          *vk.Buffer // HOST_CACHED 128 B GPUSampleOut
-	scESPFlag            *vk.Buffer
-	scWidths             *vk.Buffer
-	scPos3D              *vk.Buffer
-	scHitPlan            *vk.Buffer
-	scHitRange           *vk.Buffer
-	scUniqPlan           *vk.Buffer
-	scHitReduce          *vk.Buffer
-	scExpDownTmp         *vk.Buffer
-	scShGateDot          *vk.Buffer
-	scGDNWork            *vk.Buffer
-	scGDNLog             [36]*vk.Buffer
-	scGDNQKV             [36]*vk.Buffer
-	scratchAll           []*vk.Buffer
+	scSampleParam        *hsa.Buffer // HOST_COHERENT 256 B GPUSampleParam for zero-rerecord CBs
+	scPenaltyEntries     *hsa.Buffer // HOST_COHERENT [GPUSampleMaxPenalties * 8] B (tokID, baseCnt) pairs
+	scSampleOut          *hsa.Buffer // HOST_CACHED 128 B GPUSampleOut
+	scESPFlag            *hsa.Buffer
+	scWidths             *hsa.Buffer
+	scPos3D              *hsa.Buffer
+	scHitPlan            *hsa.Buffer
+	scHitRange           *hsa.Buffer
+	scUniqPlan           *hsa.Buffer
+	scHitReduce          *hsa.Buffer
+	scExpDownTmp         *hsa.Buffer
+	scShGateDot          *hsa.Buffer
+	scGDNWork            *hsa.Buffer
+	scGDNLog             [36]*hsa.Buffer
+	scGDNQKV             [36]*hsa.Buffer
+	scratchAll           []*hsa.Buffer
 
 	// Host mapped views of ReBAR scratch
 	hR              []float32
@@ -694,10 +694,10 @@ type Engine struct {
 	hWidths         []uint32
 	hPos3D          []uint32
 	hRouter         []float32
-	hHitPlan        []spirv.BatchHitPlanEntry
-	hHitRange       []spirv.BatchTokenRange
-	hUniqPlan       []spirv.UniqueExpertPlanEntry
-	hHitReduce      []spirv.HitReduceEntry
+	hHitPlan        []isa.BatchHitPlanEntry
+	hHitRange       []isa.BatchTokenRange
+	hUniqPlan       []isa.UniqueExpertPlanEntry
+	hHitReduce      []isa.HitReduceEntry
 	hShGateDot      []float32
 	hESPFlag        []uint32
 	hPLEEmb         []float32
@@ -705,9 +705,9 @@ type Engine struct {
 	hPLEVal         []float32
 	hLogits         []float32
 	hTop1Out        []uint32
-	hSampleParam    *spirv.GPUSampleParam
+	hSampleParam    *isa.GPUSampleParam
 	hPenaltyEntries []uint32
-	hSampleOut      *spirv.GPUSampleOut
+	hSampleOut      *isa.GPUSampleOut
 
 	// Active single session (with prefix cache support)
 	activeSession     *SessionState
@@ -761,7 +761,7 @@ func Load(opts Options) (*Engine, error) {
 		return nil, err
 	}
 
-	// Spec §4.2 #4: Parallel Dense + MTP startup prefetch overlapped with vk.NewContext() & pipeline compilation!
+	// Spec §4.2 #4: Parallel Dense + MTP startup prefetch overlapped with hsa.NewContext() & pipeline compilation!
 	// Only active when MemAvailable >= 12 GiB so it never triggers THP compact_stall under memory pressure.
 	var pfStop atomic.Bool
 	var pfWG sync.WaitGroup
@@ -806,20 +806,17 @@ func Load(opts Options) (*Engine, error) {
 	}
 	defer stopPrefetch()
 
-	vkCtx, err := vk.NewContext()
+	hsaCtx, err := hsa.NewContext()
 	if err != nil {
 		s1.Close()
 		s2.Close()
 		pleFile.Close()
-		return nil, fmt.Errorf("vk init: %w", err)
-	}
-	if opts.CapturePipelineStats || os.Getenv("SINFERENCE_PIPE_STATS") == "1" {
-		vkCtx.SetCapturePipelineStats(true)
+		return nil, fmt.Errorf("hsa init: %w", err)
 	}
 
 	pleReader, err := iouring.NewPLEReader(opts.PLEPath, pleInfo.FileOffset, pleRowBytes, 64)
 	if err != nil {
-		vkCtx.Close()
+		hsaCtx.Close()
 		s1.Close()
 		s2.Close()
 		pleFile.Close()
@@ -836,7 +833,7 @@ func Load(opts Options) (*Engine, error) {
 		})
 		if errSC != nil {
 			pleReader.Close()
-			vkCtx.Close()
+			hsaCtx.Close()
 			s1.Close()
 			s2.Close()
 			pleFile.Close()
@@ -940,7 +937,7 @@ func Load(opts Options) (*Engine, error) {
 	e := &Engine{
 		Cfg:                cfg,
 		Tokenizer:          tok,
-		vkCtx:              vkCtx,
+		hsaCtx:              hsaCtx,
 		cpuPool:            pool,
 		auxCPUs:            auxCPUs,
 		pinHostCore0:       len(auxCPUs) > 0,
@@ -988,29 +985,23 @@ func Load(opts Options) (*Engine, error) {
 	e.initShard2ExpertRaw()
 
 	var errInit error
-	if e.cmdPool, errInit = vkCtx.CreateCommandPool(); errInit != nil {
+	e.cmdPool = hsaCtx.NewCmdPool()
+	if e.cbA, errInit = e.cmdPool.Alloc(); errInit != nil {
 		e.Close()
 		return nil, errInit
 	}
-	if e.cbA, errInit = vkCtx.AllocCommandBuffer(e.cmdPool); errInit != nil {
+	if e.cbB, errInit = e.cmdPool.Alloc(); errInit != nil {
 		e.Close()
 		return nil, errInit
 	}
-	if e.cbB, errInit = vkCtx.AllocCommandBuffer(e.cmdPool); errInit != nil {
+	if e.cbCommit, errInit = e.cmdPool.Alloc(); errInit != nil {
 		e.Close()
 		return nil, errInit
 	}
-	if e.cbCommit, errInit = vkCtx.AllocCommandBuffer(e.cmdPool); errInit != nil {
-		e.Close()
-		return nil, errInit
-	}
-	if vkCtx.Info.QueueCount > 1 {
+	if hsaCtx.Info.MaxQueues > 1 {
 		e.commitQueue = 1
 	}
-	if e.semGPU, errInit = vkCtx.CreateTimelineSemaphore(0); errInit != nil {
-		e.Close()
-		return nil, errInit
-	}
+	e.semGPU = hsaCtx.NewTimeline()
 
 	if err := e.compilePipelines(); err != nil {
 		e.Close()
@@ -1025,7 +1016,7 @@ func Load(opts Options) (*Engine, error) {
 		return nil, fmt.Errorf("alloc scratch: %w", err)
 	}
 
-	uploader, err := NewStagingUploader(vkCtx)
+	uploader, err := NewStagingUploader(hsaCtx)
 	if err != nil {
 		e.Close()
 		return nil, fmt.Errorf("staging uploader: %w", err)
@@ -1082,7 +1073,7 @@ func Load(opts Options) (*Engine, error) {
 		}
 	}
 
-	if e.adapt, err = NewAdaptiveCache(vkCtx, cfg.BlockCount*cfg.ExpertCount, opts.Adapt); err != nil {
+	if e.adapt, err = NewAdaptiveCache(hsaCtx, cfg.BlockCount*cfg.ExpertCount, opts.Adapt); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("adaptive cache: %w", err)
 	}
@@ -1106,8 +1097,8 @@ func (e *Engine) Close() {
 		e.mtp.Close()
 		e.mtp = nil
 	}
-	if e.vkCtx != nil {
-		_ = e.vkCtx.DeviceWaitIdle()
+	if e.hsaCtx != nil {
+		_ = e.hsaCtx.WaitIdle()
 	}
 	if e.activeSession != nil {
 		e.DestroySession(e.activeSession)
@@ -1122,7 +1113,7 @@ func (e *Engine) Close() {
 		sp.Free()
 	}
 	e.spillSegs = nil
-	if e.vkCtx != nil {
+	if e.hsaCtx != nil {
 		e.closeCheckpointResources()
 		e.closeKVStreamingResources()
 		e.closeGPUDecodeIdx()
@@ -1131,89 +1122,89 @@ func (e *Engine) Close() {
 		e.closeElasticBounce()
 		e.closePrefill()
 		for _, s := range e.vramSegs {
-			e.vkCtx.DestroyBuffer(s.Buf)
+			s.Buf.Free()
 		}
 		e.vramSegs = nil
 		for _, b := range e.denseBufs {
-			e.vkCtx.DestroyBuffer(b)
+			b.Free()
 		}
 		e.denseBufs = nil
 		for _, b := range e.scratchAll {
-			e.vkCtx.DestroyBuffer(b)
+			b.Free()
 		}
 		e.scratchAll = nil
 		for _, p := range e.matVecPipes {
-			e.vkCtx.DestroyComputePipeline(p)
+			p.Destroy()
 		}
 		for bt := 0; bt < 5; bt++ {
 			for _, p := range e.matVecBatchPipes[bt] {
-				e.vkCtx.DestroyComputePipeline(p)
+				p.Destroy()
 			}
-			e.vkCtx.DestroyComputePipeline(e.matVecBF16SmallPipes[bt])
-			e.vkCtx.DestroyComputePipeline(e.matVecQ8SmallPipes[bt])
+			e.matVecBF16SmallPipes[bt].Destroy()
+			e.matVecQ8SmallPipes[bt].Destroy()
 		}
 		for _, p := range e.batchGateUpPipes {
-			e.vkCtx.DestroyComputePipeline(p)
+			p.Destroy()
 		}
 		for _, p := range e.batchDownPipes {
-			e.vkCtx.DestroyComputePipeline(p)
+			p.Destroy()
 		}
 		for _, p := range e.uniqGateUpPipes {
-			e.vkCtx.DestroyComputePipeline(p)
+			p.Destroy()
 		}
 		for _, p := range e.uniqDownPipes {
-			e.vkCtx.DestroyComputePipeline(p)
+			p.Destroy()
 		}
-		e.vkCtx.DestroyComputePipeline(e.pipeReduceDown)
-		e.vkCtx.DestroyComputePipeline(e.pipePLEApply)
-		e.vkCtx.DestroyComputePipeline(e.pipePLECommit)
-		e.vkCtx.DestroyComputePipeline(e.pipeMTPRouter)
-		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1)
-		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1S1)
-		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1S2)
-		e.vkCtx.DestroyComputePipeline(e.pipeArgmaxTop1S2Gate)
-		e.vkCtx.DestroyComputePipeline(e.pipeSamplePenalty)
-		e.vkCtx.DestroyComputePipeline(e.pipeSampleTopKS1)
-		e.vkCtx.DestroyComputePipeline(e.pipeSampleVerifyS2)
-		e.vkCtx.DestroyComputePipeline(e.pipeMTPSampleS2Gate)
-		e.vkCtx.DestroyComputePipeline(e.pipeQ8Coop)
-		e.vkCtx.DestroyComputePipeline(e.pipeQ8CoopV4)
-		e.vkCtx.DestroyComputePipeline(e.pipeQ6Coop)
-		e.vkCtx.DestroyComputePipeline(e.pipeQ6Coop32)
-		e.vkCtx.DestroyComputePipeline(e.pipeHCNorm)
-		e.vkCtx.DestroyComputePipeline(e.pipeHCNormBatch)
-		e.vkCtx.DestroyComputePipeline(e.pipeSiLUDiv4)
-		e.vkCtx.DestroyComputePipeline(e.pipeHCMixUp)
-		e.vkCtx.DestroyComputePipeline(e.pipeHCMixUpBatch)
-		e.vkCtx.DestroyComputePipeline(e.pipeSwiGLU)
-		e.vkCtx.DestroyComputePipeline(e.pipeVecAdd)
-		e.vkCtx.DestroyComputePipeline(e.pipeGDNConv)
-		e.vkCtx.DestroyComputePipeline(e.pipeGDNConvBatch)
-		e.vkCtx.DestroyComputePipeline(e.pipeGDNConvCom)
-		e.vkCtx.DestroyComputePipeline(e.pipeGDNL2)
-		e.vkCtx.DestroyComputePipeline(e.pipeGDNL2Batch)
-		e.vkCtx.DestroyComputePipeline(e.pipeGDNRec)
-		e.vkCtx.DestroyComputePipeline(e.pipeGDNRecBatch)
-		e.vkCtx.DestroyComputePipeline(e.pipeGDNStateCom)
-		e.vkCtx.DestroyComputePipeline(e.pipeQSANorm)
-		e.vkCtx.DestroyComputePipeline(e.pipeQSANormBatch)
-		e.vkCtx.DestroyComputePipeline(e.pipeQSAAttn)
-		e.vkCtx.DestroyComputePipeline(e.pipeQSAAttnBatch)
+		e.pipeReduceDown.Destroy()
+		e.pipePLEApply.Destroy()
+		e.pipePLECommit.Destroy()
+		e.pipeMTPRouter.Destroy()
+		e.pipeArgmaxTop1.Destroy()
+		e.pipeArgmaxTop1S1.Destroy()
+		e.pipeArgmaxTop1S2.Destroy()
+		e.pipeArgmaxTop1S2Gate.Destroy()
+		e.pipeSamplePenalty.Destroy()
+		e.pipeSampleTopKS1.Destroy()
+		e.pipeSampleVerifyS2.Destroy()
+		e.pipeMTPSampleS2Gate.Destroy()
+		e.pipeQ8Coop.Destroy()
+		e.pipeQ8CoopV4.Destroy()
+		e.pipeQ6Coop.Destroy()
+		e.pipeQ6Coop32.Destroy()
+		e.pipeHCNorm.Destroy()
+		e.pipeHCNormBatch.Destroy()
+		e.pipeSiLUDiv4.Destroy()
+		e.pipeHCMixUp.Destroy()
+		e.pipeHCMixUpBatch.Destroy()
+		e.pipeSwiGLU.Destroy()
+		e.pipeVecAdd.Destroy()
+		e.pipeGDNConv.Destroy()
+		e.pipeGDNConvBatch.Destroy()
+		e.pipeGDNConvCom.Destroy()
+		e.pipeGDNL2.Destroy()
+		e.pipeGDNL2Batch.Destroy()
+		e.pipeGDNRec.Destroy()
+		e.pipeGDNRecBatch.Destroy()
+		e.pipeGDNStateCom.Destroy()
+		e.pipeQSANorm.Destroy()
+		e.pipeQSANormBatch.Destroy()
+		e.pipeQSAAttn.Destroy()
+		e.pipeQSAAttnBatch.Destroy()
 		if e.pipeQSAAttnSplitS1 != nil {
-			e.vkCtx.DestroyComputePipeline(e.pipeQSAAttnSplitS1)
+			e.pipeQSAAttnSplitS1.Destroy()
 		}
 		if e.pipeQSAAttnSplitS2 != nil {
-			e.vkCtx.DestroyComputePipeline(e.pipeQSAAttnSplitS2)
+			e.pipeQSAAttnSplitS2.Destroy()
 		}
-		e.vkCtx.DestroyComputePipeline(e.pipeZeroBuf)
-		e.vkCtx.DestroyComputePipeline(e.pipeCopyVec4)
-		e.vkCtx.DestroyComputePipeline(e.pipeMTPFuseR)
-		e.vkCtx.DestroyComputePipeline(e.pipeMTPEmbNorm)
-		e.vkCtx.DestroyComputePipeline(e.pipeMatVecQ4SoAT1)
-		e.vkCtx.DestroySemaphore(e.semGPU)
-		e.vkCtx.DestroyCommandPool(e.cmdPool)
-		e.vkCtx.Close()
-		e.vkCtx = nil
+		e.pipeZeroBuf.Destroy()
+		e.pipeCopyVec4.Destroy()
+		e.pipeMTPFuseR.Destroy()
+		e.pipeMTPEmbNorm.Destroy()
+		e.pipeMatVecQ4SoAT1.Destroy()
+		e.semGPU.Destroy()
+		e.cmdPool.Destroy()
+		e.hsaCtx.Close()
+		e.hsaCtx = nil
 	}
 	e.elasticMu.Unlock()
 	if e.cpuPool != nil {
@@ -1259,13 +1250,13 @@ func (e *Engine) PLERowBytes() uint64 {
 }
 
 func (e *Engine) compilePipelines() error {
-	e.matVecPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
+	e.matVecPipes = make(map[gguf.TensorType]*hsa.Kernel)
 	types := []gguf.TensorType{
 		gguf.TypeF32, gguf.TypeBF16, gguf.TypeQ8_0, gguf.TypeQ6_K,
 		gguf.TypeQ5_0, gguf.TypeIQ4_NL, gguf.TypeQ2_0, gguf.TypeIQ2_XXS, gguf.TypeIQ2_S,
 	}
 	for _, tt := range types {
-		p, err := e.vkCtx.CreateComputePipeline(spirv.MatVecShader(tt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32)
+		p, err := e.hsaCtx.LoadSpec(isa.MatVecSpec(tt))
 		if err != nil {
 			return fmt.Errorf("MatVec(%s): %w", tt, err)
 		}
@@ -1274,44 +1265,44 @@ func (e *Engine) compilePipelines() error {
 	}
 	// Phase 4/22 optimized batched T=1..6 MatVec pipelines (Q8_0 Row-SoA, 600 GB/s Q6_K LDS, coalesced BF16 & F32)
 	for bt := 1; bt <= 6; bt++ {
-		m := make(map[gguf.TensorType]*vk.ComputePipeline)
+		m := make(map[gguf.TensorType]*hsa.Kernel)
 		var err error
-		if m[gguf.TypeQ8_0], err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_BatchV2Shader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+		if m[gguf.TypeQ8_0], err = e.hsaCtx.LoadSpec(isa.MatVecQ8_0_SoA_BatchV2Spec(bt)); err != nil {
 			return fmt.Errorf("MatVecQ8_0_SoA_V2(T=%d): %w", bt, err)
 		}
 		e.registerPipeline(m[gguf.TypeQ8_0], fmt.Sprintf("MatVecQ8_SoA_V2_T%d", bt))
-		if m[gguf.TypeQ6_K], err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ6_K_BatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+		if m[gguf.TypeQ6_K], err = e.hsaCtx.LoadSpec(isa.MatVecQ6_K_BatchSpec(bt)); err != nil {
 			return fmt.Errorf("MatVecQ6_K_Batch(T=%d): %w", bt, err)
 		}
 		e.registerPipeline(m[gguf.TypeQ6_K], fmt.Sprintf("MatVecQ6K_T%d", bt))
-		if m[gguf.TypeBF16], err = e.vkCtx.CreateComputePipeline(spirv.MatVecBF16_BatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+		if m[gguf.TypeBF16], err = e.hsaCtx.LoadSpec(isa.MatVecBF16_BatchSpec(bt)); err != nil {
 			return fmt.Errorf("MatVecBF16_Batch(T=%d): %w", bt, err)
 		}
 		e.registerPipeline(m[gguf.TypeBF16], fmt.Sprintf("MatVecBF16_T%d", bt))
-		if m[gguf.TypeF32], err = e.vkCtx.CreateComputePipeline(spirv.MatVecF32_BatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+		if m[gguf.TypeF32], err = e.hsaCtx.LoadSpec(isa.MatVecF32_BatchSpec(bt)); err != nil {
 			return fmt.Errorf("MatVecF32_Batch(T=%d): %w", bt, err)
 		}
 		e.registerPipeline(m[gguf.TypeF32], fmt.Sprintf("MatVecF32_T%d", bt))
-		if e.matVecBF16SmallPipes[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.MatVecBF16_SmallRowsBatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+		if e.matVecBF16SmallPipes[bt-1], err = e.hsaCtx.LoadSpec(isa.MatVecBF16_SmallRowsBatchSpec(bt)); err != nil {
 			return fmt.Errorf("MatVecBF16_SmallRows(T=%d): %w", bt, err)
 		}
 		e.registerPipeline(e.matVecBF16SmallPipes[bt-1], fmt.Sprintf("MatVecBF16_Small_T%d", bt))
-		if e.matVecQ8SmallPipes[bt-1], err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_SmallRowsBatchShader(bt), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+		if e.matVecQ8SmallPipes[bt-1], err = e.hsaCtx.LoadSpec(isa.MatVecQ8_0_SoA_SmallRowsBatchSpec(bt)); err != nil {
 			return fmt.Errorf("MatVecQ8_0_SmallRows(T=%d): %w", bt, err)
 		}
 		e.registerPipeline(e.matVecQ8SmallPipes[bt-1], fmt.Sprintf("MatVecQ8_Small_T%d", bt))
 		e.matVecBatchPipes[bt-1] = m
 	}
-	e.batchGateUpPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
-	e.uniqGateUpPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
+	e.batchGateUpPipes = make(map[gguf.TensorType]*hsa.Kernel)
+	e.uniqGateUpPipes = make(map[gguf.TensorType]*hsa.Kernel)
 	for _, gt := range []gguf.TensorType{gguf.TypeIQ2_XXS, gguf.TypeIQ2_S, gguf.TypeQ2_0} {
-		p, err := e.vkCtx.CreateComputePipeline(spirv.BatchMultiExpertGateUpSwiGLUV2Shader(gt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		p, err := e.hsaCtx.LoadSpec(isa.BatchMultiExpertGateUpSwiGLUV2Spec(gt))
 		if err != nil {
 			return fmt.Errorf("BatchGateUpV2(%s): %w", gt, err)
 		}
 		e.registerPipeline(p, "BatchGateUpV2_"+gt.String())
 		e.batchGateUpPipes[gt] = p
-		pu, err := e.vkCtx.CreateComputePipeline(spirv.BatchUniqueExpertGateUpSwiGLUV2Shader(gt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		pu, err := e.hsaCtx.LoadSpec(isa.BatchUniqueExpertGateUpSwiGLUV2Spec(gt))
 		if err != nil {
 			return fmt.Errorf("BatchUniqueGateUpV2(%s): %w", gt, err)
 		}
@@ -1319,23 +1310,23 @@ func (e *Engine) compilePipelines() error {
 		e.uniqGateUpPipes[gt] = pu
 	}
 	for _, gt := range []gguf.TensorType{gguf.TypeIQ4_NL, gguf.TypeQ8_0} {
-		p, err := e.vkCtx.CreateComputePipeline(spirv.BatchMultiExpertGateUpSwiGLUV2Shader(gt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		p, err := e.hsaCtx.LoadSpec(isa.BatchMultiExpertGateUpSwiGLUV2Spec(gt))
 		if err != nil {
 			return fmt.Errorf("BatchGateUpV2(%s): %w", gt, err)
 		}
 		e.registerPipeline(p, "BatchGateUpV2_"+gt.String())
 		e.batchGateUpPipes[gt] = p
 	}
-	e.batchDownPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
-	e.uniqDownPipes = make(map[gguf.TensorType]*vk.ComputePipeline)
+	e.batchDownPipes = make(map[gguf.TensorType]*hsa.Kernel)
+	e.uniqDownPipes = make(map[gguf.TensorType]*hsa.Kernel)
 	for _, dt := range []gguf.TensorType{gguf.TypeIQ4_NL, gguf.TypeQ2_0, gguf.TypeQ5_0} {
-		p, err := e.vkCtx.CreateComputePipeline(spirv.BatchMultiExpertDownAccumV2Shader(dt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		p, err := e.hsaCtx.LoadSpec(isa.BatchMultiExpertDownAccumV2Spec(dt))
 		if err != nil {
 			return fmt.Errorf("BatchDownV2(%s): %w", dt, err)
 		}
 		e.registerPipeline(p, "BatchDownV2_"+dt.String())
 		e.batchDownPipes[dt] = p
-		pu, err := e.vkCtx.CreateComputePipeline(spirv.BatchUniqueExpertDownV2Shader(dt), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		pu, err := e.hsaCtx.LoadSpec(isa.BatchUniqueExpertDownV2Spec(dt))
 		if err != nil {
 			return fmt.Errorf("BatchUniqueDownV2(%s): %w", dt, err)
 		}
@@ -1343,7 +1334,7 @@ func (e *Engine) compilePipelines() error {
 		e.uniqDownPipes[dt] = pu
 	}
 	{
-		p, err := e.vkCtx.CreateComputePipeline(spirv.BatchMultiExpertDownAccumV2Shader(gguf.TypeQ8_0), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32)
+		p, err := e.hsaCtx.LoadSpec(isa.BatchMultiExpertDownAccumV2Spec(gguf.TypeQ8_0))
 		if err != nil {
 			return fmt.Errorf("BatchDownV2(Q8_0): %w", err)
 		}
@@ -1351,176 +1342,175 @@ func (e *Engine) compilePipelines() error {
 		e.batchDownPipes[gguf.TypeQ8_0] = p
 	}
 	var errPipe error
-	if e.pipeReduceDown, errPipe = e.vkCtx.CreateComputePipeline(spirv.ReduceExpertDownShader(), uint32(unsafe.Sizeof(spirv.BatchMultiExpertPushConst{})), 32); errPipe != nil {
+	if e.pipeReduceDown, errPipe = e.hsaCtx.LoadSpec(isa.ReduceExpertDownSpec()); errPipe != nil {
 		return fmt.Errorf("ReduceExpertDown: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeReduceDown, "ReduceExpertDown")
-	if e.pipePLEApply, errPipe = e.vkCtx.CreateComputePipeline(spirv.PLEApplyBatchShader(), uint32(unsafe.Sizeof(spirv.PLEBatchPushConst{})), 32); errPipe != nil {
+	if e.pipePLEApply, errPipe = e.hsaCtx.LoadSpec(isa.PLEApplyBatchSpec()); errPipe != nil {
 		return fmt.Errorf("PLEApplyBatch: %w", errPipe)
 	}
 	e.registerPipeline(e.pipePLEApply, "PLEApplyBatch")
-	if e.pipePLECommit, errPipe = e.vkCtx.CreateComputePipeline(spirv.PLECommitShader(), uint32(unsafe.Sizeof(spirv.PLEBatchPushConst{})), 32); errPipe != nil {
+	if e.pipePLECommit, errPipe = e.hsaCtx.LoadSpec(isa.PLECommitSpec()); errPipe != nil {
 		return fmt.Errorf("PLECommit: %w", errPipe)
 	}
 	e.registerPipeline(e.pipePLECommit, "PLECommit")
-	if e.pipeMTPRouter, errPipe = e.vkCtx.CreateComputePipeline(spirv.MTPRouterTop10Shader(), uint32(unsafe.Sizeof(spirv.MTPRouterTop10PushConst{})), 32); errPipe != nil {
+	if e.pipeMTPRouter, errPipe = e.hsaCtx.LoadSpec(isa.MTPRouterTop10Spec()); errPipe != nil {
 		return fmt.Errorf("MTPRouterTop10: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeMTPRouter, "MTPRouterTop10")
-	if e.pipeArgmaxTop1, errPipe = e.vkCtx.CreateComputePipeline(spirv.ArgmaxTop1ProbShader(), uint32(unsafe.Sizeof(spirv.ArgmaxTop1ProbPushConst{})), 32); errPipe != nil {
+	if e.pipeArgmaxTop1, errPipe = e.hsaCtx.LoadSpec(isa.ArgmaxTop1ProbSpec()); errPipe != nil {
 		return fmt.Errorf("ArgmaxTop1Prob: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeArgmaxTop1, "ArgmaxTop1Prob")
-	if e.pipeArgmaxTop1S1, errPipe = e.vkCtx.CreateComputePipeline(spirv.ArgmaxTop1ProbStage1Shader(), uint32(unsafe.Sizeof(spirv.ArgmaxTop1ProbPushConst{})), 32); errPipe != nil {
+	if e.pipeArgmaxTop1S1, errPipe = e.hsaCtx.LoadSpec(isa.ArgmaxTop1ProbStage1Spec()); errPipe != nil {
 		return fmt.Errorf("ArgmaxTop1ProbS1: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeArgmaxTop1S1, "ArgmaxTop1ProbS1")
-	if e.pipeArgmaxTop1S2, errPipe = e.vkCtx.CreateComputePipeline(spirv.ArgmaxTop1ProbStage2Shader(), uint32(unsafe.Sizeof(spirv.ArgmaxTop1ProbPushConst{})), 32); errPipe != nil {
+	if e.pipeArgmaxTop1S2, errPipe = e.hsaCtx.LoadSpec(isa.ArgmaxTop1ProbStage2Spec()); errPipe != nil {
 		return fmt.Errorf("ArgmaxTop1ProbS2: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeArgmaxTop1S2, "ArgmaxTop1ProbS2")
-	if e.pipeArgmaxTop1S2Gate, errPipe = e.vkCtx.CreateComputePipeline(spirv.ArgmaxTop1ProbStage2GateShader(), uint32(unsafe.Sizeof(spirv.ArgmaxTop1GatePushConst{})), 32); errPipe != nil {
+	if e.pipeArgmaxTop1S2Gate, errPipe = e.hsaCtx.LoadSpec(isa.ArgmaxTop1ProbStage2GateSpec()); errPipe != nil {
 		return fmt.Errorf("ArgmaxTop1ProbS2Gate: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeArgmaxTop1S2Gate, "ArgmaxTop1ProbS2Gate")
-	sampPcSz := uint32(unsafe.Sizeof(spirv.GPUSamplePushConst{}))
-	if e.pipeSamplePenalty, errPipe = e.vkCtx.CreateComputePipeline(spirv.SamplePenaltyShader(), sampPcSz, 32); errPipe != nil {
+	if e.pipeSamplePenalty, errPipe = e.hsaCtx.LoadSpec(isa.SamplePenaltySpec()); errPipe != nil {
 		return fmt.Errorf("SamplePenalty: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeSamplePenalty, "SamplePenalty")
-	if e.pipeSampleTopKS1, errPipe = e.vkCtx.CreateComputePipeline(spirv.SampleTopKStage1Shader(), sampPcSz, 32); errPipe != nil {
+	if e.pipeSampleTopKS1, errPipe = e.hsaCtx.LoadSpec(isa.SampleTopKStage1Spec()); errPipe != nil {
 		return fmt.Errorf("SampleTopKS1: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeSampleTopKS1, "SampleTopKS1")
-	if e.pipeSampleVerifyS2, errPipe = e.vkCtx.CreateComputePipeline(spirv.SampleVerifyStage2Shader(true), sampPcSz, 32); errPipe != nil {
+	if e.pipeSampleVerifyS2, errPipe = e.hsaCtx.LoadSpec(isa.SampleVerifyStage2Spec(true)); errPipe != nil {
 		return fmt.Errorf("SampleVerifyS2: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeSampleVerifyS2, "SampleVerifyS2")
-	if e.pipeMTPSampleS2Gate, errPipe = e.vkCtx.CreateComputePipeline(spirv.MTPSampleStage2GateShader(true), uint32(unsafe.Sizeof(spirv.MTPSampleGatePushConst{})), 32); errPipe != nil {
+	if e.pipeMTPSampleS2Gate, errPipe = e.hsaCtx.LoadSpec(isa.MTPSampleStage2GateSpec(true)); errPipe != nil {
 		return fmt.Errorf("MTPSampleS2Gate: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeMTPSampleS2Gate, "MTPSampleS2Gate")
-	if e.pipeQ8Coop, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_CoopFP16V3Shader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
+	if e.pipeQ8Coop, errPipe = e.hsaCtx.LoadSpec(isa.MatVecQ8_0_SoA_CoopFP16V3Spec()); errPipe != nil {
 		return fmt.Errorf("MatVecQ8_0_SoA_CoopFP16V3: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeQ8Coop, "MatVecQ8_SoA_CoopFP16V3")
-	if e.pipeQ8CoopV4, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ8_0_SoA_CoopFP16V4Shader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
+	if e.pipeQ8CoopV4, errPipe = e.hsaCtx.LoadSpec(isa.MatVecQ8_0_SoA_CoopFP16V4Spec()); errPipe != nil {
 		return fmt.Errorf("MatVecQ8_0_SoA_CoopFP16V4: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeQ8CoopV4, "MatVecQ8_SoA_CoopFP16V4")
-	if e.pipeQ6Coop, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ6_K_CoopFP16V2Shader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
+	if e.pipeQ6Coop, errPipe = e.hsaCtx.LoadSpec(isa.MatVecQ6_K_CoopFP16V2Spec()); errPipe != nil {
 		return fmt.Errorf("MatVecQ6_K_CoopFP16V2: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeQ6Coop, "MatVecQ6K_CoopFP16V2")
-	if e.pipeQ6Coop32, errPipe = e.vkCtx.CreateComputePipeline(spirv.MatVecQ6_K_CoopFP16V2_32RShader(), uint32(unsafe.Sizeof(spirv.MatVecCoopPushConst{})), 32); errPipe != nil {
+	if e.pipeQ6Coop32, errPipe = e.hsaCtx.LoadSpec(isa.MatVecQ6_K_CoopFP16V2_32RSpec()); errPipe != nil {
 		return fmt.Errorf("MatVecQ6_K_CoopFP16V2_32R: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeQ6Coop32, "MatVecQ6K_CoopFP16V2_32R")
 
 	var err error
-	if e.pipeHCNorm, err = e.vkCtx.CreateComputePipeline(spirv.HCWriteNormShader(), uint32(unsafe.Sizeof(spirv.HCWriteNormPushConst{})), 32); err != nil {
+	if e.pipeHCNorm, err = e.hsaCtx.LoadSpec(isa.HCWriteNormSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeHCNorm, "HCWriteNorm")
-	if e.pipeHCNormBatch, err = e.vkCtx.CreateComputePipeline(spirv.HCWriteNormBatchShader(), uint32(unsafe.Sizeof(spirv.HCWriteNormBatchPushConst{})), 32); err != nil {
+	if e.pipeHCNormBatch, err = e.hsaCtx.LoadSpec(isa.HCWriteNormBatchSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeHCNormBatch, "HCWriteNormBatch")
-	if e.pipeSiLUDiv4, err = e.vkCtx.CreateComputePipeline(spirv.SiLUDiv4Shader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
+	if e.pipeSiLUDiv4, err = e.hsaCtx.LoadSpec(isa.SiLUDiv4Spec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeSiLUDiv4, "SiLUDiv4")
-	if e.pipeHCMixUp, err = e.vkCtx.CreateComputePipeline(spirv.HCMixUpShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
+	if e.pipeHCMixUp, err = e.hsaCtx.LoadSpec(isa.HCMixUpSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeHCMixUp, "HCMixUp")
-	if e.pipeHCMixUpBatch, err = e.vkCtx.CreateComputePipeline(spirv.HCMixUpBatchShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
+	if e.pipeHCMixUpBatch, err = e.hsaCtx.LoadSpec(isa.HCMixUpBatchSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeHCMixUpBatch, "HCMixUpBatch")
-	if e.pipeSwiGLU, err = e.vkCtx.CreateComputePipeline(spirv.SwiGLUShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
+	if e.pipeSwiGLU, err = e.hsaCtx.LoadSpec(isa.SwiGLUSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeSwiGLU, "SwiGLU")
-	if e.pipeVecAdd, err = e.vkCtx.CreateComputePipeline(spirv.VecAddScaledShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
+	if e.pipeVecAdd, err = e.hsaCtx.LoadSpec(isa.VecAddScaledSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeVecAdd, "VecAddScaled")
-	if e.pipeGDNConv, err = e.vkCtx.CreateComputePipeline(spirv.GDNConvShader(), uint32(unsafe.Sizeof(spirv.GDNConvPushConst{})), 32); err != nil {
+	if e.pipeGDNConv, err = e.hsaCtx.LoadSpec(isa.GDNConvSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeGDNConv, "GDNConv")
-	if e.pipeGDNConvBatch, err = e.vkCtx.CreateComputePipeline(spirv.GDNConvBatchShader(), uint32(unsafe.Sizeof(spirv.GDNConvBatchPushConst{})), 32); err != nil {
+	if e.pipeGDNConvBatch, err = e.hsaCtx.LoadSpec(isa.GDNConvBatchSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeGDNConvBatch, "GDNConvBatch")
-	if e.pipeGDNConvCom, err = e.vkCtx.CreateComputePipeline(spirv.GDNConvCommitShader(), uint32(unsafe.Sizeof(spirv.GDNConvBatchPushConst{})), 32); err != nil {
+	if e.pipeGDNConvCom, err = e.hsaCtx.LoadSpec(isa.GDNConvCommitSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeGDNConvCom, "GDNConvCommit")
-	if e.pipeGDNL2, err = e.vkCtx.CreateComputePipeline(spirv.GDNL2NormShader(), 16, 32); err != nil {
+	if e.pipeGDNL2, err = e.hsaCtx.LoadSpec(isa.GDNL2NormSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeGDNL2, "GDNL2Norm")
-	if e.pipeGDNL2Batch, err = e.vkCtx.CreateComputePipeline(spirv.GDNL2NormBatchShader(), 16, 32); err != nil {
+	if e.pipeGDNL2Batch, err = e.hsaCtx.LoadSpec(isa.GDNL2NormBatchSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeGDNL2Batch, "GDNL2NormBatch")
-	if e.pipeGDNRec, err = e.vkCtx.CreateComputePipeline(spirv.GDNRecurrenceShader(), uint32(unsafe.Sizeof(spirv.GDNRecurrencePushConst{})), 32); err != nil {
+	if e.pipeGDNRec, err = e.hsaCtx.LoadSpec(isa.GDNRecurrenceSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeGDNRec, "GDNRecurrence")
-	if e.pipeGDNRecBatch, err = e.vkCtx.CreateComputePipeline(spirv.GDNRecurrenceBatchShader(), uint32(unsafe.Sizeof(spirv.GDNRecurrenceBatchPushConst{})), 32); err != nil {
+	if e.pipeGDNRecBatch, err = e.hsaCtx.LoadSpec(isa.GDNRecurrenceBatchSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeGDNRecBatch, "GDNRecurrenceBatch")
-	if e.pipeGDNStateCom, err = e.vkCtx.CreateComputePipeline(spirv.GDNStateCommitShader(), 24, 32); err != nil {
+	if e.pipeGDNStateCom, err = e.hsaCtx.LoadSpec(isa.GDNStateCommitSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeGDNStateCom, "GDNStateCommit")
-	if e.pipeQSANorm, err = e.vkCtx.CreateComputePipeline(spirv.QSANormRoPEKVShader(), uint32(unsafe.Sizeof(spirv.QSANormRoPEKVPushConst{})), 32); err != nil {
+	if e.pipeQSANorm, err = e.hsaCtx.LoadSpec(isa.QSANormRoPEKVSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeQSANorm, "QSANormRoPEKV")
-	if e.pipeQSANormBatch, err = e.vkCtx.CreateComputePipeline(spirv.QSANormRoPEKVBatchShader(), uint32(unsafe.Sizeof(spirv.QSANormRoPEKVBatchPushConst{})), 32); err != nil {
+	if e.pipeQSANormBatch, err = e.hsaCtx.LoadSpec(isa.QSANormRoPEKVBatchSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeQSANormBatch, "QSANormRoPEKVBatch")
-	if e.pipeQSAAttn, err = e.vkCtx.CreateComputePipeline(spirv.QSAAttentionShader(), uint32(unsafe.Sizeof(spirv.QSAAttentionPushConst{})), 32); err != nil {
+	if e.pipeQSAAttn, err = e.hsaCtx.LoadSpec(isa.QSAAttentionSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeQSAAttn, "QSAAttention")
-	if e.pipeQSAAttnBatch, err = e.vkCtx.CreateComputePipeline(spirv.QSAAttentionBatchV2Shader(), uint32(unsafe.Sizeof(spirv.QSAAttentionBatchPushConst{})), 32); err != nil {
+	if e.pipeQSAAttnBatch, err = e.hsaCtx.LoadSpec(isa.QSAAttentionBatchV2Spec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeQSAAttnBatch, "QSAAttentionBatchV2")
-	if pS1, errS1 := e.vkCtx.CreateComputePipeline(spirv.QSAAttentionGQASplitKVStage1Shader(), uint32(unsafe.Sizeof(spirv.QSAAttentionBatchPushConst{})), 32); errS1 == nil {
-		if pS2, errS2 := e.vkCtx.CreateComputePipeline(spirv.QSAAttentionGQASplitKVReduceShader(), uint32(unsafe.Sizeof(spirv.QSAAttentionSplitReducePushConst{})), 32); errS2 == nil {
+	if pS1, errS1 := e.hsaCtx.LoadSpec(isa.QSAAttentionGQASplitKVStage1Spec()); errS1 == nil {
+		if pS2, errS2 := e.hsaCtx.LoadSpec(isa.QSAAttentionGQASplitKVReduceSpec()); errS2 == nil {
 			e.pipeQSAAttnSplitS1 = pS1
 			e.pipeQSAAttnSplitS2 = pS2
 			e.registerPipeline(e.pipeQSAAttnSplitS1, "QSAAttnGQASplitS1")
 			e.registerPipeline(e.pipeQSAAttnSplitS2, "QSAAttnGQASplitS2")
 		} else {
-			e.vkCtx.DestroyComputePipeline(pS1)
+			pS1.Destroy()
 		}
 	}
-	if e.pipeZeroBuf, err = e.vkCtx.CreateComputePipeline(spirv.ZeroBufShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
+	if e.pipeZeroBuf, err = e.hsaCtx.LoadSpec(isa.ZeroBufSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeZeroBuf, "ZeroBuf")
-	if e.pipeCopyVec4, err = e.vkCtx.CreateComputePipeline(spirv.CopyVec4Shader(256), uint32(unsafe.Sizeof(spirv.CopyVec4PushConst{})), 32); err != nil {
+	if e.pipeCopyVec4, err = e.hsaCtx.LoadSpec(isa.CopyVec4Spec(256)); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeCopyVec4, "CopyVec4")
-	if e.pipeMTPFuseR, err = e.vkCtx.CreateComputePipeline(spirv.MTPFuseRShader(), uint32(unsafe.Sizeof(spirv.ElemPushConst{})), 32); err != nil {
+	if e.pipeMTPFuseR, err = e.hsaCtx.LoadSpec(isa.MTPFuseRSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeMTPFuseR, "MTPFuseR")
-	if e.pipeMTPEmbNorm, err = e.vkCtx.CreateComputePipeline(spirv.MTPEmbLookupNormShader(), uint32(unsafe.Sizeof(spirv.MTPEmbLookupNormPushConst{})), 32); err != nil {
+	if e.pipeMTPEmbNorm, err = e.hsaCtx.LoadSpec(isa.MTPEmbLookupNormSpec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeMTPEmbNorm, "MTPEmbLookupNorm")
-	if e.pipeMatVecQ4SoAT1, err = e.vkCtx.CreateComputePipeline(spirv.MatVecQ4_0_SoA_T1Shader(), uint32(unsafe.Sizeof(spirv.MatVecPushConst{})), 32); err != nil {
+	if e.pipeMatVecQ4SoAT1, err = e.hsaCtx.LoadSpec(isa.MatVecQ4_0_SoA_T1Spec()); err != nil {
 		return err
 	}
 	e.registerPipeline(e.pipeMatVecQ4SoAT1, "MatVecQ4_0_SoA_T1")
@@ -1529,50 +1519,38 @@ func (e *Engine) compilePipelines() error {
 
 func (e *Engine) allocScratch() error {
 	// CPU-cached WB SysRAM (memoryTypes[5]): 40+ GB/s CPU reads, zero WC ReBAR read stall!
-	allocHostReadF32 := func(n int) (*vk.Buffer, []float32, error) {
-		b, err := e.vkCtx.CreateBuffer(uint64(n*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	allocHostReadF32 := func(n int) (*hsa.Buffer, []float32, error) {
+		b, err := e.hsaCtx.AllocHostFine(uint64(n*4))
 		if err != nil {
 			return nil, nil, err
 		}
-		p, err := e.vkCtx.MapBuffer(b)
-		if err != nil {
-			e.vkCtx.DestroyBuffer(b)
-			return nil, nil, err
-		}
+		p := b.Ptr
 		e.scratchAll = append(e.scratchAll, b)
 		return b, unsafe.Slice((*float32)(p), n), nil
 	}
-	allocHostReadU32 := func(n int) (*vk.Buffer, []uint32, error) {
-		b, err := e.vkCtx.CreateBuffer(uint64(n*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	allocHostReadU32 := func(n int) (*hsa.Buffer, []uint32, error) {
+		b, err := e.hsaCtx.AllocHostFine(uint64(n*4))
 		if err != nil {
 			return nil, nil, err
 		}
-		p, err := e.vkCtx.MapBuffer(b)
-		if err != nil {
-			e.vkCtx.DestroyBuffer(b)
-			return nil, nil, err
-		}
+		p := b.Ptr
 		e.scratchAll = append(e.scratchAll, b)
 		return b, unsafe.Slice((*uint32)(p), n), nil
 	}
-	allocReBARWriteU32 := func(n int) (*vk.Buffer, []uint32, error) {
-		b, err := e.vkCtx.CreateBuffer(uint64(n*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	allocReBARWriteU32 := func(n int) (*hsa.Buffer, []uint32, error) {
+		b, err := allocReBAR(e.hsaCtx, uint64(n*4))
 		if err != nil {
 			return nil, nil, err
 		}
-		p, err := e.vkCtx.MapBuffer(b)
-		if err != nil {
-			e.vkCtx.DestroyBuffer(b)
-			return nil, nil, err
-		}
+		p := b.Ptr
 		e.scratchAll = append(e.scratchAll, b)
 		return b, unsafe.Slice((*uint32)(p), n), nil
 	}
 	// Pure DEVICE_LOCAL GDDR6 VRAM (memoryTypes[0]): max 640 GB/s GPU R/W!
-	allocDevOnly := func(bytes uint64) (*vk.Buffer, error) {
-		b, err := e.vkCtx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	allocDevOnly := func(bytes uint64) (*hsa.Buffer, error) {
+		b, err := e.hsaCtx.AllocVRAM(bytes)
 		if err != nil {
-			b, err = e.vkCtx.CreateBuffer(bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+			b, err = e.hsaCtx.AllocVRAM(bytes)
 			if err != nil {
 				return nil, err
 			}
@@ -1650,7 +1628,7 @@ func (e *Engine) allocScratch() error {
 	if splitSlots < 2*32 {
 		splitSlots = 2 * 32
 	}
-	if e.scQSASplitPart, err = allocDevOnly(uint64(splitSlots * e.Cfg.NHead * spirv.QSAAttentionSplitPartStrideF32 * 4)); err != nil {
+	if e.scQSASplitPart, err = allocDevOnly(uint64(splitSlots * e.Cfg.NHead * isa.QSAAttentionSplitPartStrideF32 * 4)); err != nil {
 		return err
 	}
 	if e.scIdxQ, e.hIdxQ, err = allocHostReadF32(T * e.Cfg.IdxHeads * e.Cfg.IdxKeyDim); err != nil {
@@ -1727,119 +1705,94 @@ func (e *Engine) allocScratch() error {
 	if e.scArgmaxPart, err = allocDevOnly(uint64(T * 64 * 16)); err != nil {
 		return err
 	}
-	topBuf, err := e.vkCtx.CreateBuffer(uint64(T*16), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	topBuf, err := e.hsaCtx.AllocHostFine(uint64(T*16))
 	if err != nil {
-		topBuf, err = e.vkCtx.CreateBuffer(uint64(T*16), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		topBuf, err = e.hsaCtx.AllocHostFine(uint64(T*16))
 		if err != nil {
 			return err
 		}
 	}
-	topPtr, err := e.vkCtx.MapBuffer(topBuf)
-	if err != nil {
-		e.vkCtx.DestroyBuffer(topBuf)
-		return err
-	}
+	topPtr := topBuf.Ptr
 	e.scratchAll = append(e.scratchAll, topBuf)
 	e.scTop1Out = topBuf
 	e.hTop1Out = unsafe.Slice((*uint32)(topPtr), T*4)
-	if e.scTopKPart, err = allocDevOnly(uint64(T * spirv.GPUSamplePartStride * 8)); err != nil {
+	if e.scTopKPart, err = allocDevOnly(uint64(T * isa.GPUSamplePartStride * 8)); err != nil {
 		return err
 	}
-	allocHostCoherent := func(size uint64) (*vk.Buffer, unsafe.Pointer, error) {
-		b, bErr := e.vkCtx.CreateBuffer(size, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	allocHostCoherent := func(size uint64) (*hsa.Buffer, unsafe.Pointer, error) {
+		b, bErr := e.hsaCtx.AllocHostFine(size)
 		if bErr != nil {
-			b, bErr = e.vkCtx.CreateBuffer(size, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+			b, bErr = e.hsaCtx.AllocHostFine(size)
 			if bErr != nil {
 				return nil, nil, bErr
 			}
 		}
-		p, mErr := e.vkCtx.MapBuffer(b)
-		if mErr != nil {
-			e.vkCtx.DestroyBuffer(b)
-			return nil, nil, mErr
-		}
 		e.scratchAll = append(e.scratchAll, b)
-		return b, p, nil
+		return b, b.Ptr, nil
 	}
 	if b, p, err := allocHostCoherent(256); err != nil {
 		return err
 	} else {
 		e.scSampleParam = b
-		e.hSampleParam = (*spirv.GPUSampleParam)(p)
+		e.hSampleParam = (*isa.GPUSampleParam)(p)
 	}
-	if b, p, err := allocHostCoherent(uint64(spirv.GPUSampleMaxPenalties * 8)); err != nil {
+	if b, p, err := allocHostCoherent(uint64(isa.GPUSampleMaxPenalties * 8)); err != nil {
 		return err
 	} else {
 		e.scPenaltyEntries = b
-		e.hPenaltyEntries = unsafe.Slice((*uint32)(p), spirv.GPUSampleMaxPenalties*2)
+		e.hPenaltyEntries = unsafe.Slice((*uint32)(p), isa.GPUSampleMaxPenalties*2)
 	}
 	if b, p, err := allocHostCoherent(128); err != nil {
 		return err
 	} else {
 		e.scSampleOut = b
-		e.hSampleOut = (*spirv.GPUSampleOut)(p)
+		e.hSampleOut = (*isa.GPUSampleOut)(p)
 	}
 	if e.scESPFlag, e.hESPFlag, err = allocHostReadU32(4); err != nil {
 		return err
 	}
 
 	// HitPlan & HitRange ReBAR descriptors
-	hpBytes := uint64(T * 10 * int(unsafe.Sizeof(spirv.BatchHitPlanEntry{})))
-	hpBuf, err := e.vkCtx.CreateBuffer(hpBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	hpBytes := uint64(T * 10 * int(unsafe.Sizeof(isa.BatchHitPlanEntry{})))
+	hpBuf, err := allocReBAR(e.hsaCtx, hpBytes)
 	if err != nil {
 		return err
 	}
-	hpPtr, err := e.vkCtx.MapBuffer(hpBuf)
-	if err != nil {
-		e.vkCtx.DestroyBuffer(hpBuf)
-		return err
-	}
+	hpPtr := hpBuf.Ptr
 	e.scratchAll = append(e.scratchAll, hpBuf)
 	e.scHitPlan = hpBuf
-	e.hHitPlan = unsafe.Slice((*spirv.BatchHitPlanEntry)(hpPtr), T*10)
+	e.hHitPlan = unsafe.Slice((*isa.BatchHitPlanEntry)(hpPtr), T*10)
 
-	hrBytes := uint64(T * int(unsafe.Sizeof(spirv.BatchTokenRange{})))
-	hrBuf, err := e.vkCtx.CreateBuffer(hrBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	hrBytes := uint64(T * int(unsafe.Sizeof(isa.BatchTokenRange{})))
+	hrBuf, err := allocReBAR(e.hsaCtx, hrBytes)
 	if err != nil {
 		return err
 	}
-	hrPtr, err := e.vkCtx.MapBuffer(hrBuf)
-	if err != nil {
-		e.vkCtx.DestroyBuffer(hrBuf)
-		return err
-	}
+	hrPtr := hrBuf.Ptr
 	e.scratchAll = append(e.scratchAll, hrBuf)
 	e.scHitRange = hrBuf
-	e.hHitRange = unsafe.Slice((*spirv.BatchTokenRange)(hrPtr), T)
+	e.hHitRange = unsafe.Slice((*isa.BatchTokenRange)(hrPtr), T)
 
 	// UniqueExpertPlan & HitReduce ReBAR write-only descriptors for deduplicated batch MoE!
-	upBytes := uint64(T * 10 * int(unsafe.Sizeof(spirv.UniqueExpertPlanEntry{})))
-	upBuf, err := e.vkCtx.CreateBuffer(upBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	upBytes := uint64(T * 10 * int(unsafe.Sizeof(isa.UniqueExpertPlanEntry{})))
+	upBuf, err := allocReBAR(e.hsaCtx, upBytes)
 	if err != nil {
 		return err
 	}
-	upPtr, err := e.vkCtx.MapBuffer(upBuf)
-	if err != nil {
-		e.vkCtx.DestroyBuffer(upBuf)
-		return err
-	}
+	upPtr := upBuf.Ptr
 	e.scratchAll = append(e.scratchAll, upBuf)
 	e.scUniqPlan = upBuf
-	e.hUniqPlan = unsafe.Slice((*spirv.UniqueExpertPlanEntry)(upPtr), T*10)
+	e.hUniqPlan = unsafe.Slice((*isa.UniqueExpertPlanEntry)(upPtr), T*10)
 
-	redBytes := uint64(T * 10 * int(unsafe.Sizeof(spirv.HitReduceEntry{})))
-	redBuf, err := e.vkCtx.CreateBuffer(redBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	redBytes := uint64(T * 10 * int(unsafe.Sizeof(isa.HitReduceEntry{})))
+	redBuf, err := allocReBAR(e.hsaCtx, redBytes)
 	if err != nil {
 		return err
 	}
-	redPtr, err := e.vkCtx.MapBuffer(redBuf)
-	if err != nil {
-		e.vkCtx.DestroyBuffer(redBuf)
-		return err
-	}
+	redPtr := redBuf.Ptr
 	e.scratchAll = append(e.scratchAll, redBuf)
 	e.scHitReduce = redBuf
-	e.hHitReduce = unsafe.Slice((*spirv.HitReduceEntry)(redPtr), T*10)
+	e.hHitReduce = unsafe.Slice((*isa.HitReduceEntry)(redPtr), T*10)
 
 	// GDN speculative verify working state (3 MiB shared across all 36 layers) + per-layer rank-1 rollback logs (52 MiB total in pure DEVICE_LOCAL)
 	gdnStateSz := uint64(e.Cfg.SSMTimeRank * e.Cfg.SSMStateSize * e.Cfg.SSMStateSize * 4)
@@ -1861,7 +1814,7 @@ func (e *Engine) allocScratch() error {
 
 // uploadDenseAndLUTs packs all dense weights (~3.60 GiB + 521 MiB lm_head) into 512 MiB DEVICE_LOCAL slabs.
 func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, opts Options) error {
-	var curSlab *vk.Buffer
+	var curSlab *hsa.Buffer
 	var curOff uint64
 	const slabSz = SegmentBytes
 
@@ -1872,9 +1825,9 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, opts Options) err
 			if need > sz {
 				sz = need
 			}
-			b, err := e.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+			b, err := e.hsaCtx.AllocVRAM(sz)
 			if err != nil {
-				b, err = e.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+				b, err = e.hsaCtx.AllocVRAM(sz)
 				if err != nil {
 					return 0, err
 				}
@@ -1888,7 +1841,7 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, opts Options) err
 			return 0, err
 		}
 		curOff += need
-		return curSlab.BDA + off, nil
+		return curSlab.Addr + off, nil
 	}
 
 	// Upload quantization LUTs
@@ -2318,14 +2271,11 @@ func (e *Engine) loadExperts3Tier(uploader *StagingUploader, opts Options) error
 	}
 
 	// Query free VRAM budget to determine number of 512 MiB Tier 1 VRAM segments
-	budgets, err := e.vkCtx.QueryMemoryBudget()
+	budget, err := e.hsaCtx.QueryVRAMBudget()
 	if err != nil {
 		return err
 	}
-	availVRAM := uint64(0)
-	if len(budgets) > 1 && budgets[1].Budget > budgets[1].Usage {
-		availVRAM = budgets[1].Budget - budgets[1].Usage
-	}
+	availVRAM := budget.FreeBytes
 	keepBytes := opts.KeepVRAMMiB * (1 << 20)
 	maxSegs := 0
 	if availVRAM > keepBytes {
@@ -2404,9 +2354,9 @@ func (e *Engine) loadExperts3Tier(uploader *StagingUploader, opts Options) error
 					return err
 				}
 				if len(e.vramSegs) < maxSegs {
-					b, err := e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+					b, err := e.hsaCtx.AllocVRAM(SegmentBytes)
 					if err != nil {
-						b, err = e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+						b, err = e.hsaCtx.AllocVRAM(SegmentBytes)
 					}
 					if err == nil {
 						curVRAM = &VRAMSegment{Buf: b}
@@ -2439,9 +2389,9 @@ func (e *Engine) loadExperts3Tier(uploader *StagingUploader, opts Options) error
 					GateSize: lr.gSz,
 					UpSize:   lr.uSz,
 					DownSize: lr.dSz,
-					BDAGate:  curVRAM.Buf.BDA + segOff,
-					BDAUp:    curVRAM.Buf.BDA + segOff + aG,
-					BDADown:  curVRAM.Buf.BDA + segOff + aG + aU,
+					BDAGate:  curVRAM.Buf.Addr + segOff,
+					BDAUp:    curVRAM.Buf.Addr + segOff + aG,
+					BDADown:  curVRAM.Buf.Addr + segOff + aG + aU,
 				}
 				vramCount++
 				placedVRAM = true
@@ -2508,12 +2458,12 @@ func (e *Engine) NewSession() (*SessionState, error) {
 		LastR:             make([]float32, MaxBatchT*e.Cfg.HCD),
 		pendingIdxKLen:    make([]int, e.Cfg.BlockCount),
 		pendingIdxPoolLen: make([]int, e.Cfg.BlockCount),
-		gdnStateBufs:      make([]*vk.Buffer, e.Cfg.BlockCount),
-		gdnHistBufs:       make([]*vk.Buffer, e.Cfg.BlockCount),
-		qsaKCache:         make([]*vk.Buffer, e.Cfg.BlockCount),
-		qsaVCache:         make([]*vk.Buffer, e.Cfg.BlockCount),
-		qsaKScale:         make([]*vk.Buffer, e.Cfg.BlockCount),
-		qsaVScale:         make([]*vk.Buffer, e.Cfg.BlockCount),
+		gdnStateBufs:      make([]*hsa.Buffer, e.Cfg.BlockCount),
+		gdnHistBufs:       make([]*hsa.Buffer, e.Cfg.BlockCount),
+		qsaKCache:         make([]*hsa.Buffer, e.Cfg.BlockCount),
+		qsaVCache:         make([]*hsa.Buffer, e.Cfg.BlockCount),
+		qsaKScale:         make([]*hsa.Buffer, e.Cfg.BlockCount),
+		qsaVScale:         make([]*hsa.Buffer, e.Cfg.BlockCount),
 		kvLayers:          make([]*kvLayerStore, e.Cfg.BlockCount),
 		sealLayers:        make([]*sealLayerState, e.Cfg.BlockCount),
 		idxKRaw:           make([]idxRawTail, e.Cfg.BlockCount),
@@ -2522,7 +2472,7 @@ func (e *Engine) NewSession() (*SessionState, error) {
 		idxPooledS8:       make([][]int8, e.Cfg.BlockCount),
 		idxPooledSc:       make([][]float32, e.Cfg.BlockCount),
 		idxDead:           make([][]float32, e.Cfg.BlockCount),
-		idxPoolS8Buf:      make([]*vk.Buffer, e.Cfg.BlockCount),
+		idxPoolS8Buf:      make([]*hsa.Buffer, e.Cfg.BlockCount),
 		hIdxPoolS8U32:     make([][]uint32, e.Cfg.BlockCount),
 		hIdxPoolS8F32:     make([][]float32, e.Cfg.BlockCount),
 		idxPoolS8Cap:      make([]int, e.Cfg.BlockCount),
@@ -2539,10 +2489,10 @@ func (e *Engine) NewSession() (*SessionState, error) {
 	}
 
 	// Allocate GDN & KV caches in pure DEVICE_LOCAL GDDR6 VRAM (640 GB/s!) instead of ReBAR!
-	allocDevOnly := func(sz uint64) (*vk.Buffer, error) {
-		b, err := e.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	allocDevOnly := func(sz uint64) (*hsa.Buffer, error) {
+		b, err := e.hsaCtx.AllocVRAM(sz)
 		if err != nil {
-			b, err = e.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+			b, err = e.hsaCtx.AllocVRAM(sz)
 			if err != nil {
 				return nil, err
 			}
@@ -2592,12 +2542,12 @@ func (e *Engine) NewSession() (*SessionState, error) {
 				e.DestroySession(st)
 				return nil, err
 			}
-			if st.kvLayers[l], err = newKVLayerStore(e.vkCtx, maxPages, st.residentPages, e.kvQuant); err != nil {
+			if st.kvLayers[l], err = newKVLayerStore(e.hsaCtx, maxPages, st.residentPages, e.kvQuant); err != nil {
 				e.DestroySession(st)
 				return nil, err
 			}
 			if e.kvQuant.IsSealKV() {
-				if st.sealLayers[l], err = newSealLayerState(e.vkCtx); err != nil {
+				if st.sealLayers[l], err = newSealLayerState(e.hsaCtx); err != nil {
 					e.DestroySession(st)
 					return nil, err
 				}
@@ -2630,7 +2580,7 @@ func (e *Engine) NewSession() (*SessionState, error) {
 }
 
 func (e *Engine) DestroySession(st *SessionState) {
-	if st == nil || e.vkCtx == nil {
+	if st == nil || e.hsaCtx == nil {
 		return
 	}
 	_ = e.waitKVPrefetch()
@@ -2642,21 +2592,21 @@ func (e *Engine) DestroySession(st *SessionState) {
 		// Reclaim oversized (>256K, up to 1 GiB) Prefill staging VRAM immediately after long 1M sessions!
 		e.freeKVPrefillStage()
 	}
-	e.vkCtx.DestroyBuffer(st.pleConvHistBuf)
-	e.vkCtx.DestroyBuffer(st.plePendingBuf)
+	st.pleConvHistBuf.Free()
+	st.plePendingBuf.Free()
 	for l := 0; l < len(st.gdnStateBufs); l++ {
-		e.vkCtx.DestroyBuffer(st.gdnStateBufs[l])
-		e.vkCtx.DestroyBuffer(st.gdnHistBufs[l])
-		e.vkCtx.DestroyBuffer(st.qsaKCache[l])
-		e.vkCtx.DestroyBuffer(st.qsaVCache[l])
-		e.vkCtx.DestroyBuffer(st.qsaKScale[l])
-		e.vkCtx.DestroyBuffer(st.qsaVScale[l])
+		st.gdnStateBufs[l].Free()
+		st.gdnHistBufs[l].Free()
+		st.qsaKCache[l].Free()
+		st.qsaVCache[l].Free()
+		st.qsaKScale[l].Free()
+		st.qsaVScale[l].Free()
 		if l < len(st.kvLayers) && st.kvLayers[l] != nil {
-			st.kvLayers[l].Close(e.vkCtx)
+			st.kvLayers[l].Close(e.hsaCtx)
 			st.kvLayers[l] = nil
 		}
 		if l < len(st.sealLayers) && st.sealLayers[l] != nil {
-			st.sealLayers[l].Close(e.vkCtx)
+			st.sealLayers[l].Close(e.hsaCtx)
 			st.sealLayers[l] = nil
 		}
 		if l < len(st.idxPooledMmap) && st.idxPooledMmap[l] != nil {
@@ -2674,7 +2624,7 @@ func (e *Engine) waitPendingCommit() error {
 	}
 	sig := e.pendingCommitSig
 	e.pendingCommitSig = 0
-	return e.vkCtx.WaitTimeline(e.semGPU, sig, math.MaxUint64)
+	return e.hsaCtx.WaitTimeline(e.semGPU, sig, math.MaxUint64)
 }
 
 // ResetSession zeroes all recurrent/conv/indexer state on GPU in ~0.18ms (reusing allocated pure DEVICE_LOCAL VRAM!).
@@ -2725,40 +2675,38 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 			st.idxPooledS8[l] = st.idxPooledS8[l][:0]
 			st.idxPooledSc[l] = st.idxPooledSc[l][:0]
 			if st.kvLayers[l] != nil {
-				st.kvLayers[l].Reset(e.vkCtx)
+				st.kvLayers[l].Reset(e.hsaCtx)
 			}
 			if l < len(st.sealLayers) && st.sealLayers[l] != nil {
-				st.sealLayers[l].Reset(e.vkCtx)
+				st.sealLayers[l].Reset(e.hsaCtx)
 			}
 		}
 	}
-	if e.vkCtx == nil || e.pipeZeroBuf == nil || e.cbA == nil {
+	if e.hsaCtx == nil || e.pipeZeroBuf == nil || e.cbA == nil {
 		return
 	}
-	if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
-		return
-	}
+	e.hsaCtx.BeginCmd(e.cbA)
 	if b := st.pleConvHistBuf; b != nil {
 		cnt := uint32(b.Size / 4)
-		pc := spirv.ElemPushConst{AAddr: b.BDA, Count: cnt}
-		e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (cnt+255)/256, 1, 1)
+		pc := isa.ElemPushConst{AAddr: b.Addr, Count: cnt}
+		_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (cnt+255)/256, 1, 1)
 	}
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if !e.layers[l].isQSA {
 			if b := st.gdnStateBufs[l]; b != nil {
 				cnt := uint32(b.Size / 4)
-				pc := spirv.ElemPushConst{AAddr: b.BDA, Count: cnt}
-				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (cnt+255)/256, 1, 1)
+				pc := isa.ElemPushConst{AAddr: b.Addr, Count: cnt}
+				_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (cnt+255)/256, 1, 1)
 			}
 			if b := st.gdnHistBufs[l]; b != nil {
 				cnt := uint32(b.Size / 4)
-				pc := spirv.ElemPushConst{AAddr: b.BDA, Count: cnt}
-				e.vkCtx.CmdBindDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (cnt+255)/256, 1, 1)
+				pc := isa.ElemPushConst{AAddr: b.Addr, Count: cnt}
+				_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (cnt+255)/256, 1, 1)
 			}
 		}
 	}
-	_ = e.vkCtx.EndCmd(e.cbA)
-	_ = e.vkCtx.SubmitAndWait(0, e.cbA)
+	_ = e.hsaCtx.EndCmd(e.cbA)
+	_ = e.hsaCtx.SubmitAndWait(0, e.cbA)
 }
 
 func (e *Engine) lutFor(t gguf.TensorType) (uint64, uint64) {
@@ -2785,26 +2733,26 @@ func (e *Engine) lutForUniqGateUp(t gguf.TensorType) (uint64, uint64) {
 	}
 }
 
-func (e *Engine) cmdMatVec(cb *vk.CommandBuffer, gt gpuTensor, xBDA, yBDA uint64, scale float32, accum uint32) {
+func (e *Engine) cmdMatVec(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA uint64, scale float32, accum uint32) {
 	l1, l2 := e.lutFor(gt.typ)
-	pc := spirv.MatVecPushConst{
+	pc := isa.MatVecPushConst{
 		WAddr: gt.bda, XAddr: xBDA, YAddr: yBDA,
 		LutAddr: l1, Lut2Addr: l2,
 		Rows: gt.rows, Cols: gt.cols,
 		Scale: scale, Accum: accum,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.matVecPipes[gt.typ], unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (gt.rows+3)/4, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.matVecPipes[gt.typ], unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+3)/4, 1, 1)
 }
 
-func (e *Engine) cmdMatVecRaw(cb *vk.CommandBuffer, typ gguf.TensorType, wBDA uint64, rows, cols uint32, xBDA, yBDA uint64, scale float32, accum uint32) {
+func (e *Engine) cmdMatVecRaw(cb *hsa.PM4Recorder, typ gguf.TensorType, wBDA uint64, rows, cols uint32, xBDA, yBDA uint64, scale float32, accum uint32) {
 	l1, l2 := e.lutFor(typ)
-	pc := spirv.MatVecPushConst{
+	pc := isa.MatVecPushConst{
 		WAddr: wBDA, XAddr: xBDA, YAddr: yBDA,
 		LutAddr: l1, Lut2Addr: l2,
 		Rows: rows, Cols: cols,
 		Scale: scale, Accum: accum,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.matVecPipes[typ], unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), (rows+3)/4, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.matVecPipes[typ], unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (rows+3)/4, 1, 1)
 }
 
 func (e *Engine) pleHashKeys(tokens []int32, pos int) (k2, k3 uint64) {
@@ -3359,7 +3307,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		}
 		if idx, ok := penIdx[tok]; ok {
 			e.hPenaltyEntries[idx*2+1] = uint32(genCounts[tok])
-		} else if penCount < spirv.GPUSampleMaxPenalties {
+		} else if penCount < isa.GPUSampleMaxPenalties {
 			penIdx[tok] = penCount
 			e.hPenaltyEntries[penCount*2] = uint32(tok)
 			e.hPenaltyEntries[penCount*2+1] = uint32(genCounts[tok])
@@ -3546,7 +3494,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 							drafts = md
 							if e.mtp.lastDraftDistSteps > 0 && e.mtp.scDraftDist != nil {
 								draftDistSteps = e.mtp.lastDraftDistSteps
-								draftDistBDA = e.mtp.scDraftDist.BDA
+								draftDistBDA = e.mtp.scDraftDist.Addr
 							}
 							// Phase 22 Hybrid MTP+Suffix Extension: if MTP's drafted tail lands on a high-confidence 6+-gram
 							// from the prompt or prior output, extend for FREE (capped to T<=8 to stay on 1-CB VkEvent Chain47!).
@@ -3624,7 +3572,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					vr = speculative.VerifyWindowStochastic(
 						winLogits, e.Cfg.VocabSize, drafts, basePos, inThinking, hasThinkTempSplit,
 						func(row []float32, draftTok int32, inThink bool, pos uint64) (bool, int32) {
-							var qDist *spirv.DraftDistStep
+							var qDist *isa.DraftDistStep
 							stepIdx := int(pos - (basePos + 1))
 							if stepIdx >= 0 && stepIdx < draftDistSteps && e.mtp != nil && e.mtp.hDraftDist != nil {
 								qDist = &e.mtp.hDraftDist[stepIdx]

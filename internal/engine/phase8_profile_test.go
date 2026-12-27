@@ -113,7 +113,7 @@ func TestPhase8PrefillProfile(t *testing.T) {
 	}
 
 	// 2. Instrumented 10ns GPU dispatch profiling at 4K and 18K
-	gp, err := NewGPUProfiler(eng.vkCtx, 32768)
+	gp, err := NewGPUProfiler(eng.hsaCtx, 32768)
 	if err != nil {
 		t.Fatalf("NewGPUProfiler: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestPhase8DecodeProfile(t *testing.T) {
 	runClean("JSON WideSuffix (p2)", pEdit, 96, false)
 
 	// 2. Instrumented 10ns GPU dispatch profiling
-	gp, err := NewGPUProfiler(eng.vkCtx, 32768)
+	gp, err := NewGPUProfiler(eng.hsaCtx, 32768)
 	if err != nil {
 		t.Fatalf("NewGPUProfiler: %v", err)
 	}
