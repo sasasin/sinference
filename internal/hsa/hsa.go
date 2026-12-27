@@ -1,0 +1,689 @@
+package hsa
+
+/*
+#cgo LDFLAGS: -ldl
+#include "hsa_loader.h"
+#include <stdlib.h>
+*/
+import "C"
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"unsafe"
+
+	"github.com/sasasin/sinference/internal/rdna4"
+)
+
+// Fence scope constants for AQL and PM4_IB packets.
+const (
+	FenceNone   uint16 = 0
+	FenceAgent  uint16 = 1
+	FenceSystem uint16 = 2
+)
+
+// DefaultTimeoutSeconds is the default GPU synchronization timeout.
+const DefaultTimeoutSeconds uint64 = 5
+
+// TimeoutTicks converts seconds to HSA system timestamp ticks.
+func (c *Context) TimeoutTicks(seconds uint64) uint64 {
+	freq := c.Info.TimestampFreq
+	if freq == 0 {
+		freq = 1_000_000_000
+	}
+	return seconds * freq
+}
+
+// DefaultSDMAEngine returns a single valid SDMA engine bit (lowest set bit of SDMAEngineMask),
+// or 0 to let ROCr pick automatically.
+func (c *Context) DefaultSDMAEngine() uint32 {
+	m := c.Info.SDMAEngineMask
+	if m == 0 {
+		return 0
+	}
+	return m & -m
+}
+
+// Info describes the discovered AMD HSA GPU environment.
+type Info struct {
+	HSASoPath            string
+	GPUName              string
+	CUCount              uint32
+	WaveSize             uint32
+	MaxQueues            uint32
+	PCIDomain            uint32
+	PCIBDFID             uint32
+	VRAMBytes            uint64
+	TimestampFreq        uint64
+	HasFineVRAM          bool
+	SDMAEngineMask       uint32
+	VRAMAccessFromCPU    uint64
+	DRMCardSysfsDir      string // e.g. /sys/class/drm/card1/device
+}
+
+// VRAMBudget reports live VRAM usage from Linux AMDGPU DRM sysfs.
+type VRAMBudget struct {
+	TotalBytes uint64
+	UsedBytes  uint64
+	FreeBytes  uint64
+}
+
+// DispatchTiming holds hardware 10 ns GPU dispatch timestamps.
+type DispatchTiming struct {
+	StartTicks uint64
+	EndTicks   uint64
+	ElapsedUS  float64
+}
+
+// Context manages a live Raw HSA session and GPU resources.
+type Context struct {
+	Info Info
+	mu   sync.Mutex
+	closed bool
+}
+
+// NewContext initializes libhsa-runtime64.so.1 via dlopen and discovers the gfx1201 GPU.
+func NewContext() (*Context, error) {
+	var env C.HsaEnv
+	if C.hsa_rt_init(&env) != 0 {
+		return nil, fmt.Errorf("hsa.NewContext: %s", C.GoString(&env.err[0]))
+	}
+	info := Info{
+		HSASoPath:         C.GoString(&env.hsa_so_path[0]),
+		GPUName:           C.GoString(&env.gpu_name[0]),
+		CUCount:           uint32(env.gpu_cu_count),
+		WaveSize:          uint32(env.gpu_wave_size),
+		MaxQueues:         uint32(env.gpu_max_queues),
+		PCIDomain:         uint32(env.gpu_pci_domain),
+		PCIBDFID:          uint32(env.gpu_pci_bdfid),
+		VRAMBytes:         uint64(env.gpu_vram_bytes),
+		TimestampFreq:     uint64(env.timestamp_freq),
+		HasFineVRAM:       env.gpu_has_fine_pool != 0,
+		SDMAEngineMask:    uint32(env.sdma_engine_mask),
+		VRAMAccessFromCPU: uint64(env.gpu_pool_access_from_cpu),
+	}
+	info.DRMCardSysfsDir = findDRMCardDir(info.PCIDomain, info.PCIBDFID)
+	return &Context{Info: info}, nil
+}
+
+// Close shuts down the HSA runtime reference.
+func (c *Context) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed {
+		C.hsa_rt_shutdown()
+		c.closed = true
+	}
+}
+
+func findDRMCardDir(domain, bdfid uint32) string {
+	bus := (bdfid >> 8) & 0xFF
+	dev := (bdfid >> 3) & 0x1F
+	fn := bdfid & 0x7
+	wantSlot := fmt.Sprintf("PCI_SLOT_NAME=%04x:%02x:%02x.%x", domain, bus, dev, fn)
+
+	matches, err := filepath.Glob("/sys/class/drm/card*/device/uevent")
+	if err != nil {
+		return ""
+	}
+	for _, uev := range matches {
+		b, err := os.ReadFile(uev)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.TrimSpace(line) == wantSlot {
+				return filepath.Dir(uev)
+			}
+		}
+	}
+	return ""
+}
+
+// QueryVRAMBudget reads live total/used VRAM from Linux AMDGPU DRM sysfs.
+func (c *Context) QueryVRAMBudget() (VRAMBudget, error) {
+	if c.Info.DRMCardSysfsDir == "" {
+		return VRAMBudget{}, fmt.Errorf("hsa.QueryVRAMBudget: DRM sysfs device directory not found")
+	}
+	readU64 := func(name string) (uint64, error) {
+		b, err := os.ReadFile(filepath.Join(c.Info.DRMCardSysfsDir, name))
+		if err != nil {
+			return 0, err
+		}
+		return strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	}
+	total, err := readU64("mem_info_vram_total")
+	if err != nil {
+		return VRAMBudget{}, err
+	}
+	used, err := readU64("mem_info_vram_used")
+	if err != nil {
+		return VRAMBudget{}, err
+	}
+	var free uint64
+	if total > used {
+		free = total - used
+	}
+	return VRAMBudget{TotalBytes: total, UsedBytes: used, FreeBytes: free}, nil
+}
+
+// =========================================================================
+// Executables & Kernels
+// =========================================================================
+
+// Executable represents a frozen AMDHSA code object loaded on the GPU.
+type Executable struct {
+	handle   uint64
+	LoadBase uint64
+	LoadSize uint64
+	elf      []byte // retained for InspectKD lookup
+}
+
+// Kernel is a resolved GPU compute kernel runnable via both AQL and PM4_IB.
+type Kernel struct {
+	Name         string
+	KernelObject uint64 // 64-byte Kernel Descriptor VA (for AQL)
+	EntryVA      uint64 // .text entry VA (for PM4_IB SET_SH_REG)
+	Rsrc1        uint32 // COMPUTE_PGM_RSRC1
+	Rsrc2        uint32 // COMPUTE_PGM_RSRC2 (without LDS_SIZE)
+	Rsrc2WithLDS uint32 // COMPUTE_PGM_RSRC2 with static LDS_SIZE bits [23:15] populated for PM4_IB
+	Rsrc3        uint32 // COMPUTE_PGM_RSRC3
+	LDSBytes     uint32
+	KernargSize  uint32
+	PrivateSize  uint32
+	CodeSize     uint32
+}
+
+// LoadExecutable loads a single- or multi-kernel .hsaco ELF binary onto the GPU.
+func (c *Context) LoadExecutable(elf []byte) (*Executable, error) {
+	if len(elf) == 0 {
+		return nil, fmt.Errorf("hsa.LoadExecutable: empty ELF")
+	}
+	var out C.HsaExecutable
+	var errBuf [256]C.char
+	if C.hsa_rt_load_executable(unsafe.Pointer(&elf[0]), C.size_t(len(elf)), &out, &errBuf[0], 256) != 0 {
+		return nil, fmt.Errorf("hsa.LoadExecutable: %s", C.GoString(&errBuf[0]))
+	}
+	elfCopy := make([]byte, len(elf))
+	copy(elfCopy, elf)
+	return &Executable{
+		handle:   uint64(out.executable),
+		LoadBase: uint64(out.load_base),
+		LoadSize: uint64(out.load_size),
+		elf:      elfCopy,
+	}, nil
+}
+
+// ResolveKernel resolves kernel name (without ".kd" suffix, e.g. "gemm_s8") from
+// the loaded executable and populates both AQL and PM4_IB dispatch descriptors.
+func (e *Executable) ResolveKernel(name string) (*Kernel, error) {
+	symName := name
+	if !strings.HasSuffix(symName, ".kd") {
+		symName += ".kd"
+	}
+	var sym C.HsaKernelSymbol
+	var errBuf [256]C.char
+	cs := C.CString(symName)
+	defer C.free(unsafe.Pointer(cs))
+	if C.hsa_rt_resolve_symbol(C.uint64_t(e.handle), cs, &sym, &errBuf[0], 256) != 0 {
+		return nil, fmt.Errorf("hsa.ResolveKernel(%s): %s", symName, C.GoString(&errBuf[0]))
+	}
+	kd, err := rdna4.InspectKD(e.elf, symName)
+	if err != nil {
+		return nil, fmt.Errorf("hsa.ResolveKernel(%s): %w", symName, err)
+	}
+	ldsBlocks := (kd.LDSBytes + 511) / 512
+	return &Kernel{
+		Name:         strings.TrimSuffix(symName, ".kd"),
+		KernelObject: uint64(sym.kernel_object),
+		EntryVA:      uint64(int64(sym.kernel_object) + kd.EntryOffset),
+		Rsrc1:        kd.Rsrc1,
+		Rsrc2:        kd.Rsrc2,
+		Rsrc2WithLDS: kd.Rsrc2 | ((ldsBlocks & 0x1FF) << 15),
+		Rsrc3:        kd.Rsrc3,
+		LDSBytes:     uint32(sym.group_size),
+		KernargSize:  uint32(sym.kernarg_size),
+		PrivateSize:  uint32(sym.private_size),
+		CodeSize:     kd.CodeSize,
+	}, nil
+}
+
+// Destroy unloads the executable from the GPU.
+func (e *Executable) Destroy() {
+	if e != nil && e.handle != 0 {
+		C.hsa_rt_unload_executable(C.uint64_t(e.handle))
+		e.handle = 0
+		e.elf = nil
+	}
+}
+
+// LoadKernel is a convenience wrapper for single-kernel .hsaco binaries.
+func (c *Context) LoadKernel(elf []byte, name string) (*Executable, *Kernel, error) {
+	ex, err := c.LoadExecutable(elf)
+	if err != nil {
+		return nil, nil, err
+	}
+	k, err := ex.ResolveKernel(name)
+	if err != nil {
+		ex.Destroy()
+		return nil, nil, err
+	}
+	return ex, k, nil
+}
+
+// =========================================================================
+// Memory Buffers & Kernarg Arena
+// =========================================================================
+
+type BufferKind int
+
+const (
+	BufVRAM BufferKind = iota
+	BufVRAMExec
+	BufHostFine
+	BufKernarg
+	BufLockedHost
+)
+
+// Buffer represents a GPU-accessible memory allocation with a flat 64-bit VA.
+type Buffer struct {
+	Ptr      unsafe.Pointer
+	Addr     uint64
+	Size     uint64
+	Kind     BufferKind
+	hostOrig unsafe.Pointer // non-nil only for BufLockedHost
+}
+
+func (c *Context) AllocVRAM(bytes uint64) (*Buffer, error) {
+	p := C.hsa_rt_alloc_vram(C.size_t(bytes))
+	if p == nil {
+		return nil, fmt.Errorf("hsa.AllocVRAM(%d): allocation failed", bytes)
+	}
+	return &Buffer{Ptr: p, Addr: uint64(uintptr(p)), Size: bytes, Kind: BufVRAM}, nil
+}
+
+// AllocVRAMExec allocates executable GPU VRAM required for gfx1201 PM4 Indirect Buffers.
+// Enables CPU access so Go can copy PM4 command words directly into the IB.
+func (c *Context) AllocVRAMExec(bytes uint64) (*Buffer, error) {
+	p := C.hsa_rt_alloc_vram_exec(C.size_t(bytes))
+	if p == nil {
+		return nil, fmt.Errorf("hsa.AllocVRAMExec(%d): allocation failed", bytes)
+	}
+	if rc := C.hsa_rt_allow_cpu_access(p); rc != 0 {
+		C.hsa_rt_free(p)
+		return nil, fmt.Errorf("hsa.AllocVRAMExec: allow_cpu_access failed: 0x%x", uint32(rc))
+	}
+	return &Buffer{Ptr: p, Addr: uint64(uintptr(p)), Size: bytes, Kind: BufVRAMExec}, nil
+}
+
+func (c *Context) AllocHostFine(bytes uint64) (*Buffer, error) {
+	p := C.hsa_rt_alloc_host_fine(C.size_t(bytes))
+	if p == nil {
+		return nil, fmt.Errorf("hsa.AllocHostFine(%d): allocation failed", bytes)
+	}
+	return &Buffer{Ptr: p, Addr: uint64(uintptr(p)), Size: bytes, Kind: BufHostFine}, nil
+}
+
+func (c *Context) AllocKernarg(bytes uint64) (*Buffer, error) {
+	p := C.hsa_rt_alloc_kernarg(C.size_t(bytes))
+	if p == nil {
+		return nil, fmt.Errorf("hsa.AllocKernarg(%d): allocation failed", bytes)
+	}
+	return &Buffer{Ptr: p, Addr: uint64(uintptr(p)), Size: bytes, Kind: BufKernarg}, nil
+}
+
+// LockHostMemory pins an existing host memory range (e.g. mmap HugePage) for zero-copy GPU DMA/access.
+func (c *Context) LockHostMemory(hostPtr unsafe.Pointer, bytes uint64) (*Buffer, error) {
+	var dev unsafe.Pointer
+	if rc := C.hsa_rt_memory_lock(hostPtr, C.size_t(bytes), &dev); rc != 0 {
+		return nil, fmt.Errorf("hsa.LockHostMemory(%d): rc=0x%x", bytes, uint32(rc))
+	}
+	return &Buffer{Ptr: dev, Addr: uint64(uintptr(dev)), Size: bytes, Kind: BufLockedHost, hostOrig: hostPtr}, nil
+}
+
+// AllowCPUAccess grants CPU ReBAR access to a BufVRAM allocation.
+// WARNING: Do not call on hot compute VRAM tensors; KFD downgrades MTYPE to coherent.
+func (b *Buffer) AllowCPUAccess() error {
+	if rc := C.hsa_rt_allow_cpu_access(b.Ptr); rc != 0 {
+		return fmt.Errorf("hsa.AllowCPUAccess: rc=0x%x", uint32(rc))
+	}
+	return nil
+}
+
+func (b *Buffer) Bytes() []byte {
+	return unsafe.Slice((*byte)(b.Ptr), b.Size)
+}
+
+func (b *Buffer) U32Slice() []uint32 {
+	return unsafe.Slice((*uint32)(b.Ptr), b.Size/4)
+}
+
+func (b *Buffer) U64Slice() []uint64 {
+	return unsafe.Slice((*uint64)(b.Ptr), b.Size/8)
+}
+
+func (b *Buffer) F32Slice() []float32 {
+	return unsafe.Slice((*float32)(b.Ptr), b.Size/4)
+}
+
+func (b *Buffer) Free() {
+	if b == nil || b.Ptr == nil {
+		return
+	}
+	if b.Kind == BufLockedHost {
+		C.hsa_rt_memory_unlock(b.hostOrig)
+	} else {
+		C.hsa_rt_free(b.Ptr)
+	}
+	b.Ptr = nil
+	b.Addr = 0
+}
+
+// KernargArena is a 64-byte-aligned bump allocator over a single BufKernarg slab.
+// Eliminates per-dispatch HSA pool allocations on hot Decode/Prefill paths.
+type KernargArena struct {
+	buf *Buffer
+	off uint64
+}
+
+func (c *Context) NewKernargArena(capacityBytes uint64) (*KernargArena, error) {
+	if capacityBytes < 4096 {
+		capacityBytes = 4096
+	}
+	b, err := c.AllocKernarg(capacityBytes)
+	if err != nil {
+		return nil, err
+	}
+	return &KernargArena{buf: b}, nil
+}
+
+func (a *KernargArena) Reset() { a.off = 0 }
+
+func (a *KernargArena) Free() {
+	if a != nil && a.buf != nil {
+		a.buf.Free()
+		a.buf = nil
+	}
+}
+
+// Alloc reserves n bytes (64-byte aligned) and returns the host/GPU pointer and VA.
+func (a *KernargArena) Alloc(n uint64) (unsafe.Pointer, uint64, error) {
+	aligned := (n + 63) &^ 63
+	if aligned == 0 {
+		aligned = 64
+	}
+	if a.off+aligned > a.buf.Size {
+		return nil, 0, fmt.Errorf("hsa.KernargArena: overflow (%d + %d > %d)", a.off, aligned, a.buf.Size)
+	}
+	p := unsafe.Add(a.buf.Ptr, a.off)
+	va := a.buf.Addr + a.off
+	a.off += aligned
+	return p, va, nil
+}
+
+// Write copies size bytes from src into a fresh 64-byte-aligned kernarg slot.
+func (a *KernargArena) Write(src unsafe.Pointer, size uint64) (unsafe.Pointer, uint64, error) {
+	p, va, err := a.Alloc(size)
+	if err != nil {
+		return nil, 0, err
+	}
+	copy(unsafe.Slice((*byte)(p), size), unsafe.Slice((*byte)(src), size))
+	return p, va, nil
+}
+
+// =========================================================================
+// Signals, Queues & SDMA
+// =========================================================================
+
+// Signal wraps an HSA completion/synchronization signal.
+type Signal struct {
+	handle uint64
+}
+
+func (c *Context) CreateSignal(initial int64) (*Signal, error) {
+	h := uint64(C.hsa_rt_signal_create(C.int64_t(initial)))
+	if h == 0 {
+		return nil, fmt.Errorf("hsa.CreateSignal failed")
+	}
+	return &Signal{handle: h}, nil
+}
+
+func (s *Signal) Destroy() {
+	if s != nil && s.handle != 0 {
+		C.hsa_rt_signal_destroy(C.uint64_t(s.handle))
+		s.handle = 0
+	}
+}
+
+func (s *Signal) StoreRelease(val int64) {
+	C.hsa_rt_signal_store_release(C.uint64_t(s.handle), C.int64_t(val))
+}
+
+func (s *Signal) LoadAcquire() int64 {
+	return int64(C.hsa_rt_signal_load_acquire(C.uint64_t(s.handle)))
+}
+
+// WaitZero spins or blocks until the signal reaches 0, returning an error on timeout.
+func (s *Signal) WaitZero(timeoutTicks uint64, activeSpin bool) error {
+	spin := 0
+	if activeSpin {
+		spin = 1
+	}
+	v := int64(C.hsa_rt_signal_wait_eq(C.uint64_t(s.handle), 0, C.uint64_t(timeoutTicks), C.int(spin)))
+	if v != 0 {
+		return fmt.Errorf("hsa.Signal.WaitZero: timed out (remaining=%d)", v)
+	}
+	return nil
+}
+
+func (s *Signal) DispatchTime() (DispatchTiming, error) {
+	var tm C.HsaDispatchTiming
+	if C.hsa_rt_signal_dispatch_time(C.uint64_t(s.handle), &tm) != 0 {
+		return DispatchTiming{}, fmt.Errorf("hsa.Signal.DispatchTime: unavailable")
+	}
+	return DispatchTiming{
+		StartTicks: uint64(tm.start_ticks),
+		EndTicks:   uint64(tm.end_ticks),
+		ElapsedUS:  float64(tm.elapsed_us),
+	}, nil
+}
+
+// Queue wraps an HSA AQL user-mode hardware queue.
+type Queue struct {
+	ctx *Context
+	ptr unsafe.Pointer
+	sig *Signal // reusable sync signal
+}
+
+func (c *Context) CreateQueue(size uint32, profiling bool) (*Queue, error) {
+	en := 0
+	if profiling {
+		en = 1
+	}
+	p := C.hsa_rt_queue_create(C.uint32_t(size), C.int(en))
+	if p == nil {
+		return nil, fmt.Errorf("hsa.CreateQueue(%d) failed", size)
+	}
+	sig, err := c.CreateSignal(1)
+	if err != nil {
+		C.hsa_rt_queue_destroy(p)
+		return nil, err
+	}
+	return &Queue{ctx: c, ptr: p, sig: sig}, nil
+}
+
+func (q *Queue) Destroy() {
+	if q == nil {
+		return
+	}
+	if q.sig != nil {
+		q.sig.Destroy()
+		q.sig = nil
+	}
+	if q.ptr != nil {
+		C.hsa_rt_queue_destroy(q.ptr)
+		q.ptr = nil
+	}
+}
+
+// DispatchAQLAsync enqueues a single AQL kernel dispatch packet and rings the doorbell.
+// Note: gridX/Y/Z are TOTAL WORK-ITEMS (workgroups * wgSize), matching HSA AQL convention.
+func (q *Queue) DispatchAQLAsync(
+	k *Kernel,
+	gridX, gridY, gridZ uint32,
+	wgX, wgY, wgZ uint16,
+	ldsBytes uint32,
+	kernarg unsafe.Pointer,
+	barrier bool,
+	acq, rel uint16,
+	compSig *Signal,
+) error {
+	b := 0
+	if barrier {
+		b = 1
+	}
+	var sh uint64
+	if compSig != nil {
+		sh = compSig.handle
+	}
+	if C.hsa_rt_dispatch_aql_async(
+		q.ptr, C.uint64_t(k.KernelObject),
+		C.uint32_t(gridX), C.uint32_t(gridY), C.uint32_t(gridZ),
+		C.uint16_t(wgX), C.uint16_t(wgY), C.uint16_t(wgZ),
+		C.uint32_t(ldsBytes), kernarg, C.int(b), C.uint16_t(acq), C.uint16_t(rel),
+		C.uint64_t(sh),
+	) != 0 {
+		return fmt.Errorf("hsa.DispatchAQLAsync failed")
+	}
+	return nil
+}
+
+// DispatchAQLSync enqueues an AQL kernel dispatch and waits for completion.
+func (q *Queue) DispatchAQLSync(
+	k *Kernel,
+	gridX, gridY, gridZ uint32,
+	wgX, wgY, wgZ uint16,
+	ldsBytes uint32,
+	kernarg unsafe.Pointer,
+	acq, rel uint16,
+) (DispatchTiming, error) {
+	q.sig.StoreRelease(1)
+	if err := q.DispatchAQLAsync(k, gridX, gridY, gridZ, wgX, wgY, wgZ, ldsBytes, kernarg, true, acq, rel, q.sig); err != nil {
+		return DispatchTiming{}, err
+	}
+	if err := q.sig.WaitZero(q.ctx.TimeoutTicks(DefaultTimeoutSeconds), true); err != nil {
+		return DispatchTiming{}, fmt.Errorf("hsa.DispatchAQLSync(%s): %w", k.Name, err)
+	}
+	tm, _ := q.sig.DispatchTime()
+	return tm, nil
+}
+
+// EnqueueBarrierAND inserts an AQL BARRIER_AND packet waiting on up to 5 HSA signals.
+func (q *Queue) EnqueueBarrierAND(deps []*Signal, compSig *Signal) error {
+	if len(deps) > 5 {
+		return fmt.Errorf("hsa.EnqueueBarrierAND: max 5 dep signals, got %d", len(deps))
+	}
+	var dh [5]C.uint64_t
+	for i, s := range deps {
+		dh[i] = C.uint64_t(s.handle)
+	}
+	var sh uint64
+	if compSig != nil {
+		sh = compSig.handle
+	}
+	var depPtr *C.uint64_t
+	if len(deps) > 0 {
+		depPtr = &dh[0]
+	}
+	if C.hsa_rt_queue_barrier_and(q.ptr, depPtr, C.int(len(deps)), C.uint64_t(sh)) != 0 {
+		return fmt.Errorf("hsa.EnqueueBarrierAND failed")
+	}
+	return nil
+}
+
+// DispatchPM4IBAsync submits a pre-recorded PM4 Indirect Buffer packet to this AQL queue.
+func (q *Queue) DispatchPM4IBAsync(ibPtr unsafe.Pointer, ibDwords uint32, barrier bool, acq, rel uint16, compSig *Signal) error {
+	b := 0
+	if barrier {
+		b = 1
+	}
+	var sh uint64
+	if compSig != nil {
+		sh = compSig.handle
+	}
+	if C.hsa_rt_dispatch_pm4_ib_async(q.ptr, ibPtr, C.uint32_t(ibDwords), C.int(b), C.uint16_t(acq), C.uint16_t(rel), C.uint64_t(sh)) != 0 {
+		return fmt.Errorf("hsa.DispatchPM4IBAsync failed (dwords=%d)", ibDwords)
+	}
+	return nil
+}
+
+// DispatchPM4IBSync submits a PM4 Indirect Buffer and waits for completion.
+func (q *Queue) DispatchPM4IBSync(ibPtr unsafe.Pointer, ibDwords uint32, acq, rel uint16) (DispatchTiming, error) {
+	q.sig.StoreRelease(1)
+	if err := q.DispatchPM4IBAsync(ibPtr, ibDwords, true, acq, rel, q.sig); err != nil {
+		return DispatchTiming{}, err
+	}
+	if err := q.sig.WaitZero(q.ctx.TimeoutTicks(DefaultTimeoutSeconds), true); err != nil {
+		return DispatchTiming{}, fmt.Errorf("hsa.DispatchPM4IBSync: %w", err)
+	}
+	tm, _ := q.sig.DispatchTime()
+	return tm, nil
+}
+
+// SDMACopyAsync launches an asynchronous SDMA engine transfer (H2D, D2H, or D2D)
+// that overlaps concurrently with compute queues.
+func (c *Context) SDMACopyAsync(
+	dst unsafe.Pointer, dstIsGPU bool,
+	src unsafe.Pointer, srcIsGPU bool,
+	bytes uint64,
+	engineMask uint32,
+	deps []*Signal,
+	compSig *Signal,
+) error {
+	dg, sg := 0, 0
+	if dstIsGPU {
+		dg = 1
+	}
+	if srcIsGPU {
+		sg = 1
+	}
+	var dh [8]C.uint64_t
+	if len(deps) > len(dh) {
+		return fmt.Errorf("hsa.SDMACopyAsync: max %d dep signals", len(dh))
+	}
+	for i, s := range deps {
+		dh[i] = C.uint64_t(s.handle)
+	}
+	var depPtr *C.uint64_t
+	if len(deps) > 0 {
+		depPtr = &dh[0]
+	}
+	rc := C.hsa_rt_sdma_copy_async(
+		dst, C.int(dg), src, C.int(sg), C.size_t(bytes),
+		C.uint32_t(engineMask), depPtr, C.int(len(deps)), C.uint64_t(compSig.handle),
+	)
+	if rc != 0 {
+		return fmt.Errorf("hsa.SDMACopyAsync: rc=0x%x", uint32(rc))
+	}
+	return nil
+}
+
+// SDMACopySync performs a blocking SDMA transfer.
+func (c *Context) SDMACopySync(dst unsafe.Pointer, dstIsGPU bool, src unsafe.Pointer, srcIsGPU bool, bytes uint64, engineMask uint32) error {
+	sig, err := c.CreateSignal(1)
+	if err != nil {
+		return err
+	}
+	defer sig.Destroy()
+	if err := c.SDMACopyAsync(dst, dstIsGPU, src, srcIsGPU, bytes, engineMask, nil, sig); err != nil {
+		return err
+	}
+	if err := sig.WaitZero(c.TimeoutTicks(DefaultTimeoutSeconds), true); err != nil {
+		return err
+	}
+	return nil
+}
