@@ -30,12 +30,44 @@ const (
 const DefaultTimeoutSeconds uint64 = 5
 
 // TimeoutTicks converts seconds to HSA system timestamp ticks.
+const (
+	// MaxWaitTimeoutSeconds caps all GPU hardware signal waits so a GPU hang or
+	// deadlock can never block the host forever.
+	MaxWaitTimeoutSeconds uint64 = 60
+)
+
+// TimeoutTicks converts seconds to HSA system-clock ticks for Signal.WaitZero,
+// clamping 0 or values exceeding MaxWaitTimeoutSeconds to MaxWaitTimeoutSeconds.
 func (c *Context) TimeoutTicks(seconds uint64) uint64 {
+	if seconds == 0 || seconds > MaxWaitTimeoutSeconds {
+		seconds = MaxWaitTimeoutSeconds
+	}
 	freq := c.Info.TimestampFreq
 	if freq == 0 {
 		freq = 1_000_000_000
 	}
 	return seconds * freq
+}
+
+// TimeoutTicksNS converts nanoseconds to bounded finite HSA system-clock ticks
+// (clamped to [1ms, MaxWaitTimeoutSeconds]; 0 defaults to MaxWaitTimeoutSeconds).
+func (c *Context) TimeoutTicksNS(ns uint64) uint64 {
+	const maxNS = MaxWaitTimeoutSeconds * 1_000_000_000
+	if ns == 0 || ns > maxNS {
+		ns = maxNS
+	}
+	freq := c.Info.TimestampFreq
+	if freq == 0 {
+		freq = 1_000_000_000
+	}
+	// Avoid uint64 overflow: split whole seconds and sub-second nanoseconds.
+	secs := ns / 1_000_000_000
+	remNS := ns % 1_000_000_000
+	ticks := secs*freq + (remNS*freq)/1_000_000_000
+	if ticks == 0 {
+		ticks = 1
+	}
+	return ticks
 }
 
 // DefaultSDMAEngine returns a single valid SDMA engine bit (lowest set bit of SDMAEngineMask),
@@ -217,11 +249,12 @@ type Kernel struct {
 	Rsrc2        uint32 // COMPUTE_PGM_RSRC2 (without LDS_SIZE)
 	Rsrc2WithLDS uint32 // COMPUTE_PGM_RSRC2 with static LDS_SIZE bits [23:15] populated for PM4_IB
 	Rsrc3        uint32 // COMPUTE_PGM_RSRC3
-	LDSBytes     uint32
-	KernargSize  uint32
-	PrivateSize  uint32
-	CodeSize     uint32
-	LocalX       uint32 // workgroup local_size_x (from rdna4.KernelSpec.MaxWGSize)
+	LDSBytes       uint32
+	KernargSize    uint32
+	MinKernargSize uint32 // max(Offset+Size) across KernelSpec.KernargFields (0 if unknown)
+	PrivateSize    uint32
+	CodeSize       uint32
+	LocalX         uint32 // workgroup local_size_x (from rdna4.KernelSpec.MaxWGSize)
 	VGPRCount    uint32
 	SGPRCount    uint32
 	exec         *Executable // non-nil when owned by LoadSpec
@@ -238,7 +271,10 @@ func (k *Kernel) Destroy() {
 // LoadSpec compiles a single rdna4.KernelSpec into an AMDHSA v6 .hsaco, loads it onto the GPU,
 // and resolves the Kernel with its exact LocalX / VGPRCount / SGPRCount metadata.
 func (c *Context) LoadSpec(spec rdna4.KernelSpec) (*Kernel, error) {
-	elf := rdna4.BuildHSACO(spec)
+	elf, err := rdna4.BuildHSACOSafe(spec)
+	if err != nil {
+		return nil, err
+	}
 	ex, k, err := c.LoadKernel(elf, spec.Name)
 	if err != nil {
 		return nil, err
@@ -247,7 +283,14 @@ func (c *Context) LoadSpec(spec rdna4.KernelSpec) (*Kernel, error) {
 	if lx == 0 {
 		lx = 256
 	}
+	var minKA uint32
+	for _, f := range spec.KernargFields {
+		if end := f.Offset + f.Size; end > minKA {
+			minKA = end
+		}
+	}
 	k.LocalX = lx
+	k.MinKernargSize = minKA
 	k.VGPRCount = spec.VGPRCount
 	k.SGPRCount = spec.SGPRCount
 	k.exec = ex
@@ -557,6 +600,14 @@ func (s *Signal) LoadAcquire() int64 {
 
 // WaitZero spins or blocks until the signal reaches 0, returning an error on timeout.
 func (s *Signal) WaitZero(timeoutTicks uint64, activeSpin bool) error {
+	if s == nil || s.handle == 0 {
+		return fmt.Errorf("hsa.Signal.WaitZero: nil or destroyed signal")
+	}
+	// Never allow unlimited (~uint64(0)) or zero timeout waits on GPU signals.
+	const maxSafeTicks = uint64(60) * 1_000_000_000
+	if timeoutTicks == 0 || timeoutTicks == ^uint64(0) {
+		timeoutTicks = maxSafeTicks
+	}
 	spin := 0
 	if activeSpin {
 		spin = 1

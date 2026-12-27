@@ -616,8 +616,9 @@ func PrefillQSANormRoPEKVSpec() rdna4.KernelSpec {
 func QSAQuantPoolKS8Spec() rdna4.KernelSpec {
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32, ArgTypeU32,
+		ArgTypeF32, ArgTypeF32, ArgTypeU32, ArgTypeU64, ArgTypeF32, ArgTypeU32, ArgTypeU64,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 28, 32}
+	pcOffs := []uint32{0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 60, 64}
 	kb := NewKB("qsa_quant_pool_k_s8", 32, pcTypes, pcOffs)
 
 	b := kb.WGIdX()
@@ -1267,8 +1268,9 @@ func QSABlockScorerCoopV2Spec() rdna4.KernelSpec {
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32,
 		ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32,
+		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 92}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 92, 96, 104, 112, 120, 124}
 	kb := NewKB("qsa_block_scorer_coop_v2", 256, pcTypes, pcOffs)
 
 	smemK := kb.DeclareSharedU32(64 * 68)
@@ -1504,8 +1506,9 @@ func QSABlockScorerS8CoopV3Spec() rdna4.KernelSpec {
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32,
 		ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32,
+		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 92}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 92, 96, 104, 112, 120, 124}
 	kb := NewKB("qsa_block_scorer_s8_coop_v3", 256, pcTypes, pcOffs)
 
 	smemK := kb.DeclareSharedU32(128 * 34)
@@ -1820,8 +1823,9 @@ func QSATopKSelectV2Spec() rdna4.KernelSpec {
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32,
 		ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32, ArgTypeU64,
+		ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32,
 	}
-	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 92, 96}
+	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 92, 96, 104, 112, 120, 124}
 	kb := NewKB("qsa_topk_select_v2", 256, pcTypes, pcOffs)
 
 	smemHist := kb.DeclareSharedU32(2048)

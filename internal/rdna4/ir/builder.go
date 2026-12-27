@@ -11,9 +11,10 @@ type Builder struct {
 	Name        string
 	LocalX      uint32
 	KernargSize uint32
-	EnableWGIdY bool
-	EnableWGIdZ bool
-	WGPModeZero bool
+	EnableWGIdY            bool
+	EnableWGIdZ            bool
+	WGPModeZero            bool
+	AllowNonUniformBarrier bool // explicit escape hatch if a kernel proves uniformity externally
 
 	vals       []valMeta // 1-based (index 0 unused)
 	locals     []Type    // 0-based LocalVar.ID -> Type

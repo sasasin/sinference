@@ -233,21 +233,67 @@ type Timeline struct {
 	completed  uint64
 	maxIssued  uint64
 	pending    map[uint64]timelineEntry
+	waitRefs   map[*Signal]int // signals currently referenced by an in-progress cross-queue EnqueueBarrierAND
 	quarantine []retiredSignal
 	pool       []*Signal
 }
 
 func (c *Context) NewTimeline() *Timeline {
 	return &Timeline{
-		ctx:     c,
-		pending: make(map[uint64]timelineEntry, 16),
+		ctx:      c,
+		pending:  make(map[uint64]timelineEntry, 16),
+		waitRefs: make(map[*Signal]int, 16),
 	}
+}
+
+// checkRecycleSafeLocked enforces the signal lifetime invariant: a hardware Signal may only be
+// recycled or destroyed when its value is 0 (GPU completed), it is not in pending, and no
+// cross-queue EnqueueBarrierAND holds an active wait reference on it.
+func (t *Timeline) checkRecycleSafeLocked(s *Signal) error {
+	if s == nil {
+		return fmt.Errorf("hsa.Timeline: nil signal")
+	}
+	if v := s.LoadAcquire(); v != 0 {
+		return fmt.Errorf("hsa.Timeline: attempted reuse/destroy of incomplete signal (val=%d != 0)", v)
+	}
+	for k, e := range t.pending {
+		if e.sig == s {
+			return fmt.Errorf("hsa.Timeline: attempted reuse/destroy of signal still pending at timeline val=%d", k)
+		}
+	}
+	if refs := t.waitRefs[s]; refs > 0 {
+		return fmt.Errorf("hsa.Timeline: attempted reuse/destroy of signal with %d active cross-queue wait refs", refs)
+	}
+	return nil
+}
+
+// AssertDrained returns an error if any pending timeline signal is still non-zero or referenced.
+func (t *Timeline) AssertDrained() error {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k, e := range t.pending {
+		if v := e.sig.LoadAcquire(); v != 0 {
+			return fmt.Errorf("hsa.Timeline.AssertDrained: timeline val=%d (q=%d) still incomplete (sig=%d)", k, e.qIdx, v)
+		}
+	}
+	for _, refs := range t.waitRefs {
+		if refs > 0 {
+			return fmt.Errorf("hsa.Timeline.AssertDrained: %d active cross-queue wait refs remain", refs)
+		}
+	}
+	return nil
 }
 
 func (t *Timeline) allocSignalLocked() (*Signal, error) {
 	if n := len(t.pool); n > 0 {
 		s := t.pool[n-1]
 		t.pool = t.pool[:n-1]
+		if err := t.checkRecycleSafeLocked(s); err != nil {
+			return nil, err
+		}
 		s.StoreRelease(1)
 		return s, nil
 	}
@@ -264,6 +310,7 @@ func (t *Timeline) Destroy() {
 		e.sig.Destroy()
 	}
 	t.pending = nil
+	t.waitRefs = nil
 	for _, r := range t.quarantine {
 		r.sig.Destroy()
 	}
@@ -291,17 +338,36 @@ func (c *Context) SubmitTimeline(qIdx uint32, rec *PM4Recorder, waitTL *Timeline
 		waitTL.mu.Lock()
 		if ent, ok := waitTL.pending[waitVal]; ok && ent.sig != nil && ent.sig.LoadAcquire() != 0 {
 			if ent.qIdx != slot {
-				// Cross-queue dependency: emit hardware BARRIER_AND on waitSig.
-				// Same-queue FIFO order is already guaranteed by barrier=true on DispatchPM4IBAsync.
+				// Cross-queue dependency: hold waitRefs across EnqueueBarrierAND so no concurrent
+				// WaitTimeline can recycle or destroy waitSig before hardware consumes the barrier.
 				waitSig = ent.sig
+				waitTL.waitRefs[waitSig]++
 			}
 		}
 		waitTL.mu.Unlock()
+	}
+	if waitSig != nil {
+		defer func() {
+			waitTL.mu.Lock()
+			if waitTL.waitRefs != nil {
+				if waitTL.waitRefs[waitSig] <= 1 {
+					delete(waitTL.waitRefs, waitSig)
+				} else {
+					waitTL.waitRefs[waitSig]--
+				}
+			}
+			waitTL.mu.Unlock()
+		}()
 	}
 
 	var compSig *Signal
 	if sigTL != nil && sigVal > 0 {
 		sigTL.mu.Lock()
+		if existing, dup := sigTL.pending[sigVal]; dup && existing.sig != nil {
+			sigTL.mu.Unlock()
+			return fmt.Errorf("hsa.SubmitTimeline: duplicate pending timeline value %d (existing q=%d, val=%d)",
+				sigVal, existing.qIdx, existing.sig.LoadAcquire())
+		}
 		compSig, err = sigTL.allocSignalLocked()
 		if err != nil {
 			sigTL.mu.Unlock()
@@ -337,12 +403,18 @@ func (c *Context) WaitTimeline(t *Timeline, value uint64, timeoutNS uint64) erro
 	t.mu.Unlock()
 
 	if ok && ent.sig != nil {
-		secs := timeoutNS / 1_000_000_000
-		if secs == 0 || secs > 60 {
-			secs = 60
-		}
-		if err := ent.sig.WaitZero(c.TimeoutTicks(secs), true); err != nil {
-			return fmt.Errorf("hsa.WaitTimeline(val=%d): %w", value, err)
+		if err := ent.sig.WaitZero(c.TimeoutTicksNS(timeoutNS), true); err != nil {
+			t.mu.Lock()
+			comp := t.completed
+			maxIss := t.maxIssued
+			qLen := len(t.quarantine)
+			pendKeys := make([]uint64, 0, len(t.pending))
+			for k := range t.pending {
+				pendKeys = append(pendKeys, k)
+			}
+			t.mu.Unlock()
+			return fmt.Errorf("hsa.WaitTimeline(val=%d, q=%d, completed=%d, maxIssued=%d, pending=%v, quarantine=%d): %w",
+				value, ent.qIdx, comp, maxIss, pendKeys, qLen, err)
 		}
 	}
 
@@ -367,7 +439,11 @@ func (c *Context) WaitTimeline(t *Timeline, value uint64, timeoutNS uint64) erro
 	}
 	keep := t.quarantine[:0]
 	for _, r := range t.quarantine {
-		if t.completed >= r.retireAfter {
+		if t.completed >= r.retireAfter && t.waitRefs[r.sig] == 0 {
+			if err := t.checkRecycleSafeLocked(r.sig); err != nil {
+				t.mu.Unlock()
+				return err
+			}
 			if len(t.pool) < 64 {
 				t.pool = append(t.pool, r.sig)
 			} else {

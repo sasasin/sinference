@@ -85,7 +85,8 @@ func (p *RegPool) VGPRCount() uint32 {
 // KernargField tracks a single field inside a C-layout kernarg struct.
 type KernargField struct {
 	Offset uint32
-	Size   uint32
+	Size   uint32 // 4 or 8
+	Kind   uint8  // optional: 0=unspecified, 1=U64, 2=U32, 3=F32, 4=S32
 }
 
 // KernargLayout builds deterministic C-aligned offsets matching Go structs passed
@@ -96,19 +97,24 @@ type KernargLayout struct {
 
 func (k *KernargLayout) AddU64() KernargField {
 	k.off = (k.off + 7) &^ 7
-	f := KernargField{Offset: k.off, Size: 8}
+	f := KernargField{Offset: k.off, Size: 8, Kind: 1}
 	k.off += 8
 	return f
 }
 
 func (k *KernargLayout) AddU32() KernargField {
 	k.off = (k.off + 3) &^ 3
-	f := KernargField{Offset: k.off, Size: 4}
+	f := KernargField{Offset: k.off, Size: 4, Kind: 2}
 	k.off += 4
 	return f
 }
 
-func (k *KernargLayout) AddF32() KernargField { return k.AddU32() }
+func (k *KernargLayout) AddF32() KernargField {
+	k.off = (k.off + 3) &^ 3
+	f := KernargField{Offset: k.off, Size: 4, Kind: 3}
+	k.off += 4
+	return f
+}
 
 // Size returns the 8-byte aligned total kernarg struct size.
 func (k *KernargLayout) Size() uint32 {

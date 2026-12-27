@@ -68,9 +68,40 @@ func NewKB(name string, localX uint32, pcTypes, pcOffs []uint32) *KB {
 }
 
 func (kb *KB) Build() rdna4.KernelSpec {
+	if len(kb.pcTypes) != len(kb.pcOffs) {
+		panic(fmt.Sprintf("isa.KB.Build(%s): pcTypes len %d != pcOffs len %d", kb.B.Name, len(kb.pcTypes), len(kb.pcOffs)))
+	}
+	// Validate declared pcOffs / pcTypes alignment and non-overlap.
+	declared := make(map[uint32]rdna4.KernargField, len(kb.pcOffs))
+	for i, off := range kb.pcOffs {
+		kind := uint8(kb.pcTypes[i])
+		sz := uint32(4)
+		align := uint32(4)
+		if kb.pcTypes[i] == ArgTypeU64 {
+			sz = 8
+			align = 8
+		}
+		if off%align != 0 {
+			panic(fmt.Sprintf("isa.KB.Build(%s): arg %d offset %d not %d-byte aligned", kb.B.Name, i, off, align))
+		}
+		if prev, dup := declared[off]; dup {
+			panic(fmt.Sprintf("isa.KB.Build(%s): duplicate arg offset %d (sizes %d and %d)", kb.B.Name, off, prev.Size, sz))
+		}
+		declared[off] = rdna4.KernargField{Offset: off, Size: sz, Kind: kind}
+	}
 	sp, err := kb.B.Compile()
 	if err != nil {
 		panic(fmt.Sprintf("isa.KB.Build(%s): %v", kb.B.Name, err))
+	}
+	// Verify every actual OpArgLoad in the IR matches a declared field's offset and size.
+	for _, f := range sp.KernargFields {
+		decl, ok := declared[f.Offset]
+		if !ok {
+			panic(fmt.Sprintf("isa.KB.Build(%s): IR loads undeclared kernarg offset %d (size %d)", kb.B.Name, f.Offset, f.Size))
+		}
+		if decl.Size != f.Size {
+			panic(fmt.Sprintf("isa.KB.Build(%s): IR loads offset %d with size %d, declared size %d", kb.B.Name, f.Offset, f.Size, decl.Size))
+		}
 	}
 	return sp
 }
