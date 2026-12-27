@@ -1251,7 +1251,6 @@ func BuildMoEUniqDownV2Q20RawSpec() rdna4.KernelSpec {
 		a.DSLoadB32(vW+8+k*2+1, vT1, ldsLut)
 	}
 	a.SWaitDSCnt(0)
-	// Unpack backwards or via temp so vW[8..15] -> vW[0..15] without clobbering!
 	for p := uint32(0); p < 8; p++ {
 		a.VMovB32(vT0, rdna4.VReg(vW+8+p))
 		a.VCvtF32F16E64(vW+p*2+0, rdna4.VReg(vT0), false)
@@ -1392,13 +1391,15 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 		sSaveExec2             = 55
 	)
 
-	// LDS map (7,328 B total):
-	//   [0 .. 2639]    : smemW Gate (4 rows x 660 B)
-	//   [2640 .. 5279] : smemW Up   (4 rows x 660 B)
-	//   [5280 .. 7327] : smemSign   (128 x Vec4U32 = 2,048 B)
+	// LDS map (11,424 B total -> 5 WGs/WGP = 16 waves/CU, ZERO occupancy loss!):
+	//   [0 .. 2639]     : smemW Gate (4 rows x 660 B)
+	//   [2640 .. 5279]  : smemW Up   (4 rows x 660 B)
+	//   [5280 .. 7327]  : smemSign   (128 x Vec4U32 = 2,048 B)
+	//   [7328 .. 11423] : smemGrid   (256 x Vec4U32 = 4,096 B -> replaces ALL 20 global LUT gathers!)
 	const (
 		ldsHalf uint16 = 2640
 		ldsSign uint16 = 5280
+		ldsGrid uint16 = 7328
 	)
 
 	const (
@@ -1532,10 +1533,12 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 
 	a.VLshlrevB32(vT7, rdna4.SImm(4), vLid) // lid * 16 for smemSign
 
-	a.SClause(2)
+	a.SClause(4)
 	a.GlobalLoadB128Ex(vCurLutG, vT0, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.GlobalLoadB128Ex(vCurLutU, vT0, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128(vSmG, vT7, sLut2Lo, 0) // 128 threads load 2,048 B smemSign!
+	a.GlobalLoadB128(vSmG, vT7, sLut2Lo, 0)    // 128 threads load 2,048 B smemSign!
+	a.GlobalLoadB128(vX+0, vT7, sLutLo, 0)    // 128 threads load 2,048 B smemGrid lo!
+	a.GlobalLoadB128(vX+4, vT7, sLutLo, 2048) // 128 threads load 2,048 B smemGrid hi!
 	a.SAndSaveExecB32(sTmp1, sSaveExec2)
 	a.SCBranchExecZ("xxs_skip_ld1")
 	a.SClause(1)
@@ -1567,7 +1570,10 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 	}
 
 	a.SWaitLoadCnt(0)
+	a.SClause(2)
 	a.DSStoreB128(vT7, vSmG, ldsSign)
+	a.DSStoreB128(vT7, vX+0, ldsGrid)
+	a.DSStoreB128(vT7, vX+4, ldsGrid+2048)
 
 	a.SAndSaveExecB32(sTmp1, sSaveExec)
 	a.SCBranchExecZ("xxs_st0")
@@ -1637,53 +1643,22 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 		a.VLshlrevB32(vT1, rdna4.SImm(4), vGIdxU)
 	}
 
-	// Prologue: b=0 metadata & LUT gathers
-	emitDecodeMetaXXS(vCurDbG, vCurDbU, vCurSgnG, vCurSgnU)
-	a.SClause(1)
-	a.GlobalLoadB128(vCurLutG, vT0, sLutLo, 0)
-	a.GlobalLoadB128(vCurLutU, vT1, sLutLo, 0)
+	// ZERO global LUT gathers: both smemGrid (4 KB) & smemSign (2 KB) live in LDS!
 	a.SMovB32(sB, rdna4.SImm(0))
 
 	a.Label("blk_loop")
+	// Overlap X[0] load with LDS metadata + LDS grid/sign fetches!
 	a.SClause(1)
 	a.GlobalLoadB128(vX+0, vXOff, sXTok0, 0)
 	a.GlobalLoadB128(vX+4, vXOff, sXTok0, 16)
 
-	// Load sign XOR masks from LDS (2x DSLoadB128!)
-	a.SClause(1)
+	emitDecodeMetaXXS(vCurDbG, vCurDbU, vCurSgnG, vCurSgnU)
+	a.SClause(3)
+	a.DSLoadB128(vCurLutG, vT0, ldsGrid)
+	a.DSLoadB128(vCurLutU, vT1, ldsGrid)
 	a.DSLoadB128(vSmG, vCurSgnG, ldsSign)
 	a.DSLoadB128(vSmU, vCurSgnU, ldsSign)
-
-	a.SAddCoU32(sB, sB, rdna4.SImm(1))
-	a.SCmpLtU32(sB, sNb)
-	a.SCSelectB32(sHasNext, rdna4.SImm(1), rdna4.SImm(0))
-	a.SCBranchSCC0("skip_lut_pref")
-	emitDecodeMetaXXS(vNxtDbG, vNxtDbU, vNxtSgnG, vNxtSgnU)
-	if uniqueMode {
-		a.VMovB32(vT6, rdna4.VReg(vT0))
-		a.VMovB32(vT7, rdna4.VReg(vT1))
-		a.SCmpGtU32(sCount, rdna4.SImm(1))
-		a.SCBranchSCC1("lut_pref_done")
-	}
-	a.SClause(1)
-	a.GlobalLoadB128(vPrefLutG, vT0, sLutLo, 0)
-	a.GlobalLoadB128(vPrefLutU, vT1, sLutLo, 0)
-	a.SBranch("lut_pref_done")
-	a.Label("skip_lut_pref")
 	a.SWaitDSCnt(0)
-	a.Label("lut_pref_done")
-
-	a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-	a.SCBranchSCC1("wait_cur_last")
-	if uniqueMode {
-		a.SCmpGtU32(sCount, rdna4.SImm(1))
-		a.SCBranchSCC1("wait_cur_last")
-	}
-	a.SWaitLoadCnt(2)
-	a.SBranch("wait_cur_done")
-	a.Label("wait_cur_last")
-	a.SWaitLoadCnt(0)
-	a.Label("wait_cur_done")
 
 	for wi := uint32(0); wi < 4; wi++ {
 		a.VXorB32(vCurLutG+wi, rdna4.VReg(vCurLutG+wi), vSmG+wi)
@@ -1696,7 +1671,7 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 			a.VCvtF32F16E64(vWU+wi*2+0, rdna4.VReg(vCurLutU+wi), false)
 			a.VCvtF32F16E64(vWU+wi*2+1, rdna4.VReg(vCurLutU+wi), true)
 		}
-		emitDotTok := func(t uint32) {
+		emitDotTokXXS := func(t uint32) {
 			a.VMulF32(vT4, rdna4.VReg(vWG+0), vX+0)
 			a.VMulF32(vT5, rdna4.VReg(vWU+0), vX+0)
 			for i := uint32(1); i < 8; i++ {
@@ -1706,29 +1681,20 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 			a.VFmacF32(vG+t, rdna4.VReg(vCurDbG), vT4)
 			a.VFmacF32(vU+t, rdna4.VReg(vCurDbU), vT5)
 		}
-		emitDotTok(0)
+		a.SWaitLoadCnt(0)
+		emitDotTokXXS(0)
 		for t := uint32(1); t < 4; t++ {
 			a.SCmpLeU32(sCount, rdna4.SImm(t))
 			a.SCBranchSCC1("toks_done")
 			a.SClause(1)
 			a.GlobalLoadB128(vX+0, vXOff, sXTok0+t*2, 0)
 			a.GlobalLoadB128(vX+4, vXOff, sXTok0+t*2, 16)
-			a.SCmpEqU32(sCount, rdna4.SImm(t+1))
-			a.SCBranchSCC0(fmt.Sprintf("wt_x_%d", t))
-			a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-			a.SCBranchSCC1(fmt.Sprintf("wt_x_%d", t))
-			a.SClause(1)
-			a.GlobalLoadB128(vPrefLutG, vT6, sLutLo, 0)
-			a.GlobalLoadB128(vPrefLutU, vT7, sLutLo, 0)
-			a.SWaitLoadCnt(2)
-			a.SBranch(fmt.Sprintf("do_dot_%d", t))
-			a.Label(fmt.Sprintf("wt_x_%d", t))
 			a.SWaitLoadCnt(0)
-			a.Label(fmt.Sprintf("do_dot_%d", t))
-			emitDotTok(t)
+			emitDotTokXXS(t)
 		}
 		a.Label("toks_done")
 	} else {
+		a.SWaitLoadCnt(0)
 		a.VMovB32(vT4, rdna4.SImm(0))
 		a.VMovB32(vT5, rdna4.SImm(0))
 		for wi := uint32(0); wi < 4; wi++ {
@@ -1745,18 +1711,10 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 		a.VFmacF32(vU, rdna4.VReg(vCurDbU), vT5)
 	}
 
-	a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-	a.SCBranchSCC1("blk_done")
+	a.SAddCoU32(sB, sB, rdna4.SImm(1))
+	a.SCmpLtU32(sB, sNb)
+	a.SCBranchSCC0("blk_done")
 	a.VAddNcU32Lit(vXOff, 1024, vXOff)
-	a.VMovB32(vCurDbG, rdna4.VReg(vNxtDbG))
-	a.VMovB32(vCurDbU, rdna4.VReg(vNxtDbU))
-	a.VMovB32(vCurSgnG, rdna4.VReg(vNxtSgnG))
-	a.VMovB32(vCurSgnU, rdna4.VReg(vNxtSgnU))
-	a.SWaitLoadCnt(0)
-	for wi := uint32(0); wi < 4; wi++ {
-		a.VMovB32(vCurLutG+wi, rdna4.VReg(vPrefLutG+wi))
-		a.VMovB32(vCurLutU+wi, rdna4.VReg(vPrefLutU+wi))
-	}
 	a.SBranch("blk_loop")
 
 	a.Label("blk_done")
@@ -1806,7 +1764,7 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 		Name:          name,
 		VGPRCount:     vgprCnt,
 		SGPRCount:     64,
-		LDSBytes:      7328,
+		LDSBytes:      11424,
 		KernargSize:   64,
 		MaxWGSize:     128,
 		EnableWGIdY:   true,
