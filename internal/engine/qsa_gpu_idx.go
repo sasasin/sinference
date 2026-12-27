@@ -9,8 +9,8 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/spirv"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 // gpuDecodeIdxEnabled returns true when GPU-resident Decode QSA Block Indexer is active
@@ -32,110 +32,103 @@ const decIdxCandCap = 16384
 func (e *Engine) initGPUDecodeIdx() error {
 	e.disableGPUDecodeIdx = (os.Getenv("SINFERENCE_GPU_DECODE_IDX") == "0")
 	var err error
-	if e.pipeDecIdxNormQ, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeIdxNormQShader(), uint32(unsafe.Sizeof(spirv.QSADecodeIdxNormQPushConst{})), 32); err != nil {
+	if e.pipeDecIdxNormQ, err = e.hsaCtx.LoadSpec(isa.QSADecodeIdxNormQSpec()); err != nil {
 		return fmt.Errorf("QSADecodeIdxNormQ: %w", err)
 	}
 	e.registerPipeline(e.pipeDecIdxNormQ, "Decode_QSAIdxNormQ")
-	if e.pipeDecIdxPoolTail, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodePoolTailS8Shader(), uint32(unsafe.Sizeof(spirv.QSADecodePoolTailPushConst{})), 32); err != nil {
+	if e.pipeDecIdxPoolTail, err = e.hsaCtx.LoadSpec(isa.QSADecodePoolTailS8Spec()); err != nil {
 		return fmt.Errorf("QSADecodePoolTailS8: %w", err)
 	}
 	e.registerPipeline(e.pipeDecIdxPoolTail, "Decode_QSAIdxPoolTailS8")
-	if e.pipeDecIdxScorer, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeScorerSDotShader(), uint32(unsafe.Sizeof(spirv.QSADecodeScorerS8PushConst{})), 32); err == nil {
+	if e.pipeDecIdxScorer, err = e.hsaCtx.LoadSpec(isa.QSADecodeScorerSDotSpec()); err == nil {
 		e.useSDotDecodeIdx = true
 		e.registerPipeline(e.pipeDecIdxScorer, "Decode_QSAIdxScorerSDot")
 	} else {
-		if e.pipeDecIdxScorer, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeScorerS8Shader(), uint32(unsafe.Sizeof(spirv.QSADecodeScorerS8PushConst{})), 32); err != nil {
+		if e.pipeDecIdxScorer, err = e.hsaCtx.LoadSpec(isa.QSADecodeScorerS8Spec()); err != nil {
 			return fmt.Errorf("QSADecodeScorerS8: %w", err)
 		}
 		e.useSDotDecodeIdx = false
 		e.registerPipeline(e.pipeDecIdxScorer, "Decode_QSAIdxScorerS8")
 	}
-	if e.pipeDecIdxTopK, err = e.vkCtx.CreateComputePipeline(spirv.QSATopKSelectV2Shader(), uint32(unsafe.Sizeof(spirv.QSAScorerPushConst{})), 32); err != nil {
+	if e.pipeDecIdxTopK, err = e.hsaCtx.LoadSpec(isa.QSATopKSelectV2Spec()); err != nil {
 		return fmt.Errorf("Decode_QSATopKV2: %w", err)
 	}
 	e.registerPipeline(e.pipeDecIdxTopK, "Decode_QSAIdxTopKV2")
-	tkSz := uint32(unsafe.Sizeof(spirv.QSADecodeTopKPushConst{}))
-	if e.pipeDecIdxTopKHist, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeTopKHistShader(), tkSz, 32); err != nil {
+	if e.pipeDecIdxTopKHist, err = e.hsaCtx.LoadSpec(isa.QSADecodeTopKHistSpec()); err != nil {
 		return fmt.Errorf("QSADecodeTopKHist: %w", err)
 	}
 	e.registerPipeline(e.pipeDecIdxTopKHist, "Decode_QSAIdxTopKHist")
-	if e.pipeDecIdxTopKFilter, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeTopKFilterShader(), tkSz, 32); err != nil {
+	if e.pipeDecIdxTopKFilter, err = e.hsaCtx.LoadSpec(isa.QSADecodeTopKFilterSpec()); err != nil {
 		return fmt.Errorf("QSADecodeTopKFilter: %w", err)
 	}
 	e.registerPipeline(e.pipeDecIdxTopKFilter, "Decode_QSAIdxTopKFilter")
-	if e.pipeDecIdxTopKFinish, err = e.vkCtx.CreateComputePipeline(spirv.QSADecodeTopKFinishShader(), tkSz, 32); err != nil {
+	if e.pipeDecIdxTopKFinish, err = e.hsaCtx.LoadSpec(isa.QSADecodeTopKFinishSpec()); err != nil {
 		return fmt.Errorf("QSADecodeTopKFinish: %w", err)
 	}
 	e.registerPipeline(e.pipeDecIdxTopKFinish, "Decode_QSAIdxTopKFinish")
 
 	// 1. DEVICE_LOCAL scratch for IdxQ [MaxBatchT, 4, 128] f32 = 32 KiB + packed S8 Q = 9 KiB + Multi-WG TopK Hist/Cand = 2.1 MiB
 	qBytes := align64(uint64(MaxBatchT*e.Cfg.IdxHeads*e.Cfg.IdxKeyDim) * 4)
-	if e.scDecIdxQDev, err = e.vkCtx.CreateBuffer(qBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+	if e.scDecIdxQDev, err = e.hsaCtx.AllocVRAM(qBytes); err != nil {
 		return fmt.Errorf("scDecIdxQDev: %w", err)
 	}
 	qs8Bytes := align64(uint64(MaxBatchT*e.Cfg.IdxHeads*36) * 4)
-	if e.scDecIdxQS8, err = e.vkCtx.CreateBuffer(qs8Bytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+	if e.scDecIdxQS8, err = e.hsaCtx.AllocVRAM(qs8Bytes); err != nil {
 		return fmt.Errorf("scDecIdxQS8: %w", err)
 	}
 	histBytes := align64(uint64(MaxBatchT*2052) * 4)
-	if e.scDecIdxHist, err = e.vkCtx.CreateBuffer(histBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+	if e.scDecIdxHist, err = e.hsaCtx.AllocVRAM(histBytes); err != nil {
 		return fmt.Errorf("scDecIdxHist: %w", err)
 	}
 	candBytes := align64(uint64(MaxBatchT*decIdxCandCap*2) * 4)
-	if e.scDecIdxCand, err = e.vkCtx.CreateBuffer(candBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+	if e.scDecIdxCand, err = e.hsaCtx.AllocVRAM(candBytes); err != nil {
 		return fmt.Errorf("scDecIdxCand: %w", err)
 	}
 
 	// 2. Host-visible tail buffer [12 QSA layers, 3 rows, 128 f32] = 18 KiB (prefer ReBAR, fallback HOST_CACHED)
 	tailElems := 12 * 3 * e.Cfg.IdxKeyDim
 	tailBytes := align64(uint64(tailElems) * 4)
-	e.scDecIdxTailK, err = e.vkCtx.CreateBuffer(tailBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	e.scDecIdxTailK, err = allocReBAR(e.hsaCtx, tailBytes)
 	if err != nil {
-		e.scDecIdxTailK, err = e.vkCtx.CreateBuffer(tailBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		e.scDecIdxTailK, err = e.hsaCtx.AllocHostFine(tailBytes)
 		if err != nil {
 			return fmt.Errorf("scDecIdxTailK: %w", err)
 		}
 	}
-	pTail, err := e.vkCtx.MapBuffer(e.scDecIdxTailK)
-	if err != nil {
-		return fmt.Errorf("map scDecIdxTailK: %w", err)
-	}
+	pTail := e.scDecIdxTailK.Ptr
 	e.hDecIdxTailK = unsafe.Slice((*float32)(pTail), tailElems)
 
 	// 3. HOST_CACHED chosen block IDs [12 QSA layers, MaxBatchT, 512] u32 = 384 KiB (for async post-step KV promotion!)
 	chosenElems := 12 * MaxBatchT * 512
 	chosenBytes := align64(uint64(chosenElems) * 4)
-	if e.scDecIdxChosen, err = e.vkCtx.CreateBuffer(chosenBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0); err != nil {
+	if e.scDecIdxChosen, err = e.hsaCtx.AllocHostFine(chosenBytes); err != nil {
 		return fmt.Errorf("scDecIdxChosen: %w", err)
 	}
-	pCh, err := e.vkCtx.MapBuffer(e.scDecIdxChosen)
-	if err != nil {
-		return fmt.Errorf("map scDecIdxChosen: %w", err)
-	}
+	pCh := e.scDecIdxChosen.Ptr
 	e.hDecIdxChosen = unsafe.Slice((*uint32)(pCh), chosenElems)
 	return nil
 }
 
 func (e *Engine) closeGPUDecodeIdx() {
-	if e.vkCtx == nil {
+	if e.hsaCtx == nil {
 		return
 	}
-	for _, p := range []*vk.ComputePipeline{
+	for _, p := range []*hsa.Kernel{
 		e.pipeDecIdxNormQ, e.pipeDecIdxPoolTail, e.pipeDecIdxScorer, e.pipeDecIdxTopK,
 		e.pipeDecIdxTopKHist, e.pipeDecIdxTopKFilter, e.pipeDecIdxTopKFinish,
 	} {
 		if p != nil {
-			e.vkCtx.DestroyComputePipeline(p)
+			p.Destroy()
 		}
 	}
 	e.pipeDecIdxNormQ, e.pipeDecIdxPoolTail, e.pipeDecIdxScorer, e.pipeDecIdxTopK = nil, nil, nil, nil
 	e.pipeDecIdxTopKHist, e.pipeDecIdxTopKFilter, e.pipeDecIdxTopKFinish = nil, nil, nil
-	for _, b := range []*vk.Buffer{
+	for _, b := range []*hsa.Buffer{
 		e.scDecIdxQDev, e.scDecIdxQS8, e.scDecIdxHist, e.scDecIdxCand,
 		e.scDecIdxTailK, e.scDecIdxChosen, e.scDecIdxScores, e.scDecIdxGroupMax,
 	} {
 		if b != nil {
-			e.vkCtx.DestroyBuffer(b)
+			b.Free()
 		}
 	}
 	e.scDecIdxQDev, e.scDecIdxQS8, e.scDecIdxHist, e.scDecIdxCand = nil, nil, nil, nil
@@ -165,20 +158,20 @@ func (e *Engine) ensureGPUDecodeIdxScoreBufs(needBlocks int) error {
 	scBytes := align64(uint64(MaxBatchT*capGroups) * 16) // 8 FP16 = 16 B/group
 	gmBytes := align64(uint64(MaxBatchT*capGroups) * 4)  // 1 F32 = 4 B/group
 
-	nSc, err := e.vkCtx.CreateBuffer(scBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	nSc, err := e.hsaCtx.AllocVRAM(scBytes)
 	if err != nil {
 		return err
 	}
-	nGM, err := e.vkCtx.CreateBuffer(gmBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	nGM, err := e.hsaCtx.AllocVRAM(gmBytes)
 	if err != nil {
-		e.vkCtx.DestroyBuffer(nSc)
+		nSc.Free()
 		return err
 	}
 	if e.scDecIdxScores != nil {
-		e.vkCtx.DestroyBuffer(e.scDecIdxScores)
+		e.scDecIdxScores.Free()
 	}
 	if e.scDecIdxGroupMax != nil {
-		e.vkCtx.DestroyBuffer(e.scDecIdxGroupMax)
+		e.scDecIdxGroupMax.Free()
 	}
 	e.scDecIdxScores = nSc
 	e.scDecIdxGroupMax = nGM
@@ -221,26 +214,22 @@ func (e *Engine) ensureSessionIdxPoolS8(st *SessionState, l int, needBlocks int)
 		useVRAM = true
 	}
 
-	var buf *vk.Buffer
+	var buf *hsa.Buffer
 	var err error
 	isVRAM := false
 	if useVRAM {
-		buf, err = e.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		buf, err = allocReBAR(e.hsaCtx, sz)
 		if err == nil {
 			isVRAM = true
 		}
 	}
 	if buf == nil {
-		buf, err = e.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		buf, err = e.hsaCtx.AllocHostFine(sz)
 		if err != nil {
 			return fmt.Errorf("idxPoolS8Buf(layer=%d, capB=%d): %w", l, capB, err)
 		}
 	}
-	ptr, err := e.vkCtx.MapBuffer(buf)
-	if err != nil {
-		e.vkCtx.DestroyBuffer(buf)
-		return err
-	}
+	ptr := buf.Ptr
 	newU32 := unsafe.Slice((*uint32)(ptr), capB*36)
 	newF32 := unsafe.Slice((*float32)(ptr), capB*36)
 
@@ -253,18 +242,17 @@ func (e *Engine) ensureSessionIdxPoolS8(st *SessionState, l int, needBlocks int)
 	copiedOnGPU := false
 	if oldBuf != nil && oldSynced > 0 && e.kvCB != nil && e.pipeCopyVec4 != nil {
 		if errW := e.waitKVPrefetch(); errW == nil {
-			if errB := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); errB == nil {
-				e.cmdCopyBytes(e.kvCB, oldBuf.BDA, buf.BDA, uint64(oldSynced)*36*4)
-				if errE := e.vkCtx.EndCmd(e.kvCB); errE == nil {
-					if errS := e.vkCtx.SubmitAndWait(e.kvQueue, e.kvCB); errS == nil {
-						copiedOnGPU = true
-					}
+			e.hsaCtx.BeginCmd(e.kvCB)
+			e.cmdCopyBytes(e.kvCB, oldBuf.Addr, buf.Addr, uint64(oldSynced)*36*4)
+			if errE := e.hsaCtx.EndCmd(e.kvCB); errE == nil {
+				if errS := e.hsaCtx.SubmitAndWait(e.kvQueue, e.kvCB); errS == nil {
+					copiedOnGPU = true
 				}
 			}
 		}
 	}
 	if oldBuf != nil {
-		e.vkCtx.DestroyBuffer(oldBuf)
+		oldBuf.Free()
 	}
 	st.idxPoolS8Buf[l] = buf
 	st.hIdxPoolS8U32[l] = newU32
@@ -298,7 +286,7 @@ func (e *Engine) hasGTTIdxPoolS8(st *SessionState) bool {
 // GDDR6 ReBAR VRAM after transient Prefill buffers are freed, eliminating PCIe bottlenecks during
 // long-context Decode (~35 MB/layer x 12 = 420 MB/step). Caller must hold e.elasticMu.
 func (e *Engine) promoteSessionIdxPoolS8ToVRAMLocked(st *SessionState, availEst *uint64, keepReserve uint64, didPrep *bool) (promoted int, shrunkSegs int, usedBytes uint64) {
-	if st == nil || e.vkCtx == nil || e.kvCB == nil || e.pipeCopyVec4 == nil {
+	if st == nil || e.hsaCtx == nil || e.kvCB == nil || e.pipeCopyVec4 == nil {
 		return 0, 0, 0
 	}
 	type cand struct {
@@ -306,7 +294,7 @@ func (e *Engine) promoteSessionIdxPoolS8ToVRAMLocked(st *SessionState, availEst 
 		capB   int
 		synced int
 		sz     uint64
-		oldBuf *vk.Buffer
+		oldBuf *hsa.Buffer
 	}
 	var cands []cand
 	var totalNeed uint64
@@ -363,7 +351,7 @@ func (e *Engine) promoteSessionIdxPoolS8ToVRAMLocked(st *SessionState, availEst 
 
 	type readySwap struct {
 		c      cand
-		newBuf *vk.Buffer
+		newBuf *hsa.Buffer
 		newU32 []uint32
 		newF32 []float32
 	}
@@ -372,15 +360,11 @@ func (e *Engine) promoteSessionIdxPoolS8ToVRAMLocked(st *SessionState, availEst 
 		if *availEst < keepReserve+c.sz {
 			break
 		}
-		buf, err := e.vkCtx.CreateBuffer(c.sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+		buf, err := allocReBAR(e.hsaCtx, c.sz)
 		if err != nil {
 			break
 		}
-		ptr, err := e.vkCtx.MapBuffer(buf)
-		if err != nil {
-			e.vkCtx.DestroyBuffer(buf)
-			break
-		}
+		ptr := buf.Ptr
 		swaps = append(swaps, readySwap{
 			c:      c,
 			newBuf: buf,
@@ -402,28 +386,27 @@ func (e *Engine) promoteSessionIdxPoolS8ToVRAMLocked(st *SessionState, availEst 
 
 	// Copy all promoted layers in ONE batched GPU command buffer (~15 ms total for 425 MB!).
 	copied := false
-	if err := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); err == nil {
-		for _, sw := range swaps {
-			if sw.c.synced > 0 {
-				e.cmdCopyBytes(e.kvCB, sw.c.oldBuf.BDA, sw.newBuf.BDA, uint64(sw.c.synced)*36*4)
-			}
+	e.hsaCtx.BeginCmd(e.kvCB)
+	for _, sw := range swaps {
+		if sw.c.synced > 0 {
+			e.cmdCopyBytes(e.kvCB, sw.c.oldBuf.Addr, sw.newBuf.Addr, uint64(sw.c.synced)*36*4)
 		}
-		if errE := e.vkCtx.EndCmd(e.kvCB); errE == nil {
-			if errS := e.vkCtx.SubmitAndWait(e.kvQueue, e.kvCB); errS == nil {
-				copied = true
-			}
+	}
+	if errE := e.hsaCtx.EndCmd(e.kvCB); errE == nil {
+		if errS := e.hsaCtx.SubmitAndWait(e.kvQueue, e.kvCB); errS == nil {
+			copied = true
 		}
 	}
 	if !copied {
 		for _, sw := range swaps {
-			e.vkCtx.DestroyBuffer(sw.newBuf)
+			sw.newBuf.Free()
 			*availEst += sw.c.sz
 		}
 		return 0, shrunkSegs, 0
 	}
 	for _, sw := range swaps {
 		l := sw.c.layer
-		e.vkCtx.DestroyBuffer(sw.c.oldBuf)
+		sw.c.oldBuf.Free()
 		st.idxPoolS8Buf[l] = sw.newBuf
 		st.hIdxPoolS8U32[l] = sw.newU32
 		st.hIdxPoolS8F32[l] = sw.newF32
@@ -545,12 +528,12 @@ func (e *Engine) syncSessionIdxPoolS8(st *SessionState, l int, needBlocks int) e
 }
 
 func (e *Engine) closeSessionIdxPoolS8(st *SessionState) {
-	if st == nil || e.vkCtx == nil {
+	if st == nil || e.hsaCtx == nil {
 		return
 	}
 	for l := range st.idxPoolS8Buf {
 		if st.idxPoolS8Buf[l] != nil {
-			e.vkCtx.DestroyBuffer(st.idxPoolS8Buf[l])
+			st.idxPoolS8Buf[l].Free()
 			st.idxPoolS8Buf[l] = nil
 			st.hIdxPoolS8U32[l] = nil
 			st.hIdxPoolS8F32[l] = nil
@@ -563,14 +546,14 @@ func (e *Engine) closeSessionIdxPoolS8(st *SessionState) {
 }
 
 func (e *Engine) resetSessionIdxPoolS8(st *SessionState) {
-	if st == nil || e.vkCtx == nil {
+	if st == nil || e.hsaCtx == nil {
 		return
 	}
 	for l := range st.idxPoolS8Buf {
 		st.idxPoolS8Synced[l] = 0
 		// Return oversized (>32K) GPU indexer pools after long sessions immediately
 		if st.idxPoolS8Cap[l] > 8192 && st.idxPoolS8Buf[l] != nil {
-			e.vkCtx.DestroyBuffer(st.idxPoolS8Buf[l])
+			st.idxPoolS8Buf[l].Free()
 			st.idxPoolS8Buf[l] = nil
 			st.hIdxPoolS8U32[l] = nil
 			st.hIdxPoolS8F32[l] = nil
@@ -587,7 +570,7 @@ func (e *Engine) sessGPUIdxBDASig(st *SessionState) uint64 {
 	if e.scDecIdxScores == nil || e.scDecIdxGroupMax == nil {
 		return 0
 	}
-	sig := e.scDecIdxScores.BDA ^ (e.scDecIdxGroupMax.BDA << 7) ^ (st.idxPoolS8Gen * 0x9e3779b97f4a7c15) ^ (e.decIdxBufGen * 0xbf58476d1ce4e5b9)
+	sig := e.scDecIdxScores.Addr ^ (e.scDecIdxGroupMax.Addr << 7) ^ (st.idxPoolS8Gen * 0x9e3779b97f4a7c15) ^ (e.decIdxBufGen * 0xbf58476d1ce4e5b9)
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if !e.layers[l].isQSA {
 			continue
@@ -595,7 +578,7 @@ func (e *Engine) sessGPUIdxBDASig(st *SessionState) uint64 {
 		if st.idxPoolS8Buf[l] == nil {
 			return 0
 		}
-		sig ^= st.idxPoolS8Buf[l].BDA + uint64(l+1)*0x517cc1b727220a95
+		sig ^= st.idxPoolS8Buf[l].Addr + uint64(l+1)*0x517cc1b727220a95
 	}
 	if sig == 0 {
 		sig = 1
@@ -647,39 +630,39 @@ func (e *Engine) prepareGPUDecodeIdxStep(st *SessionState, basePos, T int) error
 //   3. QSADecodeScorerS8   (fixed 512-WG grid-stride S8 dot + ReLU -> FP16 Scores + GroupMax)
 //   4. QSATopKSelectV2     (exact Top-512 -> e.scSel + e.scWidths + e.scDecIdxChosen[qIdx])
 // When liveBasePosBDA != 0, all dispatches read basePos dynamically (100% compatible with preRecChain47Long!).
-func (e *Engine) cmdGPUDecodeIdx(cb *vk.CommandBuffer, st *SessionState, l int, T int, idxKCurBDA, liveBasePosBDA uint64, basePos int, pos3DAddr uint64) {
+func (e *Engine) cmdGPUDecodeIdx(cb *hsa.PM4Recorder, st *SessionState, l int, T int, idxKCurBDA, liveBasePosBDA uint64, basePos int, pos3DAddr uint64) {
 	cfg := &e.Cfg
 	gl := &e.layers[l]
 	qIdx := e.qsaLayerIdx[l]
 	nBlocks := (basePos + T) / cfg.CompressRatio
 
-	tailBDA := e.scDecIdxTailK.BDA + uint64(qIdx)*uint64(3*cfg.IdxKeyDim*4)
-	chosenBDA := e.scDecIdxChosen.BDA + uint64(qIdx)*uint64(MaxBatchT*512*4)
+	tailBDA := e.scDecIdxTailK.Addr + uint64(qIdx)*uint64(3*cfg.IdxKeyDim*4)
+	chosenBDA := e.scDecIdxChosen.Addr + uint64(qIdx)*uint64(MaxBatchT*512*4)
 
-	pcTail := spirv.QSADecodePoolTailPushConst{
+	pcTail := isa.QSADecodePoolTailPushConst{
 		TailKAddr:       tailBDA,
 		CurKAddr:        idxKCurBDA,
 		NormWAddr:       gl.idxKNormGPU,
-		DstS8Addr:       st.idxPoolS8Buf[l].BDA,
-		RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+		DstS8Addr:       st.idxPoolS8Buf[l].Addr,
+		RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr,
 		LiveBasePosAddr: liveBasePosBDA,
 		BasePos:         uint32(basePos),
 		T:               uint32(T),
 		Eps:             float32(cfg.RMSNormEps),
 		RoPEMScale:      e.ropeMScale,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxPoolTail, unsafe.Pointer(&pcTail), uint32(unsafe.Sizeof(pcTail)), uint32((T+3)/4+1), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxPoolTail, unsafe.Pointer(&pcTail), uint64(uint32(unsafe.Sizeof(pcTail))), uint32((T+3)/4+1), 1, 1)
 
 	qs8BDA := uint64(0)
-	scorerQAddr := e.scDecIdxQDev.BDA
+	scorerQAddr := e.scDecIdxQDev.Addr
 	if e.useSDotDecodeIdx && e.scDecIdxQS8 != nil {
-		qs8BDA = e.scDecIdxQS8.BDA
-		scorerQAddr = e.scDecIdxQS8.BDA
+		qs8BDA = e.scDecIdxQS8.Addr
+		scorerQAddr = e.scDecIdxQS8.Addr
 	}
-	pcNQ := spirv.QSADecodeIdxNormQPushConst{
-		QAddr:           e.scDecIdxQDev.BDA,
+	pcNQ := isa.QSADecodeIdxNormQPushConst{
+		QAddr:           e.scDecIdxQDev.Addr,
 		NormWAddr:       gl.idxQNormGPU,
-		RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+		RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr,
 		LiveBasePosAddr: liveBasePosBDA,
 		Pos3DAddr:       pos3DAddr,
 		BasePos:         uint32(basePos),
@@ -687,32 +670,32 @@ func (e *Engine) cmdGPUDecodeIdx(cb *vk.CommandBuffer, st *SessionState, l int, 
 		Eps:             float32(cfg.RMSNormEps),
 		RoPEMScale:      e.ropeMScale,
 		QS8Addr:         qs8BDA,
-		HistZeroAddr:    e.scDecIdxHist.BDA,
+		HistZeroAddr:    e.scDecIdxHist.Addr,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint32(unsafe.Sizeof(pcNQ)), 1, uint32(T), 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint64(uint32(unsafe.Sizeof(pcNQ))), 1, uint32(T), 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
 
-	pcSc := spirv.QSADecodeScorerS8PushConst{
+	pcSc := isa.QSADecodeScorerS8PushConst{
 		IdxQAddr:        scorerQAddr,
-		PoolS8Addr:      st.idxPoolS8Buf[l].BDA,
-		ScoresAddr:      e.scDecIdxScores.BDA,
-		GroupMaxAddr:    e.scDecIdxGroupMax.BDA,
+		PoolS8Addr:      st.idxPoolS8Buf[l].Addr,
+		ScoresAddr:      e.scDecIdxScores.Addr,
+		GroupMaxAddr:    e.scDecIdxGroupMax.Addr,
 		LiveBasePosAddr: liveBasePosBDA,
 		BasePos:         uint32(basePos),
 		T:               uint32(T),
 		NBlocks:         uint32(nBlocks),
 		GridStride:      512,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxScorer, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), 512, 1, 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxScorer, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), 512, 1, 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
 
-	pcMTK := spirv.QSADecodeTopKPushConst{
-		ScoresAddr:       e.scDecIdxScores.BDA,
-		GroupMaxAddr:     e.scDecIdxGroupMax.BDA,
-		HistBufAddr:      e.scDecIdxHist.BDA,
-		CandBufAddr:      e.scDecIdxCand.BDA,
-		SelAddr:          e.scSel.BDA,
-		WidthsAddr:       e.scWidths.BDA,
+	pcMTK := isa.QSADecodeTopKPushConst{
+		ScoresAddr:       e.scDecIdxScores.Addr,
+		GroupMaxAddr:     e.scDecIdxGroupMax.Addr,
+		HistBufAddr:      e.scDecIdxHist.Addr,
+		CandBufAddr:      e.scDecIdxCand.Addr,
+		SelAddr:          e.scSel.Addr,
+		WidthsAddr:       e.scWidths.Addr,
 		ChosenBlocksAddr: chosenBDA,
 		LiveBasePosAddr:  liveBasePosBDA,
 		BasePos:          uint32(basePos),
@@ -724,22 +707,22 @@ func (e *Engine) cmdGPUDecodeIdx(cb *vk.CommandBuffer, st *SessionState, l int, 
 		NumPartWGs:       64,
 		CandCap:          decIdxCandCap,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxTopKHist, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), 64, uint32(T), 1)
-	e.vkCtx.CmdBarrierCompute(cb)
-	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxTopKFilter, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), 64, uint32(T), 1)
-	e.vkCtx.CmdBarrierCompute(cb)
-	e.vkCtx.CmdBindDispatch(cb, e.pipeDecIdxTopKFinish, unsafe.Pointer(&pcMTK), uint32(unsafe.Sizeof(pcMTK)), uint32(T), 1, 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKHist, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), 64, uint32(T), 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKFilter, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), 64, uint32(T), 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKFinish, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), uint32(T), 1, 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
 // cmdQSAAttentionDecode dispatches QSA decode attention for T tokens (1..MaxBatchT).
 // For INT8 KV caches (KVFlags bits 1..2 == 0, including MTP flat INT8 KV), uses the 2-stage
 // GQA-grouped (12:1) Split-KV kernel (~4.9x faster at T=1, ~2x at T=4, 12x less KV & GTT traffic),
 // falling back to QSAAttentionBatchV2 / QSAAttentionQuant otherwise.
-func (e *Engine) cmdQSAAttentionDecode(cb *vk.CommandBuffer, pc *spirv.QSAAttentionBatchPushConst, T int) {
+func (e *Engine) cmdQSAAttentionDecode(cb *hsa.PM4Recorder, pc *isa.QSAAttentionBatchPushConst, T int) {
 	cfg := &e.Cfg
 	if (pc.KVFlags & 6) != 0 {
-		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnQuant, unsafe.Pointer(pc), uint32(unsafe.Sizeof(*pc)), uint32(cfg.NHead), uint32(T), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnQuant, unsafe.Pointer(pc), uint64(uint32(unsafe.Sizeof(*pc))), uint32(cfg.NHead), uint32(T), 1)
 		return
 	}
 	if e.pipeQSAAttnSplitS1 != nil && e.pipeQSAAttnSplitS2 != nil && e.scQSASplitPart != nil && T >= 1 && T <= MaxBatchT && cfg.NHead == 24 && cfg.NHeadKV == 2 && cfg.HeadDim == 256 {
@@ -748,20 +731,20 @@ func (e *Engine) cmdQSAAttentionDecode(cb *vk.CommandBuffer, pc *spirv.QSAAttent
 			numSplits = 32
 		}
 		pcS1 := *pc
-		pcS1.OutAddr = e.scQSASplitPart.BDA
+		pcS1.OutAddr = e.scQSASplitPart.Addr
 		pcS1.Pad = numSplits
-		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnSplitS1, unsafe.Pointer(&pcS1), uint32(unsafe.Sizeof(pcS1)), uint32(cfg.NHeadKV), uint32(T), numSplits)
-		e.vkCtx.CmdBarrierCompute(cb)
-		pcS2 := spirv.QSAAttentionSplitReducePushConst{
-			PartAddr:  e.scQSASplitPart.BDA,
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnSplitS1, unsafe.Pointer(&pcS1), uint64(uint32(unsafe.Sizeof(pcS1))), uint32(cfg.NHeadKV), uint32(T), numSplits)
+		e.hsaCtx.RecordBarrierCompute(cb)
+		pcS2 := isa.QSAAttentionSplitReducePushConst{
+			PartAddr:  e.scQSASplitPart.Addr,
 			QFullAddr: pc.QFullAddr,
 			OutAddr:   pc.OutAddr,
 			NumSplits: numSplits,
 		}
-		e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnSplitS2, unsafe.Pointer(&pcS2), uint32(unsafe.Sizeof(pcS2)), uint32(cfg.NHead), uint32(T), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnSplitS2, unsafe.Pointer(&pcS2), uint64(uint32(unsafe.Sizeof(pcS2))), uint32(cfg.NHead), uint32(T), 1)
 		return
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(pc), uint32(unsafe.Sizeof(*pc)), uint32(cfg.NHead), uint32(T), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(pc), uint64(uint32(unsafe.Sizeof(*pc))), uint32(cfg.NHead), uint32(T), 1)
 }
 
 // scheduleAsyncKVPromote inspects the GPU-selected chosenBlocks across all 12 QSA layers after a >32K forward step,
@@ -870,7 +853,7 @@ func (e *Engine) scheduleAsyncKVPromote(st *SessionState, basePos, T int, prof *
 			row := e.hDecIdxChosen[baseOff+t*512 : baseOff+(t+1)*512]
 			sealMinP, sealMaxP := 0, ks.touchedPages
 			if e.kvQuant.IsSealKV() && l < len(st.sealLayers) && st.sealLayers[l] != nil {
-				sealMinP = spirv.SealKVSinkTokens / 4
+				sealMinP = isa.SealKVSinkTokens / 4
 				sealMaxP = st.sealLayers[l].sealedEnd / 4
 			}
 			for _, b32 := range row {
@@ -924,21 +907,19 @@ func (e *Engine) scheduleAsyncKVPromote(st *SessionState, basePos, T int, prof *
 		e.hKVLogMap[i] = uint32(lp)
 		e.hKVSlotMap[i] = missSlotAll[i]
 	}
-	if err := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); err != nil {
-		return
-	}
+	e.hsaCtx.BeginCmd(e.kvCB)
 	for si := 0; si < nSpans; si++ {
 		sp := spans[si]
 		offBytes := uint64(sp.off) * 4
-		pc := e.kvDirectTransferPC(st, sp.layer, e.kvSlotMapBuf.BDA+offBytes, e.kvLogMapBuf.BDA+offBytes, 0, sp.cnt)
-		e.vkCtx.CmdBindDispatch(e.kvCB, e.pipeKVScatter, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), uint32(sp.cnt), 1, 1)
+		pc := e.kvDirectTransferPC(st, sp.layer, e.kvSlotMapBuf.Addr+offBytes, e.kvLogMapBuf.Addr+offBytes, 0, sp.cnt)
+		_ = e.hsaCtx.RecordDispatch(e.kvCB, e.pipeKVScatter, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), uint32(sp.cnt), 1, 1)
 	}
-	if err := e.vkCtx.EndCmd(e.kvCB); err != nil {
+	if err := e.hsaCtx.EndCmd(e.kvCB); err != nil {
 		return
 	}
 	e.kvSemSeq++
 	sig := e.kvSemSeq
-	if err := e.vkCtx.SubmitTimeline(e.kvQueue, e.kvCB, nil, 0, 0, e.kvSem, sig, vk.StageAllCommands); err != nil {
+	if err := e.hsaCtx.SubmitTimeline(e.kvQueue, e.kvCB, nil, 0, e.kvSem, sig); err != nil {
 		return
 	}
 	e.kvPrefetchSig = sig

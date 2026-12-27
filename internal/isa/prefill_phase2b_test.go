@@ -8,6 +8,7 @@ import (
 
 	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/rdna4"
 )
 
@@ -604,5 +605,266 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 			t.Fatalf("GDNChunk 3-stage diff too large: outF16=%g s8=%g state=%g", maxOutErr, maxS8Err, maxStErr)
 		}
 		t.Logf("GDNChunk 3-stage PASS: maxOutF16Err=%.5f maxOutS8vsF16=%.5f maxStateErr=%.5f", maxOutErr, maxS8Err, maxStErr)
+	})
+
+	// --- 7. GroupedFusedMoE GateUp (IQ2_S, IQ2_XXS, Q2_0; Tail/M128/M256) & Down (IQ4_NL, Q2_0, Q5_0; Tail/M128) ---
+	t.Run("GroupedFusedMoE_AllVariants", func(t *testing.T) {
+		const (
+			M = 140 // exercises Tail (<=64), M128, and M256
+			K = 512
+			N = 256
+		)
+		// Upload LUTs
+		bLutS, _ := ctx.AllocHostFine(1024 * 8)
+		defer bLutS.Free()
+		copy(bLutS.Bytes(), unsafe.Slice((*byte)(unsafe.Pointer(&quant.IQ2SGrid()[0])), 1024*8))
+		bLutXXS, _ := ctx.AllocHostFine(256 * 8)
+		defer bLutXXS.Free()
+		copy(bLutXXS.Bytes(), unsafe.Slice((*byte)(unsafe.Pointer(&quant.IQ2XXSGrid()[0])), 256*8))
+		bLutSigns, _ := ctx.AllocHostFine(128)
+		defer bLutSigns.Free()
+		copy(bLutSigns.Bytes(), unsafe.Slice((*byte)(unsafe.Pointer(&quant.KSignsIQ2XS()[0])), 128))
+		bLutIQ4, _ := ctx.AllocHostFine(64)
+		defer bLutIQ4.Free()
+		copy(bLutIQ4.Bytes()[:16], unsafe.Slice((*byte)(unsafe.Pointer(&quant.KValuesIQ4NL()[0])), 16))
+
+		// Build random per-256 S8 activations X[M, K]
+		bXS8, _ := ctx.AllocHostFine(M * K)
+		defer bXS8.Free()
+		bXSc, _ := ctx.AllocHostFine(M * (K / 256) * 4)
+		defer bXSc.Free()
+		bBucket, _ := ctx.AllocHostFine(M * 4)
+		defer bBucket.Free()
+		xF := make([]float32, M*K)
+		xS8 := unsafe.Slice((*int8)(bXS8.Ptr), M*K)
+		xSc := bXSc.F32Slice()
+		bkt := bBucket.U32Slice()
+		for m := 0; m < M; m++ {
+			bkt[m] = uint32(m)
+			for blk := 0; blk < K/256; blk++ {
+				sc := float32(0.01 + 0.02*rng.Float64())
+				xSc[m*(K/256)+blk] = sc
+				for d := 0; d < 256; d++ {
+					q := int8(rng.Intn(255) - 127)
+					xS8[m*K+blk*256+d] = q
+					xF[m*K+blk*256+d] = float32(q) * sc
+				}
+			}
+		}
+
+		makeRandQuantMat := func(typ gguf.TensorType, rows, cols int) (*hsa.Buffer, []float32) {
+			var rb int
+			switch typ {
+			case gguf.TypeIQ2_S:
+				rb = (cols / 256) * 82
+			case gguf.TypeIQ2_XXS:
+				rb = (cols / 256) * 66
+			case gguf.TypeQ2_0:
+				rb = (cols / 64) * 18
+			case gguf.TypeIQ4_NL:
+				rb = (cols / 32) * 18
+			case gguf.TypeQ5_0:
+				rb = (cols / 32) * 22
+			}
+			buf, _ := ctx.AllocHostFine(uint64(rows * rb))
+			raw := buf.Bytes()[:rows*rb]
+			for i := range raw {
+				raw[i] = byte(rng.Intn(256))
+			}
+			// Set safe non-NaN/small FP16 scales in every block header!
+			f16Scale := f32ToF16Bits(0.02)
+			for r := 0; r < rows; r++ {
+				rowB := raw[r*rb : (r+1)*rb]
+				var bs int
+				switch typ {
+				case gguf.TypeIQ2_S:
+					bs = 82
+				case gguf.TypeIQ2_XXS:
+					bs = 66
+				case gguf.TypeQ2_0, gguf.TypeIQ4_NL:
+					bs = 18
+				case gguf.TypeQ5_0:
+					bs = 22
+				}
+				for off := 0; off < rb; off += bs {
+					rowB[off] = byte(f16Scale)
+					rowB[off+1] = byte(f16Scale >> 8)
+				}
+			}
+			wf := make([]float32, rows*cols)
+			for r := 0; r < rows; r++ {
+				if err := quant.DequantizeRow(typ, raw[r*rb:(r+1)*rb], wf[r*cols:(r+1)*cols]); err != nil {
+					t.Fatalf("DequantizeRow(%s): %v", typ, err)
+				}
+			}
+			return buf, wf
+		}
+
+		bJobs, _ := ctx.AllocHostFine(48 * 4)
+		defer bJobs.Free()
+		bTile, _ := ctx.AllocHostFine(64 * 8)
+		defer bTile.Free()
+		bOutS8, _ := ctx.AllocHostFine(M * N)
+		defer bOutS8.Free()
+		bOutSc, _ := ctx.AllocHostFine(M * (N / 32) * 4)
+		defer bOutSc.Free()
+
+		// Test GateUp: Tail (M=40), M128 (M=140), M256 (M=140) across IQ2_S, IQ2_XXS, Q2_0
+		type guCase struct {
+			gType    gguf.TensorType
+			quantBlk int
+			mCnt     int
+			mTile    int
+			kName    string
+			localX   uint32
+			nTile    uint32
+		}
+		guCases := []guCase{
+			{gguf.TypeIQ2_S, 32, 40, 64, "GroupedFusedMoEGateUpS8V2Tail_IQ2_S_q32", 256, 128},
+			{gguf.TypeIQ2_XXS, 32, 40, 64, "GroupedFusedMoEGateUpS8V2Tail_IQ2_XXS_q32", 256, 128},
+			{gguf.TypeQ2_0, 64, 40, 64, "GroupedFusedMoEGateUpS8V2Tail_Q2_0_q64", 256, 128},
+			{gguf.TypeIQ2_S, 32, 140, 128, "GroupedFusedMoEGateUpS8V2_IQ2_S_q32_m128", 256, 64},
+			{gguf.TypeIQ2_XXS, 32, 140, 128, "GroupedFusedMoEGateUpS8V2_IQ2_XXS_q32_m128", 256, 64},
+			{gguf.TypeQ2_0, 64, 140, 128, "GroupedFusedMoEGateUpS8V2_Q2_0_q64_m128", 256, 64},
+			{gguf.TypeIQ2_S, 32, 140, 256, "GroupedFusedMoEGateUpS8V2_IQ2_S_q32_m256", 512, 64},
+			{gguf.TypeIQ2_XXS, 32, 140, 256, "GroupedFusedMoEGateUpS8V2_IQ2_XXS_q32_m256", 512, 64},
+			{gguf.TypeQ2_0, 64, 140, 256, "GroupedFusedMoEGateUpS8V2_Q2_0_q64_m256", 512, 64},
+		}
+		for _, tc := range guCases {
+			bG, wG := makeRandQuantMat(tc.gType, N, K)
+			bU, wU := makeRandQuantMat(tc.gType, N, K)
+			jobs := unsafe.Slice((*MoEGroupJob)(bJobs.Ptr), 1)
+			jobs[0] = MoEGroupJob{BDAGate: bG.Addr, BDAUp: bU.Addr, TokOff: 0, TokCnt: uint32(tc.mCnt), OutOff: 0}
+			nTiles := (tc.mCnt + tc.mTile - 1) / tc.mTile
+			tmap := bTile.U32Slice()
+			for ti := 0; ti < nTiles; ti++ {
+				tmap[ti*2] = 0
+				tmap[ti*2+1] = uint32(ti * tc.mTile)
+			}
+			var l1, l2 uint64
+			if tc.gType == gguf.TypeIQ2_S {
+				l1 = bLutS.Addr
+			} else if tc.gType == gguf.TypeIQ2_XXS {
+				l1, l2 = bLutXXS.Addr, bLutSigns.Addr
+			}
+			pc := GroupedFusedMoEV2PushConst{
+				JobsAddr: bJobs.Addr, TileMapAddr: bTile.Addr,
+				XS8Addr: bXS8.Addr, XScAddr: bXSc.Addr, BucketIdx: bBucket.Addr,
+				OutAddr: bOutS8.Addr, OutScAddr: bOutSc.Addr, LUTAddr: l1, LUT2Addr: l2,
+				N: N, K: K, TotalMTiles: uint32(nTiles),
+			}
+			clear(bOutS8.Bytes())
+			clear(bOutSc.Bytes())
+			dispatch(tc.kName, tc.localX, N/tc.nTile, uint32(nTiles), 1, unsafe.Pointer(&pc), int(unsafe.Sizeof(pc)))
+			gotS8 := unsafe.Slice((*int8)(bOutS8.Ptr), tc.mCnt*N)
+			gotSc := bOutSc.F32Slice()
+			var dot, na, nb float64
+			nBlk := N / tc.quantBlk
+			for m := 0; m < tc.mCnt; m++ {
+				for n := 0; n < N; n++ {
+					var g, u float64
+					for k := 0; k < K; k++ {
+						xv := float64(xF[m*K+k])
+						g += xv * float64(wG[n*K+k])
+						u += xv * float64(wU[n*K+k])
+					}
+					want := (g / (1.0 + math.Exp(-g))) * u
+					got := float64(gotS8[m*N+n]) * float64(gotSc[m*nBlk+n/tc.quantBlk])
+					dot += want * got
+					na += want * want
+					nb += got * got
+				}
+			}
+			cos := dot / math.Sqrt(na*nb)
+			bG.Free()
+			bU.Free()
+			t.Logf("%-44s cos=%.6f refN=%.3f gotN=%.3f", tc.kName, cos, math.Sqrt(na), math.Sqrt(nb))
+			if math.IsNaN(cos) || cos < 0.995 {
+				t.Errorf("%s cos=%.6f < 0.995", tc.kName, cos)
+			}
+		}
+
+		// Test Down: Tail & M128 across IQ4_NL, Q2_0, Q5_0
+		bDnOut, _ := ctx.AllocHostFine(M * N * 2)
+		defer bDnOut.Free()
+		bDnXS8, _ := ctx.AllocHostFine(M * K)
+		defer bDnXS8.Free()
+		bDnXSc, _ := ctx.AllocHostFine(M * (K / 32) * 4)
+		defer bDnXSc.Free()
+
+		type dnCase struct {
+			dType    gguf.TensorType
+			quantBlk int
+			mCnt     int
+			mTile    int
+			kName    string
+			nTile    uint32
+		}
+		dnCases := []dnCase{
+			{gguf.TypeIQ4_NL, 32, 40, 64, "GroupedFusedMoEDownS8V2Tail_IQ4_NL", 128},
+			{gguf.TypeQ2_0, 64, 40, 64, "GroupedFusedMoEDownS8V2Tail_Q2_0", 256},
+			{gguf.TypeQ5_0, 32, 40, 64, "GroupedFusedMoEDownS8V2Tail_Q5_0", 256},
+			{gguf.TypeIQ4_NL, 32, 140, 128, "GroupedFusedMoEDownS8V2_IQ4_NL", 128},
+			{gguf.TypeQ2_0, 64, 140, 128, "GroupedFusedMoEDownS8V2_Q2_0", 128},
+			{gguf.TypeQ5_0, 32, 140, 128, "GroupedFusedMoEDownS8V2_Q5_0", 128},
+		}
+		for _, tc := range dnCases {
+			dnXS8 := unsafe.Slice((*int8)(bDnXS8.Ptr), tc.mCnt*K)
+			dnXSc := bDnXSc.F32Slice()
+			dnXF := make([]float32, tc.mCnt*K)
+			nBlk := K / tc.quantBlk
+			for m := 0; m < tc.mCnt; m++ {
+				for blk := 0; blk < nBlk; blk++ {
+					sc := float32(0.01 + 0.02*rng.Float64())
+					dnXSc[m*nBlk+blk] = sc
+					for d := 0; d < tc.quantBlk; d++ {
+						q := int8(rng.Intn(255) - 127)
+						dnXS8[m*K+blk*tc.quantBlk+d] = q
+						dnXF[m*K+blk*tc.quantBlk+d] = float32(q) * sc
+					}
+				}
+			}
+			bD, wD := makeRandQuantMat(tc.dType, N, K)
+			jobs := unsafe.Slice((*MoEGroupJob)(bJobs.Ptr), 1)
+			jobs[0] = MoEGroupJob{BDADown: bD.Addr, TokOff: 0, TokCnt: uint32(tc.mCnt), OutOff: 0}
+			nTiles := (tc.mCnt + tc.mTile - 1) / tc.mTile
+			tmap := bTile.U32Slice()
+			for ti := 0; ti < nTiles; ti++ {
+				tmap[ti*2] = 0
+				tmap[ti*2+1] = uint32(ti * tc.mTile)
+			}
+			var l1 uint64
+			if tc.dType == gguf.TypeIQ4_NL {
+				l1 = bLutIQ4.Addr
+			}
+			pc := GroupedFusedMoEV2PushConst{
+				JobsAddr: bJobs.Addr, TileMapAddr: bTile.Addr,
+				XS8Addr: bDnXS8.Addr, XScAddr: bDnXSc.Addr,
+				OutAddr: bDnOut.Addr, LUTAddr: l1,
+				N: N, K: K, TotalMTiles: uint32(nTiles),
+			}
+			clear(bDnOut.Bytes())
+			dispatch(tc.kName, 256, N/tc.nTile, uint32(nTiles), 1, unsafe.Pointer(&pc), int(unsafe.Sizeof(pc)))
+			gotF16 := unsafe.Slice((*uint16)(bDnOut.Ptr), tc.mCnt*N)
+			var dot, na, nb float64
+			for m := 0; m < tc.mCnt; m++ {
+				for n := 0; n < N; n++ {
+					var want float64
+					for k := 0; k < K; k++ {
+						want += float64(dnXF[m*K+k]) * float64(wD[n*K+k])
+					}
+					got := float64(f16BitsToF32(gotF16[m*N+n]))
+					dot += want * got
+					na += want * want
+					nb += got * got
+				}
+			}
+			cos := dot / math.Sqrt(na*nb)
+			bD.Free()
+			t.Logf("%-44s cos=%.6f refN=%.3f gotN=%.3f", tc.kName, cos, math.Sqrt(na), math.Sqrt(nb))
+			if math.IsNaN(cos) || cos < 0.998 {
+				t.Errorf("%s cos=%.6f < 0.998", tc.kName, cos)
+			}
+		}
 	})
 }

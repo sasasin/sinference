@@ -85,7 +85,7 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 		t.Fatalf("warmup prefill: %v", err)
 	}
 
-	gp, err := NewGPUProfiler(eng.vkCtx, 65536)
+	gp, err := NewGPUProfiler(eng.hsaCtx, 65536)
 	if err != nil {
 		t.Fatalf("NewGPUProfiler: %v", err)
 	}

@@ -17,8 +17,8 @@ import (
 	"github.com/sasasin/sinference/internal/diag"
 	"github.com/sasasin/sinference/internal/iouring"
 	"github.com/sasasin/sinference/internal/prefill"
-	"github.com/sasasin/sinference/internal/spirv"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 const elasticBounceBytes = 32 * 1024 * 1024 // Double-buffered 2x32 MiB pinned host bounce buffers for overlapped H2D/D2H
@@ -155,12 +155,10 @@ func (e *Engine) QueryVRAMFreeBytes() (totalBytes, freeBytes uint64) {
 	sysTot, _, sysFree, hasSys := ReadSysfsVRAM()
 	var vkTot, vkFree uint64
 	var hasVK bool
-	if e != nil && e.vkCtx != nil {
-		if budgets, err := e.vkCtx.QueryMemoryBudget(); err == nil && len(budgets) > 1 {
-			vkTot = budgets[1].Size
-			if budgets[1].Budget > budgets[1].Usage {
-				vkFree = budgets[1].Budget - budgets[1].Usage
-			}
+	if e != nil && e.hsaCtx != nil {
+		if b, err := e.hsaCtx.QueryVRAMBudget(); err == nil {
+			vkTot = b.TotalBytes
+			vkFree = b.FreeBytes
 			hasVK = true
 		}
 	}
@@ -188,51 +186,30 @@ func (e *Engine) ensureElasticBounce() error {
 	if e.elasticBounceBuf[0] != nil && e.elasticBounceBuf[1] != nil && e.elasticSem != nil {
 		return nil
 	}
-	pool, err := e.vkCtx.CreateCommandPool()
-	if err != nil {
-		return err
-	}
-	var cbs [2]*vk.CommandBuffer
+	pool := e.hsaCtx.NewCmdPool()
+	var cbs [2]*hsa.PM4Recorder
 	for i := 0; i < 2; i++ {
-		if cbs[i], err = e.vkCtx.AllocCommandBuffer(pool); err != nil {
-			e.vkCtx.DestroyCommandPool(pool)
+		var err error
+		if cbs[i], err = pool.Alloc(); err != nil {
+			pool.Destroy()
 			return err
 		}
 	}
-	sem, err := e.vkCtx.CreateTimelineSemaphore(0)
-	if err != nil {
-		e.vkCtx.DestroyCommandPool(pool)
-		return err
-	}
-	var bufs [2]*vk.Buffer
+	sem := e.hsaCtx.NewTimeline()
+	var bufs [2]*hsa.Buffer
 	var mems [2][]byte
 	for i := 0; i < 2; i++ {
-		buf, err := e.vkCtx.CreateBuffer(
-			elasticBounceBytes,
-			vk.BufUsageStorage|vk.BufUsageTransferSrc|vk.BufUsageTransferDst|vk.BufUsageBDA,
-			vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached,
-			0,
-		)
+		buf, err := e.hsaCtx.AllocHostFine(elasticBounceBytes)
 		if err != nil {
 			for j := 0; j < i; j++ {
-				e.vkCtx.DestroyBuffer(bufs[j])
+				bufs[j].Free()
 			}
-			e.vkCtx.DestroySemaphore(sem)
-			e.vkCtx.DestroyCommandPool(pool)
-			return err
-		}
-		ptr, err := e.vkCtx.MapBuffer(buf)
-		if err != nil {
-			e.vkCtx.DestroyBuffer(buf)
-			for j := 0; j < i; j++ {
-				e.vkCtx.DestroyBuffer(bufs[j])
-			}
-			e.vkCtx.DestroySemaphore(sem)
-			e.vkCtx.DestroyCommandPool(pool)
+			sem.Destroy()
+			pool.Destroy()
 			return err
 		}
 		bufs[i] = buf
-		mems[i] = unsafe.Slice((*byte)(ptr), elasticBounceBytes)
+		mems[i] = unsafe.Slice((*byte)(buf.Ptr), elasticBounceBytes)
 	}
 	e.elasticPool = pool
 	e.elasticCB = cbs
@@ -244,30 +221,30 @@ func (e *Engine) ensureElasticBounce() error {
 }
 
 func (e *Engine) closeElasticBounce() {
-	if e == nil || e.vkCtx == nil {
+	if e == nil || e.hsaCtx == nil {
 		return
 	}
 	for i := 0; i < 2; i++ {
 		if e.elasticBounceBuf[i] != nil {
-			e.vkCtx.DestroyBuffer(e.elasticBounceBuf[i])
+			e.elasticBounceBuf[i].Free()
 			e.elasticBounceBuf[i] = nil
 			e.elasticBounceMem[i] = nil
 		}
 		e.elasticCB[i] = nil
 	}
 	if e.elasticSem != nil {
-		e.vkCtx.DestroySemaphore(e.elasticSem)
+		e.elasticSem.Destroy()
 		e.elasticSem = nil
 		e.elasticSemSeq = 0
 	}
 	if e.elasticPool != nil {
-		e.vkCtx.DestroyCommandPool(e.elasticPool)
+		e.elasticPool.Destroy()
 		e.elasticPool = nil
 	}
 }
 
 func (e *Engine) elasticQueueIdx() uint32 {
-	if e.vkCtx.Info.QueueCount > 3 {
+	if e.hsaCtx.Info.MaxQueues > 3 {
 		return 3 // Q3: Adaptive Swap / D2H spill queue
 	}
 	return 0
@@ -294,23 +271,21 @@ func (e *Engine) copyVRAMToHostLocked(srcBDA uint64, dst []byte) error {
 			end = len(dst)
 		}
 		aligned := ((end - off) + 15) &^ 15
-		pc := spirv.CopyVec4PushConst{
+		pc := isa.CopyVec4PushConst{
 			SrcAddr: srcBDA + uint64(off),
-			DstAddr: e.elasticBounceBuf[slot].BDA,
+			DstAddr: e.elasticBounceBuf[slot].Addr,
 			Count:   uint32(aligned / 16),
 			Stride:  512 * 256,
 		}
 		cb := e.elasticCB[slot]
-		if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
-			return err
-		}
-		e.vkCtx.CmdBindDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 512, 1, 1)
-		if err := e.vkCtx.EndCmd(cb); err != nil {
+		e.hsaCtx.BeginCmd(cb)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), 512, 1, 1)
+		if err := e.hsaCtx.EndCmd(cb); err != nil {
 			return err
 		}
 		e.elasticSemSeq++
 		sig := e.elasticSemSeq
-		if err := e.vkCtx.SubmitTimeline(qIdx, cb, nil, 0, 0, e.elasticSem, sig, vk.StageAllCommands); err != nil {
+		if err := e.hsaCtx.SubmitTimeline(qIdx, cb, nil, 0, e.elasticSem, sig); err != nil {
 			return err
 		}
 		slotSem[slot] = sig
@@ -324,11 +299,11 @@ func (e *Engine) copyVRAMToHostLocked(srcBDA uint64, dst []byte) error {
 		slot := ci & 1
 		if ci+1 < nChunks {
 			if err := submitChunk(ci + 1); err != nil {
-				_ = e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
+				_ = e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
 				return err
 			}
 		}
-		if err := e.vkCtx.WaitTimeline(e.elasticSem, slotSem[slot], math.MaxUint64); err != nil {
+		if err := e.hsaCtx.WaitTimeline(e.elasticSem, slotSem[slot], math.MaxUint64); err != nil {
 			return err
 		}
 		off := ci * elasticBounceBytes
@@ -357,7 +332,7 @@ func (e *Engine) copyHostToVRAMLocked(dstBDA uint64, src []byte) error {
 	for ci := 0; ci < nChunks; ci++ {
 		slot := ci & 1
 		if slotSem[slot] > 0 {
-			if err := e.vkCtx.WaitTimeline(e.elasticSem, slotSem[slot], math.MaxUint64); err != nil {
+			if err := e.hsaCtx.WaitTimeline(e.elasticSem, slotSem[slot], math.MaxUint64); err != nil {
 				return err
 			}
 		}
@@ -373,32 +348,29 @@ func (e *Engine) copyHostToVRAMLocked(dstBDA uint64, src []byte) error {
 		for i := n; i < aligned; i++ {
 			mem[i] = 0
 		}
-		pc := spirv.CopyVec4PushConst{
-			SrcAddr: e.elasticBounceBuf[slot].BDA,
+		pc := isa.CopyVec4PushConst{
+			SrcAddr: e.elasticBounceBuf[slot].Addr,
 			DstAddr: dstBDA + uint64(off),
 			Count:   uint32(aligned / 16),
 			Stride:  512 * 256,
 		}
 		cb := e.elasticCB[slot]
-		if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
-			_ = e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
-			return err
-		}
-		e.vkCtx.CmdBindDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 512, 1, 1)
-		if err := e.vkCtx.EndCmd(cb); err != nil {
-			_ = e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
+		e.hsaCtx.BeginCmd(cb)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), 512, 1, 1)
+		if err := e.hsaCtx.EndCmd(cb); err != nil {
+			_ = e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
 			return err
 		}
 		e.elasticSemSeq++
 		sig := e.elasticSemSeq
-		if err := e.vkCtx.SubmitTimeline(qIdx, cb, nil, 0, 0, e.elasticSem, sig, vk.StageAllCommands); err != nil {
-			_ = e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
+		if err := e.hsaCtx.SubmitTimeline(qIdx, cb, nil, 0, e.elasticSem, sig); err != nil {
+			_ = e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
 			return err
 		}
 		slotSem[slot] = sig
 	}
 	if e.elasticSemSeq > 0 {
-		return e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
+		return e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
 	}
 	return nil
 }
@@ -407,8 +379,8 @@ func (e *Engine) prepareElasticOpLocked() {
 	if e.adapt != nil {
 		e.adapt.FlushPending(e)
 	}
-	if e.vkCtx != nil {
-		_ = e.vkCtx.DeviceWaitIdle()
+	if e.hsaCtx != nil {
+		_ = e.hsaCtx.WaitIdle()
 	}
 }
 
@@ -737,8 +709,8 @@ func (e *Engine) ensureQSAScoreBuffersWithBudget(st *SessionState, ws *prefill.W
 			keepReserve = 256 << 20
 		}
 		availVRAM := uint64(0)
-		if budgets, err := e.vkCtx.QueryMemoryBudget(); err == nil && len(budgets) > 1 && budgets[1].Budget > budgets[1].Usage {
-			availVRAM = budgets[1].Budget - budgets[1].Usage
+		if b, err := e.hsaCtx.QueryVRAMBudget(); err == nil {
+			availVRAM = b.FreeBytes
 		}
 		if _, _, sysFree, hasSys := ReadSysfsVRAM(); hasSys && sysFree > availVRAM {
 			availVRAM = sysFree
@@ -882,11 +854,11 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 			// Check if tail segment is tightly packed (fast contiguous 16 MiB D2H burst -> ~43 ms/seg!)
 			contiguous = liveBytes == tailSeg.Used && tailSeg.Used <= spSeg.Cap
 			if contiguous {
-				d2hErr = e.copyVRAMToHostLocked(tailSeg.Buf.BDA, spSeg.Mem[:tailSeg.Used])
+				d2hErr = e.copyVRAMToHostLocked(tailSeg.Buf.Addr, spSeg.Mem[:tailSeg.Used])
 			} else {
 				cur := uint64(0)
 				for _, it := range items {
-					if d2hErr = e.copyVRAMToHostLocked(tailSeg.Buf.BDA+it.vOff, spSeg.Mem[cur:cur+it.blobSz]); d2hErr != nil {
+					if d2hErr = e.copyVRAMToHostLocked(tailSeg.Buf.Addr+it.vOff, spSeg.Mem[cur:cur+it.blobSz]); d2hErr != nil {
 						break
 					}
 					cur += it.blobSz
@@ -956,7 +928,7 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 	}
 
 	// Phase 0 Lock #2: destroy discrete 512 MiB BDA VkBuffer immediately (~0.10 ms, 0 MiB leak!)
-	e.vkCtx.DestroyBuffer(tailSeg.Buf)
+	tailSeg.Buf.Free()
 	e.vramSegs = e.vramSegs[:tailIdx]
 	return spilled, ssdDropped, nil
 }
@@ -1138,15 +1110,15 @@ func (e *Engine) restoreOneContiguousSpillLocked() (restored int, ok bool, err e
 		bestSp.Items = nil
 		return 0, false, nil
 	}
-	b, err := e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	b, err := e.hsaCtx.AllocVRAM(SegmentBytes)
 	if err != nil {
-		b, err = e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		b, err = e.hsaCtx.AllocVRAM(SegmentBytes)
 		if err != nil {
 			return 0, true, fmt.Errorf("alloc VRAM fast-restore segment: %w", err)
 		}
 	}
-	if err := e.copyHostToVRAMLocked(b.BDA, bestSp.Mem[:bestSp.Used]); err != nil {
-		e.vkCtx.DestroyBuffer(b)
+	if err := e.copyHostToVRAMLocked(b.Addr, bestSp.Mem[:bestSp.Used]); err != nil {
+		b.Free()
 		return 0, true, err
 	}
 	newSegIdx := len(e.vramSegs)
@@ -1157,9 +1129,9 @@ func (e *Engine) restoreOneContiguousSpillLocked() (restored int, ok bool, err e
 		loc.Tier = TierVRAM
 		loc.SegIdx = newSegIdx
 		loc.Offset = it.off
-		loc.BDAGate = b.BDA + it.off
-		loc.BDAUp = b.BDA + it.off + it.aG
-		loc.BDADown = b.BDA + it.off + it.aG + it.aU
+		loc.BDAGate = b.Addr + it.off
+		loc.BDAUp = b.Addr + it.off + it.aG
+		loc.BDADown = b.Addr + it.off + it.aG + it.aU
 		loc.PtrGate, loc.PtrUp, loc.PtrDown = nil, nil, nil
 	}
 	e.locMu.Unlock()
@@ -1263,15 +1235,15 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 	}
 
 	// Allocate 1 discrete 512 MiB BDA VkBuffer (0.09 ms per Phase 0 Lock #2)
-	b, err := e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	b, err := e.hsaCtx.AllocVRAM(SegmentBytes)
 	if err != nil {
-		b, err = e.vkCtx.CreateBuffer(SegmentBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+		b, err = e.hsaCtx.AllocVRAM(SegmentBytes)
 		if err != nil {
 			return 0, 0, 0, fmt.Errorf("alloc VRAM grow segment: %w", err)
 		}
 	}
 	if err := e.ensureElasticBounce(); err != nil {
-		e.vkCtx.DestroyBuffer(b)
+		b.Free()
 		return 0, 0, 0, err
 	}
 
@@ -1351,8 +1323,8 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 	for bi, bat := range batches {
 		slot := bi & 1
 		if slotSem[slot] > 0 {
-			if err := e.vkCtx.WaitTimeline(e.elasticSem, slotSem[slot], math.MaxUint64); err != nil {
-				e.vkCtx.DestroyBuffer(b)
+			if err := e.hsaCtx.WaitTimeline(e.elasticSem, slotSem[slot], math.MaxUint64); err != nil {
+				b.Free()
 				return 0, 0, 0, err
 			}
 		}
@@ -1365,18 +1337,18 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 				if c.tier == TierSSD && c.flat < len(e.expertMeta) {
 					meta := &e.expertMeta[c.flat]
 					if err := directReadInto(directFD, meta.gFileOff, dst[0:c.gSz], directBounce); err != nil {
-						_ = e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
-						e.vkCtx.DestroyBuffer(b)
+						_ = e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
+						b.Free()
 						return 0, 0, 0, err
 					}
 					if err := directReadInto(directFD, meta.uFileOff, dst[c.aG:c.aG+c.uSz], directBounce); err != nil {
-						_ = e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
-						e.vkCtx.DestroyBuffer(b)
+						_ = e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
+						b.Free()
 						return 0, 0, 0, err
 					}
 					if err := directReadInto(directFD, meta.dFileOff, dst[c.aG+c.aU:c.aG+c.aU+c.dSz], directBounce); err != nil {
-						_ = e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
-						e.vkCtx.DestroyBuffer(b)
+						_ = e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
+						b.Free()
 						return 0, 0, 0, err
 					}
 				} else {
@@ -1429,36 +1401,32 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 		for i := bat.byteLen; i < aligned; i++ {
 			mem[i] = 0
 		}
-		pc := spirv.CopyVec4PushConst{
-			SrcAddr: e.elasticBounceBuf[slot].BDA,
-			DstAddr: b.BDA + bat.segStart,
+		pc := isa.CopyVec4PushConst{
+			SrcAddr: e.elasticBounceBuf[slot].Addr,
+			DstAddr: b.Addr + bat.segStart,
 			Count:   uint32(aligned / 16),
 			Stride:  512 * 256,
 		}
 		cb := e.elasticCB[slot]
-		if err := e.vkCtx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
-			_ = e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
-			e.vkCtx.DestroyBuffer(b)
-			return 0, 0, 0, err
-		}
-		e.vkCtx.CmdBindDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 512, 1, 1)
-		if err := e.vkCtx.EndCmd(cb); err != nil {
-			_ = e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
-			e.vkCtx.DestroyBuffer(b)
+		e.hsaCtx.BeginCmd(cb)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), 512, 1, 1)
+		if err := e.hsaCtx.EndCmd(cb); err != nil {
+			_ = e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
+			b.Free()
 			return 0, 0, 0, err
 		}
 		e.elasticSemSeq++
 		sig := e.elasticSemSeq
-		if err := e.vkCtx.SubmitTimeline(qIdx, cb, nil, 0, 0, e.elasticSem, sig, vk.StageAllCommands); err != nil {
-			_ = e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
-			e.vkCtx.DestroyBuffer(b)
+		if err := e.hsaCtx.SubmitTimeline(qIdx, cb, nil, 0, e.elasticSem, sig); err != nil {
+			_ = e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
+			b.Free()
 			return 0, 0, 0, err
 		}
 		slotSem[slot] = sig
 	}
 	if e.elasticSemSeq > 0 {
-		if err := e.vkCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64); err != nil {
-			e.vkCtx.DestroyBuffer(b)
+		if err := e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64); err != nil {
+			b.Free()
 			return 0, 0, 0, err
 		}
 	}
@@ -1482,9 +1450,9 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 		loc.Tier = TierVRAM
 		loc.SegIdx = newSegIdx
 		loc.Offset = p.off
-		loc.BDAGate = b.BDA + p.off
-		loc.BDAUp = b.BDA + p.off + p.cand.aG
-		loc.BDADown = b.BDA + p.off + p.cand.aG + p.cand.aU
+		loc.BDAGate = b.Addr + p.off
+		loc.BDAUp = b.Addr + p.off + p.cand.aG
+		loc.BDADown = b.Addr + p.off + p.cand.aG + p.cand.aU
 		loc.PtrGate, loc.PtrUp, loc.PtrDown = nil, nil, nil
 	}
 	e.locMu.Unlock()

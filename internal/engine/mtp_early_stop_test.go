@@ -109,14 +109,12 @@ func TestIssue23MTPEarlyStopExactMatch(t *testing.T) {
 	// Helper to load baseR into GPU e.scR[0] so DraftFromGPUR exercises the fused cbPrepAndPop + cbDraftGPU path.
 	stageBaseRToGPU := func() {
 		copy(eng.hR[:eng.Cfg.HCD], baseR)
-		if err := eng.vkCtx.BeginCmd(eng.cbA, 0x00000001); err != nil { // CmdUsageOneTime
-			t.Fatalf("BeginCmd stageBaseR: %v", err)
-		}
-		eng.cmdCopyF32(eng.cbA, eng.scRHost.BDA, eng.scR.BDA, eng.Cfg.HCD)
-		if err := eng.vkCtx.EndCmd(eng.cbA); err != nil {
+		eng.hsaCtx.BeginCmd(eng.cbA)
+		eng.cmdCopyF32(eng.cbA, eng.scRHost.Addr, eng.scR.Addr, eng.Cfg.HCD)
+		if err := eng.hsaCtx.EndCmd(eng.cbA); err != nil {
 			t.Fatalf("EndCmd stageBaseR: %v", err)
 		}
-		if err := eng.vkCtx.SubmitAndWait(0, eng.cbA); err != nil {
+		if err := eng.hsaCtx.SubmitAndWait(0, eng.cbA); err != nil {
 			t.Fatalf("SubmitAndWait stageBaseR: %v", err)
 		}
 	}

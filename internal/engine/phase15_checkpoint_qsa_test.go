@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/sasasin/sinference/internal/speculative"
-	"github.com/sasasin/sinference/internal/spirv"
+	"github.com/sasasin/sinference/internal/isa"
 )
 
 // TestPhase15SamplerTopKZeroAndStochasticRejection verifies:
@@ -98,7 +98,7 @@ func TestPhase15SamplerTopKZeroAndStochasticRejection(t *testing.T) {
 	// 4. Full-distribution Leviathan/Chen rejection sampling exact distribution & acceptance rate check
 	draftLogits := []float32{2.0, 1.9, 1.15, 0.95, 0.35, 0.15, -0.4, -0.7, -1.6, -1.9, -3.1, -3.9}
 	qCands, qProbs := filteredDistribution(draftLogits, sParams.Temperature, sParams.TopK, sParams.TopP)
-	var qStep spirv.DraftDistStep
+	var qStep isa.DraftDistStep
 	qStep.Count = uint32(len(qCands))
 	qMap := make(map[int32]float64, len(qCands))
 	for i, c := range qCands {
@@ -118,7 +118,7 @@ func TestPhase15SamplerTopKZeroAndStochasticRejection(t *testing.T) {
 	fullCounts := make(map[int32]int)
 	fullAcc := 0
 	for p := uint64(0); p < trials; p++ {
-		uDraft := deterministicRand(sParams.Seed^spirv.GPUSampleDraftSalt, p)
+		uDraft := deterministicRand(sParams.Seed^isa.GPUSampleDraftSalt, p)
 		var cum float64
 		dRank := len(qCands) - 1
 		for i, qp := range qProbs {

@@ -118,7 +118,7 @@ func TestIssue22SamplingDecodeProfile(t *testing.T) {
 	runClean("Samp(p=1.5) JSON Edit", pEdit, 96, false, sampPres)
 
 	// Instrumented 10ns GPU dispatch profiling for Non-Greedy Decode
-	gp, err := NewGPUProfiler(eng.vkCtx, 32768)
+	gp, err := NewGPUProfiler(eng.hsaCtx, 32768)
 	if err != nil {
 		t.Fatalf("NewGPUProfiler: %v", err)
 	}
