@@ -8,8 +8,8 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/gguf"
-	"github.com/sasasin/sinference/internal/spirv"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/isa"
 )
 
 const (
@@ -106,9 +106,9 @@ func SaveExpertProfile(path string, entries []ExpertProfileEntry, numLayers, num
 	return os.Rename(tmp, path)
 }
 
-// VRAMSegment is one independent 512 MiB BDA VkBuffer segment (Phase 0 Locked Decision #2).
+// VRAMSegment is one independent 512 MiB GDDR6 VRAM segment.
 type VRAMSegment struct {
-	Buf  *vk.Buffer
+	Buf  *hsa.Buffer
 	Used uint64
 }
 
@@ -167,52 +167,38 @@ func (s *SpillSegment) Free() {
 	}
 }
 
-// StagingUploader uploads data to pure DEVICE_LOCAL VRAM using a reusable 64 MiB ReBAR staging buffer + BDA CopyVec4Shader (28.3 GB/s).
+// StagingUploader uploads data to pure GDDR6 VRAM using a reusable 64 MiB HostFine staging buffer + CopyVec4Spec.
 type StagingUploader struct {
-	ctx      *vk.Context
-	pool     *vk.CommandPool
-	cb       *vk.CommandBuffer
-	copyPipe *vk.ComputePipeline
-	stageBuf *vk.Buffer
+	ctx      *hsa.Context
+	cb       *hsa.PM4Recorder
+	copyKern *hsa.Kernel
+	stageBuf *hsa.Buffer
 	stageMem []byte
 }
 
-func NewStagingUploader(ctx *vk.Context) (*StagingUploader, error) {
+func NewStagingUploader(ctx *hsa.Context) (*StagingUploader, error) {
 	const stageSz = 64 * 1024 * 1024
-	pool, err := ctx.CreateCommandPool()
+	cb, err := ctx.NewPM4Recorder(16*1024, 4096)
 	if err != nil {
 		return nil, err
 	}
-	cb, err := ctx.AllocCommandBuffer(pool)
+	copyKern, err := ctx.LoadSpec(isa.CopyVec4Spec(256))
 	if err != nil {
-		ctx.DestroyCommandPool(pool)
+		cb.Free()
 		return nil, err
 	}
-	copyPipe, err := ctx.CreateComputePipeline(spirv.CopyVec4Shader(256), uint32(unsafe.Sizeof(spirv.CopyVec4PushConst{})), 32)
+	stageBuf, err := ctx.AllocHostFine(stageSz)
 	if err != nil {
-		ctx.DestroyCommandPool(pool)
-		return nil, err
-	}
-	stageBuf, err := ctx.CreateBuffer(stageSz, vk.BufUsageStorage|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
-	if err != nil {
-		ctx.DestroyComputePipeline(copyPipe)
-		ctx.DestroyCommandPool(pool)
-		return nil, err
-	}
-	ptr, err := ctx.MapBuffer(stageBuf)
-	if err != nil {
-		ctx.DestroyBuffer(stageBuf)
-		ctx.DestroyComputePipeline(copyPipe)
-		ctx.DestroyCommandPool(pool)
+		copyKern.Destroy()
+		cb.Free()
 		return nil, err
 	}
 	return &StagingUploader{
 		ctx:      ctx,
-		pool:     pool,
 		cb:       cb,
-		copyPipe: copyPipe,
+		copyKern: copyKern,
 		stageBuf: stageBuf,
-		stageMem: unsafe.Slice((*byte)(ptr), stageSz),
+		stageMem: stageBuf.Bytes(),
 	}, nil
 }
 
@@ -220,13 +206,13 @@ func (u *StagingUploader) Close() {
 	if u == nil {
 		return
 	}
-	u.ctx.DestroyBuffer(u.stageBuf)
-	u.ctx.DestroyComputePipeline(u.copyPipe)
-	u.ctx.DestroyCommandPool(u.pool)
+	u.stageBuf.Free()
+	u.copyKern.Destroy()
+	u.cb.Free()
 }
 
 // Upload copies src bytes to dstBuf at dstOff (dstOff and len(src) padded to 16 bytes when copying via CopyVec4).
-func (u *StagingUploader) Upload(dstBuf *vk.Buffer, dstOff uint64, src []byte) error {
+func (u *StagingUploader) Upload(dstBuf *hsa.Buffer, dstOff uint64, src []byte) error {
 	chunkMax := len(u.stageMem)
 	for off := 0; off < len(src); off += chunkMax {
 		end := off + chunkMax
@@ -235,23 +221,22 @@ func (u *StagingUploader) Upload(dstBuf *vk.Buffer, dstOff uint64, src []byte) e
 		}
 		n := end - off
 		copy(u.stageMem[:n], src[off:end])
-		// Align copy length up to 16 bytes for CopyVec4Shader
 		aligned := (n + 15) &^ 15
 		if aligned > n {
 			for i := n; i < aligned; i++ {
 				u.stageMem[i] = 0
 			}
 		}
-		pc := spirv.CopyVec4PushConst{
-			SrcAddr: u.stageBuf.BDA,
-			DstAddr: dstBuf.BDA + dstOff + uint64(off),
+		pc := isa.CopyVec4PushConst{
+			SrcAddr: u.stageBuf.Addr,
+			DstAddr: dstBuf.Addr + dstOff + uint64(off),
 			Count:   uint32(aligned / 16),
 			Stride:  512 * 256,
 		}
-		if err := u.ctx.BeginCmd(u.cb, vk.CmdUsageOneTime); err != nil {
+		u.ctx.BeginCmd(u.cb)
+		if err := u.ctx.RecordDispatch(u.cb, u.copyKern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), 512, 1, 1); err != nil {
 			return err
 		}
-		u.ctx.CmdBindDispatch(u.cb, u.copyPipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 512, 1, 1)
 		if err := u.ctx.EndCmd(u.cb); err != nil {
 			return err
 		}
@@ -262,21 +247,18 @@ func (u *StagingUploader) Upload(dstBuf *vk.Buffer, dstOff uint64, src []byte) e
 	return nil
 }
 
-// UploadNewBuffer allocates a DEVICE_LOCAL BDA buffer and uploads src into it.
-func (u *StagingUploader) UploadNewBuffer(src []byte) (*vk.Buffer, error) {
+// UploadNewBuffer allocates a pure GDDR6 VRAM buffer and uploads src into it.
+func (u *StagingUploader) UploadNewBuffer(src []byte) (*hsa.Buffer, error) {
 	sz := uint64((len(src) + 63) &^ 63)
 	if sz == 0 {
 		sz = 64
 	}
-	buf, err := u.ctx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	buf, err := u.ctx.AllocVRAM(sz)
 	if err != nil {
-		buf, err = u.ctx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	if err := u.Upload(buf, 0, src); err != nil {
-		u.ctx.DestroyBuffer(buf)
+		buf.Free()
 		return nil, err
 	}
 	return buf, nil

@@ -450,7 +450,7 @@ func TestPiSessionProfileBench(t *testing.T) {
 	// PHASE 5: 10ns GPUProfiler Dispatch Breakdown (Prefill d=100, d=500 & Decode @ 200K)
 	// =========================================================================
 	t.Logf("========== PHASE 5: 10ns GPUProfiler Breakdown & RADV Pipeline Stats ==========")
-	gp, err := NewGPUProfiler(eng.vkCtx, 65536)
+	gp, err := NewGPUProfiler(eng.hsaCtx, 65536)
 	if err != nil {
 		t.Fatalf("NewGPUProfiler: %v", err)
 	}

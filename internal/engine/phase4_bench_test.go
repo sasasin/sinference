@@ -7,9 +7,9 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/spirv"
+	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/tokenizer"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 // TestProfileLayer0GPU measures exact GPU microseconds for EVERY dispatch inside a single GDN layer at T=1 and T=4.
@@ -26,12 +26,12 @@ func TestProfileLayer0GPU(t *testing.T) {
 	}
 	defer eng.Close()
 
-	ctx := eng.vkCtx
-	qp, err := ctx.CreateTimestampPool(64)
+	ctx := eng.hsaCtx
+	qp, err := ctx.NewTimestampPool(64)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ctx.DestroyQueryPool(qp)
+	defer qp.Destroy()
 
 	gl := &eng.layers[0]
 	st := eng.activeSession
@@ -40,11 +40,10 @@ func TestProfileLayer0GPU(t *testing.T) {
 	for _, T := range []int{1, 4} {
 		labels := []string{}
 		cb := eng.cbA
-		_ = ctx.BeginCmd(cb, vk.CmdUsageSimultaneous)
-		ctx.CmdResetQueries(cb, qp, 0, 64)
+		ctx.BeginCmd(cb)
 		qIdx := uint32(0)
 		mark := func(name string) {
-			ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, qp, qIdx)
+			ctx.RecordWriteTimestamp(cb, qp, qIdx)
 			if qIdx > 0 {
 				labels = append(labels, name)
 			}
@@ -53,76 +52,76 @@ func TestProfileLayer0GPU(t *testing.T) {
 		mark("")
 
 		// HC_attn
-		pcHC := spirv.HCWriteNormBatchPushConst{
-			RAddr: eng.scR.BDA, XNAddr: eng.scXN.BDA, NormWAddr: gl.hcAttnNorm,
-			PrevOutAddr: eng.scPrevOut.BDA, PrevInjAddr: eng.scPrevInj.BDA,
-			ESPFlagAddr: eng.scESPFlag.BDA, D: uint32(cfg.D), HasPrev: 0, DoNorm: 1,
+		pcHC := isa.HCWriteNormBatchPushConst{
+			RAddr: eng.scR.Addr, XNAddr: eng.scXN.Addr, NormWAddr: gl.hcAttnNorm,
+			PrevOutAddr: eng.scPrevOut.Addr, PrevInjAddr: eng.scPrevInj.Addr,
+			ESPFlagAddr: eng.scESPFlag.Addr, D: uint32(cfg.D), HasPrev: 0, DoNorm: 1,
 		}
-		ctx.CmdBindDispatch(cb, eng.pipeHCNormBatch, unsafe.Pointer(&pcHC), uint32(unsafe.Sizeof(pcHC)), 4, uint32(T), 1)
-		ctx.CmdBarrierCompute(cb)
+		_ = ctx.RecordDispatch(cb, eng.pipeHCNormBatch, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), 4, uint32(T), 1)
+		ctx.RecordBarrierCompute(cb)
 		mark("HCWriteNorm")
 
-		eng.cmdMatVecBatch(cb, gl.hcAttnDown, eng.scXN.BDA, eng.scLo.BDA, T, 1.0, 0)
-		ctx.CmdBarrierCompute(cb)
+		eng.cmdMatVecBatch(cb, gl.hcAttnDown, eng.scXN.Addr, eng.scLo.Addr, T, 1.0, 0)
+		ctx.RecordBarrierCompute(cb)
 		mark("hcAttnDown(320x10240 Q8)")
 
-		eng.cmdMatVecBatch(cb, gl.hcAttnInject, eng.scXN.BDA, eng.scPrevInj.BDA, T, 1.0, 0)
-		ctx.CmdBarrierCompute(cb)
+		eng.cmdMatVecBatch(cb, gl.hcAttnInject, eng.scXN.Addr, eng.scPrevInj.Addr, T, 1.0, 0)
+		ctx.RecordBarrierCompute(cb)
 		mark("hcAttnInj(4x10240 BF16)")
 
-		eng.cmdMatVecBatch(cb, gl.hcAttnUp, eng.scLo.BDA, eng.scUp.BDA, T, 1.0, 0)
-		ctx.CmdBarrierCompute(cb)
+		eng.cmdMatVecBatch(cb, gl.hcAttnUp, eng.scLo.Addr, eng.scUp.Addr, T, 1.0, 0)
+		ctx.RecordBarrierCompute(cb)
 		mark("hcAttnUp(10240x320 Q8)")
 
-		eng.cmdMatVecBatch(cb, gl.attnQKV, eng.scX.BDA, eng.scQKVIn.BDA, T, 1.0, 0)
-		ctx.CmdBarrierCompute(cb)
+		eng.cmdMatVecBatch(cb, gl.attnQKV, eng.scX.Addr, eng.scQKVIn.Addr, T, 1.0, 0)
+		ctx.RecordBarrierCompute(cb)
 		mark("attnQKV(10240x2560 Q8)")
 
-		eng.cmdMatVecBatch(cb, gl.attnGate, eng.scX.BDA, eng.scZ.BDA, T, 1.0, 0)
-		ctx.CmdBarrierCompute(cb)
+		eng.cmdMatVecBatch(cb, gl.attnGate, eng.scX.Addr, eng.scZ.Addr, T, 1.0, 0)
+		ctx.RecordBarrierCompute(cb)
 		mark("attnGate(6144x2560 Q6K)")
 
-		eng.cmdMatVecBatch(cb, gl.ssmAlpha, eng.scX.BDA, eng.scAlpha.BDA, T, 1.0, 0)
-		eng.cmdMatVecBatch(cb, gl.ssmBeta, eng.scX.BDA, eng.scBeta.BDA, T, 1.0, 0)
-		ctx.CmdBarrierCompute(cb)
+		eng.cmdMatVecBatch(cb, gl.ssmAlpha, eng.scX.Addr, eng.scAlpha.Addr, T, 1.0, 0)
+		eng.cmdMatVecBatch(cb, gl.ssmBeta, eng.scX.Addr, eng.scBeta.Addr, T, 1.0, 0)
+		ctx.RecordBarrierCompute(cb)
 		mark("ssmAlpha+Beta(48x2560 BF16)")
 
-		pcConv := spirv.GDNConvBatchPushConst{
-			QKVInAddr: eng.scQKVIn.BDA, QKVOutAddr: eng.scQKVOut.BDA,
-			HistAddr: st.gdnHistBufs[0].BDA, WeightAddr: gl.ssmConv1D,
+		pcConv := isa.GDNConvBatchPushConst{
+			QKVInAddr: eng.scQKVIn.Addr, QKVOutAddr: eng.scQKVOut.Addr,
+			HistAddr: st.gdnHistBufs[0].Addr, WeightAddr: gl.ssmConv1D,
 			Channels: uint32(cfg.HCD), BatchT: uint32(T), UpdateHist: 1,
 		}
-		ctx.CmdBindDispatch(cb, eng.pipeGDNConvBatch, unsafe.Pointer(&pcConv), uint32(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), 1, 1)
-		ctx.CmdBarrierCompute(cb)
+		_ = ctx.RecordDispatch(cb, eng.pipeGDNConvBatch, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), 1, 1)
+		ctx.RecordBarrierCompute(cb)
 		mark("GDNConv")
 
 		commitMode := uint32(1)
-		workBDA := st.gdnStateBufs[0].BDA
+		workBDA := st.gdnStateBufs[0].Addr
 		if T > 1 {
 			commitMode = 0
-			workBDA = eng.scGDNWork.BDA
+			workBDA = eng.scGDNWork.Addr
 		}
-		pcRec := spirv.GDNRecurrenceBatchPushConst{
-			QKVAddr: eng.scQKVOut.BDA, ZAddr: eng.scZ.BDA, AlphaAddr: eng.scAlpha.BDA, BetaAddr: eng.scBeta.BDA,
+		pcRec := isa.GDNRecurrenceBatchPushConst{
+			QKVAddr: eng.scQKVOut.Addr, ZAddr: eng.scZ.Addr, AlphaAddr: eng.scAlpha.Addr, BetaAddr: eng.scBeta.Addr,
 			DtBiasAddr: gl.ssmDtBias, SSMAAdr: gl.ssmA, NormWAddr: gl.ssmNorm,
-			StateAddr: st.gdnStateBufs[0].BDA, WorkStateAddr: workBDA, LogAddr: eng.scGDNLog[0].BDA,
-			OutAddr: eng.scGDNOut.BDA, BatchT: uint32(T), CommitMode: commitMode,
+			StateAddr: st.gdnStateBufs[0].Addr, WorkStateAddr: workBDA, LogAddr: eng.scGDNLog[0].Addr,
+			OutAddr: eng.scGDNOut.Addr, BatchT: uint32(T), CommitMode: commitMode,
 		}
-		ctx.CmdBindDispatch(cb, eng.pipeGDNRecBatch, unsafe.Pointer(&pcRec), uint32(unsafe.Sizeof(pcRec)), 48, 1, 1)
-		ctx.CmdBarrierCompute(cb)
+		_ = ctx.RecordDispatch(cb, eng.pipeGDNRecBatch, unsafe.Pointer(&pcRec), uint64(uint32(unsafe.Sizeof(pcRec))), 48, 1, 1)
+		ctx.RecordBarrierCompute(cb)
 		mark("GDNRecurrence")
 
-		eng.cmdMatVecBatch(cb, gl.ssmOut, eng.scGDNOut.BDA, eng.scPrevOut.BDA, T, 1.0, 0)
-		ctx.CmdBarrierCompute(cb)
+		eng.cmdMatVecBatch(cb, gl.ssmOut, eng.scGDNOut.Addr, eng.scPrevOut.Addr, T, 1.0, 0)
+		ctx.RecordBarrierCompute(cb)
 		mark("ssmOut(2560x6144 Q8)")
 
-		eng.cmdMatVecBatch(cb, gl.ffnGateInp, eng.scX.BDA, eng.scRouter.BDA, T, 1.0, 0)
-		ctx.CmdBarrierCompute(cb)
+		eng.cmdMatVecBatch(cb, gl.ffnGateInp, eng.scX.Addr, eng.scRouter.Addr, T, 1.0, 0)
+		ctx.RecordBarrierCompute(cb)
 		mark("Router(512x2560 F32)")
 
-		eng.cmdMatVecBatch(cb, gl.ffnGateShexp, eng.scX.BDA, eng.scShGate.BDA, T, 1.0, 0)
-		eng.cmdMatVecBatch(cb, gl.ffnUpShexp, eng.scX.BDA, eng.scShUp.BDA, T, 1.0, 0)
-		ctx.CmdBarrierCompute(cb)
+		eng.cmdMatVecBatch(cb, gl.ffnGateShexp, eng.scX.Addr, eng.scShGate.Addr, T, 1.0, 0)
+		eng.cmdMatVecBatch(cb, gl.ffnUpShexp, eng.scX.Addr, eng.scShUp.Addr, T, 1.0, 0)
+		ctx.RecordBarrierCompute(cb)
 		mark("SharedGate+Up(2x640x2560 Q8)")
 
 		_ = ctx.EndCmd(cb)
@@ -130,11 +129,11 @@ func TestProfileLayer0GPU(t *testing.T) {
 		for w := 0; w < 80; w++ {
 			_ = ctx.SubmitAndWait(0, cb)
 		}
-		ts, _ := ctx.GetTimestamps(qp, 0, qIdx)
+		ts := qp.Read(0, qIdx)
 		var totalUs float64
 		t.Logf("=== Layer 0 GPU Profile (T=%d) ===", T)
 		for i, lbl := range labels {
-			u := float64(ts[i+1]-ts[i]) * float64(ctx.Info.TimestampPeriodNS) / 1e3
+			u := hsa.PM4TicksToUS(ts[i+1] - ts[i])
 			totalUs += u
 			t.Logf("  %-28s: %6.1f us  (x36 = %5.2f ms)", lbl, u, u*36/1000.0)
 		}

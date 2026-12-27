@@ -1129,6 +1129,7 @@ func GemmFP16Coop128x128Spec(wIsF32 bool) rdna4.KernelSpec {
 	rmBase := b.Shl(b.Shr(lane, b.ConstU32(4)), b.ConstU32(3))
 	isAccum := b.INe(b.BitAnd(flags, b.ConstU32(1)), b.ConstU32(0))
 	isSiLU := b.INe(b.BitAnd(flags, b.ConstU32(2)), b.ConstU32(0))
+	isOutF16 := b.INe(b.BitAnd(flags, b.ConstU32(4)), b.ConstU32(0))
 
 	for hm := uint32(0); hm < 4; hm++ {
 		for hn := uint32(0); hn < 2; hn++ {
@@ -1142,10 +1143,14 @@ func GemmFP16Coop128x128Spec(wIsF32 bool) rdna4.KernelSpec {
 						val := b.FMul(b.WMMAExtract(mat, e), gScale)
 						val = b.Select(isSiLU, b.SiLU(b.FMul(val, b.ConstF32(0.25))), val)
 						yIdx := b.IAdd(b.IMul(gRow, N), gCol)
-						b.IfElse(isAccum, func() {
-							b.StoreF32(yAddr, yIdx, b.FAdd(b.LoadF32(yAddr, yIdx), val))
+						b.IfElse(isOutF16, func() {
+							b.StoreU16(yAddr, yIdx, b.PackHalf2x16(val, b.ConstF32(0)))
 						}, func() {
-							b.StoreF32(yAddr, yIdx, val, ir.MemNT)
+							b.IfElse(isAccum, func() {
+								b.StoreF32(yAddr, yIdx, b.FAdd(b.LoadF32(yAddr, yIdx), val))
+							}, func() {
+								b.StoreF32(yAddr, yIdx, val, ir.MemNT)
+							})
 						})
 					})
 				}
@@ -1167,6 +1172,7 @@ func GemmFP16F16XF32OutSpec() rdna4.KernelSpec {
 	xAddr := b.ArgU64(0)
 	wAddr := b.ArgU64(8)
 	yAddr := b.ArgU64(16)
+	y2Addr := b.ArgU64(24)
 	M := b.ArgU32(32)
 	N := b.ArgU32(36)
 	K := b.ArgU32(40)
@@ -1259,6 +1265,10 @@ func GemmFP16F16XF32OutSpec() rdna4.KernelSpec {
 	rmBase := b.Shl(b.Shr(lane, b.ConstU32(4)), b.ConstU32(3))
 	isAccum := b.INe(b.BitAnd(flags, b.ConstU32(1)), b.ConstU32(0))
 	isSiLU := b.INe(b.BitAnd(flags, b.ConstU32(2)), b.ConstU32(0))
+	isOutF16 := b.INe(b.BitAnd(flags, b.ConstU32(4)), b.ConstU32(0))
+	hasRowSc := b.INe(b.BitAnd(flags, b.ConstU32(16)), b.ConstU32(0))
+	isSplit48 := b.INe(b.BitAnd(flags, b.ConstU32(32)), b.ConstU32(0))
+	c48 := b.ConstU32(48)
 
 	for hm := uint32(0); hm < 4; hm++ {
 		for hn := uint32(0); hn < 2; hn++ {
@@ -1266,16 +1276,34 @@ func GemmFP16F16XF32OutSpec() rdna4.KernelSpec {
 			gCol := b.IAdd(tileNBase, b.IAdd(subNInWG, b.IAdd(b.ConstU32(hn*16), rnLane)))
 			mat := b.LoadLocal(vC[ci])
 			b.If(b.ULt(gCol, N), func() {
+				isHi48 := b.UGe(gCol, c48)
+				nHi := b.ISub(gCol, c48)
 				for e := uint32(0); e < 8; e++ {
 					gRow := b.IAdd(tileMBase, b.IAdd(subMInWG, b.IAdd(b.ConstU32(hm*16+e), rmBase)))
 					b.If(b.ULt(gRow, M), func() {
 						val := b.FMul(b.WMMAExtract(mat, e), gScale)
 						val = b.Select(isSiLU, b.SiLU(b.FMul(val, b.ConstF32(0.25))), val)
-						yIdx := b.IAdd(b.IMul(gRow, N), gCol)
-						b.IfElse(isAccum, func() {
-							b.StoreF32(yAddr, yIdx, b.FAdd(b.LoadF32(yAddr, yIdx), val))
+						b.IfElse(isSplit48, func() {
+							b.IfElse(isHi48, func() {
+								b.StoreF32(y2Addr, b.IAdd(b.IMul(gRow, c48), nHi), val)
+							}, func() {
+								b.StoreF32(yAddr, b.IAdd(b.IMul(gRow, c48), gCol), val)
+							})
 						}, func() {
-							b.StoreF32(yAddr, yIdx, val, ir.MemNT)
+							yIdx := b.IAdd(b.IMul(gRow, N), gCol)
+							b.IfElse(isOutF16, func() {
+								b.StoreU16(yAddr, yIdx, b.PackHalf2x16(val, b.ConstF32(0)))
+							}, func() {
+								b.IfElse(hasRowSc, func() {
+									b.StoreF32(yAddr, yIdx, b.FMul(val, b.LoadF32(y2Addr, gRow)), ir.MemNT)
+								}, func() {
+									b.IfElse(isAccum, func() {
+										b.StoreF32(yAddr, yIdx, b.FAdd(b.LoadF32(yAddr, yIdx), val))
+									}, func() {
+										b.StoreF32(yAddr, yIdx, val, ir.MemNT)
+									})
+								})
+							})
 						})
 					})
 				}

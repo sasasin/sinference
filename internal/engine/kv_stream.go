@@ -7,8 +7,8 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/prefill"
-	"github.com/sasasin/sinference/internal/spirv"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 // KVQuantMode selects KV cache storage quantization (Spec §3.3).
@@ -195,7 +195,7 @@ func (st *SessionState) ropePos3D(logicalPos int) [3]uint32 {
 // kvSysSegment holds a single fixed-size (KVSysSegPages = 8192 pages = 32K cells)
 // packed HOST_CACHED SysRAM GTT backing segment (1 Vulkan allocation = K+V+KSc+VSc).
 type kvSysSegment struct {
-	buf    *vk.Buffer
+	buf    *hsa.Buffer
 	hK     []byte
 	hV     []byte
 	hKSc   []byte
@@ -219,14 +219,14 @@ type kvLayerStore struct {
 	// Zero-copy segmented Vulkan HOST_CACHED GTT backing store (0 bytes at startup; appends 32K-cell segments on demand)
 	sysCapPages  int
 	sysSegCount  int
-	sysSegs      [spirv.KVSysMaxSegs]kvSysSegment
-	sysDirBuf    *vk.Buffer // immutable [KVSysMaxSegs * 4] uint64 {K, V, KSc, VSc} BDAs in ReBAR VRAM
+	sysSegs      [isa.KVSysMaxSegs]kvSysSegment
+	sysDirBuf    *hsa.Buffer // immutable [KVSysMaxSegs * 4] uint64 {K, V, KSc, VSc} BDAs in ReBAR VRAM
 	hSysDir      []uint64
 	touchedPages int
 
 	// GPU-visible logicalPage -> VRAM vPage slot table (-1 = evicted to SysRAM GTT).
 	// pageToSlot is an L1/L2-cached CPU shadow so CPU lookups never perform uncached PCIe WC reads!
-	pageToSlotBuf *vk.Buffer
+	pageToSlotBuf *hsa.Buffer
 	hPageToSlot   []int32
 	pageToSlot    []int32
 
@@ -238,7 +238,7 @@ type kvLayerStore struct {
 	clockHand  int
 }
 
-func newKVLayerStore(vkCtx *vk.Context, maxPages, resPages int, mode KVQuantMode) (*kvLayerStore, error) {
+func newKVLayerStore(hsaCtx *hsa.Context, maxPages, resPages int, mode KVQuantMode) (*kvLayerStore, error) {
 	lay := mode.pageLayout()
 	ks := &kvLayerStore{
 		maxPages:   maxPages,
@@ -253,46 +253,38 @@ func newKVLayerStore(vkCtx *vk.Context, maxPages, resPages int, mode KVQuantMode
 	var err error
 	p2sBytes := align64(uint64(maxPages) * 4)
 	// Prefer ReBAR DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT so GPU reads page table from L2/GDDR6 at 0 PCIe latency!
-	ks.pageToSlotBuf, err = vkCtx.CreateBuffer(p2sBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	ks.pageToSlotBuf, err = allocReBAR(hsaCtx, p2sBytes)
 	if err != nil {
-		ks.pageToSlotBuf, err = vkCtx.CreateBuffer(p2sBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		ks.pageToSlotBuf, err = hsaCtx.AllocHostFine(p2sBytes)
 		if err != nil {
-			ks.Close(vkCtx)
+			ks.Close(hsaCtx)
 			return nil, err
 		}
 	}
-	ptr, err := vkCtx.MapBuffer(ks.pageToSlotBuf)
-	if err != nil {
-		ks.Close(vkCtx)
-		return nil, err
-	}
+	ptr := ks.pageToSlotBuf.Ptr
 	ks.hPageToSlot = unsafe.Slice((*int32)(ptr), maxPages)
 
-	dirBytes := align64(uint64(spirv.KVSysMaxSegs*4) * 8)
-	ks.sysDirBuf, err = vkCtx.CreateBuffer(dirBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	dirBytes := align64(uint64(isa.KVSysMaxSegs*4) * 8)
+	ks.sysDirBuf, err = allocReBAR(hsaCtx, dirBytes)
 	if err != nil {
-		ks.sysDirBuf, err = vkCtx.CreateBuffer(dirBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		ks.sysDirBuf, err = hsaCtx.AllocHostFine(dirBytes)
 		if err != nil {
-			ks.Close(vkCtx)
+			ks.Close(hsaCtx)
 			return nil, err
 		}
 	}
-	dirPtr, err := vkCtx.MapBuffer(ks.sysDirBuf)
-	if err != nil {
-		ks.Close(vkCtx)
-		return nil, err
-	}
-	ks.hSysDir = unsafe.Slice((*uint64)(dirPtr), spirv.KVSysMaxSegs*4)
+	dirPtr := ks.sysDirBuf.Ptr
+	ks.hSysDir = unsafe.Slice((*uint64)(dirPtr), isa.KVSysMaxSegs*4)
 	clear(ks.hSysDir)
 
-	ks.Reset(vkCtx)
+	ks.Reset(hsaCtx)
 	return ks, nil
 }
 
-func (ks *kvLayerStore) freeSysBufs(vkCtx *vk.Context) {
+func (ks *kvLayerStore) freeSysBufs(hsaCtx *hsa.Context) {
 	for i := 0; i < ks.sysSegCount; i++ {
-		if ks.sysSegs[i].buf != nil && vkCtx != nil {
-			vkCtx.DestroyBuffer(ks.sysSegs[i].buf)
+		if ks.sysSegs[i].buf != nil && hsaCtx != nil {
+			ks.sysSegs[i].buf.Free()
 		}
 		ks.sysSegs[i] = kvSysSegment{}
 	}
@@ -303,17 +295,17 @@ func (ks *kvLayerStore) freeSysBufs(vkCtx *vk.Context) {
 	ks.sysCapPages = 0
 }
 
-func (ks *kvLayerStore) Close(vkCtx *vk.Context) {
+func (ks *kvLayerStore) Close(hsaCtx *hsa.Context) {
 	if ks == nil {
 		return
 	}
-	if ks.pageToSlotBuf != nil && vkCtx != nil {
-		vkCtx.DestroyBuffer(ks.pageToSlotBuf)
+	if ks.pageToSlotBuf != nil && hsaCtx != nil {
+		ks.pageToSlotBuf.Free()
 		ks.pageToSlotBuf = nil
 	}
-	ks.freeSysBufs(vkCtx)
-	if ks.sysDirBuf != nil && vkCtx != nil {
-		vkCtx.DestroyBuffer(ks.sysDirBuf)
+	ks.freeSysBufs(hsaCtx)
+	if ks.sysDirBuf != nil && hsaCtx != nil {
+		ks.sysDirBuf.Free()
 		ks.sysDirBuf = nil
 	}
 	ks.hSysDir = nil
@@ -321,7 +313,7 @@ func (ks *kvLayerStore) Close(vkCtx *vk.Context) {
 
 func (ks *kvLayerStore) segLayoutBytes() (offK, offV, offKSc, offVSc, total uint64) {
 	lay := ks.layout
-	nP := uint64(spirv.KVSysSegPages)
+	nP := uint64(isa.KVSysSegPages)
 	offK = 0
 	offV = align64(nP * lay.kBytes)
 	offKSc = offV + align64(nP*lay.vBytes)
@@ -336,7 +328,7 @@ func (ks *kvLayerStore) EstimateSysGrowBytes(needPages int) uint64 {
 	if needPages <= ks.sysCapPages && ks.sysSegCount > 0 {
 		return 0
 	}
-	needSegs := (needPages + spirv.KVSysSegPages - 1) / spirv.KVSysSegPages
+	needSegs := (needPages + isa.KVSysSegPages - 1) / isa.KVSysSegPages
 	if needSegs < 1 {
 		needSegs = 1
 	}
@@ -348,34 +340,30 @@ func (ks *kvLayerStore) EstimateSysGrowBytes(needPages int) uint64 {
 }
 
 // EnsureSysPages appends fixed-size 8192-page (32K-cell) SysRAM GTT segments until capacity >= needPages.
-// Zero-copy: existing segments are never reallocated or copied, and sysDirBuf.BDA never changes!
-func (ks *kvLayerStore) EnsureSysPages(vkCtx *vk.Context, needPages int) error {
+// Zero-copy: existing segments are never reallocated or copied, and sysDirBuf.Addr never changes!
+func (ks *kvLayerStore) EnsureSysPages(hsaCtx *hsa.Context, needPages int) error {
 	if needPages <= ks.sysCapPages && ks.sysSegCount > 0 {
 		return nil
 	}
 	if needPages > ks.maxPages {
 		return fmt.Errorf("KV context overflow: need %d pages > maxPages %d", needPages, ks.maxPages)
 	}
-	needSegs := (needPages + spirv.KVSysSegPages - 1) / spirv.KVSysSegPages
+	needSegs := (needPages + isa.KVSysSegPages - 1) / isa.KVSysSegPages
 	if needSegs < 1 {
 		needSegs = 1
 	}
-	if needSegs > spirv.KVSysMaxSegs {
-		return fmt.Errorf("KV context overflow: need %d segments > maxSegs %d", needSegs, spirv.KVSysMaxSegs)
+	if needSegs > isa.KVSysMaxSegs {
+		return fmt.Errorf("KV context overflow: need %d segments > maxSegs %d", needSegs, isa.KVSysMaxSegs)
 	}
 	lay := ks.layout
-	nP := uint64(spirv.KVSysSegPages)
+	nP := uint64(isa.KVSysSegPages)
 	offK, offV, offKSc, offVSc, segTotal := ks.segLayoutBytes()
 	for s := ks.sysSegCount; s < needSegs; s++ {
-		buf, err := vkCtx.CreateBuffer(align64(segTotal), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		buf, err := hsaCtx.AllocHostFine(align64(segTotal))
 		if err != nil {
 			return err
 		}
-		p, err := vkCtx.MapBuffer(buf)
-		if err != nil {
-			vkCtx.DestroyBuffer(buf)
-			return err
-		}
+		p := buf.Ptr
 		raw := unsafe.Slice((*byte)(p), segTotal)
 		seg := kvSysSegment{
 			buf:    buf,
@@ -383,10 +371,10 @@ func (ks *kvLayerStore) EnsureSysPages(vkCtx *vk.Context, needPages int) error {
 			hV:     raw[offV : offV+nP*lay.vBytes],
 			hKSc:   raw[offKSc : offKSc+nP*lay.kScBytes],
 			hVSc:   raw[offVSc : offVSc+nP*lay.vScBytes],
-			bdaK:   buf.BDA + offK,
-			bdaV:   buf.BDA + offV,
-			bdaKSc: buf.BDA + offKSc,
-			bdaVSc: buf.BDA + offVSc,
+			bdaK:   buf.Addr + offK,
+			bdaV:   buf.Addr + offV,
+			bdaKSc: buf.Addr + offKSc,
+			bdaVSc: buf.Addr + offVSc,
 		}
 		ks.sysSegs[s] = seg
 		ks.hSysDir[s*4+0] = seg.bdaK
@@ -394,7 +382,7 @@ func (ks *kvLayerStore) EnsureSysPages(vkCtx *vk.Context, needPages int) error {
 		ks.hSysDir[s*4+2] = seg.bdaKSc
 		ks.hSysDir[s*4+3] = seg.bdaVSc
 		ks.sysSegCount = s + 1
-		ks.sysCapPages = ks.sysSegCount * spirv.KVSysSegPages
+		ks.sysCapPages = ks.sysSegCount * isa.KVSysSegPages
 	}
 	return nil
 }
@@ -405,14 +393,14 @@ func (ks *kvLayerStore) CopySysPages(dstPage, srcPage, count int) {
 	rem := count
 	dp, sp := dstPage, srcPage
 	for rem > 0 {
-		dSeg, dOff := dp>>spirv.KVSysSegShift, dp&spirv.KVSysSegMask
-		sSeg, sOff := sp>>spirv.KVSysSegShift, sp&spirv.KVSysSegMask
+		dSeg, dOff := dp>>isa.KVSysSegShift, dp&isa.KVSysSegMask
+		sSeg, sOff := sp>>isa.KVSysSegShift, sp&isa.KVSysSegMask
 		n := rem
-		if spirv.KVSysSegPages-dOff < n {
-			n = spirv.KVSysSegPages - dOff
+		if isa.KVSysSegPages-dOff < n {
+			n = isa.KVSysSegPages - dOff
 		}
-		if spirv.KVSysSegPages-sOff < n {
-			n = spirv.KVSysSegPages - sOff
+		if isa.KVSysSegPages-sOff < n {
+			n = isa.KVSysSegPages - sOff
 		}
 		ds := &ks.sysSegs[dSeg]
 		ss := &ks.sysSegs[sSeg]
@@ -426,13 +414,13 @@ func (ks *kvLayerStore) CopySysPages(dstPage, srcPage, count int) {
 	}
 }
 
-func (ks *kvLayerStore) Reset(vkCtx *vk.Context) {
+func (ks *kvLayerStore) Reset(hsaCtx *hsa.Context) {
 	if ks == nil {
 		return
 	}
 	// Return oversized SysRAM GTT backing buffers from long 128K-1M sessions back to the OS immediately!
 	if ks.sysCapPages > ks.resPages*2 {
-		ks.freeSysBufs(vkCtx)
+		ks.freeSysBufs(hsaCtx)
 	}
 	ks.touchedPages = 0
 	for i := range ks.pageToSlot {
@@ -542,7 +530,7 @@ func (ks *kvLayerStore) sysBDAs(baseFlags uint32) (k, v, kSc, vSc uint64, kvFlag
 	if ks == nil || ks.sysSegCount == 0 || ks.sysDirBuf == nil {
 		return 0, 0, 0, 0, baseFlags
 	}
-	return ks.sysDirBuf.BDA, 0, 0, 0, baseFlags | spirv.KVFlagSysSegmented
+	return ks.sysDirBuf.Addr, 0, 0, 0, baseFlags | isa.KVFlagSysSegmented
 }
 
 func (e *Engine) ensureKVIndexMaps(needPages int) error {
@@ -550,11 +538,11 @@ func (e *Engine) ensureKVIndexMaps(needPages int) error {
 		return nil
 	}
 	if e.kvSlotMapBuf != nil {
-		e.vkCtx.DestroyBuffer(e.kvSlotMapBuf)
+		e.kvSlotMapBuf.Free()
 		e.kvSlotMapBuf = nil
 	}
 	if e.kvLogMapBuf != nil {
-		e.vkCtx.DestroyBuffer(e.kvLogMapBuf)
+		e.kvLogMapBuf.Free()
 		e.kvLogMapBuf = nil
 	}
 	capP := 1024
@@ -562,26 +550,17 @@ func (e *Engine) ensureKVIndexMaps(needPages int) error {
 		capP *= 2
 	}
 	sz := align64(uint64(capP) * 4)
-	sb, err := e.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	sb, err := e.hsaCtx.AllocHostFine(sz)
 	if err != nil {
 		return err
 	}
-	ps, err := e.vkCtx.MapBuffer(sb)
+	ps := sb.Ptr
+	lb, err := e.hsaCtx.AllocHostFine(sz)
 	if err != nil {
-		e.vkCtx.DestroyBuffer(sb)
+		sb.Free()
 		return err
 	}
-	lb, err := e.vkCtx.CreateBuffer(sz, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
-	if err != nil {
-		e.vkCtx.DestroyBuffer(sb)
-		return err
-	}
-	pl, err := e.vkCtx.MapBuffer(lb)
-	if err != nil {
-		e.vkCtx.DestroyBuffer(sb)
-		e.vkCtx.DestroyBuffer(lb)
-		return err
-	}
+	pl := lb.Ptr
 	e.kvSlotMapBuf = sb
 	e.kvLogMapBuf = lb
 	e.hKVSlotMap = unsafe.Slice((*uint32)(ps), capP)
@@ -594,29 +573,26 @@ func (e *Engine) initKVStreamingResources() error {
 	// 1. Compute & upload YaRN RoPE inverse frequencies [32] f32 + mscale
 	e.ropeInvFreq, e.ropeMScale = ComputeYaRNInvFreq(e.Cfg.RoPEDim, e.Cfg.RoPEFreqBase, e.Cfg.ContextLength, e.maxCtx)
 	var err error
-	e.ropeInvFreqBuf, err = e.vkCtx.CreateBuffer(align64(32*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	e.ropeInvFreqBuf, err = allocReBAR(e.hsaCtx, align64(32*4))
 	if err != nil {
-		e.ropeInvFreqBuf, err = e.vkCtx.CreateBuffer(align64(32*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		e.ropeInvFreqBuf, err = e.hsaCtx.AllocHostFine(align64(32*4))
 		if err != nil {
 			return err
 		}
 	}
-	pFreq, err := e.vkCtx.MapBuffer(e.ropeInvFreqBuf)
-	if err != nil {
-		return err
-	}
+	pFreq := e.ropeInvFreqBuf.Ptr
 	copy(unsafe.Slice((*float32)(pFreq), 32), e.ropeInvFreq[:])
 
 	// 2. Compile KVPageScatter, KVPageGather, and Hadamard Quant KV pipelines
-	if e.pipeKVScatter, err = e.vkCtx.CreateComputePipeline(spirv.KVPageScatterShader(), uint32(unsafe.Sizeof(spirv.KVPageTransferPushConst{})), 32); err != nil {
+	if e.pipeKVScatter, err = e.hsaCtx.LoadSpec(isa.KVPageScatterSpec()); err != nil {
 		return fmt.Errorf("KVPageScatter: %w", err)
 	}
 	e.registerPipeline(e.pipeKVScatter, "KVPageScatter")
-	if e.pipeKVGather, err = e.vkCtx.CreateComputePipeline(spirv.KVPageGatherShader(), uint32(unsafe.Sizeof(spirv.KVPageTransferPushConst{})), 32); err != nil {
+	if e.pipeKVGather, err = e.hsaCtx.LoadSpec(isa.KVPageGatherSpec()); err != nil {
 		return fmt.Errorf("KVPageGather: %w", err)
 	}
 	e.registerPipeline(e.pipeKVGather, "KVPageGather")
-	if e.pipeKVCompactEvicted, err = e.vkCtx.CreateComputePipeline(spirv.KVCompactEvictedPagesShader(), uint32(unsafe.Sizeof(spirv.KVCompactEvictedPushConst{})), 32); err != nil {
+	if e.pipeKVCompactEvicted, err = e.hsaCtx.LoadSpec(isa.KVCompactEvictedPagesSpec()); err != nil {
 		return fmt.Errorf("KVCompactEvictedPages: %w", err)
 	}
 	e.registerPipeline(e.pipeKVCompactEvicted, "KVCompactEvictedPages")
@@ -625,77 +601,66 @@ func (e *Engine) initKVStreamingResources() error {
 		maxPages = 1024
 	}
 	usedWords := (maxPages + 31) / 32
-	if e.kvSelUsedBits, err = e.vkCtx.CreateBuffer(align64(uint64(usedWords)*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+	if e.kvSelUsedBits, err = e.hsaCtx.AllocVRAM(align64(uint64(usedWords)*4)); err != nil {
 		return fmt.Errorf("kvSelUsedBits: %w", err)
 	}
-	if e.kvSelLogPages, err = e.vkCtx.CreateBuffer(align64(uint64(maxPages)*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+	if e.kvSelLogPages, err = e.hsaCtx.AllocVRAM(align64(uint64(maxPages)*4)); err != nil {
 		return fmt.Errorf("kvSelLogPages: %w", err)
 	}
-	if e.kvSelIndirect, err = e.vkCtx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageIndirect|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+	if e.kvSelIndirect, err = e.hsaCtx.AllocVRAM(64); err != nil {
 		return fmt.Errorf("kvSelIndirect: %w", err)
 	}
-	if e.kvSelUsedBits2, err = e.vkCtx.CreateBuffer(align64(uint64(usedWords)*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+	if e.kvSelUsedBits2, err = e.hsaCtx.AllocVRAM(align64(uint64(usedWords)*4)); err != nil {
 		return fmt.Errorf("kvSelUsedBits2: %w", err)
 	}
-	if e.kvSelLogPages2, err = e.vkCtx.CreateBuffer(align64(uint64(maxPages)*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+	if e.kvSelLogPages2, err = e.hsaCtx.AllocVRAM(align64(uint64(maxPages)*4)); err != nil {
 		return fmt.Errorf("kvSelLogPages2: %w", err)
 	}
-	if e.kvSelIndirect2, err = e.vkCtx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageIndirect|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+	if e.kvSelIndirect2, err = e.hsaCtx.AllocVRAM(64); err != nil {
 		return fmt.Errorf("kvSelIndirect2: %w", err)
 	}
-	if e.kvSelPageToStage, err = e.vkCtx.CreateBuffer(align64(uint64(maxPages)*4), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+	if e.kvSelPageToStage, err = e.hsaCtx.AllocVRAM(align64(uint64(maxPages)*4)); err != nil {
 		return fmt.Errorf("kvSelPageToStage: %w", err)
 	}
-	e.kvPfStageDesc, err = e.vkCtx.CreateBuffer(128, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	e.kvPfStageDesc, err = allocReBAR(e.hsaCtx, 128)
 	if err != nil {
-		e.kvPfStageDesc, err = e.vkCtx.CreateBuffer(128, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		e.kvPfStageDesc, err = e.hsaCtx.AllocHostFine(128)
 		if err != nil {
 			return fmt.Errorf("kvPfStageDesc: %w", err)
 		}
 	}
-	pDesc, err := e.vkCtx.MapBuffer(e.kvPfStageDesc)
-	if err != nil {
-		return fmt.Errorf("map kvPfStageDesc: %w", err)
-	}
+	pDesc := e.kvPfStageDesc.Ptr
 	e.hKVPfStageDesc = unsafe.Slice((*uint64)(pDesc), 16)
-	if e.pipeQSANormQuant, err = e.vkCtx.CreateComputePipeline(spirv.QSANormRoPEKVQuantShader(), uint32(unsafe.Sizeof(spirv.QSANormRoPEKVBatchPushConst{})), 32); err != nil {
+	if e.pipeQSANormQuant, err = e.hsaCtx.LoadSpec(isa.QSANormRoPEKVQuantSpec()); err != nil {
 		return fmt.Errorf("QSANormRoPEKVQuant: %w", err)
 	}
 	e.registerPipeline(e.pipeQSANormQuant, "QSANormRoPEKVQuant")
-	if e.pipeQSAAttnQuant, err = e.vkCtx.CreateComputePipeline(spirv.QSAAttentionQuantShader(), uint32(unsafe.Sizeof(spirv.QSAAttentionBatchPushConst{})), 32); err != nil {
+	if e.pipeQSAAttnQuant, err = e.hsaCtx.LoadSpec(isa.QSAAttentionQuantSpec()); err != nil {
 		return fmt.Errorf("QSAAttentionQuant: %w", err)
 	}
 	e.registerPipeline(e.pipeQSAAttnQuant, "QSAAttentionQuant")
 
 	// 3. Dedicated Queue 2 async KV transfer pool + CB + timeline semaphore (Spec §5.3 #3 / §8.3)
 	e.kvQueue = 0
-	if e.vkCtx.Info.QueueCount >= 3 {
+	if e.hsaCtx.Info.MaxQueues >= 3 {
 		e.kvQueue = 2
 	}
-	if e.kvPool, err = e.vkCtx.CreateCommandPool(); err != nil {
+	e.kvPool = e.hsaCtx.NewCmdPool()
+	if e.kvCB, err = e.kvPool.Alloc(); err != nil {
 		return err
 	}
-	if e.kvCB, err = e.vkCtx.AllocCommandBuffer(e.kvPool); err != nil {
-		return err
-	}
-	if e.kvSem, err = e.vkCtx.CreateTimelineSemaphore(0); err != nil {
-		return err
-	}
+	e.kvSem = e.hsaCtx.NewTimeline()
 	// Tiny index map buffers (8 KiB initially; grown lazily to at most 32 KiB)
 	if err := e.ensureKVIndexMaps(1024); err != nil {
 		return err
 	}
 	// Per-QSA-layer 64-byte slot map for Decode's direct GPU Write-Through KVPageGather
 	for qi := 0; qi < 12; qi++ {
-		b, err := e.vkCtx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		b, err := e.hsaCtx.AllocHostFine(64)
 		if err != nil {
 			return err
 		}
-		p, err := e.vkCtx.MapBuffer(b)
-		if err != nil {
-			e.vkCtx.DestroyBuffer(b)
-			return err
-		}
+		p := b.Ptr
 		e.kvDecSlotBuf[qi] = b
 		e.hKVDecSlot[qi] = unsafe.Slice((*uint32)(p), 16)
 	}
@@ -709,11 +674,11 @@ func (e *Engine) initKVStreamingResources() error {
 
 func (e *Engine) freeKVPrefillStage() uint64 {
 	var freed uint64
-	if e.vkCtx != nil {
-		for _, b := range []*vk.Buffer{e.kvPfStageK, e.kvPfStageV, e.kvPfStageKSc, e.kvPfStageVSc} {
+	if e.hsaCtx != nil {
+		for _, b := range []*hsa.Buffer{e.kvPfStageK, e.kvPfStageV, e.kvPfStageKSc, e.kvPfStageVSc} {
 			if b != nil {
 				freed += b.Size
-				e.vkCtx.DestroyBuffer(b)
+				b.Free()
 			}
 		}
 	}
@@ -760,7 +725,7 @@ func (e *Engine) bindKVPrefillStage(ws *prefill.Workspace, T, pStart int, selInB
 				if capP > pStart {
 					capP = pStart
 				}
-				kBDA := ws.Buf10K.BDA + stageOff
+				kBDA := ws.Buf10K.Addr + stageOff
 				vBDA := kBDA + align64(uint64(capP)*lay.kBytes)
 				kScBDA := vBDA + align64(uint64(capP)*lay.vBytes)
 				vScBDA := kScBDA + align64(uint64(capP)*lay.kScBytes)
@@ -780,10 +745,10 @@ func (e *Engine) bindKVPrefillStage(ws *prefill.Workspace, T, pStart int, selInB
 	if !e.ensureKVPrefillStage(pStart) {
 		return false
 	}
-	e.kvPfStageKBDA = e.kvPfStageK.BDA
-	e.kvPfStageVBDA = e.kvPfStageV.BDA
-	e.kvPfStageKScBDA = e.kvPfStageKSc.BDA
-	e.kvPfStageVScBDA = e.kvPfStageVSc.BDA
+	e.kvPfStageKBDA = e.kvPfStageK.Addr
+	e.kvPfStageVBDA = e.kvPfStageV.Addr
+	e.kvPfStageKScBDA = e.kvPfStageKSc.Addr
+	e.kvPfStageVScBDA = e.kvPfStageVSc.Addr
 	e.kvPfStageActiveCapP = e.kvPfStageCapP
 	return true
 }
@@ -847,8 +812,8 @@ func (e *Engine) ensureKVPrefillStage(needPages int) bool {
 	}
 	_ = e.waitKVPrefetch()
 	e.freeKVPrefillStage()
-	mkDev := func(sz uint64) (*vk.Buffer, error) {
-		return e.vkCtx.CreateBuffer(align64(sz), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+	mkDev := func(sz uint64) (*hsa.Buffer, error) {
+		return e.hsaCtx.AllocVRAM(align64(sz))
 	}
 	var err error
 	if e.kvPfStageK, err = mkDev(uint64(capP) * lay.kBytes); err != nil {
@@ -876,57 +841,57 @@ func (e *Engine) closeKVStreamingResources() {
 	e.closeSealKVResources()
 	e.freeKVPrefillStage()
 	if e.kvSlotMapBuf != nil {
-		e.vkCtx.DestroyBuffer(e.kvSlotMapBuf)
+		e.kvSlotMapBuf.Free()
 		e.kvSlotMapBuf = nil
 	}
 	if e.kvLogMapBuf != nil {
-		e.vkCtx.DestroyBuffer(e.kvLogMapBuf)
+		e.kvLogMapBuf.Free()
 		e.kvLogMapBuf = nil
 	}
 	for qi := 0; qi < 12; qi++ {
 		if e.kvDecSlotBuf[qi] != nil {
-			e.vkCtx.DestroyBuffer(e.kvDecSlotBuf[qi])
+			e.kvDecSlotBuf[qi].Free()
 			e.kvDecSlotBuf[qi] = nil
 		}
 	}
 	if e.ropeInvFreqBuf != nil {
-		e.vkCtx.DestroyBuffer(e.ropeInvFreqBuf)
+		e.ropeInvFreqBuf.Free()
 		e.ropeInvFreqBuf = nil
 	}
 	if e.pipeKVScatter != nil {
-		e.vkCtx.DestroyComputePipeline(e.pipeKVScatter)
+		e.pipeKVScatter.Destroy()
 		e.pipeKVScatter = nil
 	}
 	if e.pipeKVGather != nil {
-		e.vkCtx.DestroyComputePipeline(e.pipeKVGather)
+		e.pipeKVGather.Destroy()
 		e.pipeKVGather = nil
 	}
 	if e.pipeKVCompactEvicted != nil {
-		e.vkCtx.DestroyComputePipeline(e.pipeKVCompactEvicted)
+		e.pipeKVCompactEvicted.Destroy()
 		e.pipeKVCompactEvicted = nil
 	}
-	for _, b := range []*vk.Buffer{e.kvSelUsedBits, e.kvSelLogPages, e.kvSelIndirect, e.kvSelUsedBits2, e.kvSelLogPages2, e.kvSelIndirect2, e.kvSelPageToStage, e.kvPfStageDesc} {
+	for _, b := range []*hsa.Buffer{e.kvSelUsedBits, e.kvSelLogPages, e.kvSelIndirect, e.kvSelUsedBits2, e.kvSelLogPages2, e.kvSelIndirect2, e.kvSelPageToStage, e.kvPfStageDesc} {
 		if b != nil {
-			e.vkCtx.DestroyBuffer(b)
+			b.Free()
 		}
 	}
 	e.kvSelUsedBits, e.kvSelLogPages, e.kvSelIndirect = nil, nil, nil
 	e.kvSelUsedBits2, e.kvSelLogPages2, e.kvSelIndirect2 = nil, nil, nil
 	e.kvSelPageToStage, e.kvPfStageDesc, e.hKVPfStageDesc = nil, nil, nil
 	if e.pipeQSANormQuant != nil {
-		e.vkCtx.DestroyComputePipeline(e.pipeQSANormQuant)
+		e.pipeQSANormQuant.Destroy()
 		e.pipeQSANormQuant = nil
 	}
 	if e.pipeQSAAttnQuant != nil {
-		e.vkCtx.DestroyComputePipeline(e.pipeQSAAttnQuant)
+		e.pipeQSAAttnQuant.Destroy()
 		e.pipeQSAAttnQuant = nil
 	}
 	if e.kvSem != nil {
-		e.vkCtx.DestroySemaphore(e.kvSem)
+		e.kvSem.Destroy()
 		e.kvSem = nil
 	}
 	if e.kvPool != nil {
-		e.vkCtx.DestroyCommandPool(e.kvPool)
+		e.kvPool.Destroy()
 		e.kvPool = nil
 	}
 }
@@ -938,15 +903,15 @@ func (e *Engine) waitKVPrefetch() error {
 	sig := e.kvPrefetchSig
 	e.kvPrefetchSig = 0
 	e.kvPrefetchLayer = -1
-	return e.vkCtx.WaitTimeline(e.kvSem, sig, math.MaxUint64)
+	return e.hsaCtx.WaitTimeline(e.kvSem, sig, math.MaxUint64)
 }
 
-func (e *Engine) kvDirectTransferPC(st *SessionState, l int, slotMapBDA, logMapBDA uint64, stageBasePage, count int) spirv.KVPageTransferPushConst {
+func (e *Engine) kvDirectTransferPC(st *SessionState, l int, slotMapBDA, logMapBDA uint64, stageBasePage, count int) isa.KVPageTransferPushConst {
 	ks := st.kvLayers[l]
 	lay := e.kvQuant.pageLayout()
-	return spirv.KVPageTransferPushConst{
-		StageKAddr: ks.sysDirBuf.BDA,
-		CacheKAddr: st.qsaKCache[l].BDA, CacheVAddr: st.qsaVCache[l].BDA, CacheKScAddr: st.qsaKScale[l].BDA, CacheVScAddr: st.qsaVScale[l].BDA,
+	return isa.KVPageTransferPushConst{
+		StageKAddr: ks.sysDirBuf.Addr,
+		CacheKAddr: st.qsaKCache[l].Addr, CacheVAddr: st.qsaVCache[l].Addr, CacheKScAddr: st.qsaKScale[l].Addr, CacheVScAddr: st.qsaVScale[l].Addr,
 		SlotMapAddr:    slotMapBDA,
 		Count:          uint32(count),
 		KU32PerPage:    uint32(lay.kBytes / 4),
@@ -955,7 +920,7 @@ func (e *Engine) kvDirectTransferPC(st *SessionState, l int, slotMapBDA, logMapB
 		VScU32PerPage:  uint32(lay.vScBytes / 4),
 		StageBasePage:  uint32(stageBasePage),
 		LogPageMapAddr: logMapBDA,
-		Flags:          spirv.KVTransferFlagSegmented,
+		Flags:          isa.KVTransferFlagSegmented,
 	}
 }
 
@@ -975,17 +940,15 @@ func (e *Engine) stageMissPagesToVRAM(st *SessionState, l int, logPages []int32,
 		e.hKVLogMap[i] = uint32(lp)
 		e.hKVSlotMap[i] = vSlots[i]
 	}
-	pc := e.kvDirectTransferPC(st, l, e.kvSlotMapBuf.BDA, e.kvLogMapBuf.BDA, 0, cnt)
-	if err := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); err != nil {
-		return err
-	}
-	e.vkCtx.CmdBindDispatch(e.kvCB, e.pipeKVScatter, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), uint32(cnt), 1, 1)
-	if err := e.vkCtx.EndCmd(e.kvCB); err != nil {
+	pc := e.kvDirectTransferPC(st, l, e.kvSlotMapBuf.Addr, e.kvLogMapBuf.Addr, 0, cnt)
+	e.hsaCtx.BeginCmd(e.kvCB)
+	_ = e.hsaCtx.RecordDispatch(e.kvCB, e.pipeKVScatter, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), uint32(cnt), 1, 1)
+	if err := e.hsaCtx.EndCmd(e.kvCB); err != nil {
 		return err
 	}
 	e.kvSemSeq++
 	sig := e.kvSemSeq
-	if err := e.vkCtx.SubmitTimeline(e.kvQueue, e.kvCB, nil, 0, 0, e.kvSem, sig, vk.StageAllCommands); err != nil {
+	if err := e.hsaCtx.SubmitTimeline(e.kvQueue, e.kvCB, nil, 0, e.kvSem, sig); err != nil {
 		return err
 	}
 	if asyncOnQ2 {
@@ -993,7 +956,7 @@ func (e *Engine) stageMissPagesToVRAM(st *SessionState, l int, logPages []int32,
 		e.kvPrefetchLayer = l
 		return nil
 	}
-	return e.vkCtx.WaitTimeline(e.kvSem, sig, math.MaxUint64)
+	return e.hsaCtx.WaitTimeline(e.kvSem, sig, math.MaxUint64)
 }
 
 // prefetchNextQSALayerAsync schedules Queue 2 async DMA of upcoming QSA layer's SysRAM GTT prefix [0..pStart-1]
@@ -1025,9 +988,7 @@ func (e *Engine) prefetchNextQSALayerAsync(st *SessionState, qsaLayer int, baseP
 		return
 	}
 	lay := ks.layout
-	if err := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); err != nil {
-		return
-	}
+	e.hsaCtx.BeginCmd(e.kvCB)
 	// Throttle Queue 2 async DMA with NT CopyVec4 so it finishes well within the 3-GDN-layer window (~135 ms)
 	// with zero L2$ pollution for Queue 0 GDN/MoE: 4 WGs up to 256K (~6% of CUs), 8 WGs above 256K (~12.5% of CUs)
 	// so 512K..1M (~520..1040 MiB) stays 100% overlapped!
@@ -1035,24 +996,24 @@ func (e *Engine) prefetchNextQSALayerAsync(st *SessionState, qsaLayer int, baseP
 	if pStart > 65536 {
 		copyWGs = 8
 	}
-	for s := 0; s*spirv.KVSysSegPages < pStart && s < ks.sysSegCount; s++ {
+	for s := 0; s*isa.KVSysSegPages < pStart && s < ks.sysSegCount; s++ {
 		seg := &ks.sysSegs[s]
-		segOffP := uint64(s * spirv.KVSysSegPages)
+		segOffP := uint64(s * isa.KVSysSegPages)
 		cntP := uint64(pStart) - segOffP
-		if cntP > spirv.KVSysSegPages {
-			cntP = spirv.KVSysSegPages
+		if cntP > isa.KVSysSegPages {
+			cntP = isa.KVSysSegPages
 		}
-		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaK, e.kvPfStageK.BDA+segOffP*lay.kBytes, cntP*lay.kBytes, copyWGs)
-		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaV, e.kvPfStageV.BDA+segOffP*lay.vBytes, cntP*lay.vBytes, copyWGs)
-		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaKSc, e.kvPfStageKSc.BDA+segOffP*lay.kScBytes, cntP*lay.kScBytes, copyWGs)
-		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaVSc, e.kvPfStageVSc.BDA+segOffP*lay.vScBytes, cntP*lay.vScBytes, copyWGs)
+		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaK, e.kvPfStageK.Addr+segOffP*lay.kBytes, cntP*lay.kBytes, copyWGs)
+		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaV, e.kvPfStageV.Addr+segOffP*lay.vBytes, cntP*lay.vBytes, copyWGs)
+		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaKSc, e.kvPfStageKSc.Addr+segOffP*lay.kScBytes, cntP*lay.kScBytes, copyWGs)
+		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaVSc, e.kvPfStageVSc.Addr+segOffP*lay.vScBytes, cntP*lay.vScBytes, copyWGs)
 	}
-	if err := e.vkCtx.EndCmd(e.kvCB); err != nil {
+	if err := e.hsaCtx.EndCmd(e.kvCB); err != nil {
 		return
 	}
 	e.kvSemSeq++
 	sig := e.kvSemSeq
-	if err := e.vkCtx.SubmitTimeline(e.kvQueue, e.kvCB, nil, 0, 0, e.kvSem, sig, vk.StageAllCommands); err != nil {
+	if err := e.hsaCtx.SubmitTimeline(e.kvQueue, e.kvCB, nil, 0, e.kvSem, sig); err != nil {
 		return
 	}
 	e.kvPrefetchSig = sig
@@ -1064,11 +1025,11 @@ func (e *Engine) prefetchNextQSALayerAsync(st *SessionState, qsaLayer int, baseP
 // cmdCompactEvictedKVPass compacts the UsedBits bitmask [0..pStart-1] (minus optional SkipBits)
 // into unique evicted logical pages (pageToSlot[p] == 0xFFFFFFFF), assigns compact GDDR6 stage slots
 // when compact INT8 staging is active, and writes VkDispatchIndirectCommand {min(U, maxWGs), 1, 1} + U at [3].
-func (e *Engine) cmdCompactEvictedKVPass(cb *vk.CommandBuffer, st *SessionState, l, pStart int, usedBitsBDA, skipBitsBDA, baseSlotPtr uint64, logPagesBuf, indBuf *vk.Buffer, maxWGs uint32, recordProf bool) {
+func (e *Engine) cmdCompactEvictedKVPass(cb *hsa.PM4Recorder, st *SessionState, l, pStart int, usedBitsBDA, skipBitsBDA, baseSlotPtr uint64, logPagesBuf, indBuf *hsa.Buffer, maxWGs uint32, recordProf bool) {
 	e.cmdCompactEvictedKVPassRef(cb, st, l, pStart, usedBitsBDA, skipBitsBDA, baseSlotPtr, logPagesBuf, indBuf, maxWGs, 0, 0, recordProf)
 }
 
-func (e *Engine) cmdCompactEvictedKVPassRef(cb *vk.CommandBuffer, st *SessionState, l, pStart int, usedBitsBDA, skipBitsBDA, baseSlotPtr uint64, logPagesBuf, indBuf *vk.Buffer, maxWGs, minRefs uint32, refCntBDA uint64, recordProf bool) {
+func (e *Engine) cmdCompactEvictedKVPassRef(cb *hsa.PM4Recorder, st *SessionState, l, pStart int, usedBitsBDA, skipBitsBDA, baseSlotPtr uint64, logPagesBuf, indBuf *hsa.Buffer, maxWGs, minRefs uint32, refCntBDA uint64, recordProf bool) {
 	ks := st.kvLayers[l]
 	if recordProf && e.GPUProf != nil {
 		e.GPUProf.SetScope("Prefill/QSA_KVStage", l)
@@ -1076,7 +1037,7 @@ func (e *Engine) cmdCompactEvictedKVPassRef(cb *vk.CommandBuffer, st *SessionSta
 	var p2StageBDA uint64
 	var stageCap uint32
 	if e.kvQuant == KVQuantINT8 && e.kvSelPageToStage != nil {
-		p2StageBDA = e.kvSelPageToStage.BDA
+		p2StageBDA = e.kvSelPageToStage.Addr
 		stageCap = uint32(e.kvPfStageActiveCapP)
 	}
 	nWords := (pStart + 31) / 32
@@ -1087,11 +1048,11 @@ func (e *Engine) cmdCompactEvictedKVPassRef(cb *vk.CommandBuffer, st *SessionSta
 	if numWGs > 32 {
 		numWGs = 32
 	}
-	pcCmp := spirv.KVCompactEvictedPushConst{
+	pcCmp := isa.KVCompactEvictedPushConst{
 		UsedBitsAddr:    usedBitsBDA,
-		PageToSlotAddr:  ks.pageToSlotBuf.BDA,
-		OutLogPages:     logPagesBuf.BDA,
-		IndirectCmd:     indBuf.BDA,
+		PageToSlotAddr:  ks.pageToSlotBuf.Addr,
+		OutLogPages:     logPagesBuf.Addr,
+		IndirectCmd:     indBuf.Addr,
 		PStart:          uint32(pStart),
 		MaxWGs:          maxWGs,
 		SkipBitsAddr:    skipBitsBDA,
@@ -1102,65 +1063,65 @@ func (e *Engine) cmdCompactEvictedKVPassRef(cb *vk.CommandBuffer, st *SessionSta
 		RefCntAddr:      refCntBDA,
 		NumWGs:          numWGs,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcCmp), uint32(unsafe.Sizeof(pcCmp)), numWGs, 1, 1)
-	e.vkCtx.CmdBarrierComputeIndirect(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcCmp), uint64(uint32(unsafe.Sizeof(pcCmp))), numWGs, 1, 1)
+	e.hsaCtx.RecordBarrierIndirect(cb)
 }
 
 // cmdScatterCompactedKVPassLinear scatters compacted evicted pages directly to linear slots [0..U-1] in target stage
 // (Stage-1 ws.Buf10K or Stage-2 ws.QSAScores) WITHOUT touching kvSelPageToStage (100% VkBuffer-disjoint)!
-func (e *Engine) cmdScatterCompactedKVPassLinear(cb *vk.CommandBuffer, st *SessionState, l, pStart int, dstK, dstV, dstKSc, dstVSc uint64, logPagesBuf, indBuf *vk.Buffer, maxWGs uint32, recordProf bool) {
+func (e *Engine) cmdScatterCompactedKVPassLinear(cb *hsa.PM4Recorder, st *SessionState, l, pStart int, dstK, dstV, dstKSc, dstVSc uint64, logPagesBuf, indBuf *hsa.Buffer, maxWGs uint32, recordProf bool) {
 	ks := st.kvLayers[l]
 	lay := ks.layout
 	if recordProf && e.GPUProf != nil {
 		e.GPUProf.SetScope("Prefill/QSA_KVStage", l)
 	}
-	flags := spirv.KVTransferFlagSegmented | spirv.KVTransferFlagLinearSlot
+	flags := isa.KVTransferFlagSegmented | isa.KVTransferFlagLinearSlot
 	stageVAddr := uint64(0)
 	if maxWGs > 0 {
-		flags |= spirv.KVTransferFlagIndirectCount
-		stageVAddr = indBuf.BDA
+		flags |= isa.KVTransferFlagIndirectCount
+		stageVAddr = indBuf.Addr
 	}
-	pcSc := spirv.KVPageTransferPushConst{
-		StageKAddr:     ks.sysDirBuf.BDA,
+	pcSc := isa.KVPageTransferPushConst{
+		StageKAddr:     ks.sysDirBuf.Addr,
 		StageVAddr:     stageVAddr,
 		CacheKAddr:     dstK,
 		CacheVAddr:     dstV,
 		CacheKScAddr:   dstKSc,
 		CacheVScAddr:   dstVSc,
-		SlotMapAddr:    logPagesBuf.BDA,
+		SlotMapAddr:    logPagesBuf.Addr,
 		Count:          uint32(pStart),
 		KU32PerPage:    uint32(lay.kBytes / 4),
 		VU32PerPage:    uint32(lay.vBytes / 4),
 		KScU32PerPage:  uint32(lay.kScBytes / 4),
 		VScU32PerPage:  uint32(lay.vScBytes / 4),
-		LogPageMapAddr: logPagesBuf.BDA,
+		LogPageMapAddr: logPagesBuf.Addr,
 		Flags:          flags,
 	}
-	e.vkCtx.CmdBindDispatchIndirect(cb, e.pipeKVScatter, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), indBuf, 0, uint32(pStart), 1, 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatchIndirect(cb, e.pipeKVScatter, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), indBuf, 0, uint32(pStart), 1, 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
 // cmdScatterCompactedKVPass scatters the compacted evicted pages prepared by cmdCompactEvictedKVPass
 // from segmented SysRAM GTT directly into compact (INT8) or logical (K8V4/Q4_0) e.kvPfStage via vkCmdDispatchIndirect.
-func (e *Engine) cmdScatterCompactedKVPass(cb *vk.CommandBuffer, st *SessionState, l, pStart int, logPagesBuf, indBuf *vk.Buffer, maxWGs uint32, recordProf bool) {
+func (e *Engine) cmdScatterCompactedKVPass(cb *hsa.PM4Recorder, st *SessionState, l, pStart int, logPagesBuf, indBuf *hsa.Buffer, maxWGs uint32, recordProf bool) {
 	ks := st.kvLayers[l]
 	lay := ks.layout
 	if recordProf && e.GPUProf != nil {
 		e.GPUProf.SetScope("Prefill/QSA_KVStage", l)
 	}
-	flags := spirv.KVTransferFlagSegmented
+	flags := isa.KVTransferFlagSegmented
 	stageVAddr := uint64(0)
 	if maxWGs > 0 {
-		flags |= spirv.KVTransferFlagIndirectCount
-		stageVAddr = indBuf.BDA
+		flags |= isa.KVTransferFlagIndirectCount
+		stageVAddr = indBuf.Addr
 	}
-	slotMapBDA := logPagesBuf.BDA
+	slotMapBDA := logPagesBuf.Addr
 	if e.kvQuant == KVQuantINT8 && e.kvSelPageToStage != nil {
-		slotMapBDA = e.kvSelPageToStage.BDA
-		flags |= spirv.KVTransferFlagStageSlotByLogPage
+		slotMapBDA = e.kvSelPageToStage.Addr
+		flags |= isa.KVTransferFlagStageSlotByLogPage
 	}
-	pcSc := spirv.KVPageTransferPushConst{
-		StageKAddr:     ks.sysDirBuf.BDA,
+	pcSc := isa.KVPageTransferPushConst{
+		StageKAddr:     ks.sysDirBuf.Addr,
 		StageVAddr:     stageVAddr,
 		CacheKAddr:     e.kvPfStageKBDA,
 		CacheVAddr:     e.kvPfStageVBDA,
@@ -1172,18 +1133,18 @@ func (e *Engine) cmdScatterCompactedKVPass(cb *vk.CommandBuffer, st *SessionStat
 		VU32PerPage:    uint32(lay.vBytes / 4),
 		KScU32PerPage:  uint32(lay.kScBytes / 4),
 		VScU32PerPage:  uint32(lay.vScBytes / 4),
-		LogPageMapAddr: logPagesBuf.BDA,
+		LogPageMapAddr: logPagesBuf.Addr,
 		Flags:          flags,
 	}
-	e.vkCtx.CmdBindDispatchIndirect(cb, e.pipeKVScatter, unsafe.Pointer(&pcSc), uint32(unsafe.Sizeof(pcSc)), indBuf, 0, uint32(pStart), 1, 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatchIndirect(cb, e.pipeKVScatter, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), indBuf, 0, uint32(pStart), 1, 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
-func (e *Engine) cmdSelectiveStageEvictedKV(cb *vk.CommandBuffer, st *SessionState, l, pStart int) {
+func (e *Engine) cmdSelectiveStageEvictedKV(cb *hsa.PM4Recorder, st *SessionState, l, pStart int) {
 	e.cmdSelectiveStageEvictedKVRef(cb, st, l, pStart, 0, 0)
 }
 
-func (e *Engine) cmdSelectiveStageEvictedKVRef(cb *vk.CommandBuffer, st *SessionState, l, pStart int, minRefs uint32, refCntBDA uint64) {
+func (e *Engine) cmdSelectiveStageEvictedKVRef(cb *hsa.PM4Recorder, st *SessionState, l, pStart int, minRefs uint32, refCntBDA uint64) {
 	ks := st.kvLayers[l]
 	if e.GPUProf != nil {
 		e.GPUProf.SetScope("Prefill/QSA_KVStage", l)
@@ -1191,7 +1152,7 @@ func (e *Engine) cmdSelectiveStageEvictedKVRef(cb *vk.CommandBuffer, st *Session
 	var p2StageBDA uint64
 	var stageCap uint32
 	if e.kvQuant == KVQuantINT8 && e.kvSelPageToStage != nil {
-		p2StageBDA = e.kvSelPageToStage.BDA
+		p2StageBDA = e.kvSelPageToStage.Addr
 		stageCap = uint32(e.kvPfStageActiveCapP)
 	}
 	nWords := (pStart + 31) / 32
@@ -1202,11 +1163,11 @@ func (e *Engine) cmdSelectiveStageEvictedKVRef(cb *vk.CommandBuffer, st *Session
 	if numWGs > 32 {
 		numWGs = 32
 	}
-	pcCmp := spirv.KVCompactEvictedPushConst{
-		UsedBitsAddr:    e.kvSelUsedBits.BDA,
-		PageToSlotAddr:  ks.pageToSlotBuf.BDA,
-		OutLogPages:     e.kvSelLogPages.BDA,
-		IndirectCmd:     e.kvSelIndirect.BDA,
+	pcCmp := isa.KVCompactEvictedPushConst{
+		UsedBitsAddr:    e.kvSelUsedBits.Addr,
+		PageToSlotAddr:  ks.pageToSlotBuf.Addr,
+		OutLogPages:     e.kvSelLogPages.Addr,
+		IndirectCmd:     e.kvSelIndirect.Addr,
 		PStart:          uint32(pStart),
 		MaxWGs:          0,
 		SkipBitsAddr:    0,
@@ -1217,8 +1178,8 @@ func (e *Engine) cmdSelectiveStageEvictedKVRef(cb *vk.CommandBuffer, st *Session
 		RefCntAddr:      refCntBDA,
 		NumWGs:          numWGs,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcCmp), uint32(unsafe.Sizeof(pcCmp)), numWGs, 1, 1)
-	e.vkCtx.CmdBarrierComputeIndirect(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcCmp), uint64(uint32(unsafe.Sizeof(pcCmp))), numWGs, 1, 1)
+	e.hsaCtx.RecordBarrierIndirect(cb)
 	if e.kvQuant == KVQuantINT8 && e.kvSelPageToStage != nil {
 		e.cmdScatterCompactedKVPassLinear(cb, st, l, pStart, e.kvPfStageKBDA, e.kvPfStageVBDA, e.kvPfStageKScBDA, e.kvPfStageVScBDA, e.kvSelLogPages, e.kvSelIndirect, 0, true)
 	} else {
@@ -1242,7 +1203,7 @@ func (e *Engine) ensureKVWritePages(st *SessionState, l int, basePos, T int) (pS
 	if growBytes := ks.EstimateSysGrowBytes(pEnd + 1); growBytes > 0 {
 		e.ensureSysRAMBudget(st, growBytes, true)
 	}
-	if err := ks.EnsureSysPages(e.vkCtx, pEnd+1); err != nil {
+	if err := ks.EnsureSysPages(e.hsaCtx, pEnd+1); err != nil {
 		return 0, 0, err
 	}
 	ks.BeginPinGroup()

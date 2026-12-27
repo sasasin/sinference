@@ -5,107 +5,20 @@ import (
 	"os"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/spirv"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/isa"
 )
 
-// DGCPipelineSet bundles a reusable VK_EXT_device_generated_commands execution set,
-// indirect commands layout, and preprocess scratch buffer for multi-pipeline dynamic
-// dispatch on GPU (used by CommitBatch and designed to be reused by future dynamic
-// routing such as #18 short/long-context QSA switching).
-type DGCPipelineSet struct {
-	ExecSet   *vk.IndirectExecutionSet
-	CmdLayout *vk.IndirectCommandsLayout
-	PreBuf    *vk.Buffer
-	PreSize   uint64
-	MaxSeqs   uint32
-	Stride    uint32
-}
-
-// NewDGCPipelineSet builds a compute DGC execution set and layout for pipelines sharing
-// a unified push-constant size pcSize:
-//   offset 0           : ExecSetIdx (uint32)
-//   offset 4           : PushConstant (pcSize bytes)
-//   offset 4 + pcSize  : Dispatch {gx, gy, gz} (12 bytes)
-func NewDGCPipelineSet(ctx *vk.Context, pipes []*vk.ComputePipeline, pcSize uint32, maxSeqs uint32) (*DGCPipelineSet, error) {
-	if !ctx.Info.HasDeviceGeneratedCommands || !ctx.Info.DGCPipelineBindCompute {
-		return nil, fmt.Errorf("DGC compute pipeline binding unavailable")
-	}
-	if len(pipes) == 0 {
-		return nil, fmt.Errorf("empty DGC pipeline list")
-	}
-	execSet, err := ctx.CreateIndirectExecutionSet(pipes[0], uint32(len(pipes)))
-	if err != nil {
-		return nil, err
-	}
-	indices := make([]uint32, len(pipes))
-	for i := range pipes {
-		indices[i] = uint32(i)
-	}
-	ctx.UpdateIndirectExecutionSetPipelines(execSet, indices, pipes)
-
-	stride := 4 + pcSize + 12
-	tokens := []vk.IndirectCommandsToken{
-		{Type: vk.DGCTokenExecutionSet, Offset: 0},
-		{Type: vk.DGCTokenPushConstant, Offset: 4, PCOffset: 0, PCSize: pcSize},
-		{Type: vk.DGCTokenDispatch, Offset: 4 + pcSize},
-	}
-	cmdLayout, err := ctx.CreateIndirectCommandsLayout(0, stride, pipes[0], tokens)
-	if err != nil {
-		ctx.DestroyIndirectExecutionSet(execSet)
-		return nil, err
-	}
-
-	preSize, preAlign := ctx.GetGeneratedCommandsMemoryRequirements(execSet, nil, cmdLayout, maxSeqs)
-	if preSize < 64 {
-		preSize = 64
-	}
-	if preAlign > 0 {
-		preSize = (preSize + preAlign - 1) &^ (preAlign - 1)
-	}
-	preBuf, err := ctx.CreateBuffer(preSize, vk.BufUsagePreprocess|vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
-	if err != nil {
-		ctx.DestroyIndirectCommandsLayout(cmdLayout)
-		ctx.DestroyIndirectExecutionSet(execSet)
-		return nil, err
-	}
-	return &DGCPipelineSet{
-		ExecSet:   execSet,
-		CmdLayout: cmdLayout,
-		PreBuf:    preBuf,
-		PreSize:   preSize,
-		MaxSeqs:   maxSeqs,
-		Stride:    stride,
-	}, nil
-}
-
-func (s *DGCPipelineSet) Destroy(ctx *vk.Context) {
-	if s == nil {
-		return
-	}
-	ctx.DestroyBuffer(s.PreBuf)
-	ctx.DestroyIndirectCommandsLayout(s.CmdLayout)
-	ctx.DestroyIndirectExecutionSet(s.ExecSet)
-}
-
-// dgcCommitState holds pre-recorded VK_EXT_device_generated_commands state for CommitBatch
-// (1 PLECommit + 36 GDNConvCommit + 36 GDNStateCommit = 73 sequences in 1 static CB,
-// with zero per-window CPU command buffer recording).
+// dgcCommitState holds a pre-recorded static PM4_IB for CommitBatch
+// (1 PLECommit + 36 GDNConvCommit + 36 GDNStateCommit = 73 dispatches in 1 static PM4_IB).
+// Because PM4_IB kernargs live directly in host-accessible memory, acceptedK is patched
+// in-place across the 73 uint32 slots in ~100 ns with ZERO command-buffer re-recording.
 type dgcCommitState struct {
-	set           *DGCPipelineSet
-	pipePLE       *vk.ComputePipeline
-	pipeConv      *vk.ComputePipeline
-	pipeState     *vk.ComputePipeline
-	pipePatchK    *vk.ComputePipeline
-	cmdBuf        *vk.Buffer // [73 * 96B] DEVICE_LOCAL|HOST_VISIBLE (or HOST_CACHED) DGC command stream
-	hCmdBytes     []byte
-	seqCntBuf     *vk.Buffer // [64B] DEVICE_LOCAL sequenceCount written by DGCPatchCommitKShader
-	kBuf          *vk.Buffer // [64B] HOST_CACHED scalar acceptedK written by CPU
-	hK            []uint32
-	cbCommitDGC   *vk.CommandBuffer
-	boundPLEBDA   uint64
-	boundGDN0BDA  uint64
-	numSeqs       uint32
+	cbCommitDGC  *hsa.PM4Recorder
+	kPatchPtrs   []*uint32
+	boundPLEBDA  uint64
+	boundGDN0BDA uint64
+	numSeqs      uint32
 }
 
 func (e *Engine) useDGCCommit() bool {
@@ -119,38 +32,7 @@ func (e *Engine) useDGCCommit() bool {
 }
 
 func (e *Engine) initDGCCommit() error {
-	if !e.vkCtx.Info.HasDeviceGeneratedCommands || !e.vkCtx.Info.DGCPipelineBindCompute {
-		return nil
-	}
-	const unifiedPCSize = uint32(unsafe.Sizeof(spirv.PLEBatchPushConst{})) // 80 bytes >= 48B (Conv) and 24B (State)
 	d := &dgcCommitState{}
-	var err error
-	cleanup := func() {
-		e.dgcCommit = d
-		e.closeDGCCommit()
-	}
-
-	if d.pipePLE, err = e.vkCtx.CreateComputePipelineIndirectBindable(spirv.PLECommitShader(), unifiedPCSize, 32); err != nil {
-		cleanup()
-		return fmt.Errorf("DGC PLECommit: %w", err)
-	}
-	e.registerPipeline(d.pipePLE, "DGC_PLECommit")
-	if d.pipeConv, err = e.vkCtx.CreateComputePipelineIndirectBindable(spirv.GDNConvCommitShader(), unifiedPCSize, 32); err != nil {
-		cleanup()
-		return fmt.Errorf("DGC GDNConvCommit: %w", err)
-	}
-	e.registerPipeline(d.pipeConv, "DGC_GDNConvCommit")
-	if d.pipeState, err = e.vkCtx.CreateComputePipelineIndirectBindable(spirv.GDNStateCommitShader(), unifiedPCSize, 32); err != nil {
-		cleanup()
-		return fmt.Errorf("DGC GDNStateCommit: %w", err)
-	}
-	e.registerPipeline(d.pipeState, "DGC_GDNStateCommit")
-	if d.pipePatchK, err = e.vkCtx.CreateComputePipeline(spirv.DGCPatchCommitKShader(), uint32(unsafe.Sizeof(spirv.DGCPatchCommitKPushConst{})), 32); err != nil {
-		cleanup()
-		return fmt.Errorf("DGC PatchCommitK: %w", err)
-	}
-	e.registerPipeline(d.pipePatchK, "DGC_PatchCommitK")
-
 	numSeqs := uint32(1) // PLECommit
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if e.gdnLayerIdx[l] >= 0 {
@@ -158,78 +40,10 @@ func (e *Engine) initDGCCommit() error {
 		}
 	}
 	d.numSeqs = numSeqs
-
-	if d.set, err = NewDGCPipelineSet(e.vkCtx, []*vk.ComputePipeline{d.pipePLE, d.pipeConv, d.pipeState}, unifiedPCSize, numSeqs); err != nil {
-		cleanup()
-		return fmt.Errorf("DGC CommitPipelineSet: %w", err)
+	var err error
+	if d.cbCommitDGC, err = e.hsaCtx.NewPM4Recorder(64*1024, 32*1024); err != nil {
+		return fmt.Errorf("static CommitBatch PM4Recorder: %w", err)
 	}
-
-	cmdBytes := uint64(numSeqs) * uint64(spirv.DGCCommitStride)
-	// Prefer ReBAR DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT so GPU reads at full VRAM speed and CPU initializes once directly.
-	d.cmdBuf, err = e.vkCtx.CreateBuffer(cmdBytes, vk.BufUsageStorage|vk.BufUsageIndirect|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
-	if err != nil {
-		d.cmdBuf, err = e.vkCtx.CreateBuffer(cmdBytes, vk.BufUsageStorage|vk.BufUsageIndirect|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
-		if err != nil {
-			cleanup()
-			return fmt.Errorf("DGC cmdBuf: %w", err)
-		}
-	}
-	cmdPtr, err := e.vkCtx.MapBuffer(d.cmdBuf)
-	if err != nil {
-		cleanup()
-		return fmt.Errorf("DGC map cmdBuf: %w", err)
-	}
-	d.hCmdBytes = unsafe.Slice((*byte)(cmdPtr), int(cmdBytes))
-	clear(d.hCmdBytes)
-
-	if d.seqCntBuf, err = e.vkCtx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageIndirect|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
-		cleanup()
-		return fmt.Errorf("DGC seqCntBuf: %w", err)
-	}
-	if d.kBuf, err = e.vkCtx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0); err != nil {
-		cleanup()
-		return fmt.Errorf("DGC kBuf: %w", err)
-	}
-	kPtr, err := e.vkCtx.MapBuffer(d.kBuf)
-	if err != nil {
-		cleanup()
-		return fmt.Errorf("DGC map kBuf: %w", err)
-	}
-	d.hK = unsafe.Slice((*uint32)(kPtr), 16)
-	clear(d.hK)
-
-	if d.cbCommitDGC, err = e.vkCtx.AllocCommandBuffer(e.cmdPool); err != nil {
-		cleanup()
-		return fmt.Errorf("DGC alloc cbCommitDGC: %w", err)
-	}
-	if err := e.vkCtx.BeginCmd(d.cbCommitDGC, vk.CmdUsageSimultaneous); err != nil {
-		cleanup()
-		return fmt.Errorf("DGC begin cbCommitDGC: %w", err)
-	}
-	e.vkCtx.CmdBarrierHostToCompute(d.cbCommitDGC)
-	pcPatch := spirv.DGCPatchCommitKPushConst{
-		CmdBufAddr: d.cmdBuf.BDA,
-		SeqCntAddr: d.seqCntBuf.BDA,
-		KAddr:      d.kBuf.BDA,
-		NumSeqs:    numSeqs,
-	}
-	e.vkCtx.CmdBindDispatch(d.cbCommitDGC, d.pipePatchK, unsafe.Pointer(&pcPatch), uint32(unsafe.Sizeof(pcPatch)), 1, 1, 1)
-	e.vkCtx.CmdBarrierComputeToDGC(d.cbCommitDGC)
-	e.vkCtx.CmdExecuteGeneratedCommands(d.cbCommitDGC, false, vk.GeneratedCommandsInfo{
-		ExecSet:           d.set.ExecSet,
-		Layout:            d.set.CmdLayout,
-		IndirectAddr:      d.cmdBuf.BDA,
-		IndirectSize:      cmdBytes,
-		PreprocessAddr:    d.set.PreBuf.BDA,
-		PreprocessSize:    d.set.PreSize,
-		MaxSequenceCount:  numSeqs,
-		SequenceCountAddr: d.seqCntBuf.BDA,
-	})
-	if err := e.vkCtx.EndCmd(d.cbCommitDGC); err != nil {
-		cleanup()
-		return fmt.Errorf("DGC end cbCommitDGC: %w", err)
-	}
-
 	e.dgcCommit = d
 	return nil
 }
@@ -240,19 +54,21 @@ func (e *Engine) closeDGCCommit() {
 		return
 	}
 	e.dgcCommit = nil
-	if d.set != nil {
-		d.set.Destroy(e.vkCtx)
+	if d.cbCommitDGC != nil {
+		d.cbCommitDGC.Free()
+		d.cbCommitDGC = nil
 	}
-	e.vkCtx.DestroyBuffer(d.cmdBuf)
-	e.vkCtx.DestroyBuffer(d.seqCntBuf)
-	e.vkCtx.DestroyBuffer(d.kBuf)
-	e.vkCtx.DestroyComputePipeline(d.pipePLE)
-	e.vkCtx.DestroyComputePipeline(d.pipeConv)
-	e.vkCtx.DestroyComputePipeline(d.pipeState)
-	e.vkCtx.DestroyComputePipeline(d.pipePatchK)
+	d.kPatchPtrs = nil
 }
 
-// ensureDGCCommitSession populates the 73 static DGC sequence templates once per SessionState.
+// patchCommitK writes acceptedK directly into the 73 pre-recorded kernarg slots.
+func (d *dgcCommitState) patchCommitK(acceptedK uint32) {
+	for _, p := range d.kPatchPtrs {
+		*p = acceptedK
+	}
+}
+
+// ensureDGCCommitSession pre-records the 73 CommitBatch dispatches into one static PM4_IB once per SessionState.
 func (e *Engine) ensureDGCCommitSession(st *SessionState) {
 	d := e.dgcCommit
 	if d == nil {
@@ -261,47 +77,41 @@ func (e *Engine) ensureDGCCommitSession(st *SessionState) {
 	gdn0BDA := uint64(0)
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if e.gdnLayerIdx[l] >= 0 {
-			gdn0BDA = st.gdnStateBufs[l].BDA
+			gdn0BDA = st.gdnStateBufs[l].Addr
 			break
 		}
 	}
-	if d.boundPLEBDA == st.pleConvHistBuf.BDA && d.boundGDN0BDA == gdn0BDA {
+	if d.boundPLEBDA == st.pleConvHistBuf.Addr && d.boundGDN0BDA == gdn0BDA && len(d.kPatchPtrs) > 0 {
 		return
 	}
 	cfg := &e.Cfg
-	writeRec := func(seqIdx int, pipeIdx uint32, pcPtr unsafe.Pointer, pcLen int, gx, gy, gz uint32) {
-		off := seqIdx * spirv.DGCCommitStride
-		rec := d.hCmdBytes[off : off+spirv.DGCCommitStride]
-		clear(rec)
-		*(*uint32)(unsafe.Pointer(&rec[0])) = pipeIdx
-		copy(rec[4:4+pcLen], unsafe.Slice((*byte)(pcPtr), pcLen))
-		*(*uint32)(unsafe.Pointer(&rec[84])) = gx
-		*(*uint32)(unsafe.Pointer(&rec[88])) = gy
-		*(*uint32)(unsafe.Pointer(&rec[92])) = gz
-	}
+	rec := d.cbCommitDGC
+	rec.Reset()
+	d.kPatchPtrs = d.kPatchPtrs[:0]
 
-	seq := 0
-	pcPLE := spirv.PLEBatchPushConst{
-		HistAddr:    st.pleConvHistBuf.BDA,
-		PendingAddr: st.plePendingBuf.BDA,
+	pcPLE := isa.PLEBatchPushConst{
+		HistAddr:    st.pleConvHistBuf.Addr,
+		PendingAddr: st.plePendingBuf.Addr,
 		BatchT:      1,
 	}
-	writeRec(seq, spirv.DGCCommitPipePLE, unsafe.Pointer(&pcPLE), int(unsafe.Sizeof(pcPLE)), uint32(cfg.HCD/128), 1, 1)
-	seq++
+	if ptr, err := rec.DispatchDirectArgsPtr(e.pipePLECommit, e.pipePLECommit.LocalX, 1, 1, uint32(cfg.HCD/128), 1, 1, unsafe.Pointer(&pcPLE), uint64(unsafe.Sizeof(pcPLE))); err == nil {
+		d.kPatchPtrs = append(d.kPatchPtrs, (*uint32)(unsafe.Add(ptr, unsafe.Offsetof(pcPLE.BatchT))))
+	}
 
 	for l := 0; l < cfg.BlockCount; l++ {
 		gIdx := e.gdnLayerIdx[l]
 		if gIdx < 0 {
 			continue
 		}
-		pcConv := spirv.GDNConvBatchPushConst{
-			QKVInAddr: e.scGDNQKV[gIdx].BDA,
-			HistAddr:  st.gdnHistBufs[l].BDA,
+		pcConv := isa.GDNConvBatchPushConst{
+			QKVInAddr: e.scGDNQKV[gIdx].Addr,
+			HistAddr:  st.gdnHistBufs[l].Addr,
 			Channels:  uint32(cfg.HCD),
 			BatchT:    1,
 		}
-		writeRec(seq, spirv.DGCCommitPipeConv, unsafe.Pointer(&pcConv), int(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), 1, 1)
-		seq++
+		if ptr, err := rec.DispatchDirectArgsPtr(e.pipeGDNConvCom, e.pipeGDNConvCom.LocalX, 1, 1, uint32(cfg.HCD/128), 1, 1, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv))); err == nil {
+			d.kPatchPtrs = append(d.kPatchPtrs, (*uint32)(unsafe.Add(ptr, unsafe.Offsetof(pcConv.BatchT))))
+		}
 
 		var pcCom struct {
 			StateAddr uint64
@@ -309,12 +119,14 @@ func (e *Engine) ensureDGCCommitSession(st *SessionState) {
 			AcceptedK uint32
 			Pad       uint32
 		}
-		pcCom.StateAddr = st.gdnStateBufs[l].BDA
-		pcCom.LogAddr = e.scGDNLog[gIdx].BDA
+		pcCom.StateAddr = st.gdnStateBufs[l].Addr
+		pcCom.LogAddr = e.scGDNLog[gIdx].Addr
 		pcCom.AcceptedK = 1
-		writeRec(seq, spirv.DGCCommitPipeState, unsafe.Pointer(&pcCom), 24, uint32(cfg.SSMTimeRank), 4, 1)
-		seq++
+		if ptr, err := rec.DispatchDirectArgsPtr(e.pipeGDNStateCom, e.pipeGDNStateCom.LocalX, 1, 1, uint32(cfg.SSMTimeRank), 4, 1, unsafe.Pointer(&pcCom), 24); err == nil {
+			d.kPatchPtrs = append(d.kPatchPtrs, (*uint32)(unsafe.Add(ptr, unsafe.Offsetof(pcCom.AcceptedK))))
+		}
 	}
-	d.boundPLEBDA = st.pleConvHistBuf.BDA
+	_ = rec.Upload()
+	d.boundPLEBDA = st.pleConvHistBuf.Addr
 	d.boundGDN0BDA = gdn0BDA
 }

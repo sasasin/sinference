@@ -81,9 +81,17 @@ type DispatchTiming struct {
 
 // Context manages a live Raw HSA session and GPU resources.
 type Context struct {
-	Info Info
-	mu   sync.Mutex
+	Info   Info
+	Hook   DispatchHook
+	mu     sync.Mutex
 	closed bool
+
+	queues        [8]*Queue
+	queueMu       [8]sync.Mutex
+	eventWaitKern *Kernel
+
+	indirectGateBuf   *Buffer
+	indirectGateAlloc func(gx, gy, gz uint32) uint64
 }
 
 var hsaRuntimeMu sync.Mutex
@@ -115,11 +123,21 @@ func NewContext() (*Context, error) {
 	return &Context{Info: info}, nil
 }
 
-// Close shuts down the HSA runtime reference.
+// Close shuts down the HSA runtime reference and releases Context-owned queues/kernels.
 func (c *Context) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.closed {
+		if c.eventWaitKern != nil {
+			c.eventWaitKern.Destroy()
+			c.eventWaitKern = nil
+		}
+		for i := range c.queues {
+			if c.queues[i] != nil {
+				c.queues[i].Destroy()
+				c.queues[i] = nil
+			}
+		}
 		hsaRuntimeMu.Lock()
 		C.hsa_rt_shutdown()
 		hsaRuntimeMu.Unlock()
@@ -203,6 +221,37 @@ type Kernel struct {
 	KernargSize  uint32
 	PrivateSize  uint32
 	CodeSize     uint32
+	LocalX       uint32 // workgroup local_size_x (from rdna4.KernelSpec.MaxWGSize)
+	VGPRCount    uint32
+	SGPRCount    uint32
+	exec         *Executable // non-nil when owned by LoadSpec
+}
+
+// Destroy unloads the backing executable if this Kernel was created via Context.LoadSpec.
+func (k *Kernel) Destroy() {
+	if k != nil && k.exec != nil {
+		k.exec.Destroy()
+		k.exec = nil
+	}
+}
+
+// LoadSpec compiles a single rdna4.KernelSpec into an AMDHSA v6 .hsaco, loads it onto the GPU,
+// and resolves the Kernel with its exact LocalX / VGPRCount / SGPRCount metadata.
+func (c *Context) LoadSpec(spec rdna4.KernelSpec) (*Kernel, error) {
+	elf := rdna4.BuildHSACO(spec)
+	ex, k, err := c.LoadKernel(elf, spec.Name)
+	if err != nil {
+		return nil, err
+	}
+	lx := spec.MaxWGSize
+	if lx == 0 {
+		lx = 256
+	}
+	k.LocalX = lx
+	k.VGPRCount = spec.VGPRCount
+	k.SGPRCount = spec.SGPRCount
+	k.exec = ex
+	return k, nil
 }
 
 // LoadExecutable loads a single- or multi-kernel .hsaco ELF binary onto the GPU.
@@ -390,11 +439,14 @@ func (b *Buffer) Free() {
 	b.Addr = 0
 }
 
-// KernargArena is a 64-byte-aligned bump allocator over a single BufKernarg slab.
-// Eliminates per-dispatch HSA pool allocations on hot Decode/Prefill paths.
+// KernargArena is a 64-byte-aligned bump allocator over chunked BufKernarg slabs.
+// Auto-grows by chaining new chunks so earlier recorded kernarg VAs remain valid forever until Free().
 type KernargArena struct {
-	buf *Buffer
-	off uint64
+	ctx       *Context
+	chunks    []*Buffer
+	curIdx    int
+	off       uint64
+	chunkSize uint64
 }
 
 func (c *Context) NewKernargArena(capacityBytes uint64) (*KernargArena, error) {
@@ -405,16 +457,24 @@ func (c *Context) NewKernargArena(capacityBytes uint64) (*KernargArena, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &KernargArena{buf: b}, nil
+	return &KernargArena{ctx: c, chunks: []*Buffer{b}, chunkSize: capacityBytes}, nil
 }
 
-func (a *KernargArena) Reset() { a.off = 0 }
+func (a *KernargArena) Reset() {
+	a.curIdx = 0
+	a.off = 0
+}
 
 func (a *KernargArena) Free() {
-	if a != nil && a.buf != nil {
-		a.buf.Free()
-		a.buf = nil
+	if a == nil {
+		return
 	}
+	for _, b := range a.chunks {
+		b.Free()
+	}
+	a.chunks = nil
+	a.curIdx = 0
+	a.off = 0
 }
 
 // Alloc reserves n bytes (64-byte aligned) and returns the host/GPU pointer and VA.
@@ -423,13 +483,34 @@ func (a *KernargArena) Alloc(n uint64) (unsafe.Pointer, uint64, error) {
 	if aligned == 0 {
 		aligned = 64
 	}
-	if a.off+aligned > a.buf.Size {
-		return nil, 0, fmt.Errorf("hsa.KernargArena: overflow (%d + %d > %d)", a.off, aligned, a.buf.Size)
+	for {
+		cur := a.chunks[a.curIdx]
+		if a.off+aligned <= cur.Size {
+			p := unsafe.Add(cur.Ptr, a.off)
+			va := cur.Addr + a.off
+			a.off += aligned
+			return p, va, nil
+		}
+		if a.curIdx+1 < len(a.chunks) {
+			a.curIdx++
+			a.off = 0
+			continue
+		}
+		nextCap := cur.Size * 2
+		if nextCap < aligned {
+			nextCap = (aligned + 4095) &^ 4095
+		}
+		if nextCap < a.chunkSize {
+			nextCap = a.chunkSize
+		}
+		nb, err := a.ctx.AllocKernarg(nextCap)
+		if err != nil {
+			return nil, 0, fmt.Errorf("hsa.KernargArena: grow(%d): %w", nextCap, err)
+		}
+		a.chunks = append(a.chunks, nb)
+		a.curIdx = len(a.chunks) - 1
+		a.off = 0
 	}
-	p := unsafe.Add(a.buf.Ptr, a.off)
-	va := a.buf.Addr + a.off
-	a.off += aligned
-	return p, va, nil
 }
 
 // Write copies size bytes from src into a fresh 64-byte-aligned kernarg slot.

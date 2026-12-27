@@ -76,6 +76,7 @@ type PM4Recorder struct {
 	lastWGX      uint32
 	lastWGY      uint32
 	lastWGZ      uint32
+	uploaded     bool
 }
 
 // NewPM4Recorder allocates an executable PM4 IB buffer and an associated KernargArena.
@@ -125,6 +126,7 @@ func (r *PM4Recorder) Reset() {
 	r.lastRsrc2 = 0
 	r.lastRsrc3 = 0
 	r.lastWGX, r.lastWGY, r.lastWGZ = 0, 0, 0
+	r.uploaded = false
 }
 
 // Dwords returns the current recorded PM4 command stream length in 32-bit words.
@@ -222,9 +224,8 @@ func (r *PM4Recorder) CSPartialFlush() {
 	r.emit(pm4Pkt3(pkt3EventWrite, 1), (4<<8)|0x07)
 }
 
-// BarrierCompute drains compute waves and invalidates L1/K/V caches (and optionally L2).
-func (r *PM4Recorder) BarrierCompute(flushL2 bool) {
-	r.CSPartialFlush()
+// AcquireMem invalidates L1/K/V/M caches (and optionally GL2) without waiting for waves.
+func (r *PM4Recorder) AcquireMem(flushL2 bool) {
 	// GL1_INV(1<<9) | GLV_INV(1<<8) | GLK_INV(1<<7) | GLM_INV(1<<5) | GLM_WB(1<<4)
 	gcr := uint32((1 << 9) | (1 << 8) | (1 << 7) | (1 << 5) | (1 << 4))
 	if flushL2 {
@@ -242,6 +243,12 @@ func (r *PM4Recorder) BarrierCompute(flushL2 bool) {
 	)
 }
 
+// BarrierCompute drains compute waves and invalidates L1/K/V caches (and optionally L2).
+func (r *PM4Recorder) BarrierCompute(flushL2 bool) {
+	r.CSPartialFlush()
+	r.AcquireMem(flushL2)
+}
+
 // DispatchDirect records a compute dispatch with explicit workgroup counts (gridWGX/Y/Z).
 // Note: unlike HSA AQL, PM4 DISPATCH_DIRECT takes WORKGROUP counts directly (matching Vulkan vkCmdDispatch).
 func (r *PM4Recorder) DispatchDirect(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ uint32, kernargVA uint64) {
@@ -249,15 +256,22 @@ func (r *PM4Recorder) DispatchDirect(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY,
 	r.emit(pm4Pkt3Compute(pkt3DispatchDirect, 4), gridWGX, gridWGY, gridWGZ, computeDispatchInitiatorW32)
 }
 
+// DispatchDirectArgsPtr copies argsSize bytes into the KernargArena, records a direct dispatch,
+// and returns the host pointer to the written kernarg slot (enabling zero-overhead in-place patching).
+func (r *PM4Recorder) DispatchDirectArgsPtr(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ uint32, argsPtr unsafe.Pointer, argsSize uint64) (unsafe.Pointer, error) {
+	p, va, err := r.Arena.Write(argsPtr, argsSize)
+	if err != nil {
+		return nil, err
+	}
+	r.DispatchDirect(k, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ, va)
+	return p, nil
+}
+
 // DispatchDirectArgs copies argsSize bytes from argsPtr into the recorder's KernargArena
 // and records a direct compute dispatch.
 func (r *PM4Recorder) DispatchDirectArgs(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ uint32, argsPtr unsafe.Pointer, argsSize uint64) error {
-	_, va, err := r.Arena.Write(argsPtr, argsSize)
-	if err != nil {
-		return err
-	}
-	r.DispatchDirect(k, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ, va)
-	return nil
+	_, err := r.DispatchDirectArgsPtr(k, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ, argsPtr, argsSize)
+	return err
 }
 
 // DispatchIndirect records a GPU-driven PACKET3_DISPATCH_INDIRECT reading
@@ -283,16 +297,30 @@ func (r *PM4Recorder) DispatchIndirectArgs(k *Kernel, wgX, wgY, wgZ uint32, indi
 	return nil
 }
 
-// Upload copies the recorded PM4 dwords into the GPU-executable VRAM IB buffer.
+// Upload copies the recorded PM4 dwords into the GPU-executable VRAM IB buffer (auto-growing if needed).
+// Repeated calls without Reset() are no-ops so static pre-recorded CBs re-submit with zero copy overhead.
 func (r *PM4Recorder) Upload() error {
+	if r.uploaded {
+		return nil
+	}
 	if len(r.dw) == 0 {
 		return fmt.Errorf("hsa.PM4Recorder.Upload: empty command stream")
 	}
 	needBytes := uint64(len(r.dw)) * 4
 	if needBytes > r.ibBuf.Size {
-		return fmt.Errorf("hsa.PM4Recorder.Upload: IB overflow (%d > %d bytes)", needBytes, r.ibBuf.Size)
+		newCap := r.ibBuf.Size * 2
+		for newCap < needBytes {
+			newCap *= 2
+		}
+		nb, err := r.ctx.AllocVRAMExec(newCap)
+		if err != nil {
+			return fmt.Errorf("hsa.PM4Recorder.Upload: grow IB (%d B): %w", newCap, err)
+		}
+		r.ibBuf.Free()
+		r.ibBuf = nb
 	}
 	copy(unsafe.Slice((*uint32)(r.ibBuf.Ptr), len(r.dw)), r.dw)
+	r.uploaded = true
 	return nil
 }
 

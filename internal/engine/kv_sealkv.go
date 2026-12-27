@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/spirv"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 func (e *Engine) sealUseINT8Rot() bool {
@@ -16,10 +16,10 @@ func (e *Engine) sealUseINT8Rot() bool {
 }
 
 const (
-	sealSinkBytes = uint64(spirv.SealKVSinkTokens) * 2 * 2 * 128 * 4 // 256 KiB/layer (exact FP16 rotated K/V)
-	sealWinBytes  = uint64(spirv.SealKVRingTokens) * 2 * 2 * 128 * 4 // 1 MiB/layer (512-tok ring, exact FP16)
+	sealSinkBytes = uint64(isa.SealKVSinkTokens) * 2 * 2 * 128 * 4 // 256 KiB/layer (exact FP16 rotated K/V)
+	sealWinBytes  = uint64(isa.SealKVRingTokens) * 2 * 2 * 128 * 4 // 1 MiB/layer (512-tok ring, exact FP16)
 	sealTokBytes  = uint64(2 * 2 * 128 * 4)                          // 2,048 B/tok (2 kvh * 2 sides * 256 FP16)
-	sealBlkBytes  = uint64(2 * spirv.SealKVMeanU32PerH * 4)          // 544 B / 16-tok block (INT4 BMS + scales)
+	sealBlkBytes  = uint64(2 * isa.SealKVMeanU32PerH * 4)          // 544 B / 16-tok block (INT4 BMS + scales)
 )
 
 // sealLayerState holds per-QSA-layer SealKV auxiliary buffers:
@@ -28,19 +28,19 @@ const (
 //   - meanBuf: INT4 Block-Mean Subtraction (BMS) records [capBlocks, 2 kvh, 68 u32] in SysRAM GTT
 //   - sealedEnd: logical token boundary; [128 .. sealedEnd) are sealed in paged VRAM + SysRAM GTT
 type sealLayerState struct {
-	sinkBuf       *vk.Buffer
-	winBuf        *vk.Buffer
-	meanBuf       *vk.Buffer
+	sinkBuf       *hsa.Buffer
+	winBuf        *hsa.Buffer
+	meanBuf       *hsa.Buffer
 	hMeanU32      []uint32
 	meanCapBlocks int
 	sealedEnd     int
 }
 
-func newSealLayerState(vkCtx *vk.Context) (*sealLayerState, error) {
-	allocDev := func(sz uint64) (*vk.Buffer, error) {
-		b, err := vkCtx.CreateBuffer(align64(sz), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+func newSealLayerState(hsaCtx *hsa.Context) (*sealLayerState, error) {
+	allocDev := func(sz uint64) (*hsa.Buffer, error) {
+		b, err := hsaCtx.AllocVRAM(align64(sz))
 		if err != nil {
-			b, err = vkCtx.CreateBuffer(align64(sz), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+			b, err = hsaCtx.AllocVRAM(align64(sz))
 			if err != nil {
 				return nil, err
 			}
@@ -48,15 +48,15 @@ func newSealLayerState(vkCtx *vk.Context) (*sealLayerState, error) {
 		return b, nil
 	}
 	sl := &sealLayerState{
-		sealedEnd: spirv.SealKVSinkTokens,
+		sealedEnd: isa.SealKVSinkTokens,
 	}
 	var err error
 	if sl.sinkBuf, err = allocDev(sealSinkBytes); err != nil {
-		sl.Close(vkCtx)
+		sl.Close(hsaCtx)
 		return nil, err
 	}
 	if sl.winBuf, err = allocDev(sealWinBytes); err != nil {
-		sl.Close(vkCtx)
+		sl.Close(hsaCtx)
 		return nil, err
 	}
 	return sl, nil
@@ -73,7 +73,7 @@ func (sl *sealLayerState) EstimateMeanGrowBytes(needBlocks int) uint64 {
 	return align64(uint64(newCap) * sealBlkBytes)
 }
 
-func (sl *sealLayerState) EnsureMeanBlocks(vkCtx *vk.Context, needBlocks int) error {
+func (sl *sealLayerState) EnsureMeanBlocks(hsaCtx *hsa.Context, needBlocks int) error {
 	if needBlocks <= sl.meanCapBlocks && sl.meanBuf != nil {
 		return nil
 	}
@@ -82,19 +82,15 @@ func (sl *sealLayerState) EnsureMeanBlocks(vkCtx *vk.Context, needBlocks int) er
 		newCap *= 2
 	}
 	newBytes := align64(uint64(newCap) * sealBlkBytes)
-	b, err := vkCtx.CreateBuffer(newBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+	b, err := hsaCtx.AllocHostFine(newBytes)
 	if err != nil {
 		return fmt.Errorf("seal meanBuf (%d blocks): %w", newCap, err)
 	}
-	p, err := vkCtx.MapBuffer(b)
-	if err != nil {
-		vkCtx.DestroyBuffer(b)
-		return err
-	}
-	newU32 := unsafe.Slice((*uint32)(p), newCap*2*spirv.SealKVMeanU32PerH)
+	p := b.Ptr
+	newU32 := unsafe.Slice((*uint32)(p), newCap*2*isa.SealKVMeanU32PerH)
 	if sl.meanBuf != nil && len(sl.hMeanU32) > 0 {
 		copy(newU32, sl.hMeanU32)
-		vkCtx.DestroyBuffer(sl.meanBuf)
+		sl.meanBuf.Free()
 	}
 	sl.meanBuf = b
 	sl.hMeanU32 = newU32
@@ -109,33 +105,33 @@ func (sl *sealLayerState) MeanBytes() uint64 {
 	return sl.meanBuf.Size
 }
 
-func (sl *sealLayerState) Reset(vkCtx *vk.Context) {
+func (sl *sealLayerState) Reset(hsaCtx *hsa.Context) {
 	if sl == nil {
 		return
 	}
-	sl.sealedEnd = spirv.SealKVSinkTokens
-	if sl.meanCapBlocks > 4096 && sl.meanBuf != nil && vkCtx != nil {
-		vkCtx.DestroyBuffer(sl.meanBuf)
+	sl.sealedEnd = isa.SealKVSinkTokens
+	if sl.meanCapBlocks > 4096 && sl.meanBuf != nil && hsaCtx != nil {
+		sl.meanBuf.Free()
 		sl.meanBuf = nil
 		sl.hMeanU32 = nil
 		sl.meanCapBlocks = 0
 	}
 }
 
-func (sl *sealLayerState) Close(vkCtx *vk.Context) {
-	if sl == nil || vkCtx == nil {
+func (sl *sealLayerState) Close(hsaCtx *hsa.Context) {
+	if sl == nil || hsaCtx == nil {
 		return
 	}
 	if sl.sinkBuf != nil {
-		vkCtx.DestroyBuffer(sl.sinkBuf)
+		sl.sinkBuf.Free()
 		sl.sinkBuf = nil
 	}
 	if sl.winBuf != nil {
-		vkCtx.DestroyBuffer(sl.winBuf)
+		sl.winBuf.Free()
 		sl.winBuf = nil
 	}
 	if sl.meanBuf != nil {
-		vkCtx.DestroyBuffer(sl.meanBuf)
+		sl.meanBuf.Free()
 		sl.meanBuf = nil
 		sl.hMeanU32 = nil
 		sl.meanCapBlocks = 0
@@ -147,97 +143,91 @@ func (e *Engine) initSealKVResources() error {
 		return nil
 	}
 	var err error
-	cbData, _ := spirv.BuildSealKVCodebookL10()
+	cbData, _ := isa.BuildSealKVCodebookL10()
 	cbBytes := align64(uint64(len(cbData)) * 4)
-	e.sealCodebookBuf, err = e.vkCtx.CreateBuffer(cbBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	e.sealCodebookBuf, err = allocReBAR(e.hsaCtx, cbBytes)
 	if err != nil {
-		e.sealCodebookBuf, err = e.vkCtx.CreateBuffer(cbBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		e.sealCodebookBuf, err = e.hsaCtx.AllocHostFine(cbBytes)
 		if err != nil {
 			return fmt.Errorf("sealCodebookBuf: %w", err)
 		}
 	}
-	pCB, err := e.vkCtx.MapBuffer(e.sealCodebookBuf)
-	if err != nil {
-		return fmt.Errorf("map sealCodebookBuf: %w", err)
-	}
+	pCB := e.sealCodebookBuf.Ptr
 	copy(unsafe.Slice((*float32)(pCB), len(cbData)), cbData[:])
 
-	if e.pipeSealPrep, err = e.vkCtx.CreateComputePipeline(spirv.QSANormRoPEKVSealPrepShader(), uint32(unsafe.Sizeof(spirv.SealKVPrepPushConst{})), 32); err != nil {
+	if e.pipeSealPrep, err = e.hsaCtx.LoadSpec(isa.QSANormRoPEKVSealPrepSpec()); err != nil {
 		return fmt.Errorf("QSANormRoPEKVSealPrep: %w", err)
 	}
 	e.registerPipeline(e.pipeSealPrep, "QSANormRoPEKVSealPrep")
 
-	if e.pipeSealMean, err = e.vkCtx.CreateComputePipeline(spirv.SealKVBlockMeanShader(), uint32(unsafe.Sizeof(spirv.SealKVBlockMeanPushConst{})), 32); err != nil {
+	if e.pipeSealMean, err = e.hsaCtx.LoadSpec(isa.SealKVBlockMeanSpec()); err != nil {
 		return fmt.Errorf("SealKVBlockMean: %w", err)
 	}
 	e.registerPipeline(e.pipeSealMean, "SealKVBlockMean")
 
 	kBits, vBits := e.kvQuant.SealBits()
 	if kBits == 4 || vBits == 4 {
-		if e.pipeSealEnc4, err = e.vkCtx.CreateComputePipeline(spirv.SealKVViterbiEncodeV2Shader(4), uint32(unsafe.Sizeof(spirv.SealKVViterbiPushConst{})), 32); err != nil {
+		if e.pipeSealEnc4, err = e.hsaCtx.LoadSpec(isa.SealKVViterbiEncodeV2Spec(4)); err != nil {
 			return fmt.Errorf("SealKVViterbiEncodeV2(4): %w", err)
 		}
 		e.registerPipeline(e.pipeSealEnc4, "SealKVViterbiEncodeV2_4")
 	}
 	if kBits == 2 || vBits == 2 {
-		if e.pipeSealEnc2, err = e.vkCtx.CreateComputePipeline(spirv.SealKVViterbiEncodeV2Shader(2), uint32(unsafe.Sizeof(spirv.SealKVViterbiPushConst{})), 32); err != nil {
+		if e.pipeSealEnc2, err = e.hsaCtx.LoadSpec(isa.SealKVViterbiEncodeV2Spec(2)); err != nil {
 			return fmt.Errorf("SealKVViterbiEncodeV2(2): %w", err)
 		}
 		e.registerPipeline(e.pipeSealEnc2, "SealKVViterbiEncodeV2_2")
 	}
-	if e.pipeSealAttn, err = e.vkCtx.CreateComputePipeline(spirv.QSAAttentionSealKVShader(kBits, vBits), uint32(unsafe.Sizeof(spirv.SealKVAttnPushConst{})), 32); err != nil {
+	if e.pipeSealAttn, err = e.hsaCtx.LoadSpec(isa.QSAAttentionSealKVSpec(kBits, vBits)); err != nil {
 		return fmt.Errorf("QSAAttentionSealKV(%d,%d): %w", kBits, vBits, err)
 	}
 	e.registerPipeline(e.pipeSealAttn, fmt.Sprintf("QSAAttentionSealKV_%d_%d", kBits, vBits))
-	if e.pipeSealAttnV5, err = e.vkCtx.CreateComputePipeline(spirv.QSAPrefillAttnSealKV_V5Shader(kBits, vBits), uint32(unsafe.Sizeof(spirv.SealKVAttnV5PushConst{})), 32); err != nil {
+	if e.pipeSealAttnV5, err = e.hsaCtx.LoadSpec(isa.QSAPrefillAttnSealKV_V5Spec(kBits, vBits)); err != nil {
 		return fmt.Errorf("QSAPrefillAttnSealKV_V5(%d,%d): %w", kBits, vBits, err)
 	}
 	e.registerPipeline(e.pipeSealAttnV5, fmt.Sprintf("QSAPrefillAttnSealKV_V5_%d_%d", kBits, vBits))
-	if e.pipeSealAttnF16Rot, err = e.vkCtx.CreateComputePipeline(spirv.QSAPrefillAttnF16RotShader(), uint32(unsafe.Sizeof(spirv.SealAttnF16RotPushConst{})), 32); err != nil {
+	if e.pipeSealAttnF16Rot, err = e.hsaCtx.LoadSpec(isa.QSAPrefillAttnF16RotSpec()); err != nil {
 		return fmt.Errorf("QSAPrefillAttnF16Rot: %w", err)
 	}
 	e.registerPipeline(e.pipeSealAttnF16Rot, "QSAPrefillAttnF16Rot")
-	if e.pipeSealAttnV5Rot, err = e.vkCtx.CreateComputePipeline(spirv.QSAPrefillAttnV5RotShader(), uint32(unsafe.Sizeof(spirv.QSAAttentionBatchPushConst{})), 32); err != nil {
+	if e.pipeSealAttnV5Rot, err = e.hsaCtx.LoadSpec(isa.QSAPrefillAttnV5RotSpec()); err != nil {
 		return fmt.Errorf("QSAPrefillAttnV5Rot: %w", err)
 	}
 	e.registerPipeline(e.pipeSealAttnV5Rot, "QSAPrefillAttnV5Rot")
-	if e.pipeSealStageFP16, err = e.vkCtx.CreateComputePipeline(spirv.SealStageToFP16RotShader(kBits, vBits), uint32(unsafe.Sizeof(spirv.SealStageToFP16RotPushConst{})), 32); err != nil {
+	if e.pipeSealStageFP16, err = e.hsaCtx.LoadSpec(isa.SealStageToFP16RotSpec(kBits, vBits)); err != nil {
 		return fmt.Errorf("SealStageToFP16Rot(%d,%d): %w", kBits, vBits, err)
 	}
 	e.registerPipeline(e.pipeSealStageFP16, fmt.Sprintf("SealStageToFP16Rot_%d_%d", kBits, vBits))
-	if e.pipeSealStageI8Rot, err = e.vkCtx.CreateComputePipeline(spirv.SealStageToINT8RotShader(kBits, vBits), uint32(unsafe.Sizeof(spirv.SealStageToFP16RotPushConst{})), 32); err != nil {
+	if e.pipeSealStageI8Rot, err = e.hsaCtx.LoadSpec(isa.SealStageToINT8RotSpec(kBits, vBits)); err != nil {
 		return fmt.Errorf("SealStageToINT8Rot(%d,%d): %w", kBits, vBits, err)
 	}
 	e.registerPipeline(e.pipeSealStageI8Rot, fmt.Sprintf("SealStageToINT8Rot_%d_%d", kBits, vBits))
-	if e.pipeSealDecSplitS1, err = e.vkCtx.CreateComputePipeline(spirv.QSAAttentionSealKVGQASplitKVStage1Shader(kBits, vBits), uint32(unsafe.Sizeof(spirv.SealKVSplitS1PushConst{})), 32); err != nil {
+	if e.pipeSealDecSplitS1, err = e.hsaCtx.LoadSpec(isa.QSAAttentionSealKVGQASplitKVStage1Spec(kBits, vBits)); err != nil {
 		return fmt.Errorf("QSAAttentionSealKVGQASplitKVStage1(%d,%d): %w", kBits, vBits, err)
 	}
 	e.registerPipeline(e.pipeSealDecSplitS1, fmt.Sprintf("QSAAttentionSealKVGQASplitS1_%d_%d", kBits, vBits))
-	if e.pipeSealDecSplitS2, err = e.vkCtx.CreateComputePipeline(spirv.QSAAttentionSealKVSplitKVReduceShader(), uint32(unsafe.Sizeof(spirv.QSAAttentionSplitReducePushConst{})), 32); err != nil {
+	if e.pipeSealDecSplitS2, err = e.hsaCtx.LoadSpec(isa.QSAAttentionSealKVSplitKVReduceSpec()); err != nil {
 		return fmt.Errorf("QSAAttentionSealKVSplitKVReduce: %w", err)
 	}
 	e.registerPipeline(e.pipeSealDecSplitS2, "QSAAttentionSealKVSplitS2")
-	e.scLiveSealEnd, err = e.vkCtx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	e.scLiveSealEnd, err = allocReBAR(e.hsaCtx, 64)
 	if err != nil {
-		e.scLiveSealEnd, err = e.vkCtx.CreateBuffer(64, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		e.scLiveSealEnd, err = e.hsaCtx.AllocHostFine(64)
 		if err != nil {
 			return fmt.Errorf("scLiveSealEnd: %w", err)
 		}
 	}
-	pSE, err := e.vkCtx.MapBuffer(e.scLiveSealEnd)
-	if err != nil {
-		return fmt.Errorf("map scLiveSealEnd: %w", err)
-	}
+	pSE := e.scLiveSealEnd.Ptr
 	e.hLiveSealEnd = unsafe.Slice((*uint32)(pSE), 16)
 	clear(e.hLiveSealEnd)
 	return nil
 }
 
 func (e *Engine) ensureSealScratch(needStageToks, needBatchToks int) error {
-	allocDev := func(sz uint64) (*vk.Buffer, error) {
-		b, err := e.vkCtx.CreateBuffer(align64(sz), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, vk.MemPropHostVisible)
+	allocDev := func(sz uint64) (*hsa.Buffer, error) {
+		b, err := e.hsaCtx.AllocVRAM(align64(sz))
 		if err != nil {
-			b, err = e.vkCtx.CreateBuffer(align64(sz), vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
+			b, err = e.hsaCtx.AllocVRAM(align64(sz))
 			if err != nil {
 				return nil, err
 			}
@@ -250,7 +240,7 @@ func (e *Engine) ensureSealScratch(needStageToks, needBatchToks int) error {
 			capT *= 2
 		}
 		if e.sealStageKV != nil {
-			e.vkCtx.DestroyBuffer(e.sealStageKV)
+			e.sealStageKV.Free()
 			e.sealStageKV = nil
 			e.sealStageCapToks = 0
 		}
@@ -267,11 +257,11 @@ func (e *Engine) ensureSealScratch(needStageToks, needBatchToks int) error {
 			capB *= 2
 		}
 		if e.sealResNorm != nil {
-			e.vkCtx.DestroyBuffer(e.sealResNorm)
+			e.sealResNorm.Free()
 			e.sealResNorm = nil
 		}
 		if e.sealResScale != nil {
-			e.vkCtx.DestroyBuffer(e.sealResScale)
+			e.sealResScale.Free()
 			e.sealResScale = nil
 		}
 		e.sealBatchCapToks = 0
@@ -281,7 +271,7 @@ func (e *Engine) ensureSealScratch(needStageToks, needBatchToks int) error {
 		}
 		rs, err := allocDev(uint64(capB) * 2 * 2 * 4)
 		if err != nil {
-			e.vkCtx.DestroyBuffer(rn)
+			rn.Free()
 			return fmt.Errorf("sealResScale (%d toks): %w", capB, err)
 		}
 		e.sealResNorm = rn
@@ -292,20 +282,20 @@ func (e *Engine) ensureSealScratch(needStageToks, needBatchToks int) error {
 }
 
 func (e *Engine) closeSealKVResources() {
-	if e.vkCtx == nil {
+	if e.hsaCtx == nil {
 		return
 	}
-	for _, b := range []*vk.Buffer{e.sealCodebookBuf, e.sealStageKV, e.sealResNorm, e.sealResScale, e.scLiveSealEnd} {
+	for _, b := range []*hsa.Buffer{e.sealCodebookBuf, e.sealStageKV, e.sealResNorm, e.sealResScale, e.scLiveSealEnd} {
 		if b != nil {
-			e.vkCtx.DestroyBuffer(b)
+			b.Free()
 		}
 	}
 	e.sealCodebookBuf, e.sealStageKV, e.sealResNorm, e.sealResScale, e.scLiveSealEnd = nil, nil, nil, nil, nil
 	e.hLiveSealEnd = nil
 	e.sealStageCapToks, e.sealBatchCapToks = 0, 0
-	for _, p := range []*vk.ComputePipeline{e.pipeSealPrep, e.pipeSealMean, e.pipeSealEnc4, e.pipeSealEnc2, e.pipeSealAttn, e.pipeSealAttnV5, e.pipeSealAttnF16Rot, e.pipeSealAttnV5Rot, e.pipeSealStageFP16, e.pipeSealStageI8Rot, e.pipeSealDecSplitS1, e.pipeSealDecSplitS2} {
+	for _, p := range []*hsa.Kernel{e.pipeSealPrep, e.pipeSealMean, e.pipeSealEnc4, e.pipeSealEnc2, e.pipeSealAttn, e.pipeSealAttnV5, e.pipeSealAttnF16Rot, e.pipeSealAttnV5Rot, e.pipeSealStageFP16, e.pipeSealStageI8Rot, e.pipeSealDecSplitS1, e.pipeSealDecSplitS2} {
 		if p != nil {
-			e.vkCtx.DestroyComputePipeline(p)
+			p.Destroy()
 		}
 	}
 	e.pipeSealPrep, e.pipeSealMean, e.pipeSealEnc4, e.pipeSealEnc2, e.pipeSealAttn = nil, nil, nil, nil, nil
@@ -325,7 +315,7 @@ type sealDeferredJob struct {
 // cmdSealKVPrepAndSeal runs Q/K RMSNorm + YaRN RoPE + RHT256 rotation into exact FP16 Sink/Win (and Stage for Prefill),
 // then seals any complete 16-token blocks older than the 256-token Recent Window via INT4 BMS + two-pass tail-biting
 // L=10 CPTC Viterbi encoding + direct GPU KVPageGather to SysRAM GTT.
-func (e *Engine) cmdSealKVPrepAndSeal(cb *vk.CommandBuffer, st *SessionState, l int, gl *gpuLayer, basePos, T int, qFullAddr, kInAddr, vInAddr, pos3DAddr uint64, isDecode bool) error {
+func (e *Engine) cmdSealKVPrepAndSeal(cb *hsa.PM4Recorder, st *SessionState, l int, gl *gpuLayer, basePos, T int, qFullAddr, kInAddr, vInAddr, pos3DAddr uint64, isDecode bool) error {
 	_, err := e.cmdSealKVPrepAndSealEx(cb, st, l, gl, basePos, T, qFullAddr, kInAddr, vInAddr, pos3DAddr, isDecode, false)
 	return err
 }
@@ -335,7 +325,7 @@ func (e *Engine) sealPreRotQEnabled() bool {
 	return m != "ref" && m != "f16rot"
 }
 
-func (e *Engine) cmdSealKVPrepAndSealEx(cb *vk.CommandBuffer, st *SessionState, l int, gl *gpuLayer, basePos, T int, qFullAddr, kInAddr, vInAddr, pos3DAddr uint64, isDecode, deferSealToQ2 bool) (sealDeferredJob, error) {
+func (e *Engine) cmdSealKVPrepAndSealEx(cb *hsa.PM4Recorder, st *SessionState, l int, gl *gpuLayer, basePos, T int, qFullAddr, kInAddr, vInAddr, pos3DAddr uint64, isDecode, deferSealToQ2 bool) (sealDeferredJob, error) {
 	cfg := &e.Cfg
 	sl := st.sealLayers[l]
 	oldSealed := sl.sealedEnd
@@ -344,8 +334,8 @@ func (e *Engine) cmdSealKVPrepAndSealEx(cb *vk.CommandBuffer, st *SessionState, 
 	e.sealStageBasePos = 0
 
 	targetSealed := oldSealed
-	if newEnd >= spirv.SealKVSinkTokens+spirv.SealKVWindowTokens+spirv.SealKVBlockTokens {
-		cand := ((newEnd - spirv.SealKVWindowTokens) / spirv.SealKVBlockTokens) * spirv.SealKVBlockTokens
+	if newEnd >= isa.SealKVSinkTokens+isa.SealKVWindowTokens+isa.SealKVBlockTokens {
+		cand := ((newEnd - isa.SealKVWindowTokens) / isa.SealKVBlockTokens) * isa.SealKVBlockTokens
 		if cand > targetSealed {
 			targetSealed = cand
 		}
@@ -353,7 +343,7 @@ func (e *Engine) cmdSealKVPrepAndSealEx(cb *vk.CommandBuffer, st *SessionState, 
 
 	// Stage into linear StageKV whenever the span [oldSealed .. newEnd) could wrap the 512-token WinKV ring
 	// OR when deferring Viterbi sealing asynchronously to Queue 2 (overlapped with MoE + next 3 GDN layers!).
-	useStage := (newEnd-oldSealed) >= spirv.SealKVRingTokens || T > 240 || deferSealToQ2
+	useStage := (newEnd-oldSealed) >= isa.SealKVRingTokens || T > 240 || deferSealToQ2
 	preLen := 0
 	stageBasePos := basePos
 	stageT := T
@@ -370,19 +360,19 @@ func (e *Engine) cmdSealKVPrepAndSealEx(cb *vk.CommandBuffer, st *SessionState, 
 		}
 		if preLen > 0 {
 			// Copy unsealed tail [oldSealed .. basePos) out of WinKV ring before SealPrep overwrites WinKV!
-			w0 := oldSealed & (spirv.SealKVRingTokens - 1)
-			firstPart := spirv.SealKVRingTokens - w0
+			w0 := oldSealed & (isa.SealKVRingTokens - 1)
+			firstPart := isa.SealKVRingTokens - w0
 			if firstPart > preLen {
 				firstPart = preLen
 			}
-			e.cmdCopyBytes(cb, sl.winBuf.BDA+uint64(w0)*sealTokBytes, e.sealStageKV.BDA, uint64(firstPart)*sealTokBytes)
+			e.cmdCopyBytes(cb, sl.winBuf.Addr+uint64(w0)*sealTokBytes, e.sealStageKV.Addr, uint64(firstPart)*sealTokBytes)
 			if secondPart := preLen - firstPart; secondPart > 0 {
-				e.cmdCopyBytes(cb, sl.winBuf.BDA, e.sealStageKV.BDA+uint64(firstPart)*sealTokBytes, uint64(secondPart)*sealTokBytes)
+				e.cmdCopyBytes(cb, sl.winBuf.Addr, e.sealStageKV.Addr+uint64(firstPart)*sealTokBytes, uint64(secondPart)*sealTokBytes)
 			}
-			e.vkCtx.CmdBarrierCompute(cb)
+			e.hsaCtx.RecordBarrierCompute(cb)
 		}
-		stagePrepAddr = e.sealStageKV.BDA + uint64(preLen)*sealTokBytes
-		stageMeanAddr = e.sealStageKV.BDA
+		stagePrepAddr = e.sealStageKV.Addr + uint64(preLen)*sealTokBytes
+		stageMeanAddr = e.sealStageKV.Addr
 	}
 
 	prepFlags := uint32(0)
@@ -391,24 +381,24 @@ func (e *Engine) cmdSealKVPrepAndSealEx(cb *vk.CommandBuffer, st *SessionState, 
 	}
 
 	// 1. Q/K RMSNorm + YaRN/3D M-RoPE + RHT256 -> SinkKV / WinKV / optional StageKV (+ pre-rotated Q!)
-	pcPrep := spirv.SealKVPrepPushConst{
+	pcPrep := isa.SealKVPrepPushConst{
 		QFullAddr:       qFullAddr,
 		KInAddr:         kInAddr,
 		VInAddr:         vInAddr,
 		QNormWAddr:      gl.attnQNorm,
 		KNormWAddr:      gl.attnKNorm,
-		SinkKVAddr:      sl.sinkBuf.BDA,
-		WinKVAddr:       sl.winBuf.BDA,
+		SinkKVAddr:      sl.sinkBuf.Addr,
+		WinKVAddr:       sl.winBuf.Addr,
 		StageKVAddr:     stagePrepAddr,
-		RoPEInvFreqAddr: e.ropeInvFreqBuf.BDA,
+		RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr,
 		Pos3DAddr:       pos3DAddr,
 		BasePos:         uint32(basePos),
 		T:               uint32(T),
 		RoPEMScale:      e.ropeMScale,
 		Flags:           prepFlags,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeSealPrep, unsafe.Pointer(&pcPrep), uint32(unsafe.Sizeof(pcPrep)), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealPrep, unsafe.Pointer(&pcPrep), uint64(uint32(unsafe.Sizeof(pcPrep))), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if targetSealed <= oldSealed {
 		return sealDeferredJob{}, nil
@@ -435,16 +425,16 @@ func (e *Engine) cmdSealKVPrepAndSealEx(cb *vk.CommandBuffer, st *SessionState, 
 	return sealDeferredJob{}, nil
 }
 
-func (e *Engine) cmdSealEncodeRange(cb *vk.CommandBuffer, st *SessionState, l, oldSealed, targetSealed int, stageMeanAddr uint64, stageBasePos, stageT int, isDecode bool, q2ThrottleWGs uint32) error {
+func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, oldSealed, targetSealed int, stageMeanAddr uint64, stageBasePos, stageT int, isDecode bool, q2ThrottleWGs uint32) error {
 	sl := st.sealLayers[l]
 	ks := st.kvLayers[l]
 	// 2. Seal [oldSealed .. targetSealed) in sub-batches of up to 4,096 tokens (256 blocks = 16 MiB scratch).
 	nSealToks := targetSealed - oldSealed
-	needBlocks := targetSealed / spirv.SealKVBlockTokens
+	needBlocks := targetSealed / isa.SealKVBlockTokens
 	if growMean := sl.EstimateMeanGrowBytes(needBlocks); growMean > 0 {
 		e.ensureSysRAMBudget(st, growMean, true)
 	}
-	if err := sl.EnsureMeanBlocks(e.vkCtx, needBlocks); err != nil {
+	if err := sl.EnsureMeanBlocks(e.hsaCtx, needBlocks); err != nil {
 		return err
 	}
 
@@ -460,7 +450,7 @@ func (e *Engine) cmdSealEncodeRange(cb *vk.CommandBuffer, st *SessionState, l, o
 		for pi := 0; pi < nSealP; pi++ {
 			decSlots[pi] = uint32(ks.pageToSlot[pStart+pi])
 		}
-		slotMapBDA = e.kvDecSlotBuf[qIdx].BDA
+		slotMapBDA = e.kvDecSlotBuf[qIdx].Addr
 	} else {
 		if err := e.ensureKVIndexMaps(nSealP); err != nil {
 			return err
@@ -468,7 +458,7 @@ func (e *Engine) cmdSealEncodeRange(cb *vk.CommandBuffer, st *SessionState, l, o
 		for pi := 0; pi < nSealP; pi++ {
 			e.hKVSlotMap[pi] = uint32(ks.pageToSlot[pStart+pi])
 		}
-		slotMapBDA = e.kvSlotMapBuf.BDA
+		slotMapBDA = e.kvSlotMapBuf.Addr
 	}
 
 	const maxBatchToks = 4096
@@ -495,26 +485,26 @@ func (e *Engine) cmdSealEncodeRange(cb *vk.CommandBuffer, st *SessionState, l, o
 		if bTok > maxBatchToks {
 			bTok = maxBatchToks
 		}
-		bBlk := bTok / spirv.SealKVBlockTokens
+		bBlk := bTok / isa.SealKVBlockTokens
 		sTok := oldSealed + off
-		sBlk := sTok / spirv.SealKVBlockTokens
+		sBlk := sTok / isa.SealKVBlockTokens
 
-		pcMean := spirv.SealKVBlockMeanPushConst{
-			WinKVAddr:    sl.winBuf.BDA,
+		pcMean := isa.SealKVBlockMeanPushConst{
+			WinKVAddr:    sl.winBuf.Addr,
 			StageKVAddr:  stageMeanAddr,
-			MeanAddr:     sl.meanBuf.BDA,
-			ResNormAddr:  e.sealResNorm.BDA,
-			ResScaleAddr: e.sealResScale.BDA,
+			MeanAddr:     sl.meanBuf.Addr,
+			ResNormAddr:  e.sealResNorm.Addr,
+			ResScaleAddr: e.sealResScale.Addr,
 			StartBlock:   uint32(sBlk),
 			StageBasePos: uint32(stageBasePos),
 			StageT:       uint32(stageT),
 		}
-		e.vkCtx.CmdBindDispatch(cb, e.pipeSealMean, unsafe.Pointer(&pcMean), uint32(unsafe.Sizeof(pcMean)), uint32(bBlk), 2, 2)
-		e.vkCtx.CmdBarrierCompute(cb)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealMean, unsafe.Pointer(&pcMean), uint64(uint32(unsafe.Sizeof(pcMean))), uint32(bBlk), 2, 2)
+		e.hsaCtx.RecordBarrierCompute(cb)
 
 		totalJobs := uint32(bTok * 4)
-		kWaves := spirv.SealKVViterbiEncodeV2WavesPerWG(kBits)
-		vWaves := spirv.SealKVViterbiEncodeV2WavesPerWG(vBits)
+		kWaves := isa.SealKVViterbiEncodeV2WavesPerWG(kBits)
+		vWaves := isa.SealKVViterbiEncodeV2WavesPerWG(vBits)
 		kGrid := (totalJobs + kWaves - 1) / kWaves
 		vGrid := (totalJobs + vWaves - 1) / vWaves
 		var kTot, kStride, vTot, vStride uint32
@@ -529,36 +519,36 @@ func (e *Engine) cmdSealEncodeRange(cb *vk.CommandBuffer, st *SessionState, l, o
 			vStride = q2ThrottleWGs
 		}
 
-		pcEncK := spirv.SealKVViterbiPushConst{
-			ResNormAddr:    e.sealResNorm.BDA,
-			ResScaleAddr:   e.sealResScale.BDA,
-			CodebookAddr:   e.sealCodebookBuf.BDA,
-			CacheCodeAddr:  st.qsaKCache[l].BDA,
-			CacheScaleAddr: st.qsaKScale[l].BDA,
-			PageToSlotAddr: ks.pageToSlotBuf.BDA,
-			SysDirAddr:     ks.sysDirBuf.BDA,
+		pcEncK := isa.SealKVViterbiPushConst{
+			ResNormAddr:    e.sealResNorm.Addr,
+			ResScaleAddr:   e.sealResScale.Addr,
+			CodebookAddr:   e.sealCodebookBuf.Addr,
+			CacheCodeAddr:  st.qsaKCache[l].Addr,
+			CacheScaleAddr: st.qsaKScale[l].Addr,
+			PageToSlotAddr: ks.pageToSlotBuf.Addr,
+			SysDirAddr:     ks.sysDirBuf.Addr,
 			StartTok:       uint32(sTok),
 			Side:           0,
 			TotalJobs:      kTot,
 			GridStride:     kStride,
 		}
-		e.vkCtx.CmdBindDispatch(cb, kPipe, unsafe.Pointer(&pcEncK), uint32(unsafe.Sizeof(pcEncK)), kGrid, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, kPipe, unsafe.Pointer(&pcEncK), uint64(uint32(unsafe.Sizeof(pcEncK))), kGrid, 1, 1)
 
-		pcEncV := spirv.SealKVViterbiPushConst{
-			ResNormAddr:    e.sealResNorm.BDA,
-			ResScaleAddr:   e.sealResScale.BDA,
-			CodebookAddr:   e.sealCodebookBuf.BDA,
-			CacheCodeAddr:  st.qsaVCache[l].BDA,
-			CacheScaleAddr: st.qsaVScale[l].BDA,
-			PageToSlotAddr: ks.pageToSlotBuf.BDA,
-			SysDirAddr:     ks.sysDirBuf.BDA,
+		pcEncV := isa.SealKVViterbiPushConst{
+			ResNormAddr:    e.sealResNorm.Addr,
+			ResScaleAddr:   e.sealResScale.Addr,
+			CodebookAddr:   e.sealCodebookBuf.Addr,
+			CacheCodeAddr:  st.qsaVCache[l].Addr,
+			CacheScaleAddr: st.qsaVScale[l].Addr,
+			PageToSlotAddr: ks.pageToSlotBuf.Addr,
+			SysDirAddr:     ks.sysDirBuf.Addr,
 			StartTok:       uint32(sTok),
 			Side:           1,
 			TotalJobs:      vTot,
 			GridStride:     vStride,
 		}
-		e.vkCtx.CmdBindDispatch(cb, vPipe, unsafe.Pointer(&pcEncV), uint32(unsafe.Sizeof(pcEncV)), vGrid, 1, 1)
-		e.vkCtx.CmdBarrierCompute(cb)
+		_ = e.hsaCtx.RecordDispatch(cb, vPipe, unsafe.Pointer(&pcEncV), uint64(uint32(unsafe.Sizeof(pcEncV))), vGrid, 1, 1)
+		e.hsaCtx.RecordBarrierCompute(cb)
 	}
 
 	// 3. Direct GPU Write-Through of all newly sealed pages into SysRAM GTT backing store!
@@ -568,8 +558,8 @@ func (e *Engine) cmdSealEncodeRange(cb *vk.CommandBuffer, st *SessionState, l, o
 		gathGrid = 4
 		pcGath.Flags |= 4 << 16
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), gathGrid, 1, 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint64(uint32(unsafe.Sizeof(pcGath))), gathGrid, 1, 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if pStart+nSealP > ks.touchedPages {
 		ks.touchedPages = pStart + nSealP
@@ -580,7 +570,7 @@ func (e *Engine) cmdSealEncodeRange(cb *vk.CommandBuffer, st *SessionState, l, o
 
 // recordSealDeferredQ2 records the deferred SealBlockMean + SealViterbi4 + SealViterbi2 + KVGather
 // into e.kvCB for asynchronous CU-throttled Queue-2 execution overlapped with Layer l's MoE + next 3 GDN layers!
-func (e *Engine) recordSealDeferredQ2(st *SessionState, job sealDeferredJob) (*vk.CommandBuffer, error) {
+func (e *Engine) recordSealDeferredQ2(st *SessionState, job sealDeferredJob) (*hsa.PM4Recorder, error) {
 	if !job.active {
 		return nil, nil
 	}
@@ -593,13 +583,11 @@ func (e *Engine) recordSealDeferredQ2(st *SessionState, job sealDeferredJob) (*v
 			q2WGs = uint32(n)
 		}
 	}
-	if err := e.vkCtx.BeginCmd(e.kvCB, vk.CmdUsageOneTime); err != nil {
+	e.hsaCtx.BeginCmd(e.kvCB)
+	if err := e.cmdSealEncodeRange(e.kvCB, st, job.layer, job.oldSealed, job.targetSealed, e.sealStageKV.Addr, job.stageBasePos, job.stageT, false, q2WGs); err != nil {
 		return nil, err
 	}
-	if err := e.cmdSealEncodeRange(e.kvCB, st, job.layer, job.oldSealed, job.targetSealed, e.sealStageKV.BDA, job.stageBasePos, job.stageT, false, q2WGs); err != nil {
-		return nil, err
-	}
-	if err := e.vkCtx.EndCmd(e.kvCB); err != nil {
+	if err := e.hsaCtx.EndCmd(e.kvCB); err != nil {
 		return nil, err
 	}
 	return e.kvCB, nil
@@ -634,7 +622,7 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 			if growBytes := ks.EstimateSysGrowBytes(1); growBytes > 0 {
 				e.ensureSysRAMBudget(st, growBytes, true)
 			}
-			if err := ks.EnsureSysPages(e.vkCtx, 1); err != nil {
+			if err := ks.EnsureSysPages(e.hsaCtx, 1); err != nil {
 				return err
 			}
 		}
@@ -642,14 +630,14 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 			if growMean := sl.EstimateMeanGrowBytes(2048); growMean > 0 {
 				e.ensureSysRAMBudget(st, growMean, true)
 			}
-			if err := sl.EnsureMeanBlocks(e.vkCtx, 2048); err != nil {
+			if err := sl.EnsureMeanBlocks(e.hsaCtx, 2048); err != nil {
 				return err
 			}
 		}
 		oldSealed := sl.sealedEnd
 		targetSealed := oldSealed
-		if newEnd >= spirv.SealKVSinkTokens+spirv.SealKVWindowTokens+spirv.SealKVBlockTokens {
-			cand := ((newEnd - spirv.SealKVWindowTokens) / spirv.SealKVBlockTokens) * spirv.SealKVBlockTokens
+		if newEnd >= isa.SealKVSinkTokens+isa.SealKVWindowTokens+isa.SealKVBlockTokens {
+			cand := ((newEnd - isa.SealKVWindowTokens) / isa.SealKVBlockTokens) * isa.SealKVBlockTokens
 			if cand > targetSealed {
 				targetSealed = cand
 			}
@@ -659,11 +647,11 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 			if nToks > maxSealToks {
 				maxSealToks = nToks
 			}
-			needBlocks := targetSealed / spirv.SealKVBlockTokens
+			needBlocks := targetSealed / isa.SealKVBlockTokens
 			if growMean := sl.EstimateMeanGrowBytes(needBlocks); growMean > 0 {
 				e.ensureSysRAMBudget(st, growMean, true)
 			}
-			if err := sl.EnsureMeanBlocks(e.vkCtx, needBlocks); err != nil {
+			if err := sl.EnsureMeanBlocks(e.hsaCtx, needBlocks); err != nil {
 				return err
 			}
 			pStart, pEnd, err := e.ensureKVWritePages(st, l, oldSealed, nToks)
@@ -685,7 +673,7 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 				targetSealed: targetSealed,
 				pStart:       pStart,
 				nSealP:       nSealP,
-				slotMapBDA:   e.kvDecSlotBuf[qIdx].BDA,
+				slotMapBDA:   e.kvDecSlotBuf[qIdx].Addr,
 			}
 			nJobs++
 		}
@@ -707,63 +695,61 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 		if vBits == 2 {
 			vPipe = e.pipeSealEnc2
 		}
-		if err := e.vkCtx.BeginCmd(e.cbA, vk.CmdUsageOneTime); err != nil {
-			return err
-		}
+		e.hsaCtx.BeginCmd(e.cbA)
 		for i := 0; i < nJobs; i++ {
 			jb := jobs[i]
 			l := jb.layer
 			sl := st.sealLayers[l]
 			ks := st.kvLayers[l]
 			nToks := jb.targetSealed - jb.oldSealed
-			nBlks := nToks / spirv.SealKVBlockTokens
-			sBlk := jb.oldSealed / spirv.SealKVBlockTokens
+			nBlks := nToks / isa.SealKVBlockTokens
+			sBlk := jb.oldSealed / isa.SealKVBlockTokens
 
-			pcMean := spirv.SealKVBlockMeanPushConst{
-				WinKVAddr:    sl.winBuf.BDA,
+			pcMean := isa.SealKVBlockMeanPushConst{
+				WinKVAddr:    sl.winBuf.Addr,
 				StageKVAddr:  0,
-				MeanAddr:     sl.meanBuf.BDA,
-				ResNormAddr:  e.sealResNorm.BDA,
-				ResScaleAddr: e.sealResScale.BDA,
+				MeanAddr:     sl.meanBuf.Addr,
+				ResNormAddr:  e.sealResNorm.Addr,
+				ResScaleAddr: e.sealResScale.Addr,
 				StartBlock:   uint32(sBlk),
 			}
-			e.vkCtx.CmdBindDispatch(e.cbA, e.pipeSealMean, unsafe.Pointer(&pcMean), uint32(unsafe.Sizeof(pcMean)), uint32(nBlks), 2, 2)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
+			_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeSealMean, unsafe.Pointer(&pcMean), uint64(uint32(unsafe.Sizeof(pcMean))), uint32(nBlks), 2, 2)
+			e.hsaCtx.RecordBarrierCompute(e.cbA)
 
-			pcEncK := spirv.SealKVViterbiPushConst{
-				ResNormAddr:    e.sealResNorm.BDA,
-				ResScaleAddr:   e.sealResScale.BDA,
-				CodebookAddr:   e.sealCodebookBuf.BDA,
-				CacheCodeAddr:  st.qsaKCache[l].BDA,
-				CacheScaleAddr: st.qsaKScale[l].BDA,
-				PageToSlotAddr: ks.pageToSlotBuf.BDA,
-				SysDirAddr:     ks.sysDirBuf.BDA,
+			pcEncK := isa.SealKVViterbiPushConst{
+				ResNormAddr:    e.sealResNorm.Addr,
+				ResScaleAddr:   e.sealResScale.Addr,
+				CodebookAddr:   e.sealCodebookBuf.Addr,
+				CacheCodeAddr:  st.qsaKCache[l].Addr,
+				CacheScaleAddr: st.qsaKScale[l].Addr,
+				PageToSlotAddr: ks.pageToSlotBuf.Addr,
+				SysDirAddr:     ks.sysDirBuf.Addr,
 				StartTok:       uint32(jb.oldSealed),
 				Side:           0,
 			}
-			kGrid := (uint32(nToks*4) + spirv.SealKVViterbiEncodeV2WavesPerWG(kBits) - 1) / spirv.SealKVViterbiEncodeV2WavesPerWG(kBits)
-			vGrid := (uint32(nToks*4) + spirv.SealKVViterbiEncodeV2WavesPerWG(vBits) - 1) / spirv.SealKVViterbiEncodeV2WavesPerWG(vBits)
-			e.vkCtx.CmdBindDispatch(e.cbA, kPipe, unsafe.Pointer(&pcEncK), uint32(unsafe.Sizeof(pcEncK)), kGrid, 1, 1)
+			kGrid := (uint32(nToks*4) + isa.SealKVViterbiEncodeV2WavesPerWG(kBits) - 1) / isa.SealKVViterbiEncodeV2WavesPerWG(kBits)
+			vGrid := (uint32(nToks*4) + isa.SealKVViterbiEncodeV2WavesPerWG(vBits) - 1) / isa.SealKVViterbiEncodeV2WavesPerWG(vBits)
+			_ = e.hsaCtx.RecordDispatch(e.cbA, kPipe, unsafe.Pointer(&pcEncK), uint64(uint32(unsafe.Sizeof(pcEncK))), kGrid, 1, 1)
 			pcEncV := pcEncK
-			pcEncV.CacheCodeAddr = st.qsaVCache[l].BDA
-			pcEncV.CacheScaleAddr = st.qsaVScale[l].BDA
+			pcEncV.CacheCodeAddr = st.qsaVCache[l].Addr
+			pcEncV.CacheScaleAddr = st.qsaVScale[l].Addr
 			pcEncV.Side = 1
-			e.vkCtx.CmdBindDispatch(e.cbA, vPipe, unsafe.Pointer(&pcEncV), uint32(unsafe.Sizeof(pcEncV)), vGrid, 1, 1)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
+			_ = e.hsaCtx.RecordDispatch(e.cbA, vPipe, unsafe.Pointer(&pcEncV), uint64(uint32(unsafe.Sizeof(pcEncV))), vGrid, 1, 1)
+			e.hsaCtx.RecordBarrierCompute(e.cbA)
 
 			pcGath := e.kvDirectTransferPC(st, l, jb.slotMapBDA, 0, jb.pStart, jb.nSealP)
-			e.vkCtx.CmdBindDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint32(unsafe.Sizeof(pcGath)), uint32(jb.nSealP), 1, 1)
-			e.vkCtx.CmdBarrierCompute(e.cbA)
+			_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint64(uint32(unsafe.Sizeof(pcGath))), uint32(jb.nSealP), 1, 1)
+			e.hsaCtx.RecordBarrierCompute(e.cbA)
 
 			if jb.pStart+jb.nSealP > ks.touchedPages {
 				ks.touchedPages = jb.pStart + jb.nSealP
 			}
 			sl.sealedEnd = jb.targetSealed
 		}
-		if err := e.vkCtx.EndCmd(e.cbA); err != nil {
+		if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
 			return err
 		}
-		if err := e.vkCtx.SubmitAndWait(0, e.cbA); err != nil {
+		if err := e.hsaCtx.SubmitAndWait(0, e.cbA); err != nil {
 			return err
 		}
 	}
@@ -780,49 +766,49 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 
 // cmdSealKVAttentionDecode dispatches 12:1 GQA Split-KV SealKV decode attention (15.9x faster at T=1, 7.7x at T=4!).
 // When liveSealEndBDA != 0, reads live ReBAR sealedEnd for static 1-CB Megakernel execution.
-func (e *Engine) cmdSealKVAttentionDecode(cb *vk.CommandBuffer, st *SessionState, l int, qFullAddr, selAddr, widthsAddr, outAddr uint64, selStride uint32, T int, liveSealEndBDA uint64) {
+func (e *Engine) cmdSealKVAttentionDecode(cb *hsa.PM4Recorder, st *SessionState, l int, qFullAddr, selAddr, widthsAddr, outAddr uint64, selStride uint32, T int, liveSealEndBDA uint64) {
 	sl := st.sealLayers[l]
 	ks := st.kvLayers[l]
 	var meanAddr, sysDirAddr uint64
 	if sl.meanBuf != nil {
-		meanAddr = sl.meanBuf.BDA
+		meanAddr = sl.meanBuf.Addr
 	}
 	if ks.sysDirBuf != nil {
-		sysDirAddr = ks.sysDirBuf.BDA
+		sysDirAddr = ks.sysDirBuf.Addr
 	}
 	if e.pipeSealDecSplitS1 != nil && e.pipeSealDecSplitS2 != nil && e.scQSASplitPart != nil && T >= 1 && T <= MaxBatchT && e.Cfg.NHead == 24 && e.Cfg.NHeadKV == 2 && e.Cfg.HeadDim == 256 {
 		numSplits := uint32(16)
 		if T <= 2 {
 			numSplits = 32
 		}
-		pcS1 := spirv.SealKVSplitS1PushConst{
+		pcS1 := isa.SealKVSplitS1PushConst{
 			QFullAddr:         qFullAddr,
-			KCacheAddr:        st.qsaKCache[l].BDA,
-			VCacheAddr:        st.qsaVCache[l].BDA,
-			KScaleAddr:        st.qsaKScale[l].BDA,
-			VScaleAddr:        st.qsaVScale[l].BDA,
+			KCacheAddr:        st.qsaKCache[l].Addr,
+			VCacheAddr:        st.qsaVCache[l].Addr,
+			KScaleAddr:        st.qsaKScale[l].Addr,
+			VScaleAddr:        st.qsaVScale[l].Addr,
 			SelAddr:           selAddr,
 			WidthsAddr:        widthsAddr,
-			PartAddr:          e.scQSASplitPart.BDA,
-			PageToSlotAddr:    ks.pageToSlotBuf.BDA,
+			PartAddr:          e.scQSASplitPart.Addr,
+			PageToSlotAddr:    ks.pageToSlotBuf.Addr,
 			SysDirAddr:        sysDirAddr,
-			SinkKVAddr:        sl.sinkBuf.BDA,
-			WinKVAddr:         sl.winBuf.BDA,
+			SinkKVAddr:        sl.sinkBuf.Addr,
+			WinKVAddr:         sl.winBuf.Addr,
 			MeanAddr:          meanAddr,
-			CodebookAddr:      e.sealCodebookBuf.BDA,
+			CodebookAddr:      e.sealCodebookBuf.Addr,
 			SealedEndPtr:      liveSealEndBDA,
-			SelStrideAndSplit: spirv.PackSealSplitStrideNum(selStride, numSplits),
+			SelStrideAndSplit: isa.PackSealSplitStrideNum(selStride, numSplits),
 			SealedEnd:         uint32(sl.sealedEnd),
 		}
-		e.vkCtx.CmdBindDispatch(cb, e.pipeSealDecSplitS1, unsafe.Pointer(&pcS1), uint32(unsafe.Sizeof(pcS1)), uint32(e.Cfg.NHeadKV), uint32(T), numSplits)
-		e.vkCtx.CmdBarrierCompute(cb)
-		pcS2 := spirv.QSAAttentionSplitReducePushConst{
-			PartAddr:  e.scQSASplitPart.BDA,
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealDecSplitS1, unsafe.Pointer(&pcS1), uint64(uint32(unsafe.Sizeof(pcS1))), uint32(e.Cfg.NHeadKV), uint32(T), numSplits)
+		e.hsaCtx.RecordBarrierCompute(cb)
+		pcS2 := isa.QSAAttentionSplitReducePushConst{
+			PartAddr:  e.scQSASplitPart.Addr,
 			QFullAddr: qFullAddr,
 			OutAddr:   outAddr,
 			NumSplits: numSplits,
 		}
-		e.vkCtx.CmdBindDispatch(cb, e.pipeSealDecSplitS2, unsafe.Pointer(&pcS2), uint32(unsafe.Sizeof(pcS2)), uint32(e.Cfg.NHead), uint32(T), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealDecSplitS2, unsafe.Pointer(&pcS2), uint64(uint32(unsafe.Sizeof(pcS2))), uint32(e.Cfg.NHead), uint32(T), 1)
 		return
 	}
 	e.cmdSealKVAttention(cb, st, l, qFullAddr, selAddr, widthsAddr, outAddr, selStride, uint32(T), 0)
@@ -830,7 +816,7 @@ func (e *Engine) cmdSealKVAttentionDecode(cb *vk.CommandBuffer, st *SessionState
 
 // cmdSealKVAttention dispatches 3-region SealKV attention (exact FP16 Sink + exact FP16 Window + sealed CPTC+BMS middle).
 // Uses 12:1 GQA Split-KV automatically for FP32 decode (padOutF16 == 0 && T <= MaxBatchT).
-func (e *Engine) cmdSealKVAttention(cb *vk.CommandBuffer, st *SessionState, l int, qFullAddr, selAddr, widthsAddr, outAddr uint64, selStride, T, padOutF16 uint32) {
+func (e *Engine) cmdSealKVAttention(cb *hsa.PM4Recorder, st *SessionState, l int, qFullAddr, selAddr, widthsAddr, outAddr uint64, selStride, T, padOutF16 uint32) {
 	if padOutF16 == 0 && T >= 1 && T <= MaxBatchT && e.pipeSealDecSplitS1 != nil && e.pipeSealDecSplitS2 != nil && e.scQSASplitPart != nil && os.Getenv("SINFERENCE_SEAL_ATTN_MODE") != "ref" {
 		e.cmdSealKVAttentionDecode(cb, st, l, qFullAddr, selAddr, widthsAddr, outAddr, selStride, int(T), 0)
 		return
@@ -839,33 +825,33 @@ func (e *Engine) cmdSealKVAttention(cb *vk.CommandBuffer, st *SessionState, l in
 	ks := st.kvLayers[l]
 	var meanAddr uint64
 	if sl.meanBuf != nil {
-		meanAddr = sl.meanBuf.BDA
+		meanAddr = sl.meanBuf.Addr
 	}
-	pc := spirv.SealKVAttnPushConst{
+	pc := isa.SealKVAttnPushConst{
 		QFullAddr:      qFullAddr,
-		KCacheAddr:     st.qsaKCache[l].BDA,
-		VCacheAddr:     st.qsaVCache[l].BDA,
-		KScaleAddr:     st.qsaKScale[l].BDA,
-		VScaleAddr:     st.qsaVScale[l].BDA,
+		KCacheAddr:     st.qsaKCache[l].Addr,
+		VCacheAddr:     st.qsaVCache[l].Addr,
+		KScaleAddr:     st.qsaKScale[l].Addr,
+		VScaleAddr:     st.qsaVScale[l].Addr,
 		SelAddr:        selAddr,
 		WidthsAddr:     widthsAddr,
 		OutAddr:        outAddr,
-		PageToSlotAddr: ks.pageToSlotBuf.BDA,
-		SysDirAddr:     ks.sysDirBuf.BDA,
-		SinkKVAddr:     sl.sinkBuf.BDA,
-		WinKVAddr:      sl.winBuf.BDA,
+		PageToSlotAddr: ks.pageToSlotBuf.Addr,
+		SysDirAddr:     ks.sysDirBuf.Addr,
+		SinkKVAddr:     sl.sinkBuf.Addr,
+		WinKVAddr:      sl.winBuf.Addr,
 		MeanAddr:       meanAddr,
-		CodebookAddr:   e.sealCodebookBuf.BDA,
+		CodebookAddr:   e.sealCodebookBuf.Addr,
 		SelStride:      selStride,
 		SealedEnd:      uint32(sl.sealedEnd),
 		PadOutF16:      padOutF16,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeSealAttn, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), uint32(e.Cfg.NHead), T, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealAttn, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), uint32(e.Cfg.NHead), T, 1)
 }
 
 // cmdSealStageFP16Linear decodes contiguous 3-region SealKV pages [0 .. totalPages) into lossless rotated FP16
 // in ws.Buf10K (4,096 B/page K + 4,096 B/page V) so QSAPrefillAttnF16Rot runs with ZERO double quantization!
-func (e *Engine) cmdSealStageFP16Linear(cb *vk.CommandBuffer, st *SessionState, l int, totalPages int) {
+func (e *Engine) cmdSealStageFP16Linear(cb *hsa.PM4Recorder, st *SessionState, l int, totalPages int) {
 	if e.GPUProf != nil {
 		e.GPUProf.SetScope("Prefill/QSA_KVStage", l)
 	}
@@ -879,7 +865,7 @@ func (e *Engine) cmdSealStageFP16Linear(cb *vk.CommandBuffer, st *SessionState, 
 	e.hKVPfStageDesc[2] = e.kvPfStageKScBDA
 	e.hKVPfStageDesc[3] = e.kvPfStageVScBDA
 	if e.sealStageActive && e.sealStageKV != nil {
-		e.hKVPfStageDesc[8] = e.sealStageKV.BDA
+		e.hKVPfStageDesc[8] = e.sealStageKV.Addr
 		e.hKVPfStageDesc[9] = uint64(uint32(e.sealStageBasePos))
 	}
 	stagePipe := e.pipeSealStageFP16
@@ -888,30 +874,30 @@ func (e *Engine) cmdSealStageFP16Linear(cb *vk.CommandBuffer, st *SessionState, 
 	}
 	var meanAddr, sysDirAddr uint64
 	if sl.meanBuf != nil {
-		meanAddr = sl.meanBuf.BDA
+		meanAddr = sl.meanBuf.Addr
 	}
 	if ks.sysSegCount > 0 && ks.sysDirBuf != nil {
-		sysDirAddr = ks.sysDirBuf.BDA
+		sysDirAddr = ks.sysDirBuf.Addr
 	}
-	pc := spirv.SealStageToFP16RotPushConst{
-		KCacheAddr:     st.qsaKCache[l].BDA,
-		VCacheAddr:     st.qsaVCache[l].BDA,
-		KScaleAddr:     st.qsaKScale[l].BDA,
-		VScaleAddr:     st.qsaVScale[l].BDA,
-		PageToSlotAddr: ks.pageToSlotBuf.BDA,
+	pc := isa.SealStageToFP16RotPushConst{
+		KCacheAddr:     st.qsaKCache[l].Addr,
+		VCacheAddr:     st.qsaVCache[l].Addr,
+		KScaleAddr:     st.qsaKScale[l].Addr,
+		VScaleAddr:     st.qsaVScale[l].Addr,
+		PageToSlotAddr: ks.pageToSlotBuf.Addr,
 		SysDirAddr:     sysDirAddr,
-		SinkKVAddr:     sl.sinkBuf.BDA,
-		WinKVAddr:      sl.winBuf.BDA,
+		SinkKVAddr:     sl.sinkBuf.Addr,
+		WinKVAddr:      sl.winBuf.Addr,
 		MeanAddr:       meanAddr,
-		CodebookAddr:   e.sealCodebookBuf.BDA,
-		DstDescAddr:    e.kvPfStageDesc.BDA,
+		CodebookAddr:   e.sealCodebookBuf.Addr,
+		DstDescAddr:    e.kvPfStageDesc.Addr,
 		StartPageOrDst: 0,
 		PageCount:      uint32(totalPages),
 		SealedEnd:      uint32(sl.sealedEnd),
 		Flags:          1, // identity: dstSlot = logPage
 	}
-	e.vkCtx.CmdBindDispatch(cb, stagePipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), uint32(totalPages), 1, 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, stagePipe, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), uint32(totalPages), 1, 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
 	e.kvPfStageLayer = l
 	e.kvPfStageReadyP = totalPages
 	e.sealPfStageMode = 1
@@ -921,7 +907,7 @@ func (e *Engine) cmdSealStageFP16Linear(cb *vk.CommandBuffer, st *SessionState, 
 // decodes them once into lossless rotated FP16 ws.Buf10K[0..U-1] via DispatchIndirect, and decodes the current
 // chunk's [pStart..pEnd] into ws.Buf10K[prefixCap..prefixCap+nChunkP-1].
 // Sets sealPfStageMode=2 when pStart<=prefixCap (0% overflow -> pure QSAPrefillAttnF16Rot) or 3 (V5+StageFP16 fallback).
-func (e *Engine) cmdSealStageFP16Selective(cb *vk.CommandBuffer, st *SessionState, l int, pStart, pEnd int, stage2BDA, stage2Bytes uint64) {
+func (e *Engine) cmdSealStageFP16Selective(cb *hsa.PM4Recorder, st *SessionState, l int, pStart, pEnd int, stage2BDA, stage2Bytes uint64) {
 	if e.GPUProf != nil {
 		e.GPUProf.SetScope("Prefill/QSA_KVStage", l)
 	}
@@ -962,10 +948,10 @@ func (e *Engine) cmdSealStageFP16Selective(cb *vk.CommandBuffer, st *SessionStat
 	}
 	var meanAddr, sysDirAddr uint64
 	if sl.meanBuf != nil {
-		meanAddr = sl.meanBuf.BDA
+		meanAddr = sl.meanBuf.Addr
 	}
 	if ks.sysSegCount > 0 && ks.sysDirBuf != nil {
-		sysDirAddr = ks.sysDirBuf.BDA
+		sysDirAddr = ks.sysDirBuf.Addr
 	}
 	useI8Rot := e.sealUseINT8Rot() && pStart <= prefixCap
 	clear(e.hKVPfStageDesc)
@@ -985,7 +971,7 @@ func (e *Engine) cmdSealStageFP16Selective(cb *vk.CommandBuffer, st *SessionStat
 		var stgKV uint64
 		var stgBase uint32
 		if e.sealStageActive && e.sealStageKV != nil {
-			stgKV = e.sealStageKV.BDA
+			stgKV = e.sealStageKV.Addr
 			stgBase = uint32(e.sealStageBasePos)
 		}
 		e.hKVPfStageDesc[8] = stgKV
@@ -1006,7 +992,7 @@ func (e *Engine) cmdSealStageFP16Selective(cb *vk.CommandBuffer, st *SessionStat
 				return
 			}
 		}
-		e.hKVPfStageDesc[2] = e.kvSelPageToStage.BDA
+		e.hKVPfStageDesc[2] = e.kvSelPageToStage.Addr
 		e.hKVPfStageDesc[3] = sysDirAddr
 	}
 
@@ -1019,58 +1005,58 @@ func (e *Engine) cmdSealStageFP16Selective(cb *vk.CommandBuffer, st *SessionStat
 	if compactWGs > 32 {
 		compactWGs = 32
 	}
-	pcComp := spirv.KVCompactEvictedPushConst{
-		UsedBitsAddr:    e.kvSelUsedBits.BDA,
+	pcComp := isa.KVCompactEvictedPushConst{
+		UsedBitsAddr:    e.kvSelUsedBits.Addr,
 		PageToSlotAddr:  0,
-		OutLogPages:     e.kvSelLogPages.BDA,
-		IndirectCmd:     e.kvSelIndirect.BDA,
+		OutLogPages:     e.kvSelLogPages.Addr,
+		IndirectCmd:     e.kvSelIndirect.Addr,
 		PStart:          uint32(pStart),
 		MaxWGs:          0,
-		PageToStageAddr: e.kvSelPageToStage.BDA,
+		PageToStageAddr: e.kvSelPageToStage.Addr,
 		StageCapP:       uint32(prefixCap),
 		NumWGs:          compactWGs,
 	}
-	e.vkCtx.CmdBindDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcComp), uint32(unsafe.Sizeof(pcComp)), compactWGs, 1, 1)
-	e.vkCtx.CmdBarrierComputeIndirect(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcComp), uint64(uint32(unsafe.Sizeof(pcComp))), compactWGs, 1, 1)
+	e.hsaCtx.RecordBarrierIndirect(cb)
 
 	// 2. Decode U unique selected prefix pages into Stage-1/Stage-2 (indirect dispatch!)
 	preP2Stage := uint64(0)
 	if useI8Rot && e.kvPfStage2CapP > 0 {
 		// When Stage-2 is active, let SealStageToINT8Rot tag dstSlot >= cap1 with MSB 0x80000000 in kvSelPageToStage!
-		preP2Stage = e.kvSelPageToStage.BDA
+		preP2Stage = e.kvSelPageToStage.Addr
 	}
-	pcPre := spirv.SealStageToFP16RotPushConst{
-		KCacheAddr:      st.qsaKCache[l].BDA,
-		VCacheAddr:      st.qsaVCache[l].BDA,
-		KScaleAddr:      st.qsaKScale[l].BDA,
-		VScaleAddr:      st.qsaVScale[l].BDA,
-		PageToSlotAddr:  ks.pageToSlotBuf.BDA,
+	pcPre := isa.SealStageToFP16RotPushConst{
+		KCacheAddr:      st.qsaKCache[l].Addr,
+		VCacheAddr:      st.qsaVCache[l].Addr,
+		KScaleAddr:      st.qsaKScale[l].Addr,
+		VScaleAddr:      st.qsaVScale[l].Addr,
+		PageToSlotAddr:  ks.pageToSlotBuf.Addr,
 		SysDirAddr:      sysDirAddr,
-		SinkKVAddr:      sl.sinkBuf.BDA,
-		WinKVAddr:       sl.winBuf.BDA,
+		SinkKVAddr:      sl.sinkBuf.Addr,
+		WinKVAddr:       sl.winBuf.Addr,
 		MeanAddr:        meanAddr,
-		CodebookAddr:    e.sealCodebookBuf.BDA,
-		DstDescAddr:     e.kvPfStageDesc.BDA,
-		LogPagesAddr:    e.kvSelLogPages.BDA,
+		CodebookAddr:    e.sealCodebookBuf.Addr,
+		DstDescAddr:     e.kvPfStageDesc.Addr,
+		LogPagesAddr:    e.kvSelLogPages.Addr,
 		PageToStageAddr: preP2Stage,
-		CountPtrAddr:    e.kvSelIndirect.BDA,
+		CountPtrAddr:    e.kvSelIndirect.Addr,
 		StartPageOrDst:  0,
 		PageCount:       uint32(prefixCap),
 		SealedEnd:       uint32(sl.sealedEnd),
 		Flags:           0,
 	}
-	e.vkCtx.CmdBindDispatchIndirect(cb, stagePipe, unsafe.Pointer(&pcPre), uint32(unsafe.Sizeof(pcPre)), e.kvSelIndirect, 0, uint32(pStart), 1, 1)
+	_ = e.hsaCtx.RecordDispatchIndirect(cb, stagePipe, unsafe.Pointer(&pcPre), uint64(uint32(unsafe.Sizeof(pcPre))), e.kvSelIndirect, 0, uint32(pStart), 1, 1)
 
 	// 3. Concurrently decode current chunk pages [pStart..pEnd] into ws.Buf10K[prefixCap..prefixCap+nChunkP-1]
 	pcCur := pcPre
 	pcCur.LogPagesAddr = 0
-	pcCur.PageToStageAddr = e.kvSelPageToStage.BDA
+	pcCur.PageToStageAddr = e.kvSelPageToStage.Addr
 	pcCur.CountPtrAddr = 0
 	pcCur.StartPageOrDst = uint32(pStart)
 	pcCur.PageCount = uint32(nChunkP)
 	pcCur.Flags = uint32(prefixCap) << 1 // custom dstSlot = prefixCap + wgIdx
-	e.vkCtx.CmdBindDispatch(cb, stagePipe, unsafe.Pointer(&pcCur), uint32(unsafe.Sizeof(pcCur)), uint32(nChunkP), 1, 1)
-	e.vkCtx.CmdBarrierCompute(cb)
+	_ = e.hsaCtx.RecordDispatch(cb, stagePipe, unsafe.Pointer(&pcCur), uint64(uint32(unsafe.Sizeof(pcCur))), uint32(nChunkP), 1, 1)
+	e.hsaCtx.RecordBarrierCompute(cb)
 
 	e.kvPfStageLayer = l
 	e.kvPfStageReadyP = prefixCap + nChunkP

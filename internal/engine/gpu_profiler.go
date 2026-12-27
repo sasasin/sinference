@@ -9,10 +9,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
-// PipelineStaticStat holds RADV ACO compiler statistics queried via VK_KHR_pipeline_executable_properties.
+// PipelineStaticStat holds pure-Go RDNA4 ISA compiler statistics for each loaded kernel.
 type PipelineStaticStat struct {
 	Name             string
 	SubgroupSize     uint32
@@ -34,74 +34,48 @@ type PipelineStaticStat struct {
 	InvThroughput    int64
 }
 
-func (e *Engine) registerPipeline(p *vk.ComputePipeline, name string) {
-	if p == nil || name == "" {
+func (e *Engine) registerPipeline(k *hsa.Kernel, name string) {
+	if k == nil || name == "" {
 		return
 	}
-	e.vkCtx.SetPipelineName(p, name)
+	k.Name = name
 	for _, existing := range e.namedPipes {
-		if existing == p {
+		if existing == k {
 			return
 		}
 	}
-	e.namedPipes = append(e.namedPipes, p)
+	e.namedPipes = append(e.namedPipes, k)
 }
 
-// CollectPipelineStats queries RADV compiler statistics for all registered engine pipelines.
-// Requires Options.CapturePipelineStats=true (or SINFERENCE_PIPE_STATS=1) at Load time.
+// CollectPipelineStats returns static RDNA4 ISA compiler statistics for all registered engine kernels.
 func (e *Engine) CollectPipelineStats() ([]PipelineStaticStat, error) {
-	if e.vkCtx == nil || !e.vkCtx.Info.HasPipelineExecProps {
-		return nil, fmt.Errorf("VK_KHR_pipeline_executable_properties unavailable")
+	if e.hsaCtx == nil {
+		return nil, fmt.Errorf("HSA context unavailable")
 	}
 	out := make([]PipelineStaticStat, 0, len(e.namedPipes))
-	for _, p := range e.namedPipes {
-		if p == nil || p.Handle == 0 {
+	for _, k := range e.namedPipes {
+		if k == nil || k.KernelObject == 0 {
 			continue
 		}
-		raw, sgSize, err := e.vkCtx.GetPipelineStats(p)
-		if err != nil {
-			continue
+		vgprs := int64(k.VGPRCount)
+		wavesPerSIMD := int64(16)
+		if vgprs > 0 {
+			// gfx1201 has 1536 VGPRs per SIMD (allocated in blocks of 8 per wave32)
+			gran := ((vgprs + 7) / 8) * 8
+			if w := 1536 / gran; w < wavesPerSIMD {
+				wavesPerSIMD = w
+			}
 		}
 		st := PipelineStaticStat{
-			Name:         p.Name,
-			SubgroupSize: sgSize,
-		}
-		for _, s := range raw {
-			v := int64(s.ValueFloat())
-			switch s.Name {
-			case "SGPRs":
-				st.SGPRs = v
-			case "VGPRs":
-				st.VGPRs = v
-			case "Spilled SGPRs":
-				st.SpilledSGPRs = v
-			case "Spilled VGPRs":
-				st.SpilledVGPRs = v
-			case "Code size":
-				st.CodeSize = v
-			case "LDS size":
-				st.LDSSize = v
-			case "Scratch size":
-				st.ScratchSize = v
-			case "Subgroups per SIMD", "Max Waves":
-				st.SubgroupsPerSIMD = v
-			case "Instructions":
-				st.Instructions = v
-			case "VALU":
-				st.VALU = v
-			case "SALU":
-				st.SALU = v
-			case "VMEM":
-				st.VMEM = v
-			case "SMEM":
-				st.SMEM = v
-			case "VOPD":
-				st.VOPD = v
-			case "Latency":
-				st.Latency = v
-			case "Inverse Throughput":
-				st.InvThroughput = v
-			}
+			Name:             k.Name,
+			SubgroupSize:     32,
+			SGPRs:            int64(k.SGPRCount),
+			VGPRs:            vgprs,
+			CodeSize:         int64(k.CodeSize),
+			LDSSize:          int64(k.LDSBytes),
+			ScratchSize:      int64(k.PrivateSize),
+			SubgroupsPerSIMD: wavesPerSIMD,
+			Instructions:     int64(k.CodeSize / 4),
 		}
 		out = append(out, st)
 	}
@@ -109,11 +83,11 @@ func (e *Engine) CollectPipelineStats() ([]PipelineStaticStat, error) {
 	return out, nil
 }
 
-// FormatPipelineStatsTable formats RADV static pipeline statistics with L0-I$ (>32KB) and spill warnings.
+// FormatPipelineStatsTable formats static RDNA4 kernel statistics with L0-I$ (>32KB) and spill warnings.
 func FormatPipelineStatsTable(stats []PipelineStaticStat) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%-36s %4s %4s %5s %7s %6s %4s %5s %5s %5s %5s %s\n",
-		"Pipeline", "SGPR", "VGPR", "Spill", "CodeB", "LDSB", "W/SM", "Instr", "VALU", "VMEM", "SMEM", "Flags")
+		"Kernel", "SGPR", "VGPR", "Spill", "CodeB", "LDSB", "W/SM", "Instr", "VALU", "VMEM", "SMEM", "Flags")
 	fmt.Fprintf(&b, "%s\n", strings.Repeat("-", 108))
 	for _, s := range stats {
 		var flags []string
@@ -163,14 +137,14 @@ type CPUAgg struct {
 }
 
 type pendingDispatch struct {
-	name      string
-	scope     string
-	layer     int
+	name       string
+	scope      string
+	layer      int
 	gx, gy, gz uint32
-	startQ    uint32
-	endQ      uint32
-	isCopy    bool
-	copyBytes int64
+	startQ     uint32
+	endQ       uint32
+	isCopy     bool
+	copyBytes  int64
 }
 
 type pendingCBSpan struct {
@@ -191,35 +165,32 @@ type chromeTraceEvent struct {
 	Args map[string]any `json:"args,omitempty"`
 }
 
-// GPUProfiler is a 10ns-precision Vulkan dispatch timestamp profiler and RGP debug-label emitter.
-// It implements vk.DispatchHook with zero overhead when not attached (vkCtx.Hook == nil).
+// GPUProfiler is a 10 ns-precision PM4_IB hardware timestamp profiler.
+// Implements hsa.DispatchHook with zero overhead when not attached (hsaCtx.Hook == nil).
 type GPUProfiler struct {
 	mu           sync.Mutex
-	ctx          *vk.Context
-	qp           *vk.QueryPool
+	ctx          *hsa.Context
+	qp           *hsa.TimestampPool
 	maxQueries   uint32
 	periodNS     float64
-	emitLabels   bool
 	traceEnabled bool
 
-	needsReset  bool
-	nextQ       uint32
-	activeCB    *vk.CommandBuffer
-	curScope    string
-	curLayer    int
-	hasPrevTS   bool
-	prevTSQ     uint32
-	cbStartQ    uint32
-	hasCBStart  bool
-	overflowed  bool
-	flushCount  int64
+	nextQ      uint32
+	activeCB   *hsa.PM4Recorder
+	curScope   string
+	curLayer   int
+	hasPrevTS  bool
+	prevTSQ    uint32
+	cbStartQ   uint32
+	hasCBStart bool
+	overflowed bool
+	flushCount int64
 
 	pending []pendingDispatch
 	cbSpans []pendingCBSpan
 
-	// Aggregated results
-	byKernel      map[string]*KernelAgg // key: scope + "|" + name
-	byKernelOnly  map[string]*KernelAgg // key: name
+	byKernel      map[string]*KernelAgg
+	byKernelOnly  map[string]*KernelAgg
 	byScope       map[string]*ScopeAgg
 	byCPU         map[string]*CPUAgg
 	totalGPUUS    float64
@@ -233,20 +204,20 @@ type GPUProfiler struct {
 	traceEvents []chromeTraceEvent
 }
 
-// NewGPUProfiler allocates a Vulkan timestamp QueryPool attached to this engine's Vulkan context.
+// NewGPUProfiler allocates an HSA 10 ns TimestampPool attached to this engine's HSA context.
 func (e *Engine) NewGPUProfiler(maxQueries uint32) (*GPUProfiler, error) {
-	if e == nil || e.vkCtx == nil {
-		return nil, fmt.Errorf("engine Vulkan context not initialized")
+	if e == nil || e.hsaCtx == nil {
+		return nil, fmt.Errorf("engine HSA context not initialized")
 	}
-	return NewGPUProfiler(e.vkCtx, maxQueries)
+	return NewGPUProfiler(e.hsaCtx, maxQueries)
 }
 
-// NewGPUProfiler allocates a Vulkan timestamp QueryPool for dispatch-level profiling.
-func NewGPUProfiler(ctx *vk.Context, maxQueries uint32) (*GPUProfiler, error) {
+// NewGPUProfiler allocates an HSA 10 ns TimestampPool for dispatch-level profiling.
+func NewGPUProfiler(ctx *hsa.Context, maxQueries uint32) (*GPUProfiler, error) {
 	if maxQueries == 0 {
 		maxQueries = 32768
 	}
-	qp, err := ctx.CreateTimestampPool(maxQueries)
+	qp, err := ctx.NewTimestampPool(maxQueries)
 	if err != nil {
 		return nil, err
 	}
@@ -254,9 +225,7 @@ func NewGPUProfiler(ctx *vk.Context, maxQueries uint32) (*GPUProfiler, error) {
 		ctx:          ctx,
 		qp:           qp,
 		maxQueries:   maxQueries,
-		periodNS:     float64(ctx.Info.TimestampPeriodNS),
-		emitLabels:   ctx.Info.HasDebugUtils,
-		needsReset:   true,
+		periodNS:     10.0, // gfx1201 100 MHz PM4 RELEASE_MEM clock = 10 ns/tick
 		byKernel:     make(map[string]*KernelAgg),
 		byKernelOnly: make(map[string]*KernelAgg),
 		byScope:      make(map[string]*ScopeAgg),
@@ -271,8 +240,8 @@ func (p *GPUProfiler) Close() {
 	if p.ctx != nil && p.ctx.Hook == p {
 		p.ctx.Hook = nil
 	}
-	if p.ctx != nil && p.qp != nil {
-		p.ctx.DestroyQueryPool(p.qp)
+	if p.qp != nil {
+		p.qp.Destroy()
 		p.qp = nil
 	}
 }
@@ -301,15 +270,14 @@ func (p *GPUProfiler) Reset() {
 	p.flushCount = 0
 	p.hasBaseTick = false
 	p.traceEvents = p.traceEvents[:0]
-	p.needsReset = true
 	p.nextQ = 0
 	p.activeCB = nil
 	p.hasPrevTS = false
 	p.hasCBStart = false
 }
 
-// BeginCB starts timestamp recording on cb after vkBeginCommandBuffer.
-func (p *GPUProfiler) BeginCB(cb *vk.CommandBuffer, scope string, layer int) {
+// BeginCB starts timestamp recording on cb after BeginCmd.
+func (p *GPUProfiler) BeginCB(cb *hsa.PM4Recorder, scope string, layer int) {
 	if p == nil || cb == nil {
 		return
 	}
@@ -320,28 +288,16 @@ func (p *GPUProfiler) BeginCB(cb *vk.CommandBuffer, scope string, layer int) {
 	p.curLayer = layer
 	p.hasPrevTS = false
 	p.hasCBStart = false
-	if p.needsReset {
-		p.ctx.CmdResetQueries(cb, p.qp, 0, p.maxQueries)
-		p.needsReset = false
-		p.nextQ = 0
-	}
 	if p.nextQ+2 <= p.maxQueries {
 		q := p.nextQ
 		p.nextQ++
-		p.ctx.CmdWriteTimestamp(cb, vk.StageTopOfPipe, p.qp, q)
+		p.ctx.RecordWriteTimestamp(cb, p.qp, q)
 		p.prevTSQ = q
 		p.hasPrevTS = true
 		p.cbStartQ = q
 		p.hasCBStart = true
 	} else {
 		p.overflowed = true
-	}
-	if p.emitLabels {
-		lbl := scope
-		if layer >= 0 {
-			lbl = fmt.Sprintf("%s_L%02d", scope, layer)
-		}
-		p.ctx.CmdBeginLabel(cb, lbl, 0.2, 0.6, 0.9)
 	}
 }
 
@@ -356,8 +312,8 @@ func (p *GPUProfiler) SetScope(scope string, layer int) {
 	p.mu.Unlock()
 }
 
-// EndCB closes timestamp recording on cb right before vkEndCommandBuffer.
-func (p *GPUProfiler) EndCB(cb *vk.CommandBuffer) {
+// EndCB closes timestamp recording on cb right before EndCmd.
+func (p *GPUProfiler) EndCB(cb *hsa.PM4Recorder) {
 	if p == nil || cb == nil {
 		return
 	}
@@ -365,9 +321,6 @@ func (p *GPUProfiler) EndCB(cb *vk.CommandBuffer) {
 	defer p.mu.Unlock()
 	if p.activeCB != cb {
 		return
-	}
-	if p.emitLabels {
-		p.ctx.CmdEndLabel(cb)
 	}
 	if p.hasCBStart && p.hasPrevTS {
 		p.cbSpans = append(p.cbSpans, pendingCBSpan{
@@ -383,25 +336,24 @@ func (p *GPUProfiler) EndCB(cb *vk.CommandBuffer) {
 	p.hasCBStart = false
 }
 
-// BeforeDispatch implements vk.DispatchHook.
-func (p *GPUProfiler) BeforeDispatch(cb *vk.CommandBuffer, pipe *vk.ComputePipeline, gx, gy, gz uint32) {
+// OnBeginCmd implements hsa.DispatchHook.
+func (p *GPUProfiler) OnBeginCmd(cb *hsa.PM4Recorder) {}
+
+// OnEndCmd implements hsa.DispatchHook.
+func (p *GPUProfiler) OnEndCmd(cb *hsa.PM4Recorder) {}
+
+// OnPreDispatch implements hsa.DispatchHook.
+func (p *GPUProfiler) OnPreDispatch(cb *hsa.PM4Recorder, k *hsa.Kernel, gx, gy, gz uint32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.activeCB != cb {
 		return
 	}
-	name := "unnamed"
-	if pipe != nil && pipe.Name != "" {
-		name = pipe.Name
-	}
-	if p.emitLabels {
-		p.ctx.CmdBeginLabel(cb, name, 0.9, 0.5, 0.1)
-	}
 	if !p.hasPrevTS {
 		if p.nextQ+2 <= p.maxQueries {
 			q := p.nextQ
 			p.nextQ++
-			p.ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, p.qp, q)
+			p.ctx.RecordWriteTimestamp(cb, p.qp, q)
 			p.prevTSQ = q
 			p.hasPrevTS = true
 		} else {
@@ -410,15 +362,12 @@ func (p *GPUProfiler) BeforeDispatch(cb *vk.CommandBuffer, pipe *vk.ComputePipel
 	}
 }
 
-// AfterDispatch implements vk.DispatchHook.
-func (p *GPUProfiler) AfterDispatch(cb *vk.CommandBuffer, pipe *vk.ComputePipeline, gx, gy, gz uint32) {
+// OnPostDispatch implements hsa.DispatchHook.
+func (p *GPUProfiler) OnPostDispatch(cb *hsa.PM4Recorder, k *hsa.Kernel, gx, gy, gz uint32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.activeCB != cb {
 		return
-	}
-	if p.emitLabels {
-		p.ctx.CmdEndLabel(cb)
 	}
 	if !p.hasPrevTS || p.nextQ >= p.maxQueries {
 		p.overflowed = true
@@ -427,13 +376,13 @@ func (p *GPUProfiler) AfterDispatch(cb *vk.CommandBuffer, pipe *vk.ComputePipeli
 	startQ := p.prevTSQ
 	endQ := p.nextQ
 	p.nextQ++
-	p.ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, p.qp, endQ)
+	p.ctx.RecordWriteTimestamp(cb, p.qp, endQ)
 	p.prevTSQ = endQ
 	p.hasPrevTS = true
 
 	name := "unnamed"
-	if pipe != nil && pipe.Name != "" {
-		name = pipe.Name
+	if k != nil && k.Name != "" {
+		name = k.Name
 	}
 	p.pending = append(p.pending, pendingDispatch{
 		name:   name,
@@ -447,8 +396,8 @@ func (p *GPUProfiler) AfterDispatch(cb *vk.CommandBuffer, pipe *vk.ComputePipeli
 	})
 }
 
-// OnBarrier implements vk.DispatchHook.
-func (p *GPUProfiler) OnBarrier(cb *vk.CommandBuffer) {
+// OnBarrier implements hsa.DispatchHook.
+func (p *GPUProfiler) OnBarrier(cb *hsa.PM4Recorder) {
 	p.mu.Lock()
 	if p.activeCB == cb {
 		p.totalBarriers++
@@ -456,8 +405,8 @@ func (p *GPUProfiler) OnBarrier(cb *vk.CommandBuffer) {
 	p.mu.Unlock()
 }
 
-// OnCopyBuffer implements vk.DispatchHook.
-func (p *GPUProfiler) OnCopyBuffer(cb *vk.CommandBuffer, size uint64) {
+// OnCopyBuffer implements hsa.DispatchHook.
+func (p *GPUProfiler) OnCopyBuffer(cb *hsa.PM4Recorder, size uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.activeCB != cb {
@@ -470,11 +419,11 @@ func (p *GPUProfiler) OnCopyBuffer(cb *vk.CommandBuffer, size uint64) {
 	startQ := p.prevTSQ
 	endQ := p.nextQ
 	p.nextQ++
-	p.ctx.CmdWriteTimestamp(cb, vk.StageBottomOfPipe, p.qp, endQ)
+	p.ctx.RecordWriteTimestamp(cb, p.qp, endQ)
 	p.prevTSQ = endQ
 	p.hasPrevTS = true
 	p.pending = append(p.pending, pendingDispatch{
-		name:      "vkCmdCopyBuffer",
+		name:      "CopyBuffer",
 		scope:     p.curScope,
 		layer:     p.curLayer,
 		startQ:    startQ,
@@ -485,7 +434,6 @@ func (p *GPUProfiler) OnCopyBuffer(cb *vk.CommandBuffer, size uint64) {
 }
 
 // Flush reads back all completed timestamp queries since the last Flush and folds them into totals.
-// Caller MUST ensure all command buffers recorded since last Flush have finished executing on GPU.
 func (p *GPUProfiler) Flush() error {
 	if p == nil {
 		return nil
@@ -497,14 +445,7 @@ func (p *GPUProfiler) Flush() error {
 		p.cbSpans = p.cbSpans[:0]
 		return nil
 	}
-	ts, err := p.ctx.GetTimestamps(p.qp, 0, p.nextQ)
-	if err != nil {
-		p.pending = p.pending[:0]
-		p.cbSpans = p.cbSpans[:0]
-		p.nextQ = 0
-		p.needsReset = true
-		return err
-	}
+	ts := p.qp.Read(0, p.nextQ)
 	if !p.hasBaseTick && len(ts) > 0 {
 		p.baseGPUTick = ts[0]
 		p.hasBaseTick = true
@@ -584,7 +525,6 @@ func (p *GPUProfiler) Flush() error {
 	p.pending = p.pending[:0]
 	p.cbSpans = p.cbSpans[:0]
 	p.nextQ = 0
-	p.needsReset = true
 	p.flushCount++
 	return nil
 }
@@ -665,7 +605,7 @@ func (p *GPUProfiler) CPUStats() []CPUAgg {
 	return out
 }
 
-// FormatSummary renders a comprehensive rocprof-style dispatch and scope timing report.
+// FormatSummary renders a comprehensive dispatch and scope timing report.
 func (p *GPUProfiler) FormatSummary(title string, topN int) string {
 	if topN <= 0 {
 		topN = 30
@@ -752,7 +692,7 @@ func (p *GPUProfiler) WriteChromeTrace(path string) error {
 	copy(ev, p.traceEvents)
 	p.mu.Unlock()
 	payload := map[string]any{
-		"traceEvents": ev,
+		"traceEvents":     ev,
 		"displayTimeUnit": "ms",
 	}
 	data, err := json.Marshal(payload)
@@ -765,11 +705,11 @@ func (p *GPUProfiler) WriteChromeTrace(path string) error {
 // AttachGPUProfiler attaches (or detaches when prof == nil) a GPUProfiler to the engine.
 func (e *Engine) AttachGPUProfiler(prof *GPUProfiler) {
 	e.GPUProf = prof
-	if e.vkCtx != nil {
+	if e.hsaCtx != nil {
 		if prof != nil {
-			e.vkCtx.Hook = prof
+			e.hsaCtx.Hook = prof
 		} else {
-			e.vkCtx.Hook = nil
+			e.hsaCtx.Hook = nil
 		}
 	}
 }

@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/spirv"
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 // AdaptConfig configures the dynamic VRAM expert cache with ADAPT_LAG=2 async swap pipelining (Section 3.2).
@@ -108,15 +108,15 @@ type AdaptiveCache struct {
 	lastHitRate float64
 
 	// Dedicated async copy resources on Queue 3 (Adaptive Swap queue per Section 8.3)
-	vkCtx    *vk.Context
-	pool     *vk.CommandPool
-	cbs      [2]*vk.CommandBuffer
-	stageBuf [2]*vk.Buffer
+	hsaCtx    *hsa.Context
+	pool     *hsa.CmdPool
+	cbs      [2]*hsa.PM4Recorder
+	stageBuf [2]*hsa.Buffer
 	stageMem [2][]byte
-	d2hBuf   [2]*vk.Buffer
+	d2hBuf   [2]*hsa.Buffer
 	d2hMem   [2][]byte
-	copyPipe *vk.ComputePipeline
-	sem      *vk.TimelineSemaphore
+	copyPipe *hsa.Kernel
+	sem      *hsa.Timeline
 	semSeq   atomic.Uint64
 	queueIdx uint32
 	q3Mu     sync.Mutex // serializes async background Queue 3 CB recording + submission
@@ -138,7 +138,7 @@ type AdaptiveCache struct {
 
 const adaptStageBytes = 56 * 1024 * 1024 // 56 MiB staging per lag slot (holds up to 26 experts)
 
-func NewAdaptiveCache(vkCtx *vk.Context, totalExperts int, cfg AdaptConfig) (*AdaptiveCache, error) {
+func NewAdaptiveCache(hsaCtx *hsa.Context, totalExperts int, cfg AdaptConfig) (*AdaptiveCache, error) {
 	if cfg.Decay <= 0 || cfg.Decay >= 1 {
 		cfg.Decay = 0.99
 	}
@@ -158,59 +158,44 @@ func NewAdaptiveCache(vkCtx *vk.Context, totalExperts int, cfg AdaptConfig) (*Ad
 		cfg:        cfg,
 		scores:     make([]float32, totalExperts),
 		scoresSnap: make([]float32, totalExperts),
-		vkCtx:      vkCtx,
+		hsaCtx:      hsaCtx,
 		queueIdx:   0,
 	}
-	if vkCtx.Info.QueueCount > 3 {
+	if hsaCtx.Info.MaxQueues > 3 {
 		ac.queueIdx = 3 // Q3 = Adaptive Swap / D2H spill
-	} else if vkCtx.Info.QueueCount > 1 {
+	} else if hsaCtx.Info.MaxQueues > 1 {
 		ac.queueIdx = 1
 	}
 	if !cfg.Enabled {
 		return ac, nil
 	}
 	var err error
-	if ac.pool, err = vkCtx.CreateCommandPool(); err != nil {
-		return nil, err
-	}
-	if ac.copyPipe, err = vkCtx.CreateComputePipeline(spirv.CopyVec4Shader(256), uint32(unsafe.Sizeof(spirv.CopyVec4PushConst{})), 32); err != nil {
+	ac.pool = hsaCtx.NewCmdPool()
+	if ac.copyPipe, err = hsaCtx.LoadSpec(isa.CopyVec4Spec(256)); err != nil {
 		ac.Close()
 		return nil, err
 	}
-	if ac.sem, err = vkCtx.CreateTimelineSemaphore(0); err != nil {
-		ac.Close()
-		return nil, err
-	}
+	ac.sem = hsaCtx.NewTimeline()
 	for i := 0; i < 2; i++ {
-		if ac.cbs[i], err = vkCtx.AllocCommandBuffer(ac.pool); err != nil {
+		if ac.cbs[i], err = ac.pool.Alloc(); err != nil {
 			ac.Close()
 			return nil, err
 		}
-		b, err := vkCtx.CreateBuffer(adaptStageBytes, vk.BufUsageStorage|vk.BufUsageTransferSrc|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		b, err := hsaCtx.AllocHostFine(adaptStageBytes)
 		if err != nil {
 			ac.Close()
 			return nil, err
 		}
-		p, err := vkCtx.MapBuffer(b)
-		if err != nil {
-			vkCtx.DestroyBuffer(b)
-			ac.Close()
-			return nil, err
-		}
+		p := b.Ptr
 		ac.stageBuf[i] = b
 		ac.stageMem[i] = unsafe.Slice((*byte)(p), adaptStageBytes)
 
-		db, err := vkCtx.CreateBuffer(adaptStageBytes, vk.BufUsageStorage|vk.BufUsageTransferDst|vk.BufUsageBDA, vk.MemPropHostVisible|vk.MemPropHostCoherent|vk.MemPropHostCached, 0)
+		db, err := hsaCtx.AllocHostFine(adaptStageBytes)
 		if err != nil {
 			ac.Close()
 			return nil, err
 		}
-		dp, err := vkCtx.MapBuffer(db)
-		if err != nil {
-			vkCtx.DestroyBuffer(db)
-			ac.Close()
-			return nil, err
-		}
+		dp := db.Ptr
 		ac.d2hBuf[i] = db
 		ac.d2hMem[i] = unsafe.Slice((*byte)(dp), adaptStageBytes)
 	}
@@ -218,7 +203,7 @@ func NewAdaptiveCache(vkCtx *vk.Context, totalExperts int, cfg AdaptConfig) (*Ad
 }
 
 func (ac *AdaptiveCache) Close() {
-	if ac == nil || ac.vkCtx == nil {
+	if ac == nil || ac.hsaCtx == nil {
 		return
 	}
 	ac.FlushPending(nil)
@@ -227,26 +212,26 @@ func (ac *AdaptiveCache) Close() {
 	}
 	for i := 0; i < 2; i++ {
 		if ac.stageBuf[i] != nil {
-			ac.vkCtx.DestroyBuffer(ac.stageBuf[i])
+			ac.stageBuf[i].Free()
 			ac.stageBuf[i] = nil
 			ac.stageMem[i] = nil
 		}
 		if ac.d2hBuf[i] != nil {
-			ac.vkCtx.DestroyBuffer(ac.d2hBuf[i])
+			ac.d2hBuf[i].Free()
 			ac.d2hBuf[i] = nil
 			ac.d2hMem[i] = nil
 		}
 	}
 	if ac.sem != nil {
-		ac.vkCtx.DestroySemaphore(ac.sem)
+		ac.sem.Destroy()
 		ac.sem = nil
 	}
 	if ac.copyPipe != nil {
-		ac.vkCtx.DestroyComputePipeline(ac.copyPipe)
+		ac.copyPipe.Destroy()
 		ac.copyPipe = nil
 	}
 	if ac.pool != nil {
-		ac.vkCtx.DestroyCommandPool(ac.pool)
+		ac.pool.Destroy()
 		ac.pool = nil
 	}
 }
@@ -328,7 +313,7 @@ func (ac *AdaptiveCache) waitBatchLocked(b *pendingAdaptBatch) {
 		b.doneCh = nil
 	}
 	if !b.subErr && b.sigVal != 0 {
-		_ = ac.vkCtx.WaitTimeline(ac.sem, b.sigVal, math.MaxUint64)
+		_ = ac.hsaCtx.WaitTimeline(ac.sem, b.sigVal, math.MaxUint64)
 		b.sigVal = 0
 	}
 }
@@ -343,7 +328,7 @@ func (ac *AdaptiveCache) batchReadyLocked(b *pendingAdaptBatch) bool {
 		}
 	}
 	if !b.subErr && b.sigVal != 0 {
-		if err := ac.vkCtx.WaitTimeline(ac.sem, b.sigVal, 0); err != nil {
+		if err := ac.hsaCtx.WaitTimeline(ac.sem, b.sigVal, 0); err != nil {
 			return false
 		}
 		b.sigVal = 0
@@ -432,24 +417,21 @@ func (ac *AdaptiveCache) advanceD2HToH2DLocked(e *Engine, sl int, b *pendingAdap
 		ac.q3Mu.Lock()
 		defer ac.q3Mu.Unlock()
 		cb := ac.cbs[slot]
-		if err := ac.vkCtx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
-			ac.pending[slot].subErr = true
-			return
-		}
+		ac.hsaCtx.BeginCmd(cb)
 		for _, it := range batchItems {
-			pc := spirv.CopyVec4PushConst{
-				SrcAddr: ac.stageBuf[slot].BDA + it.stageOff,
+			pc := isa.CopyVec4PushConst{
+				SrcAddr: ac.stageBuf[slot].Addr + it.stageOff,
 				DstAddr: it.bdaGate,
 				Count:   uint32(it.blobSz / 16),
 				Stride:  128 * 256,
 			}
-			ac.vkCtx.CmdBindDispatch(cb, ac.copyPipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 128, 1, 1)
+			_ = ac.hsaCtx.RecordDispatch(cb, ac.copyPipe, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), 128, 1, 1)
 		}
-		if err := ac.vkCtx.EndCmd(cb); err != nil {
+		if err := ac.hsaCtx.EndCmd(cb); err != nil {
 			ac.pending[slot].subErr = true
 			return
 		}
-		if err := ac.vkCtx.SubmitTimeline(ac.queueIdx, cb, nil, 0, 0, ac.sem, sigVal, vk.StageAllCommands); err != nil {
+		if err := ac.hsaCtx.SubmitTimeline(ac.queueIdx, cb, nil, 0, ac.sem, sigVal); err != nil {
 			ac.pending[slot].subErr = true
 			return
 		}
@@ -1027,27 +1009,24 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 		ac.q3Mu.Lock()
 		defer ac.q3Mu.Unlock()
 		cb := ac.cbs[sl]
-		if err := ac.vkCtx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
-			ac.pending[sl].subErr = true
-			return
-		}
+		ac.hsaCtx.BeginCmd(cb)
 		for _, it := range items {
 			if !it.hasRAMSlot {
 				continue
 			}
-			pc := spirv.CopyVec4PushConst{
+			pc := isa.CopyVec4PushConst{
 				SrcAddr: it.bdaGate,
-				DstAddr: ac.d2hBuf[sl].BDA + it.stageOff,
+				DstAddr: ac.d2hBuf[sl].Addr + it.stageOff,
 				Count:   uint32(it.blobSz / 16),
 				Stride:  128 * 256,
 			}
-			ac.vkCtx.CmdBindDispatch(cb, ac.copyPipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), 128, 1, 1)
+			_ = ac.hsaCtx.RecordDispatch(cb, ac.copyPipe, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), 128, 1, 1)
 		}
-		if err := ac.vkCtx.EndCmd(cb); err != nil {
+		if err := ac.hsaCtx.EndCmd(cb); err != nil {
 			ac.pending[sl].subErr = true
 			return
 		}
-		if err := ac.vkCtx.SubmitTimeline(ac.queueIdx, cb, nil, 0, 0, ac.sem, sigVal, vk.StageAllCommands); err != nil {
+		if err := ac.hsaCtx.SubmitTimeline(ac.queueIdx, cb, nil, 0, ac.sem, sigVal); err != nil {
 			ac.pending[sl].subErr = true
 			return
 		}

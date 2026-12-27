@@ -418,6 +418,9 @@ func (a *Asm) VAshrrevI64(vdst, shift, vsrc1 uint32) {
 func (a *Asm) VCvtF16F32E64(vdst, src0 uint32) {
 	a.vop3(0x18A, vdst, src0, 0x80, 0x80, 0)
 }
+func (a *Asm) VPackB32F16(vdst, src0, src1 uint32) {
+	a.vop3(0x311, vdst, src0, src1, 0x80, 0)
+}
 func (a *Asm) VCvtF32F16E64(vdst, src0 uint32, high bool) {
 	w0 := 0xD4000000 | (0x18B << 16) | (vdst & 0xFF)
 	if high {

@@ -8,6 +8,35 @@ import (
 	"github.com/sasasin/sinference/internal/rdna4/ir"
 )
 
+// MoEGroupJob describes one expert job in Grouped Fused MoE (48 bytes).
+type MoEGroupJob struct {
+	BDAGate uint64 // byte 0
+	BDAUp   uint64 // byte 8
+	BDADown uint64 // byte 16
+	TokOff  uint32 // byte 24: start offset in BucketIdx[]
+	TokCnt  uint32 // byte 28: number of tokens routed to this expert
+	OutOff  uint32 // byte 32: start row in compact MoEHidden / MoEOut buffers
+	Pad0    uint32 // byte 36
+	Pad1    uint64 // byte 40 (total 48 bytes)
+}
+
+// MoETileMapEntry maps one Workgroup Y index to (JobIdx, MLocalBase) (8 bytes).
+type MoETileMapEntry struct {
+	JobIdx     uint32 // byte 0
+	MLocalBase uint32 // byte 4
+}
+
+// MoEBucketOpPushConst is the 48-byte kernarg block for Prefill MoE bucket helper kernels.
+type MoEBucketOpPushConst struct {
+	SrcAddr  uint64
+	Src2Addr uint64
+	DstAddr  uint64
+	Dst2Addr uint64
+	IdxAddr  uint64
+	Count    uint32
+	Cols     uint32
+}
+
 // GroupedFusedMoEV2PushConst is the kernarg block for GroupedFusedMoE{GateUp,Down}S8V2* kernels (88 bytes -> 96 aligned).
 type GroupedFusedMoEV2PushConst struct {
 	JobsAddr    uint64

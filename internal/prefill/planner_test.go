@@ -5,7 +5,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/vk"
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 func TestPlanChunks(t *testing.T) {
@@ -30,7 +30,7 @@ func TestPlanChunks(t *testing.T) {
 }
 
 func TestReBARExpertRingStreamR9700(t *testing.T) {
-	ctx, err := vk.NewContext()
+	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Fatal(err)
 	}

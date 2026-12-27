@@ -125,7 +125,7 @@ func TestPhase13LongCtxPrefillBenchmark(t *testing.T) {
 
 	// 4. 10ns GPU Dispatch Profile of a 164K+18K chunk so we see exact QSA_Score / QSA_Attn / MoE breakdown!
 	{
-		gp, err := NewGPUProfiler(eng.vkCtx, 32768)
+		gp, err := NewGPUProfiler(eng.hsaCtx, 32768)
 		if err != nil {
 			t.Fatalf("NewGPUProfiler: %v", err)
 		}

@@ -52,6 +52,15 @@ func (b *Builder) Compile() (rdna4.KernelSpec, error) {
 	}
 	sgpr = (sgpr + 7) &^ 7
 
+	// In CU mode (WGPModeZero=true, 2 SIMDs/CU, 1536 VGPRs/SIMD on gfx1201), a single workgroup
+	// needs ceil(waves/2) * vgpr VGPRs per SIMD. If that exceeds 1536 (e.g. localX=512 with >192 VGPRs),
+	// CU scheduling deadlocks permanently; automatically switch to WGP mode (4 SIMDs/WGP).
+	wgpModeZero := b.WGPModeZero
+	waves := (b.LocalX + 31) / 32
+	if wgpModeZero && ((waves+1)/2)*vgpr > 1536 {
+		wgpModeZero = false
+	}
+
 	return rdna4.KernelSpec{
 		Name:        b.Name,
 		VGPRCount:   vgpr,
@@ -61,7 +70,7 @@ func (b *Builder) Compile() (rdna4.KernelSpec, error) {
 		MaxWGSize:   b.LocalX,
 		EnableWGIdY: b.EnableWGIdY,
 		EnableWGIdZ: b.EnableWGIdZ,
-		WGPModeZero: b.WGPModeZero,
+		WGPModeZero: wgpModeZero,
 		Code:        code,
 	}, nil
 }
@@ -774,7 +783,11 @@ func (c *compiler) emitInst(in *Inst) error {
 	case OpBitcast:
 		c.emitCopyVal(c.vr(in.Dst), c.valV(in.Args[0], 14), in.Type)
 	case OpPackHalf2x16:
-		a.VCvtPkRtzF16F32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		d, lo, hi := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
+		vt0, vt1 := c.vt(0), c.vt(1)
+		a.VCvtF16F32E64(vt0, rdna4.VReg(lo))
+		a.VCvtF16F32E64(vt1, rdna4.VReg(hi))
+		a.VPackB32F16(d, rdna4.VReg(vt0), rdna4.VReg(vt1))
 	case OpF32ToFP16Bits:
 		a.VCvtF16F32E64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
 	case OpUnpackFP16Low:
