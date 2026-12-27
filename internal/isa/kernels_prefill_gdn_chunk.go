@@ -33,7 +33,7 @@ func GDNChunkPrepSpec() rdna4.KernelSpec {
 // GDNChunkPrepF16Spec executes Stage 1 of Chunkwise Parallel WY GDN (C=64) for FP16 QKV.
 // Grid = (48, NChunks, 1), localX = 256.
 func GDNChunkPrepF16Spec() rdna4.KernelSpec {
-	return gdnChunkPrepSpec("GDNChunkPrepF16", true)
+	return BuildGDNChunkPrepF16RawSpec()
 }
 
 func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
