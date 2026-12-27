@@ -250,6 +250,7 @@ func (b *Builder) FNeg(x Val) Val         { return b.emitOp(OpFNeg, TF32, x) }
 func (b *Builder) FAbs(x Val) Val         { return b.emitOp(OpFAbs, TF32, x) }
 func (b *Builder) FMin(x, y Val) Val      { return b.emitOp(OpFMin, TF32, x, y) }
 func (b *Builder) FMax(x, y Val) Val      { return b.emitOp(OpFMax, TF32, x, y) }
+func (b *Builder) FClamp(x, lo, hi Val) Val { return b.FMin(b.FMax(x, lo), hi) }
 func (b *Builder) Sqrt(x Val) Val         { return b.emitOp(OpSqrt, TF32, x) }
 func (b *Builder) Rsq(x Val) Val          { return b.emitOp(OpRsq, TF32, x) }
 func (b *Builder) Rcp(x Val) Val          { return b.emitOp(OpRcp, TF32, x) }
@@ -403,6 +404,17 @@ func (b *Builder) StoreByteOffVec4U32(baseU64, byteOff, val Val, flags ...MemFla
 }
 func (b *Builder) StoreByteOffVec4F32(baseU64, byteOff, val Val, flags ...MemFlags) {
 	b.storeGlobalByteOff(MemB128, baseU64, byteOff, val, flags...)
+}
+
+func (b *Builder) LoadUnalignedU16(baseU64, byteOff Val, flags ...MemFlags) Val {
+	b0 := b.LoadByteOffU8(baseU64, byteOff, flags...)
+	b1 := b.LoadByteOffU8(baseU64, b.IAdd(byteOff, b.ConstU32(1)), flags...)
+	return b.BitOr(b0, b.Shl(b1, b.ConstU32(8)))
+}
+func (b *Builder) LoadUnalignedU32(baseU64, byteOff Val, flags ...MemFlags) Val {
+	lo := b.LoadUnalignedU16(baseU64, byteOff, flags...)
+	hi := b.LoadUnalignedU16(baseU64, b.IAdd(byteOff, b.ConstU32(2)), flags...)
+	return b.BitOr(lo, b.Shl(hi, b.ConstU32(16)))
 }
 
 func (b *Builder) LoadU8(baseU64, idx Val, flags ...MemFlags) Val {
@@ -656,6 +668,50 @@ func (b *Builder) ForU32(start, end, step Val, bodyFn func(i Val)) {
 	b.bodyStack = b.bodyStack[:len(b.bodyStack)-1]
 
 	b.emit(Inst{Op: OpLoop, Type: TVoid, Cond: condInsts, CondVal: condVal, Body: bodyInsts, Step: stepInsts})
+}
+
+// ForU32Accum emits `for i := start; i < end; i += step` carrying one F32 accumulator.
+func (b *Builder) ForU32Accum(start, end, step, initAcc Val, bodyFn func(i, acc Val) Val) Val {
+	acc := b.DeclareLocal(TF32, initAcc)
+	b.ForU32(start, end, step, func(i Val) {
+		b.StoreLocal(acc, bodyFn(i, b.LoadLocal(acc)))
+	})
+	return b.LoadLocal(acc)
+}
+
+// ForU32AccumN emits `for i := start; i < end; i += step` carrying N F32 accumulators.
+func (b *Builder) ForU32AccumN(start, end, step Val, initAccs []Val, bodyFn func(i Val, accs []Val) []Val) []Val {
+	lvs := make([]LocalVar, len(initAccs))
+	for k, v := range initAccs {
+		lvs[k] = b.DeclareLocal(TF32, v)
+	}
+	b.ForU32(start, end, step, func(i Val) {
+		cur := make([]Val, len(lvs))
+		for k, lv := range lvs {
+			cur[k] = b.LoadLocal(lv)
+		}
+		next := bodyFn(i, cur)
+		for k, lv := range lvs {
+			b.StoreLocal(lv, next[k])
+		}
+	})
+	out := make([]Val, len(lvs))
+	for k, lv := range lvs {
+		out[k] = b.LoadLocal(lv)
+	}
+	return out
+}
+
+// ForU32AccumPairF32U32 emits a counted loop carrying one F32 and one U32 accumulator.
+func (b *Builder) ForU32AccumPairF32U32(start, end, step, initF, initU Val, bodyFn func(i, accF, accU Val) (Val, Val)) (Val, Val) {
+	lvF := b.DeclareLocal(TF32, initF)
+	lvU := b.DeclareLocal(TU32, initU)
+	b.ForU32(start, end, step, func(i Val) {
+		nf, nu := bodyFn(i, b.LoadLocal(lvF), b.LoadLocal(lvU))
+		b.StoreLocal(lvF, nf)
+		b.StoreLocal(lvU, nu)
+	})
+	return b.LoadLocal(lvF), b.LoadLocal(lvU)
 }
 
 func (b *Builder) Break()    { b.emitOp(OpBreak, TVoid) }
