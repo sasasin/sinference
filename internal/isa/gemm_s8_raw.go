@@ -1075,7 +1075,7 @@ func BuildGemmS8RowSpec(name string, opts GemmS8ISAOpts) (rdna4.KernelSpec, erro
 	if err != nil {
 		return rdna4.KernelSpec{}, err
 	}
-	return rdna4.KernelSpec{
+	spec := rdna4.KernelSpec{
 		Name:        name,
 		VGPRCount:   opts.VGPRCount,
 		SGPRCount:   48,
@@ -1085,5 +1085,22 @@ func BuildGemmS8RowSpec(name string, opts GemmS8ISAOpts) (rdna4.KernelSpec, erro
 		EnableWGIdY: true,
 		WGPModeZero: opts.WGPModeZero,
 		Code:        words,
-	}, nil
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1}, // XAddr
+			{Offset: 0x08, Size: 8, Kind: 1}, // WAddr
+			{Offset: 0x10, Size: 8, Kind: 1}, // YAddr
+			{Offset: 0x18, Size: 8, Kind: 1}, // XScaleAddr
+			{Offset: 0x20, Size: 8, Kind: 1}, // WScaleAddr
+			{Offset: 0x28, Size: 4, Kind: 2}, // M
+			{Offset: 0x2C, Size: 4, Kind: 2}, // N
+			{Offset: 0x30, Size: 4, Kind: 2}, // K
+			{Offset: 0x34, Size: 4, Kind: 3}, // Scale
+			{Offset: 0x38, Size: 4, Kind: 2}, // GridN
+			{Offset: 0x3C, Size: 4, Kind: 2}, // GridM
+		},
+	}
+	if err := rdna4.ValidateKernelSpec(spec); err != nil {
+		return rdna4.KernelSpec{}, err
+	}
+	return spec, nil
 }

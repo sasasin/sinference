@@ -8,16 +8,17 @@ import (
 // KernelSpec describes a single RDNA4 (gfx1201) Wave32 compute kernel to be
 // packaged into an AMDHSA Code Object v6 ELF64 (.hsaco) binary.
 type KernelSpec struct {
-	Name        string
-	VGPRCount   uint32 // rounded up to multiple of 8 (min 8); gfx1201 gran = (vgpr/8) - 1
-	SGPRCount   uint32 // defaults to 32 if 0
-	LDSBytes    uint32 // static workgroup LDS allocation in bytes
-	KernargSize uint32 // kernarg struct size in bytes (defaults to 16 if 0)
-	MaxWGSize   uint32 // max flat workgroup size (defaults to 256 if 0)
-	EnableWGIdY bool   // enables hardware workgroup_id_y (ttmp7 on gfx1201)
-	EnableWGIdZ bool   // enables hardware workgroup_id_z (ttmp7 high 16 bits on gfx1201)
-	WGPModeZero bool   // clears WGP_MODE (CU mode: single-CU LDS, matches RADV ACO)
-	Code        []uint32
+	Name          string
+	VGPRCount     uint32 // rounded up to multiple of 8 (min 8); gfx1201 gran = (vgpr/8) - 1
+	SGPRCount     uint32 // defaults to 32 if 0
+	LDSBytes      uint32 // static workgroup LDS allocation in bytes
+	KernargSize   uint32 // kernarg struct size in bytes (defaults to 16 if 0)
+	MaxWGSize     uint32 // max flat workgroup size (defaults to 256 if 0)
+	EnableWGIdY   bool   // enables hardware workgroup_id_y (ttmp7 on gfx1201)
+	EnableWGIdZ   bool   // enables hardware workgroup_id_z (ttmp7 high 16 bits on gfx1201)
+	WGPModeZero   bool   // clears WGP_MODE (CU mode: single-CU LDS, matches RADV ACO)
+	Code          []uint32
+	KernargFields []KernargField // optional field metadata for static PushConst verification
 }
 
 // KernelDescriptorInfo holds the parsed hardware register values from a kernel
@@ -201,18 +202,143 @@ func buildKernelDescriptor(spec KernelSpec, entryByteOffset int64) [64]byte {
 	return kd
 }
 
+// Hardware resource limits for AMD RDNA4 (gfx1201, Wave32).
+const (
+	MaxVGPRPerLane   uint32 = 256
+	MaxSGPRPerWave   uint32 = 106
+	MaxVGPRPerSIMD   uint32 = 1536 // physical VGPR file per SIMD32 on gfx1201
+	MaxLDSBytesCU    uint32 = 65536
+	MaxLDSBytesWGP   uint32 = 131072
+	MaxWorkgroupSize uint32 = 1024
+	MaxKernargBytes  uint32 = 65536
+)
+
+// ValidateKernelSpec statically checks a KernelSpec against gfx1201 hardware limits
+// (MaxWGSize, VGPR/SGPR bounds, per-SIMD physical VGPR budget in CU vs WGP mode,
+// LDS capacity, KernargSize alignment, and kernel descriptor bitfield bounds).
+func ValidateKernelSpec(raw KernelSpec) error {
+	if raw.Name == "" {
+		return fmt.Errorf("rdna4.ValidateKernelSpec: empty kernel name")
+	}
+	for i := 0; i < len(raw.Name); i++ {
+		if raw.Name[i] == 0 || raw.Name[i] == ' ' || raw.Name[i] == '\t' || raw.Name[i] == '\n' {
+			return fmt.Errorf("rdna4.ValidateKernelSpec(%q): invalid whitespace/NUL in kernel name", raw.Name)
+		}
+	}
+	if len(raw.Code) == 0 {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): empty machine code", raw.Name)
+	}
+	if raw.MaxWGSize > MaxWorkgroupSize {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): MaxWGSize=%d exceeds gfx1201 limit %d", raw.Name, raw.MaxWGSize, MaxWorkgroupSize)
+	}
+	if raw.KernargSize%4 != 0 {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): KernargSize=%d must be 4-byte aligned", raw.Name, raw.KernargSize)
+	}
+	if raw.KernargSize > MaxKernargBytes {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): KernargSize=%d exceeds limit %d", raw.Name, raw.KernargSize, MaxKernargBytes)
+	}
+	if raw.SGPRCount > MaxSGPRPerWave {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): SGPRCount=%d exceeds gfx1201 limit %d", raw.Name, raw.SGPRCount, MaxSGPRPerWave)
+	}
+	if raw.VGPRCount > MaxVGPRPerLane {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): VGPRCount=%d exceeds gfx1201 limit %d", raw.Name, raw.VGPRCount, MaxVGPRPerLane)
+	}
+
+	spec := normalizeSpec(raw)
+	if spec.VGPRCount > MaxVGPRPerLane {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): normalized VGPRCount=%d exceeds gfx1201 limit %d", spec.Name, spec.VGPRCount, MaxVGPRPerLane)
+	}
+	waves := (spec.MaxWGSize + 31) / 32
+	if spec.WGPModeZero {
+		// CU mode: 2 SIMDs per CU -> ceil(waves/2) waves per SIMD must fit within 1,536 VGPRs.
+		vgprPerSIMD := ((waves + 1) / 2) * spec.VGPRCount
+		if vgprPerSIMD > MaxVGPRPerSIMD {
+			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): CU mode (WGPModeZero=true) requires %d VGPR/SIMD (waves=%d, vgpr=%d) > %d (deadlocks gfx1201 scheduler; use WGP mode)",
+				spec.Name, vgprPerSIMD, waves, spec.VGPRCount, MaxVGPRPerSIMD)
+		}
+		if spec.LDSBytes > MaxLDSBytesCU {
+			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): CU mode LDSBytes=%d exceeds limit %d", spec.Name, spec.LDSBytes, MaxLDSBytesCU)
+		}
+	} else {
+		// WGP mode: 4 SIMDs per WGP -> ceil(waves/4) waves per SIMD must fit within 1,536 VGPRs.
+		vgprPerSIMD := ((waves + 3) / 4) * spec.VGPRCount
+		if vgprPerSIMD > MaxVGPRPerSIMD {
+			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): WGP mode requires %d VGPR/SIMD (waves=%d, vgpr=%d) > %d",
+				spec.Name, vgprPerSIMD, waves, spec.VGPRCount, MaxVGPRPerSIMD)
+		}
+		if spec.LDSBytes > MaxLDSBytesWGP {
+			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): WGP mode LDSBytes=%d exceeds limit %d", spec.Name, spec.LDSBytes, MaxLDSBytesWGP)
+		}
+	}
+
+	// Verify kernel descriptor bitfield consistency (granVGPR fits in 6 bits [5:0], reserved bits clear).
+	granVGPR := ((spec.VGPRCount + 7) / 8) - 1
+	if granVGPR > 0x3F {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): granVGPR=%d overflows 6-bit RSRC1 field", spec.Name, granVGPR)
+	}
+	kd := buildKernelDescriptor(spec, 0)
+	if binary.LittleEndian.Uint32(kd[4:8]) != 0 {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): unexpected non-zero private_segment_fixed_size", spec.Name)
+	}
+	// Reserved KD bytes [12:16], [24:44], [60:64] must be zero per AMDHSA v6 ABI.
+	for _, rng := range [][2]int{{12, 16}, {24, 44}, {60, 64}} {
+		for idx := rng[0]; idx < rng[1]; idx++ {
+			if kd[idx] != 0 {
+				return fmt.Errorf("rdna4.ValidateKernelSpec(%s): non-zero reserved KD byte at offset %d", spec.Name, idx)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateMultiHSACO validates all specs in a multi-kernel .hsaco bundle (including name uniqueness).
+func ValidateMultiHSACO(rawSpecs []KernelSpec) error {
+	if len(rawSpecs) == 0 {
+		return fmt.Errorf("rdna4.ValidateMultiHSACO: empty kernel list")
+	}
+	seen := make(map[string]struct{}, len(rawSpecs))
+	for _, s := range rawSpecs {
+		if err := ValidateKernelSpec(s); err != nil {
+			return err
+		}
+		if _, dup := seen[s.Name]; dup {
+			return fmt.Errorf("rdna4.ValidateMultiHSACO: duplicate kernel name %q", s.Name)
+		}
+		seen[s.Name] = struct{}{}
+	}
+	return nil
+}
+
+// BuildHSACOSafe validates spec and builds a standalone ELF64 AMDHSA v6 binary.
+func BuildHSACOSafe(spec KernelSpec) ([]byte, error) {
+	return BuildMultiHSACOSafe([]KernelSpec{spec})
+}
+
+// BuildMultiHSACOSafe validates all specs and packs them into an ELF64 AMDHSA v6 binary.
+func BuildMultiHSACOSafe(rawSpecs []KernelSpec) ([]byte, error) {
+	if err := ValidateMultiHSACO(rawSpecs); err != nil {
+		return nil, err
+	}
+	return buildMultiHSACOValidated(rawSpecs), nil
+}
+
 // BuildHSACO generates a standalone ELF64 AMDHSA Code Object v6 binary for gfx1201
-// containing a single compute kernel.
+// containing a single compute kernel. Panics if ValidateKernelSpec fails.
 func BuildHSACO(spec KernelSpec) []byte {
 	return BuildMultiHSACO([]KernelSpec{spec})
 }
 
 // BuildMultiHSACO packs one or more RDNA4 (gfx1201) kernels into a single ELF64
 // AMDHSA Code Object v6 binary so all kernels can be loaded with one HSA executable.
+// Panics if ValidateMultiHSACO fails.
 func BuildMultiHSACO(rawSpecs []KernelSpec) []byte {
-	if len(rawSpecs) == 0 {
-		panic("rdna4.BuildMultiHSACO: empty kernel list")
+	if err := ValidateMultiHSACO(rawSpecs); err != nil {
+		panic(err.Error())
 	}
+	return buildMultiHSACOValidated(rawSpecs)
+}
+
+func buildMultiHSACOValidated(rawSpecs []KernelSpec) []byte {
 	specs := make([]KernelSpec, len(rawSpecs))
 	for i, s := range rawSpecs {
 		specs[i] = normalizeSpec(s)

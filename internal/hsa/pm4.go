@@ -256,9 +256,34 @@ func (r *PM4Recorder) DispatchDirect(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY,
 	r.emit(pm4Pkt3Compute(pkt3DispatchDirect, 4), gridWGX, gridWGY, gridWGZ, computeDispatchInitiatorW32)
 }
 
+func validateDispatchArgs(k *Kernel, wgX, wgY, wgZ uint32, argsPtr unsafe.Pointer, argsSize uint64) error {
+	if k == nil {
+		return fmt.Errorf("hsa.PM4Recorder: nil kernel")
+	}
+	if wgX == 0 || wgY == 0 || wgZ == 0 || uint64(wgX)*uint64(wgY)*uint64(wgZ) > 1024 {
+		return fmt.Errorf("hsa.PM4Recorder(%s): invalid workgroup dims (%d,%d,%d)", k.Name, wgX, wgY, wgZ)
+	}
+	if k.LocalX != 0 && wgX != k.LocalX {
+		return fmt.Errorf("hsa.PM4Recorder(%s): wgX=%d mismatches kernel LocalX=%d", k.Name, wgX, k.LocalX)
+	}
+	if argsSize > 0 && argsPtr == nil {
+		return fmt.Errorf("hsa.PM4Recorder(%s): nil argsPtr with argsSize=%d", k.Name, argsSize)
+	}
+	if k.KernargSize > 0 && argsSize > uint64(k.KernargSize) {
+		return fmt.Errorf("hsa.PM4Recorder(%s): argsSize=%d exceeds kernel KernargSize=%d", k.Name, argsSize, k.KernargSize)
+	}
+	if k.MinKernargSize > 0 && argsSize < uint64(k.MinKernargSize) {
+		return fmt.Errorf("hsa.PM4Recorder(%s): argsSize=%d smaller than required MinKernargSize=%d", k.Name, argsSize, k.MinKernargSize)
+	}
+	return nil
+}
+
 // DispatchDirectArgsPtr copies argsSize bytes into the KernargArena, records a direct dispatch,
 // and returns the host pointer to the written kernarg slot (enabling zero-overhead in-place patching).
 func (r *PM4Recorder) DispatchDirectArgsPtr(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ uint32, argsPtr unsafe.Pointer, argsSize uint64) (unsafe.Pointer, error) {
+	if err := validateDispatchArgs(k, wgX, wgY, wgZ, argsPtr, argsSize); err != nil {
+		return nil, err
+	}
 	p, va, err := r.Arena.Write(argsPtr, argsSize)
 	if err != nil {
 		return nil, err
@@ -289,6 +314,12 @@ func (r *PM4Recorder) DispatchIndirect(k *Kernel, wgX, wgY, wgZ uint32, indirect
 
 // DispatchIndirectArgs copies args into the KernargArena and records an indirect dispatch.
 func (r *PM4Recorder) DispatchIndirectArgs(k *Kernel, wgX, wgY, wgZ uint32, indirectBufAddr uint64, argsPtr unsafe.Pointer, argsSize uint64) error {
+	if err := validateDispatchArgs(k, wgX, wgY, wgZ, argsPtr, argsSize); err != nil {
+		return err
+	}
+	if indirectBufAddr == 0 {
+		return fmt.Errorf("hsa.PM4Recorder(%s): indirectBufAddr is 0", k.Name)
+	}
 	_, va, err := r.Arena.Write(argsPtr, argsSize)
 	if err != nil {
 		return err

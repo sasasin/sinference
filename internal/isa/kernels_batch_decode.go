@@ -325,30 +325,47 @@ func GDNConvL2BatchSpec() rdna4.KernelSpec {
 	T := kb.ArgU32(5)
 	upd := kb.ArgU32(6)
 
-	kb.If(kb.ULt(ch, C), func() {
+	wgBase := kb.Shl(wg, kb.C7)
+	kb.If(kb.ULt(wgBase, C), func() {
 		inBuf := kb.ArgU64(0)
 		outBuf := kb.ArgU64(1)
 		histBuf := kb.ArgU64(2)
 		wBuf := kb.ArgU64(3)
 		cfEps := kb.F32(1e-6)
+		inRange := kb.ULt(ch, C)
+
+		vW0 := kb.DeclareLocal(ir.TF32, kb.CF0)
+		vW1 := kb.DeclareLocal(ir.TF32, kb.CF0)
+		vW2 := kb.DeclareLocal(ir.TF32, kb.CF0)
+		vW3 := kb.DeclareLocal(ir.TF32, kb.CF0)
+		vX := kb.DeclareLocal(ir.TF32, kb.CF0)
 
 		i0 := ch
 		i1 := kb.IAdd(C, ch)
 		i2 := kb.IAdd(kb.IMul(kb.C2, C), ch)
-		kb.StoreLocal(vH0, kb.LoadF32(histBuf, i0))
-		kb.StoreLocal(vH1, kb.LoadF32(histBuf, i1))
-		kb.StoreLocal(vH2, kb.LoadF32(histBuf, i2))
-
 		wb := kb.Shl(ch, kb.C2)
-		w0 := kb.LoadF32(wBuf, wb)
-		w1 := kb.LoadF32(wBuf, kb.IAdd(wb, kb.C1))
-		w2 := kb.LoadF32(wBuf, kb.IAdd(wb, kb.C2))
-		w3 := kb.LoadF32(wBuf, kb.IAdd(wb, kb.C3))
+		kb.If(inRange, func() {
+			kb.StoreLocal(vH0, kb.LoadF32(histBuf, i0))
+			kb.StoreLocal(vH1, kb.LoadF32(histBuf, i1))
+			kb.StoreLocal(vH2, kb.LoadF32(histBuf, i2))
+			kb.StoreLocal(vW0, kb.LoadF32(wBuf, wb))
+			kb.StoreLocal(vW1, kb.LoadF32(wBuf, kb.IAdd(wb, kb.C1)))
+			kb.StoreLocal(vW2, kb.LoadF32(wBuf, kb.IAdd(wb, kb.C2)))
+			kb.StoreLocal(vW3, kb.LoadF32(wBuf, kb.IAdd(wb, kb.C3)))
+		})
+		w0 := kb.LoadLocal(vW0)
+		w1 := kb.LoadLocal(vW1)
+		w2 := kb.LoadLocal(vW2)
+		w3 := kb.LoadLocal(vW3)
 		isQK := kb.ULt(wg, kb.C32)
 
 		kb.ForU32(kb.C0, T, kb.C1, func(t ir.Val) {
 			idx := kb.IAdd(kb.IMul(t, C), ch)
-			x := kb.LoadF32(inBuf, idx)
+			kb.StoreLocal(vX, kb.CF0)
+			kb.If(inRange, func() {
+				kb.StoreLocal(vX, kb.LoadF32(inBuf, idx))
+			})
+			x := kb.LoadLocal(vX)
 			h0 := kb.LoadLocal(vH0)
 			h1 := kb.LoadLocal(vH1)
 			h2 := kb.LoadLocal(vH2)
@@ -357,7 +374,7 @@ func GDNConvL2BatchSpec() rdna4.KernelSpec {
 			v = kb.FMA(w1, h1, v)
 			v = kb.FMA(w2, h2, v)
 			v = kb.FMA(w3, x, v)
-			sv := kb.SiLU(v)
+			sv := kb.Select(inRange, kb.SiLU(v), kb.CF0)
 
 			kb.IfElse(isQK, func() {
 				sq := kb.SubgroupFAdd(kb.FMul(sv, sv))
@@ -368,10 +385,14 @@ func GDNConvL2BatchSpec() rdna4.KernelSpec {
 					kb.FAdd(kb.LoadShared(smemRed, kb.C2), kb.LoadShared(smemRed, kb.C3)),
 				)
 				inv := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(tot, cfEps)))
-				kb.StoreF32(outBuf, idx, kb.FMul(sv, inv))
+				kb.If(inRange, func() {
+					kb.StoreF32(outBuf, idx, kb.FMul(sv, inv))
+				})
 				kb.WorkgroupBarrier()
 			}, func() {
-				kb.StoreF32(outBuf, idx, sv)
+				kb.If(inRange, func() {
+					kb.StoreF32(outBuf, idx, sv)
+				})
 			})
 
 			kb.StoreLocal(vH0, h1)
@@ -379,7 +400,7 @@ func GDNConvL2BatchSpec() rdna4.KernelSpec {
 			kb.StoreLocal(vH2, x)
 		})
 
-		kb.If(kb.INe(upd, kb.C0), func() {
+		kb.If(kb.LogAnd(inRange, kb.INe(upd, kb.C0)), func() {
 			kb.StoreF32(histBuf, i0, kb.LoadLocal(vH0))
 			kb.StoreF32(histBuf, i1, kb.LoadLocal(vH1))
 			kb.StoreF32(histBuf, i2, kb.LoadLocal(vH2))

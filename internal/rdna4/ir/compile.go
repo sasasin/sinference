@@ -10,6 +10,9 @@ import (
 // Compile lowers the structured SSA IR in Builder directly into an RDNA4 (gfx1201)
 // KernelSpec ready for rdna4.BuildHSACO / BuildMultiHSACO.
 func (b *Builder) Compile() (rdna4.KernelSpec, error) {
+	if err := b.Verify(); err != nil {
+		return rdna4.KernelSpec{}, err
+	}
 	c := &compiler{
 		b:        b,
 		a:        rdna4.NewAsm(),
@@ -61,18 +64,23 @@ func (b *Builder) Compile() (rdna4.KernelSpec, error) {
 		wgpModeZero = false
 	}
 
-	return rdna4.KernelSpec{
-		Name:        b.Name,
-		VGPRCount:   vgpr,
-		SGPRCount:   sgpr,
-		LDSBytes:    b.ldsBytes,
-		KernargSize: b.KernargSize,
-		MaxWGSize:   b.LocalX,
-		EnableWGIdY: b.EnableWGIdY,
-		EnableWGIdZ: b.EnableWGIdZ,
-		WGPModeZero: wgpModeZero,
-		Code:        code,
-	}, nil
+	spec := rdna4.KernelSpec{
+		Name:          b.Name,
+		VGPRCount:     vgpr,
+		SGPRCount:     sgpr,
+		LDSBytes:      b.ldsBytes,
+		KernargSize:   b.KernargSize,
+		MaxWGSize:     b.LocalX,
+		EnableWGIdY:   b.EnableWGIdY,
+		EnableWGIdZ:   b.EnableWGIdZ,
+		WGPModeZero:   wgpModeZero,
+		Code:          code,
+		KernargFields: b.collectKernargFields(),
+	}
+	if err := rdna4.ValidateKernelSpec(spec); err != nil {
+		return rdna4.KernelSpec{}, err
+	}
+	return spec, nil
 }
 
 type liveRange struct {

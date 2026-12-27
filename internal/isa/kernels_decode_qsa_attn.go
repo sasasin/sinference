@@ -404,9 +404,9 @@ func QSAAttentionBatchV2Spec() rdna4.KernelSpec {
 		[]uint32{
 			ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 			ArgTypeU32, ArgTypeU32, ArgTypeU64, ArgTypeU32, ArgTypeU32,
-			ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
+			ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		},
-		[]uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68, 72, 80, 84, 88, 96, 104, 112})
+		[]uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68, 72, 80, 84, 88, 96, 104, 112, 120})
 
 	smemM := kb.DeclareSharedF32(8)
 	smemL := kb.DeclareSharedF32(8)
@@ -605,9 +605,9 @@ func QSAAttentionGQASplitKVStage1Spec() rdna4.KernelSpec {
 		[]uint32{
 			ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 			ArgTypeU32, ArgTypeU32, ArgTypeU64, ArgTypeU32, ArgTypeU32,
-			ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
+			ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		},
-		[]uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68, 72, 80, 84, 88, 96, 104, 112})
+		[]uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68, 72, 80, 84, 88, 96, 104, 112, 120})
 
 	smemK := kb.DeclareSharedU32(12 * 64)
 	smemV := kb.DeclareSharedU32(12 * 64)
