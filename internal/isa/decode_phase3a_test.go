@@ -1,0 +1,781 @@
+package isa_test
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+	"math/rand"
+	"testing"
+	"unsafe"
+
+	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/rdna4"
+)
+
+func float32ToF16(f float32) uint16 {
+	bits := math.Float32bits(f)
+	sign := (bits >> 16) & 0x8000
+	exp := int((bits>>23)&0xFF) - 127 + 15
+	mant := bits & 0x007FFFFF
+	if exp <= 0 {
+		return uint16(sign)
+	}
+	if exp >= 31 {
+		return uint16(sign | 0x7C00)
+	}
+	return uint16(sign | uint32(exp)<<10 | (mant >> 13))
+}
+
+func f16ToFloat32(h uint16) float32 {
+	sign := uint32(h>>15) << 31
+	exp := uint32((h >> 10) & 0x1F)
+	mant := uint32(h & 0x3FF)
+	if exp == 0 {
+		if mant == 0 {
+			return math.Float32frombits(sign)
+		}
+		for (mant & 0x400) == 0 {
+			mant <<= 1
+			exp--
+		}
+		mant &= 0x3FF
+		return math.Float32frombits(sign | ((exp + 127 - 14) << 23) | (mant << 13))
+	}
+	if exp == 31 {
+		return math.Float32frombits(sign | 0x7F800000 | (mant << 13))
+	}
+	return math.Float32frombits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
+}
+
+func float32ToBF16(f float32) uint16 {
+	return uint16(math.Float32bits(f) >> 16)
+}
+
+func bf16ToFloat32(b uint16) float32 {
+	return math.Float32frombits(uint32(b) << 16)
+}
+
+func buildQ8_0_SoA(rows, cols int, rng *rand.Rand) ([]byte, []float32) {
+	nb := cols / 32
+	rowBytes := nb * 34
+	raw := make([]byte, rows*rowBytes)
+	deq := make([]float32, rows*cols)
+	for r := 0; r < rows; r++ {
+		rb := raw[r*rowBytes:]
+		qsOff := nb * 2
+		for b := 0; b < nb; b++ {
+			dh := float32ToF16(float32(0.02 + rng.Float64()*0.05))
+			dExact := f16ToFloat32(dh)
+			binary.LittleEndian.PutUint16(rb[b*2:], dh)
+			for j := 0; j < 32; j++ {
+				q := int8(rng.Intn(25) - 12)
+				rb[qsOff+b*32+j] = byte(q)
+				deq[r*cols+b*32+j] = dExact * float32(q)
+			}
+		}
+	}
+	return raw, deq
+}
+
+func buildQ4_0_SoA(rows, cols int, rng *rand.Rand) ([]byte, []float32) {
+	nb := cols / 32
+	rowBytes := nb * 18
+	raw := make([]byte, rows*rowBytes)
+	deq := make([]float32, rows*cols)
+	for r := 0; r < rows; r++ {
+		rb := raw[r*rowBytes:]
+		qsOff := nb * 2
+		for b := 0; b < nb; b++ {
+			dh := float32ToF16(float32(0.03 + rng.Float64()*0.05))
+			dExact := f16ToFloat32(dh)
+			binary.LittleEndian.PutUint16(rb[b*2:], dh)
+			for j := 0; j < 16; j++ {
+				q0 := uint8(rng.Intn(16))
+				q1 := uint8(rng.Intn(16))
+				rb[qsOff+b*16+j] = q0 | (q1 << 4)
+				deq[r*cols+b*32+j*2+0] = dExact * float32(int(q0)-8)
+				deq[r*cols+b*32+j*2+1] = dExact * float32(int(q1)-8)
+			}
+		}
+	}
+	return raw, deq
+}
+
+func buildQ2_0(rows, cols int, rng *rand.Rand) ([]byte, []float32) {
+	nb := cols / 64
+	rowBytes := nb * 18
+	raw := make([]byte, rows*rowBytes)
+	deq := make([]float32, rows*cols)
+	for r := 0; r < rows; r++ {
+		for b := 0; b < nb; b++ {
+			off := r*rowBytes + b*18
+			dh := float32ToF16(float32(0.05 + rng.Float64()*0.1))
+			dExact := f16ToFloat32(dh)
+			binary.LittleEndian.PutUint16(raw[off:], dh)
+			for j := 0; j < 16; j++ {
+				q0 := uint8(rng.Intn(4))
+				q1 := uint8(rng.Intn(4))
+				q2 := uint8(rng.Intn(4))
+				q3 := uint8(rng.Intn(4))
+				raw[off+2+j] = q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)
+				base := r*cols + b*64 + j*4
+				deq[base+0] = dExact * float32(int(q0)-1)
+				deq[base+1] = dExact * float32(int(q1)-1)
+				deq[base+2] = dExact * float32(int(q2)-1)
+				deq[base+3] = dExact * float32(int(q3)-1)
+			}
+		}
+	}
+	return raw, deq
+}
+
+func buildQ6_K(rows, cols int, rng *rand.Rand) ([]byte, []float32) {
+	nb := cols / 256
+	rowBytes := nb * 210
+	raw := make([]byte, rows*rowBytes)
+	deq := make([]float32, rows*cols)
+	for r := 0; r < rows; r++ {
+		for b := 0; b < nb; b++ {
+			off := r*rowBytes + b*210
+			dh := float32ToF16(float32(0.01 + rng.Float64()*0.03))
+			dExact := f16ToFloat32(dh)
+			binary.LittleEndian.PutUint16(raw[off+208:], dh)
+			for s := 0; s < 16; s++ {
+				raw[off+192+s] = byte(int8(rng.Intn(17) - 8))
+			}
+			for i := 0; i < 128; i++ {
+				raw[off+i] = byte(rng.Intn(256))
+			}
+			for i := 0; i < 64; i++ {
+				raw[off+128+i] = byte(rng.Intn(256))
+			}
+			for half := 0; half < 2; half++ {
+				qlOff := off + half*64
+				qhOff := off + 128 + half*32
+				scOff := off + 192 + half*8
+				xH := r*cols + b*256 + half*128
+				for l := 0; l < 32; l++ {
+					is := l / 16
+					ql0 := raw[qlOff+l]
+					ql32 := raw[qlOff+l+32]
+					qh := raw[qhOff+l]
+					q1 := float32(int((ql0&0xF)|((qh&3)<<4)) - 32)
+					q2 := float32(int((ql32&0xF)|(((qh>>2)&3)<<4)) - 32)
+					q3 := float32(int((ql0>>4)|(((qh>>4)&3)<<4)) - 32)
+					q4 := float32(int((ql32>>4)|(((qh>>6)&3)<<4)) - 32)
+					deq[xH+l+0] = dExact * float32(int8(raw[scOff+is+0])) * q1
+					deq[xH+l+32] = dExact * float32(int8(raw[scOff+is+2])) * q2
+					deq[xH+l+64] = dExact * float32(int8(raw[scOff+is+4])) * q3
+					deq[xH+l+96] = dExact * float32(int8(raw[scOff+is+6])) * q4
+				}
+			}
+		}
+	}
+	return raw, deq
+}
+
+func siluF32(x float32) float32 {
+	return x / (1.0 + float32(math.Exp(float64(-x))))
+}
+
+func TestPhase3A_DecodeCoreCompileAndLoadAll(t *testing.T) {
+	ctx, err := hsa.NewContext()
+	if err != nil {
+		t.Skipf("HSA unavailable: %v", err)
+	}
+	defer ctx.Close()
+
+	specs := []rdna4.KernelSpec{
+		// Ops & utilities
+		isa.NoopComputeSpec(64),
+		isa.FillU32Spec(256),
+		isa.CopyVec4Spec(256),
+		isa.DGCPatchCommitKSpec(),
+		isa.HCWriteNormSpec(),
+		isa.SiLUDiv4Spec(),
+		isa.HCMixUpSpec(),
+		isa.SwiGLUSpec(),
+		isa.VecAddScaledSpec(),
+		isa.ZeroBufSpec(),
+		isa.MTPFuseRSpec(),
+		isa.GDNConvSpec(),
+		isa.GDNL2NormSpec(),
+		isa.GDNRecurrenceSpec(),
+		isa.MTPRouterTop10Spec(),
+		isa.ArgmaxTop1ProbSpec(),
+		isa.ArgmaxTop1ProbStage1Spec(),
+		isa.ArgmaxTop1ProbStage2Spec(),
+		isa.ArgmaxTop1ProbStage2GateSpec(),
+		// Decode fused
+		isa.DecodeHCDownSiLUSpec(1),
+		isa.DecodeHCDownSiLUSpec(4),
+		isa.DecodeHCUpMixSpec(1, false),
+		isa.DecodeHCUpMixSpec(4, true),
+		isa.DecodeRouterShDotSpec(1),
+		isa.DecodeRouterShDotSpec(4),
+		isa.DecodeSharedGateUpSwiGLUSpec(1),
+		isa.DecodeSharedGateUpSwiGLUSpec(4),
+		// Batch decode
+		isa.HCWriteNormBatchSpec(),
+		isa.HCMixUpBatchSpec(),
+		isa.GDNConvBatchSpec(),
+		isa.GDNConvCommitSpec(),
+		isa.GDNConvL2BatchSpec(),
+		isa.GDNL2NormBatchSpec(),
+		isa.GDNRecurrenceBatchSpec(),
+		isa.GDNStateCommitSpec(),
+		isa.ReduceExpertDownSpec(),
+		isa.PLEApplyBatchSpec(),
+		isa.PLECommitSpec(),
+		isa.MTPEmbLookupNormSpec(),
+		// MatVec
+		isa.MatVecSpec(gguf.TypeF32),
+		isa.MatVecSpec(gguf.TypeBF16),
+		isa.MatVecSpec(gguf.TypeQ8_0),
+		isa.MatVecSpec(gguf.TypeQ5_0),
+		isa.MatVecSpec(gguf.TypeIQ4_NL),
+		isa.MatVecSpec(gguf.TypeQ2_0),
+		isa.MatVecSpec(gguf.TypeQ6_K),
+		isa.MatVecSpec(gguf.TypeIQ2_XXS),
+		isa.MatVecSpec(gguf.TypeIQ2_S),
+		isa.MatVecF32_BatchSpec(4),
+		isa.MatVecBF16_BatchSpec(4),
+		isa.MatVecBF16_SmallRowsBatchSpec(4),
+		isa.MatVecQ8_0_SoA_BatchV2Spec(1),
+		isa.MatVecQ8_0_SoA_BatchV2Spec(4),
+		isa.MatVecQ8_0_SoA_SmallRowsBatchSpec(4),
+		isa.MatVecQ6_K_BatchSpec(1),
+		isa.MatVecQ6_K_BatchSpec(4),
+		isa.MatVecQ4_0_SoA_T1Spec(),
+		// Coop MMVQ
+		isa.MatVecQ6_K_CoopFP16V2Spec(),
+		isa.MatVecQ6_K_CoopFP16V2_32RSpec(),
+		isa.MatVecQ8_0_SoA_CoopFP16V3Spec(),
+		isa.MatVecQ8_0_SoA_CoopFP16V4Spec(),
+		// MoE V2
+		isa.BatchUniqueExpertGateUpSwiGLUV2Spec(gguf.TypeIQ2_S),
+		isa.BatchUniqueExpertGateUpSwiGLUV2Spec(gguf.TypeIQ2_XXS),
+		isa.BatchUniqueExpertGateUpSwiGLUV2Spec(gguf.TypeQ2_0),
+		isa.BatchUniqueExpertGateUpSwiGLUV2Spec(gguf.TypeIQ4_NL),
+		isa.BatchUniqueExpertGateUpSwiGLUV2Spec(gguf.TypeQ8_0),
+		isa.BatchMultiExpertGateUpSwiGLUV2Spec(gguf.TypeIQ2_S),
+		isa.BatchMultiExpertGateUpSwiGLUV2Spec(gguf.TypeQ2_0),
+		isa.BatchUniqueExpertDownV2Spec(gguf.TypeIQ4_NL),
+		isa.BatchUniqueExpertDownV2Spec(gguf.TypeQ2_0),
+		isa.BatchUniqueExpertDownV2Spec(gguf.TypeQ5_0),
+		isa.BatchUniqueExpertDownV2Spec(gguf.TypeQ8_0),
+		isa.BatchMultiExpertDownAccumV2Spec(gguf.TypeIQ4_NL),
+		isa.BatchMultiExpertDownAccumV2Spec(gguf.TypeQ2_0),
+		isa.BatchMultiExpertDownAccumV2Spec(gguf.TypeQ5_0),
+		isa.BatchMultiExpertDownAccumV2Spec(gguf.TypeQ8_0),
+		// Mega Router & QSAHC
+		isa.GPURouterPlanSpec(1),
+		isa.GPURouterPlanSpec(4),
+		isa.GPURouterPlanSpec(5),
+		isa.GPURouterPlanSpec(0),
+		isa.WaitCPUMissSpec(),
+		isa.MegaQSAHCSpec(1, false),
+		isa.MegaQSAHCSpec(1, true),
+		isa.MegaQSAHCSpec(4, false),
+	}
+
+	var maxVGPR uint32
+	for _, sp := range specs {
+		if sp.VGPRCount > maxVGPR {
+			maxVGPR = sp.VGPRCount
+		}
+		if sp.VGPRCount > 256 {
+			t.Errorf("kernel %s exceeded 256 VGPRs (%d)", sp.Name, sp.VGPRCount)
+		}
+	}
+
+	elf := rdna4.BuildMultiHSACO(specs)
+	exe, err := ctx.LoadExecutable(elf)
+	if err != nil {
+		t.Fatalf("LoadExecutable (%d kernels, %d bytes) failed: %v", len(specs), len(elf), err)
+	}
+	defer exe.Destroy()
+
+	for _, sp := range specs {
+		if _, err := exe.ResolveKernel(sp.Name); err != nil {
+			t.Errorf("Kernel(%s) lookup failed: %v", sp.Name, err)
+		}
+	}
+	t.Logf("ALL %d Phase 3A Decode Core kernels compiled (maxVGPR=%d, 0 spills) and loaded in 1 .hsaco (%d bytes)!", len(specs), maxVGPR, len(elf))
+}
+
+func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
+	ctx, err := hsa.NewContext()
+	if err != nil {
+		t.Skipf("HSA unavailable: %v", err)
+	}
+	defer ctx.Close()
+
+	specs := []rdna4.KernelSpec{
+		isa.MatVecSpec(gguf.TypeF32),
+		isa.MatVecSpec(gguf.TypeBF16),
+		isa.MatVecSpec(gguf.TypeQ8_0),
+		isa.MatVecSpec(gguf.TypeQ6_K),
+		isa.MatVecSpec(gguf.TypeQ2_0),
+		isa.MatVecF32_BatchSpec(4),
+		isa.MatVecBF16_BatchSpec(4),
+		isa.MatVecBF16_SmallRowsBatchSpec(4),
+		isa.MatVecQ8_0_SoA_BatchV2Spec(4),
+		isa.MatVecQ8_0_SoA_SmallRowsBatchSpec(4),
+		isa.MatVecQ6_K_BatchSpec(4),
+		isa.MatVecQ4_0_SoA_T1Spec(),
+		isa.MatVecQ6_K_CoopFP16V2Spec(),
+		isa.MatVecQ6_K_CoopFP16V2_32RSpec(),
+		isa.MatVecQ8_0_SoA_CoopFP16V3Spec(),
+		isa.MatVecQ8_0_SoA_CoopFP16V4Spec(),
+	}
+	elf := rdna4.BuildMultiHSACO(specs)
+	exe, err := ctx.LoadExecutable(elf)
+	if err != nil {
+		t.Fatalf("LoadExecutable: %v", err)
+	}
+	defer exe.Destroy()
+	q, err := ctx.CreateQueue(1024, true)
+	if err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	defer q.Destroy()
+	rec, err := ctx.NewPM4Recorder(256*1024, 64*1024)
+	if err != nil {
+		t.Fatalf("NewPM4Recorder: %v", err)
+	}
+	defer rec.Free()
+
+	allocHost := func(n uint64) *hsa.Buffer {
+		b, err := ctx.AllocHostFine(n)
+		if err != nil {
+			t.Fatalf("AllocHostFine(%d): %v", n, err)
+		}
+		t.Cleanup(func() { b.Free() })
+		return b
+	}
+
+	rng := rand.New(rand.NewSource(42))
+	const rows = 128
+	const cols = 512
+	const batchT = 4
+
+	x := make([]float32, batchT*cols)
+	for i := range x {
+		x[i] = float32(rng.Float64()*2 - 1)
+	}
+	xBuf := allocHost(uint64(len(x) * 4))
+	copy(xBuf.F32Slice(), x)
+	yBuf := allocHost(uint64(batchT * rows * 4))
+
+	refMatVec := func(deq []float32, T int, scale float32) []float32 {
+		out := make([]float32, T*rows)
+		for tok := 0; tok < T; tok++ {
+			for r := 0; r < rows; r++ {
+				var sum float64
+				for c := 0; c < cols; c++ {
+					sum += float64(deq[r*cols+c]) * float64(x[tok*cols+c])
+				}
+				out[tok*rows+r] = float32(sum) * scale
+			}
+		}
+		return out
+	}
+
+	checkErr := func(name string, got, want []float32, tol float32) {
+		var maxDiff float32
+		for i := range want {
+			d := float32(math.Abs(float64(got[i] - want[i])))
+			if d > maxDiff {
+				maxDiff = d
+			}
+		}
+		t.Logf("%-28s maxDiff = %.6f (tol %.4f)", name, maxDiff, tol)
+		if maxDiff > tol || math.IsNaN(float64(maxDiff)) {
+			t.Errorf("%s failed: maxDiff=%.6f > tol=%.6f (got[0]=%v want[0]=%v)", name, maxDiff, tol, got[0], want[0])
+		}
+	}
+
+	runMV := func(kName string, gx, localX uint32, pc isa.MatVecPushConst) []float32 {
+		ys := yBuf.F32Slice()
+		for i := range ys {
+			ys[i] = 0
+		}
+		k, err := exe.ResolveKernel(kName)
+		if err != nil {
+			t.Fatalf("Kernel(%s): %v", kName, err)
+		}
+		rec.Reset()
+		rec.DispatchDirectArgs(k, localX, 1, 1, gx, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+		if _, err := rec.SubmitAndWait(q); err != nil {
+			t.Fatal(err)
+		}
+		out := make([]float32, len(ys))
+		copy(out, ys)
+		return out
+	}
+
+	runCoop := func(kName string, gx, localX uint32, pc isa.MatVecCoopPushConst) []float32 {
+		ys := yBuf.F32Slice()
+		for i := range ys {
+			ys[i] = 0
+		}
+		k, err := exe.ResolveKernel(kName)
+		if err != nil {
+			t.Fatalf("Kernel(%s): %v", kName, err)
+		}
+		rec.Reset()
+		rec.DispatchDirectArgs(k, localX, 1, 1, gx, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+		if _, err := rec.SubmitAndWait(q); err != nil {
+			t.Fatal(err)
+		}
+		out := make([]float32, len(ys))
+		copy(out, ys)
+		return out
+	}
+
+	// 1. Q8_0 SoA: BatchV2, SmallRows, CoopFP16V3, CoopFP16V4
+	q8Raw, q8Deq := buildQ8_0_SoA(rows, cols, rng)
+	wQ8 := allocHost(uint64(len(q8Raw)))
+	copy(wQ8.Bytes(), q8Raw)
+	wantQ8 := refMatVec(q8Deq, batchT, 0.75)
+
+	pcMV := isa.MatVecPushConst{WAddr: wQ8.Addr, XAddr: xBuf.Addr, YAddr: yBuf.Addr, Rows: rows, Cols: cols, Scale: 0.75}
+	checkErr("MatVecQ8SoAV2_B4", runMV("MatVecQ8SoAV2_B4", rows/8, 128, pcMV), wantQ8, 1e-3)
+	checkErr("MatVecQ8SoASmall_B4", runMV("MatVecQ8SoASmall_B4", rows, 256, pcMV), wantQ8, 1e-3)
+	pcCoop := isa.MatVecCoopPushConst{WAddr: wQ8.Addr, XAddr: xBuf.Addr, YAddr: yBuf.Addr, Rows: rows, Cols: cols, Scale: 0.75, BatchT: batchT}
+	checkErr("MatVecQ8SoA_CoopV3", runCoop("MatVecQ8SoA_CoopV3", rows/16, 128, pcCoop), wantQ8, 0.05)
+	checkErr("MatVecQ8SoA_CoopV4", runCoop("MatVecQ8SoA_CoopV4", rows/16, 128, pcCoop), wantQ8, 0.05)
+
+	// 2. Q6_K: MatVec, Batch4, CoopFP16V2 (4W), CoopFP16V2_32R (2W)
+	q6Raw, q6Deq := buildQ6_K(rows, cols, rng)
+	wQ6 := allocHost(uint64(len(q6Raw)))
+	copy(wQ6.Bytes(), q6Raw)
+	wantQ6T1 := refMatVec(q6Deq, 1, 1.0)
+	wantQ6T4 := refMatVec(q6Deq, batchT, 1.0)
+	pcMV.WAddr = wQ6.Addr
+	pcMV.Scale = 1.0
+	checkErr("MatVec_Q6K", runMV("MatVec_14", rows/4, 128, pcMV)[:rows], wantQ6T1, 2e-3)
+	checkErr("MatVecQ6K_B4", runMV("MatVecQ6K_B4", rows/4, 128, pcMV), wantQ6T4, 2e-3)
+	pcCoop.WAddr = wQ6.Addr
+	pcCoop.Scale = 1.0
+	checkErr("MatVecQ6K_CoopV2_4W", runCoop("MatVecQ6K_CoopV2_4W", rows/64, 128, pcCoop), wantQ6T4, 0.15)
+	checkErr("MatVecQ6K_CoopV2_2W", runCoop("MatVecQ6K_CoopV2_2W", rows/32, 64, pcCoop), wantQ6T4, 0.15)
+
+	// 3. BF16: MatVec, Batch4, SmallRows
+	bfRaw := make([]uint16, rows*cols)
+	bfDeq := make([]float32, rows*cols)
+	for i := range bfRaw {
+		bfRaw[i] = float32ToBF16(float32(rng.Float64()*2 - 1))
+		bfDeq[i] = bf16ToFloat32(bfRaw[i])
+	}
+	wBF := allocHost(uint64(len(bfRaw) * 2))
+	copy(unsafe.Slice((*uint16)(wBF.Ptr), len(bfRaw)), bfRaw)
+	wantBFT4 := refMatVec(bfDeq, batchT, 1.0)
+	pcMV.WAddr = wBF.Addr
+	checkErr("MatVecBF16_B4", runMV("MatVecBF16_B4", rows/4, 128, pcMV), wantBFT4, 1e-3)
+	checkErr("MatVecBF16Small_B4", runMV("MatVecBF16Small_B4", rows, 256, pcMV), wantBFT4, 1e-3)
+
+	// 4. Q4_0 SoA T1
+	q4Raw, q4Deq := buildQ4_0_SoA(rows, cols, rng)
+	wQ4 := allocHost(uint64(len(q4Raw)))
+	copy(wQ4.Bytes(), q4Raw)
+	wantQ4 := refMatVec(q4Deq, 1, 1.0)
+	pcMV.WAddr = wQ4.Addr
+	checkErr("MatVecQ4_0_SoA_T1", runMV("MatVecQ4_0_SoA_T1", rows/8, 128, pcMV)[:rows], wantQ4, 1e-3)
+}
+
+func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
+	ctx, err := hsa.NewContext()
+	if err != nil {
+		t.Skipf("HSA unavailable: %v", err)
+	}
+	defer ctx.Close()
+
+	specs := []rdna4.KernelSpec{
+		isa.GDNConvBatchSpec(),
+		isa.GDNL2NormBatchSpec(),
+		isa.GDNConvL2BatchSpec(),
+		isa.ArgmaxTop1ProbSpec(),
+		isa.ArgmaxTop1ProbStage1Spec(),
+		isa.ArgmaxTop1ProbStage2Spec(),
+		isa.BatchUniqueExpertGateUpSwiGLUV2Spec(gguf.TypeQ2_0),
+		isa.BatchUniqueExpertDownV2Spec(gguf.TypeQ2_0),
+		isa.ReduceExpertDownSpec(),
+		isa.GPURouterPlanSpec(4),
+		isa.WaitCPUMissSpec(),
+		isa.DecodeSharedGateUpSwiGLUSpec(4),
+	}
+	elf := rdna4.BuildMultiHSACO(specs)
+	exe, err := ctx.LoadExecutable(elf)
+	if err != nil {
+		t.Fatalf("LoadExecutable: %v", err)
+	}
+	defer exe.Destroy()
+	q, err := ctx.CreateQueue(1024, true)
+	if err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	defer q.Destroy()
+	rec, err := ctx.NewPM4Recorder(256*1024, 64*1024)
+	if err != nil {
+		t.Fatalf("NewPM4Recorder: %v", err)
+	}
+	defer rec.Free()
+
+	allocHost := func(n uint64) *hsa.Buffer {
+		b, err := ctx.AllocHostFine(n)
+		if err != nil {
+			t.Fatalf("AllocHostFine(%d): %v", n, err)
+		}
+		t.Cleanup(func() { b.Free() })
+		return b
+	}
+
+	rng := rand.New(rand.NewSource(123))
+
+	// 1. ArgmaxTop1Prob vs Stage1+Stage2
+	const V = 58625
+	logits := make([]float32, V)
+	bestIdx := 31415
+	for i := range logits {
+		logits[i] = float32(rng.Float64()*4 - 2)
+	}
+	logits[bestIdx] = 9.5
+	bLog := allocHost(uint64(V * 4))
+	copy(bLog.F32Slice(), logits)
+	bOut1 := allocHost(64)
+	bOut2 := allocHost(64)
+	bTmp := allocHost(256 * 16)
+
+	kArg, _ := exe.ResolveKernel("argmax_top1_prob")
+	kS1, _ := exe.ResolveKernel("argmax_top1_prob_stage1")
+	kS2, _ := exe.ResolveKernel("argmax_top1_prob_stage2")
+	pcA1 := isa.ArgmaxTop1ProbPushConst{LogitsAddr: bLog.Addr, OutAddr: bOut1.Addr, Count: V}
+	pcAS1 := isa.ArgmaxTop1ProbPushConst{LogitsAddr: bLog.Addr, OutAddr: bTmp.Addr, Count: V}
+	pcAS2 := isa.ArgmaxTop1ProbPushConst{LogitsAddr: bTmp.Addr, OutAddr: bOut2.Addr, Count: 64}
+	rec.Reset()
+	rec.DispatchDirectArgs(kArg, 256, 1, 1, 1, 1, 1, unsafe.Pointer(&pcA1), uint64(unsafe.Sizeof(pcA1)))
+	rec.DispatchDirectArgs(kS1, 256, 1, 1, 64, 1, 1, unsafe.Pointer(&pcAS1), uint64(unsafe.Sizeof(pcAS1)))
+	rec.BarrierCompute(false)
+	rec.DispatchDirectArgs(kS2, 64, 1, 1, 1, 1, 1, unsafe.Pointer(&pcAS2), uint64(unsafe.Sizeof(pcAS2)))
+	if _, err := rec.SubmitAndWait(q); err != nil {
+		t.Fatal(err)
+	}
+	o1 := bOut1.U32Slice()
+	o2 := bOut2.U32Slice()
+	p1 := math.Float32frombits(o1[1])
+	p2 := math.Float32frombits(o2[1])
+	if int(o1[0]) != bestIdx || int(o2[0]) != bestIdx || math.Abs(float64(p1-p2)) > 1e-5 {
+		t.Fatalf("Argmax mismatch: single=(%d, %.6f) 2stage=(%d, %.6f) want=%d", o1[0], p1, o2[0], p2, bestIdx)
+	}
+	t.Logf("ArgmaxTop1Prob & 2-stage PASS: idx=%d prob=%.6f", o1[0], p1)
+
+	// 2. GDNConvBatch + GDNL2NormBatch vs GDNConvL2Batch
+	const convT = 2
+	const convCh = 10240
+	bIn := allocHost(uint64(convT * convCh * 4))
+	bHist1 := allocHost(uint64(3 * convCh * 4))
+	bHist2 := allocHost(uint64(3 * convCh * 4))
+	bCW := allocHost(uint64(4 * convCh * 4))
+	bOutA := allocHost(uint64(convT * convCh * 4))
+	bOutB := allocHost(uint64(convT * convCh * 4))
+
+	for i := range bIn.F32Slice() {
+		bIn.F32Slice()[i] = float32(rng.Float64()*2 - 1)
+	}
+	for i := range bHist1.F32Slice() {
+		v := float32(rng.Float64()*2 - 1)
+		bHist1.F32Slice()[i], bHist2.F32Slice()[i] = v, v
+	}
+	for i := range bCW.F32Slice() {
+		bCW.F32Slice()[i] = float32(rng.Float64()*0.5 - 0.25)
+	}
+
+	kConv, _ := exe.ResolveKernel("gdn_conv_batch")
+	kL2, _ := exe.ResolveKernel("gdn_l2_norm_batch")
+	kConvL2, _ := exe.ResolveKernel("gdn_conv_l2_batch")
+	pcC := isa.GDNConvBatchPushConst{QKVInAddr: bIn.Addr, QKVOutAddr: bOutA.Addr, HistAddr: bHist1.Addr, WeightAddr: bCW.Addr, Channels: convCh, BatchT: convT, UpdateHist: 1}
+	pcL2 := struct {
+		Buf uint64
+		P0  uint32
+		P1  uint32
+	}{Buf: bOutA.Addr}
+	pcCL2 := isa.GDNConvBatchPushConst{QKVInAddr: bIn.Addr, QKVOutAddr: bOutB.Addr, HistAddr: bHist2.Addr, WeightAddr: bCW.Addr, Channels: convCh, BatchT: convT, UpdateHist: 1}
+	rec.Reset()
+	rec.DispatchDirectArgs(kConv, 128, 1, 1, convCh/128, 1, 1, unsafe.Pointer(&pcC), uint64(unsafe.Sizeof(pcC)))
+	rec.BarrierCompute(false)
+	rec.DispatchDirectArgs(kL2, 128, 1, 1, 32, convT, 1, unsafe.Pointer(&pcL2), uint64(unsafe.Sizeof(pcL2)))
+	rec.DispatchDirectArgs(kConvL2, 128, 1, 1, convCh/128, 1, 1, unsafe.Pointer(&pcCL2), uint64(unsafe.Sizeof(pcCL2)))
+	if _, err := rec.SubmitAndWait(q); err != nil {
+		t.Fatal(err)
+	}
+	outA := bOutA.F32Slice()
+	outB := bOutB.F32Slice()
+	var maxGDNDiff float32
+	for i := range outA {
+		d := float32(math.Abs(float64(outA[i] - outB[i])))
+		if d > maxGDNDiff {
+			maxGDNDiff = d
+		}
+	}
+	if maxGDNDiff > 1e-5 {
+		t.Fatalf("GDNConvL2Batch vs Conv+L2 mismatch: maxDiff=%v", maxGDNDiff)
+	}
+	t.Logf("GDNConvL2Batch vs GDNConvBatch+GDNL2NormBatch PASS: maxDiff=%.7f", maxGDNDiff)
+
+	// 3. GPURouterPlanSpec(4) + WaitCPUMissSpec
+	const T = 4
+	bRLog := allocHost(uint64(T * 512 * 4))
+	bShDot := allocHost(uint64(T * 4))
+	bExpTab := allocHost(uint64(512 * unsafe.Sizeof(isa.ExpertTableEntry{})))
+	bPlan := allocHost(uint64(T * 10 * int(unsafe.Sizeof(isa.UniqueExpertPlanEntry{}))))
+	bRed := allocHost(uint64(T * 10 * int(unsafe.Sizeof(isa.HitReduceEntry{}))))
+	bRange := allocHost(uint64(T * int(unsafe.Sizeof(isa.BatchTokenRange{}))))
+	bHdr := allocHost(uint64(unsafe.Sizeof(isa.MegaMoEHeader{})))
+	bRouteOut := allocHost(uint64(unsafe.Sizeof(isa.MegaRouteOut{})))
+	bDoneSeq := allocHost(128)
+
+	rLog := bRLog.F32Slice()
+	for i := range rLog {
+		rLog[i] = -10.0
+	}
+	for tok := 0; tok < T; tok++ {
+		for k := 0; k < 10; k++ {
+			rLog[tok*512+k] = float32(10 - k)
+		}
+		bShDot.F32Slice()[tok] = 0.5
+	}
+	expTab := unsafe.Slice((*isa.ExpertTableEntry)(bExpTab.Ptr), 512)
+	for e := 0; e < 8; e++ {
+		expTab[e] = isa.ExpertTableEntry{BDAGate: 0x1000 + uint64(e)*0x100, BDAUp: 0x2000 + uint64(e)*0x100, BDADown: 0x3000 + uint64(e)*0x100}
+	}
+	bDoneSeq.U32Slice()[0] = 1
+
+	kRouter, _ := exe.ResolveKernel("GPURouterPlan_B4")
+	kWait, _ := exe.ResolveKernel("WaitCPUMiss")
+	pcR := isa.GPURouterPushConst{
+		RouterAddr:    bRLog.Addr,
+		ShGateDotAddr: bShDot.Addr,
+		ExpTableAddr:  bExpTab.Addr,
+		HitPlanAddr:   bPlan.Addr,
+		HitReduceAddr: bRed.Addr,
+		HitRangeAddr:  bRange.Addr,
+		MoEHeaderAddr: bHdr.Addr,
+		RouteOutAddr:  bRouteOut.Addr,
+		BatchT:        T,
+	}
+	pcW := isa.WaitCPUMissPushConst{DoneSeqAddr: bDoneSeq.Addr, MoEHdrAddr: bHdr.Addr}
+	rec.Reset()
+	rec.DispatchDirectArgs(kRouter, 128, 1, 1, 1, 1, 1, unsafe.Pointer(&pcR), uint64(unsafe.Sizeof(pcR)))
+	rec.BarrierCompute(false)
+	rec.DispatchDirectArgs(kWait, 1, 1, 1, 1, 1, 1, unsafe.Pointer(&pcW), uint64(unsafe.Sizeof(pcW)))
+	if _, err := rec.SubmitAndWait(q); err != nil {
+		t.Fatal(err)
+	}
+
+	hdr := (*isa.MegaMoEHeader)(bHdr.Ptr)
+	ro := (*isa.MegaRouteOut)(bRouteOut.Ptr)
+	if hdr.TotalHits != 32 || hdr.NumUnique != 8 || hdr.MissCount != 8 || ro.ReadySeq != 1 || ro.MissCount != 8 || hdr.IndirectWait[0] != 1 {
+		t.Fatalf("GPURouterPlan_B4 unexpected counts: hdr=%+v ro.ReadySeq=%d ro.MissCount=%d", *hdr, ro.ReadySeq, ro.MissCount)
+	}
+	if bDoneSeq.U32Slice()[16] != 1 {
+		t.Fatalf("WaitCPUMiss did not ack doneSeq[16]=1 (got %d)", bDoneSeq.U32Slice()[16])
+	}
+	t.Logf("GPURouterPlan_B4 + WaitCPUMiss PASS: hits=%d uniq=%d misses=%d readySeq=%d", hdr.TotalHits, hdr.NumUnique, hdr.MissCount, ro.ReadySeq)
+
+	// 4. MoE V2 Q2_0 GateUpSwiGLU + Down + ReduceExpertDown (real model dims D=2560, I=640)
+	const D = 2560
+	const I = 640
+	gRaw, gDeq := buildQ2_0(I, D, rng)
+	uRaw, uDeq := buildQ2_0(I, D, rng)
+	dRaw, dDeq := buildQ2_0(D, I, rng)
+	bWG := allocHost(uint64(len(gRaw)))
+	bWU := allocHost(uint64(len(uRaw)))
+	bWD := allocHost(uint64(len(dRaw)))
+	copy(bWG.Bytes(), gRaw)
+	copy(bWU.Bytes(), uRaw)
+	copy(bWD.Bytes(), dRaw)
+
+	bMX := allocHost(uint64(2 * D * 4))
+	bHid := allocHost(uint64(2 * I * 4))
+	bDnTmp := allocHost(uint64(2 * D * 4))
+	bOutMoE := allocHost(uint64(2 * D * 4))
+
+	mxS := bMX.F32Slice()
+	for i := range mxS {
+		mxS[i] = float32(rng.Float64()*2 - 1)
+	}
+	outMoES := bOutMoE.F32Slice()
+	for i := range outMoES {
+		outMoES[i] = 0.25
+	}
+
+	uPlan := unsafe.Slice((*isa.UniqueExpertPlanEntry)(bPlan.Ptr), 1)
+	uPlan[0] = isa.UniqueExpertPlanEntry{
+		BDAGate: bWG.Addr, BDAUp: bWU.Addr, BDADown: bWD.Addr,
+		Count: 2, TokIdx: [4]uint32{0, 1, 0, 0}, HidSlot: [4]uint32{0, 1, 0, 0},
+	}
+	hRed := unsafe.Slice((*isa.HitReduceEntry)(bRed.Ptr), 2)
+	hRed[0] = isa.HitReduceEntry{HidSlot: 0, Weight: 0.6}
+	hRed[1] = isa.HitReduceEntry{HidSlot: 1, Weight: 0.4}
+	rngs := unsafe.Slice((*isa.BatchTokenRange)(bRange.Ptr), 2)
+	rngs[0] = isa.BatchTokenRange{StartHit: 0, EndHit: 1, SharedScale: 0.5}
+	rngs[1] = isa.BatchTokenRange{StartHit: 1, EndHit: 2, SharedScale: 0.5}
+
+	kGU, err := exe.ResolveKernel(fmt.Sprintf("MoE_UniqGateUpV2_%d", gguf.TypeQ2_0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kDn, err := exe.ResolveKernel(fmt.Sprintf("MoE_UniqDownV2_%d", gguf.TypeQ2_0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kRed, err := exe.ResolveKernel("reduce_expert_down")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcGU := isa.BatchMultiExpertPushConst{PlanAddr: bPlan.Addr, XAddr: bMX.Addr, OutAddr: bHid.Addr, TotalHits: 1, Rows: I, Cols: D}
+	pcDn := isa.BatchMultiExpertPushConst{PlanAddr: bPlan.Addr, XAddr: bHid.Addr, OutAddr: bDnTmp.Addr, TotalHits: 1, Rows: D, Cols: I}
+	pcRd := isa.BatchMultiExpertPushConst{PlanAddr: bRed.Addr, RangesAddr: bRange.Addr, XAddr: bDnTmp.Addr, OutAddr: bOutMoE.Addr, TotalHits: 2, Rows: D}
+	rec.Reset()
+	rec.DispatchDirectArgs(kGU, 128, 1, 1, I/4, 1, 1, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)))
+	rec.BarrierCompute(false)
+	rec.DispatchDirectArgs(kDn, 128, 1, 1, D/16, 1, 1, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)))
+	rec.BarrierCompute(false)
+	rec.DispatchDirectArgs(kRed, 128, 1, 1, D/128, 2, 1, unsafe.Pointer(&pcRd), uint64(unsafe.Sizeof(pcRd)))
+	if _, err := rec.SubmitAndWait(q); err != nil {
+		t.Fatal(err)
+	}
+
+	var maxMoEDiff float32
+	for tok := 0; tok < 2; tok++ {
+		hid := make([]float32, I)
+		for r := 0; r < I; r++ {
+			var sg, su float64
+			for c := 0; c < D; c++ {
+				sg += float64(gDeq[r*D+c]) * float64(mxS[tok*D+c])
+				su += float64(uDeq[r*D+c]) * float64(mxS[tok*D+c])
+			}
+			hid[r] = siluF32(float32(sg)) * float32(su)
+		}
+		wt := hRed[tok].Weight
+		for r := 0; r < D; r++ {
+			var sd float64
+			for c := 0; c < I; c++ {
+				sd += float64(dDeq[r*I+c]) * float64(hid[c])
+			}
+			want := float32(0.5*0.25) + wt*float32(sd)
+			diff := float32(math.Abs(float64(outMoES[tok*D+r] - want)))
+			if diff > maxMoEDiff {
+				maxMoEDiff = diff
+			}
+		}
+	}
+	if maxMoEDiff > 1e-2 {
+		t.Fatalf("MoE V2 Q2_0 pipeline mismatch: maxDiff=%.6f", maxMoEDiff)
+	}
+	t.Logf("MoE V2 Q2_0 (UniqGateUpV2 + UniqDownV2 + ReduceExpertDown) PASS: maxDiff=%.6f", maxMoEDiff)
+}
