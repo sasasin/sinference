@@ -349,6 +349,10 @@ func PrefillMTPEmbNormF16Spec() rdna4.KernelSpec {
 // PrefillHCWriteNormQ16Spec fuses HC residual write + in-register ESP + Q16 compression + RMSNorm across all 4 streams.
 // Grid = (T, 1, 1), localX = 160.
 func PrefillHCWriteNormQ16Spec() rdna4.KernelSpec {
+	return BuildPrefillHCWriteNormQ16RawSpec()
+}
+
+func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 	const localX = 160
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,

@@ -52,7 +52,15 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 	//     b+14..b+29 : vX0[0..15] (4 tokens x Vec4F32, or 4 words of T=1)
 	//     b+30..b+45 : vX1[0..15] (ping-pong when batchT > 1)
 	//     invariants : vLid, vQsOff, vScOff, vXOff, vTmp0, vTmp1
+	// Keep exact FP32 VFmacF32 across all batchT so T=4..8 matches T=1 bit-for-bit (Gate A),
+	// since HCDownSiLU is GDDR6 bandwidth-bound at T<=8 anyway (~10.6 us at T=4, ~18.5 us at T=6).
+	useVDot2 := false
 	b := uint32(batchT)
+	var vDot uint32
+	if useVDot2 {
+		vDot = b
+		b += uint32(batchT)
+	}
 	vPrefQ := b + 0
 	vPrefD := b + 4
 	vCurQ := b + 5
@@ -76,7 +84,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		vXOff = b + 49
 		vTmp0 = b + 50
 		vTmp1 = b + 51
-		vgprCount = ((b + 52 + 7) / 8) * 8 // <= 64 VGPRs for batchT<=8!
+		vgprCount = ((b + 52 + 7) / 8) * 8 // <= 72 VGPRs for batchT<=8 (still W/SM=16!)
 	}
 
 	ldsBytes := uint32(batchT * 16)
@@ -134,7 +142,6 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		a.GlobalLoadB128Ex(q, vQsOff, sQsLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 		a.GlobalLoadU16(d, vScOff, sScLo, 0)
 	}
-	useVDot2 := batchT >= 4
 	emitDecodeWord := func(w uint32) {
 		for k := uint32(0); k < 4; k++ {
 			a.VBfeI32(vR+k, rdna4.VReg(vCurQ+w), rdna4.SImm(k*8), rdna4.SImm(8))
@@ -173,6 +180,20 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 			a.GlobalLoadB128(vDst+dt*4, vXOff, sTokXLo, off)
 		}
 	}
+	emitZeroDots := func() {
+		if useVDot2 {
+			for t := uint32(0); t < uint32(batchT); t++ {
+				a.VMovB32(vDot+t, rdna4.SImm(0))
+			}
+		}
+	}
+	emitApplyScaleDots := func() {
+		if useVDot2 {
+			for t := uint32(0); t < uint32(batchT); t++ {
+				a.VFmacF32(t, rdna4.VReg(vCurD), vDot+t)
+			}
+		}
+	}
 	emitFMAToks := func(vSrc uint32, tBase uint32) {
 		for dt := uint32(0); dt < 4; dt++ {
 			t := tBase + dt
@@ -182,10 +203,8 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 			if useVDot2 {
 				a.VCvtPkRtzF16F32(vR+2, rdna4.VReg(vSrc+dt*4+0), vSrc+dt*4+1)
 				a.VCvtPkRtzF16F32(vR+3, rdna4.VReg(vSrc+dt*4+2), vSrc+dt*4+3)
-				a.VMovB32(vTmp0, rdna4.SImm(0))
-				a.VDot2F32F16(vTmp0, rdna4.VReg(vR+0), rdna4.VReg(vR+2), rdna4.VReg(vTmp0))
-				a.VDot2F32F16(vTmp0, rdna4.VReg(vR+1), rdna4.VReg(vR+3), rdna4.VReg(vTmp0))
-				a.VFmacF32(t, rdna4.VReg(vCurD), vTmp0)
+				a.VDot2F32F16(vDot+t, rdna4.VReg(vR+0), rdna4.VReg(vR+2), rdna4.VReg(vDot+t))
+				a.VDot2F32F16(vDot+t, rdna4.VReg(vR+1), rdna4.VReg(vR+3), rdna4.VReg(vDot+t))
 			} else {
 				for k := uint32(0); k < 4; k++ {
 					a.VFmacF32(t, rdna4.VReg(vR+k), vSrc+dt*4+k)
@@ -245,6 +264,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		}
 	} else if batchT <= 4 {
 		a.VCvtF32F16E64(vCurD, rdna4.VReg(vCurD), false)
+		emitZeroDots()
 		emitLoadToks(vX0, 0, 0)
 		emitLoadToks(vX1, 0, 1)
 		emitDecodeWord(0)
@@ -274,9 +294,11 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		a.SWaitLoadCnt(0)
 		a.Label("bat_wait_done")
 		emitFMAToks(vX1, 0)
+		emitApplyScaleDots()
 	} else {
 		// batchT in 5..16: zero-stall ping-pong + deferred GDDR6 weight prefetch!
 		a.VCvtF32F16E64(vCurD, rdna4.VReg(vCurD), false)
+		emitZeroDots()
 		emitLoadToks(vX0, 0, 0)
 		emitLoadToks(vX1, 4, 0)
 		emitDecodeWord(0)
@@ -324,6 +346,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 			}
 			emitFMAToks(vX1, 4)
 		}
+		emitApplyScaleDots()
 	}
 
 	a.SAddCoU32Lit(sCurXLo, sCurXLo, 8192)
@@ -360,6 +383,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 	} else {
 		a.SWaitLoadCnt(0)
 		a.VCvtF32F16E64(vCurD, rdna4.VReg(vCurD), false)
+		emitZeroDots()
 		for w := uint32(0); w < 4; w++ {
 			emitDecodeWord(w)
 			for tBase := uint32(0); tBase < uint32(batchT); tBase += 4 {
@@ -368,6 +392,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 				emitFMAToks(vX0, tBase)
 			}
 		}
+		emitApplyScaleDots()
 	}
 	a.Label("tail_restore")
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)

@@ -10,7 +10,7 @@ import (
 
 // MoEDownTailNTile returns the N-tile width for GroupedFusedMoEDownS8V2TailSpec(dType).
 func MoEDownTailNTile(dType gguf.TensorType) uint32 {
-	if dType == gguf.TypeIQ4_NL {
+	if dType == gguf.TypeIQ4_NL || dType == gguf.TypeQ5_0 {
 		return 128
 	}
 	return 256
@@ -511,7 +511,7 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 
 // GroupedFusedMoEDownS8V2TailSpec dispatches the fastest M64 tail-tile Down kernel per dtype.
 func GroupedFusedMoEDownS8V2TailSpec(dType gguf.TensorType) rdna4.KernelSpec {
-	if dType == gguf.TypeIQ4_NL || dType == gguf.TypeQ2_0 {
+	if dType == gguf.TypeIQ4_NL || dType == gguf.TypeQ2_0 || dType == gguf.TypeQ5_0 {
 		return BuildGroupedFusedMoEDownRawSpec(dType, true)
 	}
 	return groupedFusedMoEDownS8V2TailM64N256Spec(dType)

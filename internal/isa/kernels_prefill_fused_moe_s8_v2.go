@@ -695,7 +695,7 @@ func groupedFusedMoEGateUpS8V2Spec(gType gguf.TensorType, quantBlk int, mTile in
 // GroupedFusedMoEDownS8V2Spec builds the M_tile=128 x N_tile=128 Grouped Fused MoE Down kernel.
 // Grid = (ceil(N/128) = 20, TotalMTiles, 1), localX = 256.
 func GroupedFusedMoEDownS8V2Spec(dType gguf.TensorType) rdna4.KernelSpec {
-	if dType == gguf.TypeIQ4_NL || dType == gguf.TypeQ2_0 {
+	if dType == gguf.TypeIQ4_NL || dType == gguf.TypeQ2_0 || dType == gguf.TypeQ5_0 {
 		return BuildGroupedFusedMoEDownRawSpec(dType, false)
 	}
 	const localX = 256
@@ -1159,6 +1159,10 @@ func GroupedFusedMoEDownS8V2Spec(dType gguf.TensorType) rdna4.KernelSpec {
 // MoEWaveReduceF16Q16Spec fuses MoEWaveReduceF16 + per-32-col signed 15-bit Q16 compression.
 // Grid = (ceil(Cols/1280) = 2, UCount, 1), localX = 160.
 func MoEWaveReduceF16Q16Spec() rdna4.KernelSpec {
+	return BuildMoEWaveReduceF16Q16RawSpec()
+}
+
+func moeWaveReduceF16Q16IRSpec() rdna4.KernelSpec {
 	const localX = 160
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
