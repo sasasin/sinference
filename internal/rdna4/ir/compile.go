@@ -14,17 +14,19 @@ func (b *Builder) Compile() (rdna4.KernelSpec, error) {
 		return rdna4.KernelSpec{}, err
 	}
 	c := &compiler{
-		b:        b,
-		a:        rdna4.NewAsm(),
-		vReg:     make([]int, len(b.vals)),
-		sReg:     make([]int, len(b.vals)),
-		argSReg:  make([]int, len(b.vals)),
-		localReg: make([]int, len(b.locals)),
+		b:          b,
+		a:          rdna4.NewAsm(),
+		vReg:       make([]int, len(b.vals)),
+		sReg:       make([]int, len(b.vals)),
+		argSReg:    make([]int, len(b.vals)),
+		localAlias: make([]int, len(b.vals)),
+		localReg:   make([]int, len(b.locals)),
 	}
 	for i := range c.vReg {
 		c.vReg[i] = -1
 		c.sReg[i] = -1
 		c.argSReg[i] = -1
+		c.localAlias[i] = -1
 	}
 	for i := range c.localReg {
 		c.localReg[i] = -1
@@ -107,15 +109,20 @@ type argLoadEntry struct {
 }
 
 type compiler struct {
-	b        *Builder
-	a        *rdna4.Asm
-	vReg     []int // Val -> base VGPR (or -1)
-	sReg     []int // Val(TBool) -> SGPR (or -1)
-	argSReg  []int // Val(OpArgLoad) -> prologue SGPR (or -1)
-	argLoads []argLoadEntry
-	localReg []int // LocalID -> base VGPR (or SGPR if TBool)
+	b          *Builder
+	a          *rdna4.Asm
+	vReg       []int // Val -> base VGPR (or -1)
+	sReg       []int // Val(TBool) -> SGPR (or -1)
+	argSReg    []int // Val(OpArgLoad) -> prologue SGPR (or -1)
+	localAlias []int // Val -> LocalID when coalesced directly into localReg (or -1)
+	localReg   []int // LocalID -> base VGPR (or SGPR if TBool)
+	argLoads   []argLoadEntry
 
-	vtBase  uint32 // start of compiler scratch VGPRs (12 regs: vt0..vt11)
+	hasWMMA    bool   // true if kernel uses WMMALoad/Store (caches laneIdx & halfK in prologue)
+	wmmaLaneV  uint32 // cached v0 & 15
+	wmmaHalfKV uint32 // cached ((v0 >> 4) & 1) << 3
+
+	vtBase  uint32 // start of compiler scratch VGPRs
 	stBase  uint32 // start of compiler scratch SGPRs (8 regs: st0..st7)
 	cfSBase uint32 // start of control-flow SGPR stack
 	cfSTop  uint32
@@ -124,6 +131,114 @@ type compiler struct {
 
 	cfStack []cfFrame
 	lblSeq  int
+
+	// Deferred waitcnt tracking (FIFO hardware counters for loadcnt and dscnt).
+	loadSeq       uint64
+	loadWaitedSeq uint64
+	dsSeq         uint64
+	dsWaitedSeq   uint64
+	vgprLoadSeq   [256]uint64
+	vgprDSSeq     [256]uint64
+}
+
+func (c *compiler) markLoadDst(base, width uint32) {
+	c.loadSeq++
+	for i := uint32(0); i < width; i++ {
+		if base+i < 256 {
+			c.vgprLoadSeq[base+i] = c.loadSeq
+		}
+	}
+}
+
+func (c *compiler) markDSDst(base, width uint32) {
+	c.dsSeq++
+	for i := uint32(0); i < width; i++ {
+		if base+i < 256 {
+			c.vgprDSSeq[base+i] = c.dsSeq
+		}
+	}
+}
+
+func (c *compiler) recordDSOp() {
+	c.dsSeq++
+}
+
+func (c *compiler) waitVGPRRange(base, width uint32) {
+	var needLoad, needDS uint64
+	for i := uint32(0); i < width; i++ {
+		r := base + i
+		if r >= 256 {
+			continue
+		}
+		if s := c.vgprLoadSeq[r]; s > needLoad {
+			needLoad = s
+		}
+		if s := c.vgprDSSeq[r]; s > needDS {
+			needDS = s
+		}
+	}
+	if needLoad > c.loadWaitedSeq {
+		rem := c.loadSeq - needLoad
+		if rem > 62 {
+			rem = 0
+		}
+		c.a.SWaitLoadCnt(uint16(rem))
+		c.loadWaitedSeq = c.loadSeq - rem
+	}
+	if needDS > c.dsWaitedSeq {
+		rem := c.dsSeq - needDS
+		if rem > 62 {
+			rem = 0
+		}
+		c.a.SWaitDSCnt(uint16(rem))
+		c.dsWaitedSeq = c.dsSeq - rem
+	}
+}
+
+func (c *compiler) flushLoadWait() {
+	if c.loadSeq > c.loadWaitedSeq {
+		c.a.SWaitLoadCnt(0)
+		c.loadWaitedSeq = c.loadSeq
+	}
+}
+
+func (c *compiler) flushDSWait() {
+	if c.dsSeq > c.dsWaitedSeq {
+		c.a.SWaitDSCnt(0)
+		c.dsWaitedSeq = c.dsSeq
+	}
+}
+
+func (c *compiler) flushAllWaits() {
+	c.flushLoadWait()
+	c.flushDSWait()
+}
+
+func (c *compiler) waitBeforeInst(in *Inst) {
+	// Wait for all source VGPR operands to be ready (RAW hazard).
+	for _, arg := range in.Args {
+		if arg != 0 && c.vReg[arg] >= 0 {
+			c.waitVGPRRange(uint32(c.vReg[arg]), uint32(c.b.vals[arg].typ.VGPRWidth()))
+		}
+	}
+	if in.Op == OpLocalLoad && c.b.locals[in.LocalID] != TBool {
+		c.waitVGPRRange(uint32(c.localReg[in.LocalID]), uint32(c.b.locals[in.LocalID].VGPRWidth()))
+	}
+	// Wait for destination VGPRs to avoid WAW hazard with an older in-flight load.
+	if in.Dst != 0 && c.vReg[in.Dst] >= 0 {
+		c.waitVGPRRange(uint32(c.vReg[in.Dst]), uint32(c.b.vals[in.Dst].typ.VGPRWidth()))
+	}
+	if in.Op == OpLocalStore && c.b.locals[in.LocalID] != TBool {
+		c.waitVGPRRange(uint32(c.localReg[in.LocalID]), uint32(c.b.locals[in.LocalID].VGPRWidth()))
+	}
+	// Flush before control-flow changes, atomics, or DS-using subgroup ops.
+	switch in.Op {
+	case OpIf, OpLoop, OpBreak, OpContinue, OpReturn, OpGlobalAtomic, OpSharedAtomic:
+		c.flushAllWaits()
+	case OpSubgroupFAdd, OpSubgroupFMax, OpSubgroupUAdd, OpSubgroupUMin,
+		OpSubgroupShuffle, OpSubgroupShuffleXor, OpSubgroupExclusiveAddU32, OpSubgroupInclusiveAddF32:
+		c.flushDSWait()
+	}
 }
 
 func (c *compiler) nextLabel(prefix string) string {
@@ -167,6 +282,179 @@ func (c *compiler) allocateRegisters() error {
 	nVals := len(c.b.vals)
 	nLocals := len(c.b.locals)
 
+	// Pre-pass: count Val uses, detect WMMA & heavy-scratch ops, and identify safe Local coalescing.
+	useCount := make([]int, nVals)
+	hasHeavyScratch := false
+	var scanFeatures func(insts []Inst)
+	scanFeatures = func(insts []Inst) {
+		for i := range insts {
+			in := &insts[i]
+			for _, arg := range in.Args {
+				if arg != 0 {
+					useCount[arg]++
+				}
+			}
+			switch in.Op {
+			case OpWMMALoadShared, OpWMMALoadGlobal, OpWMMAStoreShared, OpWMMAStoreGlobal:
+				c.hasWMMA = true
+			case OpUDiv, OpUMod, OpSDiv, OpFDiv64:
+				hasHeavyScratch = true
+			case OpIf:
+				scanFeatures(in.Then)
+				scanFeatures(in.Else)
+			case OpLoop:
+				scanFeatures(in.Cond)
+				if in.CondVal != 0 {
+					useCount[in.CondVal]++
+				}
+				scanFeatures(in.Body)
+				scanFeatures(in.Step)
+			}
+		}
+	}
+	scanFeatures(c.b.root)
+
+	// Helper: returns true if any instruction in insts (recursively) stores to local lid.
+	var storesLocal func(insts []Inst, lid uint32) bool
+	storesLocal = func(insts []Inst, lid uint32) bool {
+		for i := range insts {
+			in := &insts[i]
+			if in.Op == OpLocalStore && in.LocalID == lid {
+				return true
+			}
+			if in.Op == OpIf {
+				if storesLocal(in.Then, lid) || storesLocal(in.Else, lid) {
+					return true
+				}
+			} else if in.Op == OpLoop {
+				if storesLocal(in.Cond, lid) || storesLocal(in.Body, lid) || storesLocal(in.Step, lid) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// Helper: counts uses of Val v within insts (recursively).
+	var countUsesIn func(insts []Inst, v Val) int
+	countUsesIn = func(insts []Inst, v Val) int {
+		cnt := 0
+		for i := range insts {
+			in := &insts[i]
+			for _, arg := range in.Args {
+				if arg == v {
+					cnt++
+				}
+			}
+			if in.Op == OpIf {
+				cnt += countUsesIn(in.Then, v) + countUsesIn(in.Else, v)
+			} else if in.Op == OpLoop {
+				cnt += countUsesIn(in.Cond, v) + countUsesIn(in.Body, v) + countUsesIn(in.Step, v)
+				if in.CondVal == v {
+					cnt++
+				}
+			}
+		}
+		return cnt
+	}
+	// Ops safe for in-place write directly into a Local VGPR (dst may alias a source operand).
+	isInPlaceSafeOp := func(in *Inst, lid uint32) bool {
+		switch in.Op {
+		case OpWMMAMulAdd:
+			// v_wmma allows dst == src2 (accumulator), but dst must NOT alias A or B.
+			if c.localAlias[in.Args[0]] == int(lid) || c.localAlias[in.Args[1]] == int(lid) {
+				return false
+			}
+			return true
+		case OpWMMAZero,
+			OpIAdd, OpISub, OpIMul, OpShl, OpShr, OpAShr,
+			OpBitAnd, OpBitOr, OpBitXor, OpBitNot, OpSNeg,
+			OpUMin, OpUMax, OpSMin, OpSMax,
+			OpBitFieldUExtract, OpBitFieldSExtract,
+			OpFAdd, OpFSub, OpFMul, OpFDiv, OpFMA, OpFNeg, OpFAbs,
+			OpFMin, OpFMax, OpSqrt, OpRsq, OpRcp, OpExp, OpExp2, OpLog, OpSin, OpCos,
+			OpFloor, OpTrunc, OpRndne,
+			OpS32ToF32, OpU32ToF32, OpF32ToS32, OpF32ToU32,
+			OpPackHalf2x16, OpF32ToFP16Bits, OpUnpackFP16Low, OpUnpackFP16High,
+			OpUnpackBF16Low, OpUnpackBF16High, OpSDotPacked4x8,
+			OpIAddU64, OpISubU64, OpFAdd64, OpFSub64, OpFMul64, OpBitXorU64:
+			return true
+		case OpSelect:
+			return in.Type != TBool
+		}
+		return false
+	}
+
+	// Coalescing pass:
+	//   Rule A: v = OpLocalLoad(lid) whose all uses lie in the same block with no intervening
+	//           OpLocalStore(lid) aliases localReg[lid] directly -> 0 v_mov, 0 extra VGPRs!
+	//   Rule B: val = Op*(...); OpLocalStore(lid, val) with useCount[val]==1 and in-place-safe op
+	//           writes directly into localReg[lid] -> 0 v_mov, 0 extra VGPRs!
+	var coalesceBlock func(insts []Inst)
+	coalesceBlock = func(insts []Inst) {
+		// Pass 1: Rule A (OpLocalLoad)
+		for i := range insts {
+			in := &insts[i]
+			if in.Op == OpLocalLoad && in.Dst != 0 && in.Type != TBool {
+				v := in.Dst
+				lid := in.LocalID
+				total := useCount[v]
+				if total == 0 {
+					c.localAlias[v] = int(lid)
+					continue
+				}
+				found := 0
+				blocked := false
+				for j := i + 1; j < len(insts) && found < total; j++ {
+					u := countUsesIn(insts[j:j+1], v)
+					// Check if insts[j] stores to lid BEFORE or INSIDE a nested block that also uses v
+					if storesLocal(insts[j:j+1], lid) {
+						// Safe ONLY if insts[j] is a plain single instruction (not If/Loop) that reads v
+						// and stores to lid as its own result (i.e. OpLocalStore(lid, v)).
+						if insts[j].Op == OpLocalStore && insts[j].LocalID == lid && u > 0 {
+							found += u
+							break
+						}
+						blocked = true
+						break
+					}
+					found += u
+				}
+				if !blocked && found == total {
+					c.localAlias[v] = int(lid)
+				}
+			}
+		}
+		// Pass 2: Rule B (def immediately followed by single-use OpLocalStore)
+		for i := 0; i+1 < len(insts); i++ {
+			def := &insts[i]
+			st := &insts[i+1]
+			if st.Op != OpLocalStore || def.Dst == 0 || st.Args[0] != def.Dst {
+				continue
+			}
+			v := def.Dst
+			lid := st.LocalID
+			if c.b.locals[lid] == TBool || def.Type == TBool || c.b.vals[v].isConst || c.b.vals[v].isArg || c.localAlias[v] >= 0 {
+				continue
+			}
+			if useCount[v] == 1 && isInPlaceSafeOp(def, lid) {
+				c.localAlias[v] = int(lid)
+			}
+		}
+		// Recurse into structured control-flow bodies
+		for i := range insts {
+			in := &insts[i]
+			if in.Op == OpIf {
+				coalesceBlock(in.Then)
+				coalesceBlock(in.Else)
+			} else if in.Op == OpLoop {
+				coalesceBlock(in.Cond)
+				coalesceBlock(in.Body)
+				coalesceBlock(in.Step)
+			}
+		}
+	}
+	coalesceBlock(c.b.root)
+
 	valStart := make([]int, nVals)
 	valEnd := make([]int, nVals)
 	for i := range valStart {
@@ -188,13 +476,33 @@ func (c *compiler) allocateRegisters() error {
 			in := &insts[i]
 			p := pos
 			pos++
-			if in.Dst != 0 && valStart[in.Dst] < 0 {
-				valStart[in.Dst] = p
-				valEnd[in.Dst] = p
+			if in.Dst != 0 {
+				if valStart[in.Dst] < 0 {
+					valStart[in.Dst] = p
+					valEnd[in.Dst] = p
+				}
+				if lid := c.localAlias[in.Dst]; lid >= 0 {
+					if locStart[lid] < 0 {
+						locStart[lid] = p
+					}
+					if p > locEnd[lid] {
+						locEnd[lid] = p
+					}
+				}
 			}
 			for _, arg := range in.Args {
-				if arg != 0 && p > valEnd[arg] {
-					valEnd[arg] = p
+				if arg != 0 {
+					if p > valEnd[arg] {
+						valEnd[arg] = p
+					}
+					if lid := c.localAlias[arg]; lid >= 0 {
+						if locStart[lid] < 0 {
+							locStart[lid] = p
+						}
+						if p > locEnd[lid] {
+							locEnd[lid] = p
+						}
+					}
 				}
 			}
 			if in.Op == OpLocalLoad || in.Op == OpLocalStore {
@@ -265,7 +573,7 @@ func (c *compiler) allocateRegisters() error {
 		}
 	}
 
-	// Build VGPR and SGPR live intervals (skip rematerialized OpConst & SGPR-cached OpArgLoad!)
+	// Build VGPR and SGPR live intervals (skip rematerialized OpConst, SGPR-cached OpArgLoad, and localAlias!)
 	var vRanges, sRanges []liveRange
 	for v := 1; v < nVals; v++ {
 		if valStart[v] < 0 {
@@ -277,8 +585,8 @@ func (c *compiler) allocateRegisters() error {
 		}
 		if t == TBool {
 			sRanges = append(sRanges, liveRange{id: v, width: 1, isS: true, start: valStart[v], end: valEnd[v]})
-		} else if c.b.vals[v].isConst || c.argSReg[v] >= 0 {
-			continue // rematerialized on demand -> 0 persistent VGPRs!
+		} else if c.b.vals[v].isConst || c.argSReg[v] >= 0 || c.localAlias[v] >= 0 {
+			continue // rematerialized on demand or coalesced into localReg -> 0 extra VGPRs!
 		} else {
 			vRanges = append(vRanges, liveRange{id: v, width: t.VGPRWidth(), start: valStart[v], end: valEnd[v]})
 		}
@@ -374,10 +682,26 @@ func (c *compiler) allocateRegisters() error {
 		return maxReg, nil
 	}
 
-	// Reserve v0 for workitem_id_x; leave 22 VGPRs above maxAllocV for scratch + const remat!
-	maxV, err := allocLinear(vRanges, 1, 232)
+	// Reserve v0 for workitem_id_x (+ v1,v2 for cached WMMA lane/halfK if kernel uses WMMA).
+	vStart := 1
+	if c.hasWMMA {
+		c.wmmaLaneV = 1
+		c.wmmaHalfKV = 2
+		vStart = 3
+	}
+	scratchReserve := 14
+	if hasHeavyScratch {
+		scratchReserve = 22
+	}
+	maxV, err := allocLinear(vRanges, vStart, 256-scratchReserve)
 	if err != nil {
 		return err
+	}
+	// Resolve coalesced localAlias Vals to their allocated localReg!
+	for v := 1; v < nVals; v++ {
+		if lid := c.localAlias[v]; lid >= 0 {
+			c.vReg[v] = c.localReg[lid]
+		}
 	}
 	// Reserve s[0:1] kernarg, s2..s4 wgIdX/Y/Z, s6..nextArgS-1 cached kernargs
 	sStart := int(nextArgS)
@@ -391,10 +715,13 @@ func (c *compiler) allocateRegisters() error {
 
 	// Scratch VGPRs placed cleanly right above live VGPRs (2-aligned for 64-bit pairs!)
 	c.vtBase = uint32((maxV + 2) &^ 1)
-	if c.vtBase+22 > 256 {
-		return fmt.Errorf("rdna4/ir(%s): VGPR scratch overflow (maxV=%d)", c.b.Name, maxV)
+	if int(c.vtBase)+scratchReserve > 256 {
+		return fmt.Errorf("rdna4/ir(%s): VGPR scratch overflow (maxV=%d, need=%d)", c.b.Name, maxV, scratchReserve)
 	}
 	c.maxVGPR = maxV
+	if c.hasWMMA && c.maxVGPR < 2 {
+		c.maxVGPR = 2
+	}
 
 	// Scratch SGPRs: 8 regs (2-aligned) right above maxS, followed by control-flow SGPR stack
 	c.stBase = uint32((maxS + 2) &^ 1)
@@ -436,10 +763,19 @@ func (c *compiler) emitKernel() error {
 		}
 		a.SWaitKMCnt(0)
 	}
+	// Precompute WMMA lane index (v0 & 15) and half-K offset (((v0 >> 4) & 1) << 3) once!
+	if c.hasWMMA {
+		a.VAndB32(c.wmmaLaneV, rdna4.SImm(15), 0)
+		a.VLshrrevB32(c.wmmaHalfKV, rdna4.SImm(4), 0)
+		a.VAndB32(c.wmmaHalfKV, rdna4.SImm(1), c.wmmaHalfKV)
+		a.VLshlrevB32(c.wmmaHalfKV, rdna4.SImm(3), c.wmmaHalfKV)
+		c.useV(c.wmmaHalfKV)
+	}
 
 	if err := c.emitBlock(c.b.root); err != nil {
 		return err
 	}
+	c.flushAllWaits()
 	a.SWaitStoreCnt(0)
 	a.SEndPgm()
 	return nil
@@ -498,6 +834,101 @@ func (c *compiler) emitMovLitV(dst, val uint32) {
 	}
 }
 
+// tryInlineOnly returns (encodedSrc, true) if 32-bit Val v is an RDNA4 inline constant
+// (consumes ZERO Constant Bus slots, legal in any VOP1/VOP2/VOP3/VOPC operand).
+func (c *compiler) tryInlineOnly(v Val) (uint32, bool) {
+	info := c.b.vals[v]
+	if !info.isConst {
+		return 0, false
+	}
+	b := uint32(info.constBits)
+	if info.typ == TF32 {
+		switch b {
+		case 0x00000000:
+			return rdna4.SImm(0), true
+		case 0x3F000000:
+			return rdna4.SFltPos05, true
+		case 0xBF000000:
+			return rdna4.SFltNeg05, true
+		case 0x3F800000:
+			return rdna4.SFltPos1, true
+		case 0xBF800000:
+			return rdna4.SFltNeg1, true
+		case 0x40000000:
+			return rdna4.SFltPos2, true
+		case 0xC0000000:
+			return rdna4.SFltNeg2, true
+		case 0x40800000:
+			return rdna4.SFltPos4, true
+		case 0xC0800000:
+			return rdna4.SFltNeg4, true
+		}
+		return 0, false
+	}
+	if b <= 64 {
+		return rdna4.SImm(b), true
+	}
+	if int32(b) >= -16 && int32(b) <= -1 {
+		return rdna4.SNeg(int32(b)), true
+	}
+	return 0, false
+}
+
+// tryInlineOrSGPR returns (encodedSrc0, true) if 32-bit Val v can be encoded directly as
+// an inline constant or prologue SGPR without materializing into a VGPR.
+func (c *compiler) tryInlineOrSGPR(v Val) (uint32, bool) {
+	if sr := c.argSReg[v]; sr >= 0 {
+		return uint32(sr), true
+	}
+	return c.tryInlineOnly(v)
+}
+
+func (c *compiler) tryConst32(v Val) (uint32, bool) {
+	info := c.b.vals[v]
+	if !info.isConst || info.typ.VGPRWidth() != 1 {
+		return 0, false
+	}
+	return uint32(info.constBits), true
+}
+
+func (c *compiler) valSrc0(v Val, scratchSlot uint32) uint32 {
+	if enc, ok := c.tryInlineOrSGPR(v); ok {
+		return enc
+	}
+	return rdna4.VReg(c.valV(v, scratchSlot))
+}
+
+func (c *compiler) valInlineOrV(v Val, scratchSlot uint32) uint32 {
+	if enc, ok := c.tryInlineOnly(v); ok {
+		return enc
+	}
+	return rdna4.VReg(c.valV(v, scratchSlot))
+}
+
+// emitCommVOP2 emits a commutative 32-bit VOP2 instruction, encoding an inline constant,
+// SGPR, or 32-bit literal directly into src0 whenever possible (zero v_mov_b32!).
+func (c *compiler) emitCommVOP2(dst uint32, a, b Val, vop2fn func(vdst, src0, vsrc1 uint32), litfn func(vdst, lit, vsrc1 uint32)) {
+	if enc, ok := c.tryInlineOrSGPR(a); ok {
+		vop2fn(dst, enc, c.valV(b, 0))
+		return
+	}
+	if enc, ok := c.tryInlineOrSGPR(b); ok {
+		vop2fn(dst, enc, c.valV(a, 0))
+		return
+	}
+	if litfn != nil {
+		if lit, ok := c.tryConst32(a); ok {
+			litfn(dst, lit, c.valV(b, 0))
+			return
+		}
+		if lit, ok := c.tryConst32(b); ok {
+			litfn(dst, lit, c.valV(a, 0))
+			return
+		}
+	}
+	vop2fn(dst, rdna4.VReg(c.valV(a, 0)), c.valV(b, 2))
+}
+
 func (c *compiler) emitCopyVal(dstBase, srcBase uint32, t Type) {
 	w := t.VGPRWidth()
 	for i := 0; i < w; i++ {
@@ -536,6 +967,7 @@ func memFlagsToTHScope(f MemFlags, isStore bool) (uint32, uint32) {
 
 func (c *compiler) emitInst(in *Inst) error {
 	a := c.a
+	c.waitBeforeInst(in)
 	switch in.Op {
 	case OpNop:
 		return nil
@@ -611,18 +1043,65 @@ func (c *compiler) emitInst(in *Inst) error {
 			a.SAndB32(st0, c.sr(in.Args[0]), rdna4.RegExecLo)
 			a.SAndNot1B32(st1, lr, rdna4.RegExecLo)
 			a.SOrB32(lr, st0, st1)
+		} else if t.VGPRWidth() == 1 {
+			if enc, ok := c.tryInlineOrSGPR(in.Args[0]); ok {
+				a.VMovB32(lr, enc)
+			} else if lit, ok := c.tryConst32(in.Args[0]); ok {
+				c.emitMovLitV(lr, lit)
+			} else {
+				c.emitCopyVal(lr, c.valV(in.Args[0], 0), t)
+			}
 		} else {
-			c.emitCopyVal(lr, c.valV(in.Args[0], 14), t)
+			c.emitCopyVal(lr, c.valV(in.Args[0], 0), t)
 		}
 		return nil
 
 	// --- Integer 32-bit ---
 	case OpIAdd:
-		a.VAddNcU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VAddNcU32, a.VAddNcU32Lit)
 	case OpISub:
-		a.VSubNcU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		d := c.vr(in.Dst)
+		if enc, ok := c.tryInlineOrSGPR(in.Args[0]); ok {
+			a.VSubNcU32(d, enc, c.valV(in.Args[1], 0))
+		} else if enc, ok := c.tryInlineOrSGPR(in.Args[1]); ok {
+			a.VSubRevNcU32(d, enc, c.valV(in.Args[0], 0))
+		} else {
+			a.VSubNcU32(d, rdna4.VReg(c.valV(in.Args[0], 0)), c.valV(in.Args[1], 2))
+		}
 	case OpIMul:
-		a.VMulLoU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		d := c.vr(in.Dst)
+		// Strength-reduce multiply by power-of-2 constant into 32-bit VOP2 shift!
+		if k, ok := c.tryConst32(in.Args[1]); ok && k > 0 && (k&(k-1)) == 0 {
+			if k == 1 {
+				a.VMovB32(d, c.valSrc0(in.Args[0], 0))
+			} else {
+				sh := uint32(0)
+				for (uint32(1) << sh) != k {
+					sh++
+				}
+				a.VLshlrevB32(d, rdna4.SImm(sh), c.valV(in.Args[0], 0))
+			}
+		} else if k, ok := c.tryConst32(in.Args[0]); ok && k > 0 && (k&(k-1)) == 0 {
+			if k == 1 {
+				a.VMovB32(d, c.valSrc0(in.Args[1], 0))
+			} else {
+				sh := uint32(0)
+				for (uint32(1) << sh) != k {
+					sh++
+				}
+				a.VLshlrevB32(d, rdna4.SImm(sh), c.valV(in.Args[1], 0))
+			}
+		} else if enc, ok := c.tryInlineOrSGPR(in.Args[1]); ok {
+			a.VMulLoU32(d, enc, rdna4.VReg(c.valV(in.Args[0], 0)))
+		} else if enc, ok := c.tryInlineOrSGPR(in.Args[0]); ok {
+			a.VMulLoU32(d, enc, rdna4.VReg(c.valV(in.Args[1], 0)))
+		} else if lit, ok := c.tryConst32(in.Args[1]); ok {
+			a.VMulLoU32Lit(d, rdna4.VReg(c.valV(in.Args[0], 0)), lit)
+		} else if lit, ok := c.tryConst32(in.Args[0]); ok {
+			a.VMulLoU32Lit(d, rdna4.VReg(c.valV(in.Args[1], 0)), lit)
+		} else {
+			a.VMulLoU32(d, rdna4.VReg(c.valV(in.Args[0], 0)), rdna4.VReg(c.valV(in.Args[1], 2)))
+		}
 	case OpUDiv:
 		c.emitUDivMod(c.vr(in.Dst), c.vt(8), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16))
 	case OpUMod:
@@ -630,45 +1109,45 @@ func (c *compiler) emitInst(in *Inst) error {
 	case OpSDiv:
 		c.emitSDiv(c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16))
 	case OpShl:
-		a.VLshlrevB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[1], 16)), c.valV(in.Args[0], 14))
+		a.VLshlrevB32(c.vr(in.Dst), c.valSrc0(in.Args[1], 2), c.valV(in.Args[0], 0))
 	case OpShr:
-		a.VLshrrevB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[1], 16)), c.valV(in.Args[0], 14))
+		a.VLshrrevB32(c.vr(in.Dst), c.valSrc0(in.Args[1], 2), c.valV(in.Args[0], 0))
 	case OpAShr:
-		a.VAshrrevI32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[1], 16)), c.valV(in.Args[0], 14))
+		a.VAshrrevI32(c.vr(in.Dst), c.valSrc0(in.Args[1], 2), c.valV(in.Args[0], 0))
 	case OpBitAnd:
-		a.VAndB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VAndB32, a.VAndB32Lit)
 	case OpBitOr:
-		a.VOrB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VOrB32, a.VOrB32Lit)
 	case OpBitXor:
-		a.VXorB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VXorB32, nil)
 	case OpBitNot:
-		a.VNotB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VNotB32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpSNeg:
-		a.VSubNcU32(c.vr(in.Dst), rdna4.SImm(0), c.valV(in.Args[0], 14))
+		a.VSubNcU32(c.vr(in.Dst), rdna4.SImm(0), c.valV(in.Args[0], 0))
 	case OpUMin:
-		a.VMinU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VMinU32, nil)
 	case OpUMax:
-		a.VMaxU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VMaxU32, nil)
 	case OpSMin:
-		a.VMinI32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VMinI32, nil)
 	case OpSMax:
-		a.VMaxI32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VMaxI32, nil)
 	case OpBitFieldUExtract:
-		a.VBfeU32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)), rdna4.VReg(c.valV(in.Args[2], 18)))
+		a.VBfeU32(c.vr(in.Dst), c.valInlineOrV(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2), c.valInlineOrV(in.Args[2], 4))
 	case OpBitFieldSExtract:
-		a.VBfeI32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)), rdna4.VReg(c.valV(in.Args[2], 18)))
+		a.VBfeI32(c.vr(in.Dst), c.valInlineOrV(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2), c.valInlineOrV(in.Args[2], 4))
 
 	// --- Integer 64-bit ---
 	case OpIAddU64:
-		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
+		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 0), c.valV(in.Args[1], 2)
 		a.VAddCoU32(d, rdna4.RegVccLo, rdna4.VReg(x), rdna4.VReg(y))
 		a.VAddCoCiU32(d+1, rdna4.RegVccLo, rdna4.VReg(x+1), rdna4.VReg(y+1), rdna4.RegVccLo)
 	case OpISubU64:
-		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
+		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 0), c.valV(in.Args[1], 2)
 		a.VSubCoU32(d, rdna4.RegVccLo, rdna4.VReg(x), rdna4.VReg(y))
 		a.VSubCoCiU32(d+1, rdna4.RegVccLo, rdna4.VReg(x+1), rdna4.VReg(y+1), rdna4.RegVccLo)
 	case OpIMulU64:
-		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
+		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 4), c.valV(in.Args[1], 6)
 		vt0, vt1, vt2 := c.vt(0), c.vt(1), c.vt(2)
 		a.VMulLoU32(vt0, rdna4.VReg(x), rdna4.VReg(y))
 		a.VMulHiU32(vt1, rdna4.VReg(x), rdna4.VReg(y))
@@ -678,94 +1157,110 @@ func (c *compiler) emitInst(in *Inst) error {
 		a.VAddNcU32(d+1, rdna4.VReg(vt1), vt2)
 		a.VMovB32(d, rdna4.VReg(vt0))
 	case OpShlU64:
-		d, x, s := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
-		a.VLshlrevB64(d, rdna4.VReg(s), x)
+		d, x := c.vr(in.Dst), c.valV(in.Args[0], 0)
+		a.VLshlrevB64(d, c.valSrc0(in.Args[1], 2), x)
 	case OpShrU64:
-		d, x, s := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
-		a.VLshrrevB64(d, rdna4.VReg(s), rdna4.VReg(x))
+		d, x := c.vr(in.Dst), c.valV(in.Args[0], 0)
+		a.VLshrrevB64(d, c.valSrc0(in.Args[1], 2), rdna4.VReg(x))
 	case OpBitXorU64:
-		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
+		d, x, y := c.vr(in.Dst), c.valV(in.Args[0], 0), c.valV(in.Args[1], 2)
 		a.VXorB32(d, rdna4.VReg(x), y)
 		a.VXorB32(d+1, rdna4.VReg(x+1), y+1)
 	case OpU32ToU64:
-		d, x := c.vr(in.Dst), c.valV(in.Args[0], 14)
-		a.VMovB32(d, rdna4.VReg(x))
+		d := c.vr(in.Dst)
+		a.VMovB32(d, c.valSrc0(in.Args[0], 0))
 		a.VMovB32(d+1, rdna4.SImm(0))
 	case OpU64ToU32:
-		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)))
 
 	// --- FP32 ---
 	case OpFAdd:
-		a.VAddF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VAddF32, a.VAddF32Lit)
 	case OpFSub:
-		a.VSubF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		d := c.vr(in.Dst)
+		if enc, ok := c.tryInlineOrSGPR(in.Args[0]); ok {
+			a.VSubF32(d, enc, c.valV(in.Args[1], 0))
+		} else if enc, ok := c.tryInlineOrSGPR(in.Args[1]); ok {
+			a.VSubRevF32(d, enc, c.valV(in.Args[0], 0))
+		} else {
+			a.VSubF32(d, rdna4.VReg(c.valV(in.Args[0], 0)), c.valV(in.Args[1], 2))
+		}
 	case OpFMul:
-		a.VMulF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VMulF32, a.VMulF32Lit)
 	case OpFDiv:
-		c.emitFDiv32(c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16))
+		c.emitFDiv32(c.vr(in.Dst), c.valV(in.Args[0], 4), c.valV(in.Args[1], 6))
 	case OpFMA:
-		a.VFmaF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)), rdna4.VReg(c.valV(in.Args[2], 18)))
+		d := c.vr(in.Dst)
+		// Fast 32-bit VOP2 v_fmac_f32 when accumulator is already in dst!
+		if c.vReg[in.Args[2]] == int(d) {
+			c.emitCommVOP2(d, in.Args[0], in.Args[1], a.VFmacF32, a.VFmacF32Lit)
+		} else {
+			s0 := c.valInlineOrV(in.Args[0], 0)
+			s1 := c.valInlineOrV(in.Args[1], 2)
+			s2 := c.valInlineOrV(in.Args[2], 4)
+			a.VFmaF32(d, s0, s1, s2)
+		}
 	case OpFNeg:
-		a.VAddF32Mod(c.vr(in.Dst), rdna4.SImm(0), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.NegSrc1)
+		a.VAddF32Mod(c.vr(in.Dst), rdna4.SImm(0), c.valInlineOrV(in.Args[0], 0), rdna4.NegSrc1)
 	case OpFAbs:
-		a.VAddF32Mod(c.vr(in.Dst), rdna4.SImm(0), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.AbsSrc1)
+		a.VAddF32Mod(c.vr(in.Dst), rdna4.SImm(0), c.valInlineOrV(in.Args[0], 0), rdna4.AbsSrc1)
 	case OpFMin:
-		a.VMinNumF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VMinNumF32, nil)
 	case OpFMax:
-		a.VMaxNumF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		c.emitCommVOP2(c.vr(in.Dst), in.Args[0], in.Args[1], a.VMaxNumF32, nil)
 	case OpSqrt:
-		a.VSqrtF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VSqrtF32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpRsq:
-		a.VRsqF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VRsqF32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpRcp:
-		a.VRcpF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VRcpF32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpExp:
 		// RDNA4 v_exp_f32 computes 2^x -> multiply by log2(e) = 1.4426950408889634 (0x3FB8AA3B)
 		vt0 := c.vt(0)
-		a.VMulF32Lit(vt0, math.Float32bits(float32(math.Log2E)), c.valV(in.Args[0], 14))
+		a.VMulF32Lit(vt0, math.Float32bits(float32(math.Log2E)), c.valV(in.Args[0], 2))
 		a.VExpF32(c.vr(in.Dst), rdna4.VReg(vt0))
 	case OpExp2:
-		a.VExpF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VExpF32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpLog:
 		// RDNA4 v_log_f32 computes log2(x) -> multiply by ln(2) = 0.6931471805599453 (0x3F317218)
 		vt0 := c.vt(0)
-		a.VLogF32(vt0, rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VLogF32(vt0, c.valSrc0(in.Args[0], 2))
 		a.VMulF32Lit(c.vr(in.Dst), math.Float32bits(float32(math.Ln2)), vt0)
 	case OpSin:
 		// RDNA4 v_sin_f32 takes turns (x / 2pi)
 		vt0 := c.vt(0)
-		a.VMulF32Lit(vt0, math.Float32bits(float32(1.0/(2.0*math.Pi))), c.valV(in.Args[0], 14))
+		a.VMulF32Lit(vt0, math.Float32bits(float32(1.0/(2.0*math.Pi))), c.valV(in.Args[0], 2))
 		a.VSinF32(c.vr(in.Dst), rdna4.VReg(vt0))
 	case OpCos:
 		vt0 := c.vt(0)
-		a.VMulF32Lit(vt0, math.Float32bits(float32(1.0/(2.0*math.Pi))), c.valV(in.Args[0], 14))
+		a.VMulF32Lit(vt0, math.Float32bits(float32(1.0/(2.0*math.Pi))), c.valV(in.Args[0], 2))
 		a.VCosF32(c.vr(in.Dst), rdna4.VReg(vt0))
 	case OpFloor:
-		a.VFloorF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VFloorF32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpTrunc:
-		a.VTruncF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VTruncF32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpRndne:
-		a.VRndneF32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VRndneF32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 
 	// --- FP64 ---
 	case OpFAdd64:
-		a.VAddF64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		a.VAddF64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)), c.valV(in.Args[1], 2))
 	case OpFSub64:
-		a.VAddF64Mod(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)), rdna4.NegSrc1)
+		a.VAddF64Mod(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)), rdna4.VReg(c.valV(in.Args[1], 2)), rdna4.NegSrc1)
 	case OpFMul64:
-		a.VMulF64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), c.valV(in.Args[1], 16))
+		a.VMulF64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)), c.valV(in.Args[1], 2))
 	case OpFDiv64:
 		c.emitFDiv64(c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16))
 	case OpF32ToF64:
-		a.VCvtF64F32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VCvtF64F32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpF64ToF32:
-		a.VCvtF32F64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VCvtF32F64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)))
 	case OpS32ToF64:
-		a.VCvtF64I32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VCvtF64I32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpU32ToF64:
-		a.VCvtF64U32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VCvtF64U32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpU64ToF64:
-		d, x := c.vr(in.Dst), c.valV(in.Args[0], 14)
+		d, x := c.vr(in.Dst), c.valV(in.Args[0], 6)
 		vt0, vt2, vt4 := c.vt(0), c.vt(2), c.vt(4)
 		a.VCvtF64U32(vt0, rdna4.VReg(x+1))
 		// multiply hi by 2^32 (0x41F00000_00000000)
@@ -775,106 +1270,106 @@ func (c *compiler) emitInst(in *Inst) error {
 		a.VCvtF64U32(vt2, rdna4.VReg(x))
 		a.VAddF64(d, rdna4.VReg(vt0), vt2)
 	case OpF64ToS32:
-		a.VCvtI32F64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VCvtI32F64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)))
 	case OpU64BitsToF64:
-		c.emitCopyVal(c.vr(in.Dst), c.valV(in.Args[0], 14), TF64)
+		c.emitCopyVal(c.vr(in.Dst), c.valV(in.Args[0], 0), TF64)
 
 	// --- Conversions & Packing ---
 	case OpS32ToF32:
-		a.VCvtF32I32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VCvtF32I32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpU32ToF32:
-		a.VCvtF32U32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VCvtF32U32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpF32ToS32:
-		a.VCvtI32F32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VCvtI32F32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpF32ToU32:
-		a.VCvtU32F32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VCvtU32F32(c.vr(in.Dst), c.valSrc0(in.Args[0], 0))
 	case OpBitcast:
-		c.emitCopyVal(c.vr(in.Dst), c.valV(in.Args[0], 14), in.Type)
+		c.emitCopyVal(c.vr(in.Dst), c.valV(in.Args[0], 0), in.Type)
 	case OpPackHalf2x16:
-		d, lo, hi := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
+		d, lo, hi := c.vr(in.Dst), c.valInlineOrV(in.Args[0], 2), c.valInlineOrV(in.Args[1], 4)
 		vt0, vt1 := c.vt(0), c.vt(1)
-		a.VCvtF16F32E64(vt0, rdna4.VReg(lo))
-		a.VCvtF16F32E64(vt1, rdna4.VReg(hi))
+		a.VCvtF16F32E64(vt0, lo)
+		a.VCvtF16F32E64(vt1, hi)
 		a.VPackB32F16(d, rdna4.VReg(vt0), rdna4.VReg(vt1))
 	case OpF32ToFP16Bits:
-		a.VCvtF16F32E64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VCvtF16F32E64(c.vr(in.Dst), c.valInlineOrV(in.Args[0], 0))
 	case OpUnpackFP16Low:
-		a.VCvtF32F16E64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), false)
+		a.VCvtF32F16E64(c.vr(in.Dst), c.valInlineOrV(in.Args[0], 0), false)
 	case OpUnpackFP16High:
-		a.VCvtF32F16E64(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), true)
+		a.VCvtF32F16E64(c.vr(in.Dst), c.valInlineOrV(in.Args[0], 0), true)
 	case OpUnpackBF16Low:
-		a.VLshlrevB32(c.vr(in.Dst), rdna4.SImm(16), c.valV(in.Args[0], 14))
+		a.VLshlrevB32(c.vr(in.Dst), rdna4.SImm(16), c.valV(in.Args[0], 0))
 	case OpUnpackBF16High:
-		a.VAndB32Lit(c.vr(in.Dst), 0xFFFF0000, c.valV(in.Args[0], 14))
+		a.VAndB32Lit(c.vr(in.Dst), 0xFFFF0000, c.valV(in.Args[0], 0))
 	case OpSDotPacked4x8:
-		a.VDot4I32I8(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)), rdna4.VReg(c.valV(in.Args[2], 18)))
+		a.VDot4I32I8(c.vr(in.Dst), c.valInlineOrV(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2), c.valInlineOrV(in.Args[2], 4))
 
 	// --- Vectors ---
 	case OpVecConstruct:
 		d := c.vr(in.Dst)
 		for i, arg := range in.Args {
-			a.VMovB32(d+uint32(i), rdna4.VReg(c.valV(arg, 14)))
+			a.VMovB32(d+uint32(i), c.valSrc0(arg, 0))
 		}
 	case OpVecExtract:
-		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)+in.ImmU32))
+		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)+in.ImmU32))
 
 	// --- Comparisons (all write directly into SGPR sdst via VOPC_E64!) ---
 	case OpIEq:
-		a.VCmpE64(0x4A, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x4A, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpINe:
-		a.VCmpE64(0x4D, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x4D, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpULt:
-		a.VCmpE64(0x49, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x49, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpULe:
-		a.VCmpE64(0x4B, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x4B, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpUGt:
-		a.VCmpE64(0x4C, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x4C, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpUGe:
-		a.VCmpE64(0x4E, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x4E, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpSLt:
-		a.VCmpE64(0x41, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x41, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpSLe:
-		a.VCmpE64(0x43, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x43, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpSGt:
-		a.VCmpE64(0x44, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x44, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpSGe:
-		a.VCmpE64(0x46, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x46, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpIEqU64:
-		x, y := c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
+		x, y := c.valV(in.Args[0], 0), c.valV(in.Args[1], 2)
 		st0, st1 := c.st(0), c.st(1)
 		a.VCmpE64(0x4A, st0, rdna4.VReg(x), rdna4.VReg(y))
 		a.VCmpE64(0x4A, st1, rdna4.VReg(x+1), rdna4.VReg(y+1))
 		a.SAndB32(c.sr(in.Dst), st0, st1)
 	case OpINeU64:
-		x, y := c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
+		x, y := c.valV(in.Args[0], 0), c.valV(in.Args[1], 2)
 		st0, st1 := c.st(0), c.st(1)
 		a.VCmpE64(0x4D, st0, rdna4.VReg(x), rdna4.VReg(y))
 		a.VCmpE64(0x4D, st1, rdna4.VReg(x+1), rdna4.VReg(y+1))
 		a.SOrB32(c.sr(in.Dst), st0, st1)
 	case OpFEq:
-		a.VCmpE64(0x12, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x12, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpFNe:
-		a.VCmpE64(0x1D, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x1D, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpFLt:
-		a.VCmpE64(0x11, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x11, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpFLe:
-		a.VCmpE64(0x13, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x13, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpFGt:
-		a.VCmpE64(0x14, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x14, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpFGe:
-		a.VCmpE64(0x16, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x16, c.sr(in.Dst), c.valSrc0(in.Args[0], 0), c.valInlineOrV(in.Args[1], 2))
 	case OpFEq64:
-		a.VCmpE64(0x22, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x22, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)), rdna4.VReg(c.valV(in.Args[1], 2)))
 	case OpFNe64:
-		a.VCmpE64(0x2D, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x2D, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)), rdna4.VReg(c.valV(in.Args[1], 2)))
 	case OpFLt64:
-		a.VCmpE64(0x21, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x21, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)), rdna4.VReg(c.valV(in.Args[1], 2)))
 	case OpFLe64:
-		a.VCmpE64(0x23, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x23, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)), rdna4.VReg(c.valV(in.Args[1], 2)))
 	case OpFGt64:
-		a.VCmpE64(0x24, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x24, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)), rdna4.VReg(c.valV(in.Args[1], 2)))
 	case OpFGe64:
-		a.VCmpE64(0x26, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)), rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VCmpE64(0x26, c.sr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)), rdna4.VReg(c.valV(in.Args[1], 2)))
 
 	// --- Boolean & Select ---
 	case OpLogAnd:
@@ -891,23 +1386,27 @@ func (c *compiler) emitInst(in *Inst) error {
 			a.SAndNot1B32(st1, c.sr(in.Args[2]), condS)
 			a.SOrB32(c.sr(in.Dst), st0, st1)
 		} else {
-			d, tR, fR := c.vr(in.Dst), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
+			d := c.vr(in.Dst)
 			w := in.Type.VGPRWidth()
-			for i := 0; i < w; i++ {
-				// v_cndmask_b32_e64 dst, src0(false), src1(true), ssrc2(cond)
-				a.VCndMaskB32E64(d+uint32(i), rdna4.VReg(fR+uint32(i)), rdna4.VReg(tR+uint32(i)), condS)
+			if w == 1 {
+				a.VCndMaskB32E64(d, c.valInlineOrV(in.Args[2], 0), c.valInlineOrV(in.Args[1], 2), condS)
+			} else {
+				tR, fR := c.valV(in.Args[1], 0), c.valV(in.Args[2], 2)
+				for i := 0; i < w; i++ {
+					a.VCndMaskB32E64(d+uint32(i), rdna4.VReg(fR+uint32(i)), rdna4.VReg(tR+uint32(i)), condS)
+				}
 			}
 		}
 
 	// --- Global Memory (64-bit VGPR address = baseU64 + uint64(byteOffU32)) ---
 	case OpGlobalLoad:
 		d := c.vr(in.Dst)
-		offR := c.valV(in.Args[1], 16)
+		offR := c.valV(in.Args[1], 2)
 		var vAddr, sBase uint32
 		if sr := c.argSReg[in.Args[0]]; sr >= 0 {
 			vAddr, sBase = offR, uint32(sr)
 		} else {
-			baseR := c.valV(in.Args[0], 14)
+			baseR := c.valV(in.Args[0], 4)
 			vt0 := c.vt(0)
 			a.VAddCoU32(vt0, rdna4.RegVccLo, rdna4.VReg(baseR), rdna4.VReg(offR))
 			a.VAddCoCiU32(vt0+1, rdna4.RegVccLo, rdna4.VReg(baseR+1), rdna4.SImm(0), rdna4.RegVccLo)
@@ -930,15 +1429,15 @@ func (c *compiler) emitInst(in *Inst) error {
 		case MemB128:
 			a.GlobalLoadB128Ex(d, vAddr, sBase, 0, th, scope)
 		}
-		a.SWaitLoadCnt(0)
+		c.markLoadDst(d, uint32(in.Type.VGPRWidth()))
 
 	case OpGlobalStore:
-		offR, valR := c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
+		offR, valR := c.valV(in.Args[1], 2), c.valV(in.Args[2], 4)
 		var vAddr, sBase uint32
 		if sr := c.argSReg[in.Args[0]]; sr >= 0 {
 			vAddr, sBase = offR, uint32(sr)
 		} else {
-			baseR := c.valV(in.Args[0], 14)
+			baseR := c.valV(in.Args[0], 6)
 			vt0 := c.vt(0)
 			a.VAddCoU32(vt0, rdna4.RegVccLo, rdna4.VReg(baseR), rdna4.VReg(offR))
 			a.VAddCoCiU32(vt0+1, rdna4.RegVccLo, rdna4.VReg(baseR+1), rdna4.SImm(0), rdna4.RegVccLo)
@@ -962,7 +1461,7 @@ func (c *compiler) emitInst(in *Inst) error {
 		}
 
 	case OpGlobalAtomic:
-		baseR, offR, valR := c.valV(in.Args[0], 14), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
+		baseR, offR, valR := c.valV(in.Args[0], 4), c.valV(in.Args[1], 6), c.valV(in.Args[2], 8)
 		vt0 := c.vt(0)
 		a.VAddCoU32(vt0, rdna4.RegVccLo, rdna4.VReg(baseR), rdna4.VReg(offR))
 		a.VAddCoCiU32(vt0+1, rdna4.RegVccLo, rdna4.VReg(baseR+1), rdna4.SImm(0), rdna4.RegVccLo)
@@ -990,7 +1489,7 @@ func (c *compiler) emitInst(in *Inst) error {
 			// RDNA4 global_atomic_cmpswap_b32 takes vdata[0]=swap, vdata[1]=cmp
 			vt2 := c.vt(2)
 			a.VMovB32(vt2, rdna4.VReg(valR))
-			a.VMovB32(vt2+1, rdna4.VReg(c.valV(in.Args[3], 20)))
+			a.VMovB32(vt2+1, rdna4.VReg(c.valV(in.Args[3], 10)))
 			a.GlobalAtomicCmpSwapB32(c.vr(in.Dst), vt0, vt2, rdna4.VGlobalSAddrOff, 0, true, scope)
 			a.SWaitLoadCnt(0)
 		}
@@ -998,7 +1497,7 @@ func (c *compiler) emitInst(in *Inst) error {
 	// --- Shared (LDS) ---
 	case OpSharedLoad:
 		d := c.vr(in.Dst)
-		offR := c.valV(in.Args[0], 14)
+		offR := c.valV(in.Args[0], 2)
 		baseOff := in.ImmU32
 		if baseOff > 0xFFFF {
 			vt0 := c.vt(0)
@@ -1020,10 +1519,10 @@ func (c *compiler) emitInst(in *Inst) error {
 				return fmt.Errorf("unsupported OpSharedLoad width %d", in.Type.VGPRWidth())
 			}
 		}
-		a.SWaitDSCnt(0)
+		c.markDSDst(d, uint32(in.Type.VGPRWidth()))
 
 	case OpSharedStore:
-		offR, valR := c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
+		offR, valR := c.valV(in.Args[0], 2), c.valV(in.Args[1], 4)
 		baseOff := in.ImmU32
 		if baseOff > 0xFFFF {
 			vt0 := c.vt(0)
@@ -1045,10 +1544,11 @@ func (c *compiler) emitInst(in *Inst) error {
 				return fmt.Errorf("unsupported OpSharedStore width")
 			}
 		}
+		c.recordDSOp()
 
 	case OpSharedAtomic:
 		d := c.vr(in.Dst)
-		offR, valR := c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
+		offR, valR := c.valV(in.Args[0], 2), c.valV(in.Args[1], 4)
 		baseOff := in.ImmU32
 		if baseOff > 0xFFFF {
 			vt0 := c.vt(0)
@@ -1060,28 +1560,32 @@ func (c *compiler) emitInst(in *Inst) error {
 		a.SWaitDSCnt(0)
 
 	case OpWorkgroupBarrier:
+		c.flushLoadWait()
 		a.SWaitDSCnt(0)
+		c.dsWaitedSeq = c.dsSeq
 		a.SBarrier()
 
 	case OpMemoryBarrier:
 		a.SWaitStoreCnt(0)
 		a.SWaitLoadCnt(0)
 		a.SWaitDSCnt(0)
+		c.loadWaitedSeq = c.loadSeq
+		c.dsWaitedSeq = c.dsSeq
 
 	// --- Wave32 Subgroup Ops ---
 	case OpSubgroupFAdd:
 		d := c.vr(in.Dst)
-		a.VMovB32(d, rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VMovB32(d, c.valSrc0(in.Args[0], 2))
 		rdna4.EmitWave32ReduceSumF32(a, d, c.vt(0))
 
 	case OpSubgroupFMax:
 		d := c.vr(in.Dst)
-		a.VMovB32(d, rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VMovB32(d, c.valSrc0(in.Args[0], 2))
 		rdna4.EmitWave32ReduceMaxF32(a, d, c.vt(0))
 
 	case OpSubgroupUAdd:
 		d, vt0 := c.vr(in.Dst), c.vt(0)
-		a.VMovB32(d, rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VMovB32(d, c.valSrc0(in.Args[0], 2))
 		a.VMovB32DPP(vt0, d, rdna4.DPPQuadPerm(1, 0, 3, 2))
 		a.VAddNcU32(d, rdna4.VReg(d), vt0)
 		a.VMovB32DPP(vt0, d, rdna4.DPPQuadPerm(2, 3, 0, 1))
@@ -1097,7 +1601,7 @@ func (c *compiler) emitInst(in *Inst) error {
 
 	case OpSubgroupUMin:
 		d, vt0 := c.vr(in.Dst), c.vt(0)
-		a.VMovB32(d, rdna4.VReg(c.valV(in.Args[0], 14)))
+		a.VMovB32(d, c.valSrc0(in.Args[0], 2))
 		a.VMovB32DPP(vt0, d, rdna4.DPPQuadPerm(1, 0, 3, 2))
 		a.VMinU32(d, rdna4.VReg(d), vt0)
 		a.VMovB32DPP(vt0, d, rdna4.DPPQuadPerm(2, 3, 0, 1))
@@ -1113,26 +1617,27 @@ func (c *compiler) emitInst(in *Inst) error {
 
 	case OpSubgroupShuffle:
 		d, vt0 := c.vr(in.Dst), c.vt(0)
-		a.VLshlrevB32(vt0, rdna4.SImm(2), c.valV(in.Args[1], 16))
-		a.DSBpermuteB32(d, vt0, c.valV(in.Args[0], 14))
+		a.VLshlrevB32(vt0, rdna4.SImm(2), c.valV(in.Args[1], 4))
+		a.DSBpermuteB32(d, vt0, c.valV(in.Args[0], 2))
 		a.SWaitDSCnt(0)
 
 	case OpSubgroupShuffleXor:
 		d, vt0 := c.vr(in.Dst), c.vt(0)
 		a.VAndB32(vt0, rdna4.SImm(31), 0)
-		a.VXorB32(vt0, rdna4.VReg(c.valV(in.Args[1], 16)), vt0)
+		a.VXorB32(vt0, c.valSrc0(in.Args[1], 4), vt0)
 		a.VLshlrevB32(vt0, rdna4.SImm(2), vt0)
-		a.DSBpermuteB32(d, vt0, c.valV(in.Args[0], 14))
+		a.DSBpermuteB32(d, vt0, c.valV(in.Args[0], 2))
 		a.SWaitDSCnt(0)
 
 	case OpSubgroupExclusiveAddU32:
-		c.emitWave32Scan(c.vr(in.Dst), c.valV(in.Args[0], 14), false, true)
+		c.emitWave32Scan(c.vr(in.Dst), c.valV(in.Args[0], 6), false, true)
 
 	case OpSubgroupInclusiveAddF32:
-		c.emitWave32Scan(c.vr(in.Dst), c.valV(in.Args[0], 14), true, false)
+		c.emitWave32Scan(c.vr(in.Dst), c.valV(in.Args[0], 6), true, false)
 
 	case OpSubgroupBarrier:
 		a.SWaitDSCnt(0)
+		c.dsWaitedSeq = c.dsSeq
 
 	// --- RDNA4 16x16x16 WMMA ---
 	case OpWMMAZero:
@@ -1146,7 +1651,7 @@ func (c *compiler) emitInst(in *Inst) error {
 	case OpWMMALoadGlobal:
 		c.emitWMMALoad(in, false)
 	case OpWMMAMulAdd:
-		d, ma, mb, mc := c.vr(in.Dst), c.valV(in.Args[0], 14), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
+		d, ma, mb, mc := c.vr(in.Dst), c.valV(in.Args[0], 0), c.valV(in.Args[1], 2), c.valV(in.Args[2], 4)
 		switch c.b.TypeOf(in.Args[0]) {
 		case TMatA_S8:
 			a.VWmmaS8(d, ma, mb, mc)
@@ -1170,11 +1675,11 @@ func (c *compiler) emitInst(in *Inst) error {
 	case OpWMMAStoreGlobal:
 		c.emitWMMAStore(in, false)
 	case OpWMMAExtract:
-		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 14)+in.ImmU32))
+		a.VMovB32(c.vr(in.Dst), rdna4.VReg(c.valV(in.Args[0], 0)+in.ImmU32))
 	case OpWMMAInsert:
-		d, src := c.vr(in.Dst), c.valV(in.Args[0], 14)
+		d, src := c.vr(in.Dst), c.valV(in.Args[0], 0)
 		c.emitCopyVal(d, src, in.Type)
-		a.VMovB32(d+in.ImmU32, rdna4.VReg(c.valV(in.Args[1], 16)))
+		a.VMovB32(d+in.ImmU32, c.valSrc0(in.Args[1], 2))
 
 	// --- Structured Control Flow ---
 	case OpIf:
@@ -1201,6 +1706,7 @@ func (c *compiler) emitInst(in *Inst) error {
 		if err := c.emitBlock(in.Then); err != nil {
 			return err
 		}
+		c.flushAllWaits()
 
 		if hasElse {
 			a.Label(elseLbl)
@@ -1209,6 +1715,7 @@ func (c *compiler) emitInst(in *Inst) error {
 			if err := c.emitBlock(in.Else); err != nil {
 				return err
 			}
+			c.flushAllWaits()
 		}
 
 		a.Label(mergeLbl)
@@ -1235,6 +1742,7 @@ func (c *compiler) emitInst(in *Inst) error {
 		if err := c.emitBlock(in.Cond); err != nil {
 			return err
 		}
+		c.flushAllWaits()
 		a.SAndB32(rdna4.RegExecLo, rdna4.RegExecLo, c.sr(in.CondVal))
 		a.SCBranchExecZ(exitLbl)
 
@@ -1250,6 +1758,7 @@ func (c *compiler) emitInst(in *Inst) error {
 		if err := c.emitBlock(in.Body); err != nil {
 			return err
 		}
+		c.flushAllWaits()
 
 		a.Label(stepLbl)
 		// Re-enable lanes that executed Continue (excluding lanes that broke/returned)
@@ -1262,6 +1771,7 @@ func (c *compiler) emitInst(in *Inst) error {
 			if err := c.emitBlock(in.Step); err != nil {
 				return err
 			}
+			c.flushAllWaits()
 		}
 		a.SBranch(headLbl)
 
@@ -1473,16 +1983,16 @@ func (c *compiler) emitWave32Scan(dst, src uint32, isF32, exclusive bool) {
 func (c *compiler) emitWMMALoad(in *Inst, isShared bool) {
 	a := c.a
 	dst := c.vr(in.Dst)
-	var baseU64R, elemOffR, strideR uint32
+	var baseVal, elemOffVal, strideVal Val
 	var ldsBase uint32
 	var layout WMMALayout
 	if isShared {
 		ldsBase = in.ImmU32 & 0xFFFFFF
 		layout = WMMALayout(in.ImmU32 >> 24)
-		elemOffR, strideR = c.valV(in.Args[0], 14), c.valV(in.Args[1], 16)
+		elemOffVal, strideVal = in.Args[0], in.Args[1]
 	} else {
 		layout = WMMALayout(in.ImmU32)
-		baseU64R, elemOffR, strideR = c.valV(in.Args[0], 14), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
+		baseVal, elemOffVal, strideVal = in.Args[0], in.Args[1], in.Args[2]
 	}
 
 	// Determine element byte size and whether contiguous along k (8 elems/lane)
@@ -1494,22 +2004,33 @@ func (c *compiler) emitWMMALoad(in *Inst, isShared bool) {
 	// Contiguous along k when: A is RowMajor OR B is ColMajor
 	contiguous := (!isB && layout == WMMARowMajor) || (isB && layout == WMMAColMajor)
 
-	// laneIdx = v0 & 15, halfK = ((v0 >> 4) & 1) << 3 (0 or 8)
-	laneIdx, halfK, offE, byteOff := c.vt(0), c.vt(1), c.vt(2), c.vt(3)
-	a.VAndB32(laneIdx, rdna4.SImm(15), 0)
-	a.VLshrrevB32(halfK, rdna4.SImm(4), 0)
-	a.VAndB32(halfK, rdna4.SImm(1), halfK)
-	a.VLshlrevB32(halfK, rdna4.SImm(3), halfK)
+	// Reuse prologue-cached laneIdx = v0 & 15, halfK = ((v0 >> 4) & 1) << 3 (zero extra ALU!)
+	laneIdx, halfK := c.wmmaLaneV, c.wmmaHalfKV
+	offE, byteOff := c.vt(0), c.vt(1)
 
 	if contiguous {
 		// elemIdx = elemOff + laneIdx * stride + halfK
-		a.VMulLoU32(offE, rdna4.VReg(laneIdx), rdna4.VReg(strideR))
-		a.VAddNcU32(offE, rdna4.VReg(offE), elemOffR)
+		if sc, ok := c.tryConst32(strideVal); ok && sc > 0 && (sc&(sc-1)) == 0 {
+			sh := uint32(0)
+			for (uint32(1) << sh) != sc {
+				sh++
+			}
+			a.VLshlrevB32(offE, rdna4.SImm(sh), laneIdx)
+		} else if enc, ok := c.tryInlineOrSGPR(strideVal); ok {
+			a.VMulLoU32(offE, enc, rdna4.VReg(laneIdx))
+		} else if sc, ok := c.tryConst32(strideVal); ok {
+			a.VMulLoU32Lit(offE, rdna4.VReg(laneIdx), sc)
+		} else {
+			a.VMulLoU32(offE, rdna4.VReg(laneIdx), rdna4.VReg(c.valV(strideVal, 4)))
+		}
+		if ec, ok := c.tryConst32(elemOffVal); !ok || ec != 0 {
+			a.VAddNcU32(offE, c.valSrc0(elemOffVal, 4), offE)
+		}
 		a.VAddNcU32(offE, rdna4.VReg(offE), halfK)
 		if elemBytes == 2 {
 			a.VLshlrevB32(byteOff, rdna4.SImm(1), offE)
 		} else {
-			a.VMovB32(byteOff, rdna4.VReg(offE))
+			byteOff = offE
 		}
 		if isShared {
 			if ldsBase > 0xFFFF {
@@ -1521,24 +2042,44 @@ func (c *compiler) emitWMMALoad(in *Inst, isShared bool) {
 			} else {
 				a.DSLoadB128(dst, byteOff, uint16(ldsBase))
 			}
-			a.SWaitDSCnt(0)
+			c.markDSDst(dst, uint32(in.Type.VGPRWidth()))
 		} else {
-			addr := c.vt(4)
-			a.VAddCoU32(addr, rdna4.RegVccLo, rdna4.VReg(baseU64R), rdna4.VReg(byteOff))
-			a.VAddCoCiU32(addr+1, rdna4.RegVccLo, rdna4.VReg(baseU64R+1), rdna4.SImm(0), rdna4.RegVccLo)
-			if elemBytes == 1 {
-				a.GlobalLoadB64(dst, addr, rdna4.VGlobalSAddrOff, 0)
+			var vAddr, sBase uint32
+			if sr := c.argSReg[baseVal]; sr >= 0 {
+				vAddr, sBase = byteOff, uint32(sr)
 			} else {
-				a.GlobalLoadB128(dst, addr, rdna4.VGlobalSAddrOff, 0)
+				baseU64R := c.valV(baseVal, 4)
+				addr := c.vt(2)
+				a.VAddCoU32(addr, rdna4.RegVccLo, rdna4.VReg(baseU64R), rdna4.VReg(byteOff))
+				a.VAddCoCiU32(addr+1, rdna4.RegVccLo, rdna4.VReg(baseU64R+1), rdna4.SImm(0), rdna4.RegVccLo)
+				vAddr, sBase = addr, rdna4.VGlobalSAddrOff
 			}
-			a.SWaitLoadCnt(0)
+			if elemBytes == 1 {
+				a.GlobalLoadB64(dst, vAddr, sBase, 0)
+			} else {
+				a.GlobalLoadB128(dst, vAddr, sBase, 0)
+			}
+			c.markLoadDst(dst, uint32(in.Type.VGPRWidth()))
 		}
 		return
 	}
 
+	// Non-contiguous (transposed) load: flush prior waits of the same kind since we wait to 0 inside.
+	if isShared {
+		c.flushDSWait()
+	} else {
+		c.flushLoadWait()
+	}
+
 	// Non-contiguous (transposed) load: gather 8 elements along stride and pack!
 	// For i = 0..7: elemIdx = elemOff + (halfK + i) * stride + laneIdx
-	tmpE, tmpVal := c.vt(4), c.vt(5)
+	var baseU64R uint32
+	if !isShared {
+		baseU64R = c.valV(baseVal, 6)
+	}
+	elemOffR := c.valV(elemOffVal, 8)
+	strideR := c.valV(strideVal, 10)
+	tmpE, tmpVal := c.vt(2), c.vt(3)
 	if elemBytes == 1 {
 		// Pack 4 bytes into dst+0, 4 bytes into dst+1
 		for w := uint32(0); w < 2; w++ {
@@ -1558,7 +2099,7 @@ func (c *compiler) emitWMMALoad(in *Inst, isShared bool) {
 					a.DSLoadU8(tmpVal, byteOff, uint16(lb))
 					a.SWaitDSCnt(0)
 				} else {
-					addr := c.vt(6)
+					addr := c.vt(4)
 					a.VAddCoU32(addr, rdna4.RegVccLo, rdna4.VReg(baseU64R), rdna4.VReg(byteOff))
 					a.VAddCoCiU32(addr+1, rdna4.RegVccLo, rdna4.VReg(baseU64R+1), rdna4.SImm(0), rdna4.RegVccLo)
 					a.GlobalLoadU8(tmpVal, addr, rdna4.VGlobalSAddrOff, 0)
@@ -1590,7 +2131,7 @@ func (c *compiler) emitWMMALoad(in *Inst, isShared bool) {
 					a.DSLoadU16(tmpVal, byteOff, uint16(lb))
 					a.SWaitDSCnt(0)
 				} else {
-					addr := c.vt(6)
+					addr := c.vt(4)
 					a.VAddCoU32(addr, rdna4.RegVccLo, rdna4.VReg(baseU64R), rdna4.VReg(byteOff))
 					a.VAddCoCiU32(addr+1, rdna4.RegVccLo, rdna4.VReg(baseU64R+1), rdna4.SImm(0), rdna4.RegVccLo)
 					a.GlobalLoadU16(tmpVal, addr, rdna4.VGlobalSAddrOff, 0)
@@ -1614,20 +2155,17 @@ func (c *compiler) emitWMMAStore(in *Inst, isShared bool) {
 	if isShared {
 		ldsBase = in.ImmU32 & 0xFFFFFF
 		layout = WMMALayout(in.ImmU32 >> 24)
-		elemOffR, strideR, matR = c.valV(in.Args[0], 14), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18)
+		elemOffR, strideR, matR = c.valV(in.Args[0], 6), c.valV(in.Args[1], 8), c.valV(in.Args[2], 10)
 		matT = c.b.TypeOf(in.Args[2])
 	} else {
 		layout = WMMALayout(in.ImmU32)
-		baseU64R, elemOffR, strideR, matR = c.valV(in.Args[0], 14), c.valV(in.Args[1], 16), c.valV(in.Args[2], 18), c.valV(in.Args[3], 20)
+		baseU64R, elemOffR, strideR, matR = c.valV(in.Args[0], 6), c.valV(in.Args[1], 8), c.valV(in.Args[2], 10), c.valV(in.Args[3], 12)
 		matT = c.b.TypeOf(in.Args[3])
 	}
 
-	// On gfx1201 Wave32: col = v0 & 15, rowBase = ((v0 >> 4) & 1) << 3, e = 0..7 -> (rowBase + e, col)
-	col, rowBase, row, offE, byteOff := c.vt(0), c.vt(1), c.vt(2), c.vt(3), c.vt(4)
-	a.VAndB32(col, rdna4.SImm(15), 0)
-	a.VLshrrevB32(rowBase, rdna4.SImm(4), 0)
-	a.VAndB32(rowBase, rdna4.SImm(1), rowBase)
-	a.VLshlrevB32(rowBase, rdna4.SImm(3), rowBase)
+	// Reuse prologue-cached col = v0 & 15, rowBase = ((v0 >> 4) & 1) << 3
+	col, rowBase := c.wmmaLaneV, c.wmmaHalfKV
+	row, offE, byteOff := c.vt(0), c.vt(1), c.vt(2)
 
 	isF16 := matT == TMatC_F16
 	for e := uint32(0); e < 8; e++ {
@@ -1649,7 +2187,7 @@ func (c *compiler) emitWMMAStore(in *Inst, isShared bool) {
 		valR := matR + e
 		if isF16 {
 			a.VLshlrevB32(byteOff, rdna4.SImm(1), offE)
-			valR = c.vt(5)
+			valR = c.vt(3)
 			if (e & 1) == 0 {
 				a.VMovB32(valR, rdna4.VReg(matR+(e>>1)))
 			} else {
@@ -1670,8 +2208,9 @@ func (c *compiler) emitWMMAStore(in *Inst, isShared bool) {
 			} else {
 				a.DSStoreB32(byteOff, valR, uint16(lb))
 			}
+			c.recordDSOp()
 		} else {
-			addr := c.vt(6)
+			addr := c.vt(4)
 			a.VAddCoU32(addr, rdna4.RegVccLo, rdna4.VReg(baseU64R), rdna4.VReg(byteOff))
 			a.VAddCoCiU32(addr+1, rdna4.RegVccLo, rdna4.VReg(baseU64R+1), rdna4.SImm(0), rdna4.RegVccLo)
 			if isF16 {
