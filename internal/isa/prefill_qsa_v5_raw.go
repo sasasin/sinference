@@ -625,9 +625,14 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 			dirOff = 8
 		}
 		// Select base64 in vW3[0:1] = (vSys != 0) ? sys : vram
+		// CRITICAL: Use VReg for both src0 & src1 so VCndMaskB32E64 only uses 1 SGPR (vcc_lo) on the constant bus!
 		a.VCmpNeU32(rdna4.SImm(0), vSys)
-		a.VCndMaskB32E64(vW3+0, vramLo, sysLo, rdna4.RegVccLo)
-		a.VCndMaskB32E64(vW3+1, vramHi, sysHi, rdna4.RegVccLo)
+		a.VMovB32(vW3+0, vramLo)
+		a.VMovB32(vW0, sysLo)
+		a.VCndMaskB32E64(vW3+0, rdna4.VReg(vW3+0), rdna4.VReg(vW0), rdna4.RegVccLo)
+		a.VMovB32(vW3+1, vramHi)
+		a.VMovB32(vW0, sysHi)
+		a.VCndMaskB32E64(vW3+1, rdna4.VReg(vW3+1), rdna4.VReg(vW0), rdna4.RegVccLo)
 		// If (vSys & 3) == 2: load base64 from sysDir[(vSys>>2)*32 + dirOff]
 		a.VAndB32(vW0, rdna4.SImm(3), vSys)
 		a.VCmpEqU32(rdna4.SImm(2), vW0)
@@ -652,10 +657,18 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		if loadSc {
 			a.SAndSaveExecB32(sSaveExec, sLeaderMask)
 			a.VCmpNeU32(rdna4.SImm(0), vSys)
-			a.VCndMaskB32E64(vW3+0, sKScLo, sSysKScLo, rdna4.RegVccLo)
-			a.VCndMaskB32E64(vW3+1, sKScHi, sSysKScHi, rdna4.RegVccLo)
-			a.VCndMaskB32E64(vW4+0, sVScLo, sSysVScLo, rdna4.RegVccLo)
-			a.VCndMaskB32E64(vW4+1, sVScHi, sSysVScHi, rdna4.RegVccLo)
+			a.VMovB32(vW3+0, sKScLo)
+			a.VMovB32(vW0, sSysKScLo)
+			a.VCndMaskB32E64(vW3+0, rdna4.VReg(vW3+0), rdna4.VReg(vW0), rdna4.RegVccLo)
+			a.VMovB32(vW3+1, sKScHi)
+			a.VMovB32(vW0, sSysKScHi)
+			a.VCndMaskB32E64(vW3+1, rdna4.VReg(vW3+1), rdna4.VReg(vW0), rdna4.RegVccLo)
+			a.VMovB32(vW4+0, sVScLo)
+			a.VMovB32(vW0, sSysVScLo)
+			a.VCndMaskB32E64(vW4+0, rdna4.VReg(vW4+0), rdna4.VReg(vW0), rdna4.RegVccLo)
+			a.VMovB32(vW4+1, sVScHi)
+			a.VMovB32(vW0, sSysVScHi)
+			a.VCndMaskB32E64(vW4+1, rdna4.VReg(vW4+1), rdna4.VReg(vW0), rdna4.RegVccLo)
 			a.VAndB32(vW0, rdna4.SImm(3), vSys)
 			a.VCmpEqU32(rdna4.SImm(2), vW0)
 			a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
