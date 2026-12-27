@@ -213,13 +213,13 @@ func BuildMatVecQ8SoACoopV4WMMARawSpec() rdna4.KernelSpec {
 	a.SMovB32(sCurXHi, sXHi)
 	a.SMovB32(sB, rdna4.SImm(0))
 	emitLoadW128(vCurQ, vCurD)
+	a.SWaitLoadCnt(0)
 
 	// =========================================================================
 	// 5. Software-Pipelined 128-Col (4-Block) K-Loop
 	// =========================================================================
 	a.Label("k_loop")
-	// 5a. Wait for current tile's W, then IMMEDIATELY issue X load (oldest) AND NEXT tile's W prefetch (newest)!
-	a.SWaitLoadCnt(0)
+	// 5a. Current tile's W is already in vCurQ/vCurD -> IMMEDIATELY issue X load (oldest) AND NEXT tile's W prefetch (newest)!
 
 	// Issue X[0..15] loads (4x B128) for active tLd < BatchT
 	a.SAndSaveExecB32(sSaveExec, sTOkMask)
@@ -246,8 +246,7 @@ func BuildMatVecQ8SoACoopV4WMMARawSpec() rdna4.KernelSpec {
 	emitLoadW128(vPrefQ, vPrefD)
 	a.Label("skip_w_pref")
 
-	// 5b. Dequant current tile's 4 rows of W into smemW (while X AND next W are in flight!)
-	//     Uses vT0..vT5 and vPingB? Wait: vPingA/vPongA hold X! Use vT0..vT5 for first half -> DSStoreB128!
+	// 5b. Dequant current tile's 4 rows of W into smemW using 2x DSStoreB128 (while X AND next W are in flight!)
 	a.VCvtF32F16E64(vCurD, rdna4.VReg(vCurD), false)
 	a.VAndB32(vCurD, rdna4.VReg(vMask), vCurD)
 	for half := uint32(0); half < 2; half++ {
@@ -265,11 +264,20 @@ func BuildMatVecQ8SoACoopV4WMMARawSpec() rdna4.KernelSpec {
 			a.VMulF32(vT1, rdna4.VReg(vCurD), vT1)
 			a.VMulF32(vT2, rdna4.VReg(vCurD), vT2)
 			a.VMulF32(vT3, rdna4.VReg(vCurD), vT3)
-			// Pack into vCurQ+w (dead after this word!) -> wait: store packed into vCurQ+0..3?
-			// Even cleaner: store into vT4, vT5 -> DSStoreB64!
-			a.VCvtPkRtzF16F32(vT4, rdna4.VReg(vT0), vT1)
-			a.VCvtPkRtzF16F32(vT5, rdna4.VReg(vT2), vT3)
-			a.DSStoreB64(vSmWrW, vT4, ldsWBase+uint16(w*8))
+			if dw == 0 {
+				a.VCvtPkRtzF16F32(vT4, rdna4.VReg(vT0), vT1)
+				a.VCvtPkRtzF16F32(vT5, rdna4.VReg(vT2), vT3)
+			} else {
+				// Store packed 4x u32 directly into vCurQ[0..3] (already consumed for half==0 -> vCurQ+0..1; for half==1 -> vCurQ+2..3)
+				// Wait: vT4, vT5 are at v46..47! Reuse vCurQ[0..3] for 128-bit DSStoreB128!
+				a.VCvtPkRtzF16F32(vCurQ+0, rdna4.VReg(vT0), vT1)
+				a.VCvtPkRtzF16F32(vCurQ+1, rdna4.VReg(vT2), vT3)
+				a.VMovB32(vT0, rdna4.VReg(vT4))
+				a.VMovB32(vT1, rdna4.VReg(vT5))
+				a.VMovB32(vT2, rdna4.VReg(vCurQ+0))
+				a.VMovB32(vT3, rdna4.VReg(vCurQ+1))
+				a.DSStoreB128(vSmWrW, vT0, ldsWBase+uint16(half*16))
+			}
 		}
 	}
 

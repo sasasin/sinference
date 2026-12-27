@@ -1498,7 +1498,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		kHCUp, _ := exe.ResolveKernel("decode_hc_up_mix_t2_host")
 		pcHCUp := DecodeHCUpMixPushConst{WUpAddr: bWUp.Addr, LoAddr: bFLo.Addr, XNAddr: bFXN.Addr, XAddr: bFX.Addr, XHostAddr: bFXHost.Addr}
 		rec.Reset()
-		rec.DispatchDirectArgs(kHCUp, 128, 1, 1, D/4, 1, 1, unsafe.Pointer(&pcHCUp), uint64(unsafe.Sizeof(pcHCUp)))
+		rec.DispatchDirectArgs(kHCUp, 128, 1, 1, D/16, 1, 1, unsafe.Pointer(&pcHCUp), uint64(unsafe.Sizeof(pcHCUp)))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -1545,7 +1545,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			WShDotAddr: bWSh.Addr, ShDotOutAddr: bShOut.Addr,
 		}
 		rec.Reset()
-		rec.DispatchDirectArgs(kRot, 64, 1, 1, 512, 1, 1, unsafe.Pointer(&pcRot), uint64(unsafe.Sizeof(pcRot)))
+		rec.DispatchDirectArgs(kRot, 64, 1, 1, 512/4, 1, 1, unsafe.Pointer(&pcRot), uint64(unsafe.Sizeof(pcRot)))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}

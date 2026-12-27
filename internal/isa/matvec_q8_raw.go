@@ -206,9 +206,18 @@ func buildMatVecQ8SoARawCore(name string, rowsPerWave, maxT int, dynamicT bool) 
 			a.VCvtF32I32(vR0+k, rdna4.VReg(vR0+k))
 			a.VCvtF32I32(vR1+k, rdna4.VReg(vR1+k))
 		}
-		for k := uint32(0); k < 4; k++ {
-			a.VMulF32(vR0+k, rdna4.VReg(vCurD0), vR0+k)
-			a.VMulF32(vR1+k, rdna4.VReg(vCurD1), vR1+k)
+		if dynamicT {
+			// Pack UNSCALED exact int8 weights (-128..+127) into FP16x2 (0.0 weight error, 0 subnormal underflow!)
+			// and apply vCurD0/vCurD1 in full FP32 after VDot2F32F16!
+			a.VCvtPkRtzF16F32(vR0+0, rdna4.VReg(vR0+0), vR0+1)
+			a.VCvtPkRtzF16F32(vR0+1, rdna4.VReg(vR0+2), vR0+3)
+			a.VCvtPkRtzF16F32(vR1+0, rdna4.VReg(vR1+0), vR1+1)
+			a.VCvtPkRtzF16F32(vR1+1, rdna4.VReg(vR1+2), vR1+3)
+		} else {
+			for k := uint32(0); k < 4; k++ {
+				a.VMulF32(vR0+k, rdna4.VReg(vCurD0), vR0+k)
+				a.VMulF32(vR1+k, rdna4.VReg(vCurD1), vR1+k)
+			}
 		}
 	}
 
@@ -222,9 +231,22 @@ func buildMatVecQ8SoARawCore(name string, rowsPerWave, maxT int, dynamicT bool) 
 				a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 				a.SCBranchSCC1(fmt.Sprintf("%s_fmadone", tag))
 			}
-			for k := uint32(0); k < 4; k++ {
-				a.VFmacF32(t, rdna4.VReg(vR0+k), vSrc+dt*4+k)
-				a.VFmacF32(uint32(maxT)+t, rdna4.VReg(vR1+k), vSrc+dt*4+k)
+			if dynamicT {
+				a.VCvtPkRtzF16F32(vR0+2, rdna4.VReg(vSrc+dt*4+0), vSrc+dt*4+1)
+				a.VCvtPkRtzF16F32(vR0+3, rdna4.VReg(vSrc+dt*4+2), vSrc+dt*4+3)
+				a.VMovB32(vR1+2, rdna4.SImm(0))
+				a.VMovB32(vR1+3, rdna4.SImm(0))
+				a.VDot2F32F16(vR1+2, rdna4.VReg(vR0+0), rdna4.VReg(vR0+2), rdna4.VReg(vR1+2))
+				a.VDot2F32F16(vR1+2, rdna4.VReg(vR0+1), rdna4.VReg(vR0+3), rdna4.VReg(vR1+2))
+				a.VDot2F32F16(vR1+3, rdna4.VReg(vR1+0), rdna4.VReg(vR0+2), rdna4.VReg(vR1+3))
+				a.VDot2F32F16(vR1+3, rdna4.VReg(vR1+1), rdna4.VReg(vR0+3), rdna4.VReg(vR1+3))
+				a.VFmacF32(t, rdna4.VReg(vCurD0), vR1+2)
+				a.VFmacF32(uint32(maxT)+t, rdna4.VReg(vCurD1), vR1+3)
+			} else {
+				for k := uint32(0); k < 4; k++ {
+					a.VFmacF32(t, rdna4.VReg(vR0+k), vSrc+dt*4+k)
+					a.VFmacF32(uint32(maxT)+t, rdna4.VReg(vR1+k), vSrc+dt*4+k)
+				}
 			}
 		}
 		if dynamicT {
@@ -324,12 +346,9 @@ func buildMatVecQ8SoARawCore(name string, rowsPerWave, maxT int, dynamicT bool) 
 		}
 	} else {
 		// Batched path (maxT > 1):
-		// Two cleanly pipelined schedules:
-		//   (A) BatchT <= 4: load w=0 & w=1 (t=0..3) into vX0 & vX1 BEFORE weight prefetch,
-		//       wait ONLY for X (SWaitLoadCnt(4)), ping-pong w=2 & w=3 while weights stay in flight!
-		//   (B) BatchT > 4 (T=5..16): load w=0 (t=0..3) into vX0 AND w=0 (t=4..7) into vX1 BEFORE
-		//       weight prefetch, wait SWaitLoadCnt(4) (keeps weights in flight!), then double-buffer
-		//       (t=0..3) <-> (t=4..7) across w=0..3 so EVERY X load overlaps with 32 FMAs!
+		// Crucially, defer emitLoad512 (next 512-col GDDR6 weight prefetch) until right after the
+		// LAST X load of the current 512-col tile so SWaitLoadCnt(0) on L1/L2 X loads NEVER stalls
+		// on GDDR6 weight fetches!
 		a.VCvtF32F16E64(vCurD0, rdna4.VReg(vCurD0), false)
 		a.VCvtF32F16E64(vCurD1, rdna4.VReg(vCurD1), false)
 
@@ -341,62 +360,59 @@ func buildMatVecQ8SoARawCore(name string, rowsPerWave, maxT int, dynamicT bool) 
 		// ---- Schedule A: BatchT <= 4 ----
 		emitLoad4Toks(vX0, 0, 0, "m_w0_g0")
 		emitLoad4Toks(vX1, 0, 1, "m_w1_g0")
-
-		a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-		a.SCBranchSCC1("bat_skip_pref")
-		emitLoad512(vPrefQ0, vPrefQ1, vPrefD0, vPrefD1)
-		a.Label("bat_skip_pref")
-
 		emitDecodeWord(0)
-		a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-		a.SCBranchSCC1("bat_wait0")
-		a.SWaitLoadCnt(4)
-		a.SBranch("bat_wait_done")
-		a.Label("bat_wait0")
-		a.SWaitLoadCnt(0)
-		a.Label("bat_wait_done")
-
+		a.SWaitLoadCnt(0) // fast L1/L2 hit (weight prefetch not yet issued!)
 		emitFMA4Toks(vX0, 0, "m_w0_g0")
 
 		emitLoad4Toks(vX0, 0, 2, "m_w2_g0")
 		emitDecodeWord(1)
 		emitFMA4Toks(vX1, 0, "m_w1_g0")
 
+		a.SWaitLoadCnt(0) // w=2 L1/L2 hit
 		emitLoad4Toks(vX1, 0, 3, "m_w3_g0")
+		// LAST X load issued -> NOW issue GDDR6 weight prefetch (4 loads, newest in FIFO)!
+		a.SCmpEqU32(sHasNext, rdna4.SImm(0))
+		a.SCBranchSCC1("bat_skip_pref")
+		emitLoad512(vPrefQ0, vPrefQ1, vPrefD0, vPrefD1)
+		a.Label("bat_skip_pref")
+
 		emitDecodeWord(2)
-		a.SWaitLoadCnt(0)
 		emitFMA4Toks(vX0, 0, "m_w2_g0")
 
 		emitDecodeWord(3)
+		a.SCmpEqU32(sHasNext, rdna4.SImm(0))
+		a.SCBranchSCC1("bat_wait0")
+		a.SWaitLoadCnt(4) // waits ONLY for w=3 X while next 512-col GDDR6 weights stay in flight!
+		a.SBranch("bat_wait_done")
+		a.Label("bat_wait0")
+		a.SWaitLoadCnt(0)
+		a.Label("bat_wait_done")
 		emitFMA4Toks(vX1, 0, "m_w3_g0")
 
 		if dynamicT && maxT > 4 {
 			a.SBranch("bat_words_done")
 
-			// ---- Schedule B: BatchT in 5..16 (zero-stall ping-pong between t=0..3 and t=4..7!) ----
+			// ---- Schedule B: BatchT in 5..16 (zero-stall ping-pong + deferred GDDR6 weight prefetch!) ----
 			a.Label("bat_gt4")
 			emitLoad4Toks(vX0, 0, 0, "b_w0_g0")
 			emitLoad4Toks(vX1, 4, 0, "b_w0_g4")
-
-			a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-			a.SCBranchSCC1("b_skip_pref")
-			emitLoad512(vPrefQ0, vPrefQ1, vPrefD0, vPrefD1)
-			a.Label("b_skip_pref")
-
 			emitDecodeWord(0)
-			a.SCmpEqU32(sHasNext, rdna4.SImm(0))
-			a.SCBranchSCC1("b_wait0")
-			a.SWaitLoadCnt(4)
-			a.SBranch("b_wait_done")
-			a.Label("b_wait0")
-			a.SWaitLoadCnt(0)
-			a.Label("b_wait_done")
+			a.SWaitLoadCnt(0) // fast L1/L2 hit!
 
 			for w := uint32(0); w < 4; w++ {
 				if w > 0 {
 					emitDecodeWord(w)
-					a.SWaitLoadCnt(0) // waits for w (t=0..3) in vX0 (already overlapped with prev t=4..7 + decode!)
+					a.SWaitLoadCnt(0) // w (t=0..3) L1/L2 hit
 					emitLoad4Toks(vX1, 4, w, fmt.Sprintf("b_w%d_g4", w))
+					if w == 3 {
+						// On w==3, if BatchT <= 8 then t=4..7 is the LAST X load -> issue weight prefetch NOW!
+						a.SCmpLeU32(sBatchT, rdna4.SImm(8))
+						a.SCBranchSCC0("b_w3_skip_early_pref")
+						a.SCmpEqU32(sHasNext, rdna4.SImm(0))
+						a.SCBranchSCC1("b_w3_skip_early_pref")
+						emitLoad512(vPrefQ0, vPrefQ1, vPrefD0, vPrefD1)
+						a.Label("b_w3_skip_early_pref")
+					}
 				}
 				emitFMA4Toks(vX0, 0, fmt.Sprintf("b_w%d_g0", w))
 				if maxT > 8 {
@@ -404,15 +420,32 @@ func buildMatVecQ8SoARawCore(name string, rowsPerWave, maxT int, dynamicT bool) 
 					a.SCBranchSCC1(fmt.Sprintf("b_w%d_no_gt8", w))
 					for tBase := uint32(8); tBase < uint32(maxT); tBase += 4 {
 						a.SCmpLeU32(sBatchT, rdna4.SImm(tBase))
-						a.SCBranchSCC1(fmt.Sprintf("b_w%d_no_gt8", w))
+						a.SCBranchSCC1(fmt.Sprintf("b_w%d_gt8_done", w))
 						emitLoad4Toks(vX0, tBase, w, fmt.Sprintf("b_w%d_g%d", w, tBase))
 						a.SWaitLoadCnt(0)
 						emitFMA4Toks(vX0, tBase, fmt.Sprintf("b_w%d_g%d", w, tBase))
 					}
+					a.Label(fmt.Sprintf("b_w%d_gt8_done", w))
+					if w == 3 {
+						// BatchT > 8: all X loads for w==3 are now done -> issue weight prefetch before final t=4..7 FMA!
+						a.SCmpEqU32(sHasNext, rdna4.SImm(0))
+						a.SCBranchSCC1(fmt.Sprintf("b_w%d_no_gt8", w))
+						emitLoad512(vPrefQ0, vPrefQ1, vPrefD0, vPrefD1)
+					}
 					a.Label(fmt.Sprintf("b_w%d_no_gt8", w))
 				}
 				if w > 0 {
-					a.SWaitLoadCnt(0) // waits for w (t=4..7) in vX1 (overlapped with w t=0..3 FMAs!)
+					if w == 3 {
+						a.SCmpEqU32(sHasNext, rdna4.SImm(0))
+						a.SCBranchSCC1("b_w3_wait0")
+						a.SWaitLoadCnt(4) // keep weight prefetch in flight during final t=4..7 FMA!
+						a.SBranch("b_w3_waitd")
+						a.Label("b_w3_wait0")
+						a.SWaitLoadCnt(0)
+						a.Label("b_w3_waitd")
+					} else {
+						a.SWaitLoadCnt(0)
+					}
 				}
 				if w < 3 {
 					emitLoad4Toks(vX0, 0, w+1, fmt.Sprintf("b_w%d_g0", w+1))

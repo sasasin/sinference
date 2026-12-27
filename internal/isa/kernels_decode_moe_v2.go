@@ -649,6 +649,9 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 	if downType == gguf.TypeQ2_0 {
 		return BuildMoEUniqDownV2Q20RawSpec()
 	}
+	if downType == gguf.TypeQ5_0 {
+		return BuildMoEUniqDownV2Q50RawSpec()
+	}
 	const localX = 128
 	kb := NewKB(fmt.Sprintf("MoE_UniqDownV2_%d", downType), localX, moeV2ArgTypes, moeV2ArgOffs)
 

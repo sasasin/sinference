@@ -411,6 +411,8 @@ type Engine struct {
 	pipeQ8CoopV4         *hsa.Kernel
 	pipeQ6Coop           *hsa.Kernel
 	pipeQ6Coop32         *hsa.Kernel
+	pipeQ6CoopWMMA       *hsa.Kernel
+	pipeQ6CoopWMMA16     *hsa.Kernel
 	pipeHCNorm           *hsa.Kernel
 	pipeHCNormBatch      *hsa.Kernel
 	pipeSiLUDiv4         *hsa.Kernel
@@ -1171,6 +1173,8 @@ func (e *Engine) Close() {
 		e.pipeQ8CoopV4.Destroy()
 		e.pipeQ6Coop.Destroy()
 		e.pipeQ6Coop32.Destroy()
+		e.pipeQ6CoopWMMA.Destroy()
+		e.pipeQ6CoopWMMA16.Destroy()
 		e.pipeHCNorm.Destroy()
 		e.pipeHCNormBatch.Destroy()
 		e.pipeSiLUDiv4.Destroy()
@@ -1406,6 +1410,14 @@ func (e *Engine) compilePipelines() error {
 		return fmt.Errorf("MatVecQ6_K_CoopFP16V2_32R: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeQ6Coop32, "MatVecQ6K_CoopFP16V2_32R")
+	if e.pipeQ6CoopWMMA, errPipe = e.hsaCtx.LoadSpec(isa.MatVecQ6_K_CoopWMMA64Spec()); errPipe != nil {
+		return fmt.Errorf("MatVecQ6_K_CoopWMMA64: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeQ6CoopWMMA, "MatVecQ6K_CoopWMMA64")
+	if e.pipeQ6CoopWMMA16, errPipe = e.hsaCtx.LoadSpec(isa.MatVecQ6_K_CoopWMMA16Spec()); errPipe != nil {
+		return fmt.Errorf("MatVecQ6_K_CoopWMMA16: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeQ6CoopWMMA16, "MatVecQ6K_CoopWMMA16")
 
 	var err error
 	if e.pipeHCNorm, err = e.hsaCtx.LoadSpec(isa.HCWriteNormSpec()); err != nil {
