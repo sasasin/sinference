@@ -666,13 +666,13 @@ func QSAQuantPoolKS8Spec() rdna4.KernelSpec {
 // QSAPrefillAttnV5Spec is an 8-wave (256-thread) B_kv=64 register-Q, bank-conflict-free, zero-smemC QSA Attention kernel.
 // Grid = (NHeadKV=2, T, 1), local_size_x = 256 (8 Wave32s). Uses QSAAttentionBatchPushConst.
 func QSAPrefillAttnV5Spec() rdna4.KernelSpec {
-	return qsaPrefillAttnV5Spec("qsa_prefill_attn_v5", false)
+	return BuildQSAPrefillAttnV5RawSpec("qsa_prefill_attn_v5", false)
 }
 
 // QSAPrefillAttnV5RotSpec is the 396-TOPS INT8-WMMA Prefill Attention kernel operating in RHT256-rotated
 // space for SealKV (Q is pre-rotated in SealPrep; inverse RHT256 applied to normalized O in epilogue).
 func QSAPrefillAttnV5RotSpec() rdna4.KernelSpec {
-	return qsaPrefillAttnV5Spec("qsa_prefill_attn_v5_rot", true)
+	return BuildQSAPrefillAttnV5RawSpec("qsa_prefill_attn_v5_rot", true)
 }
 
 func qsaPrefillAttnV5Spec(name string, isRotated bool) rdna4.KernelSpec {
