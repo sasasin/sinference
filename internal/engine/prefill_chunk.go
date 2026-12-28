@@ -1654,6 +1654,36 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 	return lastLogits, nil
 }
 
+// usePrefillSDMA selects Dual Hardware SDMA vs CPU 16t ReBAR streaming.
+// Default ("auto"): Dual SDMA for T <= 8192 (exposed PCIe regime: +13% on 4K, 3.7x WaveRedTableCPU)
+// and CPU 16t for T > 8192 (100% hidden & 275W power-capped regime: 0 W GPU TDP theft).
+// Override with SINFERENCE_PREFILL_SDMA=1 (always SDMA) or =0 (always CPU 16t).
+func usePrefillSDMA(T int) bool {
+	switch os.Getenv("SINFERENCE_PREFILL_SDMA") {
+	case "0":
+		return false
+	case "1":
+		return true
+	default:
+		return T <= 8192
+	}
+}
+
+func (e *Engine) makePrefillExpertSource(eid int, loc *ExpertLoc) prefill.ExpertSource {
+	src := prefill.ExpertSource{
+		ExpertID: eid,
+		GatePtr:  loc.PtrGate, UpPtr: loc.PtrUp, DownPtr: loc.PtrDown,
+		GateSize: loc.GateSize, UpSize: loc.UpSize, DownSize: loc.DownSize,
+	}
+	if loc.Tier == TierRAM && loc.GTTBDAGate != 0 && loc.SegIdx >= 0 && loc.SegIdx < len(e.ramSegs) {
+		seg := e.ramSegs[loc.SegIdx]
+		src.GTTGatePtr = seg.GTTPtrOf(loc.PtrGate)
+		src.GTTUpPtr = seg.GTTPtrOf(loc.PtrUp)
+		src.GTTDownPtr = seg.GTTPtrOf(loc.PtrDown)
+	}
+	return src
+}
+
 func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens []int32, computeLastLogits bool, espOn bool, prefetchedPLE chan pleCompactRes, onPLEConsumed func()) ([]float32, error) {
 	cfg := &e.Cfg
 	ws := ps.ws
@@ -1881,11 +1911,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						sc = e.adapt.scores[flat]
 					}
 					ents = append(ents, preEnt{
-						src: prefill.ExpertSource{
-							ExpertID: eid,
-							GatePtr:  loc.PtrGate, UpPtr: loc.PtrUp, DownPtr: loc.PtrDown,
-							GateSize: loc.GateSize, UpSize: loc.UpSize, DownSize: loc.DownSize,
-						},
+						src:   e.makePrefillExpertSource(eid, loc),
 						gType: loc.GateType,
 						dType: loc.DownType,
 						score: sc,
@@ -1931,9 +1957,18 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				if e.GPUProf != nil {
 					tStr = time.Now()
 				}
-				res.slots = ps.ring.StreamBatchParallel(srcs, preHalf*halfRing, 16)
+				var usedSDMA bool
+				if usePrefillSDMA(T) {
+					res.slots, usedSDMA = ps.ring.StreamBatchSDMA(srcs, preHalf*halfRing, 16)
+				} else {
+					res.slots = ps.ring.StreamBatchParallel(srcs, preHalf*halfRing, 16)
+				}
 				if e.GPUProf != nil {
-					e.GPUProf.RecordCPU("Prefill/MoE", "ReBAR_PreStream16t", float64(time.Since(tStr).Microseconds()))
+					lbl := "ReBAR_PreStream16t"
+					if usedSDMA {
+						lbl = "ReBAR_PreStreamSDMA2"
+					}
+					e.GPUProf.RecordCPU("Prefill/MoE", lbl, float64(time.Since(tStr).Microseconds()))
 				}
 				for i, sl := range res.slots {
 					res.slotByID[sl.ExpertID] = i
@@ -4302,11 +4337,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			offHits += int64(cnt)
 		} else {
 			offEntries = append(offEntries, offEntry{
-				src: prefill.ExpertSource{
-					ExpertID: eid,
-					GatePtr:  loc.PtrGate, UpPtr: loc.PtrUp, DownPtr: loc.PtrDown,
-					GateSize: loc.GateSize, UpSize: loc.UpSize, DownSize: loc.DownSize,
-				},
+				src:   e.makePrefillExpertSource(eid, loc),
 				gType: loc.GateType, dType: loc.DownType, off: bOff[eid], cnt: cnt,
 			})
 			offHits += int64(cnt)
@@ -4929,14 +4960,20 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 	var firstOffOps []preparedOp
 	var firstStreamDone chan struct{}
 	var firstStreamUS float64
+	var firstStreamLabel string
 	waitFirstStream := func() {
 		if firstStreamDone != nil {
 			<-firstStreamDone
 			firstStreamDone = nil
 			if e.GPUProf != nil && firstStreamUS > 0 {
-				e.GPUProf.RecordCPU("Prefill/MoE", "ReBAR_Stream16t", firstStreamUS)
+				lbl := firstStreamLabel
+				if lbl == "" {
+					lbl = "ReBAR_Stream16t"
+				}
+				e.GPUProf.RecordCPU("Prefill/MoE", lbl, firstStreamUS)
 			}
 			firstStreamUS = 0
+			firstStreamLabel = ""
 		}
 	}
 	defer waitFirstStream()
@@ -5006,9 +5043,19 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 				if e.GPUProf != nil {
 					tStr = time.Now()
 				}
-				ps.ring.StreamBatchParallel(srcs, slotStart, 12)
+				var usedSDMA bool
+				if usePrefillSDMA(T) {
+					_, usedSDMA = ps.ring.StreamBatchSDMA(srcs, slotStart, 12)
+				} else {
+					ps.ring.StreamBatchParallel(srcs, slotStart, 12)
+				}
 				if e.GPUProf != nil {
 					firstStreamUS = float64(time.Since(tStr).Microseconds())
+					if usedSDMA {
+						firstStreamLabel = "ReBAR_StreamSDMA2"
+					} else {
+						firstStreamLabel = "ReBAR_Stream16t"
+					}
 				}
 				close(firstStreamDone)
 			}(offSrcs[:firstCnt], remStartHalf*halfRing)
@@ -5067,7 +5114,11 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			if firstCnt > halfRing {
 				firstCnt = halfRing
 			}
-			curSlots = ps.ring.StreamBatchParallel(offSrcs[:firstCnt], curHalf*halfRing, 16)
+			if usePrefillSDMA(T) {
+				curSlots, _ = ps.ring.StreamBatchSDMA(offSrcs[:firstCnt], curHalf*halfRing, 16)
+			} else {
+				curSlots = ps.ring.StreamBatchParallel(offSrcs[:firstCnt], curHalf*halfRing, 16)
+			}
 			curOps = buildOffOps(0, curSlots, firstCnt >= len(offSrcs))
 		}
 
@@ -5129,9 +5180,19 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 				if e.GPUProf != nil {
 					tStr = time.Now()
 				}
-				nextSlots := ps.ring.StreamBatchParallel(offSrcs[nextStart:nextStart+nextCnt], nextHalf*halfRing, 16)
+				var nextSlots []prefill.RingSlotInfo
+				var usedSDMA bool
+				if usePrefillSDMA(T) {
+					nextSlots, usedSDMA = ps.ring.StreamBatchSDMA(offSrcs[nextStart:nextStart+nextCnt], nextHalf*halfRing, 16)
+				} else {
+					nextSlots = ps.ring.StreamBatchParallel(offSrcs[nextStart:nextStart+nextCnt], nextHalf*halfRing, 16)
+				}
 				if e.GPUProf != nil {
-					e.GPUProf.RecordCPU("Prefill/MoE", "ReBAR_Stream16t", float64(time.Since(tStr).Microseconds()))
+					lbl := "ReBAR_Stream16t"
+					if usedSDMA {
+						lbl = "ReBAR_StreamSDMA2"
+					}
+					e.GPUProf.RecordCPU("Prefill/MoE", lbl, float64(time.Since(tStr).Microseconds()))
 				}
 				nextOps := buildOffOps(nextStart, nextSlots, nextStart+nextCnt >= len(offSrcs))
 				if e.GPUProf != nil {
