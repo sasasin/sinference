@@ -54,12 +54,12 @@ func BuildMoEUniqDownV2IQ4NLFastRawSpec(pairsPerWave uint32) rdna4.KernelSpec {
 		vAcc    = 0  // 0..3
 		vP0     = 4  // 4..7
 		vPLast  = 8  // 8..11
-		vX0Lo   = 12 // 12..15
-		vX0Hi   = 16 // 16..19
-		vLo     = 20 // 20..23
-		vHi     = 24 // 24..27
-		vLid    = 28
-		vLane   = 29
+		vX0Lo   = 12 // 12..15 (%4 = 0..3)
+		vLid    = 16
+		vX0Hi   = 17 // 17..20 (+1 offset -> %4 = 1..0 vs vX0Lo for VOPD!)
+		vLo     = 21 // 21..24 (%4 = 1..0)
+		vLane   = 25
+		vHi     = 26 // 26..29 (+1 offset -> %4 = 2..1 vs vLo for VOPD!)
 		vLdOff0 = 30
 		vLdOff1 = 31
 		vSmWr0  = 32
@@ -79,7 +79,7 @@ func BuildMoEUniqDownV2IQ4NLFastRawSpec(pairsPerWave uint32) rdna4.KernelSpec {
 		vXOff   = 46
 		vRHalf  = 47
 		vX1Lo   = 48 // 48..51 (ping-pong X buffer 1 — fits in 64 VGPRs!)
-		vX1Hi   = 52 // 52..55
+		vX1Hi   = 53 // 53..56 (+1 offset -> %4 = 1..0 vs vX1Lo for VOPD!)
 	)
 
 	wgShift := uint32(4) // 16R
@@ -257,11 +257,9 @@ func BuildMoEUniqDownV2IQ4NLFastRawSpec(pairsPerWave uint32) rdna4.KernelSpec {
 	a.SWaitDSCnt(0)
 
 	emitDot := func(t, xLo, xHi uint32) {
-		a.VMulF32(vT0, rdna4.VReg(vLo+0), xLo+0)
-		a.VMulF32(vT1, rdna4.VReg(vHi+0), xHi+0)
+		a.VDualMulF32(vT0, rdna4.VReg(vLo+0), xLo+0, vT1, rdna4.VReg(vHi+0), xHi+0)
 		for k := uint32(1); k < 4; k++ {
-			a.VFmacF32(vT0, rdna4.VReg(vLo+k), xLo+k)
-			a.VFmacF32(vT1, rdna4.VReg(vHi+k), xHi+k)
+			a.VDualFmacF32(vT0, rdna4.VReg(vLo+k), xLo+k, vT1, rdna4.VReg(vHi+k), xHi+k)
 		}
 		a.VAddF32(vT0, rdna4.VReg(vT0), vT1)
 		a.VFmacF32(vAcc+t, rdna4.VReg(vD), vT0)
@@ -693,11 +691,9 @@ func BuildMoEUniqDownV2Q20FastRawSpec(quadsPerWave uint32, valuUnpack bool) rdna
 	}
 
 	emitDotQ2 := func(t, vXSrc uint32) {
-		a.VMulF32(vT0, rdna4.VReg(vW+0), vXSrc+0)
-		a.VMulF32(vT1, rdna4.VReg(vW+1), vXSrc+1)
+		a.VDualMulF32(vT0, rdna4.VReg(vW+0), vXSrc+0, vT1, rdna4.VReg(vW+1), vXSrc+1)
 		for i := uint32(2); i < 16; i += 2 {
-			a.VFmacF32(vT0, rdna4.VReg(vW+i), vXSrc+i)
-			a.VFmacF32(vT1, rdna4.VReg(vW+i+1), vXSrc+i+1)
+			a.VDualFmacF32(vT0, rdna4.VReg(vW+i), vXSrc+i, vT1, rdna4.VReg(vW+i+1), vXSrc+i+1)
 		}
 		a.VAddF32(vT0, rdna4.VReg(vT0), vT1)
 		a.VFmacF32(vAcc+t, rdna4.VReg(vD), vT0)
@@ -883,36 +879,36 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 	const (
 		vG        = 0  // 0..3
 		vU        = 4  // 4..7
-		vCurLutG  = 8  // 8..11
-		vCurLutU  = 12 // 12..15
-		vXPK0     = 16 // 16..19
-		vXPK1     = 20 // 20..23
-		vPrBuf0   = 16 // prologue only: 16..19 (vXPK0)
-		vPrBuf1   = 20 // prologue only: 20..23 (vXPK1)
-		vSmG      = 24 // 24..27
-		vSmU      = 28 // 28..31
-		vCurDbG   = 32
-		vCurDbU   = 33
-		vCurSgnG  = 34
-		vCurSgnU  = 35
-		vLane     = 36
-		vIb32     = 37
-		vSaveOff0 = 38
-		vSaveOff1 = 39
-		vBase     = 40
-		vBaseLane = 41
-		vBaseIb   = 42
-		vQhShift  = 43
-		vXOff     = 44 // base offset for t=0 inside ldsX (lane*16 + b*512)
-		vXOffT    = 45 // running offset for t=0..3
-		vDG       = 46
-		vDU       = 47
-		vQsG      = 48
-		vQsU      = 49
-		vQhG      = 50
-		vQhU      = 51
-		vScG      = 52
-		vLid      = 53
+		vCurLutG  = 8  // 8..11 (%4 = 0..3)
+		vLid      = 12
+		vCurLutU  = 13 // 13..16 (+1 offset -> %4 = 1..0 vs vCurLutG for VOPD!)
+		vXPK0     = 17 // 17..20
+		vXPK1     = 21 // 21..24
+		vPrBuf0   = 17 // prologue only: 17..20 (vXPK0)
+		vPrBuf1   = 21 // prologue only: 21..24 (vXPK1)
+		vSmG      = 25 // 25..28
+		vSmU      = 29 // 29..32
+		vCurDbG   = 33
+		vCurDbU   = 34
+		vCurSgnG  = 35
+		vCurSgnU  = 36
+		vLane     = 37
+		vIb32     = 38
+		vSaveOff0 = 39
+		vSaveOff1 = 40
+		vBase     = 41
+		vBaseLane = 42
+		vBaseIb   = 43
+		vQhShift  = 44
+		vXOff     = 45 // base offset for t=0 inside ldsX (lane*16 + b*512)
+		vXOffT    = 46 // running offset for t=0..3
+		vDG       = 47
+		vDU       = 48
+		vQsG      = 49
+		vQsU      = 50
+		vQhG      = 51
+		vQhU      = 52
+		vScG      = 53
 		vScU      = 54
 		vT0       = 55
 		vT1       = 56
@@ -921,8 +917,7 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 		vT4       = 59
 		vT5       = 60
 		vT6       = 61
-		vT7       = 62
-		vTmpX     = 63
+		vTmpX     = 62
 	)
 
 	wgShift := uint32(2)
@@ -1008,8 +1003,8 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 	a.VLshlrevB32(vSaveOff1, rdna4.SImm(4), vSaveOff1)
 
 	a.SClause(1)
-	a.GlobalLoadB128Ex(8, vSaveOff0, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(12, vSaveOff0, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vCurLutG, vSaveOff0, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vCurLutU, vSaveOff0, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.SAndSaveExecB32(sTmp1, sSaveExec2)
 	a.SCBranchExecZ("skip_ld1")
 	a.SClause(1)
@@ -1042,8 +1037,8 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 	a.SAndSaveExecB32(sTmp1, sSaveExec)
 	a.SCBranchExecZ("skip_st0")
 	a.SClause(1)
-	a.DSStoreB128(vSaveOff0, 8, 0)
-	a.DSStoreB128(vSaveOff0, 12, ldsHalf)
+	a.DSStoreB128(vSaveOff0, vCurLutG, 0)
+	a.DSStoreB128(vSaveOff0, vCurLutU, ldsHalf)
 	a.Label("skip_st0")
 	a.SMovB32(rdna4.RegExecLo, sTmp1)
 	a.SAndSaveExecB32(sTmp1, sSaveExec2)
@@ -1154,11 +1149,9 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 	}
 
 	emitVDotTok := func(t, vXSrc uint32) {
-		a.VMovB32(vT4, rdna4.SImm(0))
-		a.VMovB32(vT5, rdna4.SImm(0))
+		a.VDualMovB32(vT4, rdna4.SImm(0), vT5, rdna4.SImm(0))
 		for wi := uint32(0); wi < 4; wi++ {
-			a.VDot2F32F16(vT4, rdna4.VReg(vCurLutG+wi), rdna4.VReg(vXSrc+wi), rdna4.VReg(vT4))
-			a.VDot2F32F16(vT5, rdna4.VReg(vCurLutU+wi), rdna4.VReg(vXSrc+wi), rdna4.VReg(vT5))
+			a.VDualDot2AccF32F16(vT4, rdna4.VReg(vCurLutG+wi), vXSrc+wi, vT5, rdna4.VReg(vCurLutU+wi), vXSrc+wi)
 		}
 		a.VFmacF32(vG+t, rdna4.VReg(vCurDbG), vT4)
 		a.VFmacF32(vU+t, rdna4.VReg(vCurDbU), vT5)
@@ -1275,8 +1268,8 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 		a.SAndSaveExecB32(sTmp1, sSaveExec)
 		a.SCBranchExecZ("skip_nxt_ld0")
 		a.SClause(1)
-		a.GlobalLoadB128Ex(8, vSaveOff0, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(12, vSaveOff0, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vCurLutG, vSaveOff0, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vCurLutU, vSaveOff0, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 		a.Label("skip_nxt_ld0")
 		a.SMovB32(rdna4.RegExecLo, sTmp1)
 
@@ -1332,8 +1325,8 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 		a.SAndSaveExecB32(sTmp1, sSaveExec)
 		a.SCBranchExecZ("skip_nxt_st0")
 		a.SClause(1)
-		a.DSStoreB128(vSaveOff0, 8, 0)
-		a.DSStoreB128(vSaveOff0, 12, ldsHalf)
+		a.DSStoreB128(vSaveOff0, vCurLutG, 0)
+		a.DSStoreB128(vSaveOff0, vCurLutU, ldsHalf)
 		a.Label("skip_nxt_st0")
 		a.SMovB32(rdna4.RegExecLo, sTmp1)
 
