@@ -464,6 +464,34 @@ func GDNRecurrenceBatchSpec() rdna4.KernelSpec {
 	return BuildGDNRecurrenceBatchRawSpec()
 }
 
+// GDNConvRecurrenceBatchPushConst is the 112-byte kernarg for fused GDNConvL2 + GDNRecurrenceBatch.
+// HistAddr is read-only inside the kernel so there is no cross-WG race; commit-mode callers
+// run GDNConvCommitSpec in parallel with ssmOut after this dispatch completes.
+type GDNConvRecurrenceBatchPushConst struct {
+	QKVInAddr  uint64 // 0x00: [T, 10240] F32 (raw pre-conv QKV)
+	ZAddr      uint64 // 0x08: [T, 6144] F32
+	AlphaAddr  uint64 // 0x10: [T, 48] F32
+	BetaAddr   uint64 // 0x18: [T, 48] F32
+	DtBiasAddr uint64 // 0x20: [48] F32
+	SSMAAdr    uint64 // 0x28: [48] F32
+	NormWAddr  uint64 // 0x30: [128] F32
+	StateAddr  uint64 // 0x38: [48, 128, 128] F32
+	HistAddr   uint64 // 0x40: [3, 10240] F32 (READ-ONLY)
+	ConvWAddr  uint64 // 0x48: [10240, 4] F32
+	LogAddr    uint64 // 0x50: [T, 48, 257] F32
+	OutAddr    uint64 // 0x58: [T, 6144] F32
+	BatchT     uint32 // 0x60: T
+	CommitMode uint32 // 0x64: 1 = write StateAddr, 0 = read-only StateAddr + log
+	Pad0       uint32 // 0x68
+	Pad1       uint32 // 0x6C
+}
+
+// GDNConvRecurrenceBatchSpec fuses GDNConvL2Batch (Conv1D + SiLU + Q/K L2Norm) and
+// GDNRecurrenceBatch into a single 48-WG dispatch with 3 barriers/token.
+func GDNConvRecurrenceBatchSpec() rdna4.KernelSpec {
+	return BuildGDNConvRecurrenceBatchRawSpec()
+}
+
 func gdnRecurrenceBatchIRUnused() rdna4.KernelSpec {
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
