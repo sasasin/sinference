@@ -78,8 +78,11 @@ type megaState struct {
 	pipeHCUpMixHostDyn *hsa.Kernel    // T = 2..16 single-dispatch WMMA hc_up + HCMixUp + scXHost!
 	pipeRouterShDot    [8]*hsa.Kernel // T = 1..8 full-grid 512-WG Router + ShDot!
 	pipeRouterShDotDyn *hsa.Kernel    // T = 1..16 single-dispatch Router + ShDot!
-	pipeShGateUp    [6]*hsa.Kernel // T = 1..6 full-grid 160-WG pure-FP32 LDS-tiled SharedGate+Up+SwiGLU!
-	pipeConvL2      *hsa.Kernel    // zero-global-barrier fused GDNConv + GDNL2Norm!
+	pipeShGateUp        [6]*hsa.Kernel // T = 1..6 full-grid 160-WG pure-FP32 LDS-tiled SharedGate+Up+SwiGLU!
+	pipeShGateUpDyn     *hsa.Kernel    // T = 1..16 single-dispatch raw RDNA4 VOPD SharedGate+Up+SwiGLU!
+	pipeHCWriteNormDown *hsa.Kernel    // T = 1..16 single-dispatch 64-WG fused HCWriteNorm+HCDownSiLU+HCInject!
+	pipeConvL2          *hsa.Kernel    // zero-global-barrier fused GDNConv + GDNL2Norm!
+	pipeGDNConvRec      *hsa.Kernel    // T = 1..16 fused GDNConvL2 + GDNRecurrenceBatch (3 barriers/tok)!
 	pipeGPURoute    [8]*hsa.Kernel // T = 1..8 GPU Top-10 Router + VRAM Hit/Uniq Plan + Doorbell!
 	pipeGPURouteDyn *hsa.Kernel    // Dynamic T = 9..16 GPU Top-10 Router + Doorbell (WideSuffix!)
 	pipeWaitCPUMiss *hsa.Kernel    // Conditional indirect WaitCPUMiss (0-WG skip on 0-miss, CAS+Ack on >0-miss!)
@@ -153,6 +156,24 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 		return fmt.Errorf("GDNConvL2Batch: %w", err)
 	}
 	e.registerPipeline(ms.pipeConvL2, "Mega_GDNConvL2")
+	if ms.pipeGDNConvRec, err = e.hsaCtx.LoadSpec(isa.GDNConvRecurrenceBatchSpec()); err != nil {
+		e.mega = ms
+		e.closeMegakernel()
+		return fmt.Errorf("GDNConvRecurrenceBatch: %w", err)
+	}
+	e.registerPipeline(ms.pipeGDNConvRec, "Mega_GDNConvRec")
+	if ms.pipeHCWriteNormDown, err = e.hsaCtx.LoadSpec(isa.DecodeHCWriteNormDownInjDynSpec()); err != nil {
+		e.mega = ms
+		e.closeMegakernel()
+		return fmt.Errorf("DecodeHCWriteNormDownInjDyn: %w", err)
+	}
+	e.registerPipeline(ms.pipeHCWriteNormDown, "Decode_HCWriteNormDownInj_Dyn")
+	if ms.pipeShGateUpDyn, err = e.hsaCtx.LoadSpec(isa.DecodeSharedGateUpSwiGLUDynSpec()); err != nil {
+		e.mega = ms
+		e.closeMegakernel()
+		return fmt.Errorf("DecodeSharedGateUpSwiGLUDyn: %w", err)
+	}
+	e.registerPipeline(ms.pipeShGateUpDyn, "Decode_ShGateUpSwi_Dyn")
 	if ms.pipeGPURouteDyn, err = e.hsaCtx.LoadSpec(isa.GPURouterPlanSpec(0)); err != nil {
 		e.mega = ms
 		e.closeMegakernel()
@@ -1055,7 +1076,7 @@ func (e *Engine) closeMegakernel() {
 	if ms.pipeWaitCPUMiss != nil {
 		ms.pipeWaitCPUMiss.Destroy()
 	}
-	for _, p := range []*hsa.Kernel{ms.pipeHCUpMixDyn, ms.pipeHCUpMixHostDyn, ms.pipeRouterShDotDyn} {
+	for _, p := range []*hsa.Kernel{ms.pipeHCUpMixDyn, ms.pipeHCUpMixHostDyn, ms.pipeRouterShDotDyn, ms.pipeGDNConvRec, ms.pipeHCWriteNormDown, ms.pipeShGateUpDyn} {
 		if p != nil {
 			p.Destroy()
 		}
@@ -1183,36 +1204,78 @@ func (e *Engine) cmdFusedHCRead(cb *hsa.PM4Recorder, T int, normBDA uint64, down
 		hp |= 2 // fused PrevOut + CPUMiss inside HCWriteNormBatch (eliminates VecAddScaled + barrier!)
 	}
 	cpuMissBDA := e.cpuMissLayerBDA(espLayer)
-	pcHC := isa.HCWriteNormBatchPushConst{
-		RAddr: e.scR.Addr, XNAddr: e.scXN.Addr, NormWAddr: normBDA,
-		PrevOutAddr: e.scPrevOut.Addr, PrevInjAddr: e.scPrevInj.Addr,
-		ESPDirAddr: espAddr, ESPFlagAddr: e.scESPFlag.Addr,
-		D: uint32(cfg.D), HasPrev: hp, DoNorm: 1, ESPScale: espSc,
-		CPUMissAddr: cpuMissBDA,
-		MoEHdrAddr:  ms.moeHdrBuf.Addr,
-	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), 4, uint32(T), 1)
-	e.hsaCtx.RecordBarrierCompute(cb)
+	// Single-dispatch fused HCWriteNorm + HCDownSiLU + optional BF16 HCInject (64 WGs x 320, 1.00 WG/CU exact!)
+	// Gate to T=2..16 (matching DecodeHCUpMixWMMADyn below): at T==1, DecodeHCDownSiLUSpec(1) is faster in
+	// compute (12.02 vs 12.43 us) and 0-ULP bit-exact with the Gate B T=1 reference; at T=2..16, fusion
+	// delivers 1.48x-1.74x speedup and eliminates 1 PM4 barrier + HCInject launch per HC read.
+	if T >= 2 && T <= 16 && ms.pipeHCWriteNormDown != nil && ms.barBuf != nil && down.typ == gguf.TypeQ8_0 && cfg.D == 2560 && cfg.HCLR == 320 {
+		var wInjBDA, yInjBDA uint64
+		fallbackInj := false
+		if withInj {
+			if inj.typ == gguf.TypeBF16 {
+				wInjBDA = inj.bda
+				yInjBDA = e.scPrevInj.Addr
+			} else {
+				fallbackInj = true
+			}
+		}
+		pcF := isa.DecodeHCWriteNormDownDynPushConst{
+			RAddr:       e.scR.Addr,
+			XNAddr:      e.scXN.Addr,
+			NormWAddr:   normBDA,
+			PrevOutAddr: e.scPrevOut.Addr,
+			PrevInjAddr: e.scPrevInj.Addr,
+			ESPDirAddr:  espAddr,
+			ESPFlagAddr: e.scESPFlag.Addr,
+			CPUMissAddr: cpuMissBDA,
+			MoEHdrAddr:  ms.moeHdrBuf.Addr,
+			WDownAddr:   down.bda,
+			YDownAddr:   e.scLo.Addr,
+			WInjAddr:    wInjBDA,
+			YInjAddr:    yInjBDA,
+			BarAddr:     ms.barBuf.Addr,
+			BatchT:      uint32(T),
+			HasPrev:     hp,
+			ESPScale:    espSc,
+		}
+		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeHCWriteNormDown, unsafe.Pointer(&pcF), uint64(uint32(unsafe.Sizeof(pcF))), 64, 1, 1)
+		if fallbackInj {
+			e.hsaCtx.RecordBarrierCompute(cb)
+			e.cmdMatVecBatch(cb, inj, e.scXN.Addr, e.scPrevInj.Addr, T, 1.0, 0)
+		}
+		e.hsaCtx.RecordBarrierCompute(cb)
+	} else {
+		pcHC := isa.HCWriteNormBatchPushConst{
+			RAddr: e.scR.Addr, XNAddr: e.scXN.Addr, NormWAddr: normBDA,
+			PrevOutAddr: e.scPrevOut.Addr, PrevInjAddr: e.scPrevInj.Addr,
+			ESPDirAddr: espAddr, ESPFlagAddr: e.scESPFlag.Addr,
+			D: uint32(cfg.D), HasPrev: hp, DoNorm: 1, ESPScale: espSc,
+			CPUMissAddr: cpuMissBDA,
+			MoEHdrAddr:  ms.moeHdrBuf.Addr,
+		}
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), 4, uint32(T), 1)
+		e.hsaCtx.RecordBarrierCompute(cb)
 
-	// Parallel: DecodeHCDownSiLU (pure FP32, 320 WGs = 5 WGs/CU) || hcInject (4 WGs)
-	for t0 := 0; t0 < T; t0 += 6 {
-		bt := T - t0
-		if bt > 6 {
-			bt = 6
+		// Parallel: DecodeHCDownSiLU (pure FP32, 320 WGs = 5 WGs/CU) || hcInject (4 WGs)
+		for t0 := 0; t0 < T; t0 += 6 {
+			bt := T - t0
+			if bt > 6 {
+				bt = 6
+			}
+			pcDn := isa.DecodeHCDownSiLUPushConst{
+				WAddr: down.bda,
+				XAddr: e.scXN.Addr + uint64(t0)*uint64(cfg.HCD)*4,
+				YAddr: e.scLo.Addr + uint64(t0)*uint64(cfg.HCLR)*4,
+				Rows:  uint32(cfg.HCLR),
+				Cols:  uint32(cfg.HCD),
+			}
+			_ = e.hsaCtx.RecordDispatch(cb, ms.pipeHCDownSiLU[bt-1], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), uint32(cfg.HCLR), 1, 1)
 		}
-		pcDn := isa.DecodeHCDownSiLUPushConst{
-			WAddr: down.bda,
-			XAddr: e.scXN.Addr + uint64(t0)*uint64(cfg.HCD)*4,
-			YAddr: e.scLo.Addr + uint64(t0)*uint64(cfg.HCLR)*4,
-			Rows:  uint32(cfg.HCLR),
-			Cols:  uint32(cfg.HCD),
+		if withInj {
+			e.cmdMatVecBatch(cb, inj, e.scXN.Addr, e.scPrevInj.Addr, T, 1.0, 0)
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeHCDownSiLU[bt-1], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), uint32(cfg.HCLR), 1, 1)
+		e.hsaCtx.RecordBarrierCompute(cb)
 	}
-	if withInj {
-		e.cmdMatVecBatch(cb, inj, e.scXN.Addr, e.scPrevInj.Addr, T, 1.0, 0)
-	}
-	e.hsaCtx.RecordBarrierCompute(cb)
 
 	// Full-grid 160-WG: T=1 uses fast 8.5us LDS kernel; T=2..16 uses single-dispatch flat ~14.6us WMMA kernel!
 	if T == 1 || ms.pipeHCUpMixDyn == nil {
@@ -1262,9 +1325,9 @@ func (e *Engine) cmdFusedFFNPrep(cb *hsa.PM4Recorder, l int, T int) {
 	// 100% eliminates RDNA4 same-dispatch PCIe ordering race on 40 KB XHost while saving ~3 us/layer in GPURouterPlan!).
 	e.cmdFusedHCRead(cb, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, 1, false, false, true, -1)
 
-	// Concurrent: T<=8 uses zero-LDS zero-barrier 2-wave RouterShDot (no CU-barrier stall beside ShGateUpSwi);
-	// T=9..16 uses single-dispatch RouterShDot_Dyn (avoids 2-pass weight reload!).
-	if ms.pipeRouterShDotDyn != nil && T >= 9 && T <= 16 {
+	// Concurrent: T<=3 uses zero-LDS zero-barrier 2-wave RouterShDot;
+	// T=4..16 uses single-dispatch RouterShDot_Dyn (1.07x-1.98x faster with ShGateUpSwi_Dyn!).
+	if ms.pipeRouterShDotDyn != nil && T >= 4 && T <= 16 {
 		pcRtr := isa.DecodeRouterShDotDynPushConst{
 			XAddr:         e.scX.Addr,
 			WRouterAddr:   gl.ffnGateInp.bda,
@@ -1291,19 +1354,30 @@ func (e *Engine) cmdFusedFFNPrep(cb *hsa.PM4Recorder, l int, T int) {
 			_ = e.hsaCtx.RecordDispatch(cb, ms.pipeRouterShDot[bt-1], unsafe.Pointer(&pcRtr), uint64(uint32(unsafe.Sizeof(pcRtr))), uint32(cfg.ExpertCount/4), 1, 1)
 		}
 	}
-	for t0 := 0; t0 < T; t0 += 6 {
-		bt := T - t0
-		if bt > 6 {
-			bt = 6
-		}
-		xOff := e.scX.Addr + uint64(t0)*uint64(cfg.D)*4
-		pcSh := isa.DecodeSharedGateUpPushConst{
-			XAddr:        xOff,
+	if ms.pipeShGateUpDyn != nil && T >= 1 && T <= 16 && cfg.D == 2560 {
+		pcSh := isa.DecodeSharedGateUpDynPushConst{
+			XAddr:        e.scX.Addr,
 			WShGateAddr:  gl.ffnGateShexp.bda,
 			WShUpAddr:    gl.ffnUpShexp.bda,
-			ShHidOutAddr: e.scShHid.Addr + uint64(t0)*uint64(cfg.SharedFFNDim)*4,
+			ShHidOutAddr: e.scShHid.Addr,
+			BatchT:       uint32(T),
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeShGateUp[bt-1], unsafe.Pointer(&pcSh), uint64(uint32(unsafe.Sizeof(pcSh))), uint32(cfg.SharedFFNDim/4), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeShGateUpDyn, unsafe.Pointer(&pcSh), uint64(uint32(unsafe.Sizeof(pcSh))), uint32(cfg.SharedFFNDim/4), 1, 1)
+	} else {
+		for t0 := 0; t0 < T; t0 += 6 {
+			bt := T - t0
+			if bt > 6 {
+				bt = 6
+			}
+			xOff := e.scX.Addr + uint64(t0)*uint64(cfg.D)*4
+			pcSh := isa.DecodeSharedGateUpPushConst{
+				XAddr:        xOff,
+				WShGateAddr:  gl.ffnGateShexp.bda,
+				WShUpAddr:    gl.ffnUpShexp.bda,
+				ShHidOutAddr: e.scShHid.Addr + uint64(t0)*uint64(cfg.SharedFFNDim)*4,
+			}
+			_ = e.hsaCtx.RecordDispatch(cb, ms.pipeShGateUp[bt-1], unsafe.Pointer(&pcSh), uint64(uint32(unsafe.Sizeof(pcSh))), uint32(cfg.SharedFFNDim/4), 1, 1)
+		}
 	}
 }
 
@@ -1363,27 +1437,52 @@ func (e *Engine) cmdMegaGDNPartAEx(cb *hsa.PM4Recorder, st *SessionState, l int,
 	e.cmdMatVecBatch(cb, gl.ssmBeta, e.scX.Addr, e.scBeta.Addr, T, 1.0, 0)
 	e.hsaCtx.RecordBarrierCompute(cb)
 
-	pcConv := isa.GDNConvBatchPushConst{
-		QKVInAddr: qkvDst, QKVOutAddr: e.scQKVOut.Addr,
-		HistAddr: st.gdnHistBufs[l].Addr, WeightAddr: gl.ssmConv1D,
-		Channels: uint32(cfg.HCD), BatchT: uint32(T), UpdateHist: updHist,
-	}
-	_ = e.hsaCtx.RecordDispatch(cb, ms.pipeConvL2, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), 1, 1)
-	e.hsaCtx.RecordBarrierCompute(cb)
+	if ms.pipeGDNConvRec != nil {
+		pcRec := isa.GDNConvRecurrenceBatchPushConst{
+			QKVInAddr: qkvDst, ZAddr: e.scZ.Addr,
+			AlphaAddr: e.scAlpha.Addr, BetaAddr: e.scBeta.Addr,
+			DtBiasAddr: gl.ssmDtBias, SSMAAdr: gl.ssmA,
+			NormWAddr: gl.ssmNorm, StateAddr: st.gdnStateBufs[l].Addr,
+			HistAddr: st.gdnHistBufs[l].Addr, ConvWAddr: gl.ssmConv1D,
+			LogAddr: e.scGDNLog[gIdx].Addr, OutAddr: e.scGDNOut.Addr,
+			BatchT: uint32(T), CommitMode: commitMode,
+		}
+		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeGDNConvRec, unsafe.Pointer(&pcRec), uint64(uint32(unsafe.Sizeof(pcRec))), uint32(cfg.SSMTimeRank), 1, 1)
+		e.hsaCtx.RecordBarrierCompute(cb)
 
-	pcRec := isa.GDNRecurrenceBatchPushConst{
-		QKVAddr: e.scQKVOut.Addr, ZAddr: e.scZ.Addr,
-		AlphaAddr: e.scAlpha.Addr, BetaAddr: e.scBeta.Addr,
-		DtBiasAddr: gl.ssmDtBias, SSMAAdr: gl.ssmA,
-		NormWAddr: gl.ssmNorm, StateAddr: st.gdnStateBufs[l].Addr,
-		WorkStateAddr: workStateBDA, LogAddr: e.scGDNLog[gIdx].Addr,
-		OutAddr: e.scGDNOut.Addr, BatchT: uint32(T), CommitMode: commitMode,
-	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeGDNRecBatch, unsafe.Pointer(&pcRec), uint64(uint32(unsafe.Sizeof(pcRec))), uint32(cfg.SSMTimeRank), 1, 1)
-	e.hsaCtx.RecordBarrierCompute(cb)
+		e.cmdMatVecBatch(cb, gl.ssmOut, e.scGDNOut.Addr, e.scPrevOut.Addr, T, 1.0, 0)
+		if commit {
+			// Overlap read-only Hist update with ssmOut (zero extra barrier, zero cross-WG race!).
+			pcConvCom := isa.GDNConvBatchPushConst{
+				QKVInAddr: qkvDst, HistAddr: st.gdnHistBufs[l].Addr,
+				Channels: uint32(cfg.HCD), BatchT: uint32(T), UpdateHist: 1,
+			}
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeGDNConvCom, unsafe.Pointer(&pcConvCom), uint64(uint32(unsafe.Sizeof(pcConvCom))), uint32(cfg.HCD/128), 1, 1)
+		}
+		e.hsaCtx.RecordBarrierCompute(cb)
+	} else {
+		pcConv := isa.GDNConvBatchPushConst{
+			QKVInAddr: qkvDst, QKVOutAddr: e.scQKVOut.Addr,
+			HistAddr: st.gdnHistBufs[l].Addr, WeightAddr: gl.ssmConv1D,
+			Channels: uint32(cfg.HCD), BatchT: uint32(T), UpdateHist: updHist,
+		}
+		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeConvL2, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), 1, 1)
+		e.hsaCtx.RecordBarrierCompute(cb)
 
-	e.cmdMatVecBatch(cb, gl.ssmOut, e.scGDNOut.Addr, e.scPrevOut.Addr, T, 1.0, 0)
-	e.hsaCtx.RecordBarrierCompute(cb)
+		pcRec := isa.GDNRecurrenceBatchPushConst{
+			QKVAddr: e.scQKVOut.Addr, ZAddr: e.scZ.Addr,
+			AlphaAddr: e.scAlpha.Addr, BetaAddr: e.scBeta.Addr,
+			DtBiasAddr: gl.ssmDtBias, SSMAAdr: gl.ssmA,
+			NormWAddr: gl.ssmNorm, StateAddr: st.gdnStateBufs[l].Addr,
+			WorkStateAddr: workStateBDA, LogAddr: e.scGDNLog[gIdx].Addr,
+			OutAddr: e.scGDNOut.Addr, BatchT: uint32(T), CommitMode: commitMode,
+		}
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeGDNRecBatch, unsafe.Pointer(&pcRec), uint64(uint32(unsafe.Sizeof(pcRec))), uint32(cfg.SSMTimeRank), 1, 1)
+		e.hsaCtx.RecordBarrierCompute(cb)
+
+		e.cmdMatVecBatch(cb, gl.ssmOut, e.scGDNOut.Addr, e.scPrevOut.Addr, T, 1.0, 0)
+		e.hsaCtx.RecordBarrierCompute(cb)
+	}
 
 	e.cmdFusedFFNPrep(cb, l, T)
 }

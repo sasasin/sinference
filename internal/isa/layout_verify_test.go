@@ -268,6 +268,7 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 	add(GDNConvL2BatchSpec(), GDNConvBatchPushConst{})
 	add(GDNL2NormBatchSpec(), gdnL2NormBatchPC{})
 	add(GDNRecurrenceBatchSpec(), GDNRecurrenceBatchPushConst{})
+	add(GDNConvRecurrenceBatchSpec(), GDNConvRecurrenceBatchPushConst{})
 	add(GDNStateCommitSpec(), gdnStateCommitPC{})
 	add(ReduceExpertDownSpec(), reduceExpertDownPC{})
 	add(PLEApplyBatchSpec(), PLEBatchPushConst{})
@@ -287,6 +288,9 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 	add(DecodeHCUpMixWMMADynSpec(false), DecodeHCUpMixDynPushConst{})
 	add(DecodeHCUpMixWMMADynSpec(true), DecodeHCUpMixDynPushConst{})
 	add(DecodeRouterShDotDynSpec(), DecodeRouterShDotDynPushConst{})
+	add(DecodeHCDownSiLUInjDynSpec(), DecodeHCWriteNormDownDynPushConst{})
+	add(DecodeHCWriteNormDownInjDynSpec(), DecodeHCWriteNormDownDynPushConst{})
+	add(DecodeSharedGateUpSwiGLUDynSpec(), DecodeSharedGateUpDynPushConst{})
 	add(WaitCPUMissSpec(), WaitCPUMissPushConst{})
 
 	// 9. MatVec & Coop MMVQ & Decode MoE V2
