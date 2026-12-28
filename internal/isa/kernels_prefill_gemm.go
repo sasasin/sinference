@@ -567,31 +567,33 @@ func DequantQ6_KToFP16Spec() rdna4.KernelSpec {
 	cols := b.ArgU32(28)
 
 	nb256 := b.Shr(cols, b.ConstU32(8))
-	rowBytes := b.IMulU64(b.U32ToU64(nb256), b.ConstU64(210))
+	blkIdx := b.IAddU64(b.IMulU64(b.U32ToU64(row), b.U32ToU64(nb256)), b.U32ToU64(blk256))
 
 	half := b.Shr(lid, b.ConstU32(7))
 	q := b.BitAnd(b.Shr(lid, b.ConstU32(5)), b.ConstU32(3))
 	l := b.BitAnd(lid, b.ConstU32(31))
 	is := b.Shr(l, b.ConstU32(4))
-	qlSub := b.IAdd(b.IMul(half, b.ConstU32(64)), b.IAdd(b.Shl(b.BitAnd(q, b.ConstU32(1)), b.ConstU32(5)), l))
-	qhSub := b.IAdd(b.ConstU32(128), b.IAdd(b.Shl(half, b.ConstU32(5)), l))
-	scSub := b.IAdd(b.ConstU32(192), b.IAdd(b.Shl(half, b.ConstU32(3)), b.IAdd(b.Shl(q, b.ConstU32(1)), is)))
+	qlSub := b.IAdd(b.Shl(b.Shr(l, b.ConstU32(2)), b.ConstU32(4)), b.IAdd(b.Shl(half, b.ConstU32(3)), b.IAdd(b.Shl(b.BitAnd(q, b.ConstU32(1)), b.ConstU32(2)), b.BitAnd(l, b.ConstU32(3)))))
+	qhSub := b.IAdd(b.Shl(b.Shr(l, b.ConstU32(2)), b.ConstU32(3)), b.IAdd(b.Shl(half, b.ConstU32(2)), b.BitAnd(l, b.ConstU32(3))))
+	scSub := b.IAdd(b.Shl(half, b.ConstU32(3)), b.IAdd(b.Shl(q, b.ConstU32(1)), is))
 	isHiNib := b.INe(b.BitAnd(q, b.ConstU32(2)), b.ConstU32(0))
 	qhShift := b.Shl(q, b.ConstU32(1))
 
 	b.If(b.ULt(row, rows), func() {
-		wAddr := b.ArgU64(0)
+		blkBase := b.IAddU64(b.ArgU64(0), b.IMulU64(blkIdx, b.ConstU64(210)))
 		dst := b.ArgU64(8)
-		rowBase := b.IAddU64(wAddr, b.IMulU64(b.U32ToU64(row), rowBytes))
+		qlBase := blkBase
+		qhBase := b.IAddU64(blkBase, b.ConstU64(128))
+		scBase := b.IAddU64(blkBase, b.ConstU64(192))
+		dBase := b.IAddU64(blkBase, b.ConstU64(208))
 
-		bOff := b.IMul(blk256, b.ConstU32(210))
-		d := b.UnpackFP16Low(b.LoadUnalignedU16(rowBase, b.IAdd(bOff, b.ConstU32(208))))
-		qlB := b.LoadU8(rowBase, b.IAdd(bOff, qlSub))
+		d := b.UnpackFP16Low(b.LoadUnalignedU16(dBase, b.ConstU32(0)))
+		qlB := b.LoadU8(qlBase, qlSub)
 		loNib := b.Select(isHiNib, b.Shr(qlB, b.ConstU32(4)), b.BitAnd(qlB, b.ConstU32(0x0F)))
-		qhB := b.LoadU8(rowBase, b.IAdd(bOff, qhSub))
+		qhB := b.LoadU8(qhBase, qhSub)
 		qhBits := b.BitAnd(b.Shr(qhB, qhShift), b.ConstU32(3))
 		qVal := b.FSub(b.U32ToF32(b.BitOr(loNib, b.Shl(qhBits, b.ConstU32(4)))), b.ConstF32(32.0))
-		sc := b.S32ToF32(b.LoadS8(rowBase, b.IAdd(bOff, scSub)))
+		sc := b.S32ToF32(b.LoadS8(scBase, scSub))
 		vf := b.FMul(b.FMul(d, sc), qVal)
 
 		// Pack adjacent even/odd lanes into u32 or store u16 directly via PackHalf2x16 low 16 bits
@@ -622,23 +624,27 @@ func dequantQ6_KToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 		cols := b.ArgU32(28)
 
 		nb256 := b.Shr(cols, b.ConstU32(8))
-		rowBytes := b.IMulU64(b.U32ToU64(nb256), b.ConstU64(210))
+		blkIdx := b.IAddU64(b.IMulU64(b.U32ToU64(row), b.U32ToU64(nb256)), b.U32ToU64(blk))
 
 		b.If(b.ULt(row, rows), func() {
-			wAddr := b.ArgU64(0)
+			blkBase := b.IAddU64(b.ArgU64(0), b.IMulU64(blkIdx, b.ConstU64(210)))
 			dst := b.ArgU64(8)
 			scAddr := b.ArgU64(16)
-			rowBase := b.IAddU64(wAddr, b.IMulU64(b.U32ToU64(row), rowBytes))
+			qlBase := blkBase
+			qhBase := b.IAddU64(blkBase, b.ConstU64(128))
+			scBase := b.IAddU64(blkBase, b.ConstU64(192))
+			dBase := b.IAddU64(blkBase, b.ConstU64(208))
 
-			bOff := b.IMul(blk, b.ConstU32(210))
-			d := b.UnpackFP16Low(b.LoadUnalignedU16(rowBase, b.IAdd(bOff, b.ConstU32(208))))
+			d := b.UnpackFP16Low(b.LoadUnalignedU16(dBase, b.ConstU32(0)))
 			is := b.Shr(lane, b.ConstU32(4))
+			qlOff := b.BitOr(b.Shl(b.BitAnd(lane, b.ConstU32(28)), b.ConstU32(2)), b.BitAnd(lane, b.ConstU32(3)))
+			qhOff := b.BitOr(b.Shl(b.BitAnd(lane, b.ConstU32(28)), b.ConstU32(1)), b.BitAnd(lane, b.ConstU32(3)))
 
 			var vf [8]ir.Val
 			for half := uint32(0); half < 2; half++ {
-				ql0 := b.LoadU8(rowBase, b.IAdd(bOff, b.IAdd(b.ConstU32(half*64), lane)))
-				ql1 := b.LoadU8(rowBase, b.IAdd(bOff, b.IAdd(b.ConstU32(half*64+32), lane)))
-				qhB := b.LoadU8(rowBase, b.IAdd(bOff, b.IAdd(b.ConstU32(128+half*32), lane)))
+				ql0 := b.LoadU8(qlBase, b.IAdd(b.ConstU32(half*8), qlOff))
+				ql1 := b.LoadU8(qlBase, b.IAdd(b.ConstU32(half*8+4), qlOff))
+				qhB := b.LoadU8(qhBase, b.IAdd(b.ConstU32(half*4), qhOff))
 				for q := uint32(0); q < 4; q++ {
 					qlB := ql0
 					if (q & 1) == 1 {
@@ -652,8 +658,8 @@ func dequantQ6_KToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 					}
 					qhBits := b.BitAnd(b.Shr(qhB, b.ConstU32(q*2)), b.ConstU32(3))
 					qVal := b.FSub(b.U32ToF32(b.BitOr(loNib, b.Shl(qhBits, b.ConstU32(4)))), b.ConstF32(32.0))
-					scOff := b.IAdd(b.ConstU32(192+half*8+q*2), is)
-					sc := b.S32ToF32(b.LoadS8(rowBase, b.IAdd(bOff, scOff)))
+					scOff := b.IAdd(b.ConstU32(half*8+q*2), is)
+					sc := b.S32ToF32(b.LoadS8(scBase, scOff))
 					vf[half*4+q] = b.FMul(b.FMul(d, sc), qVal)
 				}
 			}
@@ -698,15 +704,15 @@ func dequantQ6_KToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 	cols := b.ArgU32(28)
 
 	nb256 := b.Shr(cols, b.ConstU32(8))
-	rowBytes := b.IMulU64(b.U32ToU64(nb256), b.ConstU64(210))
+	rowBlk := b.IMulU64(b.U32ToU64(row), b.U32ToU64(nb256))
 
 	half := b.Shr(lid, b.ConstU32(7))
 	q := b.BitAnd(b.Shr(lid, b.ConstU32(5)), b.ConstU32(3))
 	l := b.BitAnd(lid, b.ConstU32(31))
 	is := b.Shr(l, b.ConstU32(4))
-	qlSub := b.IAdd(b.IMul(half, b.ConstU32(64)), b.IAdd(b.Shl(b.BitAnd(q, b.ConstU32(1)), b.ConstU32(5)), l))
-	qhSub := b.IAdd(b.ConstU32(128), b.IAdd(b.Shl(half, b.ConstU32(5)), l))
-	scSub := b.IAdd(b.ConstU32(192), b.IAdd(b.Shl(half, b.ConstU32(3)), b.IAdd(b.Shl(q, b.ConstU32(1)), is)))
+	qlSub := b.IAdd(b.Shl(b.Shr(l, b.ConstU32(2)), b.ConstU32(4)), b.IAdd(b.Shl(half, b.ConstU32(3)), b.IAdd(b.Shl(b.BitAnd(q, b.ConstU32(1)), b.ConstU32(2)), b.BitAnd(l, b.ConstU32(3)))))
+	qhSub := b.IAdd(b.Shl(b.Shr(l, b.ConstU32(2)), b.ConstU32(3)), b.IAdd(b.Shl(half, b.ConstU32(2)), b.BitAnd(l, b.ConstU32(3))))
+	scSub := b.IAdd(b.Shl(half, b.ConstU32(3)), b.IAdd(b.Shl(q, b.ConstU32(1)), is))
 	isHiNib := b.INe(b.BitAnd(q, b.ConstU32(2)), b.ConstU32(0))
 	qhShift := b.Shl(q, b.ConstU32(1))
 
@@ -714,18 +720,18 @@ func dequantQ6_KToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 		wAddr := b.ArgU64(0)
 		dst := b.ArgU64(8)
 		scAddr := b.ArgU64(16)
-		rowBase := b.IAddU64(wAddr, b.IMulU64(b.U32ToU64(row), rowBytes))
 		dstRowOff := b.IMul(row, cols)
 
 		decodeElem := func(blk ir.Val) ir.Val {
-			bOff := b.IMul(blk, b.ConstU32(210))
-			d := b.UnpackFP16Low(b.LoadUnalignedU16(rowBase, b.IAdd(bOff, b.ConstU32(208))))
-			qlB := b.LoadU8(rowBase, b.IAdd(bOff, qlSub))
+			blkIdx := b.IAddU64(rowBlk, b.U32ToU64(blk))
+			blkBase := b.IAddU64(wAddr, b.IMulU64(blkIdx, b.ConstU64(210)))
+			d := b.UnpackFP16Low(b.LoadUnalignedU16(b.IAddU64(blkBase, b.ConstU64(208)), b.ConstU32(0)))
+			qlB := b.LoadU8(blkBase, qlSub)
 			loNib := b.Select(isHiNib, b.Shr(qlB, b.ConstU32(4)), b.BitAnd(qlB, b.ConstU32(0x0F)))
-			qhB := b.LoadU8(rowBase, b.IAdd(bOff, qhSub))
+			qhB := b.LoadU8(b.IAddU64(blkBase, b.ConstU64(128)), qhSub)
 			qhBits := b.BitAnd(b.Shr(qhB, qhShift), b.ConstU32(3))
 			qVal := b.FSub(b.U32ToF32(b.BitOr(loNib, b.Shl(qhBits, b.ConstU32(4)))), b.ConstF32(32.0))
-			sc := b.S32ToF32(b.LoadS8(rowBase, b.IAdd(bOff, scSub)))
+			sc := b.S32ToF32(b.LoadS8(b.IAddU64(blkBase, b.ConstU64(192)), scSub))
 			return b.FMul(b.FMul(d, sc), qVal)
 		}
 

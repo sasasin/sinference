@@ -1943,6 +1943,12 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, opts Options) err
 				return gpuTensor{}, fmt.Errorf("repack Q8_0 SoA %s: %w", name, err)
 			}
 			data = repacked
+		} else if ti.Type == gguf.TypeQ6_K && len(ti.Dims) == 2 {
+			repacked, err := quant.RepackQ6_KToSoA(raw, int(rows), int(cols))
+			if err != nil {
+				return gpuTensor{}, fmt.Errorf("repack Q6_K SoA %s: %w", name, err)
+			}
+			data = repacked
 		}
 		bda, err := allocInSlab(data)
 		if err != nil {

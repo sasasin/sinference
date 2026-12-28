@@ -7,6 +7,7 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/rdna4"
 )
 
@@ -493,19 +494,24 @@ func TestFront1ADiffAndBenchOnR9700(t *testing.T) {
 		)
 		nb256 := cols / 256
 		rowBytes := nb256 * 210
-		src := allocHost(uint64(rows * rowBytes))
-		sBytes := src.Bytes()
+		raw := make([]byte, rows*rowBytes)
 		for r := 0; r < rows; r++ {
 			for b := 0; b < nb256; b++ {
 				off := r*rowBytes + b*210
 				for j := 0; j < 208; j++ {
-					sBytes[off+j] = byte(nextU32())
+					raw[off+j] = byte(nextU32())
 				}
 				h := uint16(0x2800 + ((r*7 + b*13) % 0x0C00))
-				sBytes[off+208] = byte(h)
-				sBytes[off+209] = byte(h >> 8)
+				raw[off+208] = byte(h)
+				raw[off+209] = byte(h >> 8)
 			}
 		}
+		soa, err := quant.RepackQ6_KToSoA(raw, rows, cols)
+		if err != nil {
+			t.Fatalf("RepackQ6_KToSoA: %v", err)
+		}
+		src := allocHost(uint64(len(soa)))
+		copy(src.Bytes(), soa)
 		dstRaw := allocHost(uint64(rows * cols))
 		scRaw := allocHost(uint64(rows*nb256) * 4)
 		dstIR := allocHost(uint64(rows * cols))
