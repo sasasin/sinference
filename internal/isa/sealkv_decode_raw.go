@@ -540,7 +540,7 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 	a.DSLoadB128(vPV0, vOff, ldsV)
 	a.SWaitDSCnt(0)
 
-	// Dot product Q8 · K8
+	// Dot product Q8 · K8 (exact sequential order for bit-exact SealKV attention)
 	for pair := uint32(0); pair < 4; pair++ {
 		a.VCvtF32F16E64(vF0, rdna4.VReg(vPK0+pair), false)
 		a.VCvtF32F16E64(vF1, rdna4.VReg(vPK0+pair), true)
@@ -555,24 +555,24 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 	emitWave32SumF32(a, vDot, vT0, sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi)
 	a.VMulF32(vDot, sInvSqrt256, vDot)
 
-	// Online softmax
+	// Online softmax (keep plain VSubF32; VDualMulF32 for log2e scale)
 	a.VMaxNumF32(vNewM, rdna4.VReg(vMax), vDot)
 	a.VSubF32(vAlpha, rdna4.VReg(vMax), vNewM)
-	a.VMulF32(vAlpha, sLog2E, vAlpha)
-	a.VExpF32(vAlpha, rdna4.VReg(vAlpha))
 	a.VSubF32(vP, rdna4.VReg(vDot), vNewM)
-	a.VMulF32(vP, sLog2E, vP)
+	a.VDualMulF32(vAlpha, sLog2E, vAlpha, vP, sLog2E, vP)
+	a.VExpF32(vAlpha, rdna4.VReg(vAlpha))
 	a.VExpF32(vP, rdna4.VReg(vP))
 	a.VMovB32(vMax, rdna4.VReg(vNewM))
 	a.VFmaF32(vSum, rdna4.VReg(vSum), rdna4.VReg(vAlpha), rdna4.VReg(vP))
 
+	// V accum: batch all 4x VDualMulF32(alpha) before VDualFmacF32 to eliminate RAW stalls & halve VALU.
+	for pair := uint32(0); pair < 4; pair++ {
+		a.VDualMulF32(vAcc0+pair*2, rdna4.VReg(vAcc0+pair*2), vAlpha, vAcc0+pair*2+1, rdna4.VReg(vAcc0+pair*2+1), vAlpha)
+	}
 	for pair := uint32(0); pair < 4; pair++ {
 		a.VCvtF32F16E64(vF0, rdna4.VReg(vPV0+pair), false)
 		a.VCvtF32F16E64(vF1, rdna4.VReg(vPV0+pair), true)
-		a.VMulF32(vAcc0+pair*2, rdna4.VReg(vAcc0+pair*2), vAlpha)
-		a.VFmaF32(vAcc0+pair*2, rdna4.VReg(vP), rdna4.VReg(vF0), rdna4.VReg(vAcc0+pair*2))
-		a.VMulF32(vAcc0+pair*2+1, rdna4.VReg(vAcc0+pair*2+1), vAlpha)
-		a.VFmaF32(vAcc0+pair*2+1, rdna4.VReg(vP), rdna4.VReg(vF1), rdna4.VReg(vAcc0+pair*2+1))
+		a.VDualFmacF32(vAcc0+pair*2, rdna4.VReg(vP), vF0, vAcc0+pair*2+1, rdna4.VReg(vP), vF1)
 	}
 
 	a.SAddCoU32(sJ, sJ, rdna4.SImm(1))
@@ -752,8 +752,8 @@ func BuildQSAAttentionSealKVSplitKVReduceRawSpec() rdna4.KernelSpec {
 		a.GlobalLoadB32(vTmp0+j, vOff, sPartLo, int32(j*32*4))
 	}
 	a.SWaitLoadCnt(0)
-	for j := uint32(0); j < 8; j++ {
-		a.VFmaF32(vAcc0+j, sWs, rdna4.VReg(vTmp0+j), rdna4.VReg(vAcc0+j))
+	for j := uint32(0); j < 8; j += 2 {
+		a.VDualFmacF32(vAcc0+j, sWs, vTmp0+j, vAcc0+j+1, sWs, vTmp0+j+1)
 	}
 	a.Label("reduce_next")
 	a.SAddCoU32(sS, sS, rdna4.SImm(1))
@@ -791,23 +791,34 @@ func BuildQSAAttentionSealKVSplitKVReduceRawSpec() rdna4.KernelSpec {
 				a.VPermLaneX16B32(vTmp0+j, vAcc0+j, sIdentLo, sIdentHi)
 			}
 		}
-		for j := uint32(0); j < 8; j++ {
-			a.VAddF32(vT1, rdna4.VReg(vTmp0+j), vAcc0+j)
-			a.VSubF32(vT2, rdna4.VReg(vTmp0+j), vAcc0+j)
-			a.VCndMaskB32E64(vAcc0+j, rdna4.VReg(vT1), rdna4.VReg(vT2), sIsHiMask)
+		for j := uint32(0); j < 8; j += 2 {
+			a.VDualAddSubF32(vT0, rdna4.VReg(vTmp0+j), vAcc0+j, vT1, rdna4.VReg(vTmp0+j), vAcc0+j)
+			a.VDualAddSubF32(vT2, rdna4.VReg(vTmp0+j+1), vAcc0+j+1, vT3, rdna4.VReg(vTmp0+j+1), vAcc0+j+1)
+			a.VCndMaskB32E64(vAcc0+j, rdna4.VReg(vT0), rdna4.VReg(vT1), sIsHiMask)
+			a.VCndMaskB32E64(vAcc0+j+1, rdna4.VReg(vT2), rdna4.VReg(vT3), sIsHiMask)
 		}
 	}
 
 	// 3. Intra-lane FWHT butterflies (strides 1, 2, 4 -> j^1, j^2, j^4)
 	for _, step := range []uint32{1, 2, 4} {
-		for j := uint32(0); j < 8; j++ {
-			if (j & step) == 0 {
-				a.VAddF32(vTmp0+j, rdna4.VReg(vAcc0+j), vAcc0+(j|step))
-				a.VSubF32(vTmp0+(j|step), rdna4.VReg(vAcc0+j), vAcc0+(j|step))
+		switch step {
+		case 1:
+			for j := uint32(0); j < 8; j += 2 {
+				a.VDualAddSubF32(vTmp0+j, rdna4.VReg(vAcc0+j), vAcc0+j+1, vTmp0+j+1, rdna4.VReg(vAcc0+j), vAcc0+j+1)
+			}
+		case 2:
+			for _, base := range []uint32{0, 4} {
+				a.VDualAddF32(vTmp0+base+0, rdna4.VReg(vAcc0+base+0), vAcc0+base+2, vTmp0+base+1, rdna4.VReg(vAcc0+base+1), vAcc0+base+3)
+				a.VDualSubF32(vTmp0+base+2, rdna4.VReg(vAcc0+base+0), vAcc0+base+2, vTmp0+base+3, rdna4.VReg(vAcc0+base+1), vAcc0+base+3)
+			}
+		case 4:
+			for j := uint32(0); j < 4; j += 2 {
+				a.VDualAddF32(vTmp0+j, rdna4.VReg(vAcc0+j), vAcc0+j+4, vTmp0+j+1, rdna4.VReg(vAcc0+j+1), vAcc0+j+5)
+				a.VDualSubF32(vTmp0+j+4, rdna4.VReg(vAcc0+j), vAcc0+j+4, vTmp0+j+5, rdna4.VReg(vAcc0+j+1), vAcc0+j+5)
 			}
 		}
-		for j := uint32(0); j < 8; j++ {
-			a.VMovB32(vAcc0+j, rdna4.VReg(vTmp0+j))
+		for j := uint32(0); j < 8; j += 2 {
+			a.VDualMovB32(vAcc0+j, rdna4.VReg(vTmp0+j), vAcc0+j+1, rdna4.VReg(vTmp0+j+1))
 		}
 	}
 

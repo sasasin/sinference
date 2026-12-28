@@ -640,7 +640,7 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	}
 	a.SWaitDSCnt(0)
 
-	// kvPart = sum_{j=0..31} vS[j] * vK[j]
+	// kvPart = sum_{j=0..31} vS[j] * vK[j] (exact sequential order for bit-exact recurrence)
 	a.VMulF32(vAcc, rdna4.VReg(vS+0), vK+0)
 	for j := uint32(1); j < 32; j++ {
 		a.VFmacF32(vAcc, rdna4.VReg(vS+j), vK+j)
@@ -711,8 +711,8 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	a.GlobalStoreB32(vViOff, vAcc, sCurLogLo, 129*4)
 	a.Label("skip_log")
 
-	// 3. State update vS[j] = gt*vS[j] + vK[j]*delta AND oPart = sum vS[j] * Q[j]
-	//    Ping-pong DSLoadB128 of smemQ[slot] (8 chunks of 4 floats = 32 floats)!
+	// 3. State update vS[j] = gt*vS[j] + vK[j]*delta (VOPD bit-exact!) AND oPart = sum vS[j] * Q[j] (exact sequential)
+	//    Ping-pong DSLoadB128 of smemQ[slot] (8 chunks of 4 floats = 32 floats)
 	a.DSLoadB128(vQ0, vKSlotOff, ldsQBase+0)
 	a.VMovB32(vT0, rdna4.SImm(0)) // oPart
 	for g := uint32(0); g < 8; g++ {
@@ -724,19 +724,19 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 			a.DSLoadB128(nxtQ, vKSlotOff, ldsQBase+uint16((g+1)*16))
 		}
 		// Update 4 state elements (doesn't need curQ yet -> overlaps with DSLoadB128!)
-		for k := uint32(0); k < 4; k++ {
-			j := g*4 + k
-			a.VMulF32(vS+j, sGt, vS+j)
-			a.VFmacF32(vS+j, rdna4.VReg(vK+j), vAcc)
-		}
+		base := vS + g*4
+		kBase := vK + g*4
+		a.VDualMulF32(base+0, sGt, base+0, base+1, sGt, base+1)
+		a.VDualMulF32(base+2, sGt, base+2, base+3, sGt, base+3)
+		a.VDualFmacF32(base+0, rdna4.VReg(kBase+0), vAcc, base+1, rdna4.VReg(kBase+1), vAcc)
+		a.VDualFmacF32(base+2, rdna4.VReg(kBase+2), vAcc, base+3, rdna4.VReg(kBase+3), vAcc)
 		if g < 7 {
 			a.SWaitDSCnt(1)
 		} else {
 			a.SWaitDSCnt(0)
 		}
 		for k := uint32(0); k < 4; k++ {
-			j := g*4 + k
-			a.VFmacF32(vT0, rdna4.VReg(vS+j), curQ+k)
+			a.VFmacF32(vT0, rdna4.VReg(base+k), curQ+k)
 		}
 	}
 	// Store oPart into SEPARATE smemOStrip (ZERO pre-store barrier needed!)
