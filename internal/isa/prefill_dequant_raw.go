@@ -31,6 +31,35 @@ func emitWave32MaxF32(a *rdna4.Asm, vVal, vTmp, sPermX4Lo, sPermX4Hi, sPermX8Lo,
 	a.VMaxNumF32(vVal, rdna4.VReg(vVal), vTmp)
 }
 
+// emitWave32SumF32 reduces vVal across all 32 lanes via zero-LDS DPP + VPermLane16/X16.
+// Exact same butterfly order as rdna4.EmitWave32ReduceSumF32 (0-ULP parity).
+func emitWave32SumF32(a *rdna4.Asm, vVal, vTmp, sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi uint32) {
+	a.VAddF32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(1, 0, 3, 2))
+	a.VAddF32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(2, 3, 0, 1))
+	a.VPermLane16B32(vTmp, vVal, sPermX4Lo, sPermX4Hi)
+	a.VAddF32(vVal, rdna4.VReg(vVal), vTmp)
+	a.VPermLane16B32(vTmp, vVal, sPermX8Lo, sPermX8Hi)
+	a.VAddF32(vVal, rdna4.VReg(vVal), vTmp)
+	a.VPermLaneX16B32(vTmp, vVal, rdna4.SImm(0), rdna4.SImm(0))
+	a.VAddF32(vVal, rdna4.VReg(vVal), vTmp)
+}
+
+// emitWave32PrefixSumU32 computes a zero-LDS Wave32 inclusive & exclusive U32 prefix sum
+// plus the scalar wave total (requires EXEC == 0xFFFFFFFF and sHi16Mask == 0xFFFF0000).
+// Note: vVal must not alias vInc or vTmp. vExcl may alias vVal.
+func emitWave32PrefixSumU32(a *rdna4.Asm, vInc, vExcl, vVal, vTmp, sLo16Sum, sWaveTot, sHi16Mask uint32) {
+	a.VMovB32(vInc, rdna4.VReg(vVal))
+	a.VAddNcU32DPP(vInc, vInc, vInc, rdna4.DPPRowShr1)
+	a.VAddNcU32DPP(vInc, vInc, vInc, rdna4.DPPRowShr2)
+	a.VAddNcU32DPP(vInc, vInc, vInc, rdna4.DPPRowShr4)
+	a.VAddNcU32DPP(vInc, vInc, vInc, rdna4.DPPRowShr8)
+	a.VReadLaneB32(sLo16Sum, vInc, rdna4.SImm(15))
+	a.VAddNcU32(vTmp, sLo16Sum, vInc)
+	a.VCndMaskB32E64(vInc, rdna4.VReg(vInc), rdna4.VReg(vTmp), sHi16Mask)
+	a.VReadLaneB32(sWaveTot, vInc, rdna4.SImm(31))
+	a.VSubNcU32(vExcl, rdna4.VReg(vInc), vVal)
+}
+
 // BuildDequantQ8FP16RawSpec emits a hand-scheduled pure-Go RDNA4 (gfx1201) Wave32
 // kernel for DequantQ8_0SoAToFP16.
 // Grid = (Rows, 1, 1), localX = 256. Uses QuantPushConst (32 bytes).
