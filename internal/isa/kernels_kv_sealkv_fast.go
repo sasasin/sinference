@@ -1580,6 +1580,10 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 // SealStageToINT8RotSpec decodes unique 3-region SealKV pages ONCE directly to rotated INT8.
 // Uses SealStageToFP16RotPushConst (DstDescAddr = [4+] u64 {dstK, dstV, dstKSc, dstVSc, ...}).
 func SealStageToINT8RotSpec(kBits, vBits int) rdna4.KernelSpec {
+	return BuildSealStageToINT8RotRawSpec(kBits, vBits)
+}
+
+func sealStageToINT8RotIRSpec(kBits, vBits int) rdna4.KernelSpec {
 	const localX = 256
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,

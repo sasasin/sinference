@@ -302,6 +302,10 @@ func qsaBlockScorerS8CoopV4IRSpec() rdna4.KernelSpec {
 // compacted surviving SuperGroups, coalesced FP16 GroupMax reads, fused Pass 2A+2B, and Coarse-to-Fine remapping.
 // Grid = (T, 1, 1), local_size_x = 256. Uses QSAScorerPushConst (SuperGroupMaxAddr required).
 func QSATopKSelectV3Spec() rdna4.KernelSpec {
+	return BuildQSATopKSelectV3RawSpec()
+}
+
+func qsaTopKSelectV3IRSpec() rdna4.KernelSpec {
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32,

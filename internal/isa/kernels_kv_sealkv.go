@@ -215,6 +215,10 @@ type SealKVBlockMeanPushConst struct {
 // for sealed 16-token blocks (exact match to sealkv/codec.py + sealkv/csrc/rocm/seal.hip).
 // Grid = (numBlocks, 2 kvh, 2 sides [0=K, 1=V]), local_size_x = 256 (1 thread per dim d=0..255).
 func SealKVBlockMeanSpec() rdna4.KernelSpec {
+	return BuildSealKVBlockMeanRawSpec()
+}
+
+func sealKVBlockMeanIRSpec() rdna4.KernelSpec {
 	const localX = 256
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
