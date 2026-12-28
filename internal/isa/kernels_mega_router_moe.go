@@ -75,9 +75,14 @@ type GPURouterPushConst struct {
 	WinSeqAddr    uint64 // off 88
 }
 
-// GPURouterPlanSpec selects Top-10 experts + softmax + deduplication + indirect dispatch headers + host doorbell.
-// Grid = (1, 1, 1), localX = 128 (T=1..4), 160 (T=5), 192 (T=6), 256 (dynamic T=0).
+// GPURouterPlanSpec returns the hand-scheduled raw RDNA4 ISA kernel.
 func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
+	return BuildGPURouterPlanRawSpec(batchT)
+}
+
+// GPURouterPlanIRSpec selects Top-10 experts + softmax + deduplication + indirect dispatch headers + host doorbell.
+// Grid = (1, 1, 1), localX = 128 (T=1..4), 160 (T=5), 192 (T=6), 256 (dynamic T=0).
+func GPURouterPlanIRSpec(batchT int) rdna4.KernelSpec {
 	isSingle := (batchT == 1)
 	maxT := batchT
 	localX := uint32(128)
