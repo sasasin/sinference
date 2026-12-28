@@ -101,6 +101,10 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		sC01010101         = 65
 		sMaskHiHalf        = 66 // 0xCCCCCCCC (lanes with wSub4 >= 2)
 		sMaskOdd           = 67 // 0xAAAAAAAA (lanes with wSub4 & 1 == 1)
+		sPermX4Lo          = 68 // 0x32107654 (zero-LDS Wave32 reduce)
+		sPermX4Hi          = 69 // 0xBA98FEDC
+		sPermX8Lo          = 70 // 0xFEDCBA98
+		sPermX8Hi          = 71 // 0x76543210
 	)
 
 	// LDS layout:
@@ -306,6 +310,10 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 	a.SMovB32Lit(sC01010101, 0x01010101)
 	a.SMovB32Lit(sMaskHiHalf, 0xCCCCCCCC)
 	a.SMovB32Lit(sMaskOdd, 0xAAAAAAAA)
+	a.SMovB32Lit(sPermX4Lo, 0x32107654)
+	a.SMovB32Lit(sPermX4Hi, 0xBA98FEDC)
+	a.SMovB32Lit(sPermX8Lo, 0xFEDCBA98)
+	a.SMovB32Lit(sPermX8Hi, 0x76543210)
 	a.SLshrB32(sNDiv4, sN, rdna4.SImm(2))
 	if quantBlk == 64 {
 		a.SLshrB32(sNBlkQ, sN, rdna4.SImm(6))
@@ -469,11 +477,63 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		a.VAddNcU32(vDst, rdna4.VReg(vT3), vT4)
 	}
 
+	// emitSWAR4Quad: 4-way horizontally interleaved SWAR decode (ZERO RAW stalls!).
+	// Requires 4 dsts, 4 src grid words, 4 sign-nibble regs, and scratch (tmpE[4], tmpO[4], tmpT[2]).
+	emitSWAR4Quad := func(vDst [4]uint32, vGw [4]uint32, vSc3 uint32, vS4 [4]uint32, tmpE [4]uint32, tmpO [4]uint32, tmpT [2]uint32) {
+		for i := 0; i < 4; i++ {
+			a.VAndB32(tmpE[i], sC00FF00FF, vGw[i])
+		}
+		for i := 0; i < 4; i++ {
+			a.VLshrrevB32(tmpO[i], rdna4.SImm(8), vGw[i])
+		}
+		for i := 0; i < 4; i++ {
+			a.VAndB32(tmpO[i], sC00FF00FF, tmpO[i])
+		}
+		for i := 0; i < 4; i++ {
+			a.VMadU32U24(tmpE[i], rdna4.VReg(tmpE[i]), rdna4.VReg(vSc3), sC00100010)
+		}
+		for i := 0; i < 4; i++ {
+			a.VMadU32U24(tmpO[i], rdna4.VReg(tmpO[i]), rdna4.VReg(vSc3), sC00100010)
+		}
+		for i := 0; i < 4; i++ {
+			a.VLshrrevB32(tmpE[i], rdna4.SImm(5), tmpE[i])
+		}
+		for i := 0; i < 4; i++ {
+			a.VLshlrevB32(tmpO[i], rdna4.SImm(3), tmpO[i])
+		}
+		for i := 0; i < 4; i++ {
+			a.VAndB32(tmpE[i], sC00FF00FF, tmpE[i])
+		}
+		for i := 0; i < 4; i++ {
+			a.VAndB32(tmpO[i], sCFF00FF00, tmpO[i])
+		}
+		for i := 0; i < 4; i++ {
+			a.VOrB32(tmpE[i], rdna4.VReg(tmpE[i]), tmpO[i]) // p[i]
+		}
+		for i := 0; i < 4; i++ {
+			a.VMulU32U24(tmpO[i], sC00204081, vS4[i])
+		}
+		for i := 0; i < 4; i++ {
+			a.VAndB32(tmpO[i], sC01010101, tmpO[i]) // t[i]
+		}
+		// Compute mask = (t << 8) - t and dst = (p ^ mask) + t in 2x2 batches using tmpT[0..1]
+		for half := 0; half < 2; half++ {
+			i0, i1 := half*2, half*2+1
+			a.VLshlrevB32(tmpT[0], rdna4.SImm(8), tmpO[i0])
+			a.VLshlrevB32(tmpT[1], rdna4.SImm(8), tmpO[i1])
+			a.VSubNcU32(tmpT[0], rdna4.VReg(tmpT[0]), tmpO[i0])
+			a.VSubNcU32(tmpT[1], rdna4.VReg(tmpT[1]), tmpO[i1])
+			a.VXorB32(tmpE[i0], rdna4.VReg(tmpE[i0]), tmpT[0])
+			a.VXorB32(tmpE[i1], rdna4.VReg(tmpE[i1]), tmpT[1])
+			a.VAddNcU32(vDst[i0], rdna4.VReg(tmpE[i0]), tmpO[i0])
+			a.VAddNcU32(vDst[i1], rdna4.VReg(tmpE[i1]), tmpO[i1])
+		}
+	}
+
 	// emitWMMA64: runs all 32 S8 WMMAs accumulating DIRECTLY into persistent vCS32[0..63]!
-	// Outer loop ks=0..3, inner all 8 accumulators (distance=8 WMMAs -> ZERO WMMA RAW stalls,
-	// matching GemmS8's 189-TOPS emit32WMMA schedule!). Uses vB0[0..7]/vB1[0..7] ping-pong;
-	// keeps vPrefX0/vPrefX1/vPrefW/vMeta completely untouched so next global loads overlap 100%!
-	emitWMMA64 := func(doSplitBarrier bool) {
+	// Optional midFn runs between ks=1 and ks=2 WMMAs (overlaps M256 IQ2_S/XXS SWAR decode 100% with WMMA!).
+	// Note: vA[0..3], vANxt[0..3], vPrefW[4..7], vMeta2/3, vT0..vT5 are 100% untouched by emitWMMA64!
+	emitWMMA64 := func(doSplitBarrier bool, midFn func()) {
 		s16 := uint16(16 * smStrideB)
 		s32 := uint16(32 * smStrideB)
 		s48 := uint16(48 * smStrideB)
@@ -517,6 +577,9 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 				a.SWaitDSCnt(4)
 				a.VWmmaS8(vCS32+48, curA1, curB0, vCS32+48)
 				a.VWmmaS8(vCS32+56, curA1, curB1, vCS32+56)
+				if ks == 1 && midFn != nil {
+					midFn()
+				}
 			} else {
 				a.DSLoadB64(curA0, vSmRdA, s32+kOff) // a2
 				a.SWaitDSCnt(1)
@@ -541,7 +604,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 	}
 
 	// emitScaleAccum256: runs ONCE per 256-K block after subIdx==3 WMMAs!
-	// Converts persistent vCS32[0..63] -> F32, multiplies by xSc*wSc, and accumulates into accF32[0..63].
+	// Uses dead vB0[0..7] & vB1[0..7] for precomputed xSc*wSc0/1 -> ZERO RAW stalls on VFmacF32!
 	emitScaleAccum256 := func() {
 		a.SClause(1)
 		a.DSLoadB32(vWSc0, vWScRdOff, 0)
@@ -561,20 +624,21 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 			}
 			a.SWaitDSCnt(0)
 			if hm == 3 {
-				// All LDS reads for this b256 block are DONE! Split-barrier overlaps final 16 FMAs!
 				a.SBarrierSignal()
 			}
 			for e := uint32(0); e < 4; e++ {
-				a.VMulF32(vT4, rdna4.VReg(vA+e), vWSc0)
-				a.VMulF32(vT5, rdna4.VReg(vA+e), vWSc1)
-				a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vT4)
-				a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vT5)
+				a.VMulF32(vB0+e, rdna4.VReg(vA+e), vWSc0)
+				a.VMulF32(vB1+e, rdna4.VReg(vA+e), vWSc1)
 			}
 			for e := uint32(0); e < 4; e++ {
-				a.VMulF32(vT4, rdna4.VReg(vANxt+e), vWSc0)
-				a.VMulF32(vT5, rdna4.VReg(vANxt+e), vWSc1)
-				a.VFmacF32(acc0+4+e, rdna4.VReg(c0+4+e), vT4)
-				a.VFmacF32(acc1+4+e, rdna4.VReg(c1+4+e), vT5)
+				a.VMulF32(vB0+4+e, rdna4.VReg(vANxt+e), vWSc0)
+				a.VMulF32(vB1+4+e, rdna4.VReg(vANxt+e), vWSc1)
+			}
+			for e := uint32(0); e < 8; e++ {
+				a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vB0+e)
+			}
+			for e := uint32(0); e < 8; e++ {
+				a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vB1+e)
 			}
 			if hm == 3 {
 				a.SBarrierWait()
@@ -644,20 +708,8 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 			}
 		} else {
 			if isM256 {
-				a.SMulI32Lit(sTmp0, sB256, 66)
-				a.SLshlB32(sTmp1, sSubArg, rdna4.SImm(4))
-				a.SAddCoU32(sTmp0, sTmp0, sTmp1)
-				a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
-				a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
-				a.VAndB32(vT0, rdna4.SImm(3), vLid)
-				a.VLshrrevB32(vT1, rdna4.SImm(1), vT0)
-				a.VAndB32(vT2, rdna4.SImm(1), vT0)
-				a.VLshlAddU32(vT1, rdna4.VReg(vT1), rdna4.SImm(3), rdna4.VReg(vWOff))
-				a.VLshlAddU32(vT3, rdna4.VReg(vT2), rdna4.SImm(1), rdna4.VReg(vT1))
-				a.SClause(2)
-				a.GlobalLoadU16(vPrefW+0, vT3, sPtrLo, 2)
-				a.GlobalLoadU16(vPrefW+1, vT1, sPtrLo, 6)
-				a.GlobalLoadU16(vPrefW+2, vT1, sPtrLo, 8)
+				// M256 IQ2_XXS: ALL 64B of qs+aux + 2B d were already loaded ONCE per b256 via 64-bit GlobalLoadB64!
+				// ZERO W global loads inside subIdx=0..3!
 			} else if !isTail {
 				a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
 				a.SMulI32Lit(sTmp0, sTmp0, 132)
@@ -698,13 +750,9 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		}
 	}
 
-	// emitCommitSubM256IQ2S: ZERO global W loads, ZERO DSBpermuteB32, ZERO SWaitDSCnt(0) on meta!
-	// Uses 1-cycle DPPQuadPerm(sub,sub,sub,sub) to broadcast qs64/sg64/qh16/sc16 from lane `sub` across the 4-lane row quad!
-	emitCommitSubM256IQ2S := func(sub uint32) {
-		a.SClause(1)
-		a.DSStoreB128(vSmWrX0, vPrefX0, ldsA)
-		a.DSStoreB128(vSmWrX0, vPrefX1, ldsA+uint16((mTile/2)*int(smStrideB)))
-
+	// emitPrepM256IQ2S: issues DPP + bitfield + 2x DSLoadB64(ldsGrid -> vA[0..3]) BEFORE emitWMMA64!
+	// FIFO order guarantees vA[0..3] is ready once ks=0's SWaitDSCnt(1) returns -> ZERO extra wait!
+	emitPrepM256IQ2S := func(sub uint32) {
 		qp := rdna4.DPPQuadPerm(sub, sub, sub, sub)
 		a.VMovB32DPP(vPrefW+4, vPrefW+0, qp)
 		a.VMovB32DPP(vPrefW+5, vPrefW+1, qp)
@@ -713,7 +761,6 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		a.VMovB32DPP(vMeta2, vMeta0, qp)
 		a.VMovB32DPP(vMeta3, vMeta1, qp)
 
-		// Pick lane wSub4's 16-bit qs16 (vPrefW+4) & sg16 (vPrefW+5)
 		a.VCndMaskB32E64(vT0, rdna4.VReg(vPrefW+4), rdna4.VReg(vPrefW+5), sMaskHiHalf)
 		a.VLshrrevB32(vT1, rdna4.SImm(16), vT0)
 		a.VCndMaskB32E64(vPrefW+4, rdna4.VReg(vT0), rdna4.VReg(vT1), sMaskOdd)
@@ -722,7 +769,6 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		a.VLshrrevB32(vT1, rdna4.SImm(16), vT0)
 		a.VCndMaskB32E64(vPrefW+5, rdna4.VReg(vT0), rdna4.VReg(vT1), sMaskOdd)
 
-		// Extract qh (vMeta2) & sc3 (vMeta3) for this lane's wSub4
 		a.VAndB32(vT0, rdna4.SImm(3), vLid)
 		a.VLshrrevB32(vT2, rdna4.SImm(1), vT0)
 		a.VLshlrevB32(vT2, rdna4.SImm(3), vT2)
@@ -736,21 +782,116 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		a.VLshlAddU32(vMeta3, rdna4.VReg(vMeta3), rdna4.SImm(1), rdna4.VReg(vMeta3))
 		a.VLshrrevB32(vMeta2, rdna4.VReg(vT2), vMeta2)
 
-		for grp := uint32(0); grp < 2; grp++ {
-			a.VBfeU32(vT0, rdna4.VReg(vPrefW+4), rdna4.SImm(grp*8), rdna4.SImm(8))
-			a.VBfeU32(vT1, rdna4.VReg(vMeta2), rdna4.SImm(grp*2), rdna4.SImm(2))
-			a.VLshlAddU32(vT0, rdna4.VReg(vT1), rdna4.SImm(8), rdna4.VReg(vT0))
-			a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
-			a.DSLoadB64(vA+grp*2, vT0, ldsGrid)
-		}
+		// Compute both ldsGrid offsets into vT0, vT1 and issue ONE SClause(1) burst!
+		a.VBfeU32(vT0, rdna4.VReg(vPrefW+4), rdna4.SImm(0), rdna4.SImm(8))
+		a.VBfeU32(vT1, rdna4.VReg(vMeta2), rdna4.SImm(0), rdna4.SImm(2))
+		a.VLshlAddU32(vT0, rdna4.VReg(vT1), rdna4.SImm(8), rdna4.VReg(vT0))
+		a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
+
+		a.VBfeU32(vT2, rdna4.VReg(vPrefW+4), rdna4.SImm(8), rdna4.SImm(8))
+		a.VBfeU32(vT3, rdna4.VReg(vMeta2), rdna4.SImm(2), rdna4.SImm(2))
+		a.VLshlAddU32(vT2, rdna4.VReg(vT3), rdna4.SImm(8), rdna4.VReg(vT2))
+		a.VLshlrevB32(vT2, rdna4.SImm(3), vT2)
+
+		a.SClause(1)
+		a.DSLoadB64(vA+0, vT0, ldsGrid)
+		a.DSLoadB64(vA+2, vT2, ldsGrid)
+	}
+	// emitDecodeM256IQ2S: runs 4-way interleaved SWAR (vA[0..3] -> vPrefW[4..7]) with ZERO stalls!
+	emitDecodeM256IQ2S := func() {
+		a.VBfeU32(vPrefW+4, rdna4.VReg(vPrefW+5), rdna4.SImm(0), rdna4.SImm(4))
+		a.VBfeU32(vPrefW+7, rdna4.VReg(vPrefW+5), rdna4.SImm(12), rdna4.SImm(4))
+		a.VBfeU32(vPrefW+6, rdna4.VReg(vPrefW+5), rdna4.SImm(8), rdna4.SImm(4))
+		a.VBfeU32(vPrefW+5, rdna4.VReg(vPrefW+5), rdna4.SImm(4), rdna4.SImm(4))
+		// Wait: extract all 4 nibbles into vMeta2 (temp? no, vANxt dead? use vT0..vT3 -> move? No, vMeta0/1 live!).
+		// Better: extract directly into vPrefW+4..7 after? No, vPrefW+5 is source — save vPrefW+5 in vT0 first!
+	}
+	_ = emitDecodeM256IQ2S
+	emitDecodeM256IQ2SSafe := func() {
+		a.VMovB32(vT0, rdna4.VReg(vPrefW+5))
+		a.VBfeU32(vPrefW+4, rdna4.VReg(vT0), rdna4.SImm(0), rdna4.SImm(4))
+		a.VBfeU32(vPrefW+5, rdna4.VReg(vT0), rdna4.SImm(4), rdna4.SImm(4))
+		a.VBfeU32(vPrefW+6, rdna4.VReg(vT0), rdna4.SImm(8), rdna4.SImm(4))
+		a.VBfeU32(vPrefW+7, rdna4.VReg(vT0), rdna4.SImm(12), rdna4.SImm(4))
+		emitSWAR4Quad(
+			[4]uint32{vPrefW + 4, vPrefW + 5, vPrefW + 6, vPrefW + 7},
+			[4]uint32{vA + 0, vA + 1, vA + 2, vA + 3},
+			vMeta3,
+			[4]uint32{vPrefW + 4, vPrefW + 5, vPrefW + 6, vPrefW + 7},
+			[4]uint32{vANxt + 0, vANxt + 1, vANxt + 2, vANxt + 3},
+			[4]uint32{vT0, vT1, vT2, vT3},
+			[2]uint32{vT4, vT5},
+		)
+	}
+	emitCommitSubM256IQ2S := func(sub uint32) {
+		emitPrepM256IQ2S(sub)
+		a.SClause(1)
+		a.DSStoreB128(vSmWrX0, vPrefX0, ldsA)
+		a.DSStoreB128(vSmWrX0, vPrefX1, ldsA+uint16((mTile/2)*int(smStrideB)))
 		a.SWaitDSCnt(0)
-		for grp := uint32(0); grp < 2; grp++ {
-			a.VBfeU32(vT0, rdna4.VReg(vPrefW+5), rdna4.SImm(grp*8), rdna4.SImm(4))
-			a.VBfeU32(vT1, rdna4.VReg(vPrefW+5), rdna4.SImm(grp*8+4), rdna4.SImm(4))
-			emitSWAR4(vANxt+grp*2+0, vA+grp*2+0, vMeta3, vT0)
-			emitSWAR4(vANxt+grp*2+1, vA+grp*2+1, vMeta3, vT1)
+		emitDecodeM256IQ2SSafe()
+		a.DSStoreB128(vSmWrW, vPrefW+4, ldsB)
+	}
+
+	// emitPrepM256IQ2XXS & emitDecodeM256IQ2XXS: 66 B loaded ONCE per b256, overlapped with emitWMMA64!
+	emitPrepM256IQ2XXS := func(sub uint32) {
+		srcQ, srcAux := uint32(vPrefW+0), uint32(vPrefW+1)
+		if sub >= 2 {
+			srcQ, srcAux = vPrefW+2, vPrefW+3
 		}
-		a.DSStoreB128(vSmWrW, vANxt, ldsB)
+		baseL := (sub & 1) * 2
+		qp := rdna4.DPPQuadPerm(baseL, baseL, baseL+1, baseL+1)
+		a.VMovB32DPP(vMeta2, srcQ, qp)
+		a.VMovB32DPP(vMeta3, srcAux, qp)
+		// lane 0,2 take low 16 bits of qs; lane 1,3 take high 16 bits of qs
+		a.VLshrrevB32(vT0, rdna4.SImm(16), vMeta2)
+		a.VCndMaskB32E64(vMeta2, rdna4.VReg(vMeta2), rdna4.VReg(vT0), sMaskOdd)
+		// sc3 = ((aux >> 28) * 2 + 1) * 2
+		a.VLshrrevB32(vT3, rdna4.SImm(28), vMeta3)
+		a.VLshlAddU32(vT3, rdna4.VReg(vT3), rdna4.SImm(1), rdna4.SImm(1))
+		a.VLshlAddU32(vT3, rdna4.VReg(vT3), rdna4.SImm(1), rdna4.VReg(vT3))
+		// signBitBase = (lid & 1) * 14
+		a.VAndB32(vT2, rdna4.SImm(1), vLid)
+		a.VMulLoU32Lit(vT2, rdna4.VReg(vT2), 14)
+
+		a.VBfeU32(vT0, rdna4.VReg(vMeta2), rdna4.SImm(0), rdna4.SImm(8))
+		a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
+		a.VBfeU32(vT1, rdna4.VReg(vMeta2), rdna4.SImm(8), rdna4.SImm(8))
+		a.VLshlrevB32(vT1, rdna4.SImm(3), vT1)
+		a.VBfeU32(vT4, rdna4.VReg(vMeta3), rdna4.VReg(vT2), rdna4.SImm(7))
+		a.VAddNcU32(vT5, rdna4.SImm(7), vT2)
+		a.VBfeU32(vT5, rdna4.VReg(vMeta3), rdna4.VReg(vT5), rdna4.SImm(7))
+		a.VMovB32(vMeta3, rdna4.VReg(vT3)) // keep sc3 in vMeta3!
+
+		a.SClause(3)
+		a.DSLoadB64(vA+0, vT0, ldsGrid)
+		a.DSLoadB64(vA+2, vT1, ldsGrid)
+		a.DSLoadU8(vMeta0, vT4, ldsSigns)
+		a.DSLoadU8(vMeta1, vT5, ldsSigns)
+	}
+	emitDecodeM256IQ2XXS := func() {
+		a.VAndB32(vPrefW+4, rdna4.SImm(15), vMeta0)
+		a.VLshrrevB32(vPrefW+5, rdna4.SImm(4), vMeta0)
+		a.VAndB32(vPrefW+6, rdna4.SImm(15), vMeta1)
+		a.VLshrrevB32(vPrefW+7, rdna4.SImm(4), vMeta1)
+		emitSWAR4Quad(
+			[4]uint32{vPrefW + 4, vPrefW + 5, vPrefW + 6, vPrefW + 7},
+			[4]uint32{vA + 0, vA + 1, vA + 2, vA + 3},
+			vMeta3,
+			[4]uint32{vPrefW + 4, vPrefW + 5, vPrefW + 6, vPrefW + 7},
+			[4]uint32{vANxt + 0, vANxt + 1, vANxt + 2, vANxt + 3},
+			[4]uint32{vT0, vT1, vT2, vT3},
+			[2]uint32{vT4, vT5},
+		)
+	}
+	emitCommitSubM256IQ2XXS := func(sub uint32) {
+		emitPrepM256IQ2XXS(sub)
+		a.SClause(1)
+		a.DSStoreB128(vSmWrX0, vPrefX0, ldsA)
+		a.DSStoreB128(vSmWrX0, vPrefX1, ldsA+uint16((mTile/2)*int(smStrideB)))
+		a.SWaitDSCnt(0)
+		emitDecodeM256IQ2XXS()
+		a.DSStoreB128(vSmWrW, vPrefW+4, ldsB)
 	}
 
 	// emitCommitSub: commits prefetched X (vPrefX0/1) & decodes/commits W (vPrefW) into smemA/smemB!
@@ -837,12 +978,16 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 				a.VLshlAddU32(vT0, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.SImm(1))
 				a.VLshlAddU32(vPrefW+5, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.VReg(vT0))
 
+				// Compute all 4 ldsGrid offsets into vB1[0..3] FIRST, then ONE true SClause(3) DSLoadB64 burst!
 				for grp := uint32(0); grp < 4; grp++ {
 					a.VBfeU32(vT0, rdna4.VReg(vPrefW+0), rdna4.SImm(grp*8), rdna4.SImm(8))
 					a.VBfeU32(vT1, rdna4.VReg(vPrefW+2), rdna4.SImm(grp*2), rdna4.SImm(2))
 					a.VLshlAddU32(vT0, rdna4.VReg(vT1), rdna4.SImm(8), rdna4.VReg(vT0))
-					a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
-					a.DSLoadB64(vB0+grp*2, vT0, ldsGrid)
+					a.VLshlrevB32(vB1+grp, rdna4.SImm(3), vT0)
+				}
+				a.SClause(3)
+				for grp := uint32(0); grp < 4; grp++ {
+					a.DSLoadB64(vB0+grp*2, vB1+grp, ldsGrid)
 				}
 				a.SWaitDSCnt(0)
 				for pair := uint32(0); pair < 2; pair++ {
@@ -852,11 +997,19 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 					}
 					for sub := uint32(0); sub < 2; sub++ {
 						grp := pair*2 + sub
-						a.VBfeU32(vT0, rdna4.VReg(vPrefW+1), rdna4.SImm(grp*8), rdna4.SImm(4))
-						a.VBfeU32(vT1, rdna4.VReg(vPrefW+1), rdna4.SImm(grp*8+4), rdna4.SImm(4))
-						emitSWAR4(vA+sub*2+0, vB0+grp*2+0, scReg, vT0)
-						emitSWAR4(vA+sub*2+1, vB0+grp*2+1, scReg, vT1)
+						a.VBfeU32(vT0+sub*2+0, rdna4.VReg(vPrefW+1), rdna4.SImm(grp*8), rdna4.SImm(4))
+						a.VBfeU32(vT0+sub*2+1, rdna4.VReg(vPrefW+1), rdna4.SImm(grp*8+4), rdna4.SImm(4))
 					}
+					g0 := vB0 + pair*4
+					emitSWAR4Quad(
+						[4]uint32{vA + 0, vA + 1, vA + 2, vA + 3},
+						[4]uint32{g0 + 0, g0 + 1, g0 + 2, g0 + 3},
+						scReg,
+						[4]uint32{vT0 + 0, vT0 + 1, vT0 + 2, vT0 + 3},
+						[4]uint32{vB1 + 0, vB1 + 1, vB1 + 2, vB1 + 3},
+						[4]uint32{vB1 + 4, vB1 + 5, vB1 + 6, vB1 + 7},
+						[2]uint32{vT4, vT5},
+					)
 					a.DSStoreB128(vSmWrW, vA, ldsB+uint16(pair*16))
 				}
 			} else {
@@ -893,24 +1046,41 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 					a.VLshlAddU32(vT0, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.SImm(1))
 					a.VLshlAddU32(vPrefW+7, rdna4.VReg(vT0), rdna4.SImm(1), rdna4.VReg(vT0))
 
+					// Compute all 4 ldsGrid offsets into vB1[0..3] FIRST, then ONE true SClause(3) DSLoadB64 burst!
 					for grp := uint32(0); grp < 4; grp++ {
 						a.VBfeU32(vT0, rdna4.VReg(qsReg), rdna4.SImm(grp*8), rdna4.SImm(8))
 						a.VBfeU32(vT1, rdna4.VReg(vPrefW+4), rdna4.SImm(h*8+grp*2), rdna4.SImm(2))
 						a.VLshlAddU32(vT0, rdna4.VReg(vT1), rdna4.SImm(8), rdna4.VReg(vT0))
-						a.VLshlrevB32(vT0, rdna4.SImm(3), vT0)
-						a.DSLoadB64(vB0+grp*2, vT0, ldsGrid)
+						a.VLshlrevB32(vB1+grp, rdna4.SImm(3), vT0)
+					}
+					a.SClause(3)
+					for grp := uint32(0); grp < 4; grp++ {
+						a.DSLoadB64(vB0+grp*2, vB1+grp, ldsGrid)
 					}
 					a.SWaitDSCnt(0)
-					for grp := uint32(0); grp < 4; grp++ {
+					for pair := uint32(0); pair < 2; pair++ {
 						scReg := uint32(vPrefW + 6)
-						if grp >= 2 {
+						if pair == 1 {
 							scReg = vPrefW + 7
 						}
-						a.VBfeU32(vT0, rdna4.VReg(sgReg), rdna4.SImm(grp*8), rdna4.SImm(4))
-						a.VBfeU32(vT1, rdna4.VReg(sgReg), rdna4.SImm(grp*8+4), rdna4.SImm(4))
-						emitSWAR4(vA+0, vB0+grp*2+0, scReg, vT0)
-						emitSWAR4(vA+1, vB0+grp*2+1, scReg, vT1)
-						a.DSStoreB64(vSmWrW, vA, ldsB+uint16(h*32+grp*8))
+						for sub := uint32(0); sub < 2; sub++ {
+							grp := pair*2 + sub
+							a.VBfeU32(vT0+sub*2+0, rdna4.VReg(sgReg), rdna4.SImm(grp*8), rdna4.SImm(4))
+							a.VBfeU32(vT0+sub*2+1, rdna4.VReg(sgReg), rdna4.SImm(grp*8+4), rdna4.SImm(4))
+						}
+						g0 := vB0 + pair*4
+						emitSWAR4Quad(
+							[4]uint32{vA + 0, vA + 1, vA + 2, vA + 3},
+							[4]uint32{g0 + 0, g0 + 1, g0 + 2, g0 + 3},
+							scReg,
+							[4]uint32{vT0 + 0, vT0 + 1, vT0 + 2, vT0 + 3},
+							[4]uint32{vB1 + 0, vB1 + 1, vB1 + 2, vB1 + 3},
+							[4]uint32{vB1 + 4, vB1 + 5, vB1 + 6, vB1 + 7},
+							[2]uint32{vT4, vT5},
+						)
+						a.SClause(1)
+						a.DSStoreB64(vSmWrW, vA+0, ldsB+uint16(h*32+pair*16))
+						a.DSStoreB64(vSmWrW, vA+2, ldsB+uint16(h*32+pair*16+8))
 					}
 				}
 			}
@@ -1011,10 +1181,11 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 	a.SMovB32(sKOuter, rdna4.SImm(0))
 	a.SMovB32(sB256, rdna4.SImm(0))
 
-	if isIQ2S && isM256 {
-		// Cross-b256 software-pipelined M256 IQ2_S loop:
-		// Prefetches NEXT b256's XSc (vPrefW+4), d (vPrefW+5), qs/sg (vPrefW[0..3]), qh/sc (vMeta0..1),
+	if isM256 {
+		// Cross-b256 software-pipelined M256 IQ2_S & IQ2_XXS loop:
+		// Prefetches NEXT b256's XSc (vPrefW+4), d (vPrefW+5), full 64B W block (vPrefW[0..3] + IQ2_S meta),
 		// AND sub=0 X (vPrefX0/1) BEFORE sub=3's 32 S8 WMMAs + 64 F32 scale-accums -> ZERO cold b256 stalls!
+		// Also overlaps sub=1,2,3 W dequant (DPP + ldsGrid + emitSWAR4Quad) 100% inside emitWMMA64!
 		emitPrefetchB256M256 := func(tag string) {
 			a.SLshlB32(sTmp0, sB256, rdna4.SImm(2))
 			a.SAddCoU32(sPtrLo, sXScLo, sTmp0)
@@ -1027,20 +1198,33 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 			a.Label(tag + "_skip_xsc")
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
-			a.SMulI32Lit(sTmp0, sB256, 82)
-			a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
-			a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
-			a.VAndB32(vT0, rdna4.SImm(3), vLid)
-			a.VLshlrevB32(vT1, rdna4.SImm(1), vT0)
-			a.VAddNcU32(vT1, rdna4.VReg(vWOff), vT1)
-			a.VLshlrevB32(vT2, rdna4.SImm(3), vT0)
-			a.VAddNcU32(vT2, rdna4.VReg(vWOff), vT2)
-			a.SClause(4)
-			a.GlobalLoadB64(vPrefW+0, vT2, sPtrLo, 2)
-			a.GlobalLoadB64(vPrefW+2, vT2, sPtrLo, 34)
-			a.GlobalLoadU16(vMeta0, vT1, sPtrLo, 66)
-			a.GlobalLoadU16(vMeta1, vT1, sPtrLo, 74)
-			a.GlobalLoadU16(vPrefW+5, vWOff, sPtrLo, 0)
+			if isIQ2S {
+				a.SMulI32Lit(sTmp0, sB256, 82)
+				a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
+				a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
+				a.VAndB32(vT0, rdna4.SImm(3), vLid)
+				a.VLshlrevB32(vT1, rdna4.SImm(1), vT0)
+				a.VAddNcU32(vT1, rdna4.VReg(vWOff), vT1)
+				a.VLshlrevB32(vT2, rdna4.SImm(3), vT0)
+				a.VAddNcU32(vT2, rdna4.VReg(vWOff), vT2)
+				a.SClause(4)
+				a.GlobalLoadB64(vPrefW+0, vT2, sPtrLo, 2)
+				a.GlobalLoadB64(vPrefW+2, vT2, sPtrLo, 34)
+				a.GlobalLoadU16(vMeta0, vT1, sPtrLo, 66)
+				a.GlobalLoadU16(vMeta1, vT1, sPtrLo, 74)
+				a.GlobalLoadU16(vPrefW+5, vWOff, sPtrLo, 0)
+			} else {
+				a.SMulI32Lit(sTmp0, sB256, 66)
+				a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
+				a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
+				a.VAndB32(vT0, rdna4.SImm(3), vLid)
+				a.VLshlrevB32(vT2, rdna4.SImm(3), vT0)
+				a.VAddNcU32(vT2, rdna4.VReg(vWOff), vT2)
+				a.SClause(2)
+				a.GlobalLoadB64(vPrefW+0, vT2, sPtrLo, 2)
+				a.GlobalLoadB64(vPrefW+2, vT2, sPtrLo, 34)
+				a.GlobalLoadU16(vPrefW+5, vWOff, sPtrLo, 0)
+			}
 
 			a.SAddCoU32(sPtrLo, sXS8Lo, sKOuter)
 			a.SAddCoCiU32(sPtrHi, sXS8Hi, rdna4.SImm(0))
@@ -1057,7 +1241,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		}
 		a.SWaitLoadCnt(0)
 
-		// Commit XSc (vPrefW+4) & d (vPrefW+5) BEFORE emitCommitSubM256IQ2S(0) overwrites vPrefW+4..7!
+		// Commit XSc (vPrefW+4) & d (vPrefW+5) BEFORE sub=0 overwrites vPrefW+4..7!
 		a.SMovB32Lit(sTmp1, uint32(mTile))
 		a.VCmpGtU32(sTmp1, vLid)
 		a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
@@ -1078,16 +1262,31 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		a.DSStoreB32(vT3, vPrefW+5, ldsD)
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
-		emitCommitSubM256IQ2S(0)
+		if isIQ2S {
+			emitCommitSubM256IQ2S(0)
+		} else {
+			emitCommitSubM256IQ2XXS(0)
+		}
 		a.SWaitDSCnt(0)
 		a.SBarrier()
 
 		for sub := uint32(1); sub < 4; sub++ {
 			a.SMovB32(sSubIdx, rdna4.SImm(sub))
 			emitPrefetchSub(sSubIdx, fmt.Sprintf("pm%d", sub))
-			emitWMMA64(true)
+			// Issue next sub's DPP + ldsGrid/ldsSigns BEFORE emitWMMA64 (FIFO guarantees ready!),
+			// and run emitSWAR4Quad INSIDE emitWMMA64 between ks=1 and ks=2!
+			if isIQ2S {
+				emitPrepM256IQ2S(sub)
+				emitWMMA64(true, emitDecodeM256IQ2SSafe)
+			} else {
+				emitPrepM256IQ2XXS(sub)
+				emitWMMA64(true, emitDecodeM256IQ2XXS)
+			}
 			a.SWaitLoadCnt(0)
-			emitCommitSubM256IQ2S(sub)
+			a.SClause(2)
+			a.DSStoreB128(vSmWrX0, vPrefX0, ldsA)
+			a.DSStoreB128(vSmWrX0, vPrefX1, ldsA+uint16((mTile/2)*int(smStrideB)))
+			a.DSStoreB128(vSmWrW, vPrefW+4, ldsB)
 			a.SWaitDSCnt(0)
 			a.SBarrier()
 		}
@@ -1100,7 +1299,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		emitPrefetchB256M256("nxt")
 		a.Label("skip_next_b256")
 
-		emitWMMA64(false)
+		emitWMMA64(false, nil)
 		emitScaleAccum256()
 
 		a.SCmpLtU32(sKOuter, sK)
@@ -1228,7 +1427,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		a.SMovB32(sSubIdx, rdna4.SImm(1))
 		a.Label("sub_loop")
 		emitPrefetchSub(sSubIdx, "pm")
-		emitWMMA64(true)
+		emitWMMA64(true, nil)
 		a.SWaitLoadCnt(0)
 		emitCommitSub(sSubIdx, "cm")
 		a.SWaitDSCnt(0)
@@ -1239,7 +1438,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		a.SCBranchSCC1("sub_loop")
 
 		// 6e. Tail subIdx = 3 WMMA + ONCE-per-256 scale-accum (with split-barrier!)
-		emitWMMA64(false)
+		emitWMMA64(false, nil)
 		emitScaleAccum256()
 
 		// Next b256 block
@@ -1267,6 +1466,35 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 	a.VLshrrevB32(vT3, rdna4.SImm(4), vT1)  // (lane >> 4) & 1
 	a.VLshlrevB32(vT3, rdna4.SImm(3), vT3)  // rmBase (0 or 8)
 
+	// Helper: zero-LDS Wave32 reduce max using DPPQuadPerm + VPermLane16/X16!
+	emitFastWaveMax := func(vVal, vTmp uint32) {
+		a.VMaxNumF32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(1, 0, 3, 2))
+		a.VMaxNumF32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(2, 3, 0, 1))
+		a.VPermLane16B32(vTmp, vVal, sPermX4Lo, sPermX4Hi)
+		a.VMaxNumF32(vVal, rdna4.VReg(vVal), vTmp)
+		a.VPermLane16B32(vTmp, vVal, sPermX8Lo, sPermX8Hi)
+		a.VMaxNumF32(vVal, rdna4.VReg(vVal), vTmp)
+		a.VPermLaneX16B32(vTmp, vVal, rdna4.SImm(0), rdna4.SImm(0))
+		a.VMaxNumF32(vVal, rdna4.VReg(vVal), vTmp)
+	}
+	emitFastWaveMax2 := func(vA0, vA1, vT0, vT1 uint32) {
+		a.VMaxNumF32DPP(vA0, vA0, vA0, rdna4.DPPQuadPerm(1, 0, 3, 2))
+		a.VMaxNumF32DPP(vA1, vA1, vA1, rdna4.DPPQuadPerm(1, 0, 3, 2))
+		a.VMaxNumF32DPP(vA0, vA0, vA0, rdna4.DPPQuadPerm(2, 3, 0, 1))
+		a.VMaxNumF32DPP(vA1, vA1, vA1, rdna4.DPPQuadPerm(2, 3, 0, 1))
+		a.VPermLane16B32(vT0, vA0, sPermX4Lo, sPermX4Hi)
+		a.VPermLane16B32(vT1, vA1, sPermX4Lo, sPermX4Hi)
+		a.VMaxNumF32(vA0, rdna4.VReg(vA0), vT0)
+		a.VMaxNumF32(vA1, rdna4.VReg(vA1), vT1)
+		a.VPermLane16B32(vT0, vA0, sPermX8Lo, sPermX8Hi)
+		a.VPermLane16B32(vT1, vA1, sPermX8Lo, sPermX8Hi)
+		a.VMaxNumF32(vA0, rdna4.VReg(vA0), vT0)
+		a.VMaxNumF32(vA1, rdna4.VReg(vA1), vT1)
+		a.VPermLaneX16B32(vT0, vA0, rdna4.SImm(0), rdna4.SImm(0))
+		a.VPermLaneX16B32(vT1, vA1, rdna4.SImm(0), rdna4.SImm(0))
+		a.VMaxNumF32(vA0, rdna4.VReg(vA0), vT0)
+		a.VMaxNumF32(vA1, rdna4.VReg(vA1), vT1)
+	}
 	// Helper: exact IEEE-754 FDiv(numSrc, vDen) -> vDst using vANxt+0..2 as scratch (all dead in epilogue!)
 	emitExactDiv := func(vDst, numSrc, vDen uint32) {
 		r, errV, q := uint32(vANxt+0), uint32(vANxt+1), uint32(vANxt+2)
@@ -1415,21 +1643,20 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 				a.DSLoadB32(vC0+3, vT4, epiUOff+128) // u1
 				a.SWaitDSCnt(0)
 
-				// s0 = SiLU(g0)*u0, s1 = SiLU(g1)*u1
+				// Interleaved s0 = SiLU(g0)*u0, s1 = SiLU(g1)*u1
 				a.VMulF32(vT4, sNegLog2E, vC0+0)
+				a.VMulF32(vT5, sNegLog2E, vC0+2)
 				a.VMinNumF32(vT4, sFourThirds, vT4)
+				a.VMinNumF32(vT5, sFourThirds, vT5)
 				a.VExpF32(vT4, rdna4.VReg(vT4))
+				a.VExpF32(vT5, rdna4.VReg(vT5))
 				a.VAddF32(vT4, rdna4.SFltPos1, vT4)
+				a.VAddF32(vT5, rdna4.SFltPos1, vT5)
 				emitExactDiv(vT4, rdna4.SFltPos1, vT4)
+				emitExactDiv(vT5, rdna4.SFltPos1, vT5)
 				a.VMulF32(vC0+0, rdna4.VReg(vC0+0), vT4)
+				a.VMulF32(vC0+2, rdna4.VReg(vC0+2), vT5)
 				a.VMulF32(vC0+0, rdna4.VReg(vC0+0), vC0+1) // s0
-
-				a.VMulF32(vT4, sNegLog2E, vC0+2)
-				a.VMinNumF32(vT4, sFourThirds, vT4)
-				a.VExpF32(vT4, rdna4.VReg(vT4))
-				a.VAddF32(vT4, rdna4.SFltPos1, vT4)
-				emitExactDiv(vT4, rdna4.SFltPos1, vT4)
-				a.VMulF32(vC0+2, rdna4.VReg(vC0+2), vT4)
 				a.VMulF32(vC0+2, rdna4.VReg(vC0+2), vC0+3) // s1
 
 				a.SAddCoU32(sRowBytes, sRowBytes, sOutOff)
@@ -1440,14 +1667,13 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 					a.VAndB32Lit(vC0+4, 0x7FFFFFFF, vC0+0)
 					a.VAndB32Lit(vC0+5, 0x7FFFFFFF, vC0+2)
 					a.VMaxNumF32(vC0+4, rdna4.VReg(vC0+4), vC0+5)
-					rdna4.EmitWave32ReduceMaxF32(a, vC0+4, vT4)
+					emitFastWaveMax(vC0+4, vT4)
 					emitPackStore32(vC0+0, vC0+4, vC0+7, 0, true, 0, tag+"_0")
 					emitPackStore32(vC0+2, vC0+4, vC0+7, 32, false, 0, tag+"_1")
 				} else {
 					a.VAndB32Lit(vC0+4, 0x7FFFFFFF, vC0+0)
 					a.VAndB32Lit(vC0+5, 0x7FFFFFFF, vC0+2)
-					rdna4.EmitWave32ReduceMaxF32(a, vC0+4, vT4)
-					rdna4.EmitWave32ReduceMaxF32(a, vC0+5, vT4)
+					emitFastWaveMax2(vC0+4, vC0+5, vT4, vT5)
 					emitPackStore32(vC0+0, vC0+4, vC0+7, 0, true, 0, tag+"_0")
 					emitPackStore32(vC0+2, vC0+5, vC0+7, 32, true, 1, tag+"_1")
 				}
@@ -1511,19 +1737,18 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 					a.SWaitDSCnt(0)
 
 					a.VMulF32(vT4, sNegLog2E, vC0+0)
+					a.VMulF32(vT5, sNegLog2E, vC0+2)
 					a.VMinNumF32(vT4, sFourThirds, vT4)
+					a.VMinNumF32(vT5, sFourThirds, vT5)
 					a.VExpF32(vT4, rdna4.VReg(vT4))
+					a.VExpF32(vT5, rdna4.VReg(vT5))
 					a.VAddF32(vT4, rdna4.SFltPos1, vT4)
+					a.VAddF32(vT5, rdna4.SFltPos1, vT5)
 					emitExactDiv(vT4, rdna4.SFltPos1, vT4)
+					emitExactDiv(vT5, rdna4.SFltPos1, vT5)
 					a.VMulF32(vC0+0, rdna4.VReg(vC0+0), vT4)
+					a.VMulF32(vC0+2, rdna4.VReg(vC0+2), vT5)
 					a.VMulF32(vC0+0, rdna4.VReg(vC0+0), vC0+1)
-
-					a.VMulF32(vT4, sNegLog2E, vC0+2)
-					a.VMinNumF32(vT4, sFourThirds, vT4)
-					a.VExpF32(vT4, rdna4.VReg(vT4))
-					a.VAddF32(vT4, rdna4.SFltPos1, vT4)
-					emitExactDiv(vT4, rdna4.SFltPos1, vT4)
-					a.VMulF32(vC0+2, rdna4.VReg(vC0+2), vT4)
 					a.VMulF32(vC0+2, rdna4.VReg(vC0+2), vC0+3)
 
 					tag := fmt.Sprintf("te_%d_%d_%d", hm, rr, pair)
@@ -1531,14 +1756,13 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 						a.VAndB32Lit(vC0+4, 0x7FFFFFFF, vC0+0)
 						a.VAndB32Lit(vC0+5, 0x7FFFFFFF, vC0+2)
 						a.VMaxNumF32(vC0+4, rdna4.VReg(vC0+4), vC0+5)
-						rdna4.EmitWave32ReduceMaxF32(a, vC0+4, vT4)
+						emitFastWaveMax(vC0+4, vT4)
 						emitPackStore32(vC0+0, vC0+4, vC0+7, pair*64, true, pair, tag+"_0")
 						emitPackStore32(vC0+2, vC0+4, vC0+7, pair*64+32, false, pair, tag+"_1")
 					} else {
 						a.VAndB32Lit(vC0+4, 0x7FFFFFFF, vC0+0)
 						a.VAndB32Lit(vC0+5, 0x7FFFFFFF, vC0+2)
-						rdna4.EmitWave32ReduceMaxF32(a, vC0+4, vT4)
-						rdna4.EmitWave32ReduceMaxF32(a, vC0+5, vT4)
+						emitFastWaveMax2(vC0+4, vC0+5, vT4, vT5)
 						emitPackStore32(vC0+0, vC0+4, vC0+7, pair*64, true, pair*2, tag+"_0")
 						emitPackStore32(vC0+2, vC0+5, vC0+7, pair*64+32, true, pair*2+1, tag+"_1")
 					}
@@ -1562,7 +1786,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 	spec := rdna4.KernelSpec{
 		Name:        name,
 		VGPRCount:   192,
-		SGPRCount:   72,
+		SGPRCount:   80,
 		LDSBytes:    ldsBytes,
 		KernargSize: 88,
 		MaxWGSize:   localX,
