@@ -477,10 +477,15 @@ type MTPRouterTop10PushConst struct {
 	Pad          uint32
 }
 
-// MTPRouterTop10Spec computes Top-10 experts (exact lower-ID tie-break), renormalized softmax weights,
+// MTPRouterTop10Spec returns the hand-scheduled raw RDNA4 ISA kernel.
+func MTPRouterTop10Spec() rdna4.KernelSpec {
+	return BuildMTPRouterTop10RawSpec()
+}
+
+// MTPRouterTop10IRSpec computes Top-10 experts (exact lower-ID tie-break), renormalized softmax weights,
 // shared expert sigmoid gate, and populates BatchHitPlanEntry[0..9] + BatchTokenRange[0] on GPU.
 // Grid = (1, 1, 1), local_size_x = 256.
-func MTPRouterTop10Spec() rdna4.KernelSpec {
+func MTPRouterTop10IRSpec() rdna4.KernelSpec {
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,

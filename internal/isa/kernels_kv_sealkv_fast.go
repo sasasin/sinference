@@ -1881,10 +1881,15 @@ func PackSealSplitStrideNum(selStride, numSplits uint32) uint32 {
 	return (selStride & 0xFFFF) | ((numSplits & 0xFF) << 16)
 }
 
-// QSAAttentionSealKVGQASplitKVStage1Spec is a 12:1 GQA-grouped Split-KV FlashDecoding Stage-1 kernel
+// QSAAttentionSealKVGQASplitKVStage1Spec returns the hand-scheduled raw RDNA4 ISA kernel.
+func QSAAttentionSealKVGQASplitKVStage1Spec(kBits, vBits int) rdna4.KernelSpec {
+	return BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits)
+}
+
+// QSAAttentionSealKVGQASplitKVStage1IRSpec is a 12:1 GQA-grouped Split-KV FlashDecoding Stage-1 kernel
 // for 3-region SealKV caches (exact FP16 Sink + exact FP16 Recent Window + sealed L=10 CPTC + INT4 BMS).
 // Grid = (NHeadKV=2, T, NumSplits), local_size_x = 384 (12 Wave32s).
-func QSAAttentionSealKVGQASplitKVStage1Spec(kBits, vBits int) rdna4.KernelSpec {
+func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec {
 	const localX = 384
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
@@ -2203,10 +2208,15 @@ func QSAAttentionSealKVGQASplitKVStage1Spec(kBits, vBits int) rdna4.KernelSpec {
 	return kb.Build()
 }
 
-// QSAAttentionSealKVSplitKVReduceSpec is Stage 2 of SealKV 12:1 GQA Split-KV Decode Attention.
+// QSAAttentionSealKVSplitKVReduceSpec returns the hand-scheduled raw RDNA4 ISA kernel.
+func QSAAttentionSealKVSplitKVReduceSpec() rdna4.KernelSpec {
+	return BuildQSAAttentionSealKVSplitKVReduceRawSpec()
+}
+
+// QSAAttentionSealKVSplitKVReduceIRSpec is Stage 2 of SealKV 12:1 GQA Split-KV Decode Attention.
 // Grid = (24, T, 1), local_size_x = 32 (1 Wave32 per Q head).
 // Reuses QSAAttentionSplitReducePushConst.
-func QSAAttentionSealKVSplitKVReduceSpec() rdna4.KernelSpec {
+func QSAAttentionSealKVSplitKVReduceIRSpec() rdna4.KernelSpec {
 	const localX = 32
 	pcTypes := []uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32}
 	pcOffs := []uint32{0, 8, 16, 24, 28}

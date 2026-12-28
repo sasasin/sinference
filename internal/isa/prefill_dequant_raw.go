@@ -60,6 +60,44 @@ func emitWave32PrefixSumU32(a *rdna4.Asm, vInc, vExcl, vVal, vTmp, sLo16Sum, sWa
 	a.VSubNcU32(vExcl, rdna4.VReg(vInc), vVal)
 }
 
+// emitWave32MinU32 reduces vVal (unsigned min) across all 32 lanes via zero-LDS DPP + VPermLane16/X16.
+// Requires sPermX4Lo/Hi = 0x32107654/0xBA98FEDC, sPermX8Lo/Hi = 0xFEDCBA98/0x76543210.
+func emitWave32MinU32(a *rdna4.Asm, vVal, vTmp, sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi uint32) {
+	a.VMovB32DPP(vTmp, vVal, rdna4.DPPQuadPerm(1, 0, 3, 2))
+	a.VMinU32(vVal, rdna4.VReg(vVal), vTmp)
+	a.VMovB32DPP(vTmp, vVal, rdna4.DPPQuadPerm(2, 3, 0, 1))
+	a.VMinU32(vVal, rdna4.VReg(vVal), vTmp)
+	a.VPermLane16B32(vTmp, vVal, sPermX4Lo, sPermX4Hi)
+	a.VMinU32(vVal, rdna4.VReg(vVal), vTmp)
+	a.VPermLane16B32(vTmp, vVal, sPermX8Lo, sPermX8Hi)
+	a.VMinU32(vVal, rdna4.VReg(vVal), vTmp)
+	a.VPermLaneX16B32(vTmp, vVal, rdna4.SImm(0), rdna4.SImm(0))
+	a.VMinU32(vVal, rdna4.VReg(vVal), vTmp)
+}
+
+// emitWave32SumU32 reduces vVal (unsigned sum) across all 32 lanes via zero-LDS DPP + VPermLane16/X16.
+// Requires sPermX4Lo/Hi = 0x32107654/0xBA98FEDC, sPermX8Lo/Hi = 0xFEDCBA98/0x76543210.
+func emitWave32SumU32(a *rdna4.Asm, vVal, vTmp, sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi uint32) {
+	a.VAddNcU32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(1, 0, 3, 2))
+	a.VAddNcU32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(2, 3, 0, 1))
+	a.VPermLane16B32(vTmp, vVal, sPermX4Lo, sPermX4Hi)
+	a.VAddNcU32(vVal, rdna4.VReg(vVal), vTmp)
+	a.VPermLane16B32(vTmp, vVal, sPermX8Lo, sPermX8Hi)
+	a.VAddNcU32(vVal, rdna4.VReg(vVal), vTmp)
+	a.VPermLaneX16B32(vTmp, vVal, rdna4.SImm(0), rdna4.SImm(0))
+	a.VAddNcU32(vVal, rdna4.VReg(vVal), vTmp)
+}
+
+// emitSigmoidF32 computes 1 / (1 + exp(-x)) matching ir.Builder.Sigmoid lowering.
+// Requires sLog2E = math.Float32bits(math.Log2E) (0x3FB8AA3B). vDst may alias vSrc.
+func emitSigmoidF32(a *rdna4.Asm, vDst, vSrc, sLog2E uint32) {
+	a.VSubF32(vDst, rdna4.SImm(0), vSrc)
+	a.VMulF32(vDst, sLog2E, vDst)
+	a.VExpF32(vDst, rdna4.VReg(vDst))
+	a.VAddF32(vDst, rdna4.SFltPos1, vDst)
+	a.VRcpF32(vDst, rdna4.VReg(vDst))
+}
+
 // BuildDequantQ8FP16RawSpec emits a hand-scheduled pure-Go RDNA4 (gfx1201) Wave32
 // kernel for DequantQ8_0SoAToFP16.
 // Grid = (Rows, 1, 1), localX = 256. Uses QuantPushConst (32 bytes).
