@@ -450,6 +450,10 @@ func qsaCoarseScorerS8IRSpec() rdna4.KernelSpec {
 // using a 4-bank 512-bin FP16 histogram + SuperGroupMax skipping + wave-aggregated compaction.
 // Grid = (NTiles, 1, 1), local_size_x = 256. Uses QSACoarseTopCPushConst.
 func QSACoarseTopCSpec() rdna4.KernelSpec {
+	return BuildQSACoarseTopCRawSpec()
+}
+
+func qsaCoarseTopCIRSpec() rdna4.KernelSpec {
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32,
