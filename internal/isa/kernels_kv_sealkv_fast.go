@@ -26,7 +26,7 @@ func SealKVViterbiEncodeV2Spec(bits int) rdna4.KernelSpec {
 
 // SealKVViterbiEncodeV3FastSpec accelerates SealKVViterbiEncodeV2Spec using packed v_min_u32 argmin.
 func SealKVViterbiEncodeV3FastSpec(bits int) rdna4.KernelSpec {
-	return sealKVViterbiEncodeV2(bits, true)
+	return BuildSealKVViterbiEncodeV3FastRawSpec(bits)
 }
 
 func sealKVViterbiEncodeV2(bits int, fastMode bool) rdna4.KernelSpec {

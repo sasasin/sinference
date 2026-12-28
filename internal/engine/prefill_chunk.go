@@ -3059,7 +3059,8 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						if errRec != nil {
 							return nil, errRec
 						}
-						if l < cfg.BlockCount-1 {
+						launchDuringMoE := (os.Getenv("SINFERENCE_SEAL_Q2_LAUNCH") == "during_moe")
+						if l < cfg.BlockCount-1 && !launchDuringMoE {
 							deferredSealQ2CB = sealQ2CB
 						} else {
 							e.kvSemSeq++

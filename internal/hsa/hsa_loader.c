@@ -49,6 +49,8 @@ HSA_FN(hsa_status_t, hsa_amd_profiling_set_profiler_enabled, (hsa_queue_t*, int)
 HSA_FN(hsa_status_t, hsa_amd_profiling_get_dispatch_time, (hsa_agent_t, hsa_signal_t, hsa_amd_profiling_dispatch_time_t*))
 HSA_FN(hsa_status_t, hsa_system_get_major_extension_table, (uint16_t, uint16_t, size_t, void*))
 HSA_FN(hsa_status_t, hsa_amd_memory_copy_engine_status, (hsa_agent_t, hsa_agent_t, uint32_t*))
+HSA_FN(hsa_status_t, hsa_amd_queue_set_priority, (hsa_queue_t*, uint32_t))
+HSA_FN(hsa_status_t, hsa_amd_queue_cu_set_mask, (const hsa_queue_t*, uint32_t, const uint32_t*))
 
 static hsa_status_t find_agents_cb(hsa_agent_t agent, void* data) {
     HsaEnv* env = (HsaEnv*)data;
@@ -193,6 +195,8 @@ int hsa_rt_init(HsaEnv* env) {
     LOAD_SYM(hsa_amd_profiling_get_dispatch_time);
     LOAD_SYM(hsa_system_get_major_extension_table);
     p_hsa_amd_memory_copy_engine_status = dlsym(g_hsa_dl, "hsa_amd_memory_copy_engine_status");
+    p_hsa_amd_queue_set_priority = dlsym(g_hsa_dl, "hsa_amd_queue_set_priority");
+    p_hsa_amd_queue_cu_set_mask = dlsym(g_hsa_dl, "hsa_amd_queue_cu_set_mask");
 
     hsa_status_t st = p_hsa_init();
     if (st != HSA_STATUS_SUCCESS) {
@@ -419,6 +423,18 @@ void* hsa_rt_queue_create(uint32_t size, int enable_profiling) {
 
 void hsa_rt_queue_destroy(void* q) {
     if (q) p_hsa_queue_destroy((hsa_queue_t*)q);
+}
+
+int hsa_rt_queue_set_priority(void* q, int prio) {
+    if (!q || !p_hsa_amd_queue_set_priority) return -1;
+    hsa_status_t st = p_hsa_amd_queue_set_priority((hsa_queue_t*)q, (uint32_t)prio);
+    return (st == HSA_STATUS_SUCCESS) ? 0 : (int)st;
+}
+
+int hsa_rt_queue_cu_set_mask(void* q, uint32_t num_bits, const uint32_t* mask) {
+    if (!q || !p_hsa_amd_queue_cu_set_mask) return -1;
+    hsa_status_t st = p_hsa_amd_queue_cu_set_mask((const hsa_queue_t*)q, num_bits, mask);
+    return (st == HSA_STATUS_SUCCESS) ? 0 : (int)st;
 }
 
 int hsa_rt_queue_get_ring_info(void* qv, HsaQueueRingInfo* out) {

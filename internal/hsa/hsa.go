@@ -26,6 +26,13 @@ const (
 	FenceSystem uint16 = 2
 )
 
+// Hardware AQL queue priority levels (matching hsa_amd_queue_priority_t).
+const (
+	QueuePriorityLow    = 0
+	QueuePriorityNormal = 1
+	QueuePriorityHigh   = 2
+)
+
 // DefaultTimeoutSeconds is the default GPU synchronization timeout.
 const DefaultTimeoutSeconds uint64 = 5
 
@@ -697,6 +704,36 @@ func (q *Queue) Destroy() {
 		C.hsa_rt_queue_destroy(q.ptr)
 		q.ptr = nil
 	}
+}
+
+// SetPriority configures hardware queue scheduling priority (QueuePriorityLow/Normal/High).
+func (q *Queue) SetPriority(prio int) error {
+	if q == nil || q.ptr == nil {
+		return fmt.Errorf("hsa.Queue.SetPriority: nil queue")
+	}
+	if rc := C.hsa_rt_queue_set_priority(q.ptr, C.int(prio)); rc != 0 {
+		return fmt.Errorf("hsa.Queue.SetPriority(%d) failed: rc=0x%x", prio, uint32(rc))
+	}
+	return nil
+}
+
+// SetCUMask sets the hardware CU affinity mask for this queue.
+// Passing an empty slice clears the mask (allows all CUs).
+func (q *Queue) SetCUMask(cuMask []uint32) error {
+	if q == nil || q.ptr == nil {
+		return fmt.Errorf("hsa.Queue.SetCUMask: nil queue")
+	}
+	if len(cuMask) == 0 {
+		if rc := C.hsa_rt_queue_cu_set_mask(q.ptr, 0, nil); rc != 0 {
+			return fmt.Errorf("hsa.Queue.SetCUMask(clear) failed: rc=0x%x", uint32(rc))
+		}
+		return nil
+	}
+	numBits := uint32(len(cuMask) * 32)
+	if rc := C.hsa_rt_queue_cu_set_mask(q.ptr, C.uint32_t(numBits), (*C.uint32_t)(unsafe.Pointer(&cuMask[0]))); rc != 0 {
+		return fmt.Errorf("hsa.Queue.SetCUMask(bits=%d) failed: rc=0x%x", numBits, uint32(rc))
+	}
+	return nil
 }
 
 // DispatchAQLAsync enqueues a single AQL kernel dispatch packet and rings the doorbell.

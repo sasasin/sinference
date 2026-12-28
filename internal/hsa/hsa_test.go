@@ -327,3 +327,33 @@ func TestHSARuntimeAndPM4Foundation(t *testing.T) {
 		t.Fatalf("PM4 WriteTimestamp failed: ts0=%d ts1=%d", ts0, ts1)
 	}
 }
+
+func TestQueuePriorityAndCUMask(t *testing.T) {
+	ctx, err := NewContext()
+	if err != nil {
+		t.Skipf("HSA unavailable: %v", err)
+	}
+	defer ctx.Close()
+
+	q, err := ctx.CreateQueue(128, false)
+	if err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	defer q.Destroy()
+
+	if err := q.SetPriority(QueuePriorityLow); err != nil {
+		t.Fatalf("SetPriority(LOW): %v", err)
+	}
+	if err := q.SetPriority(QueuePriorityNormal); err != nil {
+		t.Fatalf("SetPriority(NORMAL): %v", err)
+	}
+	// Pin to last 16 CUs of a 64-CU GPU (mask words = [0, 0xFFFF0000]).
+	if err := q.SetCUMask([]uint32{0x00000000, 0xFFFF0000}); err != nil {
+		t.Fatalf("SetCUMask(16): %v", err)
+	}
+	// Clear mask back to all CUs.
+	if err := q.SetCUMask(nil); err != nil {
+		t.Fatalf("SetCUMask(clear): %v", err)
+	}
+	t.Logf("Queue priority (LOW/NORMAL) & CU mask (16 CUs / clear) OK on %s (%d CUs)", ctx.Info.GPUName, ctx.Info.CUCount)
+}

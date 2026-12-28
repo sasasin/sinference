@@ -167,8 +167,8 @@ func (e *Engine) initSealKVResources() error {
 
 	kBits, vBits := e.kvQuant.SealBits()
 	if kBits == 4 || vBits == 4 {
-		if e.pipeSealEnc4, err = e.hsaCtx.LoadSpec(isa.SealKVViterbiEncodeV2Spec(4)); err != nil {
-			return fmt.Errorf("SealKVViterbiEncodeV2(4): %w", err)
+		if e.pipeSealEnc4, err = e.hsaCtx.LoadSpec(isa.SealKVViterbiEncodeV3FastSpec(4)); err != nil {
+			return fmt.Errorf("SealKVViterbiEncodeV3Fast(4): %w", err)
 		}
 		e.registerPipeline(e.pipeSealEnc4, "SealKVViterbiEncodeV2_4")
 	}
@@ -177,6 +177,9 @@ func (e *Engine) initSealKVResources() error {
 			return fmt.Errorf("SealKVViterbiEncodeV2(2): %w", err)
 		}
 		e.registerPipeline(e.pipeSealEnc2, "SealKVViterbiEncodeV2_2")
+	}
+	if err := e.configureSealKVQueue(); err != nil {
+		return err
 	}
 	if e.pipeSealAttn, err = e.hsaCtx.LoadSpec(isa.QSAAttentionSealKVSpec(kBits, vBits)); err != nil {
 		return fmt.Errorf("QSAAttentionSealKV(%d,%d): %w", kBits, vBits, err)
@@ -566,6 +569,70 @@ func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, ol
 		ks.touchedPages = pStart + nSealP
 	}
 	sl.sealedEnd = targetSealed
+	return nil
+}
+
+// configureSealKVQueue applies hardware queue priority and CU affinity mask to Queue 2
+// for SealKV background Viterbi sealing so main-stream GDN_HC / GDN_Proj kernels do not stall.
+func (e *Engine) configureSealKVQueue() error {
+	if e.kvQueue == 0 {
+		return nil
+	}
+	q, err := e.hsaCtx.Queue(e.kvQueue)
+	if err != nil {
+		return err
+	}
+	prio := hsa.QueuePriorityNormal
+	if v := os.Getenv("SINFERENCE_SEAL_Q2_PRIO"); v != "" {
+		switch v {
+		case "normal":
+			prio = hsa.QueuePriorityNormal
+		case "low":
+			prio = hsa.QueuePriorityLow
+		case "high":
+			prio = hsa.QueuePriorityHigh
+		}
+	}
+	if err := q.SetPriority(prio); err != nil {
+		return fmt.Errorf("SealKV Queue2 SetPriority(%d): %w", prio, err)
+	}
+	cuLimit := 0
+	if v := os.Getenv("SINFERENCE_SEAL_Q2_CUS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cuLimit = n
+		}
+	}
+	nCUs := int(e.hsaCtx.Info.CUCount)
+	if nCUs <= 0 {
+		nCUs = 64
+	}
+	if cuLimit > 0 && cuLimit < nCUs {
+		nWords := (nCUs + 31) / 32
+		mask := make([]uint32, nWords)
+		// RDNA4 (gfx1201) requires CU masks aligned to 2-CU WGP pairs (bits 2*w and 2*w+1)!
+		nWGPs := nCUs / 2
+		wgpLimit := (cuLimit + 1) / 2
+		if wgpLimit < 1 {
+			wgpLimit = 1
+		}
+		if wgpLimit > nWGPs {
+			wgpLimit = nWGPs
+		}
+		for i := 0; i < wgpLimit; i++ {
+			wgp := (i * nWGPs) / wgpLimit
+			cu0 := wgp * 2
+			cu1 := cu0 + 1
+			mask[cu0/32] |= 1 << uint(cu0%32)
+			mask[cu1/32] |= 1 << uint(cu1%32)
+		}
+		if err := q.SetCUMask(mask); err != nil {
+			return fmt.Errorf("SealKV Queue2 SetCUMask(%d/%d): %w", wgpLimit*2, nCUs, err)
+		}
+	} else {
+		if err := q.SetCUMask(nil); err != nil {
+			return fmt.Errorf("SealKV Queue2 SetCUMask(clear): %w", err)
+		}
+	}
 	return nil
 }
 

@@ -7,29 +7,39 @@ import (
 	"github.com/sasasin/sinference/internal/rdna4"
 )
 
-// BuildSealKVViterbiEncodeV2RawSpec emits a hand-scheduled pure-Go RDNA4 (gfx1201) Wave32
-// kernel for bit-exact two-pass tail-biting L=10 CPTC Viterbi encoding (4-bit K / 2-bit V).
-// 100% SHA-256 bit-exact with SealKVViterbiEncodeV2Spec(bits) (including persistent grid-stride
+// BuildSealKVViterbiEncodeV2RawSpec emits a hand-scheduled single-Wave32 (localX=32)
+// ZERO-BARRIER pure-Go RDNA4 (gfx1201) kernel for bit-exact two-pass tail-biting L=10 CPTC
+// Viterbi encoding (4-bit K / 2-bit V).
+// 100% SHA-256 bit-exact with sealKVViterbiEncodeV2(bits, false) (including persistent grid-stride
 // throttling TotalJobs/GridStride and segmented SysRAM GTT fallback SysDirAddr).
 //
-// Key optimizations vs IR:
-//   - Uniform xV4 loaded ONCE per q via SLoadB128 (0 vector global loads in trellis loop!).
-//   - All P predecessor LDS costs fetched in ONE SClause burst per trellis step (1 SWaitDSCnt).
-//   - Unrolled sub=0..3 + rdIsHi=0/1 with 32-bit VOP2 VSubF32 + VFmacF32 + binary-tree VCmpLtF32/VCndMaskB32.
-//   - Zero-LDS Wave32 argmin via VMovB32DPP + VPermLane16B32 + VPermLaneX16B32.
-//   - CU mode (WGPModeZero: true), 48 VGPRs (4-bit) / 32 VGPRs (2-bit) -> 16 waves/SIMD max occupancy!
+// Structural redesign vs multi-wave IR/v1:
+//   - Single Wave32 per job (localX=32) -> ZERO SBarrier() in the entire kernel (260 -> 0)!
+//   - Single-buffer smemCost (S*4 B vs 2*S*4 B): 4-bit LDS=4,352 B (15 WGs/CU), 2-bit LDS=9,216 B (7 WGs/CU).
+//   - Adjacent-state lane mapping:
+//     * 4-bit (S=64, P=16, 2 states/lane): s0=2*l, s1=2*l+1 share predecessor base l>>3
+//       -> ONE 16x DSLoadB32 burst feeds BOTH states (2x fewer LDS loads), 16x GlobalLoadB64 codebook,
+//          DSStoreB64 cost/history flushes, 4-way pipelined VSubF32/VFmaF32 streaming argmin.
+//     * 2-bit (S=256, P=4, 8 states/lane): s_k=8*l+k shares predecessors 2*l (k=0..3) and 2*l+1 (k=4..7)
+//       -> ONLY 4x DSLoadB64 (8x fewer DS load instructions!), 8x GlobalLoadB128 codebook,
+//          2x DSStoreB128 cost/history flushes, 4-way pipelined VSubF32/VFmaF32.
+//   - Zero-LDS Wave32 argmin directly on final VGPR costs via DPP + VPermLane16 + VPermLaneX16.
 func BuildSealKVViterbiEncodeV2RawSpec(bits int) rdna4.KernelSpec {
+	return buildSealKVViterbiEncodeRawSpec(bits, false)
+}
+
+// BuildSealKVViterbiEncodeV3FastRawSpec emits the packed VAndOrB32 + VMinU32 single-Wave32
+// ZERO-BARRIER Viterbi kernel, 100% SHA-256 bit-exact with sealKVViterbiEncodeV2(bits, true).
+func BuildSealKVViterbiEncodeV3FastRawSpec(bits int) rdna4.KernelSpec {
+	return buildSealKVViterbiEncodeRawSpec(bits, true)
+}
+
+func buildSealKVViterbiEncodeRawSpec(bits int, fastMode bool) rdna4.KernelSpec {
 	if bits != 4 && bits != 2 {
 		panic(fmt.Sprintf("BuildSealKVViterbiEncodeV2RawSpec: unsupported bits=%d", bits))
 	}
 	P := uint32(1) << bits
 	S := uint32(1024) / P
-	nWaves := uint32(4)
-	if bits == 4 {
-		nWaves = 2
-	}
-	localX := 32 * nWaves
-	statesPerLane := S / localX
 	stepsPerWord := uint32(32 / bits)
 	wordsPerState := uint32(128) / stepsPerWord
 	histWords := wordsPerState * S
@@ -50,12 +60,12 @@ func BuildSealKVViterbiEncodeV2RawSpec(bits int) rdna4.KernelSpec {
 		stepBitMul = 1
 	}
 
-	// LDS layout (100% matching IR layout: smemHist at 0, smemCost at histBytes):
-	//   4-bit: smemHist = 1024*4 = 4,096 B, smemCost = 128*4 = 512 B -> total = 4,608 B
-	//   2-bit: smemHist = 2048*4 = 8,192 B, smemCost = 512*4 = 2,048 B -> total = 10,240 B
+	// Single-buffer smemCost (exact zero-barrier lockstep inside 1 Wave32):
+	//   4-bit: smemHist = 4,096 B, smemCost = 256 B   -> total = 4,352 B (15 WGs/CU)
+	//   2-bit: smemHist = 8,192 B, smemCost = 1,024 B -> total = 9,216 B (7 WGs/CU)
 	ldsHist := uint16(0)
 	ldsCost := uint16(histWords * 4)
-	ldsBytes := uint32(ldsCost) + 2*S*4
+	ldsBytes := uint32(ldsCost) + S*4
 
 	// SGPR layout (SLoadB128 4-aligned, SLoadB64 2-aligned, 64-bit bases even-aligned):
 	const (
@@ -75,92 +85,77 @@ func BuildSealKVViterbiEncodeV2RawSpec(bits int) rdna4.KernelSpec {
 		sLoopEnd               = 23
 		sLoopStep              = 24
 		sHasPers               = 25
-		sSubID                 = 26
-		sHalf                  = 27
-		sKvh                   = 28
-		sPos                   = 29
-		sRowIdx                = 30
-		sQ                     = 31
-		sSrcBaseLo, sSrcBaseHi = 32, 33 // even-aligned: ResNormAddr + srcV4Base*16
-		sPtrLo, sPtrHi         = 34, 35 // even-aligned scratch pointer
-		sX0, sX1, sX2, sX3     = 36, 37, 38, 39 // 4-aligned (SLoadB128)
+		sHalf                  = 26
+		sKvh                   = 27
+		sPos                   = 28
+		sRowIdx                = 29
+		sQ                     = 30
+		sBitShift              = 31
+		sSrcBaseLo, sSrcBaseHi = 32, 33 // even-aligned
+		sPtrLo, sPtrHi         = 34, 35 // even-aligned
+		sX0, sX1, sX2, sX3     = 36, 37, 38, 39
 		sSelSt                 = 40
 		sTmp0                  = 41
 		sTmp1                  = 42
 		sTmp2                  = 43
 		sSaveExec              = 44
-		sSaveExec2             = 45
-		sFInf                  = 46 // 1e30f
+		sFInf                  = 45 // 1e30f
 		sPermX4Lo              = 48
 		sPermX4Hi              = 49
 		sPermX8Lo              = 50
 		sPermX8Hi              = 51
-		sEffCodeLo, sEffCodeHi = 52, 53 // even-aligned (for output store)
+		sEffCodeLo, sEffCodeHi = 52, 53 // even-aligned
 		sEffScLo, sEffScHi     = 54, 55 // even-aligned
+		sNegOne                = 56
+		sNotPMask              = 57
 	)
 
-	// VGPR layout:
-	//   4-bit (48 VGPRs -> W/SM=16):
-	//     v[0:15]  : vCb[0..15]
-	//     v[16:31] : vPrev[0..15] (also vCand[0..15])
-	//     v[32:39] : vP[0..7]
-	//     v40      : vLid (= myState[0])
-	//     v41      : vRdOff0 ((myState[0] >> 4) * 4)
-	//     v42      : vWrOff0 (myState[0] * 4)
-	//     v43      : vW4_0
-	//     v44      : vHAcc0
-	//     v[45:47] : vT0..vT2
-	//   2-bit (32 VGPRs -> W/SM=16):
-	//     v[0:7]   : vCb (k=0: 0..3, k=1: 4..7)
-	//     v[8:15]  : vPrev (k=0: 8..11, k=1: 12..15)
-	//     v[16:19] : vP (k=0: 16..17, k=1: 18..19)
-	//     v20      : vLid (= myState[0])
-	//     v21      : vState1 (= myState[1] = lid + 128)
-	//     v22      : vRdOff0 ((myState[0] >> 2) * 4)
-	//     v23      : vRdOff1 ((myState[1] >> 2) * 4)
-	//     v24      : vWrOff0 (myState[0] * 4)
-	//     v25      : vWrOff1 (myState[1] * 4)
-	//     v26      : vW4_0
-	//     v27      : vW4_1
-	//     v28      : vHAcc0
-	//     v29      : vHAcc1
-	//     v[30:31] : vT0..vT1
+	// VGPR layout (exact 64 VGPRs for both 4-bit and 2-bit):
+	//   4-bit:
+	//     v[0:31]  : vCb[2*p + k] (16x GlobalLoadB64)
+	//     v[32:47] : vPrev[0..15] (16x DSLoadB32)
+	//     v[48:49] : vBestC0, vBestC1 (even pair -> DSStoreB64)
+	//     v[50:51] : vHAcc0, vHAcc1 (even pair -> DSStoreB64)
+	//     v[52:55] : vD0..vD3 (4-way pipelined distance scratch)
+	//     v56: vLid, v57: vRdOff, v58: vWrOff, v59: vBestP, v60: vP0, v61: vP2, v62: vT0, v63: vT1
+	//   2-bit:
+	//     v[0:31]  : vCb[p*8 + k] (8x GlobalLoadB128)
+	//     v[32:39] : vPrev[0..7] (4x DSLoadB64)
+	//     v[40:47] : vBestC[0..7] (4-aligned -> 2x DSStoreB128)
+	//     v[48:55] : vHAcc[0..7] (4-aligned -> 2x DSStoreB128)
+	//     v[56:59] : vD0..vD3
+	//     v60: vLid, v61: vRdOff, v62: vWrOff, v63: vBestP
 	var (
-		vgprCount uint32
-		vCbBase   uint32
-		vPrevBase uint32
-		vPBase    uint32
-		vLid      uint32
-		vState1   uint32
-		vRdOff    [2]uint32
-		vWrOff    [2]uint32
-		vW4       [2]uint32
-		vHAcc     [2]uint32
-		vT0, vT1  uint32
+		vCbBase, vPrevBase, vBestCBase, vHAccBase, vD0 uint32
+		vLid, vRdOff, vWrOff, vBestP, vP0, vP2         uint32
+		vT0                                            uint32
 	)
 	if bits == 4 {
-		vgprCount = 48
 		vCbBase = 0
-		vPrevBase = 16
-		vPBase = 32
-		vLid = 40
-		vRdOff[0] = 41
-		vWrOff[0] = 42
-		vW4[0] = 43
-		vHAcc[0] = 44
-		vT0, vT1 = 45, 46
+		vPrevBase = 32
+		vBestCBase = 48
+		vHAccBase = 50
+		vD0 = 52
+		vLid = 56
+		vRdOff = 57
+		vWrOff = 58
+		vBestP = 59
+		vP0 = 60
+		vP2 = 61
+		vT0 = 62
 	} else {
-		vgprCount = 32
 		vCbBase = 0
-		vPrevBase = 8
-		vPBase = 16
-		vLid = 20
-		vState1 = 21
-		vRdOff[0], vRdOff[1] = 22, 23
-		vWrOff[0], vWrOff[1] = 24, 25
-		vW4[0], vW4[1] = 26, 27
-		vHAcc[0], vHAcc[1] = 28, 29
-		vT0, vT1 = 30, 31
+		vPrevBase = 32
+		vBestCBase = 40
+		vHAccBase = 48
+		vD0 = 56
+		vLid = 60
+		vRdOff = 61
+		vWrOff = 62
+		vBestP = 63
+		vP0 = 57 // aliases vD1 (unused after level-1 pair compare)
+		vP2 = 59 // aliases vD3 (unused after level-1 pair compare)
+		vT0 = 56 // aliases vD0
 	}
 
 	a := rdna4.NewAsm()
@@ -175,43 +170,32 @@ func BuildSealKVViterbiEncodeV2RawSpec(bits int) rdna4.KernelSpec {
 	a.SLoadB64(sTotalJobs, 0, 0x40)
 	a.SWaitKMCnt(0)
 
-	// Uniform subID & constants
-	a.VLshrrevB32(vT0, rdna4.SImm(5), vLid)
-	a.VReadLaneB32(sSubID, vT0, rdna4.SImm(0))
 	a.SMovB32Lit(sFInf, math.Float32bits(float32(1e30)))
+	a.SMovB32Lit(sNegOne, 0xFFFFFFFF)
+	a.SMovB32Lit(sNotPMask, ^uint32(P-1))
 	a.SMovB32Lit(sPermX4Lo, 0x32107654)
 	a.SMovB32Lit(sPermX4Hi, 0xBA98FEDC)
 	a.SMovB32Lit(sPermX8Lo, 0xFEDCBA98)
 	a.SMovB32Lit(sPermX8Hi, 0x76543210)
 
-	// Per-lane state & LDS byte offsets
+	// Per-lane offsets & codebook preload ONCE into VGPRs!
 	if bits == 4 {
-		a.VLshrrevB32(vRdOff[0], rdna4.SImm(4), vLid)
-		a.VLshlrevB32(vRdOff[0], rdna4.SImm(2), vRdOff[0])
-		a.VLshlrevB32(vWrOff[0], rdna4.SImm(2), vLid)
-	} else {
-		a.VAddNcU32Lit(vState1, 128, vLid)
-		a.VLshrrevB32(vRdOff[0], rdna4.SImm(2), vLid)
-		a.VLshlrevB32(vRdOff[0], rdna4.SImm(2), vRdOff[0])
-		a.VLshrrevB32(vRdOff[1], rdna4.SImm(2), vState1)
-		a.VLshlrevB32(vRdOff[1], rdna4.SImm(2), vRdOff[1])
-		a.VLshlrevB32(vWrOff[0], rdna4.SImm(2), vLid)
-		a.VLshlrevB32(vWrOff[1], rdna4.SImm(2), vState1)
-	}
-
-	// Preload codebook cbReg[p][k] ONCE into VGPRs using batched SClause!
-	if bits == 4 {
+		// lane l owns s0 = 2*l, s1 = 2*l+1 -> shared pred base l>>3
+		a.VLshrrevB32(vRdOff, rdna4.SImm(3), vLid)
+		a.VLshlrevB32(vRdOff, rdna4.SImm(2), vRdOff)
+		a.VLshlrevB32(vWrOff, rdna4.SImm(3), vLid) // l * 8 B
 		a.SClause(15)
 		for p := uint32(0); p < 16; p++ {
-			a.GlobalLoadB32(vCbBase+p, vWrOff[0], sCbLo, int32(p*S*4))
+			a.GlobalLoadB64(vCbBase+p*2, vWrOff, sCbLo, int32(p*S*4))
 		}
 	} else {
+		// lane l owns s_k = 8*l + k -> shared pred bases 2*l (k=0..3) and 2*l+1 (k=4..7)
+		a.VLshlrevB32(vRdOff, rdna4.SImm(3), vLid) // l * 8 B
+		a.VLshlrevB32(vWrOff, rdna4.SImm(5), vLid) // l * 32 B
 		a.SClause(7)
 		for p := uint32(0); p < 4; p++ {
-			a.GlobalLoadB32(vCbBase+p, vWrOff[0], sCbLo, int32(p*S*4))
-		}
-		for p := uint32(0); p < 4; p++ {
-			a.GlobalLoadB32(vCbBase+4+p, vWrOff[1], sCbLo, int32(p*S*4))
+			a.GlobalLoadB128(vCbBase+p*8+0, vWrOff, sCbLo, int32(p*S*4))
+			a.GlobalLoadB128(vCbBase+p*8+4, vWrOff, sCbLo, int32(p*S*4+16))
 		}
 	}
 	a.SWaitLoadCnt(0)
@@ -228,59 +212,48 @@ func BuildSealKVViterbiEncodeV2RawSpec(bits int) rdna4.KernelSpec {
 	a.SCmpGeU32(sJob, sLoopEnd)
 	a.SCBranchSCC1("done_all")
 
-	// =========================================================================
-	// Job Loop
-	// =========================================================================
-	a.Label("job_loop")
-	a.SAndB32(sHalf, sJob, rdna4.SImm(1))
-	a.SLshrB32(sKvh, sJob, rdna4.SImm(1))
-	a.SAndB32(sKvh, sKvh, rdna4.SImm(1))
-	a.SLshrB32(sTmp0, sJob, rdna4.SImm(2)) // tokLocal
-	a.SAddCoU32(sPos, sStartTok, sTmp0)
-
-	// rowIdx = ((tokLocal << 1) + kvh) << 1 + side
-	a.SLshlB32(sRowIdx, sTmp0, rdna4.SImm(1))
-	a.SAddCoU32(sRowIdx, sRowIdx, sKvh)
-	a.SLshlB32(sRowIdx, sRowIdx, rdna4.SImm(1))
-	a.SAddCoU32(sRowIdx, sRowIdx, sSide)
-
-	// srcBaseByte = ((rowIdx << 6) + (half << 5)) * 16 = (rowIdx << 10) + (half << 9)
-	a.SLshlB32(sTmp0, sRowIdx, rdna4.SImm(10))
-	a.SLshrB32(sTmp1, sRowIdx, rdna4.SImm(22))
-	a.SLshlB32(sTmp2, sHalf, rdna4.SImm(9))
-	a.SAddCoU32(sTmp0, sTmp0, sTmp2)
-	a.SAddCoCiU32(sTmp1, sTmp1, rdna4.SImm(0))
-	a.SAddCoU32(sSrcBaseLo, sResNormLo, sTmp0)
-	a.SAddCoCiU32(sSrcBaseHi, sResNormHi, sTmp1)
-
-	// Helper: emit ONE full trellis pass (pass = 0 or 1, q = 0..31)
+	// Helper: emit ONE full zero-barrier trellis pass (pass = 0 or 1, q = 0..31)
 	emitTrellisPass := func(pass int) {
 		pfx := fmt.Sprintf("p%d_", pass)
 		if pass == 0 {
-			a.VMovB32(vT0, rdna4.SImm(0))
-			for k := uint32(0); k < statesPerLane; k++ {
-				a.DSStoreB32(vWrOff[k], vT0, ldsCost)
-				a.VMovB32(vHAcc[k], rdna4.SImm(0))
+			if bits == 4 {
+				a.VMovB32(vBestCBase+0, rdna4.SImm(0))
+				a.VMovB32(vBestCBase+1, rdna4.SImm(0))
+				a.DSStoreB64(vWrOff, vBestCBase, ldsCost)
+			} else {
+				for k := uint32(0); k < 8; k++ {
+					a.VMovB32(vBestCBase+k, rdna4.SImm(0))
+				}
+				a.SClause(1)
+				a.DSStoreB128(vWrOff, vBestCBase+0, ldsCost)
+				a.DSStoreB128(vWrOff, vBestCBase+4, ldsCost+16)
 			}
 		} else {
-			// Load selSt from smemCost[S] (scalar-uniform across WG!)
-			a.VMovB32(vT0, rdna4.SImm(0))
-			a.DSLoadB32(vT1, vT0, ldsCost+uint16(S*4))
-			a.SWaitDSCnt(0)
-			a.VReadLaneB32(sSelSt, vT1, rdna4.SImm(0))
-			for k := uint32(0); k < statesPerLane; k++ {
-				stReg := vLid
-				if k == 1 {
-					stReg = vState1
+			if bits == 4 {
+				for k := uint32(0); k < 2; k++ {
+					a.VLshlrevB32(vT0, rdna4.SImm(1), vLid)
+					if k == 1 {
+						a.VAddNcU32(vT0, rdna4.SImm(1), vT0)
+					}
+					a.VCmpEqU32(sSelSt, vT0)
+					a.VCndMaskB32E64(vBestCBase+k, sFInf, rdna4.SImm(0), rdna4.RegVccLo)
 				}
-				a.VCmpEqU32(sSelSt, stReg)
-				a.VCndMaskB32E64(vT0, sFInf, rdna4.SImm(0), rdna4.RegVccLo)
-				a.DSStoreB32(vWrOff[k], vT0, ldsCost)
-				a.VMovB32(vHAcc[k], rdna4.SImm(0))
+				a.DSStoreB64(vWrOff, vBestCBase, ldsCost)
+			} else {
+				for k := uint32(0); k < 8; k++ {
+					a.VLshlrevB32(vT0, rdna4.SImm(3), vLid)
+					if k > 0 {
+						a.VAddNcU32(vT0, rdna4.SImm(k), vT0)
+					}
+					a.VCmpEqU32(sSelSt, vT0)
+					a.VCndMaskB32E64(vBestCBase+k, sFInf, rdna4.SImm(0), rdna4.RegVccLo)
+				}
+				a.SClause(1)
+				a.DSStoreB128(vWrOff, vBestCBase+0, ldsCost)
+				a.DSStoreB128(vWrOff, vBestCBase+4, ldsCost+16)
 			}
 		}
 		a.SWaitDSCnt(0)
-		a.SBarrier()
 
 		a.SMovB32(sQ, rdna4.SImm(0))
 		a.Label(pfx + "q_loop")
@@ -296,155 +269,191 @@ func BuildSealKVViterbiEncodeV2RawSpec(bits int) rdna4.KernelSpec {
 		a.SAddCoU32(sPtrLo, sSrcBaseLo, sTmp0)
 		a.SAddCoCiU32(sPtrHi, sSrcBaseHi, rdna4.SImm(0))
 		a.SLoadB128(sX0, sPtrLo, 0)
+
+		// Clear history accumulators at start of each word group while SLoadB128 is in flight!
+		if bits == 4 {
+			a.SAndB32(sTmp0, sQ, rdna4.SImm(1))
+			a.SCmpEqU32(sTmp0, rdna4.SImm(0))
+			a.SCBranchSCC0(pfx + "keep_h")
+			a.VMovB32(vHAccBase+0, rdna4.SImm(0))
+			a.VMovB32(vHAccBase+1, rdna4.SImm(0))
+			a.Label(pfx + "keep_h")
+			a.SLshlB32(sTmp2, sTmp0, rdna4.SImm(4)) // base bit shift: 0 or 16
+		} else {
+			a.SAndB32(sTmp0, sQ, rdna4.SImm(3))
+			a.SCmpEqU32(sTmp0, rdna4.SImm(0))
+			a.SCBranchSCC0(pfx + "keep_h")
+			for k := uint32(0); k < 8; k++ {
+				a.VMovB32(vHAccBase+k, rdna4.SImm(0))
+			}
+			a.Label(pfx + "keep_h")
+			a.SLshlB32(sTmp2, sTmp0, rdna4.SImm(3)) // base bit shift: 0, 8, 16, 24
+		}
 		a.SWaitKMCnt(0)
 
 		// Unrolled sub = 0..3 (x = sX[3 - sub])
 		for sub := uint32(0); sub < 4; sub++ {
 			sXCur := uint32(sX0) + (3 - sub)
-			rdBase := ldsCost
-			wrBase := ldsCost + uint16(S*4)
-			if (sub & 1) == 1 {
-				rdBase, wrBase = wrBase, rdBase
-			}
+			shiftOff := sub * uint32(bits)
 
 			if bits == 4 {
-				// 16 predecessor loads in ONE SClause(15) burst!
+				// ONE 16x DSLoadB32 burst feeds BOTH s0 and s1!
 				a.SClause(15)
 				for p := uint32(0); p < 16; p++ {
-					a.DSLoadB32(vPrevBase+p, vRdOff[0], rdBase+uint16(p*prevStride*4))
+					a.DSLoadB32(vPrevBase+p, vRdOff, ldsCost+uint16(p*prevStride*4))
 				}
-				a.SWaitDSCnt(0)
-
-				// cands[p] = (x - cb[p])^2 + prev[p] in-place into vPrev[0..15]
-				for p := uint32(0); p < 16; p++ {
-					a.VSubF32(vT0, sXCur, vCbBase+p)
-					a.VFmacF32(vPrevBase+p, rdna4.VReg(vT0), vT0)
-				}
-
-				// Bit-exact binary tree reduction (matches IR step = 16, 8, 4, 2!)
-				// Level 1 (16 -> 8): p indices are inline constants 2*i and 2*i+1!
-				for i := uint32(0); i < 8; i++ {
-					a.VCmpLtF32(rdna4.VReg(vPrevBase+2*i+1), vPrevBase+2*i)
-					a.VCndMaskB32(vPrevBase+i, rdna4.VReg(vPrevBase+2*i), vPrevBase+2*i+1)
-					a.VCndMaskB32E64(vPBase+i, rdna4.SImm(2*i), rdna4.SImm(2*i+1), rdna4.RegVccLo)
-				}
-				// Level 2 (8 -> 4)
-				for i := uint32(0); i < 4; i++ {
-					a.VCmpLtF32(rdna4.VReg(vPrevBase+2*i+1), vPrevBase+2*i)
-					a.VCndMaskB32(vPrevBase+i, rdna4.VReg(vPrevBase+2*i), vPrevBase+2*i+1)
-					a.VCndMaskB32(vPBase+i, rdna4.VReg(vPBase+2*i), vPBase+2*i+1)
-				}
-				// Level 3 (4 -> 2)
-				for i := uint32(0); i < 2; i++ {
-					a.VCmpLtF32(rdna4.VReg(vPrevBase+2*i+1), vPrevBase+2*i)
-					a.VCndMaskB32(vPrevBase+i, rdna4.VReg(vPrevBase+2*i), vPrevBase+2*i+1)
-					a.VCndMaskB32(vPBase+i, rdna4.VReg(vPBase+2*i), vPBase+2*i+1)
-				}
-				// Level 4 (2 -> 1)
-				a.VCmpLtF32(rdna4.VReg(vPrevBase+1), vPrevBase+0)
-				a.VCndMaskB32(vPrevBase+0, rdna4.VReg(vPrevBase+0), vPrevBase+1)
-				a.VCndMaskB32(vPBase+0, rdna4.VReg(vPBase+0), vPBase+1)
-
-				a.DSStoreB32(vWrOff[0], vPrevBase+0, wrBase)
-				if sub == 0 {
-					a.VMovB32(vW4[0], rdna4.VReg(vPBase+0))
+				if shiftOff == 0 {
+					a.SMovB32(sBitShift, sTmp2)
 				} else {
-					a.VLshlAddU32(vW4[0], rdna4.VReg(vPBase+0), rdna4.SImm(sub*4), rdna4.VReg(vW4[0]))
-				}
-			} else {
-				// 2-bit: 2 states x 4 preds = 8 DSLoadB32 in ONE SClause(7) burst!
-				a.SClause(7)
-				for k := uint32(0); k < 2; k++ {
-					for p := uint32(0); p < 4; p++ {
-						a.DSLoadB32(vPrevBase+k*4+p, vRdOff[k], rdBase+uint16(p*prevStride*4))
-					}
+					a.SAddCoU32(sBitShift, sTmp2, rdna4.SImm(shiftOff))
 				}
 				a.SWaitDSCnt(0)
 
 				for k := uint32(0); k < 2; k++ {
-					cbK := vCbBase + k*4
-					prK := vPrevBase + k*4
-					pK := vPBase + k*2
-					for p := uint32(0); p < 4; p++ {
-						a.VSubF32(vT0, sXCur, cbK+p)
-						a.VFmacF32(prK+p, rdna4.VReg(vT0), vT0)
-					}
-					// Level 1 (4 -> 2)
-					for i := uint32(0); i < 2; i++ {
-						a.VCmpLtF32(rdna4.VReg(prK+2*i+1), prK+2*i)
-						a.VCndMaskB32(prK+i, rdna4.VReg(prK+2*i), prK+2*i+1)
-						a.VCndMaskB32E64(pK+i, rdna4.SImm(2*i), rdna4.SImm(2*i+1), rdna4.RegVccLo)
-					}
-					// Level 2 (2 -> 1)
-					a.VCmpLtF32(rdna4.VReg(prK+1), prK+0)
-					a.VCndMaskB32(prK+0, rdna4.VReg(prK+0), prK+1)
-					a.VCndMaskB32(pK+0, rdna4.VReg(pK+0), pK+1)
-
-					if sub == 0 {
-						a.VMovB32(vW4[k], rdna4.VReg(pK+0))
+					if fastMode {
+						// Packed VAndOrB32 + VMinU32 streaming argmin (exact non-negative IEEE-754 order, ZERO VCC hazards!)
+						for g := uint32(0); g < 4; g++ {
+							pBase := g * 4
+							for i := uint32(0); i < 4; i++ {
+								a.VSubF32(vD0+i, sXCur, vCbBase+2*(pBase+i)+k)
+							}
+							for i := uint32(0); i < 4; i++ {
+								a.VFmaF32(vD0+i, rdna4.VReg(vD0+i), rdna4.VReg(vD0+i), rdna4.VReg(vPrevBase+pBase+i))
+							}
+							for i := uint32(0); i < 4; i++ {
+								a.VAndOrB32(vD0+i, rdna4.VReg(vD0+i), sNotPMask, rdna4.SImm(pBase+i))
+							}
+							a.VMinU32(vD0+0, rdna4.VReg(vD0+0), vD0+1)
+							a.VMinU32(vD0+2, rdna4.VReg(vD0+2), vD0+3)
+							a.VMinU32(vD0+0, rdna4.VReg(vD0+0), vD0+2)
+							if g == 0 {
+								a.VMovB32(vBestCBase+k, rdna4.VReg(vD0+0))
+							} else {
+								a.VMinU32(vBestCBase+k, rdna4.VReg(vBestCBase+k), vD0+0)
+							}
+						}
+						a.VAndB32(vBestP, rdna4.SImm(P-1), vBestCBase+k)
+						a.VAndB32(vBestCBase+k, sNotPMask, vBestCBase+k)
 					} else {
-						a.VLshlAddU32(vW4[k], rdna4.VReg(pK+0), rdna4.SImm(sub*2), rdna4.VReg(vW4[k]))
+						// 4-way pipelined streaming argmin across g=0..3 (p = 4*g + 0..3)
+						for g := uint32(0); g < 4; g++ {
+							pBase := g * 4
+							for i := uint32(0); i < 4; i++ {
+								a.VSubF32(vD0+i, sXCur, vCbBase+2*(pBase+i)+k)
+							}
+							for i := uint32(0); i < 4; i++ {
+								a.VFmaF32(vD0+i, rdna4.VReg(vD0+i), rdna4.VReg(vD0+i), rdna4.VReg(vPrevBase+pBase+i))
+							}
+							// Level 1: (0,1) and (2,3) in parallel
+							a.VCmpLtF32E64(sTmp0, rdna4.VReg(vD0+1), rdna4.VReg(vD0+0))
+							a.VCmpLtF32E64(sTmp1, rdna4.VReg(vD0+3), rdna4.VReg(vD0+2))
+							a.VCndMaskB32E64(vD0+0, rdna4.VReg(vD0+0), rdna4.VReg(vD0+1), sTmp0)
+							a.VCndMaskB32E64(vP0, rdna4.SImm(pBase+0), rdna4.SImm(pBase+1), sTmp0)
+							a.VCndMaskB32E64(vD0+2, rdna4.VReg(vD0+2), rdna4.VReg(vD0+3), sTmp1)
+							a.VCndMaskB32E64(vP2, rdna4.SImm(pBase+2), rdna4.SImm(pBase+3), sTmp1)
+							// Level 2: (0,2)
+							a.VCmpLtF32E64(sTmp0, rdna4.VReg(vD0+2), rdna4.VReg(vD0+0))
+							a.VCndMaskB32E64(vD0+0, rdna4.VReg(vD0+0), rdna4.VReg(vD0+2), sTmp0)
+							a.VCndMaskB32E64(vP0, rdna4.VReg(vP0), rdna4.VReg(vP2), sTmp0)
+							if g == 0 {
+								a.VMovB32(vBestCBase+k, rdna4.VReg(vD0+0))
+								a.VMovB32(vBestP, rdna4.VReg(vP0))
+							} else {
+								a.VCmpLtF32E64(sTmp0, rdna4.VReg(vD0+0), rdna4.VReg(vBestCBase+k))
+								a.VCndMaskB32E64(vBestCBase+k, rdna4.VReg(vBestCBase+k), rdna4.VReg(vD0+0), sTmp0)
+								a.VCndMaskB32E64(vBestP, rdna4.VReg(vBestP), rdna4.VReg(vP0), sTmp0)
+							}
+						}
 					}
+					a.VLshlrevB32(vT0, sBitShift, vBestP)
+					a.VOrB32(vHAccBase+k, rdna4.VReg(vHAccBase+k), vT0)
 				}
+				// Single-wave lockstep: ONE DSStoreB64, NO SBarrier!
+				a.DSStoreB64(vWrOff, vBestCBase, ldsCost)
+			} else {
+				// 2-bit: ONLY 4x DSLoadB64 (8x fewer DS load instructions!)
+				a.SClause(3)
+				for p := uint32(0); p < 4; p++ {
+					a.DSLoadB64(vPrevBase+p*2, vRdOff, ldsCost+uint16(p*prevStride*4))
+				}
+				if shiftOff == 0 {
+					a.SMovB32(sBitShift, sTmp2)
+				} else {
+					a.SAddCoU32(sBitShift, sTmp2, rdna4.SImm(shiftOff))
+				}
+				a.SWaitDSCnt(0)
+
+				for k := uint32(0); k < 8; k++ {
+					prOff := k / 4
+					for p := uint32(0); p < 4; p++ {
+						a.VSubF32(vD0+p, sXCur, vCbBase+p*8+k)
+					}
+					for p := uint32(0); p < 4; p++ {
+						a.VFmaF32(vD0+p, rdna4.VReg(vD0+p), rdna4.VReg(vD0+p), rdna4.VReg(vPrevBase+p*2+prOff))
+					}
+					if fastMode {
+						for p := uint32(0); p < 4; p++ {
+							a.VAndOrB32(vD0+p, rdna4.VReg(vD0+p), sNotPMask, rdna4.SImm(p))
+						}
+						a.VMinU32(vD0+0, rdna4.VReg(vD0+0), vD0+1)
+						a.VMinU32(vD0+2, rdna4.VReg(vD0+2), vD0+3)
+						a.VMinU32(vD0+0, rdna4.VReg(vD0+0), vD0+2)
+						a.VAndB32(vBestP, rdna4.SImm(3), vD0+0)
+						a.VAndB32(vBestCBase+k, sNotPMask, vD0+0)
+					} else {
+						// Level 1: reuse vD1 as vP0, vD3 as vP2
+						a.VCmpLtF32E64(sTmp0, rdna4.VReg(vD0+1), rdna4.VReg(vD0+0))
+						a.VCmpLtF32E64(sTmp1, rdna4.VReg(vD0+3), rdna4.VReg(vD0+2))
+						a.VCndMaskB32E64(vD0+0, rdna4.VReg(vD0+0), rdna4.VReg(vD0+1), sTmp0)
+						a.VCndMaskB32E64(vP0, rdna4.SImm(0), rdna4.SImm(1), sTmp0)
+						a.VCndMaskB32E64(vD0+2, rdna4.VReg(vD0+2), rdna4.VReg(vD0+3), sTmp1)
+						a.VCndMaskB32E64(vP2, rdna4.SImm(2), rdna4.SImm(3), sTmp1)
+						// Level 2: (0,2)
+						a.VCmpLtF32E64(sTmp0, rdna4.VReg(vD0+2), rdna4.VReg(vD0+0))
+						a.VCndMaskB32E64(vBestCBase+k, rdna4.VReg(vD0+0), rdna4.VReg(vD0+2), sTmp0)
+						a.VCndMaskB32E64(vBestP, rdna4.VReg(vP0), rdna4.VReg(vP2), sTmp0)
+					}
+
+					a.VLshlrevB32(vT0, sBitShift, vBestP)
+					a.VOrB32(vHAccBase+k, rdna4.VReg(vHAccBase+k), vT0)
+				}
+				// Single-wave lockstep: 2x DSStoreB128, NO SBarrier!
 				a.SClause(1)
-				a.DSStoreB32(vWrOff[0], vPrevBase+0, wrBase)
-				a.DSStoreB32(vWrOff[1], vPrevBase+4, wrBase)
+				a.DSStoreB128(vWrOff, vBestCBase+0, ldsCost)
+				a.DSStoreB128(vWrOff, vBestCBase+4, ldsCost+16)
 			}
 			a.SWaitDSCnt(0)
-			a.SBarrier()
 		}
 
-		// Flush history word into smemHist
+		// Flush history words into smemHist (exact same word layout as IR!)
 		if bits == 4 {
 			a.SAndB32(sTmp0, sQ, rdna4.SImm(1))
-			a.SCmpEqU32(sTmp0, rdna4.SImm(0))
-			a.SCBranchSCC0(pfx + "h_hi")
-			a.VMovB32(vHAcc[0], rdna4.VReg(vW4[0]))
-			a.SBranch(pfx + "h_done")
-
-			a.Label(pfx + "h_hi")
+			a.SCmpEqU32(sTmp0, rdna4.SImm(1))
+			a.SCBranchSCC0(pfx + "no_flush")
 			if pass == 0 {
 				a.SCmpLtU32(sQ, rdna4.SImm(16))
-				a.SCBranchSCC1(pfx + "h_done")
+				a.SCBranchSCC1(pfx + "no_flush")
 			}
-			a.VLshlAddU32(vT0, rdna4.VReg(vW4[0]), rdna4.SImm(16), rdna4.VReg(vHAcc[0]))
-			// byteOff = ((q >> 1) << sShift + myState) * 4 = ((q >> 1) << (sShift+2)) + vWrOff[0]
 			a.SLshrB32(sTmp1, sQ, rdna4.SImm(1))
 			a.SLshlB32(sTmp1, sTmp1, rdna4.SImm(sShift+2))
-			a.VAddNcU32(vT1, sTmp1, vWrOff[0])
-			a.DSStoreB32(vT1, vT0, ldsHist)
-			a.Label(pfx + "h_done")
+			a.VAddNcU32(vT0, sTmp1, vWrOff)
+			a.DSStoreB64(vT0, vHAccBase, ldsHist)
+			a.Label(pfx + "no_flush")
 		} else {
-			// bits == 2: qMod = q & 3, qShift = qMod << 3
 			a.SAndB32(sTmp0, sQ, rdna4.SImm(3))
-			a.SCmpEqU32(sTmp0, rdna4.SImm(0))
-			a.SCBranchSCC0(pfx + "h_or")
-			a.VMovB32(vHAcc[0], rdna4.VReg(vW4[0]))
-			a.VMovB32(vHAcc[1], rdna4.VReg(vW4[1]))
-			a.SBranch(pfx + "h_done")
-
-			a.Label(pfx + "h_or")
-			a.SLshlB32(sTmp1, sTmp0, rdna4.SImm(3)) // qShift (8, 16, 24)
-			a.VLshlrevB32(vT0, sTmp1, vW4[0])
-			a.VOrB32(vHAcc[0], rdna4.VReg(vHAcc[0]), vT0)
-			a.VLshlrevB32(vT0, sTmp1, vW4[1])
-			a.VOrB32(vHAcc[1], rdna4.VReg(vHAcc[1]), vT0)
-
 			a.SCmpEqU32(sTmp0, rdna4.SImm(3))
-			a.SCBranchSCC0(pfx + "h_done")
+			a.SCBranchSCC0(pfx + "no_flush")
 			if pass == 0 {
 				a.SCmpLtU32(sQ, rdna4.SImm(16))
-				a.SCBranchSCC1(pfx + "h_done")
+				a.SCBranchSCC1(pfx + "no_flush")
 			}
-			// byteOff = ((q >> 2) << (sShift+2)) + vWrOff[k]
 			a.SLshrB32(sTmp1, sQ, rdna4.SImm(2))
 			a.SLshlB32(sTmp1, sTmp1, rdna4.SImm(sShift+2))
-			a.VAddNcU32(vT0, sTmp1, vWrOff[0])
-			a.VAddNcU32(vT1, sTmp1, vWrOff[1])
+			a.VAddNcU32(vT0, sTmp1, vWrOff)
 			a.SClause(1)
-			a.DSStoreB32(vT0, vHAcc[0], ldsHist)
-			a.DSStoreB32(vT1, vHAcc[1], ldsHist)
-			a.Label(pfx + "h_done")
+			a.DSStoreB128(vT0, vHAccBase+0, ldsHist)
+			a.DSStoreB128(vT0, vHAccBase+4, ldsHist+16)
+			a.Label(pfx + "no_flush")
 		}
 
 		a.SAddCoU32(sQ, sQ, rdna4.SImm(1))
@@ -453,195 +462,164 @@ func BuildSealKVViterbiEncodeV2RawSpec(bits int) rdna4.KernelSpec {
 	}
 
 	// =========================================================================
-	// Pass 0 + Zero-LDS Argmin + 64-Step Traceback -> selSt in smemCost[S]
+	// Job Loop (ZERO SBarrier()!)
+	// =========================================================================
+	a.Label("job_loop")
+	a.SAndB32(sHalf, sJob, rdna4.SImm(1))
+	a.SLshrB32(sKvh, sJob, rdna4.SImm(1))
+	a.SAndB32(sKvh, sKvh, rdna4.SImm(1))
+	a.SLshrB32(sTmp0, sJob, rdna4.SImm(2)) // tokLocal
+	a.SAddCoU32(sPos, sStartTok, sTmp0)
+
+	// rowIdx = ((tokLocal << 1) + kvh) << 1 + side
+	a.SLshlB32(sRowIdx, sTmp0, rdna4.SImm(1))
+	a.SAddCoU32(sRowIdx, sRowIdx, sKvh)
+	a.SLshlB32(sRowIdx, sRowIdx, rdna4.SImm(1))
+	a.SAddCoU32(sRowIdx, sRowIdx, sSide)
+
+	// srcBaseByte = (rowIdx << 10) + (half << 9)
+	a.SLshlB32(sTmp0, sRowIdx, rdna4.SImm(10))
+	a.SLshrB32(sTmp1, sRowIdx, rdna4.SImm(22))
+	a.SLshlB32(sTmp2, sHalf, rdna4.SImm(9))
+	a.SAddCoU32(sTmp0, sTmp0, sTmp2)
+	a.SAddCoCiU32(sTmp1, sTmp1, rdna4.SImm(0))
+	a.SAddCoU32(sSrcBaseLo, sResNormLo, sTmp0)
+	a.SAddCoCiU32(sSrcBaseHi, sResNormHi, sTmp1)
+
+	// =========================================================================
+	// Pass 0 + Zero-LDS In-Register Argmin + 64-Step Traceback
 	// =========================================================================
 	emitTrellisPass(0)
 
-	// Load final costs from smemCost[0..S-1] into (vPrevBase+0 = minC, vPrevBase+1 = minS)
+	// Reduce per-lane states in VGPRs -> (vD0+0 = minC, vD0+1 = minS)
 	if bits == 4 {
-		a.DSLoadB32(vPrevBase+0, vWrOff[0], ldsCost)
-		a.VMovB32(vPrevBase+1, rdna4.VReg(vLid))
-		a.SWaitDSCnt(0)
+		a.VLshlrevB32(vD0+1, rdna4.SImm(1), vLid)
+		a.VAddNcU32(vD0+2, rdna4.SImm(1), vD0+1)
+		a.VCmpLtF32E64(sTmp0, rdna4.VReg(vBestCBase+1), rdna4.VReg(vBestCBase+0))
+		a.VCndMaskB32E64(vD0+0, rdna4.VReg(vBestCBase+0), rdna4.VReg(vBestCBase+1), sTmp0)
+		a.VCndMaskB32E64(vD0+1, rdna4.VReg(vD0+1), rdna4.VReg(vD0+2), sTmp0)
 	} else {
-		a.SClause(1)
-		a.DSLoadB32(vPrevBase+0, vWrOff[0], ldsCost)
-		a.DSLoadB32(vPrevBase+2, vWrOff[1], ldsCost)
-		a.VMovB32(vPrevBase+1, rdna4.VReg(vLid))
-		a.SWaitDSCnt(0)
-		a.VCmpLtF32(rdna4.VReg(vPrevBase+2), vPrevBase+0)
-		a.VCndMaskB32(vPrevBase+0, rdna4.VReg(vPrevBase+0), vPrevBase+2)
-		a.VCndMaskB32(vPrevBase+1, rdna4.VReg(vPrevBase+1), vState1)
+		a.VMovB32(vD0+0, rdna4.VReg(vBestCBase+0))
+		a.VLshlrevB32(vD0+1, rdna4.SImm(3), vLid)
+		for k := uint32(1); k < 8; k++ {
+			a.VLshlrevB32(vD0+2, rdna4.SImm(3), vLid)
+			a.VAddNcU32(vD0+2, rdna4.SImm(k), vD0+2)
+			a.VCmpLtF32E64(sTmp0, rdna4.VReg(vBestCBase+k), rdna4.VReg(vD0+0))
+			a.VCndMaskB32E64(vD0+0, rdna4.VReg(vD0+0), rdna4.VReg(vBestCBase+k), sTmp0)
+			a.VCndMaskB32E64(vD0+1, rdna4.VReg(vD0+1), rdna4.VReg(vD0+2), sTmp0)
+		}
 	}
 
-	// Wave32 argmin with tie-break (oc < mc || (oc == mc && os < ms)):
-	// Uses vPrevBase+0 (mc), vPrevBase+1 (ms), vPrevBase+2 (oc), vPrevBase+3 (os)!
-	emitArgminStep := func(sh uint32) {
+	// Zero-LDS Wave32 argmin with exact lower-ID tie-break (vD0+0 = mc, vD0+1 = ms, vD0+2 = oc, vD0+3 = os)
+	for _, sh := range []uint32{1, 2, 4, 8, 16} {
 		switch sh {
 		case 1:
-			a.VMovB32DPP(vPrevBase+2, vPrevBase+0, rdna4.DPPQuadPerm(1, 0, 3, 2))
-			a.VMovB32DPP(vPrevBase+3, vPrevBase+1, rdna4.DPPQuadPerm(1, 0, 3, 2))
+			a.VMovB32DPP(vD0+2, vD0+0, rdna4.DPPQuadPerm(1, 0, 3, 2))
+			a.VMovB32DPP(vD0+3, vD0+1, rdna4.DPPQuadPerm(1, 0, 3, 2))
 		case 2:
-			a.VMovB32DPP(vPrevBase+2, vPrevBase+0, rdna4.DPPQuadPerm(2, 3, 0, 1))
-			a.VMovB32DPP(vPrevBase+3, vPrevBase+1, rdna4.DPPQuadPerm(2, 3, 0, 1))
+			a.VMovB32DPP(vD0+2, vD0+0, rdna4.DPPQuadPerm(2, 3, 0, 1))
+			a.VMovB32DPP(vD0+3, vD0+1, rdna4.DPPQuadPerm(2, 3, 0, 1))
 		case 4:
-			a.VPermLane16B32(vPrevBase+2, vPrevBase+0, sPermX4Lo, sPermX4Hi)
-			a.VPermLane16B32(vPrevBase+3, vPrevBase+1, sPermX4Lo, sPermX4Hi)
+			a.VPermLane16B32(vD0+2, vD0+0, sPermX4Lo, sPermX4Hi)
+			a.VPermLane16B32(vD0+3, vD0+1, sPermX4Lo, sPermX4Hi)
 		case 8:
-			a.VPermLane16B32(vPrevBase+2, vPrevBase+0, sPermX8Lo, sPermX8Hi)
-			a.VPermLane16B32(vPrevBase+3, vPrevBase+1, sPermX8Lo, sPermX8Hi)
+			a.VPermLane16B32(vD0+2, vD0+0, sPermX8Lo, sPermX8Hi)
+			a.VPermLane16B32(vD0+3, vD0+1, sPermX8Lo, sPermX8Hi)
 		case 16:
-			a.VPermLaneX16B32(vPrevBase+2, vPrevBase+0, rdna4.SImm(0), rdna4.SImm(0))
-			a.VPermLaneX16B32(vPrevBase+3, vPrevBase+1, rdna4.SImm(0), rdna4.SImm(0))
+			a.VPermLaneX16B32(vD0+2, vD0+0, rdna4.SImm(0), rdna4.SImm(0))
+			a.VPermLaneX16B32(vD0+3, vD0+1, rdna4.SImm(0), rdna4.SImm(0))
 		}
-		// take = (oc < mc) || ((oc == mc) && (os < ms))
-		a.VCmpLtF32E64(sTmp0, rdna4.VReg(vPrevBase+2), rdna4.VReg(vPrevBase+0))
-		a.VCmpE64(0x12, sTmp1, rdna4.VReg(vPrevBase+2), rdna4.VReg(vPrevBase+0)) // VCmpEqF32
-		a.VCmpE64(0x49, sTmp2, rdna4.VReg(vPrevBase+3), rdna4.VReg(vPrevBase+1)) // VCmpLtU32
+		a.VCmpLtF32E64(sTmp0, rdna4.VReg(vD0+2), rdna4.VReg(vD0+0))
+		a.VCmpE64(0x12, sTmp1, rdna4.VReg(vD0+2), rdna4.VReg(vD0+0))
+		a.VCmpE64(0x49, sTmp2, rdna4.VReg(vD0+3), rdna4.VReg(vD0+1))
 		a.SAndB32(sTmp1, sTmp1, sTmp2)
 		a.SOrB32(sTmp0, sTmp0, sTmp1)
-		a.VCndMaskB32E64(vPrevBase+0, rdna4.VReg(vPrevBase+0), rdna4.VReg(vPrevBase+2), sTmp0)
-		a.VCndMaskB32E64(vPrevBase+1, rdna4.VReg(vPrevBase+1), rdna4.VReg(vPrevBase+3), sTmp0)
-	}
-	for _, sh := range []uint32{1, 2, 4, 8, 16} {
-		emitArgminStep(sh)
+		a.VCndMaskB32E64(vD0+0, rdna4.VReg(vD0+0), rdna4.VReg(vD0+2), sTmp0)
+		a.VCndMaskB32E64(vD0+1, rdna4.VReg(vD0+1), rdna4.VReg(vD0+3), sTmp0)
 	}
 
-	// Lane 0 of each wave stores (minC, minS) into smemCost[S + subID] & smemCost[S + nWaves + subID]
+	// Pass 0 traceback: 64 steps (tIdx = 127 down to 64) on lane 0, then broadcast sSelSt!
+	a.SWaitDSCnt(0) // ensure final Pass 0 history flushes are visible in LDS
 	a.SAndSaveExecB32(sSaveExec, rdna4.SImm(1))
-	a.SLshlB32(sTmp0, sSubID, rdna4.SImm(2))
-	a.VMovB32(vT0, sTmp0)
-	a.SClause(1)
-	a.DSStoreB32(vT0, vPrevBase+0, ldsCost+uint16(S*4))
-	a.DSStoreB32(vT0, vPrevBase+1, ldsCost+uint16((S+nWaves)*4))
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
-	a.SWaitDSCnt(0)
-	a.SBarrier()
-
-	// Wave 0, Lane 0 reduces across nWaves and runs Pass 0 64-step traceback!
-	a.SCmpEqU32(sSubID, rdna4.SImm(0))
-	a.SCBranchSCC0("skip_p0_tb")
-	a.SAndSaveExecB32(sSaveExec, rdna4.SImm(1))
-	a.VMovB32(vT0, rdna4.SImm(0))
-	a.SClause(1)
-	a.DSLoadB32(vPrevBase+0, vT0, ldsCost+uint16(S*4))
-	a.DSLoadB32(vPrevBase+1, vT0, ldsCost+uint16((S+nWaves)*4))
-	a.SWaitDSCnt(0)
-	for w := uint32(1); w < nWaves; w++ {
-		a.SClause(1)
-		a.DSLoadB32(vPrevBase+2, vT0, ldsCost+uint16((S+w)*4))
-		a.DSLoadB32(vPrevBase+3, vT0, ldsCost+uint16((S+nWaves+w)*4))
-		a.SWaitDSCnt(0)
-		a.VCmpLtF32E64(sTmp0, rdna4.VReg(vPrevBase+2), rdna4.VReg(vPrevBase+0))
-		a.VCmpE64(0x12, sTmp1, rdna4.VReg(vPrevBase+2), rdna4.VReg(vPrevBase+0))
-		a.VCmpE64(0x49, sTmp2, rdna4.VReg(vPrevBase+3), rdna4.VReg(vPrevBase+1))
-		a.SAndB32(sTmp1, sTmp1, sTmp2)
-		a.SOrB32(sTmp0, sTmp0, sTmp1)
-		a.VCndMaskB32E64(vPrevBase+0, rdna4.VReg(vPrevBase+0), rdna4.VReg(vPrevBase+2), sTmp0)
-		a.VCndMaskB32E64(vPrevBase+1, rdna4.VReg(vPrevBase+1), rdna4.VReg(vPrevBase+3), sTmp0)
-	}
-	// Pass 0 traceback: 64 steps (tIdx = 127 down to 64)
-	// curS is in vPrevBase+1!
-	a.SMovB32Lit(sQ, 127) // tIdx
+	a.SMovB32Lit(sQ, 127)
 	a.Label("p0_tb_loop")
-	// addr = (((tIdx >> stepDivShift) << sShift) + curS) * 4
 	a.SLshrB32(sTmp0, sQ, rdna4.SImm(stepDivShift))
 	a.SLshlB32(sTmp0, sTmp0, rdna4.SImm(sShift))
-	a.VAddNcU32(vT0, sTmp0, vPrevBase+1)
-	a.VLshlrevB32(vT0, rdna4.SImm(2), vT0)
-	a.DSLoadB32(vT1, vT0, ldsHist)
+	a.VAddNcU32(vD0+0, sTmp0, vD0+1)
+	a.VLshlrevB32(vD0+0, rdna4.SImm(2), vD0+0)
+	a.DSLoadB32(vD0+2, vD0+0, ldsHist)
 	a.SAndB32(sTmp1, sQ, rdna4.SImm(stepModMask))
 	a.SLshlB32(sTmp1, sTmp1, rdna4.SImm(stepBitMul))
 	a.SWaitDSCnt(0)
-	// hp = (hWord >> shift) & (P-1); nextS = ((hp << sShift) + curS) >> bits
-	a.VLshrrevB32(vT1, sTmp1, vT1)
-	a.VAndB32(vT1, rdna4.SImm(P-1), vT1)
-	a.VLshlAddU32(vPrevBase+1, rdna4.VReg(vT1), rdna4.SImm(sShift), rdna4.VReg(vPrevBase+1))
-	a.VLshrrevB32(vPrevBase+1, rdna4.SImm(uint32(bits)), vPrevBase+1)
-
+	a.VLshrrevB32(vD0+2, sTmp1, vD0+2)
+	a.VAndB32(vD0+2, rdna4.SImm(P-1), vD0+2)
+	a.VLshlAddU32(vD0+1, rdna4.VReg(vD0+2), rdna4.SImm(sShift), rdna4.VReg(vD0+1))
+	a.VLshrrevB32(vD0+1, rdna4.SImm(uint32(bits)), vD0+1)
 	a.SSubCoU32(sQ, sQ, rdna4.SImm(1))
 	a.SCmpGeU32Lit(sQ, 64)
 	a.SCBranchSCC1("p0_tb_loop")
-
-	// Store selSt into smemCost[S]
-	a.VMovB32(vT0, rdna4.SImm(0))
-	a.DSStoreB32(vT0, vPrevBase+1, ldsCost+uint16(S*4))
+	a.VReadFirstLaneB32(sSelSt, vD0+1)
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
-	a.Label("skip_p0_tb")
-	a.SWaitDSCnt(0)
-	a.SBarrier()
 
 	// =========================================================================
 	// Pass 1 + 128-Step Traceback & Pack into smemHist[lastHistWordOff..]
 	// =========================================================================
 	emitTrellisPass(1)
 	a.SWaitDSCnt(0)
-	a.SBarrier()
 
-	// Wave 0, Lane 0 runs Pass 1 128-step traceback & packs into smemHist[lastHistWordOff..]
-	a.SCmpEqU32(sSubID, rdna4.SImm(0))
-	a.SCBranchSCC0("skip_p1_tb")
+	// Lane 0 runs Pass 1 128-step traceback & packs into smemHist[lastHistWordOff..]
 	a.SAndSaveExecB32(sSaveExec, rdna4.SImm(1))
-	a.VMovB32(vPrevBase+1, sSelSt)    // curS = selSt
-	a.VMovB32(vPrevBase+2, rdna4.SImm(0)) // packWord = 0
-
-	a.SMovB32(sQ, rdna4.SImm(0)) // dIdx = 0..127
+	a.VMovB32(vD0+1, sSelSt)
+	a.VMovB32(vD0+2, rdna4.SImm(0))
+	a.SMovB32(sQ, rdna4.SImm(0))
 	a.Label("p1_tb_loop")
 	a.SMovB32Lit(sTmp2, 127)
 	a.SSubCoU32(sTmp2, sTmp2, sQ) // tIdx = 127 - dIdx
 	a.SLshrB32(sTmp0, sTmp2, rdna4.SImm(stepDivShift))
 	a.SLshlB32(sTmp0, sTmp0, rdna4.SImm(sShift))
-	a.VAddNcU32(vT0, sTmp0, vPrevBase+1)
-	a.VLshlrevB32(vT0, rdna4.SImm(2), vT0)
-	a.DSLoadB32(vT1, vT0, ldsHist)
+	a.VAddNcU32(vD0+0, sTmp0, vD0+1)
+	a.VLshlrevB32(vD0+0, rdna4.SImm(2), vD0+0)
+	a.DSLoadB32(vBestP, vD0+0, ldsHist)
 
-	// sym = curS & (P-1); pack into packWord while DSLoad is in flight!
-	a.VAndB32(vPrevBase+3, rdna4.SImm(P-1), vPrevBase+1)
-	a.SAndB32(sTmp0, sQ, rdna4.SImm(stepModMask)) // subIdx
+	// Pack sym = curS & (P-1) while DSLoad is in flight
+	a.VAndB32(vD0+3, rdna4.SImm(P-1), vD0+1)
+	a.SAndB32(sTmp0, sQ, rdna4.SImm(stepModMask))
 	a.SCmpEqU32(sTmp0, rdna4.SImm(0))
 	a.SCBranchSCC0("p1_pack_or")
-	a.VMovB32(vPrevBase+2, rdna4.VReg(vPrevBase+3))
+	a.VMovB32(vD0+2, rdna4.VReg(vD0+3))
 	a.SBranch("p1_pack_done")
 	a.Label("p1_pack_or")
 	a.SLshlB32(sTmp1, sTmp0, rdna4.SImm(stepBitMul))
-	a.VLshlrevB32(vPrevBase+3, sTmp1, vPrevBase+3)
-	a.VOrB32(vPrevBase+2, rdna4.VReg(vPrevBase+2), vPrevBase+3)
+	a.VLshlrevB32(vD0+3, sTmp1, vD0+3)
+	a.VOrB32(vD0+2, rdna4.VReg(vD0+2), vD0+3)
 	a.Label("p1_pack_done")
 
-	// Flush packWord when subIdx == stepModMask
 	a.SCmpEqU32(sTmp0, rdna4.SImm(stepModMask))
-	a.SCBranchSCC0("p1_no_flush")
+	a.SCBranchSCC0("p1_tb_no_flush")
 	a.SLshrB32(sTmp1, sQ, rdna4.SImm(stepDivShift))
 	a.SAddCoU32Lit(sTmp1, sTmp1, lastHistWordOff)
 	a.SLshlB32(sTmp1, sTmp1, rdna4.SImm(2))
-	a.VMovB32(vT0, sTmp1)
-	a.DSStoreB32(vT0, vPrevBase+2, ldsHist)
-	a.Label("p1_no_flush")
+	a.VMovB32(vD0+0, sTmp1)
+	a.DSStoreB32(vD0+0, vD0+2, ldsHist)
+	a.Label("p1_tb_no_flush")
 
-	// Finish curS update from hWord
 	a.SAndB32(sTmp1, sTmp2, rdna4.SImm(stepModMask))
 	a.SLshlB32(sTmp1, sTmp1, rdna4.SImm(stepBitMul))
 	a.SWaitDSCnt(0)
-	a.VLshrrevB32(vT1, sTmp1, vT1)
-	a.VAndB32(vT1, rdna4.SImm(P-1), vT1)
-	a.VLshlAddU32(vPrevBase+1, rdna4.VReg(vT1), rdna4.SImm(sShift), rdna4.VReg(vPrevBase+1))
-	a.VLshrrevB32(vPrevBase+1, rdna4.SImm(uint32(bits)), vPrevBase+1)
+	a.VLshrrevB32(vBestP, sTmp1, vBestP)
+	a.VAndB32(vBestP, rdna4.SImm(P-1), vBestP)
+	a.VLshlAddU32(vD0+1, rdna4.VReg(vBestP), rdna4.SImm(sShift), rdna4.VReg(vD0+1))
+	a.VLshrrevB32(vD0+1, rdna4.SImm(uint32(bits)), vD0+1)
 
 	a.SAddCoU32(sQ, sQ, rdna4.SImm(1))
 	a.SCmpLtU32Lit(sQ, 128)
 	a.SCBranchSCC1("p1_tb_loop")
-
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
-	a.Label("skip_p1_tb")
 	a.SWaitDSCnt(0)
-	a.SBarrier()
 
 	// =========================================================================
-	// Coalesced Global Store: Wave 0, lanes 0..nWordsHalf-1 write effCode & effSc!
+	// Coalesced Global Store: lanes 0..nWordsHalf-1 write effCode & lane 0 writes effSc
 	// =========================================================================
-	a.SCmpEqU32(sSubID, rdna4.SImm(0))
-	a.SCBranchSCC0("skip_store")
-
-	// Resolve logPage -> (effPage, effCode, effSc) ONCE in SGPRs (uniform across WG!)
 	a.SLshrB32(sTmp0, sPos, rdna4.SImm(2)) // logPage
 	a.SLshlB32(sTmp1, sTmp0, rdna4.SImm(2))
 	a.SAddCoU32(sPtrLo, sP2SLo, sTmp1)
@@ -653,34 +631,31 @@ func BuildSealKVViterbiEncodeV2RawSpec(bits int) rdna4.KernelSpec {
 	a.SMovB32(sEffScHi, sScHi)
 	a.SWaitKMCnt(0)
 
-	// If vp == 0xFFFFFFFF && sysDirAddr != 0 -> load segment bases from sysDirAddr!
-	a.SCmpEqU32(sTmp1, rdna4.SNeg(-1))
+	// SysRAM GTT fallback if vp == 0xFFFFFFFF && sysDirAddr != 0
+	a.SCmpEqU32(sTmp1, sNegOne)
 	a.SCBranchSCC0("store_vram")
 	a.SOrB32(sTmp2, sSysDirLo, sSysDirHi)
 	a.SCmpEqU32(sTmp2, rdna4.SImm(0))
 	a.SCBranchSCC1("store_vram")
 
-	// dirBase = (logPage >> KVSysSegShift) << 2; byte off = (dirBase + side)*8
 	a.SLshrB32(sTmp2, sTmp0, rdna4.SImm(KVSysSegShift))
 	a.SLshlB32(sTmp2, sTmp2, rdna4.SImm(2))
 	a.SAddCoU32(sTmp2, sTmp2, sSide)
-	a.SLshlB32(sTmp2, sTmp2, rdna4.SImm(3)) // * 8 B
+	a.SLshlB32(sTmp2, sTmp2, rdna4.SImm(3))
 	a.SAddCoU32(sPtrLo, sSysDirLo, sTmp2)
 	a.SAddCoCiU32(sPtrHi, sSysDirHi, rdna4.SImm(0))
 	a.SLoadB64(sEffCodeLo, sPtrLo, 0)
-	a.SLoadB64(sEffScLo, sPtrLo, 16) // (dirBase + 2 + side) * 8 = +16 B!
-	a.SAndB32Lit(sTmp1, sTmp0, KVSysSegMask) // effPage = logPage & KVSysSegMask
+	a.SLoadB64(sEffScLo, sPtrLo, 16)
+	a.SAndB32Lit(sTmp1, sTmp0, KVSysSegMask)
 	a.SWaitKMCnt(0)
 
 	a.Label("store_vram")
-	// cellHead = (((effPage << 1) + kvh) << 2) | (pos & 3)
 	a.SLshlB32(sTmp0, sTmp1, rdna4.SImm(1))
 	a.SAddCoU32(sTmp0, sTmp0, sKvh)
 	a.SLshlB32(sTmp0, sTmp0, rdna4.SImm(2))
 	a.SAndB32(sTmp2, sPos, rdna4.SImm(3))
-	a.SOrB32(sTmp0, sTmp0, sTmp2) // sTmp0 = cellHead!
+	a.SOrB32(sTmp0, sTmp0, sTmp2) // cellHead
 
-	// dstBaseWord = cellHead * (nWordsHalf*2) + half * nWordsHalf -> 64-bit byte offset into sEffCode
 	a.SMovB32Lit(sTmp2, nWordsHalf*2*4)
 	a.SMulI32(sTmp1, sTmp0, sTmp2)
 	a.SMulHiU32(sTmp2, sTmp0, sTmp2)
@@ -690,12 +665,13 @@ func BuildSealKVViterbiEncodeV2RawSpec(bits int) rdna4.KernelSpec {
 	a.SAddCoU32(sEffCodeLo, sEffCodeLo, sTmp1)
 	a.SAddCoCiU32(sEffCodeHi, sEffCodeHi, rdna4.SImm(0))
 
-	// Active mask: lid < nWordsHalf
+	// Lanes 0..nWordsHalf-1 load packed history words and write effCode
 	a.VCmpGtU32(rdna4.SImm(nWordsHalf), vLid)
 	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
-	a.DSLoadB32(vT0, vWrOff[0], ldsHist+uint16(lastHistWordOff*4))
+	a.VLshlrevB32(vD0+0, rdna4.SImm(2), vLid)
+	a.DSLoadB32(vD0+1, vD0+0, ldsHist+uint16(lastHistWordOff*4))
 	a.SWaitDSCnt(0)
-	a.GlobalStoreB32(vWrOff[0], vT0, sEffCodeLo, 0)
+	a.GlobalStoreB32(vD0+0, vD0+1, sEffCodeLo, 0)
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
 	// If half == 0: lane 0 copies ResScale[rowIdx] -> effSc[cellHead]
@@ -704,43 +680,45 @@ func BuildSealKVViterbiEncodeV2RawSpec(bits int) rdna4.KernelSpec {
 	a.SLshlB32(sTmp1, sRowIdx, rdna4.SImm(2))
 	a.SAddCoU32(sPtrLo, sResScLo, sTmp1)
 	a.SAddCoCiU32(sPtrHi, sResScHi, rdna4.SImm(0))
-	a.SLoadB32(sTmp2, sPtrLo, 0) // resSc u32
-	a.SLshlB32(sTmp1, sTmp0, rdna4.SImm(2)) // cellHead * 4
+	a.SLoadB32(sTmp2, sPtrLo, 0)
+	a.SLshlB32(sTmp1, sTmp0, rdna4.SImm(2))
 	a.SLshrB32(sTmp0, sTmp0, rdna4.SImm(30))
 	a.SAddCoU32(sEffScLo, sEffScLo, sTmp1)
 	a.SAddCoCiU32(sEffScHi, sEffScHi, sTmp0)
 	a.SWaitKMCnt(0)
 
 	a.SAndSaveExecB32(sSaveExec, rdna4.SImm(1))
-	a.VMovB32(vT0, rdna4.SImm(0))
-	a.VMovB32(vT1, sTmp2)
-	a.GlobalStoreB32(vT0, vT1, sEffScLo, 0)
+	a.VMovB32(vD0+0, rdna4.SImm(0))
+	a.VMovB32(vD0+1, sTmp2)
+	a.GlobalStoreB32(vD0+0, vD0+1, sEffScLo, 0)
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
 	a.Label("skip_store")
 
-	// Persistent grid-stride advance
+	// Persistent grid-stride advance (ZERO SBarrier needed in single Wave32!)
 	a.SAddCoU32(sJob, sJob, sLoopStep)
 	a.SCmpLtU32(sJob, sLoopEnd)
-	a.SCBranchSCC0("done_all")
-	a.SBarrier()
-	a.SBranch("job_loop")
+	a.SCBranchSCC1("job_loop")
 
 	a.Label("done_all")
 	a.SWaitStoreCnt(0)
 	a.SEndPgm()
 
 	words, err := a.Finalize()
+	name := fmt.Sprintf("sealkv_viterbi_v2_%db", bits)
+	if fastMode {
+		name = fmt.Sprintf("sealkv_viterbi_v3fast_%db", bits)
+	}
 	if err != nil {
-		panic(fmt.Sprintf("BuildSealKVViterbiEncodeV2RawSpec(%d): %v", bits, err))
+		panic(fmt.Sprintf("buildSealKVViterbiEncodeRawSpec(%d,%v): %v", bits, fastMode, err))
 	}
 	spec := rdna4.KernelSpec{
-		Name:        fmt.Sprintf("sealkv_viterbi_v2_%db", bits),
-		VGPRCount:   vgprCount,
+		Name:        name,
+		VGPRCount:   64,
 		SGPRCount:   64,
 		LDSBytes:    ldsBytes,
 		KernargSize: 72,
-		MaxWGSize:   localX,
+		MaxWGSize:   32,
 		WGPModeZero: true,
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
@@ -758,7 +736,7 @@ func BuildSealKVViterbiEncodeV2RawSpec(bits int) rdna4.KernelSpec {
 		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
-		panic(fmt.Sprintf("ValidateKernelSpec(sealkv_viterbi_v2_%db): %v", bits, err))
+		panic(fmt.Sprintf("ValidateKernelSpec(%s): %v", name, err))
 	}
 	return spec
 }
