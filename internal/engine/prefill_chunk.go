@@ -1463,9 +1463,10 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 		copy(pleToks[plePrefixLen:], tokens)
 	}
 	// Adaptively enable head-start chunk splitting ONLY when cold disk-backed BF16 PLE would otherwise stall
-	// startup (workspace not yet sized AND sampled PLE cache hit rate < 70%). On warm/preloaded caches or
-	// compact IQ4_NL/Q8_0 PLE, keeping balanced chunks avoids extra MoE 48-layer passes!
-	allowHeadStart := e.shouldAllowPLEHeadStart(pleToks, plePrefixLen, len(tokens), predMax)
+	// startup (workspace not yet sized AND sampled PLE cache hit rate < 70%). On warm/preloaded caches,
+	// compact IQ4_NL/Q8_0 PLE, or ongoing continuations (st.Pos > 0 && len(tokens) <= 24576), keeping
+	// balanced chunks avoids extra MoE 48-layer passes and keeps SealKV 2-tier staging capacity intact!
+	allowHeadStart := !(st.Pos > 0 && len(tokens) <= 24576) && e.shouldAllowPLEHeadStart(pleToks, plePrefixLen, len(tokens), predMax)
 	predSpans := planPrefillSpans(len(tokens), predMax, allowHeadStart)
 	needWSTokens := len(tokens)
 	if len(predSpans) > 0 {
@@ -1477,6 +1478,18 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 		}
 		if maxSpan > 0 && maxSpan < needWSTokens {
 			needWSTokens = maxSpan
+		}
+	}
+	// Ensure high-context (>600K) SealKV continuations allocate at least a 16K workspace so 2-tier
+	// Stage-1 (Buf10K) + Stage-2 (Buf12K free tail) covers all 245K-262K pages on V5Rot + INT8Rot
+	// instead of collapsing to 10x 2K chunks on V5_4_2 + FP16Rot!
+	if e.kvQuant.IsSealKV() && e.optInFast && e.sealUseINT8Rot() && len(tokens) >= 2048 && (st.Pos+len(tokens)+3)/4 > 150000 {
+		floorT := 16384
+		if predMax < floorT {
+			floorT = predMax
+		}
+		if needWSTokens < floorT {
+			needWSTokens = floorT
 		}
 	}
 	if hasPLE && len(predSpans) > 0 {
@@ -1562,7 +1575,7 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 			for _, sp := range spans {
 				spLen := sp.End - sp.Start
 				endPages := (st.Pos + sp.End + 3) / 4
-				if endPages <= sealStageCapPages(spLen) || spLen <= 2048 {
+				if endPages <= sealStageCapPages(spLen) || spLen <= 2048 || endPages > sealStageCapPages(2048) {
 					splitSpans = append(splitSpans, sp)
 					continue
 				}
