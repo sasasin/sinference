@@ -3308,6 +3308,9 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			logits = tailLogits[lastIdx*e.Cfg.VocabSize : (lastIdx+1)*e.Cfg.VocabSize]
 			copy(lastR, st.LastR[lastIdx*e.Cfg.HCD:(lastIdx+1)*e.Cfg.HCD])
 			e.Metrics.PrefillTailCoalesced.Add(1)
+			if e.adapt != nil && len(toPrefill) >= 16 {
+				e.adapt.WarmFromPrefill(e)
+			}
 		} else {
 			var err error
 			logits, err = e.PrefillChunk(st, toPrefill, true, req.ESPOn)
@@ -3315,6 +3318,9 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				return nil, fmt.Errorf("PrefillChunk(%d tokens): %w", len(toPrefill), err)
 			}
 			copy(lastR, st.LastR[:e.Cfg.HCD])
+			if e.adapt != nil && len(toPrefill) >= 16 {
+				e.adapt.WarmFromPrefill(e)
+			}
 		}
 	} else {
 		prevChunkR := make([]float32, e.Cfg.HCD)

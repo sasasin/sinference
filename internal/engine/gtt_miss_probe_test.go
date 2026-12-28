@@ -562,3 +562,443 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 		}
 	}
 }
+
+// TestProbeGTTMiss_AsyncDualSDMA measures GTT Direct Read vs Async Batched Dual-SDMA -> VRAM MoE
+// (using 1 contiguous copy per aligned GTT-locked expert across SDMA engines 0x1 & 0x2, single wait)
+// vs CPU AVX2 on real IQ2_S+IQ4_NL and IQ2_S+Q2_0 layers across T=1,2,4,6,8,12 and missCnt=1,2,4,8 + m=4x3.
+func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 async dual-SDMA MoE probe in -short")
+	}
+	if _, err := os.Stat(testShard1); err != nil {
+		t.Skipf("model shards not present: %v", err)
+	}
+	eng, err := Load(Options{
+		Shard1Path:      testShard1,
+		Shard2Path:      testShard2,
+		PLEPath:         testPLE,
+		ProfilePath:     testProfile,
+		ESPPath:         testESP,
+		MTPPath:         testMTP,
+		DraftVocabPath:  testDraftVocab,
+		KeepVRAMMiB:     1536,
+		MaxVRAMSegments: 0,
+		CopyRAMExperts:  true,
+		KVResidentCells: 16384,
+		Adapt:           AdaptConfig{Enabled: false},
+	})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	defer eng.Close()
+	eng.WaitPhase2RAM()
+
+	ctx := eng.hsaCtx
+	cfg := &eng.Cfg
+	q, err := ctx.Queue(0)
+	if err != nil {
+		t.Fatalf("Queue(0): %v", err)
+	}
+	sdmaMask := ctx.Info.SDMAEngineMask
+	eng0 := sdmaMask & -sdmaMask
+	rem := sdmaMask &^ eng0
+	eng1 := rem & -rem
+	if eng0 == 0 {
+		eng0 = 0x1
+	}
+	t.Logf("[AsyncDualSDMA] SDMAEngineMask=0x%x (eng0=0x%x eng1=0x%x)", sdmaMask, eng0, eng1)
+
+	type layerPick struct {
+		label string
+		layer int
+		gType gguf.TensorType
+		dType gguf.TensorType
+		eids  []int
+		locs  []ExpertLoc
+	}
+	findIQ2SLayer := func(wantDown gguf.TensorType, label string) *layerPick {
+		for l := 0; l < cfg.BlockCount; l++ {
+			loc0 := eng.expertLocs[l*cfg.ExpertCount]
+			if loc0.GateType != gguf.TypeIQ2_S || loc0.DownType != wantDown {
+				continue
+			}
+			var eids []int
+			var locs []ExpertLoc
+			for e := 0; e < cfg.ExpertCount && len(eids) < 8; e++ {
+				loc := eng.expertLocs[l*cfg.ExpertCount+e]
+				if loc.Tier == TierRAM && loc.SegIdx >= 0 && loc.SegIdx < len(eng.ramSegs) && eng.ramSegs[loc.SegIdx].Mem != nil && loc.GTTBDAGate != 0 {
+					eids = append(eids, e)
+					locs = append(locs, loc)
+				}
+			}
+			if len(eids) == 8 {
+				return &layerPick{
+					label: label,
+					layer: l,
+					gType: locs[0].GateType,
+					dType: locs[0].DownType,
+					eids:  eids,
+					locs:  locs,
+				}
+			}
+		}
+		return nil
+	}
+
+	picks := []*layerPick{
+		findIQ2SLayer(gguf.TypeIQ4_NL, "IQ2_S+IQ4_NL"),
+		findIQ2SLayer(gguf.TypeQ2_0, "IQ2_S+Q2_0"),
+	}
+
+	const maxMiss = 8
+	stageVRAM, err := ctx.AllocVRAM(64 * 1024 * 1024)
+	if err != nil {
+		t.Fatalf("AllocVRAM stageVRAM: %v", err)
+	}
+	defer stageVRAM.Free()
+
+	zeroHost, err := ctx.AllocHostFine(uint64(MaxBatchT * cfg.D * 4))
+	if err != nil {
+		t.Fatalf("AllocHostFine zeroHost: %v", err)
+	}
+	defer zeroHost.Free()
+	clear(zeroHost.F32Slice())
+
+	outDev, err := ctx.AllocVRAM(uint64(MaxBatchT * cfg.D * 4))
+	if err != nil {
+		t.Fatalf("AllocVRAM outDev: %v", err)
+	}
+	defer outDev.Free()
+
+	outHost, err := ctx.AllocHostFine(uint64(MaxBatchT * cfg.D * 4))
+	if err != nil {
+		t.Fatalf("AllocHostFine outHost: %v", err)
+	}
+	defer outHost.Free()
+
+	xHost, err := ctx.AllocHostFine(uint64(MaxBatchT * cfg.D * 4))
+	if err != nil {
+		t.Fatalf("AllocHostFine xHost: %v", err)
+	}
+	defer xHost.Free()
+	xF32 := xHost.F32Slice()
+	for i := range xF32 {
+		xF32[i] = float32(((i*17+3)%23)-11) * 0.05
+	}
+	if err := ctx.SDMACopySync(eng.scX.Ptr, true, xHost.Ptr, false, uint64(MaxBatchT*cfg.D*4), eng0); err != nil {
+		t.Fatalf("upload x: %v", err)
+	}
+
+	tsPool, err := ctx.NewTimestampPool(16)
+	if err != nil {
+		t.Fatalf("NewTimestampPool: %v", err)
+	}
+	defer tsPool.Destroy()
+
+	rec, err := ctx.NewPM4Recorder(64*1024, 64*1024)
+	if err != nil {
+		t.Fatalf("NewPM4Recorder: %v", err)
+	}
+	defer rec.Free()
+
+	sig0, err := ctx.CreateSignal(0)
+	if err != nil {
+		t.Fatalf("CreateSignal: %v", err)
+	}
+	defer sig0.Destroy()
+	sig1, err := ctx.CreateSignal(0)
+	if err != nil {
+		t.Fatalf("CreateSignal: %v", err)
+	}
+	defer sig1.Destroy()
+
+	type caseCfg struct {
+		T       int
+		missCnt int
+		shared  bool
+	}
+	cases := []caseCfg{
+		{1, 1, false}, {1, 2, false}, {1, 4, false},
+		{2, 1, false}, {2, 2, false}, {2, 4, false},
+		{4, 1, false}, {4, 2, false}, {4, 4, false}, {4, 8, false},
+		{6, 1, false}, {6, 2, false}, {6, 4, false},
+		{8, 1, false}, {8, 2, false}, {8, 4, false}, {8, 8, false},
+		{12, 1, false}, {12, 2, false}, {12, 4, false}, {12, 8, false},
+		{12, 4, true},
+	}
+
+	cpuOut := make([]float32, MaxBatchT*cfg.D)
+	for _, pk := range picks {
+		if pk == nil {
+			t.Logf("skipping missing IQ2_S layer pick")
+			continue
+		}
+		gU1, gU2 := eng.lutForUniqGateUp(pk.gType)
+		dL1, dL2 := eng.lutFor(pk.dType)
+		expBytes := pk.locs[0].GateSize + pk.locs[0].UpSize + pk.locs[0].DownSize
+		t.Logf("=== Layer %d (%s: gate=%s down=%s, expertBytes~%.2f MiB) ===",
+			pk.layer, pk.label, pk.gType, pk.dType, float64(expBytes)/(1024*1024))
+		t.Logf("%-12s | %8s | %21s | %8s | %7s | %8s | %9s",
+			"Case", "GTT(us)", "DualSDMA+VRAM(us)", "CPU(us)", "GTT/CPU", "SDMA/CPU", "GB/s(SDMA)")
+
+		var stageOff [maxMiss][3]uint64
+		var stageContig [maxMiss]bool
+		var stageTotal [maxMiss]uint64
+		var gttSrcPtr [maxMiss]unsafe.Pointer
+		curOff := uint64(0)
+		for i := 0; i < maxMiss; i++ {
+			loc := pk.locs[i]
+			aG := (loc.GateSize + 63) &^ 63
+			aU := (loc.UpSize + 63) &^ 63
+			aD := (loc.DownSize + 63) &^ 63
+			stageOff[i] = [3]uint64{curOff, curOff + aG, curOff + aG + aU}
+			seg := eng.ramSegs[loc.SegIdx]
+			pG := seg.GTTPtrOf(loc.PtrGate)
+			pU := seg.GTTPtrOf(loc.PtrUp)
+			pD := seg.GTTPtrOf(loc.PtrDown)
+			gttSrcPtr[i] = pG
+			stageContig[i] = (uintptr(pU) == uintptr(pG)+uintptr(aG) && uintptr(pD) == uintptr(pG)+uintptr(aG+aU))
+			stageTotal[i] = aG + aU + loc.DownSize
+			curOff += aG + aU + aD
+		}
+
+		for _, cc := range cases {
+			T := cc.T
+			missCnt := cc.missCnt
+			cpuMisses := make([]cpuexec.MissExpert, 0, missCnt*3)
+			fillPlans := func(useStageVRAM bool) uint32 {
+				cpuMisses = cpuMisses[:0]
+				if T == 1 {
+					for i := 0; i < missCnt; i++ {
+						loc := pk.locs[i]
+						var g, u, d uint64
+						if useStageVRAM {
+							g, u, d = stageVRAM.Addr+stageOff[i][0], stageVRAM.Addr+stageOff[i][1], stageVRAM.Addr+stageOff[i][2]
+						} else {
+							g, u, d = loc.GTTBDAGate, loc.GTTBDAUp, loc.GTTBDADown
+						}
+						w := float32(0.10 + 0.01*float32(i))
+						eng.hHitPlan[i] = isa.BatchHitPlanEntry{BDAGate: g, BDAUp: u, BDADown: d, Weight: w, TokenIdx: 0}
+						cpuMisses = append(cpuMisses, cpuexec.MissExpert{
+							GatePtr: loc.PtrGate, UpPtr: loc.PtrUp, DownPtr: loc.PtrDown,
+							GateType: pk.gType, DownType: pk.dType, Weight: w, TokenIdx: 0,
+						})
+					}
+					eng.hHitRange[0] = isa.BatchTokenRange{StartHit: 0, EndHit: uint32(missCnt)}
+					return uint32(missCnt)
+				}
+				var tokHits [MaxBatchT][]isa.HitReduceEntry
+				slot := uint32(0)
+				for i := 0; i < missCnt; i++ {
+					loc := pk.locs[i]
+					var ent isa.UniqueExpertPlanEntry
+					if useStageVRAM {
+						ent.BDAGate = stageVRAM.Addr + stageOff[i][0]
+						ent.BDAUp = stageVRAM.Addr + stageOff[i][1]
+						ent.BDADown = stageVRAM.Addr + stageOff[i][2]
+					} else {
+						ent.BDAGate = loc.GTTBDAGate
+						ent.BDAUp = loc.GTTBDAUp
+						ent.BDADown = loc.GTTBDADown
+					}
+					if cc.shared {
+						ent.Count = 3
+						for k := 0; k < 3; k++ {
+							tok := uint32((i*3 + k) % T)
+							w := float32(0.08 + 0.01*float32(i*3+k))
+							ent.TokIdx[k] = tok
+							ent.HidSlot[k] = slot
+							tokHits[tok] = append(tokHits[tok], isa.HitReduceEntry{HidSlot: slot, Weight: w})
+							cpuMisses = append(cpuMisses, cpuexec.MissExpert{
+								GatePtr: loc.PtrGate, UpPtr: loc.PtrUp, DownPtr: loc.PtrDown,
+								GateType: pk.gType, DownType: pk.dType, Weight: w, TokenIdx: tok,
+							})
+							slot++
+						}
+					} else {
+						tok := uint32(i % T)
+						w := float32(0.10 + 0.01*float32(i))
+						ent.Count = 1
+						ent.TokIdx[0] = tok
+						ent.HidSlot[0] = slot
+						tokHits[tok] = append(tokHits[tok], isa.HitReduceEntry{HidSlot: slot, Weight: w})
+						cpuMisses = append(cpuMisses, cpuexec.MissExpert{
+							GatePtr: loc.PtrGate, UpPtr: loc.PtrUp, DownPtr: loc.PtrDown,
+							GateType: pk.gType, DownType: pk.dType, Weight: w, TokenIdx: tok,
+						})
+						slot++
+					}
+					eng.hUniqPlan[i] = ent
+				}
+				rOff := uint32(0)
+				for tok := 0; tok < T; tok++ {
+					start := rOff
+					for _, h := range tokHits[tok] {
+						eng.hHitReduce[rOff] = h
+						rOff++
+					}
+					eng.hHitRange[tok] = isa.BatchTokenRange{StartHit: start, EndHit: rOff}
+				}
+				return uint32(missCnt)
+			}
+
+			recordMoE := func(numUniq uint32) {
+				rec.Reset()
+				ctx.RecordWriteTimestamp(rec, tsPool, 0)
+				rec.BarrierCompute(true)
+				if T == 1 {
+					pcGU := isa.BatchMultiExpertPushConst{
+						PlanAddr: eng.scHitPlan.Addr, RangesAddr: eng.scHitRange.Addr,
+						XAddr: eng.scX.Addr, OutAddr: eng.scExpHid.Addr,
+						LutAddr: gU1, Lut2Addr: gU2,
+						TotalHits: numUniq, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
+					}
+					_ = ctx.RecordDispatch(rec, eng.batchGateUpPipes[pk.gType], unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), numUniq, 1)
+					ctx.RecordBarrierCompute(rec)
+					pcDn := isa.BatchMultiExpertPushConst{
+						PlanAddr: eng.scHitPlan.Addr, RangesAddr: eng.scHitRange.Addr,
+						XAddr: eng.scExpHid.Addr, OutAddr: outDev.Addr,
+						LutAddr: dL1, Lut2Addr: dL2,
+						TotalHits: 1, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
+					}
+					_ = ctx.RecordDispatch(rec, eng.batchDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), 1, 1)
+				} else {
+					pcGU := isa.BatchMultiExpertPushConst{
+						PlanAddr: eng.scUniqPlan.Addr, RangesAddr: eng.scHitRange.Addr,
+						XAddr: eng.scX.Addr, OutAddr: eng.scExpHid.Addr,
+						LutAddr: gU1, Lut2Addr: gU2,
+						TotalHits: numUniq, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
+					}
+					_ = ctx.RecordDispatch(rec, eng.pipeUniqGateUpIQ2S16R, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/16), numUniq, 1)
+					ctx.RecordBarrierCompute(rec)
+					pcDn := isa.BatchMultiExpertPushConst{
+						PlanAddr: eng.scUniqPlan.Addr, RangesAddr: eng.scHitRange.Addr,
+						XAddr: eng.scExpHid.Addr, OutAddr: eng.scExpDownTmp.Addr,
+						LutAddr: dL1, Lut2Addr: dL2,
+						TotalHits: numUniq, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
+					}
+					if pk.dType == gguf.TypeIQ4_NL && eng.pipeUniqDownIQ4NL64R != nil {
+						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
+					} else if pk.dType == gguf.TypeQ2_0 && eng.pipeUniqDownQ20_64R != nil {
+						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
+					} else {
+						_ = ctx.RecordDispatch(rec, eng.uniqDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), numUniq, 1)
+					}
+					ctx.RecordBarrierCompute(rec)
+					pcRed := isa.BatchMultiExpertPushConst{
+						PlanAddr: eng.scHitReduce.Addr, RangesAddr: eng.scHitRange.Addr,
+						XAddr: eng.scExpDownTmp.Addr, OutAddr: outDev.Addr,
+						TotalHits: uint32(T), Rows: uint32(cfg.D),
+					}
+					_ = ctx.RecordDispatch(rec, eng.pipeReduceDown, unsafe.Pointer(&pcRed), uint64(unsafe.Sizeof(pcRed)), uint32(cfg.D/128), uint32(T), 1)
+				}
+				ctx.RecordWriteTimestamp(rec, tsPool, 1)
+			}
+
+			// (A) GTT Direct Read
+			nUniq := fillPlans(false)
+			recordMoE(nUniq)
+			_, _ = rec.SubmitAndWait(q) // warmup
+			var gttBestUS float64 = 1e9
+			for rep := 0; rep < 5; rep++ {
+				if _, err := rec.SubmitAndWait(q); err != nil {
+					t.Fatalf("GTT run: %v", err)
+				}
+				if us := hsa.PM4TicksToUS(tsPool.Read(0, 2)[1] - tsPool.Read(0, 2)[0]); us < gttBestUS {
+					gttBestUS = us
+				}
+			}
+
+			// (B) Async Dual-SDMA (1 contiguous op/expert, split 0x1/0x2, single wait) -> VRAM MoE
+			fillPlans(true)
+			recordMoE(nUniq)
+			var sdmaBestUS, vramBestUS float64 = 1e9, 1e9
+			var totalBytes uint64
+			for i := 0; i < missCnt; i++ {
+				totalBytes += stageTotal[i]
+			}
+			for rep := 0; rep < 6; rep++ {
+				var ops0, ops1 int64
+				for i := 0; i < missCnt; i++ {
+					op := int64(3)
+					if stageContig[i] {
+						op = 1
+					}
+					if eng1 != 0 && (i&1) == 1 {
+						ops1 += op
+					} else {
+						ops0 += op
+					}
+				}
+				if ops0 > 0 {
+					sig0.StoreRelease(ops0)
+				}
+				if ops1 > 0 {
+					sig1.StoreRelease(ops1)
+				}
+				tS := time.Now()
+				for i := 0; i < missCnt; i++ {
+					em := eng0
+					sg := sig0
+					if eng1 != 0 && (i&1) == 1 {
+						em = eng1
+						sg = sig1
+					}
+					if stageContig[i] {
+						if err := ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][0]), true, gttSrcPtr[i], false, stageTotal[i], em, nil, sg); err != nil {
+							t.Fatalf("SDMACopyAsync contig: %v", err)
+						}
+					} else {
+						loc := pk.locs[i]
+						seg := eng.ramSegs[loc.SegIdx]
+						_ = ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][0]), true, seg.GTTPtrOf(loc.PtrGate), false, loc.GateSize, em, nil, sg)
+						_ = ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][1]), true, seg.GTTPtrOf(loc.PtrUp), false, loc.UpSize, em, nil, sg)
+						_ = ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][2]), true, seg.GTTPtrOf(loc.PtrDown), false, loc.DownSize, em, nil, sg)
+					}
+				}
+				if ops0 > 0 {
+					_ = sig0.WaitZero(ctx.TimeoutTicks(5), true)
+				}
+				if ops1 > 0 {
+					_ = sig1.WaitZero(ctx.TimeoutTicks(5), true)
+				}
+				sUS := float64(time.Since(tS).Microseconds())
+				if _, err := rec.SubmitAndWait(q); err != nil {
+					t.Fatalf("VRAM run: %v", err)
+				}
+				vUS := hsa.PM4TicksToUS(tsPool.Read(0, 2)[1] - tsPool.Read(0, 2)[0])
+				if rep > 0 && sUS+vUS < sdmaBestUS+vramBestUS {
+					sdmaBestUS = sUS
+					vramBestUS = vUS
+				}
+			}
+
+			// (C) CPU AVX2
+			clear(cpuOut[:T*cfg.D])
+			eng.cpuPool.RunExpertsBatch(cpuMisses, xF32[:T*cfg.D], cpuOut[:T*cfg.D], T, cfg.D, cfg.ExpertFFNDim)
+			var cpuBestUS float64 = 1e9
+			for rep := 0; rep < 5; rep++ {
+				tC := time.Now()
+				eng.cpuPool.RunExpertsBatch(cpuMisses, xF32[:T*cfg.D], cpuOut[:T*cfg.D], T, cfg.D, cfg.ExpertFFNDim)
+				if us := float64(time.Since(tC).Microseconds()); us < cpuBestUS {
+					cpuBestUS = us
+				}
+			}
+
+			label := "T=" + string(rune('0'+T/10))
+			if T < 10 {
+				label = "T=" + string(rune('0'+T))
+			} else {
+				label = "T=12"
+			}
+			label += " m=" + string(rune('0'+missCnt))
+			if cc.shared {
+				label += "x3"
+			}
+			gbps := (float64(totalBytes) / 1e9) / (sdmaBestUS / 1e6)
+			t.Logf("%-12s | %8.1f | %6.1f+%5.1f=%6.1f | %8.1f | %6.2fx | %7.2fx | %6.1f GB/s",
+				label, gttBestUS, sdmaBestUS, vramBestUS, sdmaBestUS+vramBestUS, cpuBestUS,
+				cpuBestUS/gttBestUS, cpuBestUS/(sdmaBestUS+vramBestUS), gbps)
+		}
+	}
+}
