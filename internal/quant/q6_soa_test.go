@@ -12,12 +12,16 @@ func decodeQ6KSoAReference(soa []byte, rows, cols int) []float32 {
 	nb := cols / 256
 	out := make([]float32, rows*cols)
 	for r := 0; r < rows; r++ {
+		rowOff := r * nb * 210
+		qlPlane := soa[rowOff : rowOff+nb*128]
+		qhPlane := soa[rowOff+nb*128 : rowOff+nb*192]
+		scPlane := soa[rowOff+nb*192 : rowOff+nb*208]
+		dPlane := soa[rowOff+nb*208 : rowOff+nb*210]
 		for b := 0; b < nb; b++ {
-			blk := soa[(r*nb+b)*210 : (r*nb+b)*210+210]
-			ql := blk[0:128]
-			qh := blk[128:192]
-			sc := blk[192:208]
-			d := FP16ToF32(uint16(blk[208]) | uint16(blk[209])<<8)
+			ql := qlPlane[b*128 : (b+1)*128]
+			qh := qhPlane[b*64 : (b+1)*64]
+			sc := scPlane[b*16 : (b+1)*16]
+			d := FP16ToF32(uint16(dPlane[b*2]) | uint16(dPlane[b*2+1])<<8)
 
 			dst := out[r*cols+b*256:]
 			for half := 0; half < 2; half++ {
@@ -32,11 +36,11 @@ func decodeQ6KSoAReference(soa []byte, rows, cols int) []float32 {
 					q2 := int32((ql32&0x0F)|((qhB>>2)&3)<<4) - 32
 					q3 := int32((ql0>>4)|((qhB>>4)&3)<<4) - 32
 					q4 := int32((ql32>>4)|((qhB>>6)&3)<<4) - 32
-					scOff := half*8 + is
+					scOff := half*8 + is*4
 					dst[half*128+0+l] = d * float32(int8(sc[scOff+0])) * float32(q1)
-					dst[half*128+32+l] = d * float32(int8(sc[scOff+2])) * float32(q2)
-					dst[half*128+64+l] = d * float32(int8(sc[scOff+4])) * float32(q3)
-					dst[half*128+96+l] = d * float32(int8(sc[scOff+6])) * float32(q4)
+					dst[half*128+32+l] = d * float32(int8(sc[scOff+1])) * float32(q2)
+					dst[half*128+64+l] = d * float32(int8(sc[scOff+2])) * float32(q3)
+					dst[half*128+96+l] = d * float32(int8(sc[scOff+3])) * float32(q4)
 				}
 			}
 		}

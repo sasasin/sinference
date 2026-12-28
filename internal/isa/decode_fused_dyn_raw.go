@@ -135,13 +135,11 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	// Issue tile 0 weight load FIRST (overlaps prologue smemLo load!)
 	emitLoadW64 := func(q0, q1, d0, d1 uint32) {
 		a.SClause(3)
-		a.GlobalLoadB128Ex(q0, vQsOff, sWQsLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(q1, vQsOff, sWQsLo, 8*rowBytes, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(q0, vQsOff, sWQsLo, 0, rdna4.THDefault, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(q1, vQsOff, sWQsLo, 8*rowBytes, rdna4.THDefault, rdna4.ScopeCU)
 		a.GlobalLoadU16(d0, vScOff, sWScLo, 0)
 		a.GlobalLoadU16(d1, vScOff, sWScLo, 8*rowBytes)
 	}
-	emitLoadW64(vPrefQ0, vPrefQ1, vPrefD0, vPrefD1)
-
 	// Prologue: cooperatively load & pack lo[0..BatchT-1, 0..319] -> smemLo (zero-pad t >= BatchT to 16!)
 	// 128 threads: tLd = lid >> 3 (0..15), kLd = lid & 7 (0..7); 10 iters of 8 Vec4s = 80 Vec4s = 320 F32s.
 	a.VLshrrevB32(vT1, rdna4.SImm(3), vLid) // tLd (0..15)
@@ -167,27 +165,41 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	a.Label("skip_lo_zero")
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
-	// Load active lo rows (5 iters x 2 Vec4s = 10 Vec4s/thread -> overlaps tile 0 weight fetch!)
+	// Load active lo rows with ping-pong double buffering (buf0=vMatA/B, buf1=vMatA2/B2)
 	a.SAndSaveExecB32(sSaveExec, sTOkMask)
 	a.SCBranchExecZ("skip_lo_ld")
+	loBufA := [2]uint32{vMatA, vMatA2}
+	loBufB := [2]uint32{vMatB, vMatB2}
+	emitStoreLoPair := func(bA, bB uint32, g uint32) {
+		a.VCvtPkRtzF16F32(bA+0, rdna4.VReg(bA+0), bA+1)
+		a.VCvtPkRtzF16F32(bA+1, rdna4.VReg(bA+2), bA+3)
+		a.VCvtPkRtzF16F32(bB+0, rdna4.VReg(bB+0), bB+1)
+		a.VCvtPkRtzF16F32(bB+1, rdna4.VReg(bB+2), bB+3)
+		a.SClause(1)
+		a.DSStoreB64(vSmLoWr, bA, uint16(g*64))
+		a.DSStoreB64(vSmLoWr, bB, uint16((g+1)*64))
+	}
+	a.SClause(1)
+	a.GlobalLoadB128(loBufA[0], vLoBase, sLoLo, 0)
+	a.GlobalLoadB128(loBufB[0], vLoBase, sLoLo, 128)
 	for g := uint32(0); g < 10; g += 2 {
-		a.SClause(1)
-		a.GlobalLoadB128(vMatA, vLoBase, sLoLo, int32(g*128))
-		a.GlobalLoadB128(vMatB, vLoBase, sLoLo, int32((g+1)*128))
-		a.SWaitLoadCnt(2) // wait for lo pair? No, tile 0 W loads are older; keep 0 wait or wait(0)!
-		// Better: wait(0) once on g==0 would wait for tile 0 W too; wait(4) waits ONLY for lo? No, older completes first!
-		// Wait: tile 0 W (4 loads) was issued BEFORE lo (2 loads), so SWaitLoadCnt(0) guarantees both are done on g==0!
-		a.SWaitLoadCnt(0)
-		a.VCvtPkRtzF16F32(vMatA+0, rdna4.VReg(vMatA+0), vMatA+1)
-		a.VCvtPkRtzF16F32(vMatA+1, rdna4.VReg(vMatA+2), vMatA+3)
-		a.VCvtPkRtzF16F32(vMatB+0, rdna4.VReg(vMatB+0), vMatB+1)
-		a.VCvtPkRtzF16F32(vMatB+1, rdna4.VReg(vMatB+2), vMatB+3)
-		a.SClause(1)
-		a.DSStoreB64(vSmLoWr, vMatA, uint16(g*64))
-		a.DSStoreB64(vSmLoWr, vMatB, uint16((g+1)*64))
+		cur := (g / 2) & 1
+		if g+2 < 10 {
+			nxt := cur ^ 1
+			a.SClause(1)
+			a.GlobalLoadB128(loBufA[nxt], vLoBase, sLoLo, int32((g+2)*128))
+			a.GlobalLoadB128(loBufB[nxt], vLoBase, sLoLo, int32((g+3)*128))
+			a.SWaitLoadCnt(2)
+		} else {
+			a.SWaitLoadCnt(0)
+		}
+		emitStoreLoPair(loBufA[cur], loBufB[cur], g)
 	}
 	a.Label("skip_lo_ld")
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+
+	// Issue tile 0 weight fetch NOW so it overlaps with WMMA offset math, acc zeroing, and SBarrier!
+	emitLoadW64(vPrefQ0, vPrefQ1, vPrefD0, vPrefD1)
 
 	// WMMA LDS read offsets:
 	//   vRdWOff  = ldsWBase + subID*waveWBytes + (lane & 15)*wStride + ((lane>>4)&1)*16
@@ -205,14 +217,16 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 		a.VMovB32(vAccC+r, rdna4.SImm(0))
 	}
 
-	// Ensure tile 0 weights + all smemLo writes are ready
-	a.SWaitLoadCnt(0)
+	// Ensure all smemLo writes are ready across waves (tile-0 weights stay in flight across SBarrier!)
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
 	// Helper: dequant 1 half (8 rows, 16 int8s/lane -> 8 FP16x2 u32s -> 2x DSStoreB128)
+	// Uses VDualMulF32 (vT4=bank1, vT5=bank2) and packs directly into vMatA+0..3!
 	emitDequant8 := func(vQ, vD uint32, dstOff uint16) {
 		a.VCvtF32F16E64(vD, rdna4.VReg(vD), false)
+		a.VMovB32(vT4, rdna4.VReg(vD))
+		a.VMovB32(vT5, rdna4.VReg(vD))
 		for half := uint32(0); half < 2; half++ {
 			for dw := uint32(0); dw < 2; dw++ {
 				w := half*2 + dw
@@ -224,21 +238,14 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 				a.VCvtF32I32(vT1, rdna4.VReg(vT1))
 				a.VCvtF32I32(vT2, rdna4.VReg(vT2))
 				a.VCvtF32I32(vT3, rdna4.VReg(vT3))
-				a.VMulF32(vT0, rdna4.VReg(vD), vT0)
-				a.VMulF32(vT1, rdna4.VReg(vD), vT1)
-				a.VMulF32(vT2, rdna4.VReg(vD), vT2)
-				a.VMulF32(vT3, rdna4.VReg(vD), vT3)
+				a.VDualMulF32(vT0, rdna4.VReg(vT4), vT0, vT1, rdna4.VReg(vT5), vT1)
+				a.VDualMulF32(vT2, rdna4.VReg(vT4), vT2, vT3, rdna4.VReg(vT5), vT3)
 				if dw == 0 {
-					a.VCvtPkRtzF16F32(vT4, rdna4.VReg(vT0), vT1)
-					a.VCvtPkRtzF16F32(vT5, rdna4.VReg(vT2), vT3)
+					a.VCvtPkRtzF16F32(vMatA+0, rdna4.VReg(vT0), vT1)
+					a.VCvtPkRtzF16F32(vMatA+1, rdna4.VReg(vT2), vT3)
 				} else {
-					a.VCvtPkRtzF16F32(vT6, rdna4.VReg(vT0), vT1)
-					a.VCvtPkRtzF16F32(vT7, rdna4.VReg(vT2), vT3)
-					// Copy to 4-aligned vMatA (free during dequant!) for DSStoreB128
-					a.VMovB32(vMatA+0, rdna4.VReg(vT4))
-					a.VMovB32(vMatA+1, rdna4.VReg(vT5))
-					a.VMovB32(vMatA+2, rdna4.VReg(vT6))
-					a.VMovB32(vMatA+3, rdna4.VReg(vT7))
+					a.VCvtPkRtzF16F32(vMatA+2, rdna4.VReg(vT0), vT1)
+					a.VCvtPkRtzF16F32(vMatA+3, rdna4.VReg(vT2), vT3)
 					a.DSStoreB128(vSmWrW, vMatA, dstOff+uint16(half*16))
 				}
 			}
@@ -247,9 +254,7 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 
 	// 5 unrolled K-tiles x 64 cols = 320 cols (ZERO SBarrier inside K-loop!)
 	for kt := uint32(0); kt < 5; kt++ {
-		if kt > 0 {
-			a.SWaitLoadCnt(0)
-		}
+		a.SWaitLoadCnt(0)
 		for i := uint32(0); i < 4; i++ {
 			a.VMovB32(vCurQ0+i, rdna4.VReg(vPrefQ0+i))
 			a.VMovB32(vCurQ1+i, rdna4.VReg(vPrefQ1+i))
@@ -476,20 +481,21 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	//   [16384 .. 16703] : smemRed (5 rows x 16 tokens x 4 B = 320 B)
 	const ldsRed uint16 = 16384
 
-	// VGPR map (72 VGPRs <= 96 -> W/SM=16!):
+	// VGPR map (80 VGPRs <= 96 -> W/SM=16!):
 	const (
 		vAcc   = 0  // 0..15
 		vShAcc = 16 // 16..31 (wg==0 && rLocal==0 only)
 		vPrefW = 32 // 32..39
 		vCurW  = 40 // 40..47
 		vShW   = 48 // 48..55
-		vX0    = 56 // 56..63
+		vX0    = 56 // 56..63 (bank 0..3)
 		vLid   = 64
 		vLane  = 65
 		vOff0  = 66 // lane * 16 B (0..496)
 		vTmp0  = 67
 		vTmp1  = 68
 		vOff1  = 69
+		vX1    = 70 // 70..77 (bank 2,3,0,1 -> always diff bank from vX0!)
 	)
 
 	a := rdna4.NewAsm()
@@ -570,15 +576,34 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 		a.SMinU32(sLim, sBatchT, rdna4.SImm(tBase+8))
 		a.SSubCoU32(sLim, sLim, rdna4.SImm(tBase))
 		a.VAddNcU32(vOff1, sHalfOff, vOff0)
-		for dt := uint32(0); dt < 8; dt++ {
+		// Ping-pong DSLoadB128 + paired-token VDualFmacF32 (0-ULP bit-exact K order, 2x FMA throughput!)
+		for dt := uint32(0); dt < 8; dt += 2 {
 			t := tBase + dt
 			a.SCmpLeU32(sLim, rdna4.SImm(dt))
 			a.SCBranchSCC1(tag + "_done")
-			off := uint16(dt * 1024)
-			a.SClause(1)
-			a.DSLoadB128(vX0+0, vOff1, off)
-			a.DSLoadB128(vX0+4, vOff1, off+512)
-			a.SWaitDSCnt(0)
+			off0 := uint16(dt * 1024)
+			off1 := uint16((dt + 1) * 1024)
+			a.SClause(3)
+			a.DSLoadB128(vX0+0, vOff1, off0)
+			a.DSLoadB128(vX0+4, vOff1, off0+512)
+			a.DSLoadB128(vX1+0, vOff1, off1)
+			a.DSLoadB128(vX1+4, vOff1, off1+512)
+			a.SWaitDSCnt(2) // wait for token dt (vX0)
+			a.SCmpLeU32(sLim, rdna4.SImm(dt+1))
+			a.SCBranchSCC1(fmt.Sprintf("%s_odd_%d", tag, dt))
+			// Pair token dt (even) & dt+1 (odd) with VDualFmacF32!
+			a.SWaitDSCnt(0) // wait for token dt+1 (vX1)
+			for k := uint32(0); k < 8; k++ {
+				a.VDualFmacF32(vAcc+t, rdna4.VReg(vCurW+k), vX0+k, vAcc+t+1, rdna4.VReg(vCurW+k), vX1+k)
+			}
+			a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
+			a.SCBranchSCC1(fmt.Sprintf("%s_noshp_%d", tag, dt))
+			for k := uint32(0); k < 8; k++ {
+				a.VDualFmacF32(vShAcc+t, rdna4.VReg(vShW+k), vX0+k, vShAcc+t+1, rdna4.VReg(vShW+k), vX1+k)
+			}
+			a.Label(fmt.Sprintf("%s_noshp_%d", tag, dt))
+			a.SBranch(fmt.Sprintf("%s_pd_%d", tag, dt))
+			a.Label(fmt.Sprintf("%s_odd_%d", tag, dt))
 			for k := uint32(0); k < 8; k++ {
 				a.VFmacF32(vAcc+t, rdna4.VReg(vCurW+k), vX0+k)
 			}
@@ -588,7 +613,9 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 				a.VFmacF32(vShAcc+t, rdna4.VReg(vShW+k), vX0+k)
 			}
 			a.Label(fmt.Sprintf("%s_nosh_%d", tag, dt))
+			a.Label(fmt.Sprintf("%s_pd_%d", tag, dt))
 		}
+		a.SWaitDSCnt(0)
 		a.Label(tag + "_done")
 	}
 
@@ -746,7 +773,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	}
 	spec := rdna4.KernelSpec{
 		Name:        "decode_router_shdot_dyn",
-		VGPRCount:   72,
+		VGPRCount:   80,
 		SGPRCount:   40,
 		LDSBytes:    16704,
 		KernargSize: 48,

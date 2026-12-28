@@ -518,6 +518,10 @@ func QSADecodeScorerS8Spec() rdna4.KernelSpec {
 // QSADecodeScorerSDotSpec computes symmetric-S8 Q x S8 K Decode QSA block scores using hardware v_dot4_i32_i8.
 // Grid = (512, 1, 1), localX = 256.
 func QSADecodeScorerSDotSpec() rdna4.KernelSpec {
+	return BuildQSADecodeScorerSDotRawSpec()
+}
+
+func qsaDecodeScorerSDotIRSpec() rdna4.KernelSpec {
 	const localX = 256
 	kb := NewKB("qsa_decode_scorer_sdot", localX, qsaDecScorerArgTypes, qsaDecScorerArgOffs)
 

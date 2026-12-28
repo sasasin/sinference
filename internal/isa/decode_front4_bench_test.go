@@ -30,9 +30,12 @@ func TestFront4AQ6KMicrobench(t *testing.T) {
 	defer rec.Free()
 
 	specs := []rdna4.KernelSpec{
+		BuildMatVecQ6KT1FastSpec(2),        // MatVecQ6K_T1_8R
 		BuildMatVecQ6KT1FastSpec(4),        // MatVecQ6K_T1_16R
 		BuildMatVecQ6KT1FastSpec(8),        // MatVecQ6K_T1_32R
 		BuildMatVecQ6KCoopV2RawSpec(4, 2),  // MatVecQ6K_CoopV2_4W_2R (8 rows/WG)
+		BuildMatVecQ6KCoopV2RawSpec(4, 4),  // MatVecQ6K_CoopV2_4W_4R (16 rows/WG)
+		BuildMatVecQ6KCoopV2RawSpec(4, 8),  // MatVecQ6K_CoopV2_4W_8R (32 rows/WG)
 		BuildMatVecQ6KCoopV2RawSpec(4, 16), // MatVecQ6K_CoopV2_4W_16R (64 rows/WG)
 		BuildMatVecQ6KCoopWMMARawSpec("MatVecQ6K_CoopWMMA_16R", 16),
 		BuildMatVecQ6KCoopWMMARawSpec("MatVecQ6K_CoopWMMA_64R", 64),
@@ -201,12 +204,16 @@ func TestFront4AQ6KMicrobench(t *testing.T) {
 		bench(label, kName, (rows+rowsPerWG-1)/rowsPerWG, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), wb)
 	}
 
+	runMV("T1_8R    [  6144 x 2560]", "MatVecQ6K_T1_8R", 6144, 2560, 8)
+	runMV("T1_8R    [  2560 x 6144]", "MatVecQ6K_T1_8R", 2560, 6144, 8)
 	runMV("T1_16R   [  6144 x 2560]", "MatVecQ6K_T1_16R", 6144, 2560, 16)
 	runMV("T1_16R   [  2560 x 6144]", "MatVecQ6K_T1_16R", 2560, 6144, 16)
 	runMV("T1_32R   [ 58625 x 2560] MTP", "MatVecQ6K_T1_32R", 58625, 2560, 32)
 	runMV("T1_32R   [248320 x 2560] LMHead", "MatVecQ6K_T1_32R", 248320, 2560, 32)
 	runCoop("CoopV2_8R  T=4 [  6144 x 2560]", "MatVecQ6K_CoopV2_4W_2R", 6144, 2560, 8, 4)
 	runCoop("CoopV2_8R  T=6 [  6144 x 2560]", "MatVecQ6K_CoopV2_4W_2R", 6144, 2560, 8, 6)
+	runCoop("CoopV2_16R T=4 [248320 x 2560]", "MatVecQ6K_CoopV2_4W_4R", 248320, 2560, 16, 4)
+	runCoop("CoopV2_32R T=4 [248320 x 2560]", "MatVecQ6K_CoopV2_4W_8R", 248320, 2560, 32, 4)
 	runCoop("CoopV2_64R T=4 [248320 x 2560]", "MatVecQ6K_CoopV2_4W_16R", 248320, 2560, 64, 4)
 	runCoop("CoopWMMA16 T=12[  6144 x 2560]", "MatVecQ6K_CoopWMMA_16R", 6144, 2560, 16, 12)
 	runCoop("CoopWMMA64 T=12[248320 x 2560]", "MatVecQ6K_CoopWMMA_64R", 248320, 2560, 64, 12)

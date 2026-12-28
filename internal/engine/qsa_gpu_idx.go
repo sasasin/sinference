@@ -206,8 +206,12 @@ func (e *Engine) ensureSessionIdxPoolS8(st *SessionState, l int, needBlocks int)
 	useVRAM := false
 	_, freeVRAM := e.QueryVRAMFreeBytes()
 	reserve := uint64(256<<20) + sz
-	if e.pf != nil && needBlocks > 65536 {
-		// Preserve >= 384 MiB vkFree headroom so AMDGPU TTM never evicts ws.Buf10K/RFull and ensureQSAScoreBuffers never spills!
+	if needBlocks > 65536 && e.kvQuant.IsSealKV() {
+		reserve = uint64(768<<20) + sz
+	} else if needBlocks > 131072 {
+		reserve = uint64(512<<20) + sz
+	}
+	if e.pf != nil && needBlocks > 65536 && reserve < uint64(384<<20)+sz {
 		reserve = uint64(384<<20) + sz
 	}
 	if freeVRAM > reserve {
@@ -318,6 +322,11 @@ func (e *Engine) promoteSessionIdxPoolS8ToVRAMLocked(st *SessionState, availEst 
 
 	// For >=128K contexts, 12x GTT idxPoolS8 scans cost ~5-8 ms/step on PCIe whereas shedding
 	// 1-2 cold tail expert segments (512 MiB -> SysRAM, 0 SSD drops) costs <0.2 ms/step.
+	if st.Pos >= 524288 && e.kvQuant.IsSealKV() && keepReserve < (768<<20) {
+		keepReserve = 768 << 20
+	} else if st.Pos >= 786432 && keepReserve < (600<<20) {
+		keepReserve = 600 << 20
+	}
 	if st.Pos >= 131072 && *availEst < keepReserve+totalNeed {
 		minKeepSegs := int(ceilSegmentBytes(e.vramFloorBytes) / SegmentBytes)
 		if minKeepSegs < 8 {

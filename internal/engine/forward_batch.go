@@ -101,6 +101,10 @@ func (e *Engine) cmdMatVecBatch(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA ui
 			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_32R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+31)/32, 1, 1)
 			return
 		}
+		if gt.rows >= 1024 && gt.rows <= 3072 && e.pipeQ6T1_8R != nil {
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_8R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+7)/8, 1, 1)
+			return
+		}
 		if gt.rows >= 1024 && e.pipeQ6T1_16R != nil {
 			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_16R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+15)/16, 1, 1)
 			return
@@ -113,7 +117,7 @@ func (e *Engine) cmdMatVecBatch(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA ui
 				LutAddr: l1, Lut2Addr: l2,
 				Rows: gt.rows, Cols: gt.cols, Scale: scale, Accum: accum, BatchT: uint32(batchT),
 			}
-			if (batchT >= 8 || (batchT >= 6 && gt.rows >= 10240)) && gt.cols%256 == 0 && e.pipeQ8CoopV4 != nil {
+			if batchT >= 16 && gt.rows < 10240 && gt.cols%256 == 0 && e.pipeQ8CoopV4 != nil {
 				_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ8CoopV4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+15)/16, 1, 1)
 				return
 			}
@@ -143,7 +147,7 @@ func (e *Engine) cmdMatVecBatch(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA ui
 				return
 			}
 			if e.pipeQ6Coop != nil {
-				_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6Coop, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+63)/64, 1, 1)
+				_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6Coop, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+15)/16, 1, 1)
 				return
 			}
 		}

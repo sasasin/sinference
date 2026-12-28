@@ -788,12 +788,16 @@ func BuildDecodeHCUpMixRawSpec(batchT int, writeHostX bool) rdna4.KernelSpec {
 	return spec
 }
 
-// BuildDecodeRouterShDotRawSpec emits a hand-scheduled pure-Go RDNA4 (gfx1201) Wave32
 // kernel fusing Router (512 x 2560 F32) + SharedGateDot (1 x 2560 F32).
-// Grid = (128, 1, 1), localX = 64 (2 waves x 2 rows/wave = 4 rows/WG -> 2x less X traffic, ZERO LDS, ZERO barriers!).
+//   - batchT == 1: Grid = (128, 1, 1), localX = 128 (4 waves x 1 row/wave, ZERO LDS, ZERO barriers,
+//     2-acc VDualFmacF32, 2x wave occupancy vs localX=64!).
+//   - batchT >= 2: Grid = (128, 1, 1), localX = 64  (2 waves x 2 rows/wave, ZERO LDS, ZERO barriers).
 func BuildDecodeRouterShDotRawSpec(batchT int) rdna4.KernelSpec {
 	if batchT < 1 {
 		batchT = 1
+	}
+	if batchT == 1 {
+		return buildDecodeRouterShDotT1FastRawSpec()
 	}
 	const D = 2560
 	name := fmt.Sprintf("decode_router_shdot_t%d", batchT)
@@ -1022,6 +1026,158 @@ func BuildDecodeRouterShDotRawSpec(batchT int) rdna4.KernelSpec {
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(%s): %v", name, err))
+	}
+	return spec
+}
+
+// buildDecodeRouterShDotT1FastRawSpec emits a 4-wave/WG (1 row/wave, ZERO LDS, ZERO barriers)
+// T=1 Router+SharedGateDot kernel using 2-accumulator VDualFmacF32 dual-issue and double-buffered
+// THLoadNT weight prefetching. Grid = (128, 1, 1), localX = 128, VGPR = 40 (16 waves/SIMD!).
+func buildDecodeRouterShDotT1FastRawSpec() rdna4.KernelSpec {
+	const D = 2560
+	const (
+		sXLo, sXHi         = 4, 5
+		sWRtrLo, sWRtrHi   = 6, 7
+		sRtrOutLo, sRtrHi  = 8, 9
+		sWShLo, sWShHi     = 10, 11
+		sShOutLo, sShOutHi = 12, 13
+		sWRowLo, sWRowHi   = 14, 15
+		sSubID             = 16
+		sRow               = 17
+		sTmp0              = 18
+		sIsShWave          = 19
+	)
+	const (
+		vAccA   = 0  // even (bank 0)
+		vAccB   = 1  // odd  (bank 1)
+		vShAccB = 2  // even (bank 2)
+		vShAccA = 3  // odd  (bank 3)
+		vPrefW  = 4  // 4..11 (4-aligned)
+		vCurW   = 12 // 12..19 (4-aligned, %4 = 0,1,2,3,0,1,2,3)
+		vX0     = 20 // 20..27 (4-aligned, %4 = 0,1,2,3,0,1,2,3)
+		vShW    = 28 // 28..35 (4-aligned)
+		vLid    = 36
+		vOff0   = 37
+		vTmp0   = 38
+	)
+
+	a := rdna4.NewAsm()
+	a.VMovB32(vLid, rdna4.VReg(0))
+	a.SMovB32(2, rdna4.RegTTmp9) // wgIdX (0..127)
+	a.SLoadB128(sXLo, 0, 0x00)   // XAddr, WRouterAddr
+	a.SLoadB128(sRtrOutLo, 0, 0x10)
+	a.SLoadB64(sShOutLo, 0, 0x20)
+	a.SWaitKMCnt(0)
+
+	a.VLshrrevB32(vTmp0, rdna4.SImm(5), vLid)
+	a.VReadFirstLaneB32(sSubID, vTmp0)
+	a.VAndB32(vTmp0, rdna4.SImm(31), vLid)
+	a.VLshlrevB32(vOff0, rdna4.SImm(4), vTmp0) // lane * 16 B
+
+	// row = wg*4 + subID
+	a.SLshlB32(sRow, 2, rdna4.SImm(2))
+	a.SAddCoU32(sRow, sRow, sSubID)
+	a.SCmpEqU32(sRow, rdna4.SImm(0))
+	a.SCSelectB32(sIsShWave, rdna4.SImm(1), rdna4.SImm(0))
+
+	a.SMulI32Lit(sTmp0, sRow, D*4)
+	a.SAddCoU32(sWRowLo, sWRtrLo, sTmp0)
+	a.SAddCoCiU32(sWRowHi, sWRtrHi, rdna4.SImm(0))
+
+	a.VDualMovB32(vAccA, rdna4.SImm(0), vAccB, rdna4.SImm(0))
+	a.VDualMovB32(vShAccA, rdna4.SImm(0), vShAccB, rdna4.SImm(0))
+
+	// Prologue: prefetch iter 0 weight
+	a.SClause(1)
+	a.GlobalLoadB128Ex(vPrefW+0, vOff0, sWRowLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefW+4, vOff0, sWRowLo, 512, rdna4.THLoadNT, rdna4.ScopeCU)
+
+	for iter := uint32(0); iter < 10; iter++ {
+		baseOff := int32(iter * 1024)
+		a.SWaitLoadCnt(0)
+		for i := uint32(0); i < 8; i++ {
+			a.VMovB32(vCurW+i, rdna4.VReg(vPrefW+i))
+		}
+
+		// Issue X[iter] first
+		a.SClause(1)
+		a.GlobalLoadB128(vX0+0, vOff0, sXLo, baseOff)
+		a.GlobalLoadB128(vX0+4, vOff0, sXLo, baseOff+512)
+
+		// Wave 0 of WG 0 also loads SharedGate weights
+		a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
+		a.SCBranchSCC1(fmt.Sprintf("t1_sk_shld_%d", iter))
+		a.SClause(1)
+		a.GlobalLoadB128(vShW+0, vOff0, sWShLo, baseOff)
+		a.GlobalLoadB128(vShW+4, vOff0, sWShLo, baseOff+512)
+		a.Label(fmt.Sprintf("t1_sk_shld_%d", iter))
+
+		// Prefetch next iter weights BEFORE waiting for X!
+		if iter < 9 {
+			nxtOff := int32((iter + 1) * 1024)
+			a.SClause(1)
+			a.GlobalLoadB128Ex(vPrefW+0, vOff0, sWRowLo, nxtOff, rdna4.THLoadNT, rdna4.ScopeCU)
+			a.GlobalLoadB128Ex(vPrefW+4, vOff0, sWRowLo, nxtOff+512, rdna4.THLoadNT, rdna4.ScopeCU)
+			a.SWaitLoadCnt(2) // waits for X (and shW on wave 0)!
+		} else {
+			a.SWaitLoadCnt(0)
+		}
+
+		// 4 dual-issue VDualFmacF32 cycles instead of 8 single-issue RAW-stalled FMAs!
+		for k := uint32(0); k < 8; k += 2 {
+			a.VDualFmacF32(vAccA, rdna4.VReg(vCurW+k), vX0+k, vAccB, rdna4.VReg(vCurW+k+1), vX0+k+1)
+		}
+		a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
+		a.SCBranchSCC1(fmt.Sprintf("t1_sk_sh_%d", iter))
+		for k := uint32(0); k < 8; k += 2 {
+			a.VDualFmacF32(vShAccA, rdna4.VReg(vShW+k), vX0+k, vShAccB, rdna4.VReg(vShW+k+1), vX0+k+1)
+		}
+		a.Label(fmt.Sprintf("t1_sk_sh_%d", iter))
+	}
+
+	a.VDualAddF32(vAccA, rdna4.VReg(vAccA), vAccB, vShAccA, rdna4.VReg(vShAccA), vShAccB)
+	rdna4.EmitWave32ReduceSumF32(a, vAccA, vTmp0)
+	a.SMovB32(rdna4.RegExecLo, rdna4.SImm(1))
+	a.SLshlB32(sTmp0, sRow, rdna4.SImm(2))
+	a.VMovB32(vTmp0, sTmp0)
+	a.GlobalStoreB32(vTmp0, vAccA, sRtrOutLo, 0)
+	a.SMovB32(rdna4.RegExecLo, rdna4.SNeg(-1))
+
+	a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
+	a.SCBranchSCC1("t1_epilog_done")
+	rdna4.EmitWave32ReduceSumF32(a, vShAccA, vTmp0)
+	a.SMovB32(rdna4.RegExecLo, rdna4.SImm(1))
+	a.VMovB32(vTmp0, rdna4.SImm(0))
+	a.GlobalStoreB32(vTmp0, vShAccA, sShOutLo, 0)
+	a.SMovB32(rdna4.RegExecLo, rdna4.SNeg(-1))
+
+	a.Label("t1_epilog_done")
+	a.SWaitStoreCnt(0)
+	a.SEndPgm()
+
+	words, err := a.Finalize()
+	if err != nil {
+		panic(fmt.Sprintf("buildDecodeRouterShDotT1FastRawSpec: %v", err))
+	}
+	spec := rdna4.KernelSpec{
+		Name:        "decode_router_shdot_t1",
+		VGPRCount:   40,
+		SGPRCount:   32,
+		LDSBytes:    0,
+		KernargSize: 40,
+		MaxWGSize:   128,
+		WGPModeZero: true,
+		Code:        words,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 8, Kind: 1},
+			{Offset: 0x20, Size: 8, Kind: 1},
+		},
+	}
+	if err := rdna4.ValidateKernelSpec(spec); err != nil {
+		panic(fmt.Sprintf("ValidateKernelSpec(decode_router_shdot_t1): %v", err))
 	}
 	return spec
 }
