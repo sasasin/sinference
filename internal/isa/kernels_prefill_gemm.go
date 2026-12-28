@@ -394,6 +394,10 @@ func DequantBF16ToInt8Block256Spec() rdna4.KernelSpec {
 // Grid = (Rows, 1, 1), localX = 256.
 // =========================================================================
 func DequantQ8_0SoAToFP16Spec() rdna4.KernelSpec {
+	return BuildDequantQ8FP16RawSpec()
+}
+
+func dequantQ8_0SoAToFP16IRSpec() rdna4.KernelSpec {
 	b := ir.NewBuilder("DequantQ8FP16", 256, 32)
 	row := b.WGIdX()
 	lid := b.LocalIdx()
@@ -428,6 +432,13 @@ func DequantQ8_0SoAToFP16Spec() rdna4.KernelSpec {
 // 9. DequantQ8_0SoAToInt8 (per-row: localX=256, Grid=(Rows,1,1); per-256: localX=32, Grid=(Cols/256,Rows,1))
 // =========================================================================
 func DequantQ8_0SoAToInt8Spec(per256 bool) rdna4.KernelSpec {
+	if per256 {
+		return BuildDequantQ8S8256RawSpec()
+	}
+	return dequantQ8_0SoAToInt8IRSpec(false)
+}
+
+func dequantQ8_0SoAToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 	if per256 {
 		b := ir.NewBuilder("DequantQ8S8256", 32, 32)
 		blk := b.WGIdX()
@@ -595,6 +606,13 @@ func DequantQ6_KToFP16Spec() rdna4.KernelSpec {
 // 11. DequantQ6_KToInt8 (per256=true: zero-LDS Wave32, Grid=(Cols/256,Rows,1))
 // =========================================================================
 func DequantQ6_KToInt8Spec(per256 bool) rdna4.KernelSpec {
+	if per256 {
+		return BuildDequantQ6S8256RawSpec()
+	}
+	return dequantQ6_KToInt8IRSpec(false)
+}
+
+func dequantQ6_KToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 	if per256 {
 		b := ir.NewBuilder("DequantQ6S8256", 32, 32)
 		blk := b.WGIdX()

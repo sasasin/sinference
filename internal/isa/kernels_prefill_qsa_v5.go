@@ -129,6 +129,10 @@ func QSAIdxPoolCoarseQSpec() rdna4.KernelSpec {
 // using 396-TOPS S8 WMMA, then max-reduces each 4 (SubQ=16) or 2 (SubQ=32) coarse queries per tile and pins Sink/Recent blocks.
 // Grid = (ceil(NBlocks/128), ceil(NTiles/tilesPerWG), 1), local_size_x = 256. Uses QSACoarseScorerPushConst.
 func QSACoarseScorerS8Spec() rdna4.KernelSpec {
+	return BuildQSAScorerS8RawSpec(QSAScorerModeCoarse)
+}
+
+func qsaCoarseScorerS8IRSpec() rdna4.KernelSpec {
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32,
@@ -781,6 +785,10 @@ func QSACoarseTopCSpec() rdna4.KernelSpec {
 // candidate blocks selected per 64-query tile in CandBlocks[TileBase + wgT, 0..CandCount-1].
 // Grid = (ceil(CandCount/128), ceil(T/64), 1), local_size_x = 256. Uses QSAScorerPushConst.
 func QSABlockScorerS8IndirectV4Spec() rdna4.KernelSpec {
+	return BuildQSAScorerS8RawSpec(QSAScorerModeIndirect)
+}
+
+func qsaBlockScorerS8IndirectV4IRSpec() rdna4.KernelSpec {
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32,

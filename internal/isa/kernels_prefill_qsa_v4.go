@@ -10,6 +10,10 @@ import (
 // PushConst: QSAScorerPushConst (PooledKAddr = S8+scale [NBlocks, 36 u32]; SuperGroupMaxAddr required).
 // Grid = (ceil(NBlocks/128), ceil(T/64), 1), local_size_x = 256.
 func QSABlockScorerS8CoopV4Spec() rdna4.KernelSpec {
+	return BuildQSAScorerS8RawSpec(QSAScorerModeFine)
+}
+
+func qsaBlockScorerS8CoopV4IRSpec() rdna4.KernelSpec {
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
 		ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32,

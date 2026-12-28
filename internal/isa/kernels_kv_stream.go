@@ -35,7 +35,7 @@ type KVPageTransferPushConst struct {
 	Pad            uint32
 }
 
-func kvPageTransferSpec(isScatter bool) rdna4.KernelSpec {
+func kvPageTransferIRSpec(isScatter bool) rdna4.KernelSpec {
 	const localX = 256
 	name := "kv_page_gather"
 	if isScatter {
@@ -196,11 +196,11 @@ func kvPageTransferSpec(isScatter bool) rdna4.KernelSpec {
 
 // KVPageScatterSpec scatters Count staged KV pages from host/SysRAM staging into target VRAM slots.
 // Grid = (Count, 1, 1), localX = 256.
-func KVPageScatterSpec() rdna4.KernelSpec { return kvPageTransferSpec(true) }
+func KVPageScatterSpec() rdna4.KernelSpec { return BuildKVPageTransferRawSpec(true) }
 
 // KVPageGatherSpec gathers Count newly written KV pages from VRAM slots into host/SysRAM staging.
 // Grid = (Count, 1, 1), localX = 256.
-func KVPageGatherSpec() rdna4.KernelSpec { return kvPageTransferSpec(false) }
+func KVPageGatherSpec() rdna4.KernelSpec { return BuildKVPageTransferRawSpec(false) }
 
 // KVCompactEvictedPushConst is the 88-byte kernarg block for KVCompactEvictedPagesSpec.
 type KVCompactEvictedPushConst struct {
