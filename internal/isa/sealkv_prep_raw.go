@@ -201,15 +201,12 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 	emitRHTFwd := func() {
 		// 1. Intra-lane stride 1
 		for _, base := range []uint32{0, 2, 4, 6} {
-			a.VAddF32(vWBase+base, rdna4.VReg(vVBase+base), vVBase+base+1)
-			a.VSubF32(vWBase+base+1, rdna4.VReg(vVBase+base), vVBase+base+1)
+			a.VDualAddSubF32(vWBase+base, rdna4.VReg(vVBase+base), vVBase+base+1, vWBase+base+1, rdna4.VReg(vVBase+base), vVBase+base+1)
 		}
 		// 2. Intra-lane stride 2 (from vW -> vV)
 		for _, base := range []uint32{0, 4} {
-			a.VAddF32(vVBase+base+0, rdna4.VReg(vWBase+base+0), vWBase+base+2)
-			a.VSubF32(vVBase+base+2, rdna4.VReg(vWBase+base+0), vWBase+base+2)
-			a.VAddF32(vVBase+base+1, rdna4.VReg(vWBase+base+1), vWBase+base+3)
-			a.VSubF32(vVBase+base+3, rdna4.VReg(vWBase+base+1), vWBase+base+3)
+			a.VDualAddF32(vVBase+base+0, rdna4.VReg(vWBase+base+0), vWBase+base+2, vVBase+base+1, rdna4.VReg(vWBase+base+1), vWBase+base+3)
+			a.VDualSubF32(vVBase+base+2, rdna4.VReg(vWBase+base+0), vWBase+base+2, vVBase+base+3, rdna4.VReg(vWBase+base+1), vWBase+base+3)
 		}
 		// 3. Inter-lane butterflies (bits 0..4: XOR 1, 2, 4, 8, 16)
 		for b := uint32(0); b < 5; b++ {
@@ -231,19 +228,21 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 					a.VPermLaneX16B32(vWBase+j, vVBase+j, sPermX8Hi, sPermX8Lo)
 				}
 			}
-			for j := uint32(0); j < 8; j++ {
-				a.VAddF32(vT1, rdna4.VReg(vWBase+j), vVBase+j)
-				a.VSubF32(vT2, rdna4.VReg(vWBase+j), vVBase+j)
-				a.VCndMaskB32E64(vVBase+j, rdna4.VReg(vT1), rdna4.VReg(vT2), sSaveExec2)
+			// 2-way batched VDualAddSubF32 using (vT0,vT1) & (vT2,vT3) to eliminate RAW stalls before cndmask!
+			for j := uint32(0); j < 8; j += 2 {
+				a.VDualAddSubF32(vT0, rdna4.VReg(vWBase+j), vVBase+j, vT1, rdna4.VReg(vWBase+j), vVBase+j)
+				a.VDualAddSubF32(vT2, rdna4.VReg(vWBase+j+1), vVBase+j+1, vT3, rdna4.VReg(vWBase+j+1), vVBase+j+1)
+				a.VCndMaskB32E64(vVBase+j, rdna4.VReg(vT0), rdna4.VReg(vT1), sSaveExec2)
+				a.VCndMaskB32E64(vVBase+j+1, rdna4.VReg(vT2), rdna4.VReg(vT3), sSaveExec2)
 			}
 		}
 		// 4. Intra-lane stride 4 + scale 1/16 + sign flip
-		for j := uint32(0); j < 4; j++ {
-			a.VAddF32(vWBase+j, rdna4.VReg(vVBase+j), vVBase+j+4)
-			a.VSubF32(vWBase+j+4, rdna4.VReg(vVBase+j), vVBase+j+4)
+		for j := uint32(0); j < 4; j += 2 {
+			a.VDualAddF32(vWBase+j, rdna4.VReg(vVBase+j), vVBase+j+4, vWBase+j+1, rdna4.VReg(vVBase+j+1), vVBase+j+5)
+			a.VDualSubF32(vWBase+j+4, rdna4.VReg(vVBase+j), vVBase+j+4, vWBase+j+5, rdna4.VReg(vVBase+j+1), vVBase+j+5)
 		}
-		for j := uint32(0); j < 8; j++ {
-			a.VMulF32(vVBase+j, sFInv16, vWBase+j)
+		for j := uint32(0); j < 8; j += 2 {
+			a.VDualMulF32(vVBase+j, sFInv16, vWBase+j, vVBase+j+1, sFInv16, vWBase+j+1)
 		}
 		for j := uint32(0); j < 8; j++ {
 			a.SMovB32Lit(sTmp0, sealSignMask[j])
@@ -258,36 +257,28 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 	// Helper: RMSNorm + RoPE on vVBase[0..7] using normWBasePair
 	emitNormRoPE := func(sNormPair uint32) {
 		// Pipelined sq accumulation across all 8 elements
-		a.VMulF32(vT0, rdna4.VReg(vVBase+0), vVBase+0)
-		a.VMulF32(vT1, rdna4.VReg(vVBase+1), vVBase+1)
-		a.VMulF32(vT2, rdna4.VReg(vVBase+2), vVBase+2)
-		a.VMulF32(vT3, rdna4.VReg(vVBase+3), vVBase+3)
-		a.VFmaF32(vT0, rdna4.VReg(vVBase+4), rdna4.VReg(vVBase+4), rdna4.VReg(vT0))
-		a.VFmaF32(vT1, rdna4.VReg(vVBase+5), rdna4.VReg(vVBase+5), rdna4.VReg(vT1))
-		a.VFmaF32(vT2, rdna4.VReg(vVBase+6), rdna4.VReg(vVBase+6), rdna4.VReg(vT2))
-		a.VFmaF32(vT3, rdna4.VReg(vVBase+7), rdna4.VReg(vVBase+7), rdna4.VReg(vT3))
+		a.VDualMulF32(vT0, rdna4.VReg(vVBase+0), vVBase+0, vT1, rdna4.VReg(vVBase+1), vVBase+1)
+		a.VDualMulF32(vT2, rdna4.VReg(vVBase+2), vVBase+2, vT3, rdna4.VReg(vVBase+3), vVBase+3)
+		a.VDualFmacF32(vT0, rdna4.VReg(vVBase+4), vVBase+4, vT1, rdna4.VReg(vVBase+5), vVBase+5)
+		a.VDualFmacF32(vT2, rdna4.VReg(vVBase+6), vVBase+6, vT3, rdna4.VReg(vVBase+7), vVBase+7)
+		a.VDualAddF32(vT0, rdna4.VReg(vT0), vT1, vT1, rdna4.VReg(vT2), vT3)
 		a.VAddF32(vT0, rdna4.VReg(vT0), vT1)
-		a.VAddF32(vT2, rdna4.VReg(vT2), vT3)
-		a.VAddF32(vT0, rdna4.VReg(vT0), vT2)
 		rdna4.EmitWave32ReduceSumF32(a, vT0, vT1)
 		a.VFmaF32(vT0, rdna4.VReg(vT0), sInv256, sEps)
 		a.VSqrtF32(vT0, rdna4.VReg(vT0))
 		emitExactFDiv32(a, vInvRMS, sF1, vT0, vT1, vT2, vT3)
 
 		// Apply normW * invRMS (normW already loaded into vWBase[0..7]!)
-		for j := uint32(0); j < 8; j++ {
-			a.VMulF32(vVBase+j, rdna4.VReg(vVBase+j), vWBase+j)
+		for j := uint32(0); j < 8; j += 2 {
+			a.VDualMulF32(vVBase+j, rdna4.VReg(vVBase+j), vWBase+j, vVBase+j+1, rdna4.VReg(vVBase+j+1), vWBase+j+1)
 		}
-		for j := uint32(0); j < 8; j++ {
-			a.VMulF32(vVBase+j, rdna4.VReg(vVBase+j), vInvRMS)
+		for j := uint32(0); j < 8; j += 2 {
+			a.VDualMulF32(vVBase+j, rdna4.VReg(vVBase+j), vInvRMS, vVBase+j+1, rdna4.VReg(vVBase+j+1), vInvRMS)
 		}
 		// Partial NeoX RoPE(64) on (v[0], v[1])
-		a.VMulF32(vT0, rdna4.VReg(vVBase+0), vCos)
-		a.VMulF32(vT1, rdna4.VReg(vVBase+1), vSin)
-		a.VMulF32(vT2, rdna4.VReg(vVBase+0), vSin)
-		a.VMulF32(vT3, rdna4.VReg(vVBase+1), vCos)
-		a.VSubF32(vVBase+0, rdna4.VReg(vT0), vT1)
-		a.VAddF32(vVBase+1, rdna4.VReg(vT2), vT3)
+		a.VDualMulF32(vT0, rdna4.VReg(vVBase+0), vCos, vT1, rdna4.VReg(vVBase+1), vSin)
+		a.VDualMulF32(vT2, rdna4.VReg(vVBase+0), vSin, vT3, rdna4.VReg(vVBase+1), vCos)
+		a.VOPD(rdna4.VOPDOpSubF32, vVBase+0, rdna4.VReg(vT0), vT1, rdna4.VOPDOpAddF32, vVBase+1, rdna4.VReg(vT2), vT3)
 		_ = sNormPair
 	}
 

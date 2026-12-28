@@ -803,44 +803,44 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 			acc1 := hm*16 + 8
 			if mTile == 64 {
 				// 4-way batched exact c * (xSc * wSc) using dead vPrefX1[0..3] (keeps exact IEEE-754 order + removes RAW stalls!)
-				for e := uint32(0); e < 4; e++ {
-					a.VMulF32(vPrefX1+e, rdna4.VReg(vANxt+e), vWSc0)
+				for e := uint32(0); e < 4; e += 2 {
+					a.VDualMulF32(vPrefX1+e, rdna4.VReg(vANxt+e), vWSc0, vPrefX1+e+1, rdna4.VReg(vANxt+e+1), vWSc0)
 				}
-				for e := uint32(0); e < 4; e++ {
-					a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vPrefX1+e)
+				for e := uint32(0); e < 4; e += 2 {
+					a.VDualFmacF32(acc0+e, rdna4.VReg(c0+e), vPrefX1+e, acc0+e+1, rdna4.VReg(c0+e+1), vPrefX1+e+1)
 				}
-				for e := uint32(0); e < 4; e++ {
-					a.VMulF32(vPrefX1+e, rdna4.VReg(vANxt+e), vWSc1)
+				for e := uint32(0); e < 4; e += 2 {
+					a.VDualMulF32(vPrefX1+e, rdna4.VReg(vANxt+e), vWSc1, vPrefX1+e+1, rdna4.VReg(vANxt+e+1), vWSc1)
 				}
-				for e := uint32(0); e < 4; e++ {
-					a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vPrefX1+e)
+				for e := uint32(0); e < 4; e += 2 {
+					a.VDualFmacF32(acc1+e, rdna4.VReg(c1+e), vPrefX1+e, acc1+e+1, rdna4.VReg(c1+e+1), vPrefX1+e+1)
 				}
-				for e := uint32(0); e < 4; e++ {
-					a.VMulF32(vPrefX1+e, rdna4.VReg(vT0+e), vWSc0)
+				for e := uint32(0); e < 4; e += 2 {
+					a.VDualMulF32(vPrefX1+e, rdna4.VReg(vT0+e), vWSc0, vPrefX1+e+1, rdna4.VReg(vT0+e+1), vWSc0)
 				}
-				for e := uint32(0); e < 4; e++ {
-					a.VFmacF32(acc0+4+e, rdna4.VReg(c0+4+e), vPrefX1+e)
+				for e := uint32(0); e < 4; e += 2 {
+					a.VDualFmacF32(acc0+4+e, rdna4.VReg(c0+4+e), vPrefX1+e, acc0+4+e+1, rdna4.VReg(c0+4+e+1), vPrefX1+e+1)
 				}
-				for e := uint32(0); e < 4; e++ {
-					a.VMulF32(vPrefX1+e, rdna4.VReg(vT0+e), vWSc1)
+				for e := uint32(0); e < 4; e += 2 {
+					a.VDualMulF32(vPrefX1+e, rdna4.VReg(vT0+e), vWSc1, vPrefX1+e+1, rdna4.VReg(vT0+e+1), vWSc1)
 				}
-				for e := uint32(0); e < 4; e++ {
-					a.VFmacF32(acc1+4+e, rdna4.VReg(c1+4+e), vPrefX1+e)
+				for e := uint32(0); e < 4; e += 2 {
+					a.VDualFmacF32(acc1+4+e, rdna4.VReg(c1+4+e), vPrefX1+e, acc1+4+e+1, rdna4.VReg(c1+4+e+1), vPrefX1+e+1)
 				}
 			} else {
-				for e := uint32(0); e < 4; e++ {
-					a.VMulF32(c0+e, rdna4.VReg(c0+e), vANxt+e)
-					a.VMulF32(c1+e, rdna4.VReg(c1+e), vANxt+e)
+				for e := uint32(0); e < 4; e += 2 {
+					a.VDualMulF32(c0+e, rdna4.VReg(c0+e), vANxt+e, c0+e+1, rdna4.VReg(c0+e+1), vANxt+e+1)
+					a.VDualMulF32(c1+e, rdna4.VReg(c1+e), vANxt+e, c1+e+1, rdna4.VReg(c1+e+1), vANxt+e+1)
 				}
-				for e := uint32(0); e < 4; e++ {
-					a.VMulF32(c0+4+e, rdna4.VReg(c0+4+e), vT0+e)
-					a.VMulF32(c1+4+e, rdna4.VReg(c1+4+e), vT0+e)
+				for e := uint32(0); e < 4; e += 2 {
+					a.VDualMulF32(c0+4+e, rdna4.VReg(c0+4+e), vT0+e, c0+4+e+1, rdna4.VReg(c0+4+e+1), vT0+e+1)
+					a.VDualMulF32(c1+4+e, rdna4.VReg(c1+4+e), vT0+e, c1+4+e+1, rdna4.VReg(c1+4+e+1), vT0+e+1)
 				}
-				for e := uint32(0); e < 8; e++ {
-					a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vWSc0)
+				for e := uint32(0); e < 8; e += 2 {
+					a.VDualFmacF32(acc0+e, rdna4.VReg(c0+e), vWSc0, acc0+e+1, rdna4.VReg(c0+e+1), vWSc0)
 				}
-				for e := uint32(0); e < 8; e++ {
-					a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vWSc1)
+				for e := uint32(0); e < 8; e += 2 {
+					a.VDualFmacF32(acc1+e, rdna4.VReg(c1+e), vWSc1, acc1+e+1, rdna4.VReg(c1+e+1), vWSc1)
 				}
 			}
 			if doSplitBarrier && isLastPair && pi == 1 {
