@@ -217,6 +217,7 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 		add(GroupedFusedMoEDownS8V2TailSpec(qt), GroupedFusedMoEV2PushConst{})
 	}
 	add(MoEWaveReduceF16Q16Spec(), MoEWaveReduceQ16PushConst{})
+	add(MoEWaveReduceHCWriteNormSpec(), MoEWaveReduceHCWriteNormPushConst{})
 	add(PrefillRouterTop10Spec(), PrefillRouterTop10PushConst{})
 	add(PrefillPLEPrepSpec(), PLEBatchPushConst{})
 	add(PrefillPLEConvAddSpec(), PLEBatchPushConst{})

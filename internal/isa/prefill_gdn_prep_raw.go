@@ -69,6 +69,9 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 		sEvenMask          = 47 // 0x55555555
 		sOddMask           = 48 // 0xAAAAAAAA
 		sSignBit           = 49 // 0x80000000
+		sFusedConvV        = 50 // Pad0 & 4
+		sPad0              = 51 // 0x60
+		sVInLo, sVInHi     = 52, 53
 	)
 
 	// VGPR layout (88 VGPRs -> 16 waves/SIMD MAX OCCUPANCY!):
@@ -114,7 +117,9 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.SLoadB128(sSsmLo, 0, 0x20)   // SSMA, W
 	a.SLoadB64(sULo, 0, 0x30)      // U
 	a.SLoadB32(sT, 0, 0x58)        // T
+	a.SLoadB32(sPad0, 0, 0x60)     // Pad0 (bit 2 = fused Conv1D+SiLU on V!)
 	a.SWaitKMCnt(0)
+	a.SAndB32(sFusedConvV, sPad0, rdna4.SImm(4))
 
 	// Load scalar dtBias[h] and ssmA[h] via SLoadB32!
 	a.SLshlB32(sTmp0, sH, rdna4.SImm(2))
@@ -770,11 +775,23 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	}
 
 	// Prefetch V [64, 128] FP16 while computing W = T @ K_scaled!!
-	// sQKVHead = QKVAddr + 8192 + h * 256
+	// When sFusedConvV != 0, load raw V from StateAddr (0x38 = QKVInAddr) + 8192 + h*256;
+	// otherwise load pre-convolved V from QKVAddr + 8192 + h*256.
+	a.SCmpEqU32(sFusedConvV, rdna4.SImm(0))
+	a.SCBranchSCC1("v_src_conv")
+	a.SLoadB64(sVInLo, 0, 0x38)
+	a.SWaitKMCnt(0)
+	a.SLshlB32(sTmp0, sH, rdna4.SImm(8))
+	a.SAddCoU32Lit(sTmp0, sTmp0, 8192)
+	a.SAddCoU32(sQKVHeadLo, sVInLo, sTmp0)
+	a.SAddCoCiU32(sQKVHeadHi, sVInHi, rdna4.SImm(0))
+	a.SBranch("v_src_done")
+	a.Label("v_src_conv")
 	a.SLshlB32(sTmp0, sH, rdna4.SImm(8))
 	a.SAddCoU32Lit(sTmp0, sTmp0, 8192)
 	a.SAddCoU32(sQKVHeadLo, sQKVLo, sTmp0)
 	a.SAddCoCiU32(sQKVHeadHi, sQKVHi, rdna4.SImm(0))
+	a.Label("v_src_done")
 	for rs := uint32(0); rs < 4; rs++ {
 		a.VAddNcU32(vT0+0, rdna4.SImm(rs*16), vRow16)
 		a.VAddNcU32(vT0+0, sT0, vT0+0)
@@ -792,6 +809,203 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	// Step 6: W = T @ K_scaled (overlaps with V GlobalLoadB128NT!)
 	emitTMatMulStore(sWLo, sWHi, true, "W")
 
+	a.SCmpEqU32(sFusedConvV, rdna4.SImm(0))
+	a.SCBranchSCC1("v_beta_only")
+
+	// ---- Fused 4-tap Conv1D + SiLU on raw V (eliminates 60% of GDNConvL2F16!) ----
+	// Reuse 0x40 (StateHistAddr -> ConvHistAddr [3, 10240] F32) and 0x48 (ZOutAddr -> ConvWAddr [10240, 4] F32).
+	// Wait for raw V loads, store raw V into ldsKV, and stage 3 F32 halo rows (t0-3..t0-1) into dead ldsC!
+	a.SWaitLoadCnt(0)
+	a.SClause(3)
+	for rs := uint32(0); rs < 4; rs++ {
+		a.DSStoreB128(vSmWrKV, vPref+rs*4, ldsKV+uint16(rs*16)*strideKV)
+	}
+	// Load ConvHistAddr -> (sQKVHeadLo:Hi), ConvWAddr -> (sDstLo:Hi)
+	// Note: sQKVHeadLo=26 is 2-SGPR (not 4-SGPR) aligned, so use two SLoadB64!
+	a.SLoadB64(sQKVHeadLo, 0, 0x40)
+	a.SLoadB64(sDstLo, 0, 0x48)
+	a.SWaitKMCnt(0)
+
+	// Stage 3 halo rows (row16 < 3) into ldsC[row16*512 + col*4] as exact F32 (1,536 B <= 4,096 B).
+	// vColB16 = (lid&15)*16 (8 FP16 = 16 B), so col*4 = vColB16*2 = (lid&15)*32 B.
+	a.VCmpGtU32(rdna4.SImm(3), vRow16)
+	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+	a.SCBranchExecZ("v_halo_done")
+	a.VLshlrevB32(vT0+0, rdna4.SImm(1), vColB16) // col * 4 B (0..480)
+	a.VMadU32U24Lit(vT0+1, rdna4.VReg(vRow16), 512, rdna4.VReg(vT0+0))
+
+	a.SCmpEqU32(sChunkC, rdna4.SImm(0))
+	a.SCBranchSCC0("v_halo_from_in")
+	// chunkC == 0: load exact F32 from ConvHistAddr[row16*10240 + 4096 + h*128 + col]
+	a.SLshlB32(sTmp0, sH, rdna4.SImm(9)) // h * 128 * 4
+	a.SAddCoU32Lit(sTmp0, sTmp0, 4096*4)
+	a.SAddCoU32(sTmp0, sQKVHeadLo, sTmp0)
+	a.SAddCoCiU32(sTmp1, sQKVHeadHi, rdna4.SImm(0))
+	a.VMadU32U24Lit(vT0+2, rdna4.VReg(vRow16), 40960, rdna4.VReg(vT0+0))
+	a.SClause(1)
+	a.GlobalLoadB128(vAcc+0, vT0+2, sTmp0, 0)
+	a.GlobalLoadB128(vAcc+4, vT0+2, sTmp0, 16)
+	a.SWaitLoadCnt(0)
+	a.SBranch("v_halo_store")
+
+	a.Label("v_halo_from_in")
+	// chunkC > 0: load FP16 from sVInLo + ((t0 - 3 + row16)*20480 + 8192 + h*256 + col*2)
+	a.SSubCoU32(sTmp0, sT0, rdna4.SImm(3))
+	a.SMovB32Lit(sTmp1, 20480)
+	a.SMulI32(sTmp0, sTmp0, sTmp1)
+	a.SLshlB32(sTmp1, sH, rdna4.SImm(8))
+	a.SAddCoU32Lit(sTmp1, sTmp1, 8192)
+	a.SAddCoU32(sTmp0, sTmp0, sTmp1)
+	a.SAddCoU32(sTmp0, sVInLo, sTmp0)
+	a.SAddCoCiU32(sTmp1, sVInHi, rdna4.SImm(0))
+	a.VMadU32U24Lit(vT0+2, rdna4.VReg(vRow16), 20480, rdna4.VReg(vColB16))
+	a.GlobalLoadB128(vB0+0, vT0+2, sTmp0, 0)
+	a.SWaitLoadCnt(0)
+	for wi := uint32(0); wi < 4; wi++ {
+		a.VCvtF32F16E64(vAcc+wi*2+0, rdna4.VReg(vB0+wi), false)
+		a.VCvtF32F16E64(vAcc+wi*2+1, rdna4.VReg(vB0+wi), true)
+	}
+
+	a.Label("v_halo_store")
+	a.SClause(1)
+	a.DSStoreB128(vT0+1, vAcc+0, ldsC)
+	a.DSStoreB128(vT0+1, vAcc+4, ldsC+16)
+	a.Label("v_halo_done")
+	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+
+	// Load beta[0..63] into vT0+8..vT0+11 while waiting for raw V & halo LDS stores!
+	a.VLshlrevB32(vT0+0, rdna4.SImm(2), vRow16)
+	a.SClause(3)
+	for rs := uint32(0); rs < 4; rs++ {
+		a.DSLoadB32(vT0+8+rs, vT0+0, ldsBet+uint16(rs*64))
+	}
+	a.SWaitDSCnt(0)
+
+	// Base pointer for ConvW: ConvWAddr + (4096 + h*128)*16 + (lid&15)*8*16
+	// Overlap cg=0 GlobalLoadB128(4) with SBarrier()!
+	a.SLshlB32(sTmp0, sH, rdna4.SImm(11)) // h * 128 * 16
+	a.SAddCoU32Lit(sTmp0, sTmp0, 4096*16)
+	a.SAddCoU32(sDstLo, sDstLo, sTmp0)
+	a.SAddCoCiU32(sDstHi, sDstHi, rdna4.SImm(0))
+	a.VLshlrevB32(vT0+12, rdna4.SImm(3), vColB16) // col * 16 B (vColB16 = col*2)
+	a.VLshlrevB32(vT0+13, rdna4.SImm(1), vColB16) // col * 4 B (for ldsC)
+	a.SClause(3)
+	for c := uint32(0); c < 4; c++ {
+		a.GlobalLoadB128(vAcc+c*4, vT0+12, sDstLo, int32(c*16))
+	}
+	for rs := uint32(0); rs < 4; rs++ {
+		a.VAddNcU32(vT0+1, rdna4.SImm(rs*16), vRow16)
+		a.VAddNcU32(vT0+1, sT0, vT0+1)
+		a.VCmpGtU32(sT, vT0+1)
+		a.VCndMaskB32E64(vT0+8+rs, rdna4.SImm(0), rdna4.VReg(vT0+8+rs), rdna4.RegVccLo)
+	}
+	a.SBarrier()
+
+	// Compute 4-tap Conv1D + SiLU * beta for cg = 0..1 (4 channels/pass -> vPref[0..15]!)
+	// CRITICAL: NEVER touch vMA(0..15) — it still holds Step 6's T matrix for Step 7!
+	// Free regs: vAcc(16..23)+vB0(24..27)+vB1(28..31) hold w[0..3][0..3];
+	//            hRegs in dead vPref slots (6,7,10,11,14,15) during rs==0;
+	//            scratch vT0+0..7, vT0+14..15; beta live in vT0+8..11.
+	hRegs := [6]uint32{vPref + 6, vPref + 7, vPref + 10, vPref + 11, vPref + 14, vPref + 15}
+	for cg := uint32(0); cg < 2; cg++ {
+		if cg > 0 {
+			wOff := int32(cg * 64)
+			a.SClause(3)
+			for c := uint32(0); c < 4; c++ {
+				a.GlobalLoadB128(vAcc+c*4, vT0+12, sDstLo, wOff+int32(c*16))
+			}
+		}
+
+		for rs := uint32(0); rs < 4; rs++ {
+			// Load 4 taps of 4 FP16 channels (8 B = DSLoadB64) into vT0+0..7
+			for tap := uint32(0); tap < 4; tap++ {
+				if rs == 0 && tap < 3 {
+					dly := 3 - tap
+					a.VCmpLeU32(rdna4.SImm(dly), vRow16)
+					a.VSubRevNcU32(vT0+15, rdna4.SImm(dly), vRow16)
+					a.VCndMaskB32E64(vT0+15, rdna4.SImm(0), rdna4.VReg(vT0+15), rdna4.RegVccLo)
+					a.VMadU32U24Lit(vT0+15, rdna4.VReg(vT0+15), uint32(strideKV), rdna4.VReg(vColB16))
+					a.DSLoadB64(vT0+tap*2, vT0+15, ldsKV+uint16(cg*8))
+				} else {
+					srcBase := uint16(rs*16-(3-tap)) * strideKV
+					a.DSLoadB64(vT0+tap*2, vSmWrKV, ldsKV+srcBase+uint16(cg*8))
+				}
+			}
+			if rs == 0 {
+				a.SWaitLoadCnt(0)
+			}
+			a.SWaitDSCnt(0)
+
+			// Load pair=0,1 halo cleanly: 6 hRegs hold one pair (3 taps x 2 subC) at a time!
+			yRegs := [4]uint32{vT0 + 14, vT0 + 0, vT0 + 2, vT0 + 4}
+			tmpRegs := [4]uint32{vT0 + 1, vT0 + 3, vT0 + 5, vT0 + 7}
+			for pair := uint32(0); pair < 2; pair++ {
+				if rs == 0 {
+					a.VMadU32U24Lit(vT0+15, rdna4.VReg(vRow16), 512, rdna4.VReg(vT0+13))
+					for tap := uint32(0); tap < 3; tap++ {
+						dly := 3 - tap
+						a.VCmpGtU32(rdna4.SImm(dly), vRow16)
+						a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+						a.SCBranchExecZ(fmt.Sprintf("vh_p_%d_%d_%d", cg, pair, tap))
+						for subC := uint32(0); subC < 2; subC++ {
+							ch := pair*2 + subC
+							a.DSLoadB32(hRegs[tap*2+subC], vT0+15, ldsC+uint16(tap*512+(cg*4+ch)*4))
+						}
+						a.Label(fmt.Sprintf("vh_p_%d_%d_%d", cg, pair, tap))
+						a.SMovB32(rdna4.RegExecLo, sSaveExec)
+					}
+					a.SWaitDSCnt(0)
+				}
+				for subC := uint32(0); subC < 2; subC++ {
+					ch := pair*2 + subC
+					yR := yRegs[ch]
+					for tap := uint32(0); tap < 4; tap++ {
+						a.VCvtF32F16E64(vT0+15, rdna4.VReg(vT0+tap*2+pair), subC == 1)
+						if rs == 0 && tap < 3 {
+							dly := 3 - tap
+							a.VCmpGtU32(rdna4.SImm(dly), vRow16)
+							a.VCndMaskB32E64(vT0+15, rdna4.VReg(vT0+15), rdna4.VReg(hRegs[tap*2+subC]), rdna4.RegVccLo)
+						}
+						if tap == 0 {
+							a.VMulF32(yR, rdna4.VReg(vAcc+ch*4+0), vT0+15)
+						} else {
+							a.VFmacF32(yR, rdna4.VReg(vAcc+ch*4+tap), vT0+15)
+						}
+					}
+				}
+			}
+
+			// Horizontally interleaved 4-channel SiLU * beta -> clamp -> RNE f16 -> pack into vPref!
+			for ch := uint32(0); ch < 4; ch++ {
+				a.VMulF32(tmpRegs[ch], sFNegLog2E, yRegs[ch])
+			}
+			for ch := uint32(0); ch < 4; ch++ {
+				a.VExpF32(tmpRegs[ch], rdna4.VReg(tmpRegs[ch]))
+			}
+			for ch := uint32(0); ch < 4; ch++ {
+				a.VAddF32(tmpRegs[ch], rdna4.SFltPos1, tmpRegs[ch])
+			}
+			for ch := uint32(0); ch < 4; ch++ {
+				a.VRcpF32(tmpRegs[ch], rdna4.VReg(tmpRegs[ch]))
+			}
+			for ch := uint32(0); ch < 4; ch++ {
+				a.VMulF32(yRegs[ch], rdna4.VReg(yRegs[ch]), tmpRegs[ch])
+			}
+			for ch := uint32(0); ch < 4; ch++ {
+				a.VMulF32(yRegs[ch], rdna4.VReg(yRegs[ch]), vT0+8+rs)
+				gdnEmitClampF16(a, yRegs[ch], sFNegMaxF16, sFPosMaxF16)
+				a.VCvtF16F32E64(yRegs[ch], rdna4.VReg(yRegs[ch]))
+			}
+			for pair := uint32(0); pair < 2; pair++ {
+				a.VPackB32F16(vPref+rs*4+cg*2+pair, rdna4.VReg(yRegs[pair*2+0]), rdna4.VReg(yRegs[pair*2+1]))
+			}
+		}
+	}
+	// Ensure all waves finish reading raw V from ldsKV before overwriting with convolved V*beta.
+	a.SBarrier()
+	a.SBranch("v_store_lds")
+
+	a.Label("v_beta_only")
 	// Scale V by beta[i] (zero if ti >= T) -> 4x DSStoreB128 into ldsKV!
 	a.VLshlrevB32(vT0+0, rdna4.SImm(2), vRow16)
 	a.SClause(3)
@@ -801,7 +1015,6 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.SWaitLoadCnt(0)
 	a.SWaitDSCnt(0)
 	for rs := uint32(0); rs < 4; rs++ {
-		// Recompute ok mask for rs (vT0+8+rs was clobbered by emitTMatMulStore's vT0+0..3 only? No, vT0+8..11 untouched! Recompute safely anyway.)
 		a.VAddNcU32(vT0+1, rdna4.SImm(rs*16), vRow16)
 		a.VAddNcU32(vT0+1, sT0, vT0+1)
 		a.VCmpGtU32(sT, vT0+1)
@@ -819,6 +1032,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 			a.VPackB32F16(r, rdna4.VReg(vT0+12), rdna4.VReg(vT0+13))
 		}
 	}
+	a.Label("v_store_lds")
 	a.SClause(3)
 	for rs := uint32(0); rs < 4; rs++ {
 		a.DSStoreB128(vSmWrKV, vPref+rs*4, ldsKV+uint16(rs*16)*strideKV)
