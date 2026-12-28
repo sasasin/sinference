@@ -51,13 +51,7 @@ func (e *Engine) gttMaxExpertsForLayer(l, T int) uint32 {
 			return uint32(v)
 		}
 	}
-	if T <= 1 {
-		return 2
-	}
-	if T <= 7 {
-		return 0
-	}
-	return 4
+	return 0
 }
 
 func (e *Engine) gttConfigKey() string {

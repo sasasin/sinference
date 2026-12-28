@@ -8,8 +8,9 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/isa"
 )
 
 // AdaptConfig configures the dynamic VRAM expert cache with ADAPT_LAG=2 async swap pipelining (Section 3.2).
@@ -146,7 +147,7 @@ type AdaptiveCache struct {
 	coldCursor  [8]int
 }
 
-const adaptStageBytes = 56 * 1024 * 1024 // 56 MiB staging per lag slot (holds up to 26 experts)
+const adaptStageBytes = 112 * 1024 * 1024 // 112 MiB staging per lag slot (holds up to ~52 experts)
 
 func NewAdaptiveCache(hsaCtx *hsa.Context, totalExperts int, cfg AdaptConfig) (*AdaptiveCache, error) {
 	if cfg.Decay <= 0 || cfg.Decay >= 1 {
@@ -482,6 +483,10 @@ func (ac *AdaptiveCache) advanceD2HToH2DLocked(e *Engine, sl int, b *pendingAdap
 
 	go func(slot int, batchItems []pendingSwapItem, sigVal uint64, done chan struct{}) {
 		defer close(done)
+		if len(e.auxCPUs) > 0 {
+			restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
+			defer restore()
+		}
 		ac.q3Mu.Lock()
 		defer ac.q3Mu.Unlock()
 		if ac.useSDMA {
@@ -660,6 +665,10 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, sl int, b *pendingAdaptBatch) {
 		ac.d2hCopyDone[sl] = done
 		go func(slot int, jobs []bgRAMCopyItem, ch chan struct{}) {
 			defer close(ch)
+			if len(e.auxCPUs) > 0 {
+				restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
+				defer restore()
+			}
 			for i := range jobs {
 				j := &jobs[i]
 				copy(j.ramDst, ac.d2hMem[slot][j.stageOff:j.stageOff+j.blobSz])
@@ -788,27 +797,51 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 	effEvery := ac.cfg.Every
 	effMaxSwaps := ac.cfg.MaxSwaps
 	if ac.lastHitRate > 0 && ac.lastHitRate < 0.90 {
-		// Aggressive domain-shift warm-up (<90% hit): async swap every window (24 experts/batch on 0-CU SDMA!).
+		// Aggressive domain-shift warm-up (<90% hit): async swap every window (48 experts/batch on 0-CU SDMA!).
 		if ac.useSDMA {
 			effEvery = 1
-		} else if effEvery > 2 {
-			effEvery = 2
-		}
-		if effMaxSwaps < 24 {
-			effMaxSwaps = 24
+			if effMaxSwaps < 48 {
+				effMaxSwaps = 48
+			}
+		} else {
+			if effEvery > 2 {
+				effEvery = 2
+			}
+			if effMaxSwaps < 24 {
+				effMaxSwaps = 24
+			}
 		}
 	} else if ac.lastHitRate > 0 && ac.lastHitRate < 0.975 {
-		// Domain/Prose warm-up (90..97.5% hit): async swap every window on 0-CU SDMA (24 experts/batch).
+		// Domain/Prose warm-up (90..97.5% hit): async swap every window on 0-CU SDMA (48 experts/batch).
 		if ac.useSDMA {
 			effEvery = 1
-		} else if effEvery > 2 {
-			effEvery = 2
-		}
-		if effMaxSwaps < 24 {
-			effMaxSwaps = 24
+			if effMaxSwaps < 48 {
+				effMaxSwaps = 48
+			}
+		} else {
+			if effEvery > 2 {
+				effEvery = 2
+			}
+			if effMaxSwaps < 24 {
+				effMaxSwaps = 24
+			}
 		}
 	} else if ac.lastHitRate > 0 && ac.lastHitRate < 0.992 {
-		// Warm steady-state (97.5..99.2% hit): swap every 2 windows on 0-CU SDMA (16 experts/batch).
+		// Warm steady-state (97.5..99.2% hit): swap every window on 0-CU SDMA (32 experts/batch).
+		if ac.useSDMA {
+			effEvery = 1
+			if effMaxSwaps < 32 {
+				effMaxSwaps = 32
+			}
+		} else {
+			if effEvery > 4 {
+				effEvery = 4
+			}
+			if effMaxSwaps < 16 {
+				effMaxSwaps = 16
+			}
+		}
+	} else if ac.lastHitRate > 0 && ac.lastHitRate < 0.996 {
 		if ac.useSDMA && effEvery > 2 {
 			effEvery = 2
 		} else if effEvery > 4 {
@@ -837,7 +870,7 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 	}
 }
 
-// WarmFromPrefill asynchronously promotes up to 24 prompt-domain hot-RAM experts on Queue 3
+// WarmFromPrefill asynchronously promotes up to 48 prompt-domain hot-RAM experts on Queue 3 (0-CU SDMA)
 // right after PrefillChunked finishes (zero added prefill latency; matures right after Decode window 1!).
 func (ac *AdaptiveCache) WarmFromPrefill(e *Engine) {
 	if ac == nil || !ac.cfg.Enabled || len(e.vramSegs) == 0 {
@@ -845,7 +878,11 @@ func (ac *AdaptiveCache) WarmFromPrefill(e *Engine) {
 	}
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
-	ac.scheduleSwapsLocked(e, 24, 1, 1.0)
+	nWarm := 24
+	if ac.useSDMA {
+		nWarm = 48
+	}
+	ac.scheduleSwapsLocked(e, nWarm, 1, 0.5)
 }
 
 func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWindows int, minHotScore float32) {
@@ -875,7 +912,7 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 	// scanning (24,576 expertLocs), sorting, RAM->stageMem staging, and Queue 3 D2H submission asynchronously
 	// in a background goroutine (overlapped with MTP.Draft -> AdaptSwapMS drops from ~0.68 ms to ~0.03 ms/win!).
 	copy(ac.scoresSnap, ac.scores)
-	var inFlight [128]int
+	var inFlight [256]int
 	nInFlight := 0
 	other := 1 - slot
 	// Note: ac.schedDone was already drained above, so if pending[other] is active (even in adaptStageH2D with doneCh != nil),
@@ -904,8 +941,12 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 	ac.schedDone = doneCh
 	ac.slotCur = other
 
-	go func(sl int, maxSwaps int, minHot float32, nIF int, ifArr [128]int, done chan struct{}) {
+	go func(sl int, maxSwaps int, minHot float32, nIF int, ifArr [256]int, done chan struct{}) {
 		defer close(done)
+		if len(e.auxCPUs) > 0 {
+			restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
+			defer restore()
+		}
 		isColder := func(a, b adaptCand) bool {
 			if a.score != b.score {
 				return a.score < b.score
