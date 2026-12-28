@@ -76,6 +76,11 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 		sF2                   = 56
 		sInvRMS               = 57 // scalar invRMS (uniform across WG!)
 		sProj                 = 58 // scalar ESP proj (uniform across WG!)
+		sPrevIsF16            = 59 // flags & 256
+		sPermX4Lo             = 60
+		sPermX4Hi             = 61
+		sPermX8Lo             = 62
+		sPermX8Hi             = 63
 	)
 
 	// VGPR layout (64 VGPRs -> W/SM=16 max occupancy!):
@@ -153,6 +158,10 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 	a.SMovB32Lit(sFQuarter, 0x3E800000)  // 0.25f
 	a.SMovB32Lit(sFNegLog2E, 0xBFB8AA3B) // -log2(e)
 	a.SMovB32Lit(sF2, 0x40000000)        // 2.0f
+	a.SMovB32Lit(sPermX4Lo, 0x32107654)
+	a.SMovB32Lit(sPermX4Hi, 0xBA98FEDC)
+	a.SMovB32Lit(sPermX8Lo, 0xFEDCBA98)
+	a.SMovB32Lit(sPermX8Hi, 0x76543210)
 
 	// Unpack boolean flags into SGPRs
 	a.SAndB32(sHasPrev, sFlags, rdna4.SImm(1))
@@ -162,6 +171,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 	a.SAndB32(sPrevIsQ16, sFlags, rdna4.SImm(16))
 	a.SAndB32(sXNOutF16, sFlags, rdna4.SImm(64))
 	a.SAndB32Lit(sEspAdd, sFlags, 128)
+	a.SAndB32Lit(sPrevIsF16, sFlags, 256)
 
 	// espOn = ((flags & 32) != 0) && (espAddr != 0)
 	a.SOrB32(sTmp0, sESPLo, sESPHi)
@@ -227,7 +237,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 	a.SLoadB128(sRawInj0, sPrevInjLo, 0)
 
 	a.SCmpEqU32(sPrevIsQ16, rdna4.SImm(0))
-	a.SCBranchSCC1("prev_load_f32")
+	a.SCBranchSCC1("prev_check_f16")
 
 	// PrevOut is Q16 (5120 B/tok)
 	advPtrLit(sPrevLo, sPrevHi, 2560*2)
@@ -254,6 +264,24 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 	}
 	a.SBranch("prev_load_done")
 
+	a.Label("prev_check_f16")
+	a.SCmpEqU32(sPrevIsF16, rdna4.SImm(0))
+	a.SCBranchSCC1("prev_load_f32")
+
+	// PrevOut is packed FP16 (5120 B/tok)
+	advPtrLit(sPrevLo, sPrevHi, 2560*2)
+	a.SClause(1)
+	a.GlobalLoadB128Ex(vW+0, vOff16_0, sPrevLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vW+4, vOff16_1, sPrevLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.SWaitLoadCnt(0)
+	for wi := uint32(0); wi < 4; wi++ {
+		a.VCvtF32F16E64(vP+wi*2+0, rdna4.VReg(vW+wi), false)
+		a.VCvtF32F16E64(vP+wi*2+1, rdna4.VReg(vW+wi), true)
+		a.VCvtF32F16E64(vP+8+wi*2+0, rdna4.VReg(vW+4+wi), false)
+		a.VCvtF32F16E64(vP+8+wi*2+1, rdna4.VReg(vW+4+wi), true)
+	}
+	a.SBranch("prev_load_done")
+
 	a.Label("prev_load_f32")
 	advPtrLit(sPrevLo, sPrevHi, 2560*4)
 	a.SClause(3)
@@ -267,21 +295,16 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 	a.SWaitKMCnt(0) // sRawInj0..3 ready!
 	a.Label("skip_prev_load")
 
-	// Helper: Wave32 sum reduction of vVal into lane 0 using DPP + DS_BPERMUTE (0 LDS!)
-	// Clobbers vT5, vT6! Result in vVal (all lanes or lane 0 — actually lane 0 is exact, wait:
-	// let's match standard Wave32 Butterfly XOR reduction using DPP + bpermute!).
+	// Helper: zero-LDS Wave32 sum reduction of vVal using DPPQuadPerm + VPermLane16/X16!
 	emitWaveSumToLane0 := func(vVal uint32) {
 		a.VAddF32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(1, 0, 3, 2))
 		a.VAddF32DPP(vVal, vVal, vVal, rdna4.DPPQuadPerm(2, 3, 0, 1))
-		// XOR 4, 8, 16 via ds_bpermute_b32 (matches IR SubgroupFAdd!)
-		for _, xorMask := range []uint32{4, 8, 16} {
-			a.VAndB32(vT5, rdna4.SImm(31), vLid)
-			a.VXorB32(vT5, rdna4.SImm(xorMask), vT5)
-			a.VLshlrevB32(vT5, rdna4.SImm(2), vT5)
-			a.DSBpermuteB32(vT6, vT5, vVal)
-			a.SWaitDSCnt(0)
-			a.VAddF32(vVal, rdna4.VReg(vVal), vT6)
-		}
+		a.VPermLane16B32(vT6, vVal, sPermX4Lo, sPermX4Hi)
+		a.VAddF32(vVal, rdna4.VReg(vVal), vT6)
+		a.VPermLane16B32(vT6, vVal, sPermX8Lo, sPermX8Hi)
+		a.VAddF32(vVal, rdna4.VReg(vVal), vT6)
+		a.VPermLaneX16B32(vT6, vVal, rdna4.SImm(0), rdna4.SImm(0))
+		a.VAddF32(vVal, rdna4.VReg(vVal), vT6)
 	}
 
 	// =========================================================================
@@ -426,7 +449,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 
 			a.VMulF32(vT1, sFInv15, vT0)
 			a.SAndSaveExecB32(sSaveExec, sLeaderMask)
-			a.GlobalStoreB32(scOffV, vT1, sRQ16ScLo, 0)
+			a.GlobalStoreB32Ex(scOffV, vT1, sRQ16ScLo, 0, rdna4.THStoreNT, rdna4.ScopeCU)
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
 			// invSc = (maxAbs > 1e-30) ? FDiv(32767.0, maxAbs) : 0.0

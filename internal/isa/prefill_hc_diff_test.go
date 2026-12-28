@@ -93,7 +93,7 @@ func TestPrefillHCRawVsIRBitExact(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec.Reset()
-	_ = rec.DispatchDirectArgs(kRaw, 512, 1, 1, D/256, (T+63)/64, 1, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
+	_ = rec.DispatchDirectArgs(kRaw, 512, 1, 1, D/256, (T+127)/128, 1, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
 	_ = rec.Upload()
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatal(err)
@@ -145,4 +145,63 @@ func TestPrefillHCRawVsIRBitExact(t *testing.T) {
 	}
 	t.Logf("UpMixF16X (T=%d): XOut diff=%d/%d (max=%g) | XS8 diff=%d/%d (max=%d) | XSc diff=%d/%d (max=%g)",
 		T, xDiffCnt, len(xIR), maxXDiff, s8DiffCnt, len(s8IR), maxS8Diff, scDiffCnt, len(scIR), maxScDiff)
+
+	// 2. Multi-WG check (T=191 > 128) covering wgM=0 and wgM=1 for M_TILE=128
+	t.Run("T191_MultiWG", func(t *testing.T) {
+		const T2 = 191
+		bLo2 := alloc(T2 * 320 * 2)
+		bXN2 := alloc(T2 * 4 * D * 2)
+		bXOutIR2 := alloc(T2 * D * 2)
+		bXS8IR2 := alloc(T2 * D)
+		bXScIR2 := alloc(T2 * 10 * 4)
+		bXOutRaw2 := alloc(T2 * D * 2)
+		bXS8Raw2 := alloc(T2 * D)
+		bXScRaw2 := alloc(T2 * 10 * 4)
+		lo2 := unsafe.Slice((*uint16)(bLo2.Ptr), T2*320)
+		xn2 := unsafe.Slice((*uint16)(bXN2.Ptr), T2*4*D)
+		for i := range lo2 {
+			lo2[i] = f32ToF16Bits(float32(rng.NormFloat64() * 0.5))
+		}
+		for i := range xn2 {
+			xn2[i] = f32ToF16Bits(float32(rng.NormFloat64() * 1.5))
+		}
+		pcIR2 := FusedHCUpMixQuant256PushConst{LoAddr: bLo2.Addr, WUpAddr: bWUp.Addr, XNF16Addr: bXN2.Addr, XOutAddr: bXOutIR2.Addr, XS8Addr: bXS8IR2.Addr, XScaleAddr: bXScIR2.Addr, T: T2}
+		pcRaw2 := FusedHCUpMixQuant256PushConst{LoAddr: bLo2.Addr, WUpAddr: bWUp.Addr, XNF16Addr: bXN2.Addr, XOutAddr: bXOutRaw2.Addr, XS8Addr: bXS8Raw2.Addr, XScaleAddr: bXScRaw2.Addr, T: T2}
+		rec.Reset()
+		_ = rec.DispatchDirectArgs(kIR, 256, 1, 1, D/256, (T2+31)/32, 1, unsafe.Pointer(&pcIR2), uint64(unsafe.Sizeof(pcIR2)))
+		_ = rec.Upload()
+		if _, err := rec.SubmitAndWait(q); err != nil {
+			t.Fatal(err)
+		}
+		rec.Reset()
+		_ = rec.DispatchDirectArgs(kRaw, 512, 1, 1, D/256, (T2+127)/128, 1, unsafe.Pointer(&pcRaw2), uint64(unsafe.Sizeof(pcRaw2)))
+		_ = rec.Upload()
+		if _, err := rec.SubmitAndWait(q); err != nil {
+			t.Fatal(err)
+		}
+		xIR2 := unsafe.Slice((*uint16)(bXOutIR2.Ptr), T2*D)
+		xRaw2 := unsafe.Slice((*uint16)(bXOutRaw2.Ptr), T2*D)
+		s8IR2 := unsafe.Slice((*int8)(bXS8IR2.Ptr), T2*D)
+		s8Raw2 := unsafe.Slice((*int8)(bXS8Raw2.Ptr), T2*D)
+		scIR2 := bXScIR2.F32Slice()
+		scRaw2 := bXScRaw2.F32Slice()
+		var xd, sd, cd int
+		for i := range xIR2 {
+			if xIR2[i] != xRaw2[i] {
+				xd++
+			}
+			if s8IR2[i] != s8Raw2[i] {
+				sd++
+			}
+		}
+		for i := range scIR2 {
+			if scIR2[i] != scRaw2[i] {
+				cd++
+			}
+		}
+		t.Logf("UpMixF16X (T=%d): XOut diff=%d/%d | XS8 diff=%d/%d | XSc diff=%d/%d", T2, xd, len(xIR2), sd, len(s8IR2), cd, len(scIR2))
+		if xd != 0 || sd != 0 || cd != 0 {
+			t.Fatalf("UpMixF16X T=%d mismatch: x=%d s8=%d sc=%d", T2, xd, sd, cd)
+		}
+	})
 }

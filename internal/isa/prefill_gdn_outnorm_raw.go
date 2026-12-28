@@ -80,6 +80,10 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 		sPackMask            = 58 // 0x11111111
 		sRowLeadMask         = 59 // 0x00010001
 		sStrip               = 60
+		sPermX4Lo            = 61
+		sPermX4Hi            = 62
+		sPermX8Lo            = 63
+		sPermX8Hi            = 64
 	)
 
 	// VGPR layout (104 VGPRs -> 14 waves/SIMD vs 8 in 192-VGPR IR!):
@@ -159,6 +163,10 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 	a.SMovB32Lit(sOddMask, 0xAAAAAAAA)
 	a.SMovB32Lit(sPackMask, 0x11111111)
 	a.SMovB32Lit(sRowLeadMask, 0x00010001)
+	a.SMovB32Lit(sPermX4Lo, 0x32107654)
+	a.SMovB32Lit(sPermX4Hi, 0xBA98FEDC)
+	a.SMovB32Lit(sPermX8Lo, 0xFEDCBA98)
+	a.SMovB32Lit(sPermX8Hi, 0x76543210)
 
 	// Lane coordinates & invariants
 	a.VAndB32(vT0+0, rdna4.SImm(31), vLid) // lane (0..31)
@@ -418,13 +426,16 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 			gdnEmitClampF16(a, vT0+6, sFNegMaxF16, sFPosMaxF16)
 			a.VCndMaskB32E64(vT0+6, rdna4.SImm(0), rdna4.VReg(vT0+6), sSaveExec2)
 			a.VMovB32DPP(vT0+7, vT0+6, rdna4.DPPQuadPerm(1, 0, 3, 2))
-			a.VCvtF16F32E64(vT0+8, rdna4.VReg(vT0+6))
-			a.VCvtF16F32E64(vT0+9, rdna4.VReg(vT0+7))
-			a.VPackB32F16(vT0+8, rdna4.VReg(vT0+8), rdna4.VReg(vT0+9))
-			a.SAndSaveExecB32(sSaveExec, sEvenMask)
-			a.DSStoreB32(vSmMWrBase, vT0+8, ldsM+uint16(e)*stride144+uint16(nt*32))
-			a.SMovB32(rdna4.RegExecLo, sSaveExec)
+			a.VCvtF16F32E64(vT0+6, rdna4.VReg(vT0+6))
+			a.VCvtF16F32E64(vT0+7, rdna4.VReg(vT0+7))
+			a.VPackB32F16(vT0+8+e, rdna4.VReg(vT0+6), rdna4.VReg(vT0+7))
 		}
+		a.SAndSaveExecB32(sSaveExec, sEvenMask)
+		a.SClause(7)
+		for e := uint32(0); e < 8; e++ {
+			a.DSStoreB32(vSmMWrBase, vT0+8+e, ldsM+uint16(e)*stride144+uint16(nt*32))
+		}
+		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
 
 	// =========================================================================
@@ -533,16 +544,12 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 			a.VMulF32(vR, sFInvSqrt128, vR)
 			a.VFmacF32(vT0+0, rdna4.VReg(vR), vR)
 		}
-		// 16-lane sum reduction (XOR 1, 2 DPP + XOR 4, 8 DSBpermute)
-		a.VMovB32DPP(vT0+1, vT0+0, rdna4.DPPQuadPerm(1, 0, 3, 2))
+		// 16-lane sum reduction (zero-LDS DPPQuadPerm + VPermLane16B32!)
+		a.VAddF32DPP(vT0+0, vT0+0, vT0+0, rdna4.DPPQuadPerm(1, 0, 3, 2))
+		a.VAddF32DPP(vT0+0, vT0+0, vT0+0, rdna4.DPPQuadPerm(2, 3, 0, 1))
+		a.VPermLane16B32(vT0+1, vT0+0, sPermX4Lo, sPermX4Hi)
 		a.VAddF32(vT0+0, rdna4.VReg(vT0+0), vT0+1)
-		a.VMovB32DPP(vT0+1, vT0+0, rdna4.DPPQuadPerm(2, 3, 0, 1))
-		a.VAddF32(vT0+0, rdna4.VReg(vT0+0), vT0+1)
-		a.DSBpermuteB32(vT0+1, vXor4, vT0+0)
-		a.SWaitDSCnt(0)
-		a.VAddF32(vT0+0, rdna4.VReg(vT0+0), vT0+1)
-		a.DSBpermuteB32(vT0+1, vXor8, vT0+0)
-		a.SWaitDSCnt(0)
+		a.VPermLane16B32(vT0+1, vT0+0, sPermX8Lo, sPermX8Hi)
 		a.VAddF32(vT0+0, rdna4.VReg(vT0+0), vT0+1)
 
 		a.SAndSaveExecB32(sSaveExec, sRowLeadMask)
@@ -560,12 +567,9 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sPtrLo, sZLo, sTmp0)
 	a.SAddCoCiU32(sPtrHi, sZHi, rdna4.SImm(0))
 
-	for e := uint32(0); e < 8; e++ {
+	// Double-buffer Z GlobalLoadB32Ex(THLoadNT) across e=0..7 (ping-pong vPref0 <-> vPref1!)
+	emitZLoads := func(vDst uint32, e uint32) {
 		a.VAddNcU32(vT0+0, rdna4.SImm(e), vRiBase) // ri
-		a.VLshlrevB32(vT0+1, rdna4.SImm(3), vT0+0) // ri * 8 B
-		a.DSLoadB64(vT0+2, vT0+1, ldsB)
-
-		// tiSafe * 24576 + d*4 (6144 * 4 = 24576 B per token!)
 		a.VAddNcU32(vT0+4, sT0, vT0+0)
 		a.VCmpGtU32(sT, vT0+4)
 		a.VCndMaskB32E64(vT0+4, rdna4.SImm(0), rdna4.VReg(vT0+4), rdna4.RegVccLo)
@@ -573,7 +577,21 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 		a.VAddNcU32(vT0+4, rdna4.VReg(vT0+4), vDOffB)
 		a.SClause(3)
 		for nt := uint32(0); nt < 4; nt++ {
-			a.GlobalLoadB32Ex(vPref0+nt, vT0+4, sPtrLo, int32(nt*64), rdna4.THLoadNT, rdna4.ScopeCU)
+			a.GlobalLoadB32Ex(vDst+nt, vT0+4, sPtrLo, int32(nt*64), rdna4.THLoadNT, rdna4.ScopeCU)
+		}
+	}
+	emitZLoads(vPref0, 0)
+
+	for e := uint32(0); e < 8; e++ {
+		curZ, nxtZ := uint32(vPref0), uint32(vPref1)
+		if e&1 == 1 {
+			curZ, nxtZ = vPref1, vPref0
+		}
+		a.VAddNcU32(vT0+0, rdna4.SImm(e), vRiBase) // ri
+		a.VLshlrevB32(vT0+1, rdna4.SImm(3), vT0+0) // ri * 8 B
+		a.DSLoadB64(vT0+2, vT0+1, ldsB)
+		if e+1 < 8 {
+			emitZLoads(nxtZ, e+1)
 		}
 
 		a.SWaitDSCnt(0)
@@ -582,11 +600,15 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 		a.VSqrtF32(vT0+2, rdna4.VReg(vT0+2))
 		gdnEmitExactDiv(a, vT0+5, rdna4.SFltPos1, vT0+2, vT0+6, vT0+7, vT0+8) // invRMS
 
-		a.SWaitLoadCnt(0)
+		if e+1 < 8 {
+			a.SWaitLoadCnt(4)
+		} else {
+			a.SWaitLoadCnt(0)
+		}
 		for nt := uint32(0); nt < 4; nt++ {
 			vR := vO + nt*8 + e
 			// sigmoid(z) = rcp(1 + exp(-z)) matching IR!
-			a.VMulF32(vT0+6, sFNegLog2E, vPref0+nt)
+			a.VMulF32(vT0+6, sFNegLog2E, curZ+nt)
 			a.VExpF32(vT0+6, rdna4.VReg(vT0+6))
 			a.VAddF32(vT0+6, rdna4.SFltPos1, vT0+6)
 			a.VRcpF32(vT0+6, rdna4.VReg(vT0+6))
@@ -604,18 +626,21 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 	a.SCmpEqU32(sHi, rdna4.SImm(0))
 	a.SCBranchSCC0("do_hi1")
 
-	// hi == 0: store FP16 H0 -> ldsH0 (stride 256 B), barrier, loop to hi == 1!
+	// hi == 0: store FP16 H0 -> ldsH0 (stride 256 B), hoisted EXEC + SClause(3)!
 	for e := uint32(0); e < 8; e++ {
 		for nt := uint32(0); nt < 4; nt++ {
 			vR := vO + nt*8 + e
 			a.VMovB32DPP(vT0+0, vR, rdna4.DPPQuadPerm(1, 0, 3, 2))
 			a.VCvtF16F32E64(vT0+1, rdna4.VReg(vR))
 			a.VCvtF16F32E64(vT0+2, rdna4.VReg(vT0+0))
-			a.VPackB32F16(vT0+1, rdna4.VReg(vT0+1), rdna4.VReg(vT0+2))
-			a.SAndSaveExecB32(sSaveExec, sEvenMask)
-			a.DSStoreB32(vSmH0Base, vT0+1, ldsH0+uint16(e*256+nt*32))
-			a.SMovB32(rdna4.RegExecLo, sSaveExec)
+			a.VPackB32F16(vPref0+nt, rdna4.VReg(vT0+1), rdna4.VReg(vT0+2))
 		}
+		a.SAndSaveExecB32(sSaveExec, sEvenMask)
+		a.SClause(3)
+		for nt := uint32(0); nt < 4; nt++ {
+			a.DSStoreB32(vSmH0Base, vPref0+nt, ldsH0+uint16(e*256+nt*32))
+		}
+		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
 	a.SWaitDSCnt(0)
 	a.SBarrier()
@@ -643,15 +668,11 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 			a.VMaxNumF32(vT0+1, rdna4.VReg(vT0+1), vT0+2)
 			a.VMaxNumF32(vT0+0, rdna4.VReg(vT0+0), vT0+1)
 		}
-		a.VMovB32DPP(vT0+1, vT0+0, rdna4.DPPQuadPerm(1, 0, 3, 2))
+		a.VMaxNumF32DPP(vT0+0, vT0+0, vT0+0, rdna4.DPPQuadPerm(1, 0, 3, 2))
+		a.VMaxNumF32DPP(vT0+0, vT0+0, vT0+0, rdna4.DPPQuadPerm(2, 3, 0, 1))
+		a.VPermLane16B32(vT0+1, vT0+0, sPermX4Lo, sPermX4Hi)
 		a.VMaxNumF32(vT0+0, rdna4.VReg(vT0+0), vT0+1)
-		a.VMovB32DPP(vT0+1, vT0+0, rdna4.DPPQuadPerm(2, 3, 0, 1))
-		a.VMaxNumF32(vT0+0, rdna4.VReg(vT0+0), vT0+1)
-		a.DSBpermuteB32(vT0+1, vXor4, vT0+0)
-		a.SWaitDSCnt(0)
-		a.VMaxNumF32(vT0+0, rdna4.VReg(vT0+0), vT0+1)
-		a.DSBpermuteB32(vT0+1, vXor8, vT0+0)
-		a.SWaitDSCnt(0)
+		a.VPermLane16B32(vT0+1, vT0+0, sPermX8Lo, sPermX8Hi)
 		a.VMaxNumF32(vT0+0, rdna4.VReg(vT0+0), vT0+1)
 
 		a.SAndSaveExecB32(sSaveExec, sRowLeadMask)
@@ -696,7 +717,7 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 		a.Label(fmt.Sprintf("skip_sc_%d", e))
 
-		// Quantize H0 -> ldsM
+		// Quantize H0 -> ldsM (hoisted EXEC + SClause(3)!)
 		for nt := uint32(0); nt < 4; nt++ {
 			a.VLshrrevB32(vT0+6, rdna4.SImm(16), vPref0+nt)
 			a.VCndMaskB32E64(vT0+6, rdna4.VReg(vPref0+nt), rdna4.VReg(vT0+6), sOddMask)
@@ -710,16 +731,19 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 			a.VMovB32DPP(vT0+7, vT0+6, rdna4.DPPQuadPerm(1, 0, 3, 2))
 			a.VLshlAddU32(vT0+6, rdna4.VReg(vT0+7), rdna4.SImm(8), rdna4.VReg(vT0+6))
 			a.VMovB32DPP(vT0+7, vT0+6, rdna4.DPPQuadPerm(2, 3, 0, 1))
-			a.VLshlAddU32(vT0+6, rdna4.VReg(vT0+7), rdna4.SImm(16), rdna4.VReg(vT0+6))
-			a.SAndSaveExecB32(sSaveExec, sPackMask)
-			a.DSStoreB32(vSmS8Base, vT0+6, ldsM+uint16(e*128+nt*16))
-			a.SMovB32(rdna4.RegExecLo, sSaveExec)
+			a.VLshlAddU32(vPref1+nt, rdna4.VReg(vT0+7), rdna4.SImm(16), rdna4.VReg(vT0+6))
 		}
+		a.SAndSaveExecB32(sSaveExec, sPackMask)
+		a.SClause(3)
+		for nt := uint32(0); nt < 4; nt++ {
+			a.DSStoreB32(vSmS8Base, vPref1+nt, ldsM+uint16(e*128+nt*16))
+		}
+		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
-	// Quantize H1 -> ldsH0 (stride 128 B)
+	// Quantize H1 -> ldsH0 (stride 128 B, hoisted EXEC + SClause(3)!)
 	for e := uint32(0); e < 8; e++ {
 		for nt := uint32(0); nt < 4; nt++ {
 			a.VMulF32(vT0+6, rdna4.VReg(vO+nt*8+e), vInvSc+e)
@@ -731,11 +755,14 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 			a.VMovB32DPP(vT0+7, vT0+6, rdna4.DPPQuadPerm(1, 0, 3, 2))
 			a.VLshlAddU32(vT0+6, rdna4.VReg(vT0+7), rdna4.SImm(8), rdna4.VReg(vT0+6))
 			a.VMovB32DPP(vT0+7, vT0+6, rdna4.DPPQuadPerm(2, 3, 0, 1))
-			a.VLshlAddU32(vT0+6, rdna4.VReg(vT0+7), rdna4.SImm(16), rdna4.VReg(vT0+6))
-			a.SAndSaveExecB32(sSaveExec, sPackMask)
-			a.DSStoreB32(vSmS8Base, vT0+6, ldsH0+uint16(e*128+nt*16))
-			a.SMovB32(rdna4.RegExecLo, sSaveExec)
+			a.VLshlAddU32(vPref0+nt, rdna4.VReg(vT0+7), rdna4.SImm(16), rdna4.VReg(vT0+6))
 		}
+		a.SAndSaveExecB32(sSaveExec, sPackMask)
+		a.SClause(3)
+		for nt := uint32(0); nt < 4; nt++ {
+			a.DSStoreB32(vSmS8Base, vPref0+nt, ldsH0+uint16(e*128+nt*16))
+		}
+		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
 	a.SWaitDSCnt(0)
 	a.SBarrier()
@@ -782,7 +809,7 @@ func BuildGDNChunkOutNormS8RawSpec() rdna4.KernelSpec {
 	spec := rdna4.KernelSpec{
 		Name:          "GDNChunkOutNormS8",
 		VGPRCount:     104,
-		SGPRCount:     64,
+		SGPRCount:     72,
 		LDSBytes:      ldsBytes,
 		KernargSize:   104,
 		MaxWGSize:     localX,

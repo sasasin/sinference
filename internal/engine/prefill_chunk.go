@@ -1234,7 +1234,7 @@ func (e *Engine) cmdPrefillHCRead(cb *hsa.PM4Recorder, ps *prefillState, T int, 
 		LoAddr: ws.Lo.Addr, WUpAddr: ws.WFP16.Addr, XNF16Addr: ws.Buf10K.Addr,
 		XOutAddr: ws.X.Addr, XS8Addr: xS8BDA, XScaleAddr: xScBDA, T: uint32(T),
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, ps.pHCUpMixQ256, unsafe.Pointer(&pcUpMix), uint64(uint32(unsafe.Sizeof(pcUpMix))), uint32(cfg.D/256), uint32((T+63)/64), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, ps.pHCUpMixQ256, unsafe.Pointer(&pcUpMix), uint64(uint32(unsafe.Sizeof(pcUpMix))), uint32(cfg.D/256), uint32((T+127)/128), 1)
 	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
@@ -2239,7 +2239,11 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			}
 			_ = e.hsaCtx.RecordDispatch(e.cbA, pPrep, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), uint32(cfg.SSMTimeRank), uint32(nChunks), 1)
 			e.hsaCtx.RecordBarrierCompute(e.cbA)
-			_ = e.hsaCtx.RecordDispatch(e.cbA, pState, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), uint32(cfg.SSMTimeRank), 4, 1)
+			if pState == ps.pGDNChunkStateF16 {
+				_ = e.hsaCtx.RecordDispatch(e.cbA, pState, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), 4, uint32(cfg.SSMTimeRank), 1)
+			} else {
+				_ = e.hsaCtx.RecordDispatch(e.cbA, pState, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), uint32(cfg.SSMTimeRank), 4, 1)
+			}
 			e.hsaCtx.RecordBarrierCompute(e.cbA)
 			useFusedGDNS8 := e.optInFast && chkPad == 3 && (gl.ssmOut.typ == gguf.TypeQ8_0 || gl.ssmOut.typ == gguf.TypeQ6_K)
 			outS8BDA := wChunkBDA
