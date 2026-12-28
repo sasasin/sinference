@@ -421,6 +421,50 @@ void hsa_rt_queue_destroy(void* q) {
     if (q) p_hsa_queue_destroy((hsa_queue_t*)q);
 }
 
+int hsa_rt_queue_get_ring_info(void* qv, HsaQueueRingInfo* out) {
+    if (!qv || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    typedef struct {
+        hsa_queue_t       hsa_queue;
+        uint32_t          caps;
+        uint32_t          reserved1[3];
+        volatile uint64_t write_dispatch_id;
+        uint32_t          group_segment_aperture_base_hi;
+        uint32_t          private_segment_aperture_base_hi;
+        uint32_t          max_cu_id;
+        uint32_t          max_wave_id;
+        volatile uint64_t max_legacy_doorbell_dispatch_id_plus_1;
+        volatile uint32_t legacy_doorbell_lock;
+        uint32_t          reserved2[9];
+        volatile uint64_t read_dispatch_id;
+    } sinf_amd_queue_prefix_t;
+
+    typedef struct {
+        int64_t kind;
+        union {
+            volatile int64_t   value;
+            volatile uint64_t* hardware_doorbell_ptr;
+        };
+    } sinf_amd_signal_prefix_t;
+
+    _Static_assert(sizeof(hsa_queue_t) == 40, "hsa_queue_t size mismatch");
+    _Static_assert(offsetof(sinf_amd_queue_prefix_t, write_dispatch_id) == 56, "write_dispatch_id offset mismatch");
+    _Static_assert(offsetof(sinf_amd_queue_prefix_t, read_dispatch_id) == 128, "read_dispatch_id offset mismatch");
+
+    sinf_amd_queue_prefix_t* aq = (sinf_amd_queue_prefix_t*)qv;
+    out->base_address = (uint64_t)(uintptr_t)aq->hsa_queue.base_address;
+    out->size = aq->hsa_queue.size;
+    out->write_dispatch_id_addr = (uint64_t)(uintptr_t)&aq->write_dispatch_id;
+    out->read_dispatch_id_addr = (uint64_t)(uintptr_t)&aq->read_dispatch_id;
+    out->doorbell_signal_handle = aq->hsa_queue.doorbell_signal.handle;
+    if (out->doorbell_signal_handle != 0) {
+        sinf_amd_signal_prefix_t* sig = (sinf_amd_signal_prefix_t*)(uintptr_t)out->doorbell_signal_handle;
+        out->doorbell_kind = sig->kind;
+        out->doorbell_ptr = (uint64_t)(uintptr_t)sig->hardware_doorbell_ptr;
+    }
+    return 0;
+}
+
 static uint16_t make_aql_header(uint16_t pkt_type, int barrier, uint16_t acq, uint16_t rel) {
     uint16_t h = (pkt_type << HSA_PACKET_HEADER_TYPE);
     if (barrier) h |= (1u << HSA_PACKET_HEADER_BARRIER);

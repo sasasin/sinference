@@ -432,6 +432,7 @@ func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, ol
 	nSealToks := targetSealed - oldSealed
 	needBlocks := targetSealed / isa.SealKVBlockTokens
 	if growMean := sl.EstimateMeanGrowBytes(needBlocks); growMean > 0 {
+		e.ensureGTTBudget(growMean)
 		e.ensureSysRAMBudget(st, growMean, true)
 	}
 	if err := sl.EnsureMeanBlocks(e.hsaCtx, needBlocks); err != nil {
@@ -620,6 +621,7 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 		// Ensure backing buffers exist even at shortCtx so static 1-CB preRecChain47 has valid BDAs!
 		if ks.sysSegCount == 0 {
 			if growBytes := ks.EstimateSysGrowBytes(1); growBytes > 0 {
+				e.ensureGTTBudget(growBytes)
 				e.ensureSysRAMBudget(st, growBytes, true)
 			}
 			if err := ks.EnsureSysPages(e.hsaCtx, 1); err != nil {
@@ -628,6 +630,7 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 		}
 		if sl.meanBuf == nil {
 			if growMean := sl.EstimateMeanGrowBytes(2048); growMean > 0 {
+				e.ensureGTTBudget(growMean)
 				e.ensureSysRAMBudget(st, growMean, true)
 			}
 			if err := sl.EnsureMeanBlocks(e.hsaCtx, 2048); err != nil {
@@ -649,6 +652,7 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 			}
 			needBlocks := targetSealed / isa.SealKVBlockTokens
 			if growMean := sl.EstimateMeanGrowBytes(needBlocks); growMean > 0 {
+				e.ensureGTTBudget(growMean)
 				e.ensureSysRAMBudget(st, growMean, true)
 			}
 			if err := sl.EnsureMeanBlocks(e.hsaCtx, needBlocks); err != nil {

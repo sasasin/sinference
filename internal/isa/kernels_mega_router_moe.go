@@ -8,7 +8,7 @@ import (
 )
 
 // ExpertTableEntry is a 32-byte GPU-readable table entry mirroring Engine.expertLocs[layer*512 + eid].
-// BDAGate == 0 indicates an off-VRAM expert (CPU miss).
+// Bit 0 of BDAGate tags GTT-pinned TierRAM experts (all VRAM/GTT BDAs are >=64B aligned); BDAGate == 0 is CPU-only.
 type ExpertTableEntry struct {
 	BDAGate uint64
 	BDAUp   uint64
@@ -55,6 +55,7 @@ const (
 	GPURouterFlagSparse     uint32 = 0x200
 	GPURouterFlagIndirect   uint32 = 0x400
 	GPURouterFlagFastPacked uint32 = 0x800
+	GPURouterMaxGTTShift    uint32 = 16 // bits [23:16] = max unique GTT experts promoted to GPU per layer
 )
 
 // GPURouterPushConst is the 96-byte kernarg block for GPURouterPlanSpec.
@@ -121,6 +122,8 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 	smemTopWt := kb.DeclareSharedF32(maxSlots)
 	smemTokIdx := kb.DeclareSharedU32(maxSlots)
 	smemIsHit := kb.DeclareSharedU32(maxSlots)
+	smemIsGTT := kb.DeclareSharedU32(maxSlots)
+	smemAnyGTT := kb.DeclareSharedU32(1)
 	smemHitIdx := kb.DeclareSharedU32(maxSlots)
 	smemBDAG := kb.DeclareSharedU64(maxSlots)
 	smemBDAU := kb.DeclareSharedU64(maxSlots)
@@ -143,6 +146,8 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 	vTotHits := kb.DeclareLocal(ir.TU32, kb.C0)
 	vNumUniq := kb.DeclareLocal(ir.TU32, kb.C0)
 	vMissCnt := kb.DeclareLocal(ir.TU32, kb.C0)
+	vPromoted := kb.DeclareLocal(ir.TU32, kb.C0)
+	vAlready := kb.DeclareLocal(ir.TU32, kb.C0)
 	var vLog [16]ir.LocalVar
 	if fastParallel {
 		for e := 0; e < 16; e++ {
@@ -285,6 +290,7 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 	useWinSeqDirect := kb.LogAnd(kb.LogOr(isSparse, isFastPacked), kb.INeU64(winSeqAddr, cZero64))
 
 	kb.If(kb.IEq(lid, kb.C0), func() {
+		kb.StoreShared(smemAnyGTT, kb.C0, kb.C0)
 		kb.IfElse(useWinSeqDirect, func() {
 			kb.StoreShared(smemNextSeq, kb.C0, kb.LoadU32(winSeqAddr, kb.C0, ir.MemSystemScope))
 		}, func() {
@@ -306,11 +312,50 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 		bdaU := kb.LoadU64(expTabAddr, kb.IAdd(eBase, kb.C1), ir.MemSystemScope)
 		bdaD := kb.LoadU64(expTabAddr, kb.IAdd(eBase, kb.C2), ir.MemSystemScope)
 
-		kb.StoreShared(smemBDAG, i, bdaG)
+		cleanBDAG := kb.ShlU64(kb.ShrU64(bdaG, kb.U64(1)), kb.U64(1))
+		nz := kb.INeU64(bdaG, cZero64)
+		isGTT := kb.INeU64(bdaG, cleanBDAG)
+		isVRAM := kb.LogAnd(nz, kb.IEqU64(bdaG, cleanBDAG))
+
+		kb.StoreShared(smemBDAG, i, cleanBDAG)
 		kb.StoreShared(smemBDAU, i, bdaU)
 		kb.StoreShared(smemBDAD, i, bdaD)
-		isHit := kb.INeU64(bdaG, cZero64)
-		kb.StoreShared(smemIsHit, i, kb.Select(isHit, kb.C1, kb.C0))
+		kb.StoreShared(smemIsHit, i, kb.Select(isVRAM, kb.C1, kb.C0))
+		kb.StoreShared(smemIsGTT, i, kb.Select(isGTT, kb.C1, kb.C0))
+		kb.If(isGTT, func() {
+			kb.StoreShared(smemAnyGTT, kb.C0, kb.C1)
+		})
+	})
+
+	kb.WorkgroupBarrier()
+
+	// Step 1.5: Optional hybrid GTT-Direct promotion (up to maxGTT unique GTT experts per layer).
+	// Multi-token hits on an already-promoted GTT expert reuse the same unique slot for free.
+	// Skipped in zero iterations when no selected expert is GTT-resident (smemAnyGTT == 0).
+	maxGTT := kb.BitAnd(kb.Shr(pcFlags, kb.U32(GPURouterMaxGTTShift)), c0xFF)
+	kb.If(kb.LogAnd(kb.IEq(lid, kb.C0), kb.LogAnd(kb.UGt(maxGTT, kb.C0), kb.INe(kb.LoadShared(smemAnyGTT, kb.C0), kb.C0))), func() {
+		kb.StoreLocal(vPromoted, kb.C0)
+		kb.ForU32(kb.C0, totalSlots, kb.C1, func(k ir.Val) {
+			kb.If(kb.INe(kb.LoadShared(smemIsGTT, k), kb.C0), func() {
+				kEid := kb.LoadShared(smemTopID, k)
+				kb.StoreLocal(vAlready, kb.C0)
+				kb.ForU32(kb.C0, k, kb.C1, func(j ir.Val) {
+					jProm := kb.LogAnd(kb.INe(kb.LoadShared(smemIsHit, j), kb.C0), kb.IEq(kb.LoadShared(smemTopID, j), kEid))
+					kb.If(jProm, func() {
+						kb.StoreLocal(vAlready, kb.C1)
+					})
+				})
+				kb.IfElse(kb.INe(kb.LoadLocal(vAlready), kb.C0), func() {
+					kb.StoreShared(smemIsHit, k, kb.C1)
+				}, func() {
+					p := kb.LoadLocal(vPromoted)
+					kb.If(kb.ULt(p, maxGTT), func() {
+						kb.StoreShared(smemIsHit, k, kb.C1)
+						kb.StoreLocal(vPromoted, kb.IAdd(p, kb.C1))
+					})
+				})
+			})
+		})
 	})
 
 	kb.WorkgroupBarrier()
@@ -457,7 +502,7 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 			kb.StoreU32(hdrAddr, kb.C0, totHits)
 			kb.StoreU32(hdrAddr, kb.C1, numUniq)
 			kb.StoreU32(hdrAddr, kb.C2, dynT)
-			kb.StoreU32(hdrAddr, kb.C3, missCnt)
+			kb.StoreU32(hdrAddr, kb.C3, missCnt, ir.MemSystemScope)
 
 			c160 := kb.U32(160)
 			c40 := kb.U32(40)
@@ -508,7 +553,7 @@ func GPURouterPlanSpec(batchT int) rdna4.KernelSpec {
 			kb.StoreU32(hdrAddr, kb.C0, totHits)
 			kb.StoreU32(hdrAddr, kb.C1, kb.C0)
 			kb.StoreU32(hdrAddr, kb.C2, dynT)
-			kb.StoreU32(hdrAddr, kb.C3, missCnt)
+			kb.StoreU32(hdrAddr, kb.C3, missCnt, ir.MemSystemScope)
 
 			c160 := kb.U32(160)
 			c9 := kb.U32(9)

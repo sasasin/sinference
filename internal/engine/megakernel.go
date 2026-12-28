@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -37,6 +38,34 @@ func (e *Engine) currentSyncMode() int {
 	default:
 		return syncModeFast
 	}
+}
+
+// gttMaxExpertsForLayer returns the max unique GTT-pinned TierRAM experts promoted to GPU for layer l.
+// Override with SINFERENCE_GTT_MAX_EXPERTS (0 disables GTT promotion; 1..255 sets a uniform per-layer cap).
+func (e *Engine) gttMaxExpertsForLayer(l, T int) uint32 {
+	if s := os.Getenv("SINFERENCE_GTT_MAX_EXPERTS"); s != "" {
+		if v, err := strconv.Atoi(s); err == nil && v >= 0 {
+			if v > 255 {
+				v = 255
+			}
+			return uint32(v)
+		}
+	}
+	if T <= 1 {
+		return 2
+	}
+	if T <= 7 {
+		return 0
+	}
+	return 4
+}
+
+func (e *Engine) gttConfigKey() string {
+	return os.Getenv("SINFERENCE_GTT_MAX_EXPERTS")
+}
+
+func (e *Engine) hasAnyGTTEnabled(T int) bool {
+	return e.gttMaxExpertsForLayer(0, T) > 0
 }
 
 type megaState struct {
@@ -91,11 +120,13 @@ type megaState struct {
 	preRecChain47Rec          [MaxBatchT][3]bool
 	preRecChain47SysID        [MaxBatchT][3]uint64
 	preRecChain47SyncMode     [MaxBatchT][3]int
+	preRecChain47GTTKey       [MaxBatchT][3]string
 	preRecChain47Long         [MaxBatchT][3]*hsa.PM4Recorder
 	preRecChain47LongRec      [MaxBatchT][3]bool
 	preRecChain47LongSysID    [MaxBatchT][3]uint64
 	preRecChain47LongIdxID    [MaxBatchT][3]uint64
 	preRecChain47LongSyncMode [MaxBatchT][3]int
+	preRecChain47LongGTTKey   [MaxBatchT][3]string
 }
 
 func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) error {
@@ -484,12 +515,13 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 		}
 	}
 	syncMode := e.currentSyncMode()
+	gttKey := e.gttConfigKey()
 	if !longCtxGPU {
-		if ms.preRecChain47Rec[bt-1][mode] && ms.preRecChain47SysID[bt-1][mode] == sysSig && ms.preRecChain47SyncMode[bt-1][mode] == syncMode {
+		if ms.preRecChain47Rec[bt-1][mode] && ms.preRecChain47SysID[bt-1][mode] == sysSig && ms.preRecChain47SyncMode[bt-1][mode] == syncMode && ms.preRecChain47GTTKey[bt-1][mode] == gttKey {
 			return nil
 		}
 	} else {
-		if ms.preRecChain47LongRec[bt-1][mode] && ms.preRecChain47LongSysID[bt-1][mode] == sysSig && ms.preRecChain47LongIdxID[bt-1][mode] == idxSig && ms.preRecChain47LongSyncMode[bt-1][mode] == syncMode {
+		if ms.preRecChain47LongRec[bt-1][mode] && ms.preRecChain47LongSysID[bt-1][mode] == sysSig && ms.preRecChain47LongIdxID[bt-1][mode] == idxSig && ms.preRecChain47LongSyncMode[bt-1][mode] == syncMode && ms.preRecChain47LongGTTKey[bt-1][mode] == gttKey {
 			return nil
 		}
 	}
@@ -513,7 +545,7 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 	e.hsaCtx.RecordBarrierHostToCompute(cb)
 	e.cmdMegaGDNPartADyn(cb, sess, 0, bt, commit, false)
 	e.hsaCtx.RecordBarrierCompute(cb)
-	e.cmdGPURouterAndIndirectMoE(cb, 0, bt)
+	e.cmdGPURouterAndIndirectMoEEx(cb, 0, bt, e.gttMaxExpertsForLayer(0, bt)<<isa.GPURouterMaxGTTShift, 0)
 	_ = e.hsaCtx.RecordWaitEventHost(cb, ms.layerEv[0])
 	if cfg.PLELayer < cfg.BlockCount && e.layers[cfg.PLELayer].hasPLE {
 		pl := &e.layers[cfg.PLELayer]
@@ -561,8 +593,16 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 			rtrFlags = isa.GPURouterFlagIndirect
 			winSeqBDA = ms.winSeqBuf.Addr
 		}
+		rtrFlags |= e.gttMaxExpertsForLayer(l, bt) << isa.GPURouterMaxGTTShift
 		recordLayerWait := func() {
-			if syncMode == syncModeEvent || syncMode == syncModeFast {
+			if syncMode == syncModeFast {
+				pIdx := cb.CondExecBegin(ms.moeHdrBuf.Addr + 12) // skip 1-wave wait kernel on 0-miss layers (~0.26 us)
+				_ = e.hsaCtx.RecordWaitEventHost(cb, ms.layerEv[l])
+				cb.CondExecEnd(pIdx)
+				cb.CSPartialFlush()
+				return
+			}
+			if syncMode == syncModeEvent {
 				_ = e.hsaCtx.RecordWaitEventHost(cb, ms.layerEv[l])
 				return
 			}
@@ -710,12 +750,14 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 		ms.preRecChain47Rec[bt-1][mode] = true
 		ms.preRecChain47SysID[bt-1][mode] = sysSig
 		ms.preRecChain47SyncMode[bt-1][mode] = syncMode
+		ms.preRecChain47GTTKey[bt-1][mode] = gttKey
 	} else {
 		ms.preRecChain47Long[bt-1][mode] = cb
 		ms.preRecChain47LongRec[bt-1][mode] = true
 		ms.preRecChain47LongSysID[bt-1][mode] = sysSig
 		ms.preRecChain47LongIdxID[bt-1][mode] = idxSig
 		ms.preRecChain47LongSyncMode[bt-1][mode] = syncMode
+		ms.preRecChain47LongGTTKey[bt-1][mode] = gttKey
 	}
 	return nil
 }
@@ -1038,11 +1080,18 @@ func (e *Engine) syncExpertTableEntry(flat int) {
 		return
 	}
 	loc := &e.expertLocs[flat]
-	if loc.Tier == TierVRAM {
+	if loc.Tier == TierVRAM && loc.BDAGate != 0 {
 		e.mega.hExpTable[flat] = isa.ExpertTableEntry{
 			BDAGate: loc.BDAGate,
 			BDAUp:   loc.BDAUp,
 			BDADown: loc.BDADown,
+		}
+	} else if loc.Tier == TierRAM && loc.GTTBDAGate != 0 {
+		// Tag GTT-pinned TierRAM experts in bit 0 of BDAGate (BDAs are >=64B aligned).
+		e.mega.hExpTable[flat] = isa.ExpertTableEntry{
+			BDAGate: loc.GTTBDAGate | 1,
+			BDAUp:   loc.GTTBDAUp,
+			BDADown: loc.GTTBDADown,
 		}
 	} else {
 		e.mega.hExpTable[flat] = isa.ExpertTableEntry{}
@@ -1056,18 +1105,35 @@ func (e *Engine) syncAllExpertTable() {
 	}
 	e.locMu.RLock()
 	for flat := range e.expertLocs {
-		loc := &e.expertLocs[flat]
-		if loc.Tier == TierVRAM {
-			e.mega.hExpTable[flat] = isa.ExpertTableEntry{
-				BDAGate: loc.BDAGate,
-				BDAUp:   loc.BDAUp,
-				BDADown: loc.BDADown,
-			}
-		} else {
-			e.mega.hExpTable[flat] = isa.ExpertTableEntry{}
-		}
+		e.syncExpertTableEntry(flat)
 	}
 	e.locMu.RUnlock()
+}
+
+// flushExpTableDirty publishes deferred background GTT/tier updates into hExpTable at GPU-idle window boundaries.
+func (e *Engine) flushExpTableDirty() {
+	if e.mega == nil {
+		return
+	}
+	if e.expTableDirty.Swap(false) {
+		e.locMu.Lock()
+		e.pendingExpSync = e.pendingExpSync[:0]
+		e.hasPendingExpSync.Store(false)
+		for flat := range e.expertLocs {
+			e.syncExpertTableEntry(flat)
+		}
+		e.locMu.Unlock()
+		return
+	}
+	if !e.hasPendingExpSync.Swap(false) {
+		return
+	}
+	e.locMu.Lock()
+	for _, flat := range e.pendingExpSync {
+		e.syncExpertTableEntry(flat)
+	}
+	e.pendingExpSync = e.pendingExpSync[:0]
+	e.locMu.Unlock()
 }
 
 // cmdFusedHCRead runs full-grid zero-global-barrier HC Read for ANY T in 1..16:
@@ -1485,8 +1551,14 @@ func (e *Engine) waitDoorbellAndRunCPUMissesIndirect(l int, T int, winSeq uint32
 		e.GPUProf.RecordCPU("Decode/Doorbell", "DoorbellSpinWait", float64(time.Since(tSpin).Microseconds()))
 	}
 	missCnt := int(ro.MissCount)
-	e.Metrics.ExpertVRAMHits.Add(int64(ro.TotalHits))
-	e.Metrics.ExpertRAMMisses.Add(int64(missCnt))
+	if e.hasAnyGTTEnabled(T) {
+		vH, nV := e.countChosenTierStats(l, T)
+		e.Metrics.ExpertVRAMHits.Add(vH)
+		e.Metrics.ExpertRAMMisses.Add(nV)
+	} else {
+		e.Metrics.ExpertVRAMHits.Add(int64(ro.TotalHits))
+		e.Metrics.ExpertRAMMisses.Add(int64(missCnt))
+	}
 	if missCnt == 0 {
 		return // GPU bypassed WaitCPUMiss via IndirectWait={0,1,1}; zero vkSetEvent, deferred adapt.RecordAccess!
 	}
@@ -1544,16 +1616,48 @@ func (e *Engine) runSparseCPUMissLoop(T int, winSeq uint32, prof *DecodeProfile)
 	}
 }
 
+func (e *Engine) countChosenTierStats(l, T int) (vramHits, nonVRAM int64) {
+	ro := e.mega.hRouteOut[l]
+	baseFlat := l * e.Cfg.ExpertCount
+	nCh := T * 10
+	e.locMu.RLock()
+	for i := 0; i < nCh; i++ {
+		if e.expertLocs[baseFlat+int(ro.ChosenEID[i])].Tier == TierVRAM {
+			vramHits++
+		} else {
+			nonVRAM++
+		}
+	}
+	e.locMu.RUnlock()
+	return vramHits, nonVRAM
+}
+
 func (e *Engine) recordDeferredAdaptAndMetrics(T int, recordMetricsLayers1to47 bool) {
 	ms := e.mega
 	cfg := &e.Cfg
 	nCh := T * 10
 	if recordMetricsLayers1to47 {
 		var hits, misses int64
-		for l := 1; l < cfg.BlockCount; l++ {
-			ro := ms.hRouteOut[l]
-			hits += int64(ro.TotalHits)
-			misses += int64(ro.MissCount)
+		if e.hasAnyGTTEnabled(T) {
+			e.locMu.RLock()
+			for l := 1; l < cfg.BlockCount; l++ {
+				ro := ms.hRouteOut[l]
+				baseFlat := l * cfg.ExpertCount
+				for i := 0; i < nCh; i++ {
+					if e.expertLocs[baseFlat+int(ro.ChosenEID[i])].Tier == TierVRAM {
+						hits++
+					} else {
+						misses++
+					}
+				}
+			}
+			e.locMu.RUnlock()
+		} else {
+			for l := 1; l < cfg.BlockCount; l++ {
+				ro := ms.hRouteOut[l]
+				hits += int64(ro.TotalHits)
+				misses += int64(ro.MissCount)
+			}
 		}
 		e.Metrics.ExpertVRAMHits.Add(hits)
 		e.Metrics.ExpertRAMMisses.Add(misses)
@@ -1596,9 +1700,14 @@ func (e *Engine) waitDoorbellAndRunCPUMissesFull(l int, T int, prof *DecodeProfi
 	}
 
 	missCnt := int(ro.MissCount)
-	totHits := int64(ro.TotalHits)
-	e.Metrics.ExpertVRAMHits.Add(totHits)
-	e.Metrics.ExpertRAMMisses.Add(int64(missCnt))
+	if e.hasAnyGTTEnabled(T) {
+		vH, nV := e.countChosenTierStats(l, T)
+		e.Metrics.ExpertVRAMHits.Add(vH)
+		e.Metrics.ExpertRAMMisses.Add(nV)
+	} else {
+		e.Metrics.ExpertVRAMHits.Add(int64(ro.TotalHits))
+		e.Metrics.ExpertRAMMisses.Add(int64(missCnt))
+	}
 
 	// Unblock GPU VkEvent IMMEDIATELY when missCnt == 0 (before CPU-side RecordAccess!) so next layer starts with ~0 stall!
 	if !deferSignal && missCnt == 0 && l < len(ms.layerEv) && ms.layerEv[l] != nil {

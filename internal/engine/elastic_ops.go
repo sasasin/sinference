@@ -142,6 +142,123 @@ func ReadSysfsVRAM() (totalBytes, usedBytes, freeBytes uint64, ok bool) {
 	return totalBytes, usedBytes, freeBytes, ok
 }
 
+// ReadSysfsGTT queries Linux AMDGPU sysfs mem_info_gtt_{total,used} for the discrete GPU
+// with the largest VRAM capacity (falling back to largest GTT total if VRAM sysfs is absent).
+func ReadSysfsGTT() (totalBytes, usedBytes, freeBytes uint64, ok bool) {
+	matches, err := filepath.Glob("/sys/class/drm/card*/device/mem_info_gtt_total")
+	if err != nil || len(matches) == 0 {
+		return 0, 0, 0, false
+	}
+	var bestVRAM uint64
+	for _, totPath := range matches {
+		bTot, err := os.ReadFile(totPath)
+		if err != nil {
+			continue
+		}
+		tot, err := strconv.ParseUint(strings.TrimSpace(string(bTot)), 10, 64)
+		if err != nil || tot == 0 {
+			continue
+		}
+		usedPath := strings.TrimSuffix(totPath, "total") + "used"
+		bUsed, err := os.ReadFile(usedPath)
+		if err != nil {
+			continue
+		}
+		used, err := strconv.ParseUint(strings.TrimSpace(string(bUsed)), 10, 64)
+		if err != nil {
+			continue
+		}
+		var vram uint64
+		vramPath := strings.TrimSuffix(totPath, "gtt_total") + "vram_total"
+		if bV, errV := os.ReadFile(vramPath); errV == nil {
+			vram, _ = strconv.ParseUint(strings.TrimSpace(string(bV)), 10, 64)
+		}
+		if !ok || vram > bestVRAM || (vram == bestVRAM && tot > totalBytes) {
+			bestVRAM = vram
+			totalBytes = tot
+			usedBytes = used
+			if tot > used {
+				freeBytes = tot - used
+			} else {
+				freeBytes = 0
+			}
+			ok = true
+		}
+	}
+	return totalBytes, usedBytes, freeBytes, ok
+}
+
+const (
+	gttLockHeadroomBytes    uint64 = 4 << 30 // 4 GiB free GTT headroom before pinning another 512 MiB RAMSegment
+	gttRuntimeHeadroomBytes uint64 = 2 << 30 // 2 GiB free GTT headroom enforced before KV GTT growth
+)
+
+func (e *Engine) canLockRAMSegmentGTT() bool {
+	if _, _, gttFree, ok := ReadSysfsGTT(); ok && gttFree < SegmentBytes+gttLockHeadroomBytes {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) unlockColdestRAMGTTLocked() (uint64, bool) {
+	if e.adapt != nil {
+		e.adapt.FlushPending(e)
+	}
+	e.stopPhase2RAMLocked()
+	if e.hsaCtx != nil {
+		_ = e.hsaCtx.WaitIdle()
+	}
+	for i := len(e.ramSegs) - 1; i >= 0; i-- {
+		seg := e.ramSegs[i]
+		if seg == nil || seg.GTTBuf == nil {
+			continue
+		}
+		e.locMu.Lock()
+		for flat := range e.expertLocs {
+			loc := &e.expertLocs[flat]
+			if loc.Tier == TierRAM && loc.SegIdx == i {
+				loc.GTTBDAGate, loc.GTTBDAUp, loc.GTTBDADown = 0, 0, 0
+				e.syncExpertTableEntry(flat)
+			}
+		}
+		seg.UnlockGTT()
+		e.locMu.Unlock()
+		return SegmentBytes, true
+	}
+	return 0, false
+}
+
+// ensureGTTBudget unpins the coldest Tier-2 RAMSegment GTT mappings (keeping Mem warm for CPU AVX2)
+// when TTM GTT headroom would drop below gttRuntimeHeadroomBytes during KV GTT expansion.
+func (e *Engine) ensureGTTBudget(needBytes uint64) {
+	if e == nil {
+		return
+	}
+	_, _, gttFree, ok := ReadSysfsGTT()
+	if !ok || gttFree >= needBytes+gttRuntimeHeadroomBytes {
+		return
+	}
+	e.elasticMu.Lock()
+	unpinned := 0
+	for {
+		_, _, freeNow, okNow := ReadSysfsGTT()
+		if !okNow || freeNow >= needBytes+gttRuntimeHeadroomBytes {
+			break
+		}
+		freed, okUn := e.unlockColdestRAMGTTLocked()
+		if !okUn || freed == 0 {
+			break
+		}
+		unpinned++
+	}
+	e.elasticMu.Unlock()
+	if unpinned > 0 && diag.Enabled(diag.Elastic) {
+		_, _, freeAfter, _ := ReadSysfsGTT()
+		diag.Printf(diag.Elastic, "[elastic] event=unlock_gtt trigger=gtt_budget segs=%d gtt_free_mib=%d->%d need_mib=%d",
+			unpinned, gttFree>>20, freeAfter>>20, needBytes>>20)
+	}
+}
+
 func ceilSegmentBytes(bytes uint64) uint64 {
 	if bytes == 0 {
 		return 0
@@ -884,6 +1001,7 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 				loc.SegIdx = spID
 				loc.Offset = off
 				loc.BDAGate, loc.BDAUp, loc.BDADown = 0, 0, 0
+				loc.GTTBDAGate, loc.GTTBDAUp, loc.GTTBDADown = 0, 0, 0
 				loc.PtrGate = unsafe.Pointer(&spSeg.Mem[off])
 				loc.PtrUp = unsafe.Pointer(&spSeg.Mem[off+it.aG])
 				loc.PtrDown = unsafe.Pointer(&spSeg.Mem[off+it.aG+it.aU])
@@ -921,6 +1039,7 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 			loc.SegIdx = -1
 			loc.Offset = 0
 			loc.BDAGate, loc.BDAUp, loc.BDADown = 0, 0, 0
+			loc.GTTBDAGate, loc.GTTBDAUp, loc.GTTBDADown = 0, 0, 0
 			loc.PtrGate, loc.PtrUp, loc.PtrDown = pG, pU, pD
 		}
 		e.locMu.Unlock()
@@ -1132,7 +1251,9 @@ func (e *Engine) restoreOneContiguousSpillLocked() (restored int, ok bool, err e
 		loc.BDAGate = b.Addr + it.off
 		loc.BDAUp = b.Addr + it.off + it.aG
 		loc.BDADown = b.Addr + it.off + it.aG + it.aU
+		loc.GTTBDAGate, loc.GTTBDAUp, loc.GTTBDADown = 0, 0, 0
 		loc.PtrGate, loc.PtrUp, loc.PtrDown = nil, nil, nil
+		e.syncExpertTableEntry(it.flat)
 	}
 	e.locMu.Unlock()
 	if e.pfAutoSpilledSegs > 0 {
@@ -1453,7 +1574,9 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 		loc.BDAGate = b.Addr + p.off
 		loc.BDAUp = b.Addr + p.off + p.cand.aG
 		loc.BDADown = b.Addr + p.off + p.cand.aG + p.cand.aU
+		loc.GTTBDAGate, loc.GTTBDAUp, loc.GTTBDADown = 0, 0, 0
 		loc.PtrGate, loc.PtrUp, loc.PtrDown = nil, nil, nil
+		e.syncExpertTableEntry(p.cand.flat)
 	}
 	e.locMu.Unlock()
 
@@ -1886,6 +2009,9 @@ func (e *Engine) shrinkColdestRegularRAMLocked() (uint64, bool) {
 		e.adapt.FlushPending(e)
 	}
 	e.stopPhase2RAMLocked()
+	if e.hsaCtx != nil {
+		_ = e.hsaCtx.WaitIdle()
+	}
 	for i := len(e.ramSegs) - 1; i >= 0; i-- {
 		seg := e.ramSegs[i]
 		if seg == nil || seg.Mem == nil {
@@ -1901,7 +2027,9 @@ func (e *Engine) shrinkColdestRegularRAMLocked() (uint64, bool) {
 				loc.Tier = TierSSD
 				loc.SegIdx = -1
 				loc.Offset = 0
+				loc.GTTBDAGate, loc.GTTBDAUp, loc.GTTBDADown = 0, 0, 0
 				loc.PtrGate, loc.PtrUp, loc.PtrDown = pG, pU, pD
+				e.syncExpertTableEntry(flat)
 			}
 		}
 		seg.Free()
@@ -2032,8 +2160,12 @@ func (e *Engine) GrowRAMOneSegment() (loadedExperts int, err error) {
 		return 0, v.(error)
 	}
 
+	if e.canLockRAMSegmentGTT() {
+		_ = newSeg.LockGTT(e.hsaCtx)
+	}
 	e.locMu.Lock()
 	segMeta.Mem = newSeg.Mem
+	segMeta.GTTBuf = newSeg.GTTBuf
 	for _, ent := range plan {
 		loc := &e.expertLocs[ent.flat]
 		if loc.Tier == TierSSD {
@@ -2044,6 +2176,10 @@ func (e *Engine) GrowRAMOneSegment() (loadedExperts int, err error) {
 			loc.PtrGate = unsafe.Pointer(&dst[0])
 			loc.PtrUp = unsafe.Pointer(&dst[ent.aG])
 			loc.PtrDown = unsafe.Pointer(&dst[ent.aG+ent.aU])
+			loc.GTTBDAGate = segMeta.GTTAddrOf(loc.PtrGate)
+			loc.GTTBDAUp = segMeta.GTTAddrOf(loc.PtrUp)
+			loc.GTTBDADown = segMeta.GTTAddrOf(loc.PtrDown)
+			e.syncExpertTableEntry(ent.flat)
 			loadedExperts++
 		}
 	}

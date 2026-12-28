@@ -1201,6 +1201,7 @@ func (e *Engine) ensureKVWritePages(st *SessionState, l int, basePos, T int) (pS
 	pStart = basePos / 4
 	pEnd = (basePos + T - 1) / 4
 	if growBytes := ks.EstimateSysGrowBytes(pEnd + 1); growBytes > 0 {
+		e.ensureGTTBudget(growBytes)
 		e.ensureSysRAMBudget(st, growBytes, true)
 	}
 	if err := ks.EnsureSysPages(e.hsaCtx, pEnd+1); err != nil {

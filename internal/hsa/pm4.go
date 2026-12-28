@@ -23,11 +23,18 @@ const (
 	pkt3Nop              uint32 = 0x10
 	pkt3DispatchDirect   uint32 = 0x15
 	pkt3DispatchIndirect uint32 = 0x16
+	pkt3CondExec         uint32 = 0x22
 	pkt3WriteData        uint32 = 0x37
+	pkt3WaitRegMem       uint32 = 0x3C
 	pkt3EventWrite       uint32 = 0x46
 	pkt3ReleaseMem       uint32 = 0x49
 	pkt3AcquireMem       uint32 = 0x58
 	pkt3SetSHReg         uint32 = 0x76
+
+	// PACKET3_WAIT_REG_MEM comparison functions (gfx1201 / nvd.h)
+	WaitRegMemFuncEq uint32 = 3
+	WaitRegMemFuncNe uint32 = 4
+	WaitRegMemFuncGe uint32 = 5
 
 	// Compute SH register offsets relative to PACKET3_SET_SH_REG_START (0x2C00), GC_BASE = 0x1260:
 	//   shOff(reg) = (reg + 0x1260) - 0x2C00 = reg - 0x19A0
@@ -199,6 +206,55 @@ func (r *PM4Recorder) WriteData64(gpuAddr uint64, val uint64) {
 		uint32(val&0xFFFFFFFF),
 		uint32(val>>32),
 	)
+}
+
+func (r *PM4Recorder) resetSHCache() {
+	r.lastEntryVA = 0
+	r.lastRsrc1 = 0
+	r.lastRsrc2 = 0
+	r.lastRsrc3 = 0
+	r.lastWGX, r.lastWGY, r.lastWGZ = 0, 0, 0
+}
+
+// WaitRegMem emits PACKET3_WAIT_REG_MEM (MEM_SPACE=1, OPERATION=0, ENGINE=0/ME)
+// so the Compute MEC waits in hardware until (*gpuAddr & mask) <fn> ref.
+func (r *PM4Recorder) WaitRegMem(gpuAddr uint64, fn, ref, mask, pollInterval uint32, bypassCache bool) {
+	if pollInterval == 0 {
+		pollInterval = 10
+	}
+	ctrl := (fn & 0x7) | (1 << 4) // MEM_SPACE=1 (memory), OPERATION=0 (wait), ENGINE=0 (ME)
+	if bypassCache {
+		ctrl |= 3 << 25 // CACHE_POLICY=BYPASS
+	}
+	r.emit(
+		pm4Pkt3(pkt3WaitRegMem, 6),
+		ctrl,
+		uint32(gpuAddr&0xFFFFFFFC),
+		uint32(gpuAddr>>32),
+		ref,
+		mask,
+		pollInterval,
+	)
+}
+
+// CondExecBegin emits PACKET3_COND_EXEC skipping all following dwords until CondExecEnd
+// when *condAddr == 0. Returns the dword index to pass to CondExecEnd.
+func (r *PM4Recorder) CondExecBegin(condAddr uint64) int {
+	r.resetSHCache()
+	r.emit(
+		pm4Pkt3(pkt3CondExec, 4),
+		uint32(condAddr&0xFFFFFFFC),
+		uint32(condAddr>>32),
+		0,
+		0, // patched by CondExecEnd
+	)
+	return len(r.dw) - 1
+}
+
+// CondExecEnd patches the skip dword count for a matching CondExecBegin block.
+func (r *PM4Recorder) CondExecEnd(patchIdx int) {
+	r.dw[patchIdx] = uint32(len(r.dw) - 1 - patchIdx)
+	r.resetSHCache()
 }
 
 // WriteTimestamp emits PACKET3_RELEASE_MEM (BOTTOM_OF_PIPE_TS, DATA_SEL=3) to

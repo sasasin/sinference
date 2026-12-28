@@ -638,6 +638,36 @@ type Queue struct {
 	sig *Signal // reusable sync signal
 }
 
+// QueueRingInfo exposes raw AQL ring and doorbell metadata for low-level GPU scheduling probes.
+type QueueRingInfo struct {
+	BaseAddress         uint64
+	Size                uint32
+	WriteDispatchIDAddr uint64
+	ReadDispatchIDAddr  uint64
+	DoorbellSignal      uint64
+	DoorbellKind        int64
+	DoorbellPtr         uint64
+}
+
+func (q *Queue) RingInfo() (QueueRingInfo, error) {
+	if q == nil || q.ptr == nil {
+		return QueueRingInfo{}, fmt.Errorf("hsa.Queue.RingInfo: nil queue")
+	}
+	var ri C.HsaQueueRingInfo
+	if C.hsa_rt_queue_get_ring_info(q.ptr, &ri) != 0 {
+		return QueueRingInfo{}, fmt.Errorf("hsa.Queue.RingInfo failed")
+	}
+	return QueueRingInfo{
+		BaseAddress:         uint64(ri.base_address),
+		Size:                uint32(ri.size),
+		WriteDispatchIDAddr: uint64(ri.write_dispatch_id_addr),
+		ReadDispatchIDAddr:  uint64(ri.read_dispatch_id_addr),
+		DoorbellSignal:      uint64(ri.doorbell_signal_handle),
+		DoorbellKind:        int64(ri.doorbell_kind),
+		DoorbellPtr:         uint64(ri.doorbell_ptr),
+	}, nil
+}
+
 func (c *Context) CreateQueue(size uint32, profiling bool) (*Queue, error) {
 	en := 0
 	if profiling {
