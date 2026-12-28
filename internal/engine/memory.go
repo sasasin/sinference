@@ -165,6 +165,23 @@ func (s *RAMSegment) GTTAddrOf(ptr unsafe.Pointer) uint64 {
 	return s.GTTBuf.Addr + uint64(off)
 }
 
+// GTTPtrOf translates a host pointer within s.Mem into its GPU-visible GTT unsafe.Pointer.
+func (s *RAMSegment) GTTPtrOf(ptr unsafe.Pointer) unsafe.Pointer {
+	if s == nil || s.GTTBuf == nil || len(s.Mem) == 0 || ptr == nil {
+		return nil
+	}
+	base := uintptr(unsafe.Pointer(&s.Mem[0]))
+	p := uintptr(ptr)
+	if p < base {
+		return nil
+	}
+	off := p - base
+	if off >= uintptr(len(s.Mem)) {
+		return nil
+	}
+	return unsafe.Add(s.GTTBuf.Ptr, off)
+}
+
 // spillExpertItem records one expert's verbatim offset inside a contiguous SpillSegment
 // so reclaimAutoSpilledPrefillVRAM can stream the entire 512 MiB segment back to VRAM in one shot.
 type spillExpertItem struct {

@@ -33,7 +33,7 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 		ProfilePath:        testProfile,
 		ESPPath:            testESP,
 		KeepVRAMMiB:        5120,
-		CopyRAMExperts:     false,
+		CopyRAMExperts:     os.Getenv("SINFERENCE_BENCH_COPY_RAM") == "1",
 		KVResidentCells:    32768,
 		KVQuant:            kvQuant,
 		MaxContextLength:   1048576, // 1M YaRN context
