@@ -626,19 +626,19 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 			if hm == 3 {
 				a.SBarrierSignal()
 			}
-			for e := uint32(0); e < 4; e++ {
-				a.VMulF32(vB0+e, rdna4.VReg(vA+e), vWSc0)
-				a.VMulF32(vB1+e, rdna4.VReg(vA+e), vWSc1)
+			for e := uint32(0); e < 4; e += 2 {
+				a.VDualMulF32(vB0+e, rdna4.VReg(vA+e), vWSc0, vB0+e+1, rdna4.VReg(vA+e+1), vWSc0)
+				a.VDualMulF32(vB1+e, rdna4.VReg(vA+e), vWSc1, vB1+e+1, rdna4.VReg(vA+e+1), vWSc1)
 			}
-			for e := uint32(0); e < 4; e++ {
-				a.VMulF32(vB0+4+e, rdna4.VReg(vANxt+e), vWSc0)
-				a.VMulF32(vB1+4+e, rdna4.VReg(vANxt+e), vWSc1)
+			for e := uint32(0); e < 4; e += 2 {
+				a.VDualMulF32(vB0+4+e, rdna4.VReg(vANxt+e), vWSc0, vB0+4+e+1, rdna4.VReg(vANxt+e+1), vWSc0)
+				a.VDualMulF32(vB1+4+e, rdna4.VReg(vANxt+e), vWSc1, vB1+4+e+1, rdna4.VReg(vANxt+e+1), vWSc1)
 			}
-			for e := uint32(0); e < 8; e++ {
-				a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vB0+e)
+			for e := uint32(0); e < 8; e += 2 {
+				a.VDualFmacF32(acc0+e, rdna4.VReg(c0+e), vB0+e, acc0+e+1, rdna4.VReg(c0+e+1), vB0+e+1)
 			}
-			for e := uint32(0); e < 8; e++ {
-				a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vB1+e)
+			for e := uint32(0); e < 8; e += 2 {
+				a.VDualFmacF32(acc1+e, rdna4.VReg(c1+e), vB1+e, acc1+e+1, rdna4.VReg(c1+e+1), vB1+e+1)
 			}
 			if hm == 3 {
 				a.SBarrierWait()
