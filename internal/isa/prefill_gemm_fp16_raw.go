@@ -63,6 +63,7 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 		sY2PtrLo, sY2PtrHi = 40, 41 // even-aligned
 		sIsSiLU         = 42
 		sRowScTileOff   = 43
+		sEvenMask       = 44
 	)
 
 	// VGPR layout (120 VGPRs -> W/SM=12 = 3 WGs/CU!):
@@ -422,10 +423,14 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 		a.SAddCoCiU32(sYPtrHi, sYHi, sTmp1)
 	}
 
-	// Branch by output mode (matching IR exact priority: isSplit48 > isOutF16 > hasRowSc > isAccum > F32NT)
+	// Branch by output mode (matching IR exact priority: isSplit48 > (rowSc+outF16) > isOutF16 > hasRowSc > isAccum > F32NT)
 	a.SAndB32(sTmp0, sFlags, rdna4.SImm(32))
 	a.SCmpLgU32(sTmp0, rdna4.SImm(0))
 	a.SCBranchSCC1("mode_split48")
+
+	a.SAndB32(sTmp0, sFlags, rdna4.SImm(20))
+	a.SCmpEqU32(sTmp0, rdna4.SImm(20))
+	a.SCBranchSCC1("mode_rowsc_f16")
 
 	a.SAndB32(sTmp0, sFlags, rdna4.SImm(4))
 	a.SCmpLgU32(sTmp0, rdna4.SImm(0))
@@ -558,6 +563,72 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 			a.VAddNcU32(vT3, rdna4.VReg(vT1), vA0+1)
 			a.GlobalStoreB32Ex(vT3, vT2, sYPtrLo, 0, rdna4.THStoreNT, rdna4.ScopeCU)
 			a.Label(fmt.Sprintf("m2_sk1_%d_%d", hm, e))
+			a.SMovB32(rdna4.RegExecLo, sSaveExec)
+		}
+	}
+	a.SBranch("epi_done")
+
+	// ---- Mode 2b: RowSc + OutF16 (Flags=20: Y_f16 = fp16(val * Y2[gRow]), NT; requires even N) ----
+	a.Label("mode_rowsc_f16")
+	a.SMovB32Lit(sEvenMask, 0x55555555)
+	a.SLshlB32(sYRowBytes, sN, rdna4.SImm(1)) // N * 2 bytes
+	emitSetYBase(sYRowBytes)
+	a.SLshlB32(sTmp0, sTileM, rdna4.SImm(2))
+	a.SLshrB32(sTmp1, sTileM, rdna4.SImm(30))
+	a.SAddCoU32(sY2PtrLo, sY2Lo, sTmp0)
+	a.SAddCoCiU32(sY2PtrHi, sY2Hi, sTmp1)
+
+	a.VLshlrevB32(vA0+0, rdna4.SImm(1), vB0+2) // gCol0 * 2 B
+	a.VLshlrevB32(vA0+1, rdna4.SImm(1), vB0+3) // gCol1 * 2 B
+	a.VCmpGtU32(sN, vB0+2)
+	a.SAndB32(sTmp0, rdna4.RegVccLo, sEvenMask) // evenCol0Ok
+	a.VCmpGtU32(sN, vB0+3)
+	a.SAndB32(sTmp1, rdna4.RegVccLo, sEvenMask) // evenCol1Ok
+
+	for hm := uint32(0); hm < 4; hm++ {
+		for e := uint32(0); e < 8; e++ {
+			a.VAddNcU32(vT0, rdna4.SImm(hm*16+e), vB1+0)
+			a.VCmpGtU32(sRowScTileOff, vT0)
+			a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+			a.SCBranchExecZ(fmt.Sprintf("m2f_skl_%d_%d", hm, e))
+			a.VLshlrevB32(vT1, rdna4.SImm(2), vT0)
+			a.GlobalLoadB32(vPrefA0+e, vT1, sY2PtrLo, 0)
+			a.Label(fmt.Sprintf("m2f_skl_%d_%d", hm, e))
+			a.SMovB32(rdna4.RegExecLo, sSaveExec)
+		}
+		a.SWaitLoadCnt(0)
+		for e := uint32(0); e < 8; e++ {
+			a.VAddNcU32(vT0, rdna4.SImm(hm*16+e), vB1+0)
+			a.VCmpGtU32(sRowScTileOff, vT0)
+			a.SMovB32(sTmp2, rdna4.RegVccLo) // rowOk
+			a.VMulLoU32(vT1, rdna4.VReg(vT0), sYRowBytes)
+
+			// Pack & store hn=0 pair
+			a.VMulF32(vT2, rdna4.VReg(vC+hm*16+e), vPrefA0+e)
+			a.VMovB32DPP(vT3, vT2, rdna4.DPPQuadPerm(1, 0, 3, 2))
+			a.VCvtF16F32E64(vT2, rdna4.VReg(vT2))
+			a.VCvtF16F32E64(vT3, rdna4.VReg(vT3))
+			a.VPackB32F16(vT2, rdna4.VReg(vT2), rdna4.VReg(vT3))
+			a.SAndB32(sSaveExec2, sTmp2, sTmp0)
+			a.SAndSaveExecB32(sSaveExec, sSaveExec2)
+			a.SCBranchExecZ(fmt.Sprintf("m2f_sk0_%d_%d", hm, e))
+			a.VAddNcU32(vT3, rdna4.VReg(vT1), vA0+0)
+			a.GlobalStoreB32Ex(vT3, vT2, sYPtrLo, 0, rdna4.THStoreNT, rdna4.ScopeCU)
+			a.Label(fmt.Sprintf("m2f_sk0_%d_%d", hm, e))
+			a.SMovB32(rdna4.RegExecLo, sSaveExec)
+
+			// Pack & store hn=1 pair
+			a.VMulF32(vT2, rdna4.VReg(vC+hm*16+8+e), vPrefA0+e)
+			a.VMovB32DPP(vT3, vT2, rdna4.DPPQuadPerm(1, 0, 3, 2))
+			a.VCvtF16F32E64(vT2, rdna4.VReg(vT2))
+			a.VCvtF16F32E64(vT3, rdna4.VReg(vT3))
+			a.VPackB32F16(vT2, rdna4.VReg(vT2), rdna4.VReg(vT3))
+			a.SAndB32(sSaveExec2, sTmp2, sTmp1)
+			a.SAndSaveExecB32(sSaveExec, sSaveExec2)
+			a.SCBranchExecZ(fmt.Sprintf("m2f_sk1_%d_%d", hm, e))
+			a.VAddNcU32(vT3, rdna4.VReg(vT1), vA0+1)
+			a.GlobalStoreB32Ex(vT3, vT2, sYPtrLo, 0, rdna4.THStoreNT, rdna4.ScopeCU)
+			a.Label(fmt.Sprintf("m2f_sk1_%d_%d", hm, e))
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 		}
 	}

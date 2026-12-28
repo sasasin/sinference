@@ -143,7 +143,25 @@ func BuildMoEWaveReduceF16Q16RawSpec() rdna4.KernelSpec {
 	a.SLshrB32(sStart, sPacked, rdna4.SImm(5))
 	a.SAndB32(sCnt, sPacked, rdna4.SImm(31))
 
-	// sDstRow = DstAddr + uint64(tok) * uint64(Cols*4)
+	// sDstRow = DstAddr + uint64(tok) * uint64(Cols * (Flags&2 ? 2 : 4))
+	// Flags & 2 != 0: initial DstAddr (ShExp output) is packed FP16 -> load 1x B128 into vPk[0..3]!
+	a.SAndB32(sTmp0, sFlags, rdna4.SImm(2))
+	a.SCmpEqU32(sTmp0, rdna4.SImm(0))
+	a.SCBranchSCC1("dst_init_f32")
+
+	a.SMulI32(sTmp1, sTok, sColsBytesF16)
+	a.SMulHiU32(sRemCnt, sTok, sColsBytesF16)
+	a.SAddCoU32(sDstRowLo, sDstLo, sTmp1)
+	a.SAddCoCiU32(sDstRowHi, sDstHi, sRemCnt)
+	a.GlobalLoadB128Ex(vPk, vOff16, sDstRowLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.SWaitLoadCnt(0)
+	for wi := uint32(0); wi < 4; wi++ {
+		a.VCvtF32F16E64(vAcc+wi*2+0, rdna4.VReg(vPk+wi), false)
+		a.VCvtF32F16E64(vAcc+wi*2+1, rdna4.VReg(vPk+wi), true)
+	}
+	a.SBranch("dst_init_done")
+
+	a.Label("dst_init_f32")
 	a.SLshlB32(sTmp0, sCols, rdna4.SImm(2))
 	a.SMulI32(sTmp1, sTok, sTmp0)
 	a.SMulHiU32(sRemCnt, sTok, sTmp0)
@@ -154,6 +172,7 @@ func BuildMoEWaveReduceF16Q16RawSpec() rdna4.KernelSpec {
 	a.SClause(1)
 	a.GlobalLoadB128Ex(vAcc+0, vOff32, sDstRowLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.GlobalLoadB128Ex(vAcc+4, vOff32, sDstRowLo, 16, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.Label("dst_init_done")
 
 	// Guard cnt == 0
 	a.SCmpEqU32(sCnt, rdna4.SImm(0))
@@ -356,8 +375,13 @@ func BuildMoEWaveReduceF16Q16RawSpec() rdna4.KernelSpec {
 	a.GlobalStoreB128Ex(vOff16, vPk, sQ16RowLo, 0, rdna4.THStoreNT, rdna4.ScopeCU)
 	a.SBranch("done_store")
 
-	// ---- F32 path ----
+	// ---- F32 path (always use Cols*4 byte offset; note in-place Flags=2 with F32 out is caller-disallowed) ----
 	a.Label("store_f32")
+	a.SLshlB32(sTmp0, sCols, rdna4.SImm(2))
+	a.SMulI32(sTmp1, sTok, sTmp0)
+	a.SMulHiU32(sRemCnt, sTok, sTmp0)
+	a.SAddCoU32(sDstRowLo, sDstLo, sTmp1)
+	a.SAddCoCiU32(sDstRowHi, sDstHi, sRemCnt)
 	a.SClause(1)
 	a.GlobalStoreB128(vOff32, vAcc+0, sDstRowLo, 0)
 	a.GlobalStoreB128(vOff32, vAcc+4, sDstRowLo, 16)

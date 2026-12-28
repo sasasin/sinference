@@ -77,9 +77,10 @@ type prefillState struct {
 	pHCDownInjSmall   *hsa.Kernel
 	pHCUpMixQ256      *hsa.Kernel
 
-	pSwiGLUF16   *hsa.Kernel
-	pWaveReduce  *hsa.Kernel
-	pRouterTop10 *hsa.Kernel
+	pSwiGLUF16    *hsa.Kernel
+	pWaveReduce   *hsa.Kernel
+	pWaveReduceHC *hsa.Kernel
+	pRouterTop10  *hsa.Kernel
 	pDotRowF32   *hsa.Kernel
 
 	pPLEDecodeIQ4NL    *hsa.Kernel
@@ -156,7 +157,7 @@ func (e *Engine) closePrefill() {
 			ps.pConvF16, ps.pQuantBlk256S8, ps.pQuantBlk256F16S8, ps.pQuantRowF16S8,
 			ps.pDequantBF16F16, ps.pDequantBF16S8, ps.pDequantBF16S8256, ps.pDequantQ8FP16, ps.pDequantQ6FP16, ps.pDequantQ8S8Row, ps.pDequantQ8S8256, ps.pDequantQ6S8256,
 			ps.pGemmS8Row, ps.pGemmS8256, ps.pGemmFP16F16X, ps.pGemmFP16F16XFast, ps.pGemmFP16F32W, ps.pHCDownInj, ps.pHCDownInjSmall, ps.pHCUpMixQ256,
-			ps.pSwiGLUF16, ps.pWaveReduce, ps.pRouterTop10, ps.pDotRowF32,
+			ps.pSwiGLUF16, ps.pWaveReduce, ps.pWaveReduceHC, ps.pRouterTop10, ps.pDotRowF32,
 			ps.pPLEDecodeIQ4NL, ps.pPLEDecodeQ8_0, ps.pPLEDecodeBF16, ps.pPLEPrep, ps.pPLEConvAdd, ps.pBroadcastEmb, ps.pBroadcastEmbIQ4XS, ps.pMTPEmbNormF16, ps.pCompressQ16, ps.pHCWriteNormQ16,
 			ps.pGDNConv, ps.pGDNConvF16, ps.pGDNConvHist, ps.pGDNChunkPrep, ps.pGDNChunkPrepF16, ps.pGDNChunkState, ps.pGDNChunkStateF16, ps.pGDNChunkOut, ps.pGDNChunkOutF16, ps.pGDNChunkOutS8,
 			ps.pQSAIdxPoolK, ps.pQSAIdxNormQ, ps.pQSAQuantPoolK, ps.pPrefillQSANorm, ps.pQSAScorer, ps.pQSAScorerS8, ps.pQSAScorerS8V4, ps.pQSAIdxPoolCoarseQ, ps.pQSACoarseScorer, ps.pQSACoarseTopC, ps.pQSAScorerS8IndV4, ps.pQSATopK, ps.pQSATopKV3, ps.pQSAAttn,
@@ -452,6 +453,11 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 			return nil, err
 		}
 		if ps.pWaveReduce, err = mk(isa.MoEWaveReduceF16Q16Spec(), uint32(unsafe.Sizeof(isa.MoEWaveReduceQ16PushConst{})), "MoEWaveReduceF16Q16"); err != nil {
+			e.pf = ps
+			e.closePrefill()
+			return nil, err
+		}
+		if ps.pWaveReduceHC, err = mk(isa.MoEWaveReduceHCWriteNormSpec(), uint32(unsafe.Sizeof(isa.MoEWaveReduceHCWriteNormPushConst{})), "MoEWaveReduceHCWriteNorm"); err != nil {
 			e.pf = ps
 			e.closePrefill()
 			return nil, err
@@ -1108,76 +1114,103 @@ func (e *Engine) cmdPrefillDenseS8(cb *hsa.PM4Recorder, ps *prefillState, gt gpu
 	}
 }
 
-func (e *Engine) cmdPrefillHCRead(cb *hsa.PM4Recorder, ps *prefillState, T int, normBDA uint64, down, up, inj gpuTensor, hasPrev, useQ16In, useQ16Out, prevIsQ16 bool, espLayer int, espOn bool, s8Block uint32) {
+type moeFusedHCParams struct {
+	normBDA   uint64
+	espAddr   uint64
+	espSc     float32
+	espAdd    bool
+	useQ16In  bool
+	useQ16Out bool
+}
+
+func (e *Engine) prefillCanSingleFlush(ws *prefill.Workspace, T int) bool {
+	if !e.optInFast || T <= 0 || ws == nil || ws.Buf12K == nil || ws.Buf10K == nil {
+		return false
+	}
+	cfg := &e.Cfg
+	need := T * 10
+	cap12 := int(ws.Buf12K.Size / uint64(cfg.D*2))
+	row10K := uint64(cfg.ExpertFFNDim) + uint64(cfg.ExpertFFNDim/32)*4
+	cap10 := int((ws.Buf10K.Size - 256) / row10K)
+	capRed := len(ws.HMoERedRow)
+	return cap12 >= need && cap10 >= need && capRed >= need
+}
+
+func (e *Engine) cmdPrefillHCRead(cb *hsa.PM4Recorder, ps *prefillState, T int, normBDA uint64, down, up, inj gpuTensor, hasPrev, useQ16In, useQ16Out, prevIsQ16, prevIsF16, skipHCWriteNorm bool, espLayer int, espOn bool, s8Block uint32) {
 	cfg := &e.Cfg
 	ws := ps.ws
 
-	var flags uint32 = 2 | 64 // bit 1: DoNorm=1, bit 6: XNOut as packed FP16 (2x less DRAM!)
-	if hasPrev {
-		flags |= 1
-	}
-	if useQ16In {
-		flags |= 4
-	}
-	if useQ16Out {
-		flags |= 8
-	}
-	if prevIsQ16 {
-		flags |= 16
-	}
-	var espAddr uint64
-	var espSc float32
-	if espOn && e.espLoaded && espLayer >= 0 && espLayer < cfg.BlockCount && e.espDirs[espLayer] != 0 {
-		espAddr = e.espDirs[espLayer]
-		espSc = e.espScales[espLayer]
-		flags |= 32
-		if e.espModeAdd {
-			flags |= 128
+	if !skipHCWriteNorm {
+		var flags uint32 = 2 | 64 // bit 1: DoNorm=1, bit 6: XNOut as packed FP16 (2x less DRAM!)
+		if hasPrev {
+			flags |= 1
 		}
-	}
-	prevAddr := ws.PrevOut.Addr
-	if prevIsQ16 {
-		prevAddr = ws.DmQ16.Addr
-	}
+		if useQ16In {
+			flags |= 4
+		}
+		if useQ16Out {
+			flags |= 8
+		}
+		if prevIsQ16 {
+			flags |= 16
+		}
+		if prevIsF16 {
+			flags |= 256
+		}
+		var espAddr uint64
+		var espSc float32
+		if espOn && e.espLoaded && espLayer >= 0 && espLayer < cfg.BlockCount && e.espDirs[espLayer] != 0 {
+			espAddr = e.espDirs[espLayer]
+			espSc = e.espScales[espLayer]
+			flags |= 32
+			if e.espModeAdd {
+				flags |= 128
+			}
+		}
+		prevAddr := ws.PrevOut.Addr
+		if prevIsQ16 {
+			prevAddr = ws.DmQ16.Addr
+		}
 
-	// 1. Fused HC Write + In-Register ESP + Q16/F32 writeback + RMSNorm -> Buf10K (XN [T, 10240])
-	// Because RQ16 + RQ16Scale are aliased in-place inside RFull (saves 425 MiB at 20K!),
-	// the two format transition layers (Layer 1 F32->Q16 and Layer 40 Q16->F32) stage output to a free scratch buffer
-	// (Buf6K for F32->Q16, Buf12K for Q16->F32) and copy back to RFull with zero race hazard!
-	rFullAddr := ws.RFull.Addr
-	rq16Addr := ws.RQ16BDA
-	rq16ScAddr := ws.RQ16ScaleBDA
-	f32ToQ16 := (!useQ16In && useQ16Out)
-	q16ToF32 := (useQ16In && !useQ16Out)
-	if f32ToQ16 {
-		rq16Addr = ws.Buf6K.Addr
-		rq16ScAddr = ws.Buf6K.Addr + align64(uint64(T)*uint64(cfg.HCD)*2)
-	} else if q16ToF32 {
-		rFullAddr = ws.Buf12K.Addr
-	}
-	pcHC := isa.PrefillHCWriteNormPushConst{
-		RFullAddr:     rFullAddr,
-		RQ16Addr:      rq16Addr,
-		RQ16ScaleAddr: rq16ScAddr,
-		PrevOutAddr:   prevAddr,
-		PrevScAddr:    ws.DmQ16Scale.Addr,
-		PrevInjAddr:   ws.PrevInj.Addr,
-		NormWAddr:     normBDA,
-		XNOutAddr:     ws.Buf10K.Addr,
-		ESPDirAddr:    espAddr,
-		ESPScale:      espSc,
-		T:             uint32(T),
-		Flags:         flags,
-	}
-	_ = e.hsaCtx.RecordDispatch(cb, ps.pHCWriteNormQ16, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), uint32(T), 1, 1)
-	e.hsaCtx.RecordBarrierCompute(cb)
-	if f32ToQ16 {
-		e.cmdCopyBytes(cb, rq16Addr, ws.RQ16BDA, uint64(T)*uint64(cfg.HCD)*2)
-		e.cmdCopyBytes(cb, rq16ScAddr, ws.RQ16ScaleBDA, uint64(T)*uint64(cfg.HCD/32)*4)
+		// 1. Fused HC Write + In-Register ESP + Q16/F32 writeback + RMSNorm -> Buf10K (XN [T, 10240])
+		// Because RQ16 + RQ16Scale are aliased in-place inside RFull (saves 425 MiB at 20K!),
+		// the two format transition layers (Layer 1 F32->Q16 and Layer 40 Q16->F32) stage output to a free scratch buffer
+		// (Buf6K for F32->Q16, Buf12K for Q16->F32) and copy back to RFull with zero race hazard!
+		rFullAddr := ws.RFull.Addr
+		rq16Addr := ws.RQ16BDA
+		rq16ScAddr := ws.RQ16ScaleBDA
+		f32ToQ16 := (!useQ16In && useQ16Out)
+		q16ToF32 := (useQ16In && !useQ16Out)
+		if f32ToQ16 {
+			rq16Addr = ws.Buf6K.Addr
+			rq16ScAddr = ws.Buf6K.Addr + align64(uint64(T)*uint64(cfg.HCD)*2)
+		} else if q16ToF32 {
+			rFullAddr = ws.Buf12K.Addr
+		}
+		pcHC := isa.PrefillHCWriteNormPushConst{
+			RFullAddr:     rFullAddr,
+			RQ16Addr:      rq16Addr,
+			RQ16ScaleAddr: rq16ScAddr,
+			PrevOutAddr:   prevAddr,
+			PrevScAddr:    ws.DmQ16Scale.Addr,
+			PrevInjAddr:   ws.PrevInj.Addr,
+			NormWAddr:     normBDA,
+			XNOutAddr:     ws.Buf10K.Addr,
+			ESPDirAddr:    espAddr,
+			ESPScale:      espSc,
+			T:             uint32(T),
+			Flags:         flags,
+		}
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pHCWriteNormQ16, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), uint32(T), 1, 1)
 		e.hsaCtx.RecordBarrierCompute(cb)
-	} else if q16ToF32 {
-		e.cmdCopyBytes(cb, rFullAddr, ws.RFull.Addr, uint64(T)*uint64(cfg.HCD)*4)
-		e.hsaCtx.RecordBarrierCompute(cb)
+		if f32ToQ16 {
+			e.cmdCopyBytes(cb, rq16Addr, ws.RQ16BDA, uint64(T)*uint64(cfg.HCD)*2)
+			e.cmdCopyBytes(cb, rq16ScAddr, ws.RQ16ScaleBDA, uint64(T)*uint64(cfg.HCD/32)*4)
+			e.hsaCtx.RecordBarrierCompute(cb)
+		} else if q16ToF32 {
+			e.cmdCopyBytes(cb, rFullAddr, ws.RFull.Addr, uint64(T)*uint64(cfg.HCD)*4)
+			e.hsaCtx.RecordBarrierCompute(cb)
+		}
 	}
 
 	// Helper: dequantize BF16 / Q8_0 / Q6_K dense tensor to FP16 at dstBDA
@@ -2051,7 +2084,11 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		_, _, err := submitWaitCBAWithPre(-1, nil, nil)
 		return err
 	}
+	prevLayerFusedHC := false
+	canSingleFlush := e.prefillCanSingleFlush(ws, T)
 	for l := 0; l < cfg.BlockCount; l++ {
+		skipAttnHC := prevLayerFusedHC
+		prevLayerFusedHC = false
 		var preCh chan preStreamRes
 		var shExpSig uint64
 		gl := &e.layers[l]
@@ -2211,8 +2248,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				e.GPUProf.BeginCB(e.cbA, "Prefill/GDN_HC", l)
 			}
 			// 1. HC_Attn Read (with in-register ESP for layer l-1!) -> ws.X [T, 2560] FP16 + Per-256 S8!
+			// When previous layer's FusedMoEWaveReduceHCWriteNorm already executed HCWriteNormQ16, skip it!
 			e.cmdPrefillHCRead(e.cbA, ps, T, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject,
-				hasPrevAttn, useQ16InAttn, useQ16OutAttn, prevIsQ16Attn, espLayerAttn, espOn, 256)
+				hasPrevAttn, useQ16InAttn, useQ16OutAttn, prevIsQ16Attn, false, skipAttnHC, espLayerAttn, espOn, 256)
 
 			if e.GPUProf != nil {
 				e.GPUProf.SetScope("Prefill/GDN_Proj", l)
@@ -2257,18 +2295,26 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				e.GPUProf.SetScope("Prefill/GDN_Scan", l)
 			}
 			// 4. Fused 64-tok Parallel GDN Conv1D+L2Norm (Buf12K -> Buf10K) + HistUpdate + 3-Stage Chunkwise Parallel WY GDN!
+			// When using FP16 QKV + GDNChunkPrepF16, fuse V's Conv1D+SiLU directly into GDNChunkPrepF16 (Pad0 |= 4):
+			// ConvL2F16 shrinks from 80 -> 32 WGs (Q+K only), eliminating -16.3 GB GDDR6 and saving ~32.6 ms/36L!
+			// Order: Conv(32) -> PrepFused(reads QKVIn & old gdnHist) -> ConvHist(updates gdnHist) -> State(overwrites sHistBDA).
+			fuseConvV := convPad == 3 && ps.pGDNConvF16 != nil && pPrep == ps.pGDNChunkPrepF16
 			pcConv := isa.PrefillGDNConvPushConst{
 				QKVInAddr: ws.Buf12K.Addr, QKVOutAddr: ws.Buf10K.Addr,
 				HistAddr: st.gdnHistBufs[l].Addr, WeightAddr: gl.ssmConv1D, T: uint32(T), Pad: convPad,
 			}
-			if convPad == 3 && ps.pGDNConvF16 != nil {
+			if fuseConvV {
+				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvF16, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), 32, uint32((T+63)/64), 1)
+			} else if convPad == 3 && ps.pGDNConvF16 != nil {
 				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvF16, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), uint32((T+63)/64), 1)
 			} else {
 				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConv, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), uint32((T+15)/16), 1)
 			}
 			e.hsaCtx.RecordBarrierCompute(e.cbA)
-			_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvHist, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), 1, 1)
-			e.hsaCtx.RecordBarrierCompute(e.cbA)
+			if !fuseConvV {
+				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvHist, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), 1, 1)
+				e.hsaCtx.RecordBarrierCompute(e.cbA)
+			}
 
 			// Alias StateHist [NChunks, 48, 128, 128] fp16 in Buf12K lower half, and W + U [NChunks, 48, 64, 128] fp16 in Buf12K upper half (ZERO extra VRAM!)
 			nChunks := (T + 63) / 64
@@ -2285,8 +2331,20 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				ZOutAddr: ws.Buf6K.Addr, NormWAddr: gl.ssmNorm,
 				T: uint32(T), NChunks: uint32(nChunks), Pad0: chkPad,
 			}
-			_ = e.hsaCtx.RecordDispatch(e.cbA, pPrep, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), uint32(cfg.SSMTimeRank), uint32(nChunks), 1)
-			e.hsaCtx.RecordBarrierCompute(e.cbA)
+			if fuseConvV {
+				pcChkPrep := pcChk
+				pcChkPrep.Pad0 = chkPad | 4
+				pcChkPrep.StateAddr = ws.Buf12K.Addr
+				pcChkPrep.StateHistAddr = st.gdnHistBufs[l].Addr
+				pcChkPrep.ZOutAddr = gl.ssmConv1D
+				_ = e.hsaCtx.RecordDispatch(e.cbA, pPrep, unsafe.Pointer(&pcChkPrep), uint64(uint32(unsafe.Sizeof(pcChkPrep))), uint32(cfg.SSMTimeRank), uint32(nChunks), 1)
+				e.hsaCtx.RecordBarrierCompute(e.cbA)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvHist, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), 1, 1)
+				e.hsaCtx.RecordBarrierCompute(e.cbA)
+			} else {
+				_ = e.hsaCtx.RecordDispatch(e.cbA, pPrep, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), uint32(cfg.SSMTimeRank), uint32(nChunks), 1)
+				e.hsaCtx.RecordBarrierCompute(e.cbA)
+			}
 			if pState == ps.pGDNChunkStateF16 {
 				_ = e.hsaCtx.RecordDispatch(e.cbA, pState, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), 4, uint32(cfg.SSMTimeRank), 1)
 			} else {
@@ -2310,6 +2368,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			if e.GPUProf != nil {
 				e.GPUProf.SetScope("Prefill/GDN_SSMOut", l)
 			}
+			prevIsF16 := false
 			if useFusedGDNS8 {
 				e.cmdPrefillDenseS8(e.cbA, ps, gl.ssmOut, 0, outS8BDA, outScBDA, ws.PrevOut.Addr, T, 0, 256)
 			} else if e.optInFast && (gl.ssmOut.typ == gguf.TypeQ8_0 || gl.ssmOut.typ == gguf.TypeQ6_K) {
@@ -2326,7 +2385,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			if e.GPUProf != nil {
 				e.GPUProf.SetScope("Prefill/FFNPrep", l)
 			}
-			e.recordPrefillFFNPrepRouter(e.cbA, ps, gl, T, useQ16FFN)
+			e.recordPrefillFFNPrepRouter(e.cbA, ps, gl, T, useQ16FFN, prevIsF16)
 			if e.GPUProf != nil {
 				e.GPUProf.EndCB(e.cbA)
 			}
@@ -2338,7 +2397,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			if e.GPUProf != nil {
 				e.GPUProf.BeginCB(shCB, "Prefill/FFNPrep", l)
 			}
-			e.recordPrefillFFNPrepShExp(shCB, ps, gl, T)
+			e.recordPrefillFFNPrepShExp(shCB, ps, gl, T, false)
 			if e.GPUProf != nil {
 				e.GPUProf.EndCB(shCB)
 			}
@@ -2443,8 +2502,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				e.GPUProf.BeginCB(e.cbA, "Prefill/QSA_HC", l)
 			}
 			e.cmdPrefillHCRead(e.cbA, ps, T, gl.hcAttnNorm, gl.hcAttnDown, gl.hcAttnUp, gl.hcAttnInject,
-				hasPrevAttn, useQ16InAttn, useQ16OutAttn, prevIsQ16Attn, espLayerAttn, espOn, 256)
-
+				hasPrevAttn, useQ16InAttn, useQ16OutAttn, prevIsQ16Attn, false, skipAttnHC, espLayerAttn, espOn, 256)
 			if e.GPUProf != nil {
 				e.GPUProf.SetScope("Prefill/QSA_Proj", l)
 			}
@@ -3069,7 +3127,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					if e.GPUProf != nil {
 						e.GPUProf.BeginCB(shCB, "Prefill/FFNPrep", l)
 					}
-					e.recordPrefillFFNPrepShExp(shCB, ps, gl, T)
+					e.recordPrefillFFNPrepShExp(shCB, ps, gl, T, false)
 					if e.GPUProf != nil {
 						e.GPUProf.EndCB(shCB)
 					}
@@ -3374,8 +3432,29 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				wg.Wait()
 			}()
 		}
+		var fusedHC *moeFusedHCParams
+		if e.optInFast && canSingleFlush && ps.pWaveReduceHC != nil && l+1 < cfg.BlockCount && !e.layers[l+1].hasPLE && (l+1) >= 2 && (l+1) <= 46 {
+			var espAddr uint64
+			var espSc float32
+			espAdd := false
+			if espOn && e.espLoaded && e.espDirs[l] != 0 {
+				espAddr = e.espDirs[l]
+				espSc = e.espScales[l]
+				espAdd = e.espModeAdd
+			}
+			fusedHC = &moeFusedHCParams{
+				normBDA:   e.layers[l+1].hcAttnNorm,
+				espAddr:   espAddr,
+				espSc:     espSc,
+				espAdd:    espAdd,
+				useQ16In:  true,
+				useQ16Out: true,
+			}
+		}
 		var moeErr error
-		pendingSem, prevPreHalfFreeSem, lastMoEHalf, moeErr = e.runPrefillMoELayer(ps, l, T, useQ16FFN, shExpSig, preHalf, preSlots, preSlotByID)
+		var hcFusedDone bool
+		pendingSem, prevPreHalfFreeSem, lastMoEHalf, hcFusedDone, moeErr = e.runPrefillMoELayer(ps, l, T, useQ16FFN, false, fusedHC, shExpSig, preHalf, preSlots, preSlotByID)
+		prevLayerFusedHC = hcFusedDone
 		if moeErr != nil {
 			if mtpEmbStageDone != nil {
 				<-mtpEmbStageDone
@@ -3736,7 +3815,7 @@ func (e *Engine) recordMTPKVPrefillBody(cb *hsa.PM4Recorder, ps *prefillState, s
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	// 2e. MTP Attention HC Read: collapses ws.RFull[0..subN-1] -> ws.X[subN, D] FP16 (ready for FP16 CoopMatrix!)
-	e.cmdPrefillHCRead(cb, ps, subN, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, gpuTensor{}, false, false, false, false, -1, false, 0)
+	e.cmdPrefillHCRead(cb, ps, subN, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, gpuTensor{}, false, false, false, false, false, false, -1, false, 0)
 
 	// 2f. Project K, V into ws.Buf6K and write S8 KV cache into m.kCache/vCache (ring-mod m.resCells)
 	kvBytes := align64(uint64(subN) * uint64(cfg.NHeadKV*cfg.HeadDim) * 4)
@@ -3795,7 +3874,7 @@ func (e *Engine) recordMTPKVPrefillBody(cb *hsa.PM4Recorder, ps *prefillState, s
 
 func (e *Engine) recordPrefillQSAPart2(cb *hsa.PM4Recorder, ps *prefillState, st *SessionState, l int, gl *gpuLayer, T int, selBDA, widthsBDA uint64, useQ16FFN bool) {
 	e.recordPrefillQSAPart2Router(cb, ps, st, l, gl, T, selBDA, widthsBDA, useQ16FFN)
-	e.recordPrefillFFNPrepShExp(cb, ps, gl, T)
+	e.recordPrefillFFNPrepShExp(cb, ps, gl, T, false)
 }
 
 func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState, st *SessionState, l int, gl *gpuLayer, tOff, subT, totalT int, selBDA, widthsBDA uint64) {
@@ -3966,35 +4045,37 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 
 func (e *Engine) recordPrefillQSAPostAttn(cb *hsa.PM4Recorder, ps *prefillState, gl *gpuLayer, T int, useQ16FFN bool) {
 	ws := ps.ws
+	prevIsF16 := false
 	if !e.optInFast && e.kvQuant == KVQuantINT8 {
 		// OPTIN=0: ws.Buf6K holds exact FP32 QSAOut -> FP16 CoopMatrix without S8 quantization!
 		e.cmdPrefillDenseFP16(cb, ps, gl.attnOutput, ws.Buf6K.Addr, ws.PrevOut.Addr, T, 0)
 	} else if gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K {
 		useExactShortSeal := e.kvQuant.IsSealKV() && e.optInFast && T <= 64 && e.pipeSealDecSplitS1 != nil && e.pipeSealDecSplitS2 != nil && e.scQSASplitPart != nil && os.Getenv("SINFERENCE_SEAL_ATTN_MODE") != "ref"
+		var outFlags uint32
 		if useExactShortSeal {
 			outS8BDA := ws.Buf10K.Addr
 			outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.attnOutput.cols))
 			e.cmdQuantBlk256S8(cb, ps, ws.Buf6K.Addr, outS8BDA, outScBDA, T, int(gl.attnOutput.cols))
 			e.hsaCtx.RecordBarrierCompute(cb)
-			e.cmdPrefillDenseS8(cb, ps, gl.attnOutput, 0, outS8BDA, outScBDA, ws.PrevOut.Addr, T, 0, 256)
+			e.cmdPrefillDenseS8(cb, ps, gl.attnOutput, 0, outS8BDA, outScBDA, ws.PrevOut.Addr, T, outFlags, 256)
 		} else if e.optInFast && (e.kvQuant == KVQuantINT8 || (e.kvQuant.IsSealKV() && os.Getenv("SINFERENCE_SEAL_ATTN_MODE") != "ref")) {
 			// Fused S8 + scales already written directly into ws.Buf6K by QSAPrefillAttnV5 (Pad=2)!
 			outS8BDA := ws.Buf6K.Addr
 			outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.attnOutput.cols))
-			e.cmdPrefillDenseS8(cb, ps, gl.attnOutput, 0, outS8BDA, outScBDA, ws.PrevOut.Addr, T, 0, 256)
+			e.cmdPrefillDenseS8(cb, ps, gl.attnOutput, 0, outS8BDA, outScBDA, ws.PrevOut.Addr, T, outFlags, 256)
 		} else {
 			outS8BDA := ws.Buf10K.Addr
 			outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.attnOutput.cols))
 			e.cmdQuantBlk256F16ToS8(cb, ps, ws.Buf6K.Addr, outS8BDA, outScBDA, T, int(gl.attnOutput.cols))
 			e.hsaCtx.RecordBarrierCompute(cb)
-			e.cmdPrefillDenseS8(cb, ps, gl.attnOutput, 0, outS8BDA, outScBDA, ws.PrevOut.Addr, T, 0, 256)
+			e.cmdPrefillDenseS8(cb, ps, gl.attnOutput, 0, outS8BDA, outScBDA, ws.PrevOut.Addr, T, outFlags, 256)
 		}
 	} else {
 		e.cmdPrefillDenseFP16F16X(cb, ps, gl.attnOutput, ws.Buf6K.Addr, ws.PrevOut.Addr, 0, T, 0)
 	}
 
 	// HC_FFN + RouterTop10!
-	e.recordPrefillFFNPrepRouter(cb, ps, gl, T, useQ16FFN)
+	e.recordPrefillFFNPrepRouter(cb, ps, gl, T, useQ16FFN, prevIsF16)
 }
 
 func (e *Engine) recordPrefillQSAPart2Router(cb *hsa.PM4Recorder, ps *prefillState, st *SessionState, l int, gl *gpuLayer, T int, selBDA, widthsBDA uint64, useQ16FFN bool) {
@@ -4002,13 +4083,13 @@ func (e *Engine) recordPrefillQSAPart2Router(cb *hsa.PM4Recorder, ps *prefillSta
 	e.recordPrefillQSAPostAttn(cb, ps, gl, T, useQ16FFN)
 }
 
-func (e *Engine) recordPrefillFFNPrepRouter(cb *hsa.PM4Recorder, ps *prefillState, gl *gpuLayer, T int, useQ16 bool) {
+func (e *Engine) recordPrefillFFNPrepRouter(cb *hsa.PM4Recorder, ps *prefillState, gl *gpuLayer, T int, useQ16, prevIsF16 bool) {
 	cfg := &e.Cfg
 	ws := ps.ws
 
-	// 1. HC_FFN Read (PrevOut is F32 mixer output; no ESP at FFN!) -> ws.X [T, 2560] + per-256 XCACHE ws.XFP16!
+	// 1. HC_FFN Read (PrevOut is mixer output in F32 or packed FP16; no ESP at FFN!) -> ws.X [T, 2560] + per-256 XCACHE ws.XFP16!
 	e.cmdPrefillHCRead(cb, ps, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject,
-		true, useQ16, useQ16, false, -1, false, 256)
+		true, useQ16, useQ16, false, prevIsF16, false, -1, false, 256)
 
 	// 2. Shared Gate Dot (FP16-X -> pre-computed Sigmoid in ws.ShDot!) + Router (FP16-X + FP16-W -> ws.Buf10K)
 	pcDot := isa.MoEBucketOpPushConst{
@@ -4028,7 +4109,7 @@ func (e *Engine) recordPrefillFFNPrepRouter(cb *hsa.PM4Recorder, ps *prefillStat
 	_ = e.hsaCtx.RecordDispatch(cb, ps.pRouterTop10, unsafe.Pointer(&pcTop10), uint64(uint32(unsafe.Sizeof(pcTop10))), uint32(T), 1, 1)
 }
 
-func (e *Engine) recordPrefillFFNPrepShExp(cb *hsa.PM4Recorder, ps *prefillState, gl *gpuLayer, T int) {
+func (e *Engine) recordPrefillFFNPrepShExp(cb *hsa.PM4Recorder, ps *prefillState, gl *gpuLayer, T int, outF16 bool) {
 	cfg := &e.Cfg
 	ws := ps.ws
 
@@ -4058,8 +4139,13 @@ func (e *Engine) recordPrefillFFNPrepShExp(cb *hsa.PM4Recorder, ps *prefillState
 	}
 	e.hsaCtx.RecordBarrierCompute(cb)
 
-	// Flags=16 fuses `val *= ShDot[mGlob]` directly into ffnDownShexp epilogue!
-	e.cmdPrefillDenseFP16F16X(cb, ps, gl.ffnDownShexp, shF16BDA, ws.PrevOut.Addr, ws.ShDot.Addr, T, 16)
+	// Flags=16 fuses `val *= ShDot[mGlob]` directly into ffnDownShexp epilogue;
+	// Flags=20 (16|4) additionally stores packed FP16 (-9.1 GB GDDR6 across 48 layers!).
+	shOutFlags := uint32(16)
+	if outF16 {
+		shOutFlags = 20
+	}
+	e.cmdPrefillDenseFP16F16X(cb, ps, gl.ffnDownShexp, shF16BDA, ws.PrevOut.Addr, ws.ShDot.Addr, T, shOutFlags)
 	// Note: ws.XFP16 ALREADY holds per-256-block S8 + Scale of ws.X (from cmdPrefillHCRead XCACHE) -> reused directly by MoE!
 }
 
@@ -4174,7 +4260,7 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 	wg.Wait()
 }
 
-func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ16 bool, shExpWaitSem uint64, preHalf int, preSlots []prefill.RingSlotInfo, preSlotByID *[512]int) (uint64, uint64, int, error) {
+func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ16, shExpIsF16 bool, fusedHC *moeFusedHCParams, shExpWaitSem uint64, preHalf int, preSlots []prefill.RingSlotInfo, preSlotByID *[512]int) (uint64, uint64, int, bool, error) {
 	cfg := &e.Cfg
 	ws := ps.ws
 	prof := e.ProfilePrefill
@@ -4785,6 +4871,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 		return ops
 	}
 
+	hcFusedDone := false
 	recordPreparedOps := func(cb *hsa.PM4Recorder, ops []preparedOp, halfBuf int) {
 		redTokBase := 0
 		redEntBase := 0
@@ -4919,24 +5006,66 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 					copy(ws.HMoERedRow[redEntBase:redEntBase+r.totTok], r.row)
 					copy(ws.HMoERedWt[redEntBase:redEntBase+r.totTok], r.wt)
 				}
-				var fl uint32
-				if r.writeQ16 {
-					fl = 1
+				if r.writeQ16 && fusedHC != nil && r.uCount == T && ps.pWaveReduceHC != nil {
+					flHC := uint32(2 | 64) // DoNorm=1, XNOutF16=1
+					if fusedHC.useQ16In {
+						flHC |= 4
+					}
+					if fusedHC.useQ16Out {
+						flHC |= 8
+					}
+					if fusedHC.espAddr != 0 {
+						flHC |= 32
+						if fusedHC.espAdd {
+							flHC |= 128
+						}
+					}
+					if shExpIsF16 {
+						flHC |= 512
+					}
+					pcHC := isa.MoEWaveReduceHCWriteNormPushConst{
+						SrcAddr:       moeOutF16BDA,
+						DstAddr:       ws.PrevOut.Addr,
+						TokOffAddr:    ws.MoERedTokOff.Addr + uint64(redTokBase)*8,
+						RowAddr:       ws.MoERedRow.Addr + uint64(redEntBase)*4,
+						WtAddr:        ws.MoERedWt.Addr + uint64(redEntBase)*4,
+						RFullAddr:     ws.RFull.Addr,
+						RQ16Addr:      ws.RQ16BDA,
+						RQ16ScaleAddr: ws.RQ16ScaleBDA,
+						PrevInjAddr:   ws.PrevInj.Addr,
+						NormWAddr:     fusedHC.normBDA,
+						XNOutAddr:     ws.Buf10K.Addr,
+						ESPDirAddr:    fusedHC.espAddr,
+						ESPScale:      fusedHC.espSc,
+						UCount:        uint32(r.uCount),
+						Flags:         flHC,
+					}
+					_ = e.hsaCtx.RecordDispatch(cb, ps.pWaveReduceHC, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), uint32(r.uCount), 1, 1)
+					e.hsaCtx.RecordBarrierCompute(cb)
+					hcFusedDone = true
+				} else {
+					var fl uint32
+					if r.writeQ16 {
+						fl = 1
+					}
+					if shExpIsF16 {
+						fl |= 2
+					}
+					pcRed := isa.MoEWaveReduceQ16PushConst{
+						SrcAddr:     moeOutF16BDA,
+						DstAddr:     ws.PrevOut.Addr,
+						TokOffAddr:  ws.MoERedTokOff.Addr + uint64(redTokBase)*8,
+						RowAddr:     ws.MoERedRow.Addr + uint64(redEntBase)*4,
+						WtAddr:      ws.MoERedWt.Addr + uint64(redEntBase)*4,
+						DmQ16Addr:   ws.DmQ16.Addr,
+						DmQ16ScAddr: ws.DmQ16Scale.Addr,
+						UCount:      uint32(r.uCount),
+						Cols:        uint32(cfg.D),
+						Flags:       fl,
+					}
+					_ = e.hsaCtx.RecordDispatch(cb, ps.pWaveReduce, unsafe.Pointer(&pcRed), uint64(uint32(unsafe.Sizeof(pcRed))), uint32((cfg.D+1279)/1280), uint32(r.uCount), 1)
+					e.hsaCtx.RecordBarrierCompute(cb)
 				}
-				pcRed := isa.MoEWaveReduceQ16PushConst{
-					SrcAddr:     moeOutF16BDA,
-					DstAddr:     ws.PrevOut.Addr,
-					TokOffAddr:  ws.MoERedTokOff.Addr + uint64(redTokBase)*8,
-					RowAddr:     ws.MoERedRow.Addr + uint64(redEntBase)*4,
-					WtAddr:      ws.MoERedWt.Addr + uint64(redEntBase)*4,
-					DmQ16Addr:   ws.DmQ16.Addr,
-					DmQ16ScAddr: ws.DmQ16Scale.Addr,
-					UCount:      uint32(r.uCount),
-					Cols:        uint32(cfg.D),
-					Flags:       fl,
-				}
-				_ = e.hsaCtx.RecordDispatch(cb, ps.pWaveReduce, unsafe.Pointer(&pcRed), uint64(uint32(unsafe.Sizeof(pcRed))), uint32((cfg.D+1279)/1280), uint32(r.uCount), 1)
-				e.hsaCtx.RecordBarrierCompute(cb)
 				redTokBase += r.uCount
 				redEntBase += r.totTok
 			}
@@ -5035,7 +5164,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			e.GPUProf.EndCB(e.cbB)
 		}
 		if err := e.hsaCtx.EndCmd(e.cbB); err != nil {
-			return 0, 0, lastRingHalf, err
+			return 0, 0, lastRingHalf, false, err
 		}
 		if deferRed {
 			e.semSeq++
@@ -5045,7 +5174,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 				waitS = nil
 			}
 			if err := e.hsaCtx.SubmitTimeline(0, e.cbB, waitS, shExpWaitSem, e.semGPU, sigVal); err != nil {
-				return 0, 0, lastRingHalf, err
+				return 0, 0, lastRingHalf, false, err
 			}
 			firstCnt := len(offSrcs)
 			if firstCnt > halfRing {
@@ -5079,7 +5208,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			firstOffOps = buildOffOps(0, firstRingSlots, firstCnt >= len(offSrcs))
 			if hasInternalVRed {
 				if err := e.hsaCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
-					return 0, 0, lastRingHalf, err
+					return 0, 0, lastRingHalf, false, err
 				}
 				if e.GPUProf != nil {
 					_ = e.GPUProf.Flush()
@@ -5096,16 +5225,16 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 				waitS = nil
 			}
 			if err := e.hsaCtx.SubmitTimeline(0, e.cbB, waitS, shExpWaitSem, e.semGPU, sigVal); err != nil {
-				return 0, 0, lastRingHalf, err
+				return 0, 0, lastRingHalf, false, err
 			}
 			if !hasOff {
 				if prof != nil {
 					prof.MoEMS += float64(time.Since(t0).Microseconds()) / 1000.0
 				}
-				return sigVal, sigVal, lastRingHalf, nil
+				return sigVal, sigVal, lastRingHalf, hcFusedDone, nil
 			}
 			if err := e.hsaCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
-				return 0, 0, lastRingHalf, err
+				return 0, 0, lastRingHalf, false, err
 			}
 			if e.GPUProf != nil {
 				_ = e.GPUProf.Flush()
@@ -5119,7 +5248,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 	var preHalfFreeSig uint64
 	if hasOff {
 		if ps.ring == nil {
-			return 0, 0, lastRingHalf, fmt.Errorf("off-VRAM experts present (%d) but ReBARExpertRing is nil", len(offSrcs))
+			return 0, 0, lastRingHalf, false, fmt.Errorf("off-VRAM experts present (%d) but ReBARExpertRing is nil", len(offSrcs))
 		}
 		curStart := 0
 		curSlots := firstRingSlots
@@ -5163,7 +5292,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 				e.GPUProf.EndCB(cb)
 			}
 			if err := e.hsaCtx.EndCmd(cb); err != nil {
-				return 0, 0, lastRingHalf, err
+				return 0, 0, lastRingHalf, false, err
 			}
 			// Ensure async ReBAR streaming of batch 0 experts finished before GPU reads the ring slots!
 			waitFirstStream()
@@ -5179,12 +5308,12 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 				e.semSeq++
 				sigVal := e.semSeq
 				if err := e.hsaCtx.SubmitTimeline(0, cb, waitS, waitV, e.semGPU, sigVal); err != nil {
-					return 0, 0, lastRingHalf, err
+					return 0, 0, lastRingHalf, false, err
 				}
 				// Before writing to 1-curHalf (which may be preHalf used by CB 1!), ensure CB 1 finished!
 				if waitV > 0 {
 					if err := e.hsaCtx.WaitTimeline(e.semGPU, waitV, math.MaxUint64); err != nil {
-						return 0, 0, lastRingHalf, err
+						return 0, 0, lastRingHalf, false, err
 					}
 				}
 				nextHalf := 1 - curHalf
@@ -5215,7 +5344,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 					tStr = time.Now()
 				}
 				if err := e.hsaCtx.WaitTimeline(e.semGPU, sigVal, math.MaxUint64); err != nil {
-					return 0, 0, lastRingHalf, err
+					return 0, 0, lastRingHalf, false, err
 				}
 				if e.GPUProf != nil {
 					e.GPUProf.RecordCPU("Prefill/MoE", "WaitGPU_AfterStream", float64(time.Since(tStr).Microseconds()))
@@ -5231,7 +5360,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 				e.semSeq++
 				sigVal := e.semSeq
 				if err := e.hsaCtx.SubmitTimeline(0, cb, waitS, waitV, e.semGPU, sigVal); err != nil {
-					return 0, 0, lastRingHalf, err
+					return 0, 0, lastRingHalf, false, err
 				}
 				finalSig = sigVal
 				lastRingHalf = curHalf
@@ -5243,12 +5372,12 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 		e.hsaCtx.BeginCmd(e.cbB)
 		appendQ16(e.cbB)
 		if err := e.hsaCtx.EndCmd(e.cbB); err != nil {
-			return 0, 0, lastRingHalf, err
+			return 0, 0, lastRingHalf, false, err
 		}
 		e.semSeq++
 		sigVal := e.semSeq
 		if err := e.hsaCtx.SubmitTimeline(0, e.cbB, nil, 0, e.semGPU, sigVal); err != nil {
-			return 0, 0, lastRingHalf, err
+			return 0, 0, lastRingHalf, false, err
 		}
 		finalSig = sigVal
 	}
@@ -5256,5 +5385,5 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 	if prof != nil {
 		prof.MoEMS += float64(time.Since(t0).Microseconds()) / 1000.0
 	}
-	return finalSig, preHalfFreeSig, lastRingHalf, nil
+	return finalSig, preHalfFreeSig, lastRingHalf, hcFusedDone, nil
 }
