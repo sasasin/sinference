@@ -51,6 +51,8 @@ HSA_FN(hsa_status_t, hsa_system_get_major_extension_table, (uint16_t, uint16_t, 
 HSA_FN(hsa_status_t, hsa_amd_memory_copy_engine_status, (hsa_agent_t, hsa_agent_t, uint32_t*))
 HSA_FN(hsa_status_t, hsa_amd_queue_set_priority, (hsa_queue_t*, uint32_t))
 HSA_FN(hsa_status_t, hsa_amd_queue_cu_set_mask, (const hsa_queue_t*, uint32_t, const uint32_t*))
+HSA_FN(hsa_status_t, hsa_amd_agent_set_attribute, (hsa_agent_t, uint32_t, void*))
+HSA_FN(hsa_status_t, hsa_amd_ais_file_read, (hsa_amd_ais_file_handle_t, void*, uint64_t, int64_t, uint64_t*, int32_t*))
 
 static hsa_status_t find_agents_cb(hsa_agent_t agent, void* data) {
     HsaEnv* env = (HsaEnv*)data;
@@ -197,6 +199,8 @@ int hsa_rt_init(HsaEnv* env) {
     p_hsa_amd_memory_copy_engine_status = dlsym(g_hsa_dl, "hsa_amd_memory_copy_engine_status");
     p_hsa_amd_queue_set_priority = dlsym(g_hsa_dl, "hsa_amd_queue_set_priority");
     p_hsa_amd_queue_cu_set_mask = dlsym(g_hsa_dl, "hsa_amd_queue_cu_set_mask");
+    p_hsa_amd_agent_set_attribute = dlsym(g_hsa_dl, "hsa_amd_agent_set_attribute");
+    p_hsa_amd_ais_file_read = dlsym(g_hsa_dl, "hsa_amd_ais_file_read");
 
     hsa_status_t st = p_hsa_init();
     if (st != HSA_STATUS_SUCCESS) {
@@ -619,5 +623,40 @@ int hsa_rt_sdma_copy_async(
         st = p_hsa_amd_memory_async_copy(
             dst, da, src, sa, bytes, (uint32_t)dep_count, dep_ptr, sig);
     }
+    return (st == HSA_STATUS_SUCCESS) ? 0 : (int)st;
+}
+
+int hsa_rt_query_persisting_l2_cache(uint64_t* cur_bytes, uint64_t* max_bytes) {
+    if (!g_env.gpu_agent) return -1;
+    hsa_agent_t gpu = { g_env.gpu_agent };
+    size_t cur = 0, mx = 0;
+    hsa_status_t st1 = p_hsa_agent_get_info(gpu, HSA_AMD_AGENT_INFO_REQUEST_PERSISTING_L2_CACHE_SIZE, &cur);
+    hsa_status_t st2 = p_hsa_agent_get_info(gpu, HSA_AMD_AGENT_INFO_MAX_PERSISTING_L2_CACHE_SIZE, &mx);
+    if (cur_bytes) *cur_bytes = (uint64_t)cur;
+    if (max_bytes) *max_bytes = (uint64_t)mx;
+    if (st2 != HSA_STATUS_SUCCESS) return (int)st2;
+    if (st1 != HSA_STATUS_SUCCESS) return (int)st1;
+    return 0;
+}
+
+int hsa_rt_set_persisting_l2_cache(uint64_t bytes) {
+    if (!g_env.gpu_agent || !p_hsa_amd_agent_set_attribute) return -1;
+    hsa_agent_t gpu = { g_env.gpu_agent };
+    size_t val = (size_t)bytes;
+    hsa_status_t st = p_hsa_amd_agent_set_attribute(
+        gpu, HSA_AMD_AGENT_ATTRIBUTE_REQUEST_PERSISTING_L2_CACHE_SIZE, &val);
+    return (st == HSA_STATUS_SUCCESS) ? 0 : (int)st;
+}
+
+int hsa_rt_ais_file_read(int fd, void* device_ptr, uint64_t size, int64_t file_offset, uint64_t* size_copied, int32_t* ais_status) {
+    if (!p_hsa_amd_ais_file_read) return -1;
+    hsa_amd_ais_file_handle_t h;
+    memset(&h, 0, sizeof(h));
+    h.fd = fd;
+    uint64_t copied = 0;
+    int32_t ast = 0;
+    hsa_status_t st = p_hsa_amd_ais_file_read(h, device_ptr, size, file_offset, &copied, &ast);
+    if (size_copied) *size_copied = copied;
+    if (ais_status) *ais_status = ast;
     return (st == HSA_STATUS_SUCCESS) ? 0 : (int)st;
 }

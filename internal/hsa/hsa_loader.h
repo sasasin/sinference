@@ -124,6 +124,10 @@ int hsa_rt_sdma_copy_async(
     const uint64_t* dep_signals, int dep_count,
     uint64_t completion_signal);
 
+int hsa_rt_query_persisting_l2_cache(uint64_t* cur_bytes, uint64_t* max_bytes);
+int hsa_rt_set_persisting_l2_cache(uint64_t bytes);
+int hsa_rt_ais_file_read(int fd, void* device_ptr, uint64_t size, int64_t file_offset, uint64_t* size_copied, int32_t* ais_status);
+
 #ifdef __cplusplus
 }
 #endif

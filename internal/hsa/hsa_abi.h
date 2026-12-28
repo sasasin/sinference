@@ -54,9 +54,21 @@ typedef uint32_t hsa_ven_amd_loader_loaded_code_object_info_t;
 #define HSA_AGENT_INFO_WAVEFRONT_SIZE           6
 #define HSA_AGENT_INFO_QUEUES_MAX               12
 #define HSA_AGENT_INFO_DEVICE                   17
-#define HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT   40962
-#define HSA_AMD_AGENT_INFO_BDFID                40966
-#define HSA_AMD_AGENT_INFO_DOMAIN               40975
+#define HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT               40962
+#define HSA_AMD_AGENT_INFO_BDFID                            40966
+#define HSA_AMD_AGENT_INFO_DOMAIN                           40975
+#define HSA_AMD_AGENT_INFO_REQUEST_PERSISTING_L2_CACHE_SIZE 0xA125
+#define HSA_AMD_AGENT_INFO_MAX_PERSISTING_L2_CACHE_SIZE     0xA126
+
+#define HSA_AMD_AGENT_ATTRIBUTE_REQUEST_PERSISTING_L2_CACHE_SIZE 0
+
+typedef struct {
+    union {
+        void*   handle;
+        int     fd;
+        uint8_t pad[8];
+    };
+} hsa_amd_ais_file_handle_t;
 
 /* Device types */
 #define HSA_DEVICE_TYPE_CPU 0
