@@ -367,18 +367,63 @@ func (e *Engine) elasticQueueIdx() uint32 {
 	return 0
 }
 
-// copyVRAMToHostLocked copies len(dst) bytes from pure DEVICE_LOCAL VRAM srcBDA into unpinned host slice dst
-// via double-buffered 2x32 MiB pinned bounce buffers + CopyVec4Shader overlapped with 8-worker parallel CPU copy.
-func (e *Engine) copyVRAMToHostLocked(srcBDA uint64, dst []byte) error {
+// trySDMAHostVRAMLocked transfers page-aligned host slice <-> DEVICE_LOCAL VRAM using LockHostMemory + hardware SDMA.
+// Returns true if the entire transfer completed via SDMA; false falls back to the bounce-buffer path.
+func (e *Engine) trySDMAHostVRAMLocked(vramPtr unsafe.Pointer, host []byte, d2h bool) bool {
+	if e.hsaCtx == nil || len(host) < 4096 {
+		return false
+	}
+	basePtr := uintptr(unsafe.Pointer(&host[0]))
+	if basePtr&4095 != 0 || len(host)&4095 != 0 {
+		return false
+	}
+	engMask := e.hsaCtx.DefaultSDMAEngine()
+	const maxChunk = 512 << 20
+	for off := 0; off < len(host); off += maxChunk {
+		n := len(host) - off
+		if n > maxChunk {
+			n = maxChunk
+		}
+		hPtr := unsafe.Pointer(&host[off])
+		lb, err := e.hsaCtx.LockHostMemory(hPtr, uint64(n))
+		if err != nil {
+			return false
+		}
+		vPtr := unsafe.Add(vramPtr, off)
+		if d2h {
+			err = e.hsaCtx.SDMACopySync(lb.Ptr, true, vPtr, true, uint64(n), engMask)
+		} else {
+			err = e.hsaCtx.SDMACopySync(vPtr, true, lb.Ptr, true, uint64(n), engMask)
+		}
+		lb.Free()
+		if err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// copyVRAMToHostLocked copies len(dst) bytes from pure DEVICE_LOCAL VRAM srcBuf+srcOff into unpinned host slice dst
+// via double-buffered 2x32 MiB pre-pinned bounce buffers + hardware SDMACopyAsync overlapped with 8-worker parallel CPU copy.
+func (e *Engine) copyVRAMToHostLocked(srcBuf *hsa.Buffer, srcOff uint64, dst []byte) error {
 	if len(dst) == 0 {
 		return nil
 	}
 	if err := e.ensureElasticBounce(); err != nil {
 		return err
 	}
-	qIdx := e.elasticQueueIdx()
 	nChunks := (len(dst) + elasticBounceBytes - 1) / elasticBounceBytes
-	var slotSem [2]uint64
+	engMask := e.hsaCtx.DefaultSDMAEngine()
+	var slotSig [2]*hsa.Signal
+	defer func() {
+		for i := 0; i < 2; i++ {
+			if slotSig[i] != nil {
+				_ = slotSig[i].WaitZero(e.hsaCtx.TimeoutTicks(hsa.DefaultTimeoutSeconds), true)
+				slotSig[i].Destroy()
+				slotSig[i] = nil
+			}
+		}
+	}()
 
 	submitChunk := func(ci int) error {
 		slot := ci & 1
@@ -387,25 +432,20 @@ func (e *Engine) copyVRAMToHostLocked(srcBDA uint64, dst []byte) error {
 		if end > len(dst) {
 			end = len(dst)
 		}
-		aligned := ((end - off) + 15) &^ 15
-		pc := isa.CopyVec4PushConst{
-			SrcAddr: srcBDA + uint64(off),
-			DstAddr: e.elasticBounceBuf[slot].Addr,
-			Count:   uint32(aligned / 16),
-			Stride:  512 * 256,
-		}
-		cb := e.elasticCB[slot]
-		e.hsaCtx.BeginCmd(cb)
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), 512, 1, 1)
-		if err := e.hsaCtx.EndCmd(cb); err != nil {
+		n := end - off
+		sig, err := e.hsaCtx.CreateSignal(1)
+		if err != nil {
 			return err
 		}
-		e.elasticSemSeq++
-		sig := e.elasticSemSeq
-		if err := e.hsaCtx.SubmitTimeline(qIdx, cb, nil, 0, e.elasticSem, sig); err != nil {
+		if err := e.hsaCtx.SDMACopyAsync(
+			e.elasticBounceBuf[slot].Ptr, false,
+			unsafe.Add(srcBuf.Ptr, int(srcOff)+off), true,
+			uint64(n), engMask, nil, sig,
+		); err != nil {
+			sig.Destroy()
 			return err
 		}
-		slotSem[slot] = sig
+		slotSig[slot] = sig
 		return nil
 	}
 
@@ -416,13 +456,14 @@ func (e *Engine) copyVRAMToHostLocked(srcBDA uint64, dst []byte) error {
 		slot := ci & 1
 		if ci+1 < nChunks {
 			if err := submitChunk(ci + 1); err != nil {
-				_ = e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
 				return err
 			}
 		}
-		if err := e.hsaCtx.WaitTimeline(e.elasticSem, slotSem[slot], math.MaxUint64); err != nil {
+		if err := slotSig[slot].WaitZero(e.hsaCtx.TimeoutTicks(hsa.DefaultTimeoutSeconds), true); err != nil {
 			return err
 		}
+		slotSig[slot].Destroy()
+		slotSig[slot] = nil
 		off := ci * elasticBounceBytes
 		end := off + elasticBounceBytes
 		if end > len(dst) {
@@ -433,12 +474,16 @@ func (e *Engine) copyVRAMToHostLocked(srcBDA uint64, dst []byte) error {
 	return nil
 }
 
-// copyHostToVRAMLocked copies len(src) bytes from host slice src to DEVICE_LOCAL VRAM dstBDA
-// via double-buffered 2x32 MiB pinned bounce buffers + CopyVec4Shader overlapped with 8-worker parallel CPU copy.
-func (e *Engine) copyHostToVRAMLocked(dstBDA uint64, src []byte) error {
+// copyHostToVRAMLocked copies len(src) bytes from host slice src to DEVICE_LOCAL VRAM dstBuf+dstOff
+// via direct LockHostMemory + hardware SDMA when page-aligned, falling back to double-buffered bounce buffers.
+func (e *Engine) copyHostToVRAMLocked(dstBuf *hsa.Buffer, dstOff uint64, src []byte) error {
 	if len(src) == 0 {
 		return nil
 	}
+	if e.trySDMAHostVRAMLocked(unsafe.Add(dstBuf.Ptr, int(dstOff)), src, false) {
+		return nil
+	}
+	dstBDA := dstBuf.Addr + dstOff
 	if err := e.ensureElasticBounce(); err != nil {
 		return err
 	}
@@ -971,11 +1016,11 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 			// Check if tail segment is tightly packed (fast contiguous 16 MiB D2H burst -> ~43 ms/seg!)
 			contiguous = liveBytes == tailSeg.Used && tailSeg.Used <= spSeg.Cap
 			if contiguous {
-				d2hErr = e.copyVRAMToHostLocked(tailSeg.Buf.Addr, spSeg.Mem[:tailSeg.Used])
+				d2hErr = e.copyVRAMToHostLocked(tailSeg.Buf, 0, spSeg.Mem[:tailSeg.Used])
 			} else {
 				cur := uint64(0)
 				for _, it := range items {
-					if d2hErr = e.copyVRAMToHostLocked(tailSeg.Buf.Addr+it.vOff, spSeg.Mem[cur:cur+it.blobSz]); d2hErr != nil {
+					if d2hErr = e.copyVRAMToHostLocked(tailSeg.Buf, it.vOff, spSeg.Mem[cur:cur+it.blobSz]); d2hErr != nil {
 						break
 					}
 					cur += it.blobSz
@@ -1236,7 +1281,7 @@ func (e *Engine) restoreOneContiguousSpillLocked() (restored int, ok bool, err e
 			return 0, true, fmt.Errorf("alloc VRAM fast-restore segment: %w", err)
 		}
 	}
-	if err := e.copyHostToVRAMLocked(b.Addr, bestSp.Mem[:bestSp.Used]); err != nil {
+	if err := e.copyHostToVRAMLocked(b, 0, bestSp.Mem[:bestSp.Used]); err != nil {
 		b.Free()
 		return 0, true, err
 	}

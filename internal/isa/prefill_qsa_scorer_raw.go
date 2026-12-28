@@ -492,27 +492,42 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 	emitPrefetchQHead("hn", 128, 4)
 	a.Label("no_next_q")
 
-	// Zero curC[0..31]
-	for r := uint32(0); r < 32; r++ {
-		a.VMovB32(vCurC+r, rdna4.SImm(0))
+	// Zero curC[0..31] via 16x VDualMovB32
+	for r := uint32(0); r < 32; r += 2 {
+		a.VDualMovB32(vCurC+r, rdna4.SImm(0), vCurC+r+1, rdna4.SImm(0))
 	}
 
-	// ks = 0..7: 2x2 WMMA tiles (distance=4 WMMAs -> zero RAW stalls!)
-	for ks := uint16(0); ks < 8; ks++ {
+	// Software-pipelined ks = 0..7: double-buffer LDS loads (vA0..vB1 <-> vT0..vT7)
+	// so every 4x DSLoadB64 overlaps completely with the previous ks's 4x VWmmaS8!
+	fragBuf := [2][4]uint32{
+		{vA0, vA1, vB0, vB1},
+		{vT0, vT2, vT4, vT6},
+	}
+	issueKS := func(ks uint16) {
+		f := fragBuf[ks&1]
 		kOff := ks * 16
 		a.SClause(3)
-		a.DSLoadB64(vA0, vSmRdQ, ldsQ+kOff)
-		a.DSLoadB64(vA1, vSmRdQ, ldsQ+uint16(16*smStrideB)+kOff)
-		a.DSLoadB64(vB0, vSmRdK, ldsK+kOff)
-		a.DSLoadB64(vB1, vSmRdK, ldsK+uint16(16*smStrideB)+kOff)
-		a.SWaitDSCnt(0)
-		a.VWmmaS8(vCurC+0, vA0, vB0, vCurC+0)
-		a.VWmmaS8(vCurC+8, vA0, vB1, vCurC+8)
-		a.VWmmaS8(vCurC+16, vA1, vB0, vCurC+16)
-		a.VWmmaS8(vCurC+24, vA1, vB1, vCurC+24)
+		a.DSLoadB64(f[0], vSmRdQ, ldsQ+kOff)
+		a.DSLoadB64(f[1], vSmRdQ, ldsQ+uint16(16*smStrideB)+kOff)
+		a.DSLoadB64(f[2], vSmRdK, ldsK+kOff)
+		a.DSLoadB64(f[3], vSmRdK, ldsK+uint16(16*smStrideB)+kOff)
+	}
+	issueKS(0)
+	for ks := uint16(0); ks < 8; ks++ {
+		if ks < 7 {
+			issueKS(ks + 1)
+			a.SWaitDSCnt(4)
+		} else {
+			a.SWaitDSCnt(0)
+		}
+		f := fragBuf[ks&1]
+		a.VWmmaS8(vCurC+0, f[0], f[2], vCurC+0)
+		a.VWmmaS8(vCurC+8, f[0], f[3], vCurC+8)
+		a.VWmmaS8(vCurC+16, f[1], f[2], vCurC+16)
+		a.VWmmaS8(vCurC+24, f[1], f[3], vCurC+24)
 	}
 
-	// Scale-accumulate ReLU(curC) * qSc into accSc
+	// Scale-accumulate ReLU(curC) * qSc into accSc using 4-way temps + VOPD VDualFmacF32 (100% bit-exact!)
 	a.VAddNcU32(vT0, rdna4.VReg(vSubMInWG), vRmBase)
 	a.VLshlrevB32(vT0, rdna4.SImm(2), vT0) // byte offset into smemScQ
 	for tm := uint32(0); tm < 2; tm++ {
@@ -523,14 +538,20 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 			a.DSLoadB32(vA0+e, vT0, ldsScQ+tmBaseOff+uint16(e*4))
 		}
 		a.SWaitDSCnt(0)
-		for e := uint32(0); e < 8; e++ {
-			qScReg := vA0 + e
-			for tn := uint32(0); tn < 2; tn++ {
-				idx := (tm*2+tn)*8 + e
-				a.VMaxI32(vTmpA, rdna4.SImm(0), vCurC+idx)
-				a.VCvtF32I32(vTmpA, rdna4.VReg(vTmpA))
-				a.VFmacF32(vAcc+idx, rdna4.VReg(qScReg), vTmpA)
-			}
+		for e := uint32(0); e < 8; e += 2 {
+			qSc0, qSc1 := vA0+e, vA0+e+1
+			idx00 := (tm*2+0)*8 + e
+			idx01 := (tm*2+1)*8 + e
+			a.VMaxI32(vTmpA, rdna4.SImm(0), vCurC+idx00)
+			a.VMaxI32(vTmpB, rdna4.SImm(0), vCurC+idx00+1)
+			a.VMaxI32(vTmpC, rdna4.SImm(0), vCurC+idx01)
+			a.VMaxI32(vTmpD, rdna4.SImm(0), vCurC+idx01+1)
+			a.VCvtF32I32(vTmpA, rdna4.VReg(vTmpA))
+			a.VCvtF32I32(vTmpB, rdna4.VReg(vTmpB))
+			a.VCvtF32I32(vTmpC, rdna4.VReg(vTmpC))
+			a.VCvtF32I32(vTmpD, rdna4.VReg(vTmpD))
+			a.VDualFmacF32(vAcc+idx00, rdna4.VReg(qSc0), vTmpA, vAcc+idx00+1, rdna4.VReg(qSc1), vTmpB)
+			a.VDualFmacF32(vAcc+idx01, rdna4.VReg(qSc0), vTmpC, vAcc+idx01+1, rdna4.VReg(qSc1), vTmpD)
 		}
 	}
 

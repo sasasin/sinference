@@ -567,24 +567,45 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	// =========================================================================
 	// 2. Helpers: Resolve (slot -> ch, sysInfo) + Issue K/V/Sc Loads (Fast SGPR & Slow SysRAM)
 	// =========================================================================
-	// emitResolveSlotFinish: finishes slot->(ch,byteOff,sysInfo) assuming p2sBuf load (if sHasP2S!=0)
-	// was ALREADY issued into vW1 (or vSysInfoN as temp) and waited!
-	// emitResolveSlot: synchronous version for prologue.
-	emitResolveSlotIssueP2S := func(vSlot, vVpDst uint32, tag string) {
+	// emitResolveSlotIssueP2S: issues p2s[logPage] (+ p2Stage[logPage] in same SClause when compact!)
+	// so both loads overlap completely with Softmax before emitResolveSlotFinish runs!
+	emitResolveSlotIssueP2S := func(vSlot, vVpDst, vStgDst uint32, tag string) {
 		a.SAndSaveExecB32(sSaveExec, sLeaderMask)
 		a.VLshrrevB32(vW0, rdna4.SImm(2), vSlot) // logPage = slot >> 2
 		a.VMovB32(vVpDst, rdna4.VReg(vW0))       // default vp = logPage
+		a.VLshlrevB32(vW2, rdna4.SImm(2), vW0)
 		a.SCmpEqU32(sHasP2S, rdna4.SImm(0))
 		a.SCBranchSCC1(tag + "_no_p2s")
-		a.VLshlrevB32(vW2, rdna4.SImm(2), vW0)
+		if !isRotated {
+			a.SCmpEqU32(sIsCompact, rdna4.SImm(0))
+			a.SCBranchSCC1(tag + "_p2s_only")
+			a.SClause(1)
+			a.GlobalLoadB32(vVpDst, vW2, sP2SLo, 0)
+			a.GlobalLoadB32(vStgDst, vW2, sP2StgLo, 0)
+			a.SBranch(tag + "_issue_done")
+			a.Label(tag + "_p2s_only")
+		}
 		a.GlobalLoadB32(vVpDst, vW2, sP2SLo, 0)
+		if !isRotated {
+			a.SBranch(tag + "_issue_done")
+		}
 		a.Label(tag + "_no_p2s")
+		if !isRotated {
+			a.SCmpEqU32(sIsCompact, rdna4.SImm(0))
+			a.SCBranchSCC1(tag + "_issue_done")
+			a.GlobalLoadB32(vStgDst, vW2, sP2StgLo, 0)
+			a.Label(tag + "_issue_done")
+		}
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
-	emitResolveSlotFinish := func(vSlot, vVpSrc, vChOut, vByteOffOut, vSysOut uint32, tag string) {
+	emitResolveSlotFinish := func(vSlot, vVpSrc, vStgSrc, vChOut, vByteOffOut, vSysOut uint32, tag string) {
 		a.SAndSaveExecB32(sSaveExec, sLeaderMask)
 		a.VLshrrevB32(vW0, rdna4.SImm(2), vSlot) // logPage = slot >> 2
 		a.VMovB32(vW1, rdna4.VReg(vVpSrc))       // vp (already loaded!)
+		if !isRotated {
+			// Save pre-loaded p2Stage[logPage] before vSysOut (which may alias vStgSrc) is zeroed!
+			a.VMovB32(vW3, rdna4.VReg(vStgSrc))
+		}
 
 		a.VMovB32(vSysOut, rdna4.SImm(0)) // default sysInfo = 0
 		if isRotated {
@@ -608,10 +629,7 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 			a.SCBranchExecZ(tag + "_sys_done")
 			a.SCmpEqU32(sIsCompact, rdna4.SImm(0))
 			a.SCBranchSCC1(tag + "_not_compact")
-			// Compact stage: stSlot = p2Stage[logPage]
-			a.VLshlrevB32(vW3, rdna4.SImm(2), vW0)
-			a.GlobalLoadB32(vW3, vW3, sP2StgLo, 0)
-			a.SWaitLoadCnt(0)
+			// Compact stage: vW3 already holds pre-fetched p2Stage[logPage] (ZERO synchronous stall!)
 			a.VCmpNeU32(rdna4.SNeg(-1), vW3) // inStage = (stSlot != 0xFFFFFFFF)
 			// Fallback seg: eff = logPage & KVSysSegMask; sys = ((logPage >> KVSysSegShift) << 2) | 2
 			a.VAndB32Lit(vW4, KVSysSegMask, vW0)
@@ -653,9 +671,9 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		a.VLshlAddU32(vByteOffOut, rdna4.VReg(vChOut), rdna4.SImm(8), rdna4.VReg(vColPartB))
 	}
 	emitResolveSlot := func(vSlot, vChOut, vByteOffOut, vSysOut uint32, tag string) {
-		emitResolveSlotIssueP2S(vSlot, vChOut, tag)
+		emitResolveSlotIssueP2S(vSlot, vChOut, vSysOut, tag)
 		a.SWaitLoadCnt(0)
-		emitResolveSlotFinish(vSlot, vChOut, vChOut, vByteOffOut, vSysOut, tag)
+		emitResolveSlotFinish(vSlot, vChOut, vSysOut, vChOut, vByteOffOut, vSysOut, tag)
 	}
 
 	// emitLoadKV: loads 4x GlobalLoadB128 into vPref[0..15] from K (isV=false) or V (isV=true).
@@ -668,6 +686,9 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		// Wave-uniform all-VRAM fast path when sHasSys != 0 (95-100% of 960K compact-stage/SealKV waves!)
 		a.VCmpNeU32(rdna4.SImm(0), vSys)
 		a.SCBranchVccZ(tag + "_fast_vram")
+		// Wave-uniform all-compact-stage (or SealKV Stage-2) fast path when vSys == 1
+		a.VCmpNeU32(rdna4.SImm(1), vSys)
+		a.SCBranchVccZ(tag + "_fast_sys1")
 		a.SBranch(tag + "_slow")
 		a.Label(tag + "_fast_vram")
 		// === FAST PATH (sHasSys == 0 or all-VRAM wave): pure SGPR base! ===
@@ -686,6 +707,27 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 			a.SClause(1)
 			a.GlobalLoadB32(vKScOut, vW0, sKScLo, 0)
 			a.GlobalLoadB32(vVScOut, vW0, sVScLo, 0)
+			a.SMovB32(rdna4.RegExecLo, sSaveExec)
+		}
+		a.SBranch(tag + "_done")
+
+		a.Label(tag + "_fast_sys1")
+		// === FAST PATH 2 (Compact Stage / SealKV Stage-2): pure SGPR base! ===
+		sysBaseLo := uint32(sSysKLo)
+		if isV {
+			sysBaseLo = sSysVLo
+		}
+		a.SClause(3)
+		a.GlobalLoadB128(vPref+0, vByteOff, sysBaseLo, 0)
+		a.GlobalLoadB128(vPref+4, vByteOff, sysBaseLo, 64)
+		a.GlobalLoadB128(vPref+8, vByteOff, sysBaseLo, 128)
+		a.GlobalLoadB128(vPref+12, vByteOff, sysBaseLo, 192)
+		if loadSc {
+			a.SAndSaveExecB32(sSaveExec, sLeaderMask)
+			a.VLshlrevB32(vW0, rdna4.SImm(2), vCh)
+			a.SClause(1)
+			a.GlobalLoadB32(vKScOut, vW0, sSysKScLo, 0)
+			a.GlobalLoadB32(vVScOut, vW0, sSysVScLo, 0)
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 		}
 		a.SBranch(tag + "_done")
@@ -709,8 +751,23 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		a.VMovB32(vW3+1, vramHi)
 		a.VMovB32(vW0, sysHi)
 		a.VCndMaskB32E64(vW3+1, rdna4.VReg(vW3+1), rdna4.VReg(vW0), rdna4.RegVccLo)
-		// If (vSys & 3) == 2: load base64 from sysDir[(vSys>>2)*32 + dirOff]
-		// For isRotated (SealKV), vSys is strictly 0 or 1 so skip sysDir check completely!
+		if loadSc {
+			// Also prepare KSc base (vW1[0:1]) & VSc base (vW1[2:3]) BEFORE issuing K loads!
+			a.VMovB32(vW1+0, sKScLo)
+			a.VMovB32(vW0, sSysKScLo)
+			a.VCndMaskB32E64(vW1+0, rdna4.VReg(vW1+0), rdna4.VReg(vW0), rdna4.RegVccLo)
+			a.VMovB32(vW1+1, sKScHi)
+			a.VMovB32(vW0, sSysKScHi)
+			a.VCndMaskB32E64(vW1+1, rdna4.VReg(vW1+1), rdna4.VReg(vW0), rdna4.RegVccLo)
+			a.VMovB32(vW1+2, sVScLo)
+			a.VMovB32(vW0, sSysVScLo)
+			a.VCndMaskB32E64(vW1+2, rdna4.VReg(vW1+2), rdna4.VReg(vW0), rdna4.RegVccLo)
+			a.VMovB32(vW1+3, sVScHi)
+			a.VMovB32(vW0, sSysVScHi)
+			a.VCndMaskB32E64(vW1+3, rdna4.VReg(vW1+3), rdna4.VReg(vW0), rdna4.RegVccLo)
+		}
+		// Resolve segmented sysDir pointers (if any lane has (vSys&3)==2) ONCE before ANY K/V data loads!
+		// Wait ONLY for the tiny L2-cached sysDir loads -> 0 ms stall on the actual K/V GlobalLoadB128!
 		if !isRotated {
 			a.VAndB32(vW0, rdna4.SImm(3), vSys)
 			a.VCmpEqU32(rdna4.SImm(2), vW0)
@@ -718,13 +775,19 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 			a.SCBranchExecZ(tag + "_noseg")
 			a.VLshrrevB32(vW0, rdna4.SImm(2), vSys)
 			a.VLshlrevB32(vW0, rdna4.SImm(5), vW0) // seg * 32 B
-			a.GlobalLoadB64(vW3+0, vW0, sSysDirLo, dirOff)
+			if loadSc {
+				a.SClause(1)
+				a.GlobalLoadB64(vW3+0, vW0, sSysDirLo, dirOff)
+				a.GlobalLoadB128(vW1+0, vW0, sSysDirLo, 16)
+			} else {
+				a.GlobalLoadB64(vW3+0, vW0, sSysDirLo, dirOff)
+			}
 			a.SWaitLoadCnt(0)
 			a.Label(tag + "_noseg")
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 		}
 
-		// Add vByteOff to 64-bit base vW3[0:1]
+		// Now issue K/V 4x GlobalLoadB128 + KSc/VSc 2x GlobalLoadB32 FULLY asynchronously!
 		a.VAddCoU32(vW3+0, rdna4.RegVccLo, rdna4.VReg(vW3+0), rdna4.VReg(vByteOff))
 		a.VAddCoCiU32(vW3+1, rdna4.RegVccLo, rdna4.VReg(vW3+1), rdna4.SImm(0), rdna4.RegVccLo)
 		a.SClause(3)
@@ -735,41 +798,14 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 
 		if loadSc {
 			a.SAndSaveExecB32(sSaveExec, sLeaderMask)
-			a.VCmpNeU32(rdna4.SImm(0), vSys)
-			a.VMovB32(vW3+0, sKScLo)
-			a.VMovB32(vW0, sSysKScLo)
-			a.VCndMaskB32E64(vW3+0, rdna4.VReg(vW3+0), rdna4.VReg(vW0), rdna4.RegVccLo)
-			a.VMovB32(vW3+1, sKScHi)
-			a.VMovB32(vW0, sSysKScHi)
-			a.VCndMaskB32E64(vW3+1, rdna4.VReg(vW3+1), rdna4.VReg(vW0), rdna4.RegVccLo)
-			a.VMovB32(vW4+0, sVScLo)
-			a.VMovB32(vW0, sSysVScLo)
-			a.VCndMaskB32E64(vW4+0, rdna4.VReg(vW4+0), rdna4.VReg(vW0), rdna4.RegVccLo)
-			a.VMovB32(vW4+1, sVScHi)
-			a.VMovB32(vW0, sSysVScHi)
-			a.VCndMaskB32E64(vW4+1, rdna4.VReg(vW4+1), rdna4.VReg(vW0), rdna4.RegVccLo)
-			if !isRotated {
-				a.VAndB32(vW0, rdna4.SImm(3), vSys)
-				a.VCmpEqU32(rdna4.SImm(2), vW0)
-				a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
-				a.SCBranchExecZ(tag + "_sc_noseg")
-				a.VLshrrevB32(vW0, rdna4.SImm(2), vSys)
-				a.VLshlrevB32(vW0, rdna4.SImm(5), vW0)
-				a.SClause(1)
-				a.GlobalLoadB64(vW3+0, vW0, sSysDirLo, 16)
-				a.GlobalLoadB64(vW4+0, vW0, sSysDirLo, 24)
-				a.SWaitLoadCnt(0)
-				a.Label(tag + "_sc_noseg")
-				a.SMovB32(rdna4.RegExecLo, sSaveExec2)
-			}
 			a.VLshlrevB32(vW0, rdna4.SImm(2), vCh)
-			a.VAddCoU32(vW3+0, rdna4.RegVccLo, rdna4.VReg(vW3+0), rdna4.VReg(vW0))
-			a.VAddCoCiU32(vW3+1, rdna4.RegVccLo, rdna4.VReg(vW3+1), rdna4.SImm(0), rdna4.RegVccLo)
-			a.VAddCoU32(vW4+0, rdna4.RegVccLo, rdna4.VReg(vW4+0), rdna4.VReg(vW0))
-			a.VAddCoCiU32(vW4+1, rdna4.RegVccLo, rdna4.VReg(vW4+1), rdna4.SImm(0), rdna4.RegVccLo)
+			a.VAddCoU32(vW1+0, rdna4.RegVccLo, rdna4.VReg(vW1+0), rdna4.VReg(vW0))
+			a.VAddCoCiU32(vW1+1, rdna4.RegVccLo, rdna4.VReg(vW1+1), rdna4.SImm(0), rdna4.RegVccLo)
+			a.VAddCoU32(vW1+2, rdna4.RegVccLo, rdna4.VReg(vW1+2), rdna4.VReg(vW0))
+			a.VAddCoCiU32(vW1+3, rdna4.RegVccLo, rdna4.VReg(vW1+3), rdna4.SImm(0), rdna4.RegVccLo)
 			a.SClause(1)
-			a.GlobalLoadB32(vKScOut, vW3+0, rdna4.VGlobalSAddrOff, 0)
-			a.GlobalLoadB32(vVScOut, vW4+0, rdna4.VGlobalSAddrOff, 0)
+			a.GlobalLoadB32(vKScOut, vW1+0, rdna4.VGlobalSAddrOff, 0)
+			a.GlobalLoadB32(vVScOut, vW1+2, rdna4.VGlobalSAddrOff, 0)
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 		}
 		a.Label(tag + "_done")
@@ -877,7 +913,7 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	a.SCmpEqU32(sHasNext, rdna4.SImm(0))
 	a.SCBranchSCC1("skip_p2s_pref")
 	a.SWaitLoadCnt(4) // vSlotTmp was issued BEFORE the 4x V[b0] loads -> zero stall on V[b0]!
-	emitResolveSlotIssueP2S(vSlotTmp, vChN, "nxt_p2s")
+	emitResolveSlotIssueP2S(vSlotTmp, vChN, vSysInfoN, "nxt_p2s")
 	a.Label("skip_p2s_pref")
 
 	// Interleaved dual-head Softmax (waves 0..5 handle h0 = subID*2 and h1 = subID*2+1 simultaneously!)
@@ -1131,7 +1167,7 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	// --- Step 3: Finish slot resolve (p2sBuf ALREADY waited above!) + overlap K prefetch with P.V ---
 	a.SCmpEqU32(sHasNext, rdna4.SImm(0))
 	a.SCBranchSCC1("skip_k_pref")
-	emitResolveSlotFinish(vSlotTmp, vChN, vChN, vByteOffN, vSysInfoN, "nxt")
+	emitResolveSlotFinish(vSlotTmp, vChN, vSysInfoN, vChN, vByteOffN, vSysInfoN, "nxt")
 	emitLoadKV(false, vChN, vByteOffN, vSysInfoN, vJValidNMask, vKScN, vVScN, true, "nxt_k")
 	a.Label("skip_k_pref")
 
