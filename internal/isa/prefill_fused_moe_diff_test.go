@@ -27,8 +27,12 @@ func TestGroupedFusedMoERealisticDiff(t *testing.T) {
 		isa.GroupedFusedMoEGateUpS8V2TailSpec(gguf.TypeIQ2_XXS, 64),
 		isa.GroupedFusedMoEGateUpS8V2Spec(gguf.TypeIQ2_S, 32),
 		isa.GroupedFusedMoEGateUpS8V2Spec(gguf.TypeIQ2_S, 64),
+		isa.GroupedFusedMoEGateUpS8V2Spec(gguf.TypeIQ2_XXS, 32),
+		isa.GroupedFusedMoEGateUpS8V2Spec(gguf.TypeIQ2_XXS, 64),
 		isa.GroupedFusedMoEGateUpS8V2M256Spec(gguf.TypeIQ2_S, 32),
 		isa.GroupedFusedMoEGateUpS8V2M256Spec(gguf.TypeIQ2_S, 64),
+		isa.GroupedFusedMoEGateUpS8V2M256Spec(gguf.TypeIQ2_XXS, 32),
+		isa.GroupedFusedMoEGateUpS8V2M256Spec(gguf.TypeIQ2_XXS, 64),
 		isa.GroupedFusedMoEDownS8V2TailSpec(gguf.TypeIQ4_NL),
 		isa.GroupedFusedMoEDownS8V2TailSpec(gguf.TypeQ2_0),
 		isa.GroupedFusedMoEDownS8V2Spec(gguf.TypeIQ4_NL),
@@ -186,8 +190,12 @@ func TestGroupedFusedMoERealisticDiff(t *testing.T) {
 			{gguf.TypeIQ2_S, 64, 42, 64, "GroupedFusedMoEGateUpS8V2Tail_IQ2_S_q64", 256, 128},
 			{gguf.TypeIQ2_S, 32, 70, 128, "GroupedFusedMoEGateUpS8V2_IQ2_S_q32_m128", 256, 64},
 			{gguf.TypeIQ2_S, 64, 70, 128, "GroupedFusedMoEGateUpS8V2_IQ2_S_q64_m128", 256, 64},
+			{gguf.TypeIQ2_XXS, 32, 70, 128, "GroupedFusedMoEGateUpS8V2_IQ2_XXS_q32_m128", 256, 64},
+			{gguf.TypeIQ2_XXS, 64, 70, 128, "GroupedFusedMoEGateUpS8V2_IQ2_XXS_q64_m128", 256, 64},
 			{gguf.TypeIQ2_S, 32, 70, 256, "GroupedFusedMoEGateUpS8V2_IQ2_S_q32_m256", 512, 64},
 			{gguf.TypeIQ2_S, 64, 70, 256, "GroupedFusedMoEGateUpS8V2_IQ2_S_q64_m256", 512, 64},
+			{gguf.TypeIQ2_XXS, 32, 70, 256, "GroupedFusedMoEGateUpS8V2_IQ2_XXS_q32_m256", 512, 64},
+			{gguf.TypeIQ2_XXS, 64, 70, 256, "GroupedFusedMoEGateUpS8V2_IQ2_XXS_q64_m256", 512, 64},
 		}
 		for _, tc := range cases {
 			bG, wG := makeMat(tc.typ, N, K)

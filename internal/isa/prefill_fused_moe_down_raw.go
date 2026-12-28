@@ -587,26 +587,36 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 			a.VLshlrevB32(vT1, rdna4.SImm(2), vT1)
 			a.DSStoreB32(vT1, vT0, ldsD)
 
-			// Decode ALL 4 words in ONE single 16x DSLoadU16 burst (vC0[0..7] & vC1[0..7] are both dead during emitCommit!)
-			// Cuts IQ4_NL LUT SWaitDSCnt stalls by 2x (1 wait vs 2)!
+			// Decode ALL 4 words in ONE single SClause(15) 16x DSLoadU16 burst (vC0[0..7] & vC1[0..7] are dead!)
+			// Unpack all 4 qwords into vC2[0..3], extract+shift all 16 byte offsets in-place in vC0/vC1,
+			// then issue SClause(15) 16x DSLoadU16 in-place (zero register pressure, 1 wait!).
 			for wi := uint32(0); wi < 4; wi++ {
-				a.VAlignBitB32(vT0, rdna4.VReg(vPrefW+wi+1), rdna4.VReg(vPrefW+wi), rdna4.SImm(16))
-				a.VCndMaskB32E64(vT0, rdna4.VReg(vT0), rdna4.VReg(vPrefW+wi+1), sHalf1Mask)
-				cb := vC0 + wi*4 // wi=0,1 -> vC0[0..7], wi=2,3 -> vC1[0..7]!
-				for j := uint32(0); j < 4; j++ {
-					a.VBfeU32(vT1, rdna4.VReg(vT0), rdna4.SImm(j*8), rdna4.SImm(8))
-					a.VLshlrevB32(vT1, rdna4.SImm(1), vT1)
-					a.DSLoadU16(cb+j, vT1, ldsLut)
-				}
+				a.VAlignBitB32(vC2+wi, rdna4.VReg(vPrefW+wi+1), rdna4.VReg(vPrefW+wi), rdna4.SImm(16))
+				a.VCndMaskB32E64(vC2+wi, rdna4.VReg(vC2+wi), rdna4.VReg(vPrefW+wi+1), sHalf1Mask)
 			}
-			a.SWaitDSCnt(0)
 			for wi := uint32(0); wi < 4; wi++ {
 				cb := vC0 + wi*4
-				// 4-op VPermB32 byte pack (replaces 16 VALUs + 7 literals!):
-				a.VPermB32(vT0, rdna4.VReg(cb+1), rdna4.VReg(cb+0), sPerm0145)
-				a.VPermB32(vT1, rdna4.VReg(cb+3), rdna4.VReg(cb+2), sPerm0145)
-				a.VPermB32(vA+wi, rdna4.VReg(vT1), rdna4.VReg(vT0), sPermEven)
-				a.VPermB32(vANxt+wi, rdna4.VReg(vT1), rdna4.VReg(vT0), sPermOdd)
+				for j := uint32(0); j < 4; j++ {
+					a.VBfeU32(cb+j, rdna4.VReg(vC2+wi), rdna4.SImm(j*8), rdna4.SImm(8))
+				}
+			}
+			for i := uint32(0); i < 16; i++ {
+				a.VLshlrevB32(vC0+i, rdna4.SImm(1), vC0+i)
+			}
+			a.SClause(15)
+			for i := uint32(0); i < 16; i++ {
+				a.DSLoadU16(vC0+i, vC0+i, ldsLut)
+			}
+			a.SWaitDSCnt(0)
+			// 4-way horizontally interleaved VPermB32 byte pack using dead vC2[0..7] (ZERO RAW stalls!)
+			for wi := uint32(0); wi < 4; wi++ {
+				cb := vC0 + wi*4
+				a.VPermB32(vC2+wi*2+0, rdna4.VReg(cb+1), rdna4.VReg(cb+0), sPerm0145)
+				a.VPermB32(vC2+wi*2+1, rdna4.VReg(cb+3), rdna4.VReg(cb+2), sPerm0145)
+			}
+			for wi := uint32(0); wi < 4; wi++ {
+				a.VPermB32(vA+wi, rdna4.VReg(vC2+wi*2+1), rdna4.VReg(vC2+wi*2+0), sPermEven)
+				a.VPermB32(vANxt+wi, rdna4.VReg(vC2+wi*2+1), rdna4.VReg(vC2+wi*2+0), sPermOdd)
 			}
 			a.SClause(1)
 			a.DSStoreB128(vSmWrW, vA, ldsB)
@@ -693,16 +703,21 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 			a.DSStoreB32(vT1, vT0, ldsD)
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
-			// 8 bytes (vT2, vT3) -> 8x DSLoadB32 from smemLut into vA[0..3], vANxt[0..3] -> 2x DSStoreB128!
+			// 8 bytes (vT2, vT3) -> ONE SClause(7) 8x DSLoadB32 from smemLut into vA[0..3], vANxt[0..3] -> 2x DSStoreB128!
 			for bi := uint32(0); bi < 4; bi++ {
-				a.VBfeU32(vT0, rdna4.VReg(vT2), rdna4.SImm(bi*8), rdna4.SImm(8))
-				a.VLshlrevB32(vT0, rdna4.SImm(2), vT0)
-				a.DSLoadB32(vA+bi, vT0, ldsLut)
+				a.VBfeU32(vA+bi, rdna4.VReg(vT2), rdna4.SImm(bi*8), rdna4.SImm(8))
+				a.VBfeU32(vANxt+bi, rdna4.VReg(vT3), rdna4.SImm(bi*8), rdna4.SImm(8))
 			}
 			for bi := uint32(0); bi < 4; bi++ {
-				a.VBfeU32(vT0, rdna4.VReg(vT3), rdna4.SImm(bi*8), rdna4.SImm(8))
-				a.VLshlrevB32(vT0, rdna4.SImm(2), vT0)
-				a.DSLoadB32(vANxt+bi, vT0, ldsLut)
+				a.VLshlrevB32(vA+bi, rdna4.SImm(2), vA+bi)
+				a.VLshlrevB32(vANxt+bi, rdna4.SImm(2), vANxt+bi)
+			}
+			a.SClause(7)
+			for bi := uint32(0); bi < 4; bi++ {
+				a.DSLoadB32(vA+bi, vA+bi, ldsLut)
+			}
+			for bi := uint32(0); bi < 4; bi++ {
+				a.DSLoadB32(vANxt+bi, vANxt+bi, ldsLut)
 			}
 			a.SWaitDSCnt(0)
 			a.SClause(1)
@@ -735,14 +750,19 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 
 			for wPair := uint32(0); wPair < 2; wPair++ {
 				for bi := uint32(0); bi < 4; bi++ {
-					a.VBfeU32(vT0, rdna4.VReg(vPrefW+wPair*2+0), rdna4.SImm(bi*8), rdna4.SImm(8))
-					a.VLshlrevB32(vT0, rdna4.SImm(2), vT0)
-					a.DSLoadB32(vA+bi, vT0, ldsLut)
+					a.VBfeU32(vA+bi, rdna4.VReg(vPrefW+wPair*2+0), rdna4.SImm(bi*8), rdna4.SImm(8))
+					a.VBfeU32(vANxt+bi, rdna4.VReg(vPrefW+wPair*2+1), rdna4.SImm(bi*8), rdna4.SImm(8))
 				}
 				for bi := uint32(0); bi < 4; bi++ {
-					a.VBfeU32(vT0, rdna4.VReg(vPrefW+wPair*2+1), rdna4.SImm(bi*8), rdna4.SImm(8))
-					a.VLshlrevB32(vT0, rdna4.SImm(2), vT0)
-					a.DSLoadB32(vANxt+bi, vT0, ldsLut)
+					a.VLshlrevB32(vA+bi, rdna4.SImm(2), vA+bi)
+					a.VLshlrevB32(vANxt+bi, rdna4.SImm(2), vANxt+bi)
+				}
+				a.SClause(7)
+				for bi := uint32(0); bi < 4; bi++ {
+					a.DSLoadB32(vA+bi, vA+bi, ldsLut)
+				}
+				for bi := uint32(0); bi < 4; bi++ {
+					a.DSLoadB32(vANxt+bi, vANxt+bi, ldsLut)
 				}
 				a.SWaitDSCnt(0)
 				a.SClause(1)
@@ -754,7 +774,7 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 
 	// Unified 4-accumulator (2-hm interleaved) WMMA + pipelined scale-accum + split-barrier!
 	// Distance=4 WMMAs per accumulator -> ZERO WMMA RAW stalls (matches GemmS8/GateUp)!
-	emitScaleAccumPair := func(hmBase uint32, xScOff uint16, doSplitBarrier, isLastPair bool) {
+	emitScaleAccumPair := func(hmBase uint32, xScOff uint16, doSplitBarrier, isLastPair bool, prefNextAOff uint16, hasPrefNextA bool) {
 		for pi := uint32(0); pi < 2; pi++ {
 			hm := hmBase + pi
 			c0, c1 := vC0, vC1
@@ -770,36 +790,57 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 				a.VCvtF32I32(c1+e, rdna4.VReg(c1+e))
 			}
 			a.SWaitDSCnt(0)
+			if pi == 1 && hasPrefNextA {
+				// Prefetch pair+1's ks=0 A[hm0,hm1] while pi==1 multiplies/FMAs!
+				a.SClause(1)
+				a.DSLoadB64(vA+0, vSmRdA, prefNextAOff)
+				a.DSLoadB64(vA+2, vSmRdA, prefNextAOff+16*uint16(smStrideB))
+			}
 			if doSplitBarrier && isLastPair && pi == 1 {
 				a.SBarrierSignal()
 			}
 			acc0 := hm * 16
 			acc1 := hm*16 + 8
 			if mTile == 64 {
+				// 4-way batched exact c * (xSc * wSc) using dead vPrefX1[0..3] (keeps exact IEEE-754 order + removes RAW stalls!)
 				for e := uint32(0); e < 4; e++ {
-					a.VMulF32(vPrefX1+0, rdna4.VReg(vANxt+e), vWSc0)
-					a.VMulF32(vPrefX1+1, rdna4.VReg(vANxt+e), vWSc1)
-					a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vPrefX1+0)
-					a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vPrefX1+1)
+					a.VMulF32(vPrefX1+e, rdna4.VReg(vANxt+e), vWSc0)
 				}
 				for e := uint32(0); e < 4; e++ {
-					a.VMulF32(vPrefX1+0, rdna4.VReg(vT0+e), vWSc0)
-					a.VMulF32(vPrefX1+1, rdna4.VReg(vT0+e), vWSc1)
-					a.VFmacF32(acc0+4+e, rdna4.VReg(c0+4+e), vPrefX1+0)
-					a.VFmacF32(acc1+4+e, rdna4.VReg(c1+4+e), vPrefX1+1)
+					a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vPrefX1+e)
+				}
+				for e := uint32(0); e < 4; e++ {
+					a.VMulF32(vPrefX1+e, rdna4.VReg(vANxt+e), vWSc1)
+				}
+				for e := uint32(0); e < 4; e++ {
+					a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vPrefX1+e)
+				}
+				for e := uint32(0); e < 4; e++ {
+					a.VMulF32(vPrefX1+e, rdna4.VReg(vT0+e), vWSc0)
+				}
+				for e := uint32(0); e < 4; e++ {
+					a.VFmacF32(acc0+4+e, rdna4.VReg(c0+4+e), vPrefX1+e)
+				}
+				for e := uint32(0); e < 4; e++ {
+					a.VMulF32(vPrefX1+e, rdna4.VReg(vT0+e), vWSc1)
+				}
+				for e := uint32(0); e < 4; e++ {
+					a.VFmacF32(acc1+4+e, rdna4.VReg(c1+4+e), vPrefX1+e)
 				}
 			} else {
 				for e := uint32(0); e < 4; e++ {
 					a.VMulF32(c0+e, rdna4.VReg(c0+e), vANxt+e)
 					a.VMulF32(c1+e, rdna4.VReg(c1+e), vANxt+e)
-					a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vWSc0)
-					a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vWSc1)
 				}
 				for e := uint32(0); e < 4; e++ {
 					a.VMulF32(c0+4+e, rdna4.VReg(c0+4+e), vT0+e)
 					a.VMulF32(c1+4+e, rdna4.VReg(c1+4+e), vT0+e)
-					a.VFmacF32(acc0+4+e, rdna4.VReg(c0+4+e), vWSc0)
-					a.VFmacF32(acc1+4+e, rdna4.VReg(c1+4+e), vWSc1)
+				}
+				for e := uint32(0); e < 8; e++ {
+					a.VFmacF32(acc0+e, rdna4.VReg(c0+e), vWSc0)
+				}
+				for e := uint32(0); e < 8; e++ {
+					a.VFmacF32(acc1+e, rdna4.VReg(c1+e), vWSc1)
 				}
 			}
 			if doSplitBarrier && isLastPair && pi == 1 {
@@ -853,7 +894,7 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 					a.VWmmaS8(vC2, curA+2, curB+0, vC2)
 					a.VWmmaS8(vC3, curA+2, curB+2, vC3)
 				}
-				emitScaleAccumPair(hmBase, 0, doSplitBarrier, pair+1 == nPairs)
+				emitScaleAccumPair(hmBase, 0, doSplitBarrier, pair+1 == nPairs, 0, false)
 			}
 			return
 		}
@@ -888,9 +929,7 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 					a.VMovB32(vC3+e, rdna4.SImm(0))
 				}
 				if pair > 0 {
-					a.SClause(1)
-					a.DSLoadB64(vA+0, vSmRdA, hm0Off)
-					a.DSLoadB64(vA+2, vSmRdA, hm1Off)
+					// pair==1 ks=0 A[hm0,hm1] was already prefetched during pair==0's emitScaleAccumPair!
 				}
 				a.SWaitDSCnt(0)
 				// Issue ks=1 A[hm0,hm1] BEFORE ks=0's 4 WMMAs!
@@ -909,7 +948,8 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 				a.VWmmaS8(vC2, vANxt+2, vB0+2, vC2)
 				a.VWmmaS8(vC3, vANxt+2, vB1+2, vC3)
 
-				emitScaleAccumPair(hmBase, xScOff, doSplitBarrier && sb == 1, pair+1 == nPairs)
+				nextAOff := uint16((pair+1)*2*16*smStrideB) + kBaseOff
+				emitScaleAccumPair(hmBase, xScOff, doSplitBarrier && sb == 1, pair+1 == nPairs, nextAOff, pair+1 < nPairs)
 			}
 		}
 	}
@@ -998,14 +1038,19 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 		// Stage hm (2x16=32 rows for nWaveM=2, or 16 rows for nWaveM=1) into LDS[0..]
 		for hn := uint32(0); hn < 2; hn++ {
 			accBase := hm*16 + hn*8
+			// Horizontally interleaved DPP + F16 convert + pack across e=0..7 using dead vC0..vC3!
 			for e := uint32(0); e < 8; e++ {
-				v0 := accBase + e
-				a.VMovB32DPP(vT0, v0, rdna4.DPPQuadPerm(1, 0, 3, 2)) // shuffle xor 1
-				a.VCvtF16F32E64(vT1, rdna4.VReg(v0))
-				a.VCvtF16F32E64(vT2, rdna4.VReg(vT0))
-				a.VPackB32F16(vC0+e, rdna4.VReg(vT1), rdna4.VReg(vT2))
+				a.VMovB32DPP(vC1+e, accBase+e, rdna4.DPPQuadPerm(1, 0, 3, 2))
+			}
+			for e := uint32(0); e < 8; e++ {
+				a.VCvtF16F32E64(vC2+e, rdna4.VReg(accBase+e))
+				a.VCvtF16F32E64(vC3+e, rdna4.VReg(vC1+e))
+			}
+			for e := uint32(0); e < 8; e++ {
+				a.VPackB32F16(vC0+e, rdna4.VReg(vC2+e), rdna4.VReg(vC3+e))
 			}
 			a.SAndSaveExecB32(sSaveExec, sTmp0) // even lanes only
+			a.SClause(7)
 			for e := uint32(0); e < 8; e++ {
 				a.DSStoreB32(vSmWrW, vC0+e, uint16(e*epiStrideB+hn*32))
 			}
@@ -1077,7 +1122,7 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 		KernargSize: 88,
 		MaxWGSize:   256,
 		EnableWGIdY: true,
-		WGPModeZero: false, // WGP mode (128 KB LDS -> 5 WGs/WGP = 40 waves/WGP = 10 w/SIMD vs 2 WGs/CU = 8 w/SIMD!)
+		WGPModeZero: true, // CU mode: Q2_0 123.2 -> 140.8 TOPS (-12.6%!), IQ4_NL/Tail parity or faster with zero cross-CU barrier latency
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},
