@@ -377,7 +377,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 		copy(bWt.F32Slice(), wt)
 
 		pc := PrefillGDNConvPushConst{QKVInAddr: bIn.Addr, QKVOutAddr: bOut.Addr, HistAddr: bHist.Addr, WeightAddr: bWt.Addr, T: T, Pad: 3}
-		dispatch("PrefillGDNConvL2F16", 128, 80, (T+63)/64, 1, unsafe.Pointer(&pc), int(unsafe.Sizeof(pc)))
+		dispatch("PrefillGDNConvL2F16", 32, 80, (T+63)/64, 1, unsafe.Pointer(&pc), int(unsafe.Sizeof(pc)))
 		dispatch("PrefillGDNConvHistUpdate", 128, 80, 1, 1, unsafe.Pointer(&pc), int(unsafe.Sizeof(pc)))
 
 		gotOut := unsafe.Slice((*uint16)(bOut.Ptr), T*C)
@@ -529,7 +529,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 			NormWAddr: bNW.Addr, T: T, NChunks: nChunks, Pad0: 3,
 		}
 		dispatch("GDNChunkPrepF16", 256, nHeads, nChunks, 1, unsafe.Pointer(&pc), int(unsafe.Sizeof(pc)))
-		dispatch("GDNChunkStateF16", 128, nHeads, 4, 1, unsafe.Pointer(&pc), int(unsafe.Sizeof(pc)))
+		dispatch("GDNChunkStateF16", 128, 4, nHeads, 1, unsafe.Pointer(&pc), int(unsafe.Sizeof(pc)))
 
 		pcF16 := pc
 		pcF16.WAddr = bOutF16.Addr

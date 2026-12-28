@@ -18,11 +18,15 @@ func gdnEmitLoadTransposedF16Issues(a *rdna4.Asm, vDst, vAddr uint32, tileBase, 
 }
 
 // gdnEmitTransposeF16InReg completes the 2x2 FP16 transpose in registers after SWaitDSCnt(0).
+// vTmpBase must point to 4 consecutive scratch VGPRs (vTmpBase..vTmpBase+3) so all 4
+// VMovB32DPP and all 4 VPermB32 issue back-to-back with zero RAW stalls.
 // vPermMask must hold 0x05040100 on even lanes (rn&1==0) and 0x03020706 on odd lanes (rn&1==1).
-func gdnEmitTransposeF16InReg(a *rdna4.Asm, vDst, vTmp, vPermMask uint32) {
+func gdnEmitTransposeF16InReg(a *rdna4.Asm, vDst, vTmpBase, vPermMask uint32) {
 	for k := uint32(0); k < 4; k++ {
-		a.VMovB32DPP(vTmp, vDst+k, rdna4.DPPQuadPerm(1, 0, 3, 2))
-		a.VPermB32(vDst+k, rdna4.VReg(vTmp), rdna4.VReg(vDst+k), rdna4.VReg(vPermMask))
+		a.VMovB32DPP(vTmpBase+k, vDst+k, rdna4.DPPQuadPerm(1, 0, 3, 2))
+	}
+	for k := uint32(0); k < 4; k++ {
+		a.VPermB32(vDst+k, rdna4.VReg(vTmpBase+k), rdna4.VReg(vDst+k), rdna4.VReg(vPermMask))
 	}
 }
 
@@ -64,7 +68,7 @@ func gdnChunkKernargFields() []rdna4.KernargField {
 
 // BuildGDNChunkStateF16RawSpec emits a hand-scheduled pure-Go RDNA4 (gfx1201) Wave32
 // kernel for Stage 2 of Chunkwise Parallel WY GDN (FP16 QKV).
-// Grid = (48, 4, 1), localX = 128 (4 Wave32s). Uses GDNChunkPushConst (104 B).
+// Grid = (4, 48, 1) [swapped so 4 vBlks sharing K_dec/W_c/G co-schedule!], localX = 128 (4 Wave32s). Uses GDNChunkPushConst (104 B).
 //
 // Key optimizations vs IR (393.8 ms, 36.0 KB code, 104 VGPRs):
 //   - Eliminates ALL 384 serialized DSLoadU16+SWaitDSCnt(0) stalls per chunk via 4x DSLoadB32 +
@@ -85,8 +89,8 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 
 	// SGPR layout (SLoadB128 4-SGPR aligned!)
 	const (
-		sH                = 2
-		sVBlk             = 3
+		sVBlk             = 2
+		sH                = 3
 		sQKVLo, sQKVHi    = 4, 5   // 0x00
 		sGLo, sGHi        = 6, 7   // 0x08
 		sWLo, sWHi        = 8, 9   // 0x28
@@ -164,8 +168,8 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 
 	a := rdna4.NewAsm()
 	a.VMovB32(vLid, rdna4.VReg(0))
-	a.SMovB32(sH, rdna4.RegTTmp9)
-	a.SMovB32(sVBlk, rdna4.RegTTmp7)
+	a.SMovB32(sVBlk, rdna4.RegTTmp9)
+	a.SMovB32(sH, rdna4.RegTTmp7)
 
 	// Load needed kernargs
 	a.SLoadB128(sQKVLo, 0, 0x00) // QKVAddr, AlphaAddr(G)
@@ -405,8 +409,8 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 				a.SBarrierSignal()
 			}
 			gdnEmitTransposeF16InReg(a, vB0, vT0+0, vPermMask)
+			gdnEmitTransposeF16InReg(a, vB1, vT0+4, vPermMask)
 			a.VWmmaF16F32(vWS0, vA0, vB0, vWS0)
-			gdnEmitTransposeF16InReg(a, vB1, vT0+0, vPermMask)
 			a.VWmmaF16F32(vWS1, vA0, vB1, vWS1)
 		}
 		if ks+1 < 4 {
@@ -452,7 +456,7 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	a.GlobalLoadB128(vPref0, vKOff0, sQKVHeadLo, 0)
 	a.GlobalLoadB128(vPref1, vKOff1, sQKVHeadLo, 0)
 
-	// Update U_c in smemU (nt = 0, 1)
+	// Update U_c in smemU (nt = 0, 1) with hoisted SAndSaveExecB32(sEvenMask) + SClause(7) (2 toggles vs 16!)
 	for nt := uint32(0); nt < 2; nt++ {
 		ntOff := ldsU + uint16(nt*32)
 		a.SClause(7)
@@ -476,11 +480,14 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 			a.VMovB32DPP(vA0+1, vA0+0, rdna4.DPPQuadPerm(1, 0, 3, 2))
 			a.VCvtF16F32E64(vA0+2, rdna4.VReg(vA0+0))
 			a.VCvtF16F32E64(vA0+3, rdna4.VReg(vA0+1))
-			a.VPackB32F16(vA0+2, rdna4.VReg(vA0+2), rdna4.VReg(vA0+3))
-			a.SAndSaveExecB32(sSaveExec, sEvenMask)
-			a.DSStoreB32(vSmURdBase, vA0+2, ntOff+uint16(e)*strideB)
-			a.SMovB32(rdna4.RegExecLo, sSaveExec)
+			a.VPackB32F16(vWS0+nt*8+e, rdna4.VReg(vA0+2), rdna4.VReg(vA0+3))
 		}
+		a.SAndSaveExecB32(sSaveExec, sEvenMask)
+		a.SClause(7)
+		for e := uint32(0); e < 8; e++ {
+			a.DSStoreB32(vSmURdBase, vWS0+nt*8+e, ntOff+uint16(e)*strideB)
+		}
+		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
 
 	// Compute kDec[0..63] = (t0+lid < T) ? exp(gEnd - G[lid]) : 0 (uniform branch subID < 2!)
@@ -516,25 +523,32 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	// =========================================================================
 	// 3. S_{c+1} = exp(G_end)*S_c + K_dec^T @ U_c (4 ks strips, ping-pong transposed WMMA!)
 	// =========================================================================
+	// Scale 2x4 u32 (16 FP16) in vPref0/vPref1 by vKDec0/vKDec1 (horizontally interleaved across wi=0..3!), clampF16, pack RNE FP16 -> 2x DSStoreB128!
 	emitCommitK := func() {
-		// Scale 2x4 u32 (16 FP16) in vPref0/vPref1 by vKDec0/vKDec1, clampF16, pack RNE FP16 -> 2x DSStoreB128!
 		for _, pair := range [2]struct {
 			vSrc, vDec uint32
-			ldsOff     uint16
 		}{
-			{vPref0, vKDec0, ldsWK},
-			{vPref1, vKDec1, ldsWK + 32*strideB},
+			{vPref0, vKDec0},
+			{vPref1, vKDec1},
 		} {
 			for wi := uint32(0); wi < 4; wi++ {
-				a.VCvtF32F16E64(vT0+0, rdna4.VReg(pair.vSrc+wi), false)
-				a.VCvtF32F16E64(vT0+1, rdna4.VReg(pair.vSrc+wi), true)
-				a.VMulF32(vT0+0, rdna4.VReg(vT0+0), pair.vDec)
-				a.VMulF32(vT0+1, rdna4.VReg(vT0+1), pair.vDec)
-				gdnEmitClampF16(a, vT0+0, sFNegMaxF16, sFPosMaxF16)
-				gdnEmitClampF16(a, vT0+1, sFNegMaxF16, sFPosMaxF16)
-				a.VCvtF16F32E64(vT0+0, rdna4.VReg(vT0+0))
-				a.VCvtF16F32E64(vT0+1, rdna4.VReg(vT0+1))
-				a.VPackB32F16(pair.vSrc+wi, rdna4.VReg(vT0+0), rdna4.VReg(vT0+1))
+				a.VCvtF32F16E64(vT0+wi*2+0, rdna4.VReg(pair.vSrc+wi), false)
+				a.VCvtF32F16E64(vT0+wi*2+1, rdna4.VReg(pair.vSrc+wi), true)
+			}
+			for wi := uint32(0); wi < 4; wi++ {
+				a.VMulF32(vT0+wi*2+0, rdna4.VReg(vT0+wi*2+0), pair.vDec)
+				a.VMulF32(vT0+wi*2+1, rdna4.VReg(vT0+wi*2+1), pair.vDec)
+			}
+			for wi := uint32(0); wi < 4; wi++ {
+				gdnEmitClampF16(a, vT0+wi*2+0, sFNegMaxF16, sFPosMaxF16)
+				gdnEmitClampF16(a, vT0+wi*2+1, sFNegMaxF16, sFPosMaxF16)
+			}
+			for wi := uint32(0); wi < 4; wi++ {
+				a.VCvtF16F32E64(vT0+wi*2+0, rdna4.VReg(vT0+wi*2+0))
+				a.VCvtF16F32E64(vT0+wi*2+1, rdna4.VReg(vT0+wi*2+1))
+			}
+			for wi := uint32(0); wi < 4; wi++ {
+				a.VPackB32F16(pair.vSrc+wi, rdna4.VReg(vT0+wi*2+0), rdna4.VReg(vT0+wi*2+1))
 			}
 		}
 		a.SClause(1)
@@ -576,7 +590,7 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 				a.SBarrierSignal()
 			}
 			gdnEmitTransposeF16InReg(a, curA, vT0+0, vPermMask)
-			gdnEmitTransposeF16InReg(a, curB, vT0+1, vPermMask)
+			gdnEmitTransposeF16InReg(a, curB, vT0+4, vPermMask)
 			a.VWmmaF16F32(vDS, curA, curB, vDS)
 			if ts < 3 {
 				a.SWaitDSCnt(0)
@@ -630,7 +644,7 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 		KernargSize:   104,
 		MaxWGSize:     localX,
 		EnableWGIdY:   true,
-		WGPModeZero: true,
+		WGPModeZero: false,
 		Code:          words,
 		KernargFields: gdnChunkKernargFields(),
 	}

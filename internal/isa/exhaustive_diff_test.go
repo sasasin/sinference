@@ -980,6 +980,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			{"F32_HasPrev_Norm_F16XN", 1 | 2 | 64, 0},
 			{"F32_HasPrev_Q16Out_ESPSub", 1 | 2 | 8 | 32, bESP.Addr},
 			{"Q16In_PrevQ16_Q16Out_ESPAdd_F16XN", 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128, bESP.Addr},
+			{"Q16In_PrevF16_Q16Out_F16XN", 1 | 2 | 4 | 8 | 64 | 256, 0},
 		}
 		for _, fs := range flagSets {
 			copy(bRFull.F32Slice(), rOrig)
@@ -994,6 +995,12 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			}
 			prevAddr := bPrev.Addr
 			if fs.flags&16 != 0 {
+				prevAddr = bPrevQ16.Addr
+			} else if fs.flags&256 != 0 {
+				dstU16 := unsafe.Slice((*uint16)(bPrevQ16.Ptr), T*D)
+				for i, v := range prevOrig {
+					dstU16[i] = f32ToF16Bits(v)
+				}
 				prevAddr = bPrevQ16.Addr
 			}
 			const espScale = float32(0.125)
@@ -1184,7 +1191,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 				XOutAddr: bXOut.Addr, XS8Addr: bXS8.Addr, XScaleAddr: bXSc.Addr, T: T,
 			}
 			rec.Reset()
-			if err := rec.DispatchDirectArgs(k, 512, 1, 1, D/256, uint32((T+63)/64), 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+			if err := rec.DispatchDirectArgs(k, 512, 1, 1, D/256, uint32((T+127)/128), 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := rec.SubmitAndWait(q); err != nil {
