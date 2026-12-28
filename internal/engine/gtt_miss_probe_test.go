@@ -465,7 +465,13 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 						LutAddr: dL1, Lut2Addr: dL2,
 						TotalHits: numUniq, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 					}
-					_ = ctx.RecordDispatch(rec, eng.uniqDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), numUniq, 1)
+					if pk.dType == gguf.TypeIQ4_NL && cfg.D%64 == 0 && eng.pipeUniqDownIQ4NL64R != nil {
+						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
+					} else if pk.dType == gguf.TypeQ2_0 && cfg.D%64 == 0 && eng.pipeUniqDownQ20_64R != nil {
+						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
+					} else {
+						_ = ctx.RecordDispatch(rec, eng.uniqDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), numUniq, 1)
+					}
 					ctx.RecordBarrierCompute(rec)
 					pcRed := isa.BatchMultiExpertPushConst{
 						PlanAddr: eng.scHitReduce.Addr, RangesAddr: eng.scHitRange.Addr,

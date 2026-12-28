@@ -34,6 +34,28 @@ type DecodeRouterShDotPushConst struct {
 	ShDotOutAddr  uint64 // [T] F32
 }
 
+// DecodeHCUpMixDynPushConst is the 48-byte kernarg for DecodeHCUpMixWMMADynSpec (T=1..16).
+type DecodeHCUpMixDynPushConst struct {
+	WUpAddr   uint64 // [10240, 320] Q8_0 SoA
+	LoAddr    uint64 // [T, 320] F32
+	XNAddr    uint64 // [T, 10240] F32
+	XAddr     uint64 // [T, 2560] F32
+	XHostAddr uint64 // [T, 2560] F32 (only written when writeHostX=true)
+	BatchT    uint32 // 1..16
+	Pad       uint32
+}
+
+// DecodeRouterShDotDynPushConst is the 48-byte kernarg for DecodeRouterShDotDynSpec (T=1..16).
+type DecodeRouterShDotDynPushConst struct {
+	XAddr         uint64 // [T, 2560] F32
+	WRouterAddr   uint64 // [512, 2560] F32
+	RouterOutAddr uint64 // [T, 512] F32
+	WShDotAddr    uint64 // [2560] F32
+	ShDotOutAddr  uint64 // [T] F32
+	BatchT        uint32 // 1..16
+	Pad           uint32
+}
+
 // DecodeSharedGateUpPushConst is the 32-byte kernarg for DecodeSharedGateUpSwiGLUSpec.
 type DecodeSharedGateUpPushConst struct {
 	XAddr        uint64 // [T, 2560] F32
@@ -58,6 +80,18 @@ func DecodeHCUpMixSpec(batchT int, writeHostX bool) rdna4.KernelSpec {
 // Grid = (512, 1, 1), local_size_x = 64.
 func DecodeRouterShDotSpec(batchT int) rdna4.KernelSpec {
 	return BuildDecodeRouterShDotRawSpec(batchT)
+}
+
+// DecodeHCUpMixWMMADynSpec returns the single-dispatch dynamic-T (T=1..16) WMMA HCUp+Mix raw ISA kernel.
+// Grid = (160, 1, 1), local_size_x = 128.
+func DecodeHCUpMixWMMADynSpec(writeHostX bool) rdna4.KernelSpec {
+	return BuildDecodeHCUpMixWMMADynRawSpec(writeHostX)
+}
+
+// DecodeRouterShDotDynSpec returns the single-dispatch dynamic-T (T=1..16) Router+ShDot raw ISA kernel.
+// Grid = (128, 1, 1), local_size_x = 256.
+func DecodeRouterShDotDynSpec() rdna4.KernelSpec {
+	return BuildDecodeRouterShDotDynRawSpec()
 }
 
 // DecodeSharedGateUpSwiGLUSpec fuses SharedGate + SharedUp + SwiGLU (640 x 2560 Q8_0 SoA -> scShHid).

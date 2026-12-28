@@ -462,17 +462,14 @@ func buildMoEGateUpV2IQ2SRawCore(uniqueMode bool, rowGroups uint32) rdna4.Kernel
 			a.VFmacF32(vG+t, rdna4.VReg(vCurDbG), vT4)
 			a.VFmacF32(vU+t, rdna4.VReg(vCurDbU), vT5)
 		} else {
+			for wi := uint32(0); wi < 4; wi++ {
+				a.VCvtPkRtzF16F32(vT0+wi, rdna4.VReg(vXSrc+wi*2+0), vXSrc+wi*2+1)
+			}
 			a.VMovB32(vT4, rdna4.SImm(0))
 			a.VMovB32(vT5, rdna4.SImm(0))
 			for wi := uint32(0); wi < 4; wi++ {
-				a.VCvtF32F16E64(vT0, rdna4.VReg(vCurLutG+wi), false)
-				a.VCvtF32F16E64(vT1, rdna4.VReg(vCurLutU+wi), false)
-				a.VFmacF32(vT4, rdna4.VReg(vT0), vXSrc+wi*2+0)
-				a.VFmacF32(vT5, rdna4.VReg(vT1), vXSrc+wi*2+0)
-				a.VCvtF32F16E64(vT0, rdna4.VReg(vCurLutG+wi), true)
-				a.VCvtF32F16E64(vT1, rdna4.VReg(vCurLutU+wi), true)
-				a.VFmacF32(vT4, rdna4.VReg(vT0), vXSrc+wi*2+1)
-				a.VFmacF32(vT5, rdna4.VReg(vT1), vXSrc+wi*2+1)
+				a.VDot2F32F16(vT4, rdna4.VReg(vCurLutG+wi), rdna4.VReg(vT0+wi), rdna4.VReg(vT4))
+				a.VDot2F32F16(vT5, rdna4.VReg(vCurLutU+wi), rdna4.VReg(vT0+wi), rdna4.VReg(vT5))
 			}
 			a.VFmacF32(vG+t, rdna4.VReg(vCurDbG), vT4)
 			a.VFmacF32(vU+t, rdna4.VReg(vCurDbU), vT5)

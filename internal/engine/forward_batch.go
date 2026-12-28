@@ -113,7 +113,7 @@ func (e *Engine) cmdMatVecBatch(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA ui
 				LutAddr: l1, Lut2Addr: l2,
 				Rows: gt.rows, Cols: gt.cols, Scale: scale, Accum: accum, BatchT: uint32(batchT),
 			}
-			if batchT >= 9 && gt.cols%128 == 0 && e.pipeQ8CoopV4 != nil {
+			if (batchT >= 8 || (batchT >= 6 && gt.rows >= 10240)) && gt.cols%256 == 0 && e.pipeQ8CoopV4 != nil {
 				_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ8CoopV4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+15)/16, 1, 1)
 				return
 			}
@@ -2027,7 +2027,13 @@ func (e *Engine) forwardBatchCore(
 					LutAddr: dL1, Lut2Addr: dL2,
 					TotalHits: uint32(numUnique), Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 				}
-				_ = e.hsaCtx.RecordDispatch(e.cbB, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), uint32(cfg.D/16), uint32(numUnique), 1)
+				if layerDownType == gguf.TypeIQ4_NL && cfg.D%64 == 0 && e.pipeUniqDownIQ4NL64R != nil {
+					_ = e.hsaCtx.RecordDispatch(e.cbB, e.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), uint32(cfg.D/64), uint32(numUnique), 1)
+				} else if layerDownType == gguf.TypeQ2_0 && cfg.D%64 == 0 && e.pipeUniqDownQ20_64R != nil {
+					_ = e.hsaCtx.RecordDispatch(e.cbB, e.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), uint32(cfg.D/64), uint32(numUnique), 1)
+				} else {
+					_ = e.hsaCtx.RecordDispatch(e.cbB, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), uint32(cfg.D/16), uint32(numUnique), 1)
+				}
 			}
 			e.hsaCtx.RecordBarrierCompute(e.cbB)
 			pcRed := isa.BatchMultiExpertPushConst{
