@@ -252,6 +252,12 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 				raw = q8
 				typ = gguf.TypeQ8_0
 			}
+		} else if typ == gguf.TypeQ6_K && len(ti.Dims) == 2 {
+			repacked, qErr := quant.RepackQ6_KToSoA(raw, int(rows), int(cols))
+			if qErr != nil {
+				return gpuTensor{}, fmt.Errorf("repack Q6_K SoA %s: %w", name, qErr)
+			}
+			raw = repacked
 		}
 		bda, err := allocInSlab(raw)
 		if err != nil {
@@ -550,6 +556,11 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 					for i, tid := range ids {
 						srcOff := uint64(tid) * rb
 						copy(packed[uint64(i)*rb:uint64(i+1)*rb], outRaw[srcOff:srcOff+rb])
+					}
+					if outTi.Type == gguf.TypeQ6_K {
+						if repacked, rErr := quant.RepackQ6_KToSoA(packed, nVocab, cols); rErr == nil {
+							packed = repacked
+						}
 					}
 					hb, err := uploader.UploadNewBuffer(packed)
 					if err == nil {

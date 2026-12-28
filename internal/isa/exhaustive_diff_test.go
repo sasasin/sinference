@@ -215,8 +215,15 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 
 		for _, qt := range qTypes {
 			raw, deq := makeRandGGUFMatrix(t, qt, rows, cols, rng)
-			bW := allocHost(t, uint64(len(raw)))
-			copy(bW.Bytes(), raw)
+			gpuRaw := raw
+			if qt == gguf.TypeQ6_K {
+				var err error
+				if gpuRaw, err = quant.RepackQ6_KToSoA(raw, rows, cols); err != nil {
+					t.Fatalf("RepackQ6_KToSoA: %v", err)
+				}
+			}
+			bW := allocHost(t, uint64(len(gpuRaw)))
+			copy(bW.Bytes(), gpuRaw)
 			k, err := exe.ResolveKernel(fmt.Sprintf("MatVec_%d", qt))
 			if err != nil {
 				t.Fatalf("ResolveKernel(MatVec_%d): %v", qt, err)
@@ -274,14 +281,18 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		bfRaw, bfDeq := makeRandGGUFMatrix(t, gguf.TypeBF16, rows, cols, rng)
 		q8Raw, q8Deq := makeRandQ8SoAMatrix(rows, cols, rng)
 		q6Raw, q6Deq := makeRandGGUFMatrix(t, gguf.TypeQ6_K, rows, cols, rng)
+		q6SoA, err := quant.RepackQ6_KToSoA(q6Raw, rows, cols)
+		if err != nil {
+			t.Fatalf("RepackQ6_KToSoA: %v", err)
+		}
 		bWF32 := allocHost(t, uint64(len(f32Raw)))
 		bWBF := allocHost(t, uint64(len(bfRaw)))
 		bWQ8 := allocHost(t, uint64(len(q8Raw)))
-		bWQ6 := allocHost(t, uint64(len(q6Raw)))
+		bWQ6 := allocHost(t, uint64(len(q6SoA)))
 		copy(bWF32.Bytes(), f32Raw)
 		copy(bWBF.Bytes(), bfRaw)
 		copy(bWQ8.Bytes(), q8Raw)
-		copy(bWQ6.Bytes(), q6Raw)
+		copy(bWQ6.Bytes(), q6SoA)
 
 		batchCases := []struct {
 			fmtName string

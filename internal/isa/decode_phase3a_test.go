@@ -11,6 +11,7 @@ import (
 	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/rdna4"
 )
 
@@ -252,6 +253,10 @@ func TestPhase3A_DecodeCoreCompileAndLoadAll(t *testing.T) {
 		// Coop MMVQ
 		isa.MatVecQ6_K_CoopFP16V2Spec(),
 		isa.MatVecQ6_K_CoopFP16V2_32RSpec(),
+		isa.MatVecQ6_K_CoopWMMA16Spec(),
+		isa.MatVecQ6_K_CoopWMMA64Spec(),
+		isa.BuildMatVecQ6KT1FastSpec(4),
+		isa.BuildMatVecQ6KT1FastSpec(8),
 		isa.MatVecQ8_0_SoA_CoopFP16V3Spec(),
 		isa.MatVecQ8_0_SoA_CoopFP16V4Spec(),
 		// MoE V2
@@ -328,6 +333,10 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 		isa.MatVecQ4_0_SoA_T1Spec(),
 		isa.MatVecQ6_K_CoopFP16V2Spec(),
 		isa.MatVecQ6_K_CoopFP16V2_32RSpec(),
+		isa.MatVecQ6_K_CoopWMMA16Spec(),
+		isa.MatVecQ6_K_CoopWMMA64Spec(),
+		isa.BuildMatVecQ6KT1FastSpec(4),
+		isa.BuildMatVecQ6KT1FastSpec(8),
 		isa.MatVecQ8_0_SoA_CoopFP16V3Spec(),
 		isa.MatVecQ8_0_SoA_CoopFP16V4Spec(),
 	}
@@ -451,8 +460,12 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 
 	// 2. Q6_K: MatVec, Batch4, CoopFP16V2 (4W), CoopFP16V2_32R (2W)
 	q6Raw, q6Deq := buildQ6_K(rows, cols, rng)
-	wQ6 := allocHost(uint64(len(q6Raw)))
-	copy(wQ6.Bytes(), q6Raw)
+	q6SoA, err := quant.RepackQ6_KToSoA(q6Raw, rows, cols)
+	if err != nil {
+		t.Fatalf("RepackQ6_KToSoA: %v", err)
+	}
+	wQ6 := allocHost(uint64(len(q6SoA)))
+	copy(wQ6.Bytes(), q6SoA)
 	wantQ6T1 := refMatVec(q6Deq, 1, 1.0)
 	wantQ6T4 := refMatVec(q6Deq, batchT, 1.0)
 	pcMV.WAddr = wQ6.Addr
@@ -463,6 +476,43 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 	pcCoop.Scale = 1.0
 	checkErr("MatVecQ6K_CoopV2_4W_16R", runCoop("MatVecQ6K_CoopV2_4W_16R", rows/64, 128, pcCoop), wantQ6T4, 0.15)
 	checkErr("MatVecQ6K_CoopV2_4W_2R", runCoop("MatVecQ6K_CoopV2_4W_2R", rows/8, 128, pcCoop), wantQ6T4, 0.15)
+	checkErr("MatVecQ6K_T1_16R", runMV("MatVecQ6K_T1_16R", rows/16, 128, pcMV)[:rows], wantQ6T1, 2e-3)
+	checkErr("MatVecQ6K_T1_32R", runMV("MatVecQ6K_T1_32R", rows/32, 128, pcMV)[:rows], wantQ6T1, 2e-3)
+	checkErr("MatVecQ6K_CoopWMMA_16R", runCoop("MatVecQ6K_CoopWMMA_16R", rows/16, 128, pcCoop), wantQ6T4, 0.15)
+	checkErr("MatVecQ6K_CoopWMMA_64R", runCoop("MatVecQ6K_CoopWMMA_64R", rows/64, 128, pcCoop), wantQ6T4, 0.15)
+
+	// 2b. Q6_K odd rows=65 (partial 16-row Tile-SoA tail check!)
+	const oddRows = 65
+	q6OddRaw, q6OddDeq := buildQ6_K(oddRows, cols, rng)
+	q6OddSoA, err := quant.RepackQ6_KToSoA(q6OddRaw, oddRows, cols)
+	if err != nil {
+		t.Fatalf("RepackQ6_KToSoA(odd): %v", err)
+	}
+	wQ6Odd := allocHost(uint64(len(q6OddSoA)))
+	copy(wQ6Odd.Bytes(), q6OddSoA)
+	refOdd := func(T int) []float32 {
+		out := make([]float32, T*oddRows)
+		for tok := 0; tok < T; tok++ {
+			for r := 0; r < oddRows; r++ {
+				var sum float64
+				for c := 0; c < cols; c++ {
+					sum += float64(q6OddDeq[r*cols+c]) * float64(x[tok*cols+c])
+				}
+				out[tok*oddRows+r] = float32(sum)
+			}
+		}
+		return out
+	}
+	wantOddT1 := refOdd(1)
+	wantOddT4 := refOdd(batchT)
+	pcMVOdd := isa.MatVecPushConst{WAddr: wQ6Odd.Addr, XAddr: xBuf.Addr, YAddr: yBuf.Addr, Rows: oddRows, Cols: cols, Scale: 1.0}
+	pcCoopOdd := isa.MatVecCoopPushConst{WAddr: wQ6Odd.Addr, XAddr: xBuf.Addr, YAddr: yBuf.Addr, Rows: oddRows, Cols: cols, Scale: 1.0, BatchT: batchT}
+	checkErr("MatVecQ6K_T1_16R_odd65", runMV("MatVecQ6K_T1_16R", (oddRows+15)/16, 128, pcMVOdd)[:oddRows], wantOddT1, 2e-3)
+	checkErr("MatVecQ6K_T1_32R_odd65", runMV("MatVecQ6K_T1_32R", (oddRows+31)/32, 128, pcMVOdd)[:oddRows], wantOddT1, 2e-3)
+	checkErr("MatVecQ6K_CoopV2_2R_odd65", runCoop("MatVecQ6K_CoopV2_4W_2R", (oddRows+7)/8, 128, pcCoopOdd)[:batchT*oddRows], wantOddT4, 0.15)
+	checkErr("MatVecQ6K_CoopV2_16R_odd65", runCoop("MatVecQ6K_CoopV2_4W_16R", (oddRows+63)/64, 128, pcCoopOdd)[:batchT*oddRows], wantOddT4, 0.15)
+	checkErr("MatVecQ6K_CoopWMMA16_odd65", runCoop("MatVecQ6K_CoopWMMA_16R", (oddRows+15)/16, 128, pcCoopOdd)[:batchT*oddRows], wantOddT4, 0.15)
+	checkErr("MatVecQ6K_CoopWMMA64_odd65", runCoop("MatVecQ6K_CoopWMMA_64R", (oddRows+63)/64, 128, pcCoopOdd)[:batchT*oddRows], wantOddT4, 0.15)
 
 	// 3. BF16: MatVec, Batch4, SmallRows
 	bfRaw := make([]uint16, rows*cols)
@@ -778,4 +828,188 @@ func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
 		t.Fatalf("MoE V2 Q2_0 pipeline mismatch: maxDiff=%.6f", maxMoEDiff)
 	}
 	t.Logf("MoE V2 Q2_0 (UniqGateUpV2 + UniqDownV2 + ReduceExpertDown) PASS: maxDiff=%.6f", maxMoEDiff)
+}
+
+func TestFront4AQ6KRealisticAccuracy(t *testing.T) {
+	ctx, err := hsa.NewContext()
+	if err != nil {
+		t.Skipf("HSA unavailable: %v", err)
+	}
+	defer ctx.Close()
+
+	specs := []rdna4.KernelSpec{
+		isa.DequantQ6_KToFP16Spec(),
+		isa.BuildMatVecQ6KT1FastSpec(4),
+		isa.BuildMatVecQ6KT1FastSpec(8),
+		isa.MatVecQ6_K_CoopFP16V2_32RSpec(),
+		isa.MatVecQ6_K_CoopFP16V2Spec(),
+		isa.MatVecQ6_K_CoopWMMA16Spec(),
+		isa.MatVecQ6_K_CoopWMMA64Spec(),
+	}
+	elf := rdna4.BuildMultiHSACO(specs)
+	exe, err := ctx.LoadExecutable(elf)
+	if err != nil {
+		t.Fatalf("LoadExecutable: %v", err)
+	}
+	defer exe.Destroy()
+	q, err := ctx.CreateQueue(1024, true)
+	if err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	defer q.Destroy()
+	rec, err := ctx.NewPM4Recorder(256*1024, 64*1024)
+	if err != nil {
+		t.Fatalf("NewPM4Recorder: %v", err)
+	}
+	defer rec.Free()
+
+	allocHost := func(n uint64) *hsa.Buffer {
+		b, err := ctx.AllocHostFine(n)
+		if err != nil {
+			t.Fatalf("AllocHostFine(%d): %v", n, err)
+		}
+		t.Cleanup(func() { b.Free() })
+		return b
+	}
+
+	const (
+		rows = 257
+		cols = 2560 // sNPairs = 5 (multi-iteration pair_loop!)
+		maxT = 12
+	)
+	rng := rand.New(rand.NewSource(20260401))
+	q6Raw, q6Deq := buildQ6_K(rows, cols, rng)
+	q6SoA, err := quant.RepackQ6_KToSoA(q6Raw, rows, cols)
+	if err != nil {
+		t.Fatalf("RepackQ6_KToSoA: %v", err)
+	}
+	wBuf := allocHost(uint64(len(q6SoA)))
+	copy(wBuf.Bytes(), q6SoA)
+
+	// 1. DequantQ6FP16 CPU-ref check
+	f16Out := allocHost(uint64(rows * cols * 2))
+	pcDQ := isa.QuantPushConst{SrcAddr: wBuf.Addr, DstAddr: f16Out.Addr, Rows: rows, Cols: cols}
+	kDQ, err := exe.ResolveKernel("DequantQ6FP16")
+	if err != nil {
+		t.Fatalf("ResolveKernel(DequantQ6FP16): %v", err)
+	}
+	rec.Reset()
+	if err := rec.DispatchDirectArgs(kDQ, 256, 1, 1, cols/256, rows, 1, unsafe.Pointer(&pcDQ), uint64(unsafe.Sizeof(pcDQ))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.SubmitAndWait(q); err != nil {
+		t.Fatal(err)
+	}
+	f16Slice := unsafe.Slice((*uint16)(f16Out.Ptr), rows*cols)
+	var maxDQDiff float32
+	for i := range q6Deq {
+		got := quant.FP16ToF32(f16Slice[i])
+		d := float32(math.Abs(float64(got - q6Deq[i])))
+		if d > maxDQDiff {
+			maxDQDiff = d
+		}
+	}
+	t.Logf("%-28s maxDiff = %.6f (tol 0.0100)", "DequantQ6FP16_257x2560", maxDQDiff)
+	if maxDQDiff > 1e-2 || math.IsNaN(float64(maxDQDiff)) {
+		t.Fatalf("DequantQ6FP16 failed: maxDiff=%.6f", maxDQDiff)
+	}
+
+	// 2. MatVec & Coop multi-pair (cols=2560), odd rows (257), Accum=0 & Accum=1
+	x := make([]float32, maxT*cols)
+	for i := range x {
+		x[i] = float32(rng.Float64()*2 - 1)
+	}
+	xBuf := allocHost(uint64(len(x) * 4))
+	copy(xBuf.F32Slice(), x)
+	yInit := make([]float32, maxT*rows)
+	for i := range yInit {
+		yInit[i] = float32(rng.Float64()*4 - 2)
+	}
+	yBuf := allocHost(uint64(maxT * rows * 4))
+
+	ref := func(T int, scale float32, accum uint32) []float32 {
+		out := make([]float32, T*rows)
+		for tok := 0; tok < T; tok++ {
+			for r := 0; r < rows; r++ {
+				var sum float64
+				for c := 0; c < cols; c++ {
+					sum += float64(q6Deq[r*cols+c]) * float64(x[tok*cols+c])
+				}
+				v := float32(sum) * scale
+				if accum != 0 {
+					v += yInit[tok*rows+r]
+				}
+				out[tok*rows+r] = v
+			}
+		}
+		return out
+	}
+
+	check := func(name string, got, want []float32, tol float32) {
+		var maxDiff float32
+		worstIdx := 0
+		for i := range want {
+			d := float32(math.Abs(float64(got[i] - want[i])))
+			if d > maxDiff {
+				maxDiff = d
+				worstIdx = i
+			}
+		}
+		t.Logf("%-28s maxDiff = %.6f (tol %.4f) worstIdx=%d got=%v want=%v", name, maxDiff, tol, worstIdx, got[worstIdx], want[worstIdx])
+		if maxDiff > tol || math.IsNaN(float64(maxDiff)) {
+			t.Errorf("%s failed: maxDiff=%.6f > tol=%.6f (idx=%d got=%v want=%v)", name, maxDiff, tol, worstIdx, got[worstIdx], want[worstIdx])
+		}
+	}
+
+	for _, accum := range []uint32{0, 1} {
+		const scale = float32(0.75)
+		wantT1 := ref(1, scale, accum)
+		wantT4 := ref(4, scale, accum)
+		wantT12 := ref(12, scale, accum)
+
+		runMV := func(kName string, gx uint32) []float32 {
+			copy(yBuf.F32Slice(), yInit)
+			pc := isa.MatVecPushConst{WAddr: wBuf.Addr, XAddr: xBuf.Addr, YAddr: yBuf.Addr, Rows: rows, Cols: cols, Scale: scale, Accum: accum}
+			k, err := exe.ResolveKernel(kName)
+			if err != nil {
+				t.Fatalf("ResolveKernel(%s): %v", kName, err)
+			}
+			rec.Reset()
+			if err := rec.DispatchDirectArgs(k, 128, 1, 1, gx, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rec.SubmitAndWait(q); err != nil {
+				t.Fatal(err)
+			}
+			out := make([]float32, rows)
+			copy(out, yBuf.F32Slice()[:rows])
+			return out
+		}
+		runCoop := func(kName string, gx, batchT uint32) []float32 {
+			copy(yBuf.F32Slice(), yInit)
+			pc := isa.MatVecCoopPushConst{WAddr: wBuf.Addr, XAddr: xBuf.Addr, YAddr: yBuf.Addr, Rows: rows, Cols: cols, Scale: scale, Accum: accum, BatchT: batchT}
+			k, err := exe.ResolveKernel(kName)
+			if err != nil {
+				t.Fatalf("ResolveKernel(%s): %v", kName, err)
+			}
+			rec.Reset()
+			if err := rec.DispatchDirectArgs(k, 128, 1, 1, gx, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rec.SubmitAndWait(q); err != nil {
+				t.Fatal(err)
+			}
+			out := make([]float32, batchT*rows)
+			copy(out, yBuf.F32Slice()[:batchT*rows])
+			return out
+		}
+
+		sfx := fmt.Sprintf("_acc%d", accum)
+		check("T1_16R"+sfx, runMV("MatVecQ6K_T1_16R", (rows+15)/16), wantT1, 5e-3)
+		check("T1_32R"+sfx, runMV("MatVecQ6K_T1_32R", (rows+31)/32), wantT1, 5e-3)
+		check("CoopV2_2R_T4"+sfx, runCoop("MatVecQ6K_CoopV2_4W_2R", (rows+7)/8, 4), wantT4, 0.25)
+		check("CoopV2_16R_T4"+sfx, runCoop("MatVecQ6K_CoopV2_4W_16R", (rows+63)/64, 4), wantT4, 0.25)
+		check("CoopWMMA_16R_T12"+sfx, runCoop("MatVecQ6K_CoopWMMA_16R", (rows+15)/16, 12), wantT12, 0.25)
+		check("CoopWMMA_64R_T12"+sfx, runCoop("MatVecQ6K_CoopWMMA_64R", (rows+63)/64, 12), wantT12, 0.25)
+	}
 }

@@ -496,29 +496,39 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 		sScLo, sScHi = 8, 9
 		sRows        = 10
 		sCols        = 11
-		sNB256       = 12
-		sRowBytesLo  = 13
-		sBlkLo       = 14
-		sBlkHi       = 15
-		sDstLo       = 16
-		sDstHi       = 17
-		sD           = 18
-		sTmp0        = 19
-		sTmp1        = 20
-		sPermX4Lo    = 22
-		sPermX4Hi    = 23
-		sPermX8Lo    = 24
-		sPermX8Hi    = 25
-		sF127        = 26
-		sFNeg127     = 27
-		sFInv127     = 28
-		sFTiny       = 29
-		sF32         = 30 // 32.0f
-		sLo16Mask    = 31
-		sSaveExec    = 32
-		sPackMask    = 33 // 0x11111111 (lane & 3 == 0)
-		sZero        = 34
-		sDScBase     = 36 // 36..51 (16 pre-multiplied F32 d*scale[0..15])
+		sNB256          = 12
+		sBlkQLLo        = 14 // even-aligned for GlobalLoadU8
+		sBlkQLHi        = 15
+		sDstLo          = 16
+		sDstHi          = 17
+		sD              = 18
+		sTmp0           = 19
+		sTmp1           = 20
+		sPermX4Lo       = 22
+		sPermX4Hi       = 23
+		sPermX8Lo       = 24
+		sPermX8Hi       = 25
+		sF127           = 26
+		sFNeg127        = 27
+		sFInv127        = 28
+		sFTiny          = 29
+		sF32            = 30 // 32.0f
+		sLo16Mask       = 31
+		sSaveExec       = 32
+		sPackMask       = 33 // 0x11111111 (lane & 3 == 0)
+		sZero           = 34
+		sDScBase        = 36 // 36..51 (16 pre-multiplied F32 d*scale[0..15])
+		sBlkQHLo        = 52
+		sBlkQHHi        = 53
+		sBlkScLo        = 54
+		sBlkScHi        = 55
+		sBlkDLo         = 56
+		sBlkDHi         = 57
+		sTmp2           = 58
+		sTotLo          = 59
+		sTotHi          = 60
+		sIdxLo          = 61
+		sIdxHi          = 62
 	)
 	const (
 		vLane   = 0
@@ -570,20 +580,22 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 	a.SMovB32Lit(sPackMask, 0x11111111)
 	a.SMovB32(sZero, rdna4.SImm(0))
 
-	// nb256 = cols >> 8, rowBytes = nb256 * 210
+	// nb256 = cols >> 8
+	// Block-Local 128-bit Q6_K SoA (210 B/blk, contiguous):
+	//   sBlkLo:Hi = wAddr + (row * nb256 + blk) * 210 (64-bit)
+	//   QL: +0, QH: +128, Sc: +192, D: +208
 	a.SLshrB32(sNB256, sCols, rdna4.SImm(8))
-	a.SMulI32Lit(sRowBytesLo, sNB256, 210)
-
-	// blkBase = wAddr + row * rowBytes + blk * 210 (64-bit)
-	a.SMulI32(sTmp0, sRow, sRowBytesLo)
-	a.SMulHiU32(sTmp1, sRow, sRowBytesLo)
-	a.SAddCoU32(sBlkLo, sWLo, sTmp0)
-	a.SAddCoCiU32(sBlkHi, sWHi, sTmp1)
-	a.SMulI32Lit(sTmp0, sBlk, 210)
-	a.SMulHiU32(sTmp1, sBlk, rdna4.SImm(0)) // unused; blk*210 fits 32-bit
-	_ = sTmp1
-	a.SAddCoU32(sBlkLo, sBlkLo, sTmp0)
-	a.SAddCoCiU32(sBlkHi, sBlkHi, rdna4.SImm(0))
+	a.SMulI32(sIdxLo, sRow, sNB256)
+	a.SMulHiU32(sIdxHi, sRow, sNB256)
+	a.SAddCoU32(sIdxLo, sIdxLo, sBlk)
+	a.SAddCoCiU32(sIdxHi, sIdxHi, rdna4.SImm(0))
+	a.SMovB32Lit(sTmp2, 210)
+	a.SMulI32(sTmp0, sIdxLo, sTmp2)
+	a.SMulHiU32(sTmp1, sIdxLo, sTmp2)
+	a.SMulI32(sIdxHi, sIdxHi, sTmp2)
+	a.SAddCoU32(sTmp1, sTmp1, sIdxHi)
+	a.SAddCoU32(sBlkQLLo, sWLo, sTmp0)
+	a.SAddCoCiU32(sBlkQLHi, sWHi, sTmp1)
 
 	// dstBase = dstAddr + row * cols + blk * 256 (64-bit)
 	a.SMulI32(sTmp0, sRow, sCols)
@@ -594,22 +606,32 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sDstLo, sDstLo, sTmp0)
 	a.SAddCoCiU32(sDstHi, sDstHi, rdna4.SImm(0))
 
-	// Issue ALL block loads in flight together!
+	// Block-Local 128-bit Q6_K SoA per-lane offsets (g4 = lane>>2, rem = lane&3):
+	//   vQlOff (vDstOff) = (g4<<4) | rem = ((lane & 28) << 2) | (lane & 3)
+	//   vQhOff (vT2)     = (g4<<3) | rem = ((lane & 28) << 1) | (lane & 3)
+	a.VAndB32(vT0, rdna4.SImm(28), vLane)
+	a.VAndB32(vT1, rdna4.SImm(3), vLane)
+	a.VLshlrevB32(vDstOff, rdna4.SImm(2), vT0)
+	a.VOrB32(vDstOff, rdna4.VReg(vDstOff), vT1)
+	a.VLshlrevB32(vT2, rdna4.SImm(1), vT0)
+	a.VOrB32(vT2, rdna4.VReg(vT2), vT1)
+
+	// Issue ALL 210-B block loads in flight together (single base pointer sBlkQLLo:Hi)!
 	a.SClause(5)
-	a.GlobalLoadU8(vQl0, vLane, sBlkLo, 0)
-	a.GlobalLoadU8(vQl1, vLane, sBlkLo, 32)
-	a.GlobalLoadU8(vQl2, vLane, sBlkLo, 64)
-	a.GlobalLoadU8(vQl3, vLane, sBlkLo, 96)
-	a.GlobalLoadU8(vQh0, vLane, sBlkLo, 128)
-	a.GlobalLoadU8(vQh1, vLane, sBlkLo, 160)
+	a.GlobalLoadU8(vQl0, vDstOff, sBlkQLLo, 0)
+	a.GlobalLoadU8(vQl1, vDstOff, sBlkQLLo, 4)
+	a.GlobalLoadU8(vQl2, vDstOff, sBlkQLLo, 8)
+	a.GlobalLoadU8(vQl3, vDstOff, sBlkQLLo, 12)
+	a.GlobalLoadU8(vQh0, vT2, sBlkQLLo, 128)
+	a.GlobalLoadU8(vQh1, vT2, sBlkQLLo, 132)
 
 	// Load scales[0..15] on lanes 0..15
 	a.SMovB32(sSaveExec, rdna4.RegExecLo)
 	a.SAndSaveExecB32(sSaveExec, sLo16Mask)
-	a.GlobalLoadI8(vScRaw, vLane, sBlkLo, 192)
+	a.GlobalLoadI8(vScRaw, vLane, sBlkQLLo, 192)
 	// Load FP16 d on lane 0
 	a.SAndSaveExecB32(sTmp0, rdna4.SImm(1))
-	a.GlobalLoadU16(vD, vZero, sBlkLo, 208)
+	a.GlobalLoadU16(vD, vZero, sBlkQLLo, 208)
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
 	a.SWaitLoadCnt(0)
@@ -704,7 +726,7 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 		Name:        "DequantQ6S8256",
 		Code:        code,
 		VGPRCount:   32,
-		SGPRCount:   56,
+		SGPRCount:   64,
 		LDSBytes:    0,
 		MaxWGSize:   32,
 		EnableWGIdY: true,

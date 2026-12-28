@@ -410,11 +410,15 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 			}
 		}
 
-		hQ6, _ := ctx.AllocHostFine(uint64(len(rawQ6)))
+		soaQ6, err := quant.RepackQ6_KToSoA(rawQ6, int(dRows), int(dCols))
+		if err != nil {
+			t.Fatalf("RepackQ6_KToSoA: %v", err)
+		}
+		hQ6, _ := ctx.AllocHostFine(uint64(len(soaQ6)))
 		hOutS8, _ := ctx.AllocHostFine(uint64(dRows * dCols))
 		hOutSc, _ := ctx.AllocHostFine(uint64(dRows * (dCols / 256) * 4))
 		defer func() { hQ6.Free(); hOutS8.Free(); hOutSc.Free() }()
-		copy(hQ6.Bytes(), rawQ6)
+		copy(hQ6.Bytes(), soaQ6)
 		pcDQ := QuantPushConst{SrcAddr: hQ6.Addr, DstAddr: hOutS8.Addr, ScaleAddr: hOutSc.Addr, Rows: dRows, Cols: dCols}
 		rec.Reset()
 		_ = rec.DispatchDirectArgs(resolve("DequantQ6S8256"), 32, 1, 1, dCols/256, dRows, 1, unsafe.Pointer(&pcDQ), uint64(unsafe.Sizeof(pcDQ)))
