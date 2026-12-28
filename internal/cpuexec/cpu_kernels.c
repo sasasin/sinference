@@ -69,9 +69,17 @@ static inline void dot_iq2_s_f32_k##KVAL( \
     int n, \
     const uint64_t* __restrict__ grid \
 ) { \
+    static const float s_sc16[16] = { \
+        0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f, \
+        8.5f, 9.5f, 10.5f, 11.5f, 12.5f, 13.5f, 14.5f, 15.5f \
+    }; \
     int nb = n / 256; \
-    __m256 acc[KVAL]; \
-    for (int k = 0; k < KVAL; k++) acc[k] = _mm256_setzero_ps(); \
+    __m256 acc0[KVAL]; \
+    __m256 acc1[KVAL]; \
+    for (int k = 0; k < KVAL; k++) { \
+        acc0[k] = _mm256_setzero_ps(); \
+        acc1[k] = _mm256_setzero_ps(); \
+    } \
     for (int b = 0; b < nb; b++) { \
         const uint8_t* blk = w + (size_t)b * 82; \
         uint16_t dh; memcpy(&dh, blk, 2); \
@@ -81,8 +89,9 @@ static inline void dot_iq2_s_f32_k##KVAL( \
         const uint8_t* qh = blk + 66; \
         const uint8_t* scales = blk + 74; \
         for (int ib32 = 0; ib32 < 8; ib32++) { \
-            __m256 vdb0 = _mm256_set1_ps(d * (0.5f + (float)(scales[ib32] & 0x0F))); \
-            __m256 vdb1 = _mm256_set1_ps(d * (0.5f + (float)(scales[ib32] >> 4))); \
+            uint8_t scb = scales[ib32]; \
+            __m256 vdb0 = _mm256_set1_ps(d * s_sc16[scb & 0x0F]); \
+            __m256 vdb1 = _mm256_set1_ps(d * s_sc16[scb >> 4]); \
             uint32_t qhi = qh[ib32]; \
             int qb = ib32 * 4; \
             int xb = b * 256 + ib32 * 32; \
@@ -94,12 +103,12 @@ static inline void dot_iq2_s_f32_k##KVAL( \
                 const float* xk = xs[k] + xb; \
                 __m256 s0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xk + 8),  _mm256_mul_ps(w0, _mm256_loadu_ps(xk + 0))); \
                 __m256 s1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xk + 24), _mm256_mul_ps(w2, _mm256_loadu_ps(xk + 16))); \
-                acc[k] = _mm256_fmadd_ps(vdb0, s0, acc[k]); \
-                acc[k] = _mm256_fmadd_ps(vdb1, s1, acc[k]); \
+                acc0[k] = _mm256_fmadd_ps(vdb0, s0, acc0[k]); \
+                acc1[k] = _mm256_fmadd_ps(vdb1, s1, acc1[k]); \
             } \
         } \
     } \
-    for (int k = 0; k < KVAL; k++) out[k] = hsum256_ps(acc[k]); \
+    for (int k = 0; k < KVAL; k++) out[k] = hsum256_ps(_mm256_add_ps(acc0[k], acc1[k])); \
 }
 
 DEFINE_DOT_IQ2_S_F32(1)
@@ -115,11 +124,19 @@ static inline void dot_iq2_xxs_f32_k##KVAL( \
     int n, \
     const sinf_cpu_tables* __restrict__ t \
 ) { \
+    static const float s_sc16[16] = { \
+        0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f, \
+        8.5f, 9.5f, 10.5f, 11.5f, 12.5f, 13.5f, 14.5f, 15.5f \
+    }; \
     const uint64_t* grid = t->iq2xxs_grid; \
     const uint8_t* ksigns = t->ksigns_iq2xs; \
     int nb = n / 256; \
-    __m256 acc[KVAL]; \
-    for (int k = 0; k < KVAL; k++) acc[k] = _mm256_setzero_ps(); \
+    __m256 acc0[KVAL]; \
+    __m256 acc1[KVAL]; \
+    for (int k = 0; k < KVAL; k++) { \
+        acc0[k] = _mm256_setzero_ps(); \
+        acc1[k] = _mm256_setzero_ps(); \
+    } \
     for (int b = 0; b < nb; b++) { \
         const uint8_t* blk = w + (size_t)b * 66; \
         uint16_t dh; memcpy(&dh, blk, 2); \
@@ -128,7 +145,7 @@ static inline void dot_iq2_xxs_f32_k##KVAL( \
         for (int ib32 = 0; ib32 < 8; ib32++) { \
             const uint8_t* sub = qs + ib32 * 8; \
             uint32_t aux1; memcpy(&aux1, sub + 4, 4); \
-            __m256 vdb = _mm256_set1_ps(d * (0.5f + (float)(aux1 >> 28))); \
+            __m256 vdb = _mm256_set1_ps(d * s_sc16[aux1 >> 28]); \
             int xb = b * 256 + ib32 * 32; \
             __m256 w0 = load_grid_w8_f32(grid, sub[0], ksigns[aux1 & 127U]); \
             __m256 w1 = load_grid_w8_f32(grid, sub[1], ksigns[(aux1 >> 7) & 127U]); \
@@ -136,15 +153,14 @@ static inline void dot_iq2_xxs_f32_k##KVAL( \
             __m256 w3 = load_grid_w8_f32(grid, sub[3], ksigns[(aux1 >> 21) & 127U]); \
             for (int k = 0; k < KVAL; k++) { \
                 const float* xk = xs[k] + xb; \
-                __m256 s = _mm256_mul_ps(w0, _mm256_loadu_ps(xk + 0)); \
-                s = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xk + 8),  s); \
-                s = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xk + 16), s); \
-                s = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xk + 24), s); \
-                acc[k] = _mm256_fmadd_ps(vdb, s, acc[k]); \
+                __m256 s0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xk + 8),  _mm256_mul_ps(w0, _mm256_loadu_ps(xk + 0))); \
+                __m256 s1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xk + 24), _mm256_mul_ps(w2, _mm256_loadu_ps(xk + 16))); \
+                acc0[k] = _mm256_fmadd_ps(vdb, s0, acc0[k]); \
+                acc1[k] = _mm256_fmadd_ps(vdb, s1, acc1[k]); \
             } \
         } \
     } \
-    for (int k = 0; k < KVAL; k++) out[k] = hsum256_ps(acc[k]); \
+    for (int k = 0; k < KVAL; k++) out[k] = hsum256_ps(_mm256_add_ps(acc0[k], acc1[k])); \
 }
 
 DEFINE_DOT_IQ2_XXS_F32(1)
@@ -163,8 +179,12 @@ static inline void dot_iq4_nl_f32_k##KVAL( \
     int nb = n / 32; \
     const __m128i lut_v = _mm_loadu_si128((const __m128i*)lut); \
     const __m128i mask_lo = _mm_set1_epi8(0x0F); \
-    __m256 acc[KVAL]; \
-    for (int k = 0; k < KVAL; k++) acc[k] = _mm256_setzero_ps(); \
+    __m256 acc0[KVAL]; \
+    __m256 acc1[KVAL]; \
+    for (int k = 0; k < KVAL; k++) { \
+        acc0[k] = _mm256_setzero_ps(); \
+        acc1[k] = _mm256_setzero_ps(); \
+    } \
     for (int b = 0; b < nb; b++) { \
         const uint8_t* blk = w + (size_t)b * 18; \
         uint16_t dh; memcpy(&dh, blk, 2); \
@@ -179,14 +199,13 @@ static inline void dot_iq4_nl_f32_k##KVAL( \
         int xb = b * 32; \
         for (int k = 0; k < KVAL; k++) { \
             const float* xk = xs[k] + xb; \
-            __m256 bs = _mm256_mul_ps(w0, _mm256_loadu_ps(xk + 0)); \
-            bs = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xk + 8),  bs); \
-            bs = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xk + 16), bs); \
-            bs = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xk + 24), bs); \
-            acc[k] = _mm256_fmadd_ps(vd, bs, acc[k]); \
+            __m256 s0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xk + 8),  _mm256_mul_ps(w0, _mm256_loadu_ps(xk + 0))); \
+            __m256 s1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xk + 24), _mm256_mul_ps(w2, _mm256_loadu_ps(xk + 16))); \
+            acc0[k] = _mm256_fmadd_ps(vd, s0, acc0[k]); \
+            acc1[k] = _mm256_fmadd_ps(vd, s1, acc1[k]); \
         } \
     } \
-    for (int k = 0; k < KVAL; k++) out[k] = hsum256_ps(acc[k]); \
+    for (int k = 0; k < KVAL; k++) out[k] = hsum256_ps(_mm256_add_ps(acc0[k], acc1[k])); \
 }
 
 DEFINE_DOT_IQ4_NL_F32(1)
@@ -204,8 +223,12 @@ static inline void dot_q2_0_f32_k##KVAL( \
     int nb = n / 64; \
     const __m128i mask3 = _mm_set1_epi8(3); \
     const __m128i ones  = _mm_set1_epi8(1); \
-    __m256 acc[KVAL]; \
-    for (int k = 0; k < KVAL; k++) acc[k] = _mm256_setzero_ps(); \
+    __m256 acc0[KVAL]; \
+    __m256 acc1[KVAL]; \
+    for (int k = 0; k < KVAL; k++) { \
+        acc0[k] = _mm256_setzero_ps(); \
+        acc1[k] = _mm256_setzero_ps(); \
+    } \
     for (int b = 0; b < nb; b++) { \
         const uint8_t* blk = w + (size_t)b * 18; \
         uint16_t dh; memcpy(&dh, blk, 2); \
@@ -234,18 +257,17 @@ static inline void dot_q2_0_f32_k##KVAL( \
         int xb = b * 64; \
         for (int k = 0; k < KVAL; k++) { \
             const float* xk = xs[k] + xb; \
-            __m256 bs = _mm256_mul_ps(w0, _mm256_loadu_ps(xk + 0)); \
-            bs = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xk + 8),  bs); \
-            bs = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xk + 16), bs); \
-            bs = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xk + 24), bs); \
-            bs = _mm256_fmadd_ps(w4, _mm256_loadu_ps(xk + 32), bs); \
-            bs = _mm256_fmadd_ps(w5, _mm256_loadu_ps(xk + 40), bs); \
-            bs = _mm256_fmadd_ps(w6, _mm256_loadu_ps(xk + 48), bs); \
-            bs = _mm256_fmadd_ps(w7, _mm256_loadu_ps(xk + 56), bs); \
-            acc[k] = _mm256_fmadd_ps(vd, bs, acc[k]); \
+            __m256 s0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xk + 8),  _mm256_mul_ps(w0, _mm256_loadu_ps(xk + 0))); \
+            s0 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xk + 16), s0); \
+            s0 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xk + 24), s0); \
+            __m256 s1 = _mm256_fmadd_ps(w5, _mm256_loadu_ps(xk + 40), _mm256_mul_ps(w4, _mm256_loadu_ps(xk + 32))); \
+            s1 = _mm256_fmadd_ps(w6, _mm256_loadu_ps(xk + 48), s1); \
+            s1 = _mm256_fmadd_ps(w7, _mm256_loadu_ps(xk + 56), s1); \
+            acc0[k] = _mm256_fmadd_ps(vd, s0, acc0[k]); \
+            acc1[k] = _mm256_fmadd_ps(vd, s1, acc1[k]); \
         } \
     } \
-    for (int k = 0; k < KVAL; k++) out[k] = hsum256_ps(acc[k]); \
+    for (int k = 0; k < KVAL; k++) out[k] = hsum256_ps(_mm256_add_ps(acc0[k], acc1[k])); \
 }
 
 DEFINE_DOT_Q2_0_F32(1)
@@ -267,8 +289,12 @@ static inline void dot_q5_0_f32_k##KVAL( \
     const __m128i shuf_hi = _mm_setr_epi8(2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3); \
     const __m128i bitmask = _mm_setr_epi8(1,2,4,8,16,32,64,(char)128, 1,2,4,8,16,32,64,(char)128); \
     const __m128i b16 = _mm_set1_epi8(16); \
-    __m256 acc[KVAL]; \
-    for (int k = 0; k < KVAL; k++) acc[k] = _mm256_setzero_ps(); \
+    __m256 acc0[KVAL]; \
+    __m256 acc1[KVAL]; \
+    for (int k = 0; k < KVAL; k++) { \
+        acc0[k] = _mm256_setzero_ps(); \
+        acc1[k] = _mm256_setzero_ps(); \
+    } \
     for (int b = 0; b < nb; b++) { \
         const uint8_t* blk = w + (size_t)b * 22; \
         uint16_t dh; uint32_t qh; \
@@ -287,14 +313,13 @@ static inline void dot_q5_0_f32_k##KVAL( \
         int xb = b * 32; \
         for (int k = 0; k < KVAL; k++) { \
             const float* xk = xs[k] + xb; \
-            __m256 bs = _mm256_mul_ps(w0, _mm256_loadu_ps(xk + 0)); \
-            bs = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xk + 8),  bs); \
-            bs = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xk + 16), bs); \
-            bs = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xk + 24), bs); \
-            acc[k] = _mm256_fmadd_ps(vd, bs, acc[k]); \
+            __m256 s0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xk + 8),  _mm256_mul_ps(w0, _mm256_loadu_ps(xk + 0))); \
+            __m256 s1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xk + 24), _mm256_mul_ps(w2, _mm256_loadu_ps(xk + 16))); \
+            acc0[k] = _mm256_fmadd_ps(vd, s0, acc0[k]); \
+            acc1[k] = _mm256_fmadd_ps(vd, s1, acc1[k]); \
         } \
     } \
-    for (int k = 0; k < KVAL; k++) out[k] = hsum256_ps(acc[k]); \
+    for (int k = 0; k < KVAL; k++) out[k] = hsum256_ps(_mm256_add_ps(acc0[k], acc1[k])); \
 }
 
 DEFINE_DOT_Q5_0_F32(1)
@@ -422,14 +447,14 @@ struct sinf_cpu_pool {
     pthread_mutex_t mu;
     pthread_cond_t  cv_work;
 
-    atomic_int shutdown;
-    atomic_int active_spin;
-    atomic_uint_least64_t epoch;
-    atomic_int done_count;
-    atomic_int sleeping_workers;
+    _Alignas(64) atomic_int shutdown;
+    _Alignas(64) atomic_int active_spin;
+    _Alignas(64) atomic_uint_least64_t epoch;
+    _Alignas(64) atomic_int done_count;
+    _Alignas(64) atomic_int sleeping_workers;
 
     /* Current job */
-    const sinf_miss_expert* experts;
+    _Alignas(64) const sinf_miss_expert* experts;
     int count;
     int batch_t;
     int n_groups;
@@ -441,7 +466,7 @@ struct sinf_cpu_pool {
     int phase;  /* 0 = gate+up+swiglu, 1 = sequential expert-outer down+accum, 2 = QSA block scorer */
     float* hid; /* [hid_cap * ffn_dim] */
     int hid_cap;
-    atomic_int next_task;
+    _Alignas(64) atomic_int next_task;
 
     /* Phase 2 / 4 (QSA Block Indexer scoring) parameters */
     const float*  qsa_q;
@@ -604,7 +629,8 @@ typedef struct worker_arg {
     int tid;
 } worker_arg;
 
-static void execute_worker_slice(sinf_cpu_pool* p) {
+static void execute_worker_slice(sinf_cpu_pool* p, int tid) {
+    (void)tid;
     if (p->phase == 0) {
         int total_rows = p->n_groups * p->ffn_dim;
         for (;;) {
@@ -1091,7 +1117,7 @@ static void* worker_main(void* arg) {
         }
         seen_epoch = cur;
 
-        execute_worker_slice(p);
+        execute_worker_slice(p, tid);
         atomic_fetch_add_explicit(&p->done_count, 1, memory_order_release);
     }
     return NULL;
@@ -1156,7 +1182,7 @@ static void dispatch_phase(sinf_cpu_pool* p, int phase) {
         pthread_mutex_unlock(&p->mu);
     }
     /* Calling thread (physical core 0) assists the 11 workers -> all 12 physical cores active! */
-    execute_worker_slice(p);
+    execute_worker_slice(p, p->num_workers);
     while (atomic_load_explicit(&p->done_count, memory_order_acquire) < p->num_workers) {
         _mm_pause();
     }

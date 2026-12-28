@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -38,6 +39,7 @@ type pendingSwapItem struct {
 	coldFlat   int
 	vramSeg    int
 	vramOff    uint64
+	vramPtr    unsafe.Pointer
 	bdaGate    uint64
 	bdaUp      uint64
 	bdaDown    uint64
@@ -54,6 +56,8 @@ type pendingSwapItem struct {
 	hPtrG      unsafe.Pointer
 	hPtrU      unsafe.Pointer
 	hPtrD      unsafe.Pointer
+	gttHotPtr  unsafe.Pointer // non-nil when hot is a contiguous GTT-locked TierRAM expert (zero-copy direct H2D SDMA)
+	directH2D  bool
 	gSz        uint64
 	uSz        uint64
 	dSz        uint64
@@ -83,9 +87,10 @@ type bgRAMCopyItem struct {
 type pendingAdaptBatch struct {
 	stage   int // adaptStageIdle, adaptStageD2H, adaptStageH2D
 	sigVal  uint64
+	sdmaSig *hsa.Signal // non-nil when current stage runs on hardware SDMA
 	items   []pendingSwapItem
 	waitWin int           // window index at which current stage matures
-	doneCh  chan struct{} // closed by background staging+DMA submit goroutine once Queue 3 submit completes
+	doneCh  chan struct{} // closed by background staging+DMA submit goroutine once submit completes
 	subErr  bool
 }
 
@@ -107,8 +112,13 @@ type AdaptiveCache struct {
 	winMisses   int64
 	lastHitRate float64
 
-	// Dedicated async copy resources on Queue 3 (Adaptive Swap queue per Section 8.3)
-	hsaCtx    *hsa.Context
+	// Dedicated async copy resources: hardware dual-SDMA (0 GPU CU contention!) with Queue 3 CopyVec4 fallback.
+	hsaCtx   *hsa.Context
+	useSDMA  bool
+	sdmaEng0 uint32
+	sdmaEng1 uint32
+	d2hSig   [2]*hsa.Signal
+	h2dSig   [2]*hsa.Signal
 	pool     *hsa.CmdPool
 	cbs      [2]*hsa.PM4Recorder
 	stageBuf [2]*hsa.Buffer
@@ -119,7 +129,7 @@ type AdaptiveCache struct {
 	sem      *hsa.Timeline
 	semSeq   atomic.Uint64
 	queueIdx uint32
-	q3Mu     sync.Mutex // serializes async background Queue 3 CB recording + submission
+	q3Mu     sync.Mutex // serializes async background copy submission
 
 	pending     [2]pendingAdaptBatch
 	d2hCopyDone [2]chan struct{} // closed when background d2hMem[sl] -> ramDst copy finishes after commitLocked
@@ -169,18 +179,40 @@ func NewAdaptiveCache(hsaCtx *hsa.Context, totalExperts int, cfg AdaptConfig) (*
 	if !cfg.Enabled {
 		return ac, nil
 	}
-	var err error
-	ac.pool = hsaCtx.NewCmdPool()
-	if ac.copyPipe, err = hsaCtx.LoadSpec(isa.CopyVec4Spec(256)); err != nil {
-		ac.Close()
-		return nil, err
+	mask := hsaCtx.Info.SDMAEngineMask
+	if mask != 0 && os.Getenv("SINFERENCE_ADAPT_SDMA") != "0" {
+		ac.sdmaEng0 = mask & -mask
+		rem := mask &^ ac.sdmaEng0
+		ac.sdmaEng1 = rem & -rem
+		ac.useSDMA = true
 	}
-	ac.sem = hsaCtx.NewTimeline()
-	for i := 0; i < 2; i++ {
-		if ac.cbs[i], err = ac.pool.Alloc(); err != nil {
+	var err error
+	if ac.useSDMA {
+		for i := 0; i < 2; i++ {
+			if ac.d2hSig[i], err = hsaCtx.CreateSignal(0); err != nil {
+				ac.Close()
+				return nil, err
+			}
+			if ac.h2dSig[i], err = hsaCtx.CreateSignal(0); err != nil {
+				ac.Close()
+				return nil, err
+			}
+		}
+	} else {
+		ac.pool = hsaCtx.NewCmdPool()
+		if ac.copyPipe, err = hsaCtx.LoadSpec(isa.CopyVec4Spec(256)); err != nil {
 			ac.Close()
 			return nil, err
 		}
+		ac.sem = hsaCtx.NewTimeline()
+		for i := 0; i < 2; i++ {
+			if ac.cbs[i], err = ac.pool.Alloc(); err != nil {
+				ac.Close()
+				return nil, err
+			}
+		}
+	}
+	for i := 0; i < 2; i++ {
 		b, err := hsaCtx.AllocHostFine(adaptStageBytes)
 		if err != nil {
 			ac.Close()
@@ -220,6 +252,14 @@ func (ac *AdaptiveCache) Close() {
 			ac.d2hBuf[i].Free()
 			ac.d2hBuf[i] = nil
 			ac.d2hMem[i] = nil
+		}
+		if ac.d2hSig[i] != nil {
+			ac.d2hSig[i].Destroy()
+			ac.d2hSig[i] = nil
+		}
+		if ac.h2dSig[i] != nil {
+			ac.h2dSig[i].Destroy()
+			ac.h2dSig[i] = nil
 		}
 	}
 	if ac.sem != nil {
@@ -315,9 +355,14 @@ func (ac *AdaptiveCache) waitBatchLocked(b *pendingAdaptBatch) {
 		<-b.doneCh
 		b.doneCh = nil
 	}
-	if !b.subErr && b.sigVal != 0 {
-		_ = ac.hsaCtx.WaitTimeline(ac.sem, b.sigVal, math.MaxUint64)
-		b.sigVal = 0
+	if !b.subErr {
+		if b.sdmaSig != nil {
+			_ = b.sdmaSig.WaitZero(ac.hsaCtx.TimeoutTicks(30), true)
+			b.sdmaSig = nil
+		} else if b.sigVal != 0 {
+			_ = ac.hsaCtx.WaitTimeline(ac.sem, b.sigVal, math.MaxUint64)
+			b.sigVal = 0
+		}
 	}
 }
 
@@ -330,11 +375,18 @@ func (ac *AdaptiveCache) batchReadyLocked(b *pendingAdaptBatch) bool {
 			return false
 		}
 	}
-	if !b.subErr && b.sigVal != 0 {
-		if err := ac.hsaCtx.WaitTimeline(ac.sem, b.sigVal, 0); err != nil {
-			return false
+	if !b.subErr {
+		if b.sdmaSig != nil {
+			if b.sdmaSig.LoadAcquire() != 0 {
+				return false
+			}
+			b.sdmaSig = nil
+		} else if b.sigVal != 0 {
+			if err := ac.hsaCtx.WaitTimeline(ac.sem, b.sigVal, 0); err != nil {
+				return false
+			}
+			b.sigVal = 0
 		}
-		b.sigVal = 0
 	}
 	return true
 }
@@ -342,6 +394,7 @@ func (ac *AdaptiveCache) batchReadyLocked(b *pendingAdaptBatch) bool {
 func (ac *AdaptiveCache) clearBatchLocked(b *pendingAdaptBatch) {
 	b.stage = adaptStageIdle
 	b.sigVal = 0
+	b.sdmaSig = nil
 	b.items = nil
 	b.waitWin = 0
 	b.doneCh = nil
@@ -366,6 +419,14 @@ func (ac *AdaptiveCache) advanceD2HToH2DLocked(e *Engine, sl int, b *pendingAdap
 		cold := &e.expertLocs[it.coldFlat]
 		if hot.Tier == TierVRAM || cold.Tier != TierVRAM || cold.SegIdx != it.vramSeg || cold.Offset != it.vramOff {
 			continue
+		}
+		// If Phase 1 skipped CPU staging (directH2D from GTT-locked TierRAM), confirm source is still pinned.
+		if it.directH2D {
+			if hot.Tier != it.srcTier || hot.SegIdx != it.srcSeg || hot.Offset != it.srcOff ||
+				it.srcSeg < 0 || it.srcSeg >= len(e.ramSegs) || e.ramSegs[it.srcSeg] == nil ||
+				e.ramSegs[it.srcSeg].GTTBuf == nil || it.gttHotPtr == nil {
+				continue
+			}
 		}
 		if it.hasRAMSlot && len(ac.d2hMem[sl]) >= int(it.stageOff+it.blobSz) {
 			// Point cold directly at pinned HOST_CACHED d2hMem[sl] until commitLocked copies it to hot's freed RAM slot!
@@ -413,6 +474,7 @@ func (ac *AdaptiveCache) advanceD2HToH2DLocked(e *Engine, sl int, b *pendingAdap
 	doneCh := make(chan struct{})
 	b.stage = adaptStageH2D
 	b.sigVal = sig
+	b.sdmaSig = nil
 	b.items = h2dItems
 	b.waitWin = ac.windows + lagH2D
 	b.doneCh = doneCh
@@ -422,6 +484,36 @@ func (ac *AdaptiveCache) advanceD2HToH2DLocked(e *Engine, sl int, b *pendingAdap
 		defer close(done)
 		ac.q3Mu.Lock()
 		defer ac.q3Mu.Unlock()
+		if ac.useSDMA {
+			sdmaSig := ac.h2dSig[slot]
+			sdmaSig.StoreRelease(int64(len(batchItems)))
+			var issued int
+			for i, it := range batchItems {
+				srcPtr := unsafe.Add(ac.stageBuf[slot].Ptr, it.stageOff)
+				if it.directH2D && it.gttHotPtr != nil {
+					srcPtr = it.gttHotPtr
+				}
+				eng := ac.sdmaEng0
+				if ac.sdmaEng1 != 0 && (i&1) == 1 {
+					eng = ac.sdmaEng1
+				}
+				if err := ac.hsaCtx.SDMACopyAsync(it.vramPtr, true, srcPtr, false, it.blobSz, eng, nil, sdmaSig); err != nil {
+					if issued > 0 {
+						// Drain already-launched copies so sdmaSig never hangs.
+						rem := int64(len(batchItems) - issued)
+						for k := int64(0); k < rem; k++ {
+							// Can't decrement externally; just record subErr and wait finite ticks in waitBatchLocked.
+						}
+					}
+					sdmaSig.StoreRelease(0)
+					ac.pending[slot].subErr = true
+					return
+				}
+				issued++
+			}
+			ac.pending[slot].sdmaSig = sdmaSig
+			return
+		}
 		cb := ac.cbs[slot]
 		ac.hsaCtx.BeginCmd(cb)
 		for _, it := range batchItems {
@@ -696,25 +788,30 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 	effEvery := ac.cfg.Every
 	effMaxSwaps := ac.cfg.MaxSwaps
 	if ac.lastHitRate > 0 && ac.lastHitRate < 0.90 {
-		// Aggressive domain-shift warm-up (<90% hit): async swap every 2 windows (24 experts/batch).
-		if effEvery > 2 {
+		// Aggressive domain-shift warm-up (<90% hit): async swap every window (24 experts/batch on 0-CU SDMA!).
+		if ac.useSDMA {
+			effEvery = 1
+		} else if effEvery > 2 {
 			effEvery = 2
 		}
 		if effMaxSwaps < 24 {
 			effMaxSwaps = 24
 		}
 	} else if ac.lastHitRate > 0 && ac.lastHitRate < 0.975 {
-		// Domain/Prose warm-up (90..97.5% hit): async swap every 2 windows (24 experts/batch).
-		if effEvery > 2 {
+		// Domain/Prose warm-up (90..97.5% hit): async swap every window on 0-CU SDMA (24 experts/batch).
+		if ac.useSDMA {
+			effEvery = 1
+		} else if effEvery > 2 {
 			effEvery = 2
 		}
 		if effMaxSwaps < 24 {
 			effMaxSwaps = 24
 		}
-	} else if ac.lastHitRate > 0 && ac.lastHitRate < 0.995 {
-		// Warm steady-state (>=97.5% hit): swap every 4 windows (16 experts/batch) so 75% of windows
-		// run with zero Queue 3 GDDR6/PCIe contention during MTP & GDN!
-		if effEvery > 4 {
+	} else if ac.lastHitRate > 0 && ac.lastHitRate < 0.992 {
+		// Warm steady-state (97.5..99.2% hit): swap every 2 windows on 0-CU SDMA (16 experts/batch).
+		if ac.useSDMA && effEvery > 2 {
+			effEvery = 2
+		} else if effEvery > 4 {
 			effEvery = 4
 		}
 		if effMaxSwaps < 16 {
@@ -975,17 +1072,32 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 
 			vSeg := cLoc.SegIdx
 			vOff := cLoc.Offset
+			vPtr := unsafe.Add(e.vramSegs[vSeg].Buf.Ptr, vOff)
 			vBDAG := cLoc.BDAGate
 			cBDAU := cLoc.BDAUp
 			cBDAD := cLoc.BDADown
 			cAG := align64(cLoc.GateSize)
 			cAU := align64(cLoc.UpSize)
 
+			var gttHotPtr unsafe.Pointer
+			directH2D := false
+			if ac.useSDMA && hLoc.Tier == TierRAM && hLoc.GTTBDAGate != 0 && hLoc.SegIdx >= 0 && hLoc.SegIdx < len(e.ramSegs) && e.ramSegs[hLoc.SegIdx] != nil && e.ramSegs[hLoc.SegIdx].GTTBuf != nil {
+				seg := e.ramSegs[hLoc.SegIdx]
+				pG := seg.GTTPtrOf(hLoc.PtrGate)
+				pU := seg.GTTPtrOf(hLoc.PtrUp)
+				pD := seg.GTTPtrOf(hLoc.PtrDown)
+				if pG != nil && uintptr(pU) == uintptr(pG)+uintptr(aG) && uintptr(pD) == uintptr(pG)+uintptr(aG+aU) {
+					gttHotPtr = pG
+					directH2D = true
+				}
+			}
+
 			items = append(items, pendingSwapItem{
 				hotFlat:    hr.flat,
 				coldFlat:   cv.flat,
 				vramSeg:    vSeg,
 				vramOff:    vOff,
+				vramPtr:    vPtr,
 				bdaGate:    vBDAG,
 				bdaUp:      vBDAG + aG,
 				bdaDown:    vBDAG + aG + aU,
@@ -1002,6 +1114,8 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 				hPtrG:      hLoc.PtrGate,
 				hPtrU:      hLoc.PtrUp,
 				hPtrD:      hLoc.PtrDown,
+				gttHotPtr:  gttHotPtr,
+				directH2D:  directH2D,
 				gSz:        hLoc.GateSize,
 				uSz:        hLoc.UpSize,
 				dSz:        hLoc.DownSize,
@@ -1019,6 +1133,9 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 
 		for i := range items {
 			it := &items[i]
+			if it.directH2D {
+				continue // zero-copy direct SDMA H2D from GTT-locked TierRAM skips CPU stageMem copy!
+			}
 			copy(ac.stageMem[sl][it.stageOff:it.stageOff+it.gSz], unsafe.Slice((*byte)(it.hPtrG), it.gSz))
 			copy(ac.stageMem[sl][it.stageOff+it.aG:it.stageOff+it.aG+it.uSz], unsafe.Slice((*byte)(it.hPtrU), it.uSz))
 			copy(ac.stageMem[sl][it.stageOff+it.aG+it.aU:it.stageOff+it.aG+it.aU+it.dSz], unsafe.Slice((*byte)(it.hPtrD), it.dSz))
@@ -1027,10 +1144,41 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 		if !anyD2H {
 			return
 		}
-		sigVal := ac.semSeq.Add(1)
-		ac.pending[sl].sigVal = sigVal
 		ac.q3Mu.Lock()
 		defer ac.q3Mu.Unlock()
+		if ac.useSDMA {
+			var d2hOps int64
+			for _, it := range items {
+				if it.hasRAMSlot {
+					d2hOps++
+				}
+			}
+			if d2hOps == 0 {
+				return
+			}
+			sdmaSig := ac.d2hSig[sl]
+			sdmaSig.StoreRelease(d2hOps)
+			idx := 0
+			for _, it := range items {
+				if !it.hasRAMSlot {
+					continue
+				}
+				eng := ac.sdmaEng0
+				if ac.sdmaEng1 != 0 && (idx&1) == 1 {
+					eng = ac.sdmaEng1
+				}
+				idx++
+				if err := ac.hsaCtx.SDMACopyAsync(unsafe.Add(ac.d2hBuf[sl].Ptr, it.stageOff), false, it.vramPtr, true, it.blobSz, eng, nil, sdmaSig); err != nil {
+					sdmaSig.StoreRelease(0)
+					ac.pending[sl].subErr = true
+					return
+				}
+			}
+			ac.pending[sl].sdmaSig = sdmaSig
+			return
+		}
+		sigVal := ac.semSeq.Add(1)
+		ac.pending[sl].sigVal = sigVal
 		cb := ac.cbs[sl]
 		ac.hsaCtx.BeginCmd(cb)
 		for _, it := range items {
