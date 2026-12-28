@@ -452,6 +452,8 @@ struct sinf_cpu_pool {
     _Alignas(64) atomic_uint_least64_t epoch;
     _Alignas(64) atomic_int done_count;
     _Alignas(64) atomic_int sleeping_workers;
+    _Alignas(64) atomic_int mid_done;
+    _Alignas(64) atomic_int mid_go;
 
     /* Current job */
     _Alignas(64) const sinf_miss_expert* experts;
@@ -467,6 +469,7 @@ struct sinf_cpu_pool {
     float* hid; /* [hid_cap * ffn_dim] */
     int hid_cap;
     _Alignas(64) atomic_int next_task;
+    _Alignas(64) atomic_int next_task2;
 
     /* Phase 2 / 4 (QSA Block Indexer scoring) parameters */
     const float*  qsa_q;
@@ -629,28 +632,30 @@ typedef struct worker_arg {
     int tid;
 } worker_arg;
 
-static void execute_worker_slice(sinf_cpu_pool* p, int tid) {
-    (void)tid;
-    if (p->phase == 0) {
-        int total_rows = p->n_groups * p->ffn_dim;
-        for (;;) {
-            int r0 = atomic_fetch_add_explicit(&p->next_task, 16, memory_order_relaxed);
-            if (r0 >= total_rows) break;
-            int r1 = r0 + 16;
-            if (r1 > total_rows) r1 = total_rows;
-            for (int r = r0; r < r1; r++) {
-                int gi = r / p->ffn_dim;
-                int row = r % p->ffn_dim;
-                const uniq_miss_group* grp = &p->groups[gi];
-                int K = grp->n_toks;
-                const float* xs[16];
-                for (int k = 0; k < K; k++) {
-                    xs[k] = p->x + (size_t)grp->tok_ids[k] * (size_t)p->d_model;
-                }
-                size_t rb = row_bytes_for(grp->gate_type, p->d_model);
-                const uint8_t* gptr = grp->gate_ptr + (size_t)row * rb;
-                const uint8_t* uptr = grp->up_ptr + (size_t)row * rb;
-                if (row + 2 < p->ffn_dim) {
+static void execute_moe_phase0_dyn(sinf_cpu_pool* p) {
+    int total_rows = p->n_groups * p->ffn_dim;
+    int chunk = (p->n_groups <= 2) ? 16 : (p->n_groups <= 8 ? 32 : 64);
+    for (;;) {
+        int r0 = atomic_fetch_add_explicit(&p->next_task, chunk, memory_order_relaxed);
+        if (r0 >= total_rows) break;
+        int r1 = r0 + chunk;
+        if (r1 > total_rows) r1 = total_rows;
+        for (int r = r0; r < r1; ) {
+            int gi = r / p->ffn_dim;
+            int row_lo = r % p->ffn_dim;
+            int row_hi = row_lo + (r1 - r);
+            if (row_hi > p->ffn_dim) row_hi = p->ffn_dim;
+            const uniq_miss_group* grp = &p->groups[gi];
+            int K = grp->n_toks;
+            const float* xs[16];
+            for (int k = 0; k < K; k++) {
+                xs[k] = p->x + (size_t)grp->tok_ids[k] * (size_t)p->d_model;
+            }
+            size_t rb = row_bytes_for(grp->gate_type, p->d_model);
+            const uint8_t* gptr = grp->gate_ptr + (size_t)row_lo * rb;
+            const uint8_t* uptr = grp->up_ptr + (size_t)row_lo * rb;
+            for (int row = row_lo; row < row_hi; row++, gptr += rb, uptr += rb) {
+                if (row + 2 < row_hi) {
                     _mm_prefetch((const char*)(gptr + 2 * rb), _MM_HINT_T0);
                     _mm_prefetch((const char*)(uptr + 2 * rb), _MM_HINT_T0);
                 }
@@ -663,48 +668,73 @@ static void execute_worker_slice(sinf_cpu_pool* p, int tid) {
                     p->hid[(size_t)grp->hid_slots[k] * (size_t)p->ffn_dim + (size_t)row] = sg * uOut[k];
                 }
             }
+            r += (row_hi - row_lo);
         }
-    } else if (p->phase == 1) {
-        /* Sequential expert-outer, 32-row-inner Down projection: 1 TLB stream per core, 100% DDR4 prefetcher! */
-        int d_model = p->d_model;
-        int bt = p->batch_t;
-        float acc[32][16];
-        for (;;) {
-            int r0 = atomic_fetch_add_explicit(&p->next_task, 32, memory_order_relaxed);
-            if (r0 >= d_model) break;
-            int r1 = r0 + 32;
-            if (r1 > d_model) r1 = d_model;
-            int nr = r1 - r0;
-            for (int ri = 0; ri < nr; ri++) {
-                for (int t = 0; t < bt; t++) acc[ri][t] = 0.0f;
+    }
+}
+
+static void execute_moe_phase1_dyn(sinf_cpu_pool* p, atomic_int* task_ctr) {
+    /* Sequential expert-outer, 32-row-inner Down projection: 1 TLB stream per core, 100% DDR4 prefetcher! */
+    int d_model = p->d_model;
+    int bt = p->batch_t;
+    float acc[32][16];
+    for (;;) {
+        int r0 = atomic_fetch_add_explicit(task_ctr, 32, memory_order_relaxed);
+        if (r0 >= d_model) break;
+        int r1 = r0 + 32;
+        if (r1 > d_model) r1 = d_model;
+        int nr = r1 - r0;
+        for (int ri = 0; ri < nr; ri++) {
+            for (int t = 0; t < bt; t++) acc[ri][t] = 0.0f;
+        }
+        for (int gi = 0; gi < p->n_groups; gi++) {
+            const uniq_miss_group* grp = &p->groups[gi];
+            int K = grp->n_toks;
+            const float* hs[16];
+            for (int k = 0; k < K; k++) {
+                hs[k] = p->hid + (size_t)grp->hid_slots[k] * (size_t)p->ffn_dim;
             }
-            for (int gi = 0; gi < p->n_groups; gi++) {
-                const uniq_miss_group* grp = &p->groups[gi];
-                int K = grp->n_toks;
-                const float* hs[16];
+            size_t rb = row_bytes_for(grp->down_type, p->ffn_dim);
+            const uint8_t* wptr = grp->down_ptr + (size_t)r0 * rb;
+            for (int ri = 0; ri < nr; ri++, wptr += rb) {
+                if (ri + 2 < nr) {
+                    _mm_prefetch((const char*)(wptr + 2 * rb), _MM_HINT_T0);
+                }
+                float dOut[16];
+                dot_dispatch_multi(grp->down_type, wptr, hs, dOut, K, p->ffn_dim, &p->tables);
                 for (int k = 0; k < K; k++) {
-                    hs[k] = p->hid + (size_t)grp->hid_slots[k] * (size_t)p->ffn_dim;
-                }
-                size_t rb = row_bytes_for(grp->down_type, p->ffn_dim);
-                const uint8_t* wptr = grp->down_ptr + (size_t)r0 * rb;
-                for (int ri = 0; ri < nr; ri++, wptr += rb) {
-                    if (ri + 2 < nr) {
-                        _mm_prefetch((const char*)(wptr + 2 * rb), _MM_HINT_T0);
-                    }
-                    float dOut[16];
-                    dot_dispatch_multi(grp->down_type, wptr, hs, dOut, K, p->ffn_dim, &p->tables);
-                    for (int k = 0; k < K; k++) {
-                        acc[ri][grp->tok_ids[k]] += grp->weights[k] * dOut[k];
-                    }
-                }
-            }
-            for (int t = 0; t < bt; t++) {
-                float* dst = p->out + (size_t)t * (size_t)d_model + (size_t)r0;
-                for (int ri = 0; ri < nr; ri++) {
-                    dst[ri] = acc[ri][t];
+                    acc[ri][grp->tok_ids[k]] += grp->weights[k] * dOut[k];
                 }
             }
         }
+        for (int t = 0; t < bt; t++) {
+            float* dst = p->out + (size_t)t * (size_t)d_model + (size_t)r0;
+            for (int ri = 0; ri < nr; ri++) {
+                dst[ri] = acc[ri][t];
+            }
+        }
+    }
+}
+
+static void execute_worker_slice(sinf_cpu_pool* p, int tid) {
+    if (p->phase == 5) {
+        execute_moe_phase0_dyn(p);
+        if (tid == p->num_workers) {
+            while (atomic_load_explicit(&p->mid_done, memory_order_acquire) < p->num_workers) {
+                _mm_pause();
+            }
+            atomic_store_explicit(&p->mid_go, 1, memory_order_release);
+        } else {
+            atomic_fetch_add_explicit(&p->mid_done, 1, memory_order_release);
+            while (atomic_load_explicit(&p->mid_go, memory_order_acquire) == 0) {
+                _mm_pause();
+            }
+        }
+        execute_moe_phase1_dyn(p, &p->next_task2);
+    } else if (p->phase == 0) {
+        execute_moe_phase0_dyn(p);
+    } else if (p->phase == 1) {
+        execute_moe_phase1_dyn(p, &p->next_task);
     } else if (p->phase == 2) {
         const float* q_all = p->qsa_q;
         const float* k_all = p->qsa_k;
@@ -1085,14 +1115,14 @@ static void* worker_main(void* arg) {
     for (;;) {
         uint64_t cur = atomic_load_explicit(&p->epoch, memory_order_acquire);
         if (cur == seen_epoch) {
-            int spin_lim = atomic_load_explicit(&p->active_spin, memory_order_relaxed) ? 50000000 : 200000;
+            int spin_lim = atomic_load_explicit(&p->active_spin, memory_order_relaxed) ? 50000000 : 2000000;
             for (int spin = 0; spin < spin_lim; spin++) {
                 _mm_pause();
                 cur = atomic_load_explicit(&p->epoch, memory_order_acquire);
                 if (cur != seen_epoch || atomic_load_explicit(&p->shutdown, memory_order_acquire)) {
                     break;
                 }
-                if ((spin & 4095) == 0 && !atomic_load_explicit(&p->active_spin, memory_order_relaxed) && spin > 200000) {
+                if ((spin & 4095) == 0 && !atomic_load_explicit(&p->active_spin, memory_order_relaxed) && spin > 2000000) {
                     break;
                 }
             }
@@ -1140,6 +1170,9 @@ sinf_cpu_pool* sinf_cpu_pool_create(int num_workers, const int* core_ids, const 
     atomic_init(&p->epoch, 0);
     atomic_init(&p->done_count, 0);
     atomic_init(&p->sleeping_workers, 0);
+    atomic_init(&p->mid_done, 0);
+    atomic_init(&p->mid_go, 0);
+    atomic_init(&p->next_task2, 0);
 
     for (int i = 0; i < num_workers; i++) {
         p->core_ids[i] = core_ids ? core_ids[i] : -1;
@@ -1254,8 +1287,10 @@ void sinf_cpu_pool_run_experts_batch(
     p->out = out;
     p->d_model = d_model;
     p->ffn_dim = ffn_dim;
-    dispatch_phase(p, 0);
-    dispatch_phase(p, 1);
+    atomic_store_explicit(&p->next_task2, 0, memory_order_relaxed);
+    atomic_store_explicit(&p->mid_done, 0, memory_order_relaxed);
+    atomic_store_explicit(&p->mid_go, 0, memory_order_relaxed);
+    dispatch_phase(p, 5);
 }
 
 void sinf_cpu_pool_run_experts(
