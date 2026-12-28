@@ -76,6 +76,7 @@ type PM4Recorder struct {
 
 	// Stateful SH_REG tracking to avoid redundant register writes across dispatches
 	initedStatic bool
+	seMask       [4]uint32
 	lastEntryVA  uint64
 	lastRsrc1    uint32
 	lastRsrc2    uint32
@@ -101,10 +102,11 @@ func (c *Context) NewPM4Recorder(ibCapacityBytes, kernargCapacityBytes uint64) (
 		return nil, err
 	}
 	return &PM4Recorder{
-		ctx:   c,
-		ibBuf: ibBuf,
-		Arena: arena,
-		dw:    make([]uint32, 0, ibCapacityBytes/4),
+		ctx:    c,
+		ibBuf:  ibBuf,
+		Arena:  arena,
+		dw:     make([]uint32, 0, ibCapacityBytes/4),
+		seMask: [4]uint32{0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF},
 	}, nil
 }
 
@@ -128,12 +130,24 @@ func (r *PM4Recorder) Reset() {
 	r.dw = r.dw[:0]
 	r.Arena.Reset()
 	r.initedStatic = false
+	r.seMask = [4]uint32{0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF}
 	r.lastEntryVA = 0
 	r.lastRsrc1 = 0
 	r.lastRsrc2 = 0
 	r.lastRsrc3 = 0
 	r.lastWGX, r.lastWGY, r.lastWGZ = 0, 0, 0
 	r.uploaded = false
+}
+
+// SetSEMask configures COMPUTE_STATIC_THREAD_MGMT_SE0..SE3 for subsequent dispatches
+// recorded in this PM4Recorder, enabling per-CB / per-layer hardware CU partitioning
+// on RDNA4 (gfx1201: 4 SEs x 2 SAs x 4 WGPs = 64 CUs, WGP-aligned bit pairs).
+func (r *PM4Recorder) SetSEMask(se0, se1, se2, se3 uint32) {
+	r.seMask = [4]uint32{se0, se1, se2, se3}
+	if r.initedStatic {
+		r.setSHReg(shComputeStaticThreadSE0, se0, se1)
+		r.setSHReg(shComputeStaticThreadSE2, se2, se3)
+	}
 }
 
 // Dwords returns the current recorded PM4 command stream length in 32-bit words.
@@ -154,8 +168,8 @@ func (r *PM4Recorder) ensureStaticSHRegs() {
 		return
 	}
 	r.setSHReg(shComputeResourceLimits, 0)
-	r.setSHReg(shComputeStaticThreadSE0, 0xFFFFFFFF, 0xFFFFFFFF)
-	r.setSHReg(shComputeStaticThreadSE2, 0xFFFFFFFF, 0xFFFFFFFF)
+	r.setSHReg(shComputeStaticThreadSE0, r.seMask[0], r.seMask[1])
+	r.setSHReg(shComputeStaticThreadSE2, r.seMask[2], r.seMask[3])
 	r.setSHReg(shComputeStaticThreadSE4, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
 	r.setSHReg(shComputeStartX, 0, 0, 0)
 	r.initedStatic = true

@@ -766,22 +766,30 @@ func BuildSealStageToINT8RotRawSpec(kBits, vBits int) rdna4.KernelSpec {
 		a.Label(lblInvDone)
 		_ = sTmp0
 
-		// Quantize & pack 8 elements into vPk0 (0..3) and vPk1 (4..7)
+		// Quantize & pack 8 elements into vPk0 (0..3) and vPk1 (4..7) — 4-way pipelined across vT0..vT3
 		for g := uint32(0); g < 2; g++ {
 			dstPk := vPk0 + g
 			for k := uint32(0); k < 4; k++ {
-				a.VMulF32(vT0, rdna4.VReg(vInvSc), vValBase+g*4+k)
-				a.VRndneF32(vT0, rdna4.VReg(vT0))
-				a.VMed3NumF32(vT0, rdna4.VReg(vT0), sFNeg127, sF127)
-				a.VCvtI32F32(vT0, rdna4.VReg(vT0))
-				a.VAndB32Lit(vT0, 0xFF, vT0)
-				if k == 0 {
-					a.VMovB32(dstPk, rdna4.VReg(vT0))
-				} else {
-					a.VLshlrevB32(vT0, rdna4.SImm(k*8), vT0)
-					a.VOrB32(dstPk, rdna4.VReg(dstPk), vT0)
-				}
+				a.VMulF32(vT0+k, rdna4.VReg(vInvSc), vValBase+g*4+k)
 			}
+			for k := uint32(0); k < 4; k++ {
+				a.VRndneF32(vT0+k, rdna4.VReg(vT0+k))
+			}
+			for k := uint32(0); k < 4; k++ {
+				a.VMed3NumF32(vT0+k, rdna4.VReg(vT0+k), sFNeg127, sF127)
+			}
+			for k := uint32(0); k < 4; k++ {
+				a.VCvtI32F32(vT0+k, rdna4.VReg(vT0+k))
+			}
+			for k := uint32(0); k < 4; k++ {
+				a.VAndB32Lit(vT0+k, 0xFF, vT0+k)
+			}
+			a.VLshlrevB32(vT1, rdna4.SImm(8), vT1)
+			a.VLshlrevB32(vT2, rdna4.SImm(16), vT2)
+			a.VLshlrevB32(vT3, rdna4.SImm(24), vT3)
+			a.VOrB32(vT0, rdna4.VReg(vT0), vT1)
+			a.VOrB32(vT2, rdna4.VReg(vT2), vT3)
+			a.VOrB32(dstPk, rdna4.VReg(vT0), vT2)
 		}
 		a.GlobalStoreB64(vLane8, vPk0, sDstRowPair, 0)
 	}
@@ -1001,13 +1009,21 @@ func BuildSealStageToINT8RotRawSpec(kBits, vBits int) rdna4.KernelSpec {
 		}
 		a.SWaitDSCnt(0)
 
-		// val[k] = fma(cb[k], sc, (float(muNib[k]) - 8.0) * muSc)
+		// val[k] = fma(cb[k], sc, (float(muNib[k]) - 8.0) * muSc) — 8-way pipelined + VOPD dual-issue!
 		for k := uint32(0); k < 8; k++ {
-			a.VBfeU32(vT0, rdna4.VReg(vMW), rdna4.SImm(k*4), rdna4.SImm(4))
-			a.VCvtF32U32(vT0, rdna4.VReg(vT0))
-			a.VSubRevF32(vT0, sF8, vT0)
-			a.VMulF32(vT0, rdna4.VReg(vMuSc), vT0)
-			a.VFmaF32(vValBase+k, rdna4.VReg(vWinBase+k), rdna4.VReg(vSc), rdna4.VReg(vT0))
+			a.VBfeU32(vValBase+k, rdna4.VReg(vMW), rdna4.SImm(k*4), rdna4.SImm(4))
+		}
+		for k := uint32(0); k < 8; k++ {
+			a.VCvtF32U32(vValBase+k, rdna4.VReg(vValBase+k))
+		}
+		for k := uint32(0); k < 8; k++ {
+			a.VSubRevF32(vValBase+k, sF8, vValBase+k)
+		}
+		for k := uint32(0); k < 8; k++ {
+			a.VMulF32(vValBase+k, rdna4.VReg(vMuSc), vValBase+k)
+		}
+		for k := uint32(0); k < 8; k += 2 {
+			a.VDualFmacF32(vValBase+k, rdna4.VReg(vWinBase+k), vSc, vValBase+k+1, rdna4.VReg(vWinBase+k+1), vSc)
 		}
 		emitQuant8Store(sDstRowPair, sDstScPair)
 	}

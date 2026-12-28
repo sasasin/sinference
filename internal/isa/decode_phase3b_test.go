@@ -736,7 +736,10 @@ func TestPhase3BSealKVEndToEndR9700(t *testing.T) {
 
 	kPrep, _ := exe.ResolveKernel("qsa_norm_rope_kv_seal_prep")
 	kBMS, _ := exe.ResolveKernel("sealkv_block_mean")
-	kVit4, _ := exe.ResolveKernel("sealkv_viterbi_v2_4b")
+	kVit4, err := exe.ResolveKernel("sealkv_viterbi_v2_mw_4b")
+	if err != nil {
+		t.Fatal(err)
+	}
 	kAttn, _ := exe.ResolveKernel("qsa_attention_sealkv_k4v4")
 	kV5, _ := exe.ResolveKernel("qsa_prefill_attn_sealkv_v5_k4v4")
 	kStg, _ := exe.ResolveKernel("seal_stage_to_fp16_rot_k4v4")
@@ -814,8 +817,8 @@ func TestPhase3BSealKVEndToEndR9700(t *testing.T) {
 	rec.BarrierCompute(false)
 	rec.DispatchDirectArgs(kBMS, 256, 1, 1, numBlocks, 2, 2, unsafe.Pointer(&pcBMS), uint64(unsafe.Sizeof(pcBMS)))
 	rec.BarrierCompute(false)
-	rec.DispatchDirectArgs(kVit4, 32, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcVitK), uint64(unsafe.Sizeof(pcVitK)))
-	rec.DispatchDirectArgs(kVit4, 32, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcVitV), uint64(unsafe.Sizeof(pcVitV)))
+	rec.DispatchDirectArgs(kVit4, 64, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcVitK), uint64(unsafe.Sizeof(pcVitK)))
+	rec.DispatchDirectArgs(kVit4, 64, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcVitV), uint64(unsafe.Sizeof(pcVitV)))
 	rec.BarrierCompute(false)
 	rec.DispatchDirectArgs(kAttn, 256, 1, 1, 24, T, 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn)))
 	rec.DispatchDirectArgs(kV5, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcV5), uint64(unsafe.Sizeof(pcV5)))

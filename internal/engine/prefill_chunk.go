@@ -3112,7 +3112,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							return nil, errRec
 						}
 						launchDuringMoE := (os.Getenv("SINFERENCE_SEAL_Q2_LAUNCH") == "during_moe")
-						if l < cfg.BlockCount-1 && !launchDuringMoE {
+						if !launchDuringMoE {
+							// Defer ALL QSA layers (including Layer 47!) until after the layer's MoE
+							// completes (pendingSem), so Queue-2 Viterbi never contends with 41.5 KiB-LDS
+							// FusedMoEGuS8V2M256. Layer 47 overlaps with LMHead/MTPKV and waits at chunk end.
 							deferredSealQ2CB = sealQ2CB
 						} else {
 							e.kvSemSeq++

@@ -21,12 +21,13 @@ func SealKVViterbiEncodeV2WavesPerWG(bits int) uint32 {
 //   - 2-bit (S=256, P=4): 4 cooperative Wave32s/job (128 threads, 2 states/lane)
 // Grid = (numTokens*4, 1, 1), local_size_x = 64 (4-bit) or 128 (2-bit).
 func SealKVViterbiEncodeV2Spec(bits int) rdna4.KernelSpec {
-	return BuildSealKVViterbiEncodeV2RawSpec(bits)
+	return BuildSealKVViterbiEncodeV2MWRawSpec(bits)
 }
 
-// SealKVViterbiEncodeV3FastSpec accelerates SealKVViterbiEncodeV2Spec using packed v_min_u32 argmin.
+// SealKVViterbiEncodeV3FastSpec accelerates SealKVViterbiEncodeV2Spec using VOPD dual-issue
+// + packed v_min_u32 argmin on cooperative multi-wave workgroups (0 bit diff vs V2/1W).
 func SealKVViterbiEncodeV3FastSpec(bits int) rdna4.KernelSpec {
-	return BuildSealKVViterbiEncodeV3FastRawSpec(bits)
+	return BuildSealKVViterbiEncodeV3FastMWRawSpec(bits)
 }
 
 func sealKVViterbiEncodeV2(bits int, fastMode bool) rdna4.KernelSpec {
