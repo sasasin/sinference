@@ -581,21 +581,45 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 	a.SMovB32(sZero, rdna4.SImm(0))
 
 	// nb256 = cols >> 8
-	// Block-Local 128-bit Q6_K SoA (210 B/blk, contiguous):
-	//   sBlkLo:Hi = wAddr + (row * nb256 + blk) * 210 (64-bit)
-	//   QL: +0, QH: +128, Sc: +192, D: +208
+	// Row-SoA Q6_K (210 B/blk, 0 extra bytes):
+	//   rowBase = wAddr + row * nb256 * 210 (64-bit)
+	//   QL: rowBase + blk*128, QH: rowBase + nb256*128 + blk*64,
+	//   Sc: rowBase + nb256*192 + blk*16 (pre-swizzled by (half,is)), D: rowBase + nb256*208 + blk*2
 	a.SLshrB32(sNB256, sCols, rdna4.SImm(8))
 	a.SMulI32(sIdxLo, sRow, sNB256)
 	a.SMulHiU32(sIdxHi, sRow, sNB256)
-	a.SAddCoU32(sIdxLo, sIdxLo, sBlk)
-	a.SAddCoCiU32(sIdxHi, sIdxHi, rdna4.SImm(0))
 	a.SMovB32Lit(sTmp2, 210)
 	a.SMulI32(sTmp0, sIdxLo, sTmp2)
 	a.SMulHiU32(sTmp1, sIdxLo, sTmp2)
 	a.SMulI32(sIdxHi, sIdxHi, sTmp2)
 	a.SAddCoU32(sTmp1, sTmp1, sIdxHi)
-	a.SAddCoU32(sBlkQLLo, sWLo, sTmp0)
-	a.SAddCoCiU32(sBlkQLHi, sWHi, sTmp1)
+	a.SAddCoU32(sTotLo, sWLo, sTmp0) // rowBase lo
+	a.SAddCoCiU32(sTotHi, sWHi, sTmp1)
+
+	a.SLshlB32(sTmp0, sBlk, rdna4.SImm(7)) // blk * 128
+	a.SAddCoU32(sBlkQLLo, sTotLo, sTmp0)
+	a.SAddCoCiU32(sBlkQLHi, sTotHi, rdna4.SImm(0))
+
+	a.SLshlB32(sTmp1, sNB256, rdna4.SImm(7)) // nb256 * 128
+	a.SAddCoU32(sBlkQHLo, sTotLo, sTmp1)
+	a.SAddCoCiU32(sBlkQHHi, sTotHi, rdna4.SImm(0))
+	a.SLshlB32(sTmp0, sBlk, rdna4.SImm(6)) // blk * 64
+	a.SAddCoU32(sBlkQHLo, sBlkQHLo, sTmp0)
+	a.SAddCoCiU32(sBlkQHHi, sBlkQHHi, rdna4.SImm(0))
+
+	a.SMulI32Lit(sTmp1, sNB256, 192)
+	a.SAddCoU32(sBlkScLo, sTotLo, sTmp1)
+	a.SAddCoCiU32(sBlkScHi, sTotHi, rdna4.SImm(0))
+	a.SLshlB32(sTmp0, sBlk, rdna4.SImm(4)) // blk * 16
+	a.SAddCoU32(sBlkScLo, sBlkScLo, sTmp0)
+	a.SAddCoCiU32(sBlkScHi, sBlkScHi, rdna4.SImm(0))
+
+	a.SMulI32Lit(sTmp1, sNB256, 208)
+	a.SAddCoU32(sBlkDLo, sTotLo, sTmp1)
+	a.SAddCoCiU32(sBlkDHi, sTotHi, rdna4.SImm(0))
+	a.SLshlB32(sTmp0, sBlk, rdna4.SImm(1)) // blk * 2
+	a.SAddCoU32(sBlkDLo, sBlkDLo, sTmp0)
+	a.SAddCoCiU32(sBlkDHi, sBlkDHi, rdna4.SImm(0))
 
 	// dstBase = dstAddr + row * cols + blk * 256 (64-bit)
 	a.SMulI32(sTmp0, sRow, sCols)
@@ -606,7 +630,7 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sDstLo, sDstLo, sTmp0)
 	a.SAddCoCiU32(sDstHi, sDstHi, rdna4.SImm(0))
 
-	// Block-Local 128-bit Q6_K SoA per-lane offsets (g4 = lane>>2, rem = lane&3):
+	// Row-SoA Q6_K per-lane offsets (g4 = lane>>2, rem = lane&3):
 	//   vQlOff (vDstOff) = (g4<<4) | rem = ((lane & 28) << 2) | (lane & 3)
 	//   vQhOff (vT2)     = (g4<<3) | rem = ((lane & 28) << 1) | (lane & 3)
 	a.VAndB32(vT0, rdna4.SImm(28), vLane)
@@ -616,22 +640,22 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 	a.VLshlrevB32(vT2, rdna4.SImm(1), vT0)
 	a.VOrB32(vT2, rdna4.VReg(vT2), vT1)
 
-	// Issue ALL 210-B block loads in flight together (single base pointer sBlkQLLo:Hi)!
+	// Issue ALL Row-SoA block loads in flight together!
 	a.SClause(5)
 	a.GlobalLoadU8(vQl0, vDstOff, sBlkQLLo, 0)
 	a.GlobalLoadU8(vQl1, vDstOff, sBlkQLLo, 4)
 	a.GlobalLoadU8(vQl2, vDstOff, sBlkQLLo, 8)
 	a.GlobalLoadU8(vQl3, vDstOff, sBlkQLLo, 12)
-	a.GlobalLoadU8(vQh0, vT2, sBlkQLLo, 128)
-	a.GlobalLoadU8(vQh1, vT2, sBlkQLLo, 132)
+	a.GlobalLoadU8(vQh0, vT2, sBlkQHLo, 0)
+	a.GlobalLoadU8(vQh1, vT2, sBlkQHLo, 4)
 
-	// Load scales[0..15] on lanes 0..15
+	// Load pre-swizzled scales[0..15] on lanes 0..15
 	a.SMovB32(sSaveExec, rdna4.RegExecLo)
 	a.SAndSaveExecB32(sSaveExec, sLo16Mask)
-	a.GlobalLoadI8(vScRaw, vLane, sBlkQLLo, 192)
+	a.GlobalLoadI8(vScRaw, vLane, sBlkScLo, 0)
 	// Load FP16 d on lane 0
 	a.SAndSaveExecB32(sTmp0, rdna4.SImm(1))
-	a.GlobalLoadU16(vD, vZero, sBlkQLLo, 208)
+	a.GlobalLoadU16(vD, vZero, sBlkDLo, 0)
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
 	a.SWaitLoadCnt(0)
@@ -665,8 +689,8 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 			a.VLshlAddU32(vT0, rdna4.VReg(vT1), rdna4.SImm(4), rdna4.VReg(vT0))
 			a.VCvtF32U32(fReg, rdna4.VReg(vT0))
 			a.VSubRevF32(fReg, sF32, fReg) // qVal - 32.0
-			scEven := sDScBase + half*8 + q*2
-			scOdd := scEven + 1
+			scEven := sDScBase + half*8 + q
+			scOdd := scEven + 4
 			// sLo16Mask has bits 0..15 set -> lane < 16 picks scEven, lane >= 16 picks scOdd.
 			// Move scOdd to VGPR first to respect RDNA4's 2-SGPR-per-VALU constant-bus limit!
 			a.VMovB32(vDSc, scOdd)

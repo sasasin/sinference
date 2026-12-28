@@ -24,7 +24,14 @@ func MatVecQ6_K_CoopFP16V2Spec() rdna4.KernelSpec {
 	return BuildMatVecQ6KCoopV2RawSpec(4, 16)
 }
 
-// MatVecQ6_K_CoopFP16V2_32RSpec is the high-occupancy 8-row/WG linear Pair420 + VDot2F32F16 variant
+// MatVecQ6_K_CoopFP16V2_16RSpec is the 16-row/WG (4 rows/wave) Row-SoA + VDot2F32F16 variant
+// optimal for large Q6_K matrices (LMHead 248320 x 2560, T=2..8).
+// Grid = (ceil(Rows/16), 1, 1), localX = 128.
+func MatVecQ6_K_CoopFP16V2_16RSpec() rdna4.KernelSpec {
+	return BuildMatVecQ6KCoopV2RawSpec(4, 4)
+}
+
+// MatVecQ6_K_CoopFP16V2_32RSpec is the high-occupancy 8-row/WG Row-SoA + VDot2F32F16 variant
 // for medium-row Q6_K matrices (rows <= 32768, optimal for T=2..8).
 // Grid = (ceil(Rows/8), 1, 1), localX = 128.
 func MatVecQ6_K_CoopFP16V2_32RSpec() rdna4.KernelSpec {

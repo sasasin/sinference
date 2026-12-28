@@ -44,8 +44,14 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 		sSubID           = 28
 		sRowsBytes       = 29
 		sNeg32           = 30
-		sTileIdx         = 31
-		sBlkLo, sBlkHi   = 32, 33
+		sTileIdx           = 31
+		sQLLo, sQLHi       = 32, 33
+		sQHLo, sQHHi       = 34, 35
+		sScLo, sScHi       = 36, 37
+		sDLo, sDHi         = 38, 39
+		sQHPlane           = 40
+		sScPlane           = 41
+		sDPlane            = 42
 	)
 
 	// LDS map (8,448 B total, smemRaw completely eliminated!):
@@ -175,13 +181,14 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 	a.VAddNcU32(vT2, sTmp0, vT2)
 	a.VMadU32U24Lit(vRdOff, rdna4.VReg(vT3), rowStride, rdna4.VReg(vT2))
 
-	// ONLY 4 default L0/L1-cached vector loads (NO THLoadNT): boundary cache line stays hot across blocks!
+	// 4 default/NT Row-SoA vector loads: QL/QH use THLoadNT (zero L0/L1 thrashing), Sc/D stay hot in L0!
 	emitLoadBlock256 := func() {
-		a.SClause(3)
-		a.GlobalLoadB128(vQL, vQLOff, sBlkLo, 0)
-		a.GlobalLoadB64(vQH, vQHOff, sBlkLo, 128)
-		a.GlobalLoadB128(vScRaw, vScOff, sBlkLo, 192)
-		a.GlobalLoadU16(vD, vScOff, sBlkLo, 208)
+		a.SClause(4)
+		a.GlobalLoadB128(vQL, vQLOff, sQLLo, 0)
+		a.GlobalLoadB64(vQH, vQHOff, sQHLo, 0)
+		a.GlobalLoadB32(vScRaw+0, vScOff, sScLo, 0)
+		a.GlobalLoadB32(vScRaw+1, vScOff, sScLo, 8)
+		a.GlobalLoadU16(vD, vIsShift, sDLo, 0)
 	}
 	emitConvertD := func() {
 		a.VCvtF32F16E64(vD, rdna4.VReg(vD), false)
@@ -205,17 +212,30 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 	a.VCmpGeU32(sRowMaxInTile, vRowLocal)
 	a.VCndMaskB32E64(vMask, rdna4.SImm(0), rdna4.SNeg(-1), rdna4.RegVccLo)
 
-	// Per-lane clamped byte offsets relative to sTileRowBase (all 4 planes within 2.1 KB/row!)
-	a.VMinU32(vT1, sRowMaxInTile, vRowLocal)
-	a.VMulLoU32(vScOff, rdna4.VReg(vT1), sRowBytes)
-	a.VAndB32(vT3, rdna4.SImm(7), vLid) // g4 (0..7)
-	a.VLshlrevB32(vT4, rdna4.SImm(4), vT3)
-	a.VAddNcU32(vQLOff, rdna4.VReg(vScOff), vT4) // rClamped*rowBytes + g4*16
-	a.VLshlrevB32(vT4, rdna4.SImm(3), vT3)
-	a.VAddNcU32(vQHOff, rdna4.VReg(vScOff), vT4) // rClamped*rowBytes + g4*8
+	// Per-lane clamped byte offsets relative to sTileRowBase (Row-SoA planes!)
+	a.SLshlB32(sQHPlane, sNb, rdna4.SImm(7))
+	a.SMulI32Lit(sScPlane, sNb, 192)
+	a.SMulI32Lit(sDPlane, sNb, 208)
 
-	// Single tile base pointer (Block-Local 210-B SoA!)
-	emitQ6KRowPtr(a, sWLo, sWHi, sTileRowBase, sRowBytes, sBlkLo, sBlkHi, sTmp0, sTmp1)
+	a.VMinU32(vT1, sRowMaxInTile, vRowLocal)
+	a.VMulLoU32(vIsShift, rdna4.VReg(vT1), sRowBytes) // rClamped * rowBytes (persistent for D!)
+	a.VAndB32(vT3, rdna4.SImm(7), vLid)               // g4 (0..7)
+	a.VLshlrevB32(vT4, rdna4.SImm(4), vT3)
+	a.VAddNcU32(vQLOff, rdna4.VReg(vIsShift), vT4) // rClamped*rowBytes + g4*16
+	a.VLshlrevB32(vT4, rdna4.SImm(3), vT3)
+	a.VAddNcU32(vQHOff, rdna4.VReg(vIsShift), vT4) // rClamped*rowBytes + g4*8
+	a.VLshrrevB32(vT4, rdna4.SImm(2), vT3)         // is (0..1)
+	a.VLshlrevB32(vT4, rdna4.SImm(2), vT4)         // is * 4
+	a.VAddNcU32(vScOff, rdna4.VReg(vIsShift), vT4) // rClamped*rowBytes + is*4
+
+	// Tile Row-SoA plane base pointers
+	emitQ6KRowPtr(a, sWLo, sWHi, sTileRowBase, sRowBytes, sQLLo, sQLHi, sTmp0, sTmp1)
+	a.SAddCoU32(sQHLo, sQLLo, sQHPlane)
+	a.SAddCoCiU32(sQHHi, sQLHi, rdna4.SImm(0))
+	a.SAddCoU32(sScLo, sQLLo, sScPlane)
+	a.SAddCoCiU32(sScHi, sQLHi, rdna4.SImm(0))
+	a.SAddCoU32(sDLo, sQLLo, sDPlane)
+	a.SAddCoCiU32(sDHi, sQLHi, rdna4.SImm(0))
 
 	a.SMovB32(sCurXLo, sXLo)
 	a.SMovB32(sCurXHi, sXHi)
@@ -245,17 +265,17 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 		a.SAddCoU32Lit(sCurXLo, sCurXLo, 512)
 		a.SAddCoCiU32(sCurXHi, sCurXHi, rdna4.SImm(0))
 
-		// 2. Decode Q6_K directly from vQL/vQH/vScRaw/vD & store packed FP16 to smemW
-		scLoR := uint32(vScRaw + h*2 + 0)
-		scHiR := uint32(vScRaw + h*2 + 1)
-		a.VBfeI32(vSc+0, rdna4.VReg(scLoR), rdna4.VReg(vIsShift), rdna4.SImm(8))
-		a.VBfeI32(vSc+1, rdna4.VReg(scLoR), rdna4.VReg(vIsShift16), rdna4.SImm(8))
-		a.VBfeI32(vSc+2, rdna4.VReg(scHiR), rdna4.VReg(vIsShift), rdna4.SImm(8))
-		a.VBfeI32(vSc+3, rdna4.VReg(scHiR), rdna4.VReg(vIsShift16), rdna4.SImm(8))
+		// 2. Decode Q6_K directly from vQL/vQH/vScRaw/vD (pre-swizzled 1-VGPR scales!) & store packed FP16 to smemW
+		scR := uint32(vScRaw + h)
+		a.VBfeI32(vSc+0, rdna4.VReg(scR), rdna4.SImm(0), rdna4.SImm(8))
+		a.VBfeI32(vSc+1, rdna4.VReg(scR), rdna4.SImm(8), rdna4.SImm(8))
+		a.VBfeI32(vSc+2, rdna4.VReg(scR), rdna4.SImm(16), rdna4.SImm(8))
+		a.VBfeI32(vSc+3, rdna4.VReg(scR), rdna4.SImm(24), rdna4.SImm(8))
 		for i := uint32(0); i < 4; i++ {
 			a.VCvtF32I32(vSc+i, rdna4.VReg(vSc+i))
-			a.VMulF32(vSc+i, rdna4.VReg(vD), vSc+i)
 		}
+		a.VDualMulF32(vSc+0, rdna4.VReg(vD), vSc+0, vSc+1, rdna4.VReg(vD), vSc+1)
+		a.VDualMulF32(vSc+2, rdna4.VReg(vD), vSc+2, vSc+3, rdna4.VReg(vD), vSc+3)
 
 		ql0R := uint32(vQL + h*2 + 0)
 		ql32R := uint32(vQL + h*2 + 1)
@@ -277,9 +297,11 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 				a.VBfeU32(vT5, rdna4.VReg(qhR), rdna4.SImm(sh+qhBit), rdna4.SImm(2))
 				a.VLshlAddU32(vT4, rdna4.VReg(vT5), rdna4.SImm(4), rdna4.VReg(vT4))
 				a.VCvtF32U32(vT0+k, rdna4.VReg(vT4))
-				a.VAddF32(vT0+k, sNeg32, vT0+k)
-				a.VMulF32(vT0+k, rdna4.VReg(vSc+quad), vT0+k)
 			}
+			a.VDualAddF32(vT0+0, sNeg32, vT0+0, vT0+1, sNeg32, vT0+1)
+			a.VDualAddF32(vT0+2, sNeg32, vT0+2, vT0+3, sNeg32, vT0+3)
+			a.VDualMulF32(vT0+0, rdna4.VReg(vSc+quad), vT0+0, vT0+1, rdna4.VReg(vSc+quad), vT0+1)
+			a.VDualMulF32(vT0+2, rdna4.VReg(vSc+quad), vT0+2, vT0+3, rdna4.VReg(vSc+quad), vT0+3)
 			a.VCvtPkRtzF16F32(vT6, rdna4.VReg(vT0), vT1)
 			a.VCvtPkRtzF16F32(vT7, rdna4.VReg(vT2), vT3)
 			a.DSStoreB64(vSmWrW, vT6, uint16(quad*64))
@@ -288,8 +310,14 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 		// 3. On h==1, vQL/vQH/vScRaw/vD are NOW DEAD -> prefetch b+1 DIRECTLY into them!
 		if h == 1 {
 			a.SAddCoU32(sB, sB, rdna4.SImm(1))
-			a.SAddCoU32Lit(sBlkLo, sBlkLo, 210)
-			a.SAddCoCiU32(sBlkHi, sBlkHi, rdna4.SImm(0))
+			a.SAddCoU32Lit(sQLLo, sQLLo, 128)
+			a.SAddCoCiU32(sQLHi, sQLHi, rdna4.SImm(0))
+			a.SAddCoU32Lit(sQHLo, sQHLo, 64)
+			a.SAddCoCiU32(sQHHi, sQHHi, rdna4.SImm(0))
+			a.SAddCoU32Lit(sScLo, sScLo, 16)
+			a.SAddCoCiU32(sScHi, sScHi, rdna4.SImm(0))
+			a.SAddCoU32Lit(sDLo, sDLo, 2)
+			a.SAddCoCiU32(sDHi, sDHi, rdna4.SImm(0))
 			a.SCmpLtU32(sB, sNb)
 			a.SCSelectB32(sHasNext, rdna4.SImm(1), rdna4.SImm(0))
 			a.SCBranchSCC0("skip_b_pref")
@@ -297,13 +325,13 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 			a.Label("skip_b_pref")
 		}
 
-		// 4. Wait ONLY for X[h] (keeping b+1's 4 vector weight loads in flight on h==1!), pack & store smemX!
+		// 4. Wait ONLY for X[h] (keeping b+1's 5 vector weight loads in flight on h==1!), pack & store smemX!
 		a.SAndSaveExecB32(sSaveExec, sTOkMask)
 		a.SCBranchExecZ(tag + "_sk_xst")
 		if h == 1 {
 			a.SCmpEqU32(sHasNext, rdna4.SImm(0))
 			a.SCBranchSCC1("h1_xw0")
-			a.SWaitLoadCnt(4) // 4 Row-Local SoA weight prefetches in flight!
+			a.SWaitLoadCnt(5) // 5 Row-SoA weight prefetches in flight!
 			a.SBranch("h1_xwd")
 			a.Label("h1_xw0")
 			a.SWaitLoadCnt(0)
@@ -460,7 +488,7 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 	spec := rdna4.KernelSpec{
 		Name:        name,
 		VGPRCount:   64,
-		SGPRCount:   40,
+		SGPRCount:   48,
 		LDSBytes:    8448,
 		KernargSize: 64,
 		MaxWGSize:   128,

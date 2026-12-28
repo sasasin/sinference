@@ -732,7 +732,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 	if spillTargetT > 18432 {
 		spillTargetT = 18432
 	}
-	if desiredT >= 4096 && !e.ownRegionShed {
+	if (desiredT >= 4096 || (e.kvQuant.IsSealKV() && e.maxCtx >= 512*1024)) && !e.ownRegionShed {
 		wantRingBytes := uint64(0)
 		if ps.ring == nil && needRing {
 			if desiredT >= 8192 {
@@ -751,8 +751,12 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		if availVRAM < needAvail {
 			deficit := needAvail - availVRAM
 			wantSegs := int((deficit + SegmentBytes - 1) / SegmentBytes)
-			if wantSegs > 9 {
-				wantSegs = 9
+			maxSpill := 9
+			if desiredT < 4096 {
+				maxSpill = 2
+			}
+			if wantSegs > maxSpill {
+				wantSegs = maxSpill
 			}
 			e.elasticMu.Lock()
 			minKeepSegs := int(ceilSegmentBytes(e.vramFloorBytes) / SegmentBytes)

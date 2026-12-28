@@ -416,6 +416,7 @@ type Engine struct {
 	pipeQ6Coop32         *hsa.Kernel
 	pipeQ6CoopWMMA       *hsa.Kernel
 	pipeQ6CoopWMMA16     *hsa.Kernel
+	pipeQ6T1_8R           *hsa.Kernel
 	pipeQ6T1_16R          *hsa.Kernel
 	pipeQ6T1_32R          *hsa.Kernel
 	pipeUniqGateUpIQ2S16R *hsa.Kernel
@@ -1194,6 +1195,7 @@ func (e *Engine) Close() {
 		e.pipeQ6Coop32.Destroy()
 		e.pipeQ6CoopWMMA.Destroy()
 		e.pipeQ6CoopWMMA16.Destroy()
+		e.pipeQ6T1_8R.Destroy()
 		e.pipeQ6T1_16R.Destroy()
 		e.pipeQ6T1_32R.Destroy()
 		e.pipeUniqGateUpIQ2S16R.Destroy()
@@ -1448,8 +1450,8 @@ func (e *Engine) compilePipelines() error {
 		return fmt.Errorf("MatVecQ8_0_SoA_CoopFP16V4: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeQ8CoopV4, "MatVecQ8_SoA_CoopFP16V4")
-	if e.pipeQ6Coop, errPipe = e.hsaCtx.LoadSpec(isa.MatVecQ6_K_CoopFP16V2Spec()); errPipe != nil {
-		return fmt.Errorf("MatVecQ6_K_CoopFP16V2: %w", errPipe)
+	if e.pipeQ6Coop, errPipe = e.hsaCtx.LoadSpec(isa.MatVecQ6_K_CoopFP16V2_16RSpec()); errPipe != nil {
+		return fmt.Errorf("MatVecQ6_K_CoopFP16V2_16R: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeQ6Coop, "MatVecQ6K_CoopFP16V2")
 	if e.pipeQ6Coop32, errPipe = e.hsaCtx.LoadSpec(isa.MatVecQ6_K_CoopFP16V2_32RSpec()); errPipe != nil {
@@ -1464,6 +1466,10 @@ func (e *Engine) compilePipelines() error {
 		return fmt.Errorf("MatVecQ6_K_CoopWMMA16: %w", errPipe)
 	}
 	e.registerPipeline(e.pipeQ6CoopWMMA16, "MatVecQ6K_CoopWMMA16")
+	if e.pipeQ6T1_8R, errPipe = e.hsaCtx.LoadSpec(isa.BuildMatVecQ6KT1FastSpec(2)); errPipe != nil {
+		return fmt.Errorf("MatVecQ6K_T1_8R: %w", errPipe)
+	}
+	e.registerPipeline(e.pipeQ6T1_8R, "MatVecQ6K_T1_8R")
 	if e.pipeQ6T1_16R, errPipe = e.hsaCtx.LoadSpec(isa.BuildMatVecQ6KT1FastSpec(4)); errPipe != nil {
 		return fmt.Errorf("MatVecQ6K_T1_16R: %w", errPipe)
 	}
@@ -2839,6 +2845,10 @@ func (e *Engine) cmdMatVec(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA uint64,
 			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_32R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+31)/32, 1, 1)
 			return
 		}
+		if gt.rows >= 1024 && gt.rows <= 3072 && e.pipeQ6T1_8R != nil {
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_8R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+7)/8, 1, 1)
+			return
+		}
 		if gt.rows >= 1024 && e.pipeQ6T1_16R != nil {
 			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_16R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+15)/16, 1, 1)
 			return
@@ -2858,6 +2868,10 @@ func (e *Engine) cmdMatVecRaw(cb *hsa.PM4Recorder, typ gguf.TensorType, wBDA uin
 	if typ == gguf.TypeQ6_K && cols%512 == 0 {
 		if rows >= 16384 && e.pipeQ6T1_32R != nil {
 			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_32R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (rows+31)/32, 1, 1)
+			return
+		}
+		if rows >= 1024 && rows <= 3072 && e.pipeQ6T1_8R != nil {
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_8R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (rows+7)/8, 1, 1)
 			return
 		}
 		if rows >= 1024 && e.pipeQ6T1_16R != nil {
