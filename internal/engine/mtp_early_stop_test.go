@@ -47,8 +47,8 @@ func TestIssue23MTPEarlyStopExactMatch(t *testing.T) {
 	eng.WaitPhase2RAM()
 
 	m := eng.mtp
-	t.Logf("MTP indirect grid table: %d unique slots (cap 64)", len(m.indirectGrids))
-	if len(m.indirectGrids) == 0 || len(m.indirectGrids) > 32 {
+	t.Logf("MTP indirect grid table: %d unique slots (0 expected under PM4 CP CondExec)", len(m.indirectGrids))
+	if len(m.indirectGrids) > 32 {
 		t.Fatalf("unexpected indirectGrids count: %d", len(m.indirectGrids))
 	}
 

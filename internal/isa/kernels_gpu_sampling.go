@@ -1119,10 +1119,12 @@ func MTPSampleStage2GateSpec(useF64Exp bool) rdna4.KernelSpec {
 			kb.StoreF32(ctrlAddr, kb.C0, newCum, ir.MemDeviceScope)
 			kb.StoreU32(ctrlAddr, kb.C1, activeSteps, ir.MemDeviceScope)
 			kb.StoreU32(ctrlAddr, kb.C3, nextThink, ir.MemDeviceScope)
+			kb.StoreU32(ctrlAddr, kb.U32(255), kb.C1, ir.MemSystemScope)
 			kb.If(hasCfg, func() {
 				minCum := kb.LoadF32(cfgAddr, kb.C0, ir.MemSystemScope)
 				stopU32 := kb.Select(kb.FLt(newCum, minCum), kb.C1, kb.C0)
 				kb.StoreU32(ctrlAddr, kb.C2, stopU32, ir.MemDeviceScope)
+				kb.StoreU32(ctrlAddr, kb.U32(255), kb.Select(kb.IEq(stopU32, kb.C0), kb.C1, kb.C0), ir.MemSystemScope)
 				kb.StoreShared(smemMeta, kb.C1, stopU32)
 			})
 			kb.If(hasOutHdr, func() {

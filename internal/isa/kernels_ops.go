@@ -874,6 +874,7 @@ func ArgmaxTop1ProbStage2GateSpec() rdna4.KernelSpec {
 		kb.StoreF32(ctrlAddr, kb.C0, newCum)
 		kb.StoreU32(ctrlAddr, kb.C1, activeSteps)
 		kb.StoreU32(ctrlAddr, kb.C2, stopU32)
+		kb.StoreU32(ctrlAddr, kb.U32(255), kb.Select(kb.IEq(stopU32, kb.C0), kb.C1, kb.C0), ir.MemSystemScope)
 
 		kb.StoreU32(outHdrAddr, kb.C0, activeSteps, ir.MemSystemScope)
 		kb.StoreF32(outHdrAddr, kb.C1, newCum, ir.MemSystemScope)

@@ -2,6 +2,8 @@ package engine
 
 import (
 	"bufio"
+	"fmt"
+	"log"
 	"os"
 	"sort"
 	"strconv"
@@ -95,7 +97,8 @@ func directReadInto(fd int, fileOff uint64, dst []byte, bounce []byte) error {
 	}
 	n, err := syscall.Pread(fd, bounce[:alignedLen], int64(alignedOff))
 	if err != nil {
-		return err
+		return fmt.Errorf("pread(fd=%d off=%d alignedOff=%d dstLen=%d alignedLen=%d bouncePtr=%p bounceLen=%d): %w",
+			fd, fileOff, alignedOff, len(dst), alignedLen, &bounce[0], len(bounce), err)
 	}
 	if n < need {
 		copy(dst, bounce[subOff:n])
@@ -209,7 +212,7 @@ type expertPlanEntry struct {
 //   - Stage 2 (Background goroutine, cleanly cancellable): allocates Tier 2 512 MiB HugePage mmap segments
 //     and fills all remaining complement experts via 4-thread parallel O_DIRECT, atomically promoting
 //     each expert from Shard 2 fallback to off-heap HugePage RAM.
-func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) error {
+func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) (startPhase2 func(), cleanupPhase2 func(), err error) {
 	tGate := time.Now()
 	if opts.VisionGate != nil {
 		<-opts.VisionGate
@@ -223,12 +226,12 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 
 	profile, err := LoadExpertProfile(opts.ProfilePath, e.Cfg.BlockCount, e.Cfg.ExpertCount)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	budget, err := e.hsaCtx.QueryVRAMBudget()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	availVRAM := budget.FreeBytes
 	totalVRAM := budget.TotalBytes
@@ -388,7 +391,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 	// Open Shard 2 with O_DIRECT for NVMe bypass (zero OS page cache pollution)
 	directFile, _, err := iouring.OpenDirect(opts.Shard2Path)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	directFD := int(directFile.Fd())
 
@@ -398,7 +401,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		segHost, err := AllocRAMSegment(12)
 		if err != nil {
 			directFile.Close()
-			return err
+			return nil, nil, err
 		}
 		defer segHost.Free()
 
@@ -437,6 +440,9 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 						return
 					}
 					defer syscall.Munmap(arena)
+					for off := 0; off < len(arena); off += 4096 {
+						arena[off] = 0
+					}
 					jobs := make([]ioUringBlobJob, 0, expertsPerBatch*3)
 					for {
 						start := int(nextIdx.Add(expertsPerBatch) - expertsPerBatch)
@@ -467,14 +473,14 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			wg.Wait()
 			if v := readErr.Load(); v != nil {
 				directFile.Close()
-				return v.(error)
+				return nil, nil, v.(error)
 			}
 
 			// Upload assembled 512 MiB segment to VRAM at 28.3 GB/s via CopyVec4Shader
 			used := e.vramSegs[segIdx].Used
 			if err := uploader.Upload(e.vramSegs[segIdx].Buf, 0, segHost.Mem[:used]); err != nil {
 				directFile.Close()
-				return err
+				return nil, nil, err
 			}
 
 			// Mark all experts in this segment live in Tier 1 VRAM
@@ -501,7 +507,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		directFile.Close()
 		e.Metrics.Phase2RAMReady.Store(true)
 		e.startPLECachePreload()
-		return nil
+		return nil, nil, nil
 	}
 
 	numRAMSegs := curRAMSeg + 1
@@ -548,10 +554,15 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		return initPlan[i].fileOrder < initPlan[j].fileOrder
 	})
 
-	e.phase2WG.Add(1)
-	go func() {
-		defer e.phase2WG.Done()
-		defer directFile.Close()
+	var started atomic.Bool
+	startPhase2 = func() {
+		if !started.CompareAndSwap(false, true) {
+			return
+		}
+		e.phase2WG.Add(1)
+		go func() {
+			defer e.phase2WG.Done()
+			defer directFile.Close()
 		if len(e.auxCPUs) > 0 {
 			restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
 			defer restore()
@@ -596,6 +607,9 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 					return
 				}
 				defer syscall.Munmap(arena)
+				for off := 0; off < len(arena); off += 4096 {
+					arena[off] = 0
+				}
 				jobs := make([]ioUringBlobJob, 0, expertsPerBatch*3)
 				batchEnts := make([]expertPlanEntry, 0, expertsPerBatch)
 				for {
@@ -627,7 +641,11 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 						batchEnts = append(batchEnts, ent)
 					}
 					if err := readBlobsDirectIOUring(ring, directFD, jobs, arena); err != nil {
-						return
+						log.Printf("[fastload] warning: io_uring Phase 2 batch [%d:%d] failed (%v); falling back to Pread", start, end, err)
+						if errFb := readBlobsDirectIOUring(nil, directFD, jobs, arena); errFb != nil {
+							log.Printf("[fastload] error: Phase 2 Pread fallback [%d:%d] failed: %v", start, end, errFb)
+							return
+						}
 					}
 					// Atomically publish Tier 2 HugePage pointers under expertLocMu
 					e.locMu.Lock()
@@ -653,17 +671,57 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		}
 		wg.Wait()
 		if !e.phase2Cancel.Load() {
+			// Pin loaded Tier-2 RAMSegments into GTT for hybrid zero-copy GPU MoE execution (~5 ms/seg).
+			// Defer hExpTable publication via expTableDirty to a GPU-idle window boundary (never write hExpTable while GPU reads it).
+			for i := 0; i < initLoadRAMSegs; i++ {
+				if e.phase2Cancel.Load() {
+					return
+				}
+				if !e.canLockRAMSegmentGTT() {
+					break
+				}
+				seg := e.ramSegs[i]
+				if seg == nil || seg.Mem == nil {
+					continue
+				}
+				if errLock := seg.LockGTT(e.hsaCtx); errLock != nil {
+					log.Printf("[gtt] warning: LockGTT RAM seg %d failed (CPU-only fallback): %v", i, errLock)
+					continue
+				}
+				lockedAny := false
+				e.locMu.Lock()
+				for _, ent := range seg.Plan {
+					loc := &e.expertLocs[ent.flat]
+					if loc.Tier == TierRAM && loc.SegIdx == i && loc.PtrGate != nil {
+						loc.GTTBDAGate = seg.GTTAddrOf(loc.PtrGate)
+						loc.GTTBDAUp = seg.GTTAddrOf(loc.PtrUp)
+						loc.GTTBDADown = seg.GTTAddrOf(loc.PtrDown)
+						lockedAny = true
+					}
+				}
+				e.locMu.Unlock()
+				if lockedAny {
+					e.expTableDirty.Store(true)
+				}
+			}
 			e.Metrics.Phase2RAMReady.Store(true)
 			e.startPLECachePreload()
 		}
-	}()
+		}()
+	}
+	cleanupPhase2 = func() {
+		if !started.Load() {
+			_ = directFile.Close()
+		}
+	}
 
-	return nil
+	return startPhase2, cleanupPhase2, nil
 }
 
 // WaitPhase2RAM blocks until the Stage-2 background Tier-2 HugePage RAM expansion completes.
 func (e *Engine) WaitPhase2RAM() {
 	if e != nil {
 		e.phase2WG.Wait()
+		e.flushExpTableDirty()
 	}
 }

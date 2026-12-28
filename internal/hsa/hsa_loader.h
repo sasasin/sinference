@@ -49,6 +49,17 @@ typedef struct {
     double   elapsed_us;
 } HsaDispatchTiming;
 
+typedef struct {
+    uint64_t base_address;
+    uint32_t size;
+    uint32_t reserved0;
+    uint64_t write_dispatch_id_addr;
+    uint64_t read_dispatch_id_addr;
+    uint64_t doorbell_signal_handle;
+    int64_t  doorbell_kind;
+    uint64_t doorbell_ptr;
+} HsaQueueRingInfo;
+
 int  hsa_rt_init(HsaEnv* env);
 void hsa_rt_shutdown(void);
 
@@ -74,6 +85,7 @@ int      hsa_rt_signal_dispatch_time(uint64_t sig, HsaDispatchTiming* timing);
 
 void* hsa_rt_queue_create(uint32_t size, int enable_profiling);
 void  hsa_rt_queue_destroy(void* q);
+int   hsa_rt_queue_get_ring_info(void* q, HsaQueueRingInfo* out);
 
 int hsa_rt_dispatch_aql_async(
     void* q,

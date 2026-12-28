@@ -633,8 +633,12 @@ func (c *Context) ensureEventWaitKernel() (*Kernel, error) {
 }
 
 // RecordWaitEventHost stalls the GPU command stream inside rec until ev.Set() is called from the CPU,
-// without flushing GL2 (matching Vulkan CmdWaitEventHostNoFlush semantics).
+// without flushing GL2 (using the 1-wave hsa_event_wait_host spin kernel + CSPartialFlush).
+// Prefer wrapping with CP CondExecBegin/CondExecEnd when a zero-cost skip condition exists.
 func (c *Context) RecordWaitEventHost(rec *PM4Recorder, ev *Event) error {
+	if ev == nil || ev.buf == nil {
+		return fmt.Errorf("hsa.RecordWaitEventHost: nil event")
+	}
 	k, err := c.ensureEventWaitKernel()
 	if err != nil {
 		return err

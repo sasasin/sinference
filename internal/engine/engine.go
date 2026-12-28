@@ -381,6 +381,9 @@ type Engine struct {
 	plePreloadCancel atomic.Bool
 	plePreloadWG     sync.WaitGroup
 	plePreloadOnce   sync.Once
+	expTableDirty     atomic.Bool
+	hasPendingExpSync atomic.Bool
+	pendingExpSync    []int // protected by locMu
 
 	shard1  *gguf.File
 	shard2  *gguf.File
@@ -1049,9 +1052,13 @@ func Load(opts Options) (*Engine, error) {
 		}
 	}
 
-	if err := e.loadExpertsFast2Stage(uploader, opts); err != nil {
+	startPhase2, cleanupPhase2, err := e.loadExpertsFast2Stage(uploader, opts)
+	if err != nil {
 		e.Close()
 		return nil, fmt.Errorf("load experts 3-tier: %w", err)
+	}
+	if cleanupPhase2 != nil {
+		defer cleanupPhase2()
 	}
 
 	if err := e.preRecordGDNBuffers(sess); err != nil {
@@ -1081,6 +1088,13 @@ func Load(opts Options) (*Engine, error) {
 	if e.adapt, err = NewAdaptiveCache(hsaCtx, cfg.BlockCount*cfg.ExpertCount, opts.Adapt); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("adaptive cache: %w", err)
+	}
+
+	// Close StagingUploader (freeing its 64 MiB cpu_fine_pool buffer via hsa_rt_free) BEFORE spawning
+	// Phase 2 background workers so libhsakmt's non-atomic unmap cannot race with worker syscall.Mmap.
+	uploader.Close()
+	if startPhase2 != nil {
+		startPhase2()
 	}
 
 	e.Metrics.LoadDurationSec = time.Since(tStart).Seconds()
@@ -2478,6 +2492,27 @@ func (e *Engine) loadExperts3Tier(uploader *StagingUploader, opts Options) error
 	}
 	if err := flushPack(); err != nil {
 		return err
+	}
+	if opts.CopyRAMExperts && e.hsaCtx != nil {
+		for i, seg := range e.ramSegs {
+			if seg == nil || seg.Mem == nil {
+				continue
+			}
+			if !e.canLockRAMSegmentGTT() {
+				continue
+			}
+			if errLock := seg.LockGTT(e.hsaCtx); errLock != nil {
+				continue
+			}
+			for flat := range e.expertLocs {
+				loc := &e.expertLocs[flat]
+				if loc.Tier == TierRAM && loc.SegIdx == i && loc.PtrGate != nil {
+					loc.GTTBDAGate = seg.GTTAddrOf(loc.PtrGate)
+					loc.GTTBDAUp = seg.GTTAddrOf(loc.PtrUp)
+					loc.GTTBDADown = seg.GTTAddrOf(loc.PtrDown)
+				}
+			}
+		}
 	}
 
 	e.Metrics.setTierCounts(vramCount, ramCount, len(e.vramSegs), len(e.ramSegs))

@@ -42,6 +42,11 @@ type ExpertLoc struct {
 	BDAUp   uint64
 	BDADown uint64
 
+	// Tier 2 GTT-pinned BDA addresses (valid when Tier == TierRAM && RAMSegment.GTTBuf != nil)
+	GTTBDAGate uint64
+	GTTBDAUp   uint64
+	GTTBDADown uint64
+
 	// Tier 2 / fallback host pointers (valid when Tier != TierVRAM)
 	PtrGate unsafe.Pointer
 	PtrUp   unsafe.Pointer
@@ -116,9 +121,48 @@ type VRAMSegment struct {
 // When shrunk to Tier 3 SSD under SysRAM pressure, Mem is nil while Plan preserves its profile-ordered
 // complement experts for O_DIRECT FASTLOAD recovery on grow_ram.
 type RAMSegment struct {
-	Mem  []byte
-	Used uint64
-	Plan []expertPlanEntry
+	Mem    []byte
+	GTTBuf *hsa.Buffer
+	Used   uint64
+	Plan   []expertPlanEntry
+}
+
+// LockGTT pins the backing anonymous mmap segment for zero-copy GPU PCIe access.
+func (s *RAMSegment) LockGTT(ctx *hsa.Context) error {
+	if s == nil || len(s.Mem) == 0 || s.GTTBuf != nil || ctx == nil {
+		return nil
+	}
+	lb, err := ctx.LockHostMemory(unsafe.Pointer(&s.Mem[0]), uint64(len(s.Mem)))
+	if err != nil {
+		return err
+	}
+	s.GTTBuf = lb
+	return nil
+}
+
+// UnlockGTT releases the GPU GTT pin for this segment without unmapping host memory.
+func (s *RAMSegment) UnlockGTT() {
+	if s != nil && s.GTTBuf != nil {
+		s.GTTBuf.Free()
+		s.GTTBuf = nil
+	}
+}
+
+// GTTAddrOf translates a host pointer within s.Mem into its GPU-visible GTT address.
+func (s *RAMSegment) GTTAddrOf(ptr unsafe.Pointer) uint64 {
+	if s == nil || s.GTTBuf == nil || len(s.Mem) == 0 || ptr == nil {
+		return 0
+	}
+	base := uintptr(unsafe.Pointer(&s.Mem[0]))
+	p := uintptr(ptr)
+	if p < base {
+		return 0
+	}
+	off := p - base
+	if off >= uintptr(len(s.Mem)) {
+		return 0
+	}
+	return s.GTTBuf.Addr + uint64(off)
 }
 
 // spillExpertItem records one expert's verbatim offset inside a contiguous SpillSegment
@@ -206,9 +250,19 @@ func (u *StagingUploader) Close() {
 	if u == nil {
 		return
 	}
-	u.stageBuf.Free()
-	u.copyKern.Destroy()
-	u.cb.Free()
+	if u.stageBuf != nil {
+		u.stageBuf.Free()
+		u.stageBuf = nil
+		u.stageMem = nil
+	}
+	if u.copyKern != nil {
+		u.copyKern.Destroy()
+		u.copyKern = nil
+	}
+	if u.cb != nil {
+		u.cb.Free()
+		u.cb = nil
+	}
 }
 
 // Upload copies src bytes to dstBuf at dstOff (dstOff and len(src) padded to 16 bytes when copying via CopyVec4).
@@ -298,9 +352,12 @@ func AllocRAMSegment(touchWorkers int) (*RAMSegment, error) {
 }
 
 func (s *RAMSegment) Free() {
-	if s != nil && s.Mem != nil {
-		_ = syscall.Munmap(s.Mem)
-		s.Mem = nil
+	if s != nil {
+		s.UnlockGTT()
+		if s.Mem != nil {
+			_ = syscall.Munmap(s.Mem)
+			s.Mem = nil
+		}
 	}
 }
 

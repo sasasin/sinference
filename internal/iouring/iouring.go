@@ -215,14 +215,12 @@ func (r *Ring) ReadBatch(reqs []ReadReq) error {
 		}
 		atomic.StoreUint32(r.sqTail, tail+uint32(n))
 
+		submitted := uint32(0)
 		done := 0
 		for done < n {
-			toSubmit := uint32(0)
-			if done == 0 {
-				toSubmit = uint32(n)
-			}
+			toSubmit := uint32(n) - submitted
 			minComplete := uint32(n - done)
-			_, _, errno := syscall.Syscall6(
+			ret, _, errno := syscall.Syscall6(
 				sysIOUringEnter,
 				uintptr(r.fd),
 				uintptr(toSubmit),
@@ -230,8 +228,18 @@ func (r *Ring) ReadBatch(reqs []ReadReq) error {
 				uintptr(ioringEnterGetEvents),
 				0, 0,
 			)
-			if errno != 0 && errno != syscall.EINTR {
+			if errno != 0 {
+				if errno == syscall.EINTR {
+					continue
+				}
 				return fmt.Errorf("io_uring_enter failed: %w", errno)
+			}
+			if toSubmit > 0 && ret > 0 {
+				if uint32(ret) >= toSubmit {
+					submitted = uint32(n)
+				} else {
+					submitted += uint32(ret)
+				}
 			}
 			head := atomic.LoadUint32(r.cqHead)
 			cTail := atomic.LoadUint32(r.cqTail)

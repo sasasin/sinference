@@ -648,6 +648,9 @@ func (a *Asm) GlobalLoadB32Ex(vdst, vaddr, sbase uint32, off int32, th, scope ui
 func (a *Asm) GlobalLoadB64(vdst, vaddr, sbase uint32, off int32) {
 	a.vglobalLoad(0x15, vdst, vaddr, sbase, off, THDefault, ScopeCU)
 }
+func (a *Asm) GlobalLoadB64Ex(vdst, vaddr, sbase uint32, off int32, th, scope uint32) {
+	a.vglobalLoad(0x15, vdst, vaddr, sbase, off, th, scope)
+}
 func (a *Asm) GlobalLoadB96(vdst, vaddr, sbase uint32, off int32) {
 	a.vglobalLoad(0x16, vdst, vaddr, sbase, off, THDefault, ScopeCU)
 }
@@ -675,6 +678,9 @@ func (a *Asm) GlobalStoreB32NT(vaddr, vdata, sbase uint32, off int32) {
 }
 func (a *Asm) GlobalStoreB64(vaddr, vdata, sbase uint32, off int32) {
 	a.vglobalStore(0x1B, vaddr, vdata, sbase, off, THDefault, ScopeCU)
+}
+func (a *Asm) GlobalStoreB64Ex(vaddr, vdata, sbase uint32, off int32, th, scope uint32) {
+	a.vglobalStore(0x1B, vaddr, vdata, sbase, off, th, scope)
 }
 func (a *Asm) GlobalStoreB128(vaddr, vdata, sbase uint32, off int32) {
 	a.vglobalStore(0x1D, vaddr, vdata, sbase, off, THDefault, ScopeCU)

@@ -974,15 +974,15 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 			for k := 0; k < len(cbDraftArr); k++ {
 				cb := cbDraftArr[k]
 				e.hsaCtx.BeginCmd(cb)
+				e.hsaCtx.SetIndirectGate(nil, nil)
 				for s := 0; s <= k; s++ {
-					if s == 0 {
-						e.hsaCtx.SetIndirectGate(nil, nil)
-					} else {
-						if useGate {
-							e.hsaCtx.RecordBarrierIndirect(cb)
-							e.hsaCtx.SetIndirectGate(m.scDraftCtrl, m.allocIndirectSlot)
-						} else {
-							e.hsaCtx.RecordBarrierCompute(cb)
+					var pIdx int
+					gatedStep := useGate && s > 0
+					if s > 0 {
+						e.hsaCtx.RecordBarrierCompute(cb)
+						if gatedStep {
+							// Hardware CP skip entire draft step (~0.26 us) when prior step stopped.
+							pIdx = cb.CondExecBegin(m.scDraftCtrl.Addr + 1020)
 						}
 						recLoop(cb, uint64(s-1)*8)
 					}
@@ -991,8 +991,10 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 						hidInBDA = m.scHidNormDev.Addr
 					}
 					m.recordStepCBGatedEx(cb, 0xFFFFFFFF, m.scPosBuf.Addr, m.scEmbIn.Addr, hidInBDA, s > 0, e.scSelIdent.Addr, uint64(s)*8, useGate, uint32(s), s == k, stoch)
+					if gatedStep {
+						cb.CondExecEnd(pIdx)
+					}
 				}
-				e.hsaCtx.SetIndirectGate(nil, nil)
 				if err := e.hsaCtx.EndCmd(cb); err != nil {
 					return err
 				}
@@ -1125,19 +1127,19 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 			for k := 0; k < len(cbGPUArr); k++ {
 				cb := cbGPUArr[k]
 				e.hsaCtx.BeginCmd(cb)
-				if useGate {
-					e.hsaCtx.SetIndirectGate(m.scDraftCtrl, m.allocIndirectSlot)
-				}
+				e.hsaCtx.SetIndirectGate(nil, nil)
 				for s := 0; s <= k; s++ {
+					e.hsaCtx.RecordBarrierCompute(cb)
+					var pIdx int
 					if useGate {
-						e.hsaCtx.RecordBarrierIndirect(cb)
-					} else {
-						e.hsaCtx.RecordBarrierCompute(cb)
+						pIdx = cb.CondExecBegin(m.scDraftCtrl.Addr + 1020)
 					}
 					recLoopDev(cb, uint64(s)*8)
 					m.recordStepCBGatedEx(cb, 0xFFFFFFFF, m.scPosBuf.Addr, m.scEmbDev.Addr, m.scHidNormDev.Addr, true, e.scSelIdent.Addr, uint64(s+1)*8, useGate, uint32(s+1), s == k, stoch)
+					if useGate {
+						cb.CondExecEnd(pIdx)
+					}
 				}
-				e.hsaCtx.SetIndirectGate(nil, nil)
 				if err := e.hsaCtx.EndCmd(cb); err != nil {
 					return err
 				}
@@ -1259,19 +1261,19 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 				for k := 0; k < len(cbGPULongArr); k++ {
 					cb := cbGPULongArr[k]
 					e.hsaCtx.BeginCmd(cb)
-					if useGate {
-						e.hsaCtx.SetIndirectGate(m.scDraftCtrl, m.allocIndirectSlot)
-					}
+					e.hsaCtx.SetIndirectGate(nil, nil)
 					for s := 0; s <= k; s++ {
+						e.hsaCtx.RecordBarrierCompute(cb)
+						var pIdx int
 						if useGate {
-							e.hsaCtx.RecordBarrierIndirect(cb)
-						} else {
-							e.hsaCtx.RecordBarrierCompute(cb)
+							pIdx = cb.CondExecBegin(m.scDraftCtrl.Addr + 1020)
 						}
 						recLoopDev(cb, uint64(s)*8)
 						m.recordStepCBGatedLongEx(cb, 0xFFFFFFFF, m.scPosBuf.Addr, m.scEmbDev.Addr, m.scHidNormDev.Addr, true, uint64(s+1)*8, useGate, uint32(s+1), s == k, stoch)
+						if useGate {
+							cb.CondExecEnd(pIdx)
+						}
 					}
-					e.hsaCtx.SetIndirectGate(nil, nil)
 					if err := e.hsaCtx.EndCmd(cb); err != nil {
 						return err
 					}

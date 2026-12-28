@@ -554,6 +554,7 @@ func (e *Engine) forwardBatchCore(
 		return cbPair[slot], slot, nil
 	}
 	useMega := (e.mega != nil && !e.disableMegakernel && st == e.activeSession && T <= MaxBatchT)
+	e.flushExpTableDirty()
 	usePreRec := (st == e.activeSession && ((T == 1) == commit) && e.GPUProf == nil && (T <= 5 || useMega))
 	if usePreRec && useMega && !e.mega.preRecRecorded[T-1] {
 		if err := e.ensurePreRecGDN(st, T); err != nil {

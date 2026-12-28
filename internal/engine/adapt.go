@@ -305,6 +305,9 @@ func (ac *AdaptiveCache) FlushPending(e *Engine) {
 	for i := 0; i < 2; i++ {
 		ac.waitD2HCopyLocked(i)
 	}
+	if e != nil {
+		e.flushExpTableDirty()
+	}
 }
 
 func (ac *AdaptiveCache) waitBatchLocked(b *pendingAdaptBatch) {
@@ -366,11 +369,13 @@ func (ac *AdaptiveCache) advanceD2HToH2DLocked(e *Engine, sl int, b *pendingAdap
 		}
 		if it.hasRAMSlot && len(ac.d2hMem[sl]) >= int(it.stageOff+it.blobSz) {
 			// Point cold directly at pinned HOST_CACHED d2hMem[sl] until commitLocked copies it to hot's freed RAM slot!
+			// Do not expose transient d2hBuf[sl] to GPU GTT; evicted victims run on CPU AVX2 during the 1-window H2D lag.
 			d2hSlice := ac.d2hMem[sl][it.stageOff : it.stageOff+it.blobSz]
 			cold.Tier = TierRAM
 			cold.SegIdx = -1 // temporary d2hMem backing during 1-window H2D lag
 			cold.Offset = 0
 			cold.BDAGate, cold.BDAUp, cold.BDADown = 0, 0, 0
+			cold.GTTBDAGate, cold.GTTBDAUp, cold.GTTBDADown = 0, 0, 0
 			cold.PtrGate = unsafe.Pointer(&d2hSlice[0])
 			cold.PtrUp = unsafe.Pointer(&d2hSlice[it.cAG])
 			cold.PtrDown = unsafe.Pointer(&d2hSlice[it.cAG+it.cAU])
@@ -389,6 +394,7 @@ func (ac *AdaptiveCache) advanceD2HToH2DLocked(e *Engine, sl int, b *pendingAdap
 			cold.SegIdx = -1
 			cold.Offset = 0
 			cold.BDAGate, cold.BDAUp, cold.BDADown = 0, 0, 0
+			cold.GTTBDAGate, cold.GTTBDAUp, cold.GTTBDADown = 0, 0, 0
 			cold.PtrGate = cPtrG
 			cold.PtrUp = cPtrU
 			cold.PtrDown = cPtrD
@@ -458,6 +464,7 @@ func (ac *AdaptiveCache) rollbackLocked(e *Engine, b *pendingAdaptBatch) {
 		cold.BDAGate = it.cBDAG
 		cold.BDAUp = it.cBDAU
 		cold.BDADown = it.cBDAD
+		cold.GTTBDAGate, cold.GTTBDAUp, cold.GTTBDADown = 0, 0, 0
 		cold.PtrGate, cold.PtrUp, cold.PtrDown = nil, nil, nil
 		e.syncExpertTableEntry(it.coldFlat)
 	}
@@ -515,6 +522,7 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, sl int, b *pendingAdaptBatch) {
 		hot.BDAGate = it.bdaGate
 		hot.BDAUp = it.bdaUp
 		hot.BDADown = it.bdaDown
+		hot.GTTBDAGate, hot.GTTBDAUp, hot.GTTBDADown = 0, 0, 0
 		hot.PtrGate, hot.PtrUp, hot.PtrDown = nil, nil, nil
 		e.syncExpertTableEntry(it.hotFlat)
 
@@ -544,7 +552,9 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, sl int, b *pendingAdaptBatch) {
 				cold.SegIdx = -1
 				cold.Offset = 0
 				cold.BDAGate, cold.BDAUp, cold.BDADown = 0, 0, 0
+				cold.GTTBDAGate, cold.GTTBDAUp, cold.GTTBDADown = 0, 0, 0
 				cold.PtrGate, cold.PtrUp, cold.PtrDown = cPtrG, cPtrU, cPtrD
+				e.syncExpertTableEntry(it.coldFlat)
 			}
 		}
 
@@ -574,6 +584,18 @@ func (ac *AdaptiveCache) commitLocked(e *Engine, sl int, b *pendingAdaptBatch) {
 					cold.PtrGate = unsafe.Pointer(&j.ramDst[0])
 					cold.PtrUp = unsafe.Pointer(&j.ramDst[j.cAG])
 					cold.PtrDown = unsafe.Pointer(&j.ramDst[j.cAG+j.cAU])
+					if j.srcTier == TierRAM && j.srcSeg >= 0 && j.srcSeg < len(e.ramSegs) && e.ramSegs[j.srcSeg] != nil {
+						seg := e.ramSegs[j.srcSeg]
+						cold.GTTBDAGate = seg.GTTAddrOf(cold.PtrGate)
+						cold.GTTBDAUp = seg.GTTAddrOf(cold.PtrUp)
+						cold.GTTBDADown = seg.GTTAddrOf(cold.PtrDown)
+						if cold.GTTBDAGate != 0 {
+							e.pendingExpSync = append(e.pendingExpSync, j.coldFlat)
+							e.hasPendingExpSync.Store(true)
+						}
+					} else {
+						cold.GTTBDAGate, cold.GTTBDAUp, cold.GTTBDADown = 0, 0, 0
+					}
 				}
 				// Keep RAMSegment.Plan in sync with the swapped resident so ShrinkRAM -> GrowRAM reloads cold cleanly.
 				if j.srcTier == TierRAM && j.srcSeg >= 0 && j.srcSeg < len(e.ramSegs) && j.coldFlat < len(e.expertMeta) {
@@ -618,6 +640,7 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 	}
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
+	e.flushExpTableDirty()
 
 	ac.windows++
 
