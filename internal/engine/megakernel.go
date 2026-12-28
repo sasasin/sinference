@@ -71,10 +71,13 @@ func (e *Engine) hasAnyGTTEnabled(T int) bool {
 type megaState struct {
 	pipeQSAHC       [4]*hsa.Kernel // T = 1..4 (legacy resident MegaHCRead)
 	pipeQSAFFN      [4]*hsa.Kernel // T = 1..4 (legacy resident MegaFFNPrep)
-	pipeHCDownSiLU  [6]*hsa.Kernel // T = 1..6 full-grid 320-WG (5 WGs/CU) pure-FP32 hc_down + SiLU!
-	pipeHCUpMix     [8]*hsa.Kernel // T = 1..8 full-grid 640-WG (10 WGs/CU) LDS hc_up + HCMixUp!
-	pipeHCUpMixHost [8]*hsa.Kernel // T = 1..8 full-grid 640-WG LDS hc_up + HCMixUp + scXHost!
-	pipeRouterShDot [8]*hsa.Kernel // T = 1..8 full-grid 512-WG Router + ShDot!
+	pipeHCDownSiLU     [6]*hsa.Kernel // T = 1..6 full-grid 320-WG (5 WGs/CU) pure-FP32 hc_down + SiLU!
+	pipeHCUpMix        [8]*hsa.Kernel // T = 1..8 full-grid 640-WG (10 WGs/CU) LDS hc_up + HCMixUp!
+	pipeHCUpMixHost    [8]*hsa.Kernel // T = 1..8 full-grid 640-WG LDS hc_up + HCMixUp + scXHost!
+	pipeHCUpMixDyn     *hsa.Kernel    // T = 2..16 single-dispatch WMMA hc_up + HCMixUp!
+	pipeHCUpMixHostDyn *hsa.Kernel    // T = 2..16 single-dispatch WMMA hc_up + HCMixUp + scXHost!
+	pipeRouterShDot    [8]*hsa.Kernel // T = 1..8 full-grid 512-WG Router + ShDot!
+	pipeRouterShDotDyn *hsa.Kernel    // T = 1..16 single-dispatch Router + ShDot!
 	pipeShGateUp    [6]*hsa.Kernel // T = 1..6 full-grid 160-WG pure-FP32 LDS-tiled SharedGate+Up+SwiGLU!
 	pipeConvL2      *hsa.Kernel    // zero-global-barrier fused GDNConv + GDNL2Norm!
 	pipeGPURoute    [8]*hsa.Kernel // T = 1..8 GPU Top-10 Router + VRAM Hit/Uniq Plan + Doorbell!
@@ -162,6 +165,24 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 		return fmt.Errorf("WaitCPUMiss: %w", err)
 	}
 	e.registerPipeline(ms.pipeWaitCPUMiss, "Mega_WaitCPUMiss")
+	if ms.pipeHCUpMixDyn, err = e.hsaCtx.LoadSpec(isa.DecodeHCUpMixWMMADynSpec(false)); err != nil {
+		e.mega = ms
+		e.closeMegakernel()
+		return fmt.Errorf("DecodeHCUpMixWMMADyn: %w", err)
+	}
+	e.registerPipeline(ms.pipeHCUpMixDyn, "Decode_HCUpMixWMMA_Dyn")
+	if ms.pipeHCUpMixHostDyn, err = e.hsaCtx.LoadSpec(isa.DecodeHCUpMixWMMADynSpec(true)); err != nil {
+		e.mega = ms
+		e.closeMegakernel()
+		return fmt.Errorf("DecodeHCUpMixWMMAHostDyn: %w", err)
+	}
+	e.registerPipeline(ms.pipeHCUpMixHostDyn, "Decode_HCUpMixWMMAHost_Dyn")
+	if ms.pipeRouterShDotDyn, err = e.hsaCtx.LoadSpec(isa.DecodeRouterShDotDynSpec()); err != nil {
+		e.mega = ms
+		e.closeMegakernel()
+		return fmt.Errorf("DecodeRouterShDotDyn: %w", err)
+	}
+	e.registerPipeline(ms.pipeRouterShDotDyn, "Decode_RouterShDot_Dyn")
 
 	for bt := 1; bt <= 4; bt++ {
 		if ms.pipeHCDownSiLU[bt-1], err = e.hsaCtx.LoadSpec(isa.DecodeHCDownSiLUSpec(bt)); err != nil {
@@ -1034,6 +1055,11 @@ func (e *Engine) closeMegakernel() {
 	if ms.pipeWaitCPUMiss != nil {
 		ms.pipeWaitCPUMiss.Destroy()
 	}
+	for _, p := range []*hsa.Kernel{ms.pipeHCUpMixDyn, ms.pipeHCUpMixHostDyn, ms.pipeRouterShDotDyn} {
+		if p != nil {
+			p.Destroy()
+		}
+	}
 	for bt := 0; bt < 8; bt++ {
 		for _, p := range []*hsa.Kernel{
 			ms.pipeHCUpMix[bt], ms.pipeHCUpMixHost[bt], ms.pipeRouterShDot[bt], ms.pipeGPURoute[bt],
@@ -1188,22 +1214,38 @@ func (e *Engine) cmdFusedHCRead(cb *hsa.PM4Recorder, T int, normBDA uint64, down
 	}
 	e.hsaCtx.RecordBarrierCompute(cb)
 
-	// Full-grid 640-WG (10 WGs/CU) LDS-staged hcUp + HCMixUp (+ optional scXHost): 1-pass for T=1..8, 2-pass for T=9..16!
-	for t0 := 0; t0 < T; t0 += 8 {
-		bt := T - t0
-		if bt > 8 {
-			bt = 8
+	// Full-grid 160-WG: T=1 uses fast 8.5us LDS kernel; T=2..16 uses single-dispatch flat ~14.6us WMMA kernel!
+	if T == 1 || ms.pipeHCUpMixDyn == nil {
+		for t0 := 0; t0 < T; t0 += 8 {
+			bt := T - t0
+			if bt > 8 {
+				bt = 8
+			}
+			pcUp := isa.DecodeHCUpMixPushConst{
+				WUpAddr:   up.bda,
+				LoAddr:    e.scLo.Addr + uint64(t0)*uint64(cfg.HCLR)*4,
+				XNAddr:    e.scXN.Addr + uint64(t0)*uint64(cfg.HCD)*4,
+				XAddr:     e.scX.Addr + uint64(t0)*uint64(cfg.D)*4,
+				XHostAddr: e.scXHost.Addr + uint64(t0)*uint64(cfg.D)*4,
+			}
+			pipe := ms.pipeHCUpMix[bt-1]
+			if writeHostX {
+				pipe = ms.pipeHCUpMixHost[bt-1]
+			}
+			_ = e.hsaCtx.RecordDispatch(cb, pipe, unsafe.Pointer(&pcUp), uint64(uint32(unsafe.Sizeof(pcUp))), uint32(cfg.D/16), 1, 1)
 		}
-		pcUp := isa.DecodeHCUpMixPushConst{
+	} else {
+		pcUp := isa.DecodeHCUpMixDynPushConst{
 			WUpAddr:   up.bda,
-			LoAddr:    e.scLo.Addr + uint64(t0)*uint64(cfg.HCLR)*4,
-			XNAddr:    e.scXN.Addr + uint64(t0)*uint64(cfg.HCD)*4,
-			XAddr:     e.scX.Addr + uint64(t0)*uint64(cfg.D)*4,
-			XHostAddr: e.scXHost.Addr + uint64(t0)*uint64(cfg.D)*4,
+			LoAddr:    e.scLo.Addr,
+			XNAddr:    e.scXN.Addr,
+			XAddr:     e.scX.Addr,
+			XHostAddr: e.scXHost.Addr,
+			BatchT:    uint32(T),
 		}
-		pipe := ms.pipeHCUpMix[bt-1]
+		pipe := ms.pipeHCUpMixDyn
 		if writeHostX {
-			pipe = ms.pipeHCUpMixHost[bt-1]
+			pipe = ms.pipeHCUpMixHostDyn
 		}
 		_ = e.hsaCtx.RecordDispatch(cb, pipe, unsafe.Pointer(&pcUp), uint64(uint32(unsafe.Sizeof(pcUp))), uint32(cfg.D/16), 1, 1)
 	}
@@ -1220,21 +1262,34 @@ func (e *Engine) cmdFusedFFNPrep(cb *hsa.PM4Recorder, l int, T int) {
 	// 100% eliminates RDNA4 same-dispatch PCIe ordering race on 40 KB XHost while saving ~3 us/layer in GPURouterPlan!).
 	e.cmdFusedHCRead(cb, T, gl.hcFFNNorm, gl.hcFFNDown, gl.hcFFNUp, gl.hcFFNInject, true, 1, false, false, true, -1)
 
-	// Concurrent: 1..2-pass LDS-tiled Router+ShDot (T=1..8 in 1 pass!) || pure-FP32 LDS-tiled SharedGateUpSwiGLU!
-	for t0 := 0; t0 < T; t0 += 8 {
-		bt := T - t0
-		if bt > 8 {
-			bt = 8
-		}
-		xOff := e.scX.Addr + uint64(t0)*uint64(cfg.D)*4
-		pcRtr := isa.DecodeRouterShDotPushConst{
-			XAddr:         xOff,
+	// Concurrent: T<=8 uses zero-LDS zero-barrier 2-wave RouterShDot (no CU-barrier stall beside ShGateUpSwi);
+	// T=9..16 uses single-dispatch RouterShDot_Dyn (avoids 2-pass weight reload!).
+	if ms.pipeRouterShDotDyn != nil && T >= 9 && T <= 16 {
+		pcRtr := isa.DecodeRouterShDotDynPushConst{
+			XAddr:         e.scX.Addr,
 			WRouterAddr:   gl.ffnGateInp.bda,
-			RouterOutAddr: e.scRouter.Addr + uint64(t0)*uint64(cfg.ExpertCount)*4,
+			RouterOutAddr: e.scRouter.Addr,
 			WShDotAddr:    gl.ffnGateInpShexpGPU.bda,
-			ShDotOutAddr:  e.scShGateDot.Addr + uint64(t0)*4,
+			ShDotOutAddr:  e.scShGateDot.Addr,
+			BatchT:        uint32(T),
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeRouterShDot[bt-1], unsafe.Pointer(&pcRtr), uint64(uint32(unsafe.Sizeof(pcRtr))), uint32(cfg.ExpertCount/4), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeRouterShDotDyn, unsafe.Pointer(&pcRtr), uint64(uint32(unsafe.Sizeof(pcRtr))), uint32(cfg.ExpertCount/4), 1, 1)
+	} else {
+		for t0 := 0; t0 < T; t0 += 8 {
+			bt := T - t0
+			if bt > 8 {
+				bt = 8
+			}
+			xOff := e.scX.Addr + uint64(t0)*uint64(cfg.D)*4
+			pcRtr := isa.DecodeRouterShDotPushConst{
+				XAddr:         xOff,
+				WRouterAddr:   gl.ffnGateInp.bda,
+				RouterOutAddr: e.scRouter.Addr + uint64(t0)*uint64(cfg.ExpertCount)*4,
+				WShDotAddr:    gl.ffnGateInpShexpGPU.bda,
+				ShDotOutAddr:  e.scShGateDot.Addr + uint64(t0)*4,
+			}
+			_ = e.hsaCtx.RecordDispatch(cb, ms.pipeRouterShDot[bt-1], unsafe.Pointer(&pcRtr), uint64(uint32(unsafe.Sizeof(pcRtr))), uint32(cfg.ExpertCount/4), 1, 1)
+		}
 	}
 	for t0 := 0; t0 < T; t0 += 6 {
 		bt := T - t0
@@ -1399,7 +1454,13 @@ func (e *Engine) cmdGPURouterAndIndirectMoEEx(cb *hsa.PM4Recorder, l int, T int,
 			LutAddr: dL1, Lut2Addr: dL2,
 			TotalHits: 0xFFFFFFFF, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 		}
-		_ = e.hsaCtx.RecordDispatchIndirect(cb, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), ms.moeHdrBuf, 28, uint32(cfg.D/16), maxSlots, 1)
+		if layerDownType == gguf.TypeIQ4_NL && cfg.D%64 == 0 && e.pipeUniqDownIQ4NL64R != nil && cfg.D/64 == 40 {
+			_ = e.hsaCtx.RecordDispatchIndirect(cb, e.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), ms.moeHdrBuf, 64, uint32(cfg.D/64), maxSlots, 1)
+		} else if layerDownType == gguf.TypeQ2_0 && cfg.D%64 == 0 && e.pipeUniqDownQ20_64R != nil && cfg.D/64 == 40 {
+			_ = e.hsaCtx.RecordDispatchIndirect(cb, e.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), ms.moeHdrBuf, 64, uint32(cfg.D/64), maxSlots, 1)
+		} else {
+			_ = e.hsaCtx.RecordDispatchIndirect(cb, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), ms.moeHdrBuf, 28, uint32(cfg.D/16), maxSlots, 1)
+		}
 		e.hsaCtx.RecordBarrierCompute(cb)
 
 		pcRed := isa.BatchMultiExpertPushConst{

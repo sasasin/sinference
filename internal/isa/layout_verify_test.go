@@ -283,6 +283,9 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 		add(MegaQSAHCSpec(bt, false), MegaLayerPushConst{})
 		add(MegaQSAHCSpec(bt, true), MegaLayerPushConst{})
 	}
+	add(DecodeHCUpMixWMMADynSpec(false), DecodeHCUpMixDynPushConst{})
+	add(DecodeHCUpMixWMMADynSpec(true), DecodeHCUpMixDynPushConst{})
+	add(DecodeRouterShDotDynSpec(), DecodeRouterShDotDynPushConst{})
 	add(WaitCPUMissSpec(), WaitCPUMissPushConst{})
 
 	// 9. MatVec & Coop MMVQ & Decode MoE V2

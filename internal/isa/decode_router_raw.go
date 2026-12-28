@@ -330,7 +330,7 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 	ldsAnyGTT := allocLDS(4)
 	ldsNextSeq := allocLDS(4)
 	ldsMissCnt := allocLDS(4)
-	var ldsHitPref, ldsMissPref, ldsWaveTot, ldsUCnt, ldsUniqIdx, ldsSubIdx uint16
+	var ldsHitPref, ldsMissPref, ldsWaveTot, ldsUCnt, ldsUniqIdx, ldsSubIdx, ldsHitEid uint16
 	if !isSingle {
 		ldsHitPref = allocLDS((maxSlots + 1) * 4)
 		ldsMissPref = allocLDS((maxSlots + 1) * 4)
@@ -338,6 +338,7 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 		ldsUCnt = allocLDS(maxSlots * 4)
 		ldsUniqIdx = allocLDS(maxSlots * 4)
 		ldsSubIdx = allocLDS(maxSlots * 4)
+		ldsHitEid = allocLDS(((maxSlots + 3) &^ 3) * 4)
 	}
 	totalLDS := align16(ldsOff)
 	if totalLDS < 256 {
@@ -861,6 +862,28 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 	// Step 2: Dedup & slot assignment + MegaMoEHeader/RouteOut summary
 	// =====================================================================
 	if !isSingle {
+		// Pack (isHit << 16) | (topID & 0xFFFF) into 16B-aligned ldsHitEid (pad tail with 0)
+		// so s2_prev_loop & s2_cnt_loop read 4 entries per DSLoadB128 (8x fewer LDS stalls!).
+		a.VCmpGtU32(sTotalSlots, vLid)
+		a.VCndMaskB32E64(vSafeI, rdna4.SImm(0), rdna4.VReg(vLid), rdna4.RegVccLo)
+		ldsLoadU32(a, vT0, vSafeI, vOff, ldsIsHit)
+		ldsLoadU32(a, vT1, vSafeI, vOff, ldsTopID)
+		a.SWaitDSCnt(0)
+		a.VLshlrevB32(vT0, rdna4.SImm(16), vT0)
+		a.VOrB32(vT0, rdna4.VReg(vT0), vT1)
+		a.VCmpGtU32(sTotalSlots, vLid)
+		a.VCndMaskB32E64(vT0, rdna4.SImm(0), rdna4.VReg(vT0), rdna4.RegVccLo)
+		a.SAddCoU32(sTmp0, sTotalSlots, rdna4.SImm(3))
+		a.SAndB32Lit(sTmp0, sTmp0, 0xFFFFFFFC)
+		a.VCmpGtU32(sTmp0, vLid)
+		a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+		a.SCBranchExecZ("s2_skip_pack_he")
+		ldsStoreU32(a, vLid, vT0, vOff, ldsHitEid)
+		a.Label("s2_skip_pack_he")
+		a.SMovB32(rdna4.RegExecLo, sSaveExec)
+		a.SWaitDSCnt(0)
+		a.SBarrier()
+
 		a.VMovB32(vLeader, rdna4.SImm(0))
 		a.VMovB32(vSub, rdna4.SImm(0))
 		a.VMovB32(vUCntLocal, rdna4.SImm(1))
@@ -907,7 +930,7 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 		a.VMovB32(vPrevCnt, rdna4.SImm(0))
 		a.VMovB32(vLeader, rdna4.VReg(vSafeI))
 
-		// j = 0 .. (maxSlotInWave - 1)
+		// j = 0, 4, 8, ... (maxSlotInWave - 1) via packed DSLoadB128(ldsHitEid)!
 		a.SLshlB32(sTmp1, sSubID, rdna4.SImm(5))
 		a.SAddCoU32(sTmp1, sTmp1, rdna4.SImm(31))
 		a.SCmpLtU32(sTmp1, sTotalSlots)
@@ -916,26 +939,36 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 		a.Label("s2_prev_loop")
 		a.SCmpLtU32(sLoop0, sTmp1)
 		a.SCBranchSCC0("s2_prev_done")
-		a.VCmpLtU32(sLoop0, vSafeI) // j < safeI
+		a.VCmpLtU32(sLoop0, vSafeI) // any lane needs this quad (j < safeI)
 		a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
 		a.SCBranchExecZ("s2_prev_skip")
-		ldsLoadS(a, vT0, sLoop0, vOff, ldsIsHit)
-		ldsLoadS(a, vT1, sLoop0, vOff, ldsTopID)
+		a.SLshlB32(sTmp3, sLoop0, rdna4.SImm(2))
+		a.VMovB32(vOff, sTmp3)
+		a.DSLoadB128(vB0, vOff, ldsHitEid)
 		a.SWaitDSCnt(0)
-		a.VCmpNeU32(rdna4.SImm(0), vT0)
-		a.SMovB32(sTmp2, rdna4.RegVccLo)
-		a.VCmpEqU32(rdna4.VReg(vT1), vMyEid)
-		a.SAndB32(sTmp2, sTmp2, rdna4.RegVccLo) // jHit && jEq
-		a.VAndB32(vT2, rdna4.SImm(3), vPrevCnt)
-		a.VCmpEqU32(rdna4.SImm(0), vT2)
-		a.SAndB32(sTmp3, sTmp2, rdna4.RegVccLo) // (pc & 3) == 0
-		a.VMovB32(vT3, sLoop0)
-		a.VCndMaskB32E64(vLeader, rdna4.VReg(vLeader), rdna4.VReg(vT3), sTmp3)
-		a.VAddNcU32(vT2, rdna4.SImm(1), vPrevCnt)
-		a.VCndMaskB32E64(vPrevCnt, rdna4.VReg(vPrevCnt), rdna4.VReg(vT2), sTmp2)
+		for u := uint32(0); u < 4; u++ {
+			a.VMovB32(vT3, sLoop0)
+			if u > 0 {
+				a.VAddNcU32(vT3, rdna4.SImm(u), vT3)
+			}
+			a.VCmpLtU32(rdna4.VReg(vT3), vSafeI) // j+u < safeI
+			a.SMovB32(sTmp2, rdna4.RegVccLo)
+			a.VLshrrevB32(vT0, rdna4.SImm(16), vB0+u)
+			a.VCmpNeU32(rdna4.SImm(0), vT0)
+			a.SAndB32(sTmp2, sTmp2, rdna4.RegVccLo)
+			a.VAndB32Lit(vT1, 0xFFFF, vB0+u)
+			a.VCmpEqU32(rdna4.VReg(vT1), vMyEid)
+			a.SAndB32(sTmp2, sTmp2, rdna4.RegVccLo) // inRange && jHit && jEq
+			a.VAndB32(vT2, rdna4.SImm(3), vPrevCnt)
+			a.VCmpEqU32(rdna4.SImm(0), vT2)
+			a.SAndB32(sTmp3, sTmp2, rdna4.RegVccLo) // (pc & 3) == 0
+			a.VCndMaskB32E64(vLeader, rdna4.VReg(vLeader), rdna4.VReg(vT3), sTmp3)
+			a.VAddNcU32(vT2, rdna4.SImm(1), vPrevCnt)
+			a.VCndMaskB32E64(vPrevCnt, rdna4.VReg(vPrevCnt), rdna4.VReg(vT2), sTmp2)
+		}
 		a.Label("s2_prev_skip")
 		a.SMovB32(rdna4.RegExecLo, sSaveExec2)
-		a.SAddCoU32(sLoop0, sLoop0, rdna4.SImm(1))
+		a.SAddCoU32(sLoop0, sLoop0, rdna4.SImm(4))
 		a.SBranch("s2_prev_loop")
 		a.Label("s2_prev_done")
 
@@ -945,29 +978,40 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 		a.SCBranchExecZ("s2_not_leader")
 		a.VMovB32(vIsNew, rdna4.SImm(1))
 		a.VMovB32(vUCntTmp, rdna4.SImm(1))
-		// k = (subID*32 + 1) .. totalSlots - 1
+		// k = subID*32, subID*32+4, ... < totalSlots via packed DSLoadB128(ldsHitEid)!
 		a.SLshlB32(sLoop0, sSubID, rdna4.SImm(5))
-		a.SAddCoU32(sLoop0, sLoop0, rdna4.SImm(1))
 		a.Label("s2_cnt_loop")
 		a.SCmpLtU32(sLoop0, sTotalSlots)
 		a.SCBranchSCC0("s2_cnt_done")
-		a.VCmpGtU32(sLoop0, vSafeI) // k > safeI
+		a.SAddCoU32(sTmp3, sLoop0, rdna4.SImm(3))
+		a.VCmpGtU32(sTmp3, vSafeI) // max k in quad > safeI
 		a.SAndSaveExecB32(sTmp1, rdna4.RegVccLo)
 		a.SCBranchExecZ("s2_cnt_skip")
-		ldsLoadS(a, vT0, sLoop0, vOff, ldsIsHit)
-		ldsLoadS(a, vT1, sLoop0, vOff, ldsTopID)
+		a.SLshlB32(sTmp3, sLoop0, rdna4.SImm(2))
+		a.VMovB32(vOff, sTmp3)
+		a.DSLoadB128(vB0, vOff, ldsHitEid)
 		a.SWaitDSCnt(0)
-		a.VCmpNeU32(rdna4.SImm(0), vT0)
-		a.SMovB32(sTmp2, rdna4.RegVccLo)
-		a.VCmpEqU32(rdna4.VReg(vT1), vMyEid)
-		a.SAndB32(sTmp2, sTmp2, rdna4.RegVccLo)
-		a.VCmpGtU32(rdna4.SImm(4), vUCntTmp) // curC < 4
-		a.SAndB32(sTmp2, sTmp2, rdna4.RegVccLo)
-		a.VAddNcU32(vT2, rdna4.SImm(1), vUCntTmp)
-		a.VCndMaskB32E64(vUCntTmp, rdna4.VReg(vUCntTmp), rdna4.VReg(vT2), sTmp2)
+		for u := uint32(0); u < 4; u++ {
+			a.VMovB32(vT3, sLoop0)
+			if u > 0 {
+				a.VAddNcU32(vT3, rdna4.SImm(u), vT3)
+			}
+			a.VCmpGtU32(rdna4.VReg(vT3), vSafeI) // k+u > safeI
+			a.SMovB32(sTmp2, rdna4.RegVccLo)
+			a.VLshrrevB32(vT0, rdna4.SImm(16), vB0+u)
+			a.VCmpNeU32(rdna4.SImm(0), vT0)
+			a.SAndB32(sTmp2, sTmp2, rdna4.RegVccLo)
+			a.VAndB32Lit(vT1, 0xFFFF, vB0+u)
+			a.VCmpEqU32(rdna4.VReg(vT1), vMyEid)
+			a.SAndB32(sTmp2, sTmp2, rdna4.RegVccLo)
+			a.VCmpGtU32(rdna4.SImm(4), vUCntTmp)
+			a.SAndB32(sTmp2, sTmp2, rdna4.RegVccLo)
+			a.VAddNcU32(vT2, rdna4.SImm(1), vUCntTmp)
+			a.VCndMaskB32E64(vUCntTmp, rdna4.VReg(vUCntTmp), rdna4.VReg(vT2), sTmp2)
+		}
 		a.Label("s2_cnt_skip")
 		a.SMovB32(rdna4.RegExecLo, sTmp1)
-		a.SAddCoU32(sLoop0, sLoop0, rdna4.SImm(1))
+		a.SAddCoU32(sLoop0, sLoop0, rdna4.SImm(4))
 		a.SBranch("s2_cnt_loop")
 		a.Label("s2_cnt_done")
 		a.VMovB32(vUCntLocal, rdna4.VReg(vUCntTmp))

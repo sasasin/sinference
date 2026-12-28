@@ -419,6 +419,8 @@ type Engine struct {
 	pipeQ6T1_16R          *hsa.Kernel
 	pipeQ6T1_32R          *hsa.Kernel
 	pipeUniqGateUpIQ2S16R *hsa.Kernel
+	pipeUniqDownIQ4NL64R  *hsa.Kernel
+	pipeUniqDownQ20_64R   *hsa.Kernel
 	pipeHCNorm           *hsa.Kernel
 	pipeHCNormBatch      *hsa.Kernel
 	pipeSiLUDiv4         *hsa.Kernel
@@ -1195,6 +1197,12 @@ func (e *Engine) Close() {
 		e.pipeQ6T1_16R.Destroy()
 		e.pipeQ6T1_32R.Destroy()
 		e.pipeUniqGateUpIQ2S16R.Destroy()
+		if e.pipeUniqDownIQ4NL64R != nil {
+			e.pipeUniqDownIQ4NL64R.Destroy()
+		}
+		if e.pipeUniqDownQ20_64R != nil {
+			e.pipeUniqDownQ20_64R.Destroy()
+		}
 		e.pipeHCNorm.Destroy()
 		e.pipeHCNormBatch.Destroy()
 		e.pipeSiLUDiv4.Destroy()
@@ -1333,11 +1341,23 @@ func (e *Engine) compilePipelines() error {
 		e.registerPipeline(pu, "UniqGateUpV2_"+gt.String())
 		e.uniqGateUpPipes[gt] = pu
 	}
-	if p16, err := e.hsaCtx.LoadSpec(isa.BuildMoEUniqGateUpV2IQ2S16RRawSpec()); err != nil {
-		return fmt.Errorf("UniqGateUpV2_IQ2_S_16R: %w", err)
+	if p16, err := e.hsaCtx.LoadSpec(isa.BuildMoEUniqGateUpV2IQ2SVDotRawSpec(4)); err != nil {
+		return fmt.Errorf("UniqGateUpV2_IQ2_S_VX_16R: %w", err)
 	} else {
-		e.registerPipeline(p16, "UniqGateUpV2_IQ2_S_16R")
+		e.registerPipeline(p16, "UniqGateUpV2_IQ2_S_VX_16R")
 		e.pipeUniqGateUpIQ2S16R = p16
+	}
+	if pDn4, err := e.hsaCtx.LoadSpec(isa.BuildMoEUniqDownV2IQ4NLFastRawSpec(8)); err != nil {
+		return fmt.Errorf("UniqDownV2_IQ4_NL_64R: %w", err)
+	} else {
+		e.registerPipeline(pDn4, "UniqDownV2_IQ4_NL_64R")
+		e.pipeUniqDownIQ4NL64R = pDn4
+	}
+	if pDn2, err := e.hsaCtx.LoadSpec(isa.BuildMoEUniqDownV2Q20FastRawSpec(4, true)); err != nil {
+		return fmt.Errorf("UniqDownV2_Q2_0_64R_VU: %w", err)
+	} else {
+		e.registerPipeline(pDn2, "UniqDownV2_Q2_0_64R_VU")
+		e.pipeUniqDownQ20_64R = pDn2
 	}
 	for _, gt := range []gguf.TensorType{gguf.TypeIQ4_NL, gguf.TypeQ8_0} {
 		p, err := e.hsaCtx.LoadSpec(isa.BatchMultiExpertGateUpSwiGLUV2Spec(gt))
