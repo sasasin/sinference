@@ -1757,9 +1757,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			pcV3V.CacheScaleAddr = vs.Addr
 			pcV3V.Side = 1
 			rec.Reset()
-			rec.DispatchDirectArgs(kV2, 64, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV2K), uint64(unsafe.Sizeof(pcV2K)))
-			rec.DispatchDirectArgs(kV3, 64, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3K), uint64(unsafe.Sizeof(pcV3K)))
-			rec.DispatchDirectArgs(kV3, 64, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3V), uint64(unsafe.Sizeof(pcV3V)))
+			rec.DispatchDirectArgs(kV2, 32, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV2K), uint64(unsafe.Sizeof(pcV2K)))
+			rec.DispatchDirectArgs(kV3, 32, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3K), uint64(unsafe.Sizeof(pcV3K)))
+			rec.DispatchDirectArgs(kV3, 32, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3V), uint64(unsafe.Sizeof(pcV3V)))
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)
 			}

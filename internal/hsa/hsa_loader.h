@@ -86,6 +86,8 @@ int      hsa_rt_signal_dispatch_time(uint64_t sig, HsaDispatchTiming* timing);
 void* hsa_rt_queue_create(uint32_t size, int enable_profiling);
 void  hsa_rt_queue_destroy(void* q);
 int   hsa_rt_queue_get_ring_info(void* q, HsaQueueRingInfo* out);
+int   hsa_rt_queue_set_priority(void* q, int prio);
+int   hsa_rt_queue_cu_set_mask(void* q, uint32_t num_bits, const uint32_t* mask);
 
 int hsa_rt_dispatch_aql_async(
     void* q,

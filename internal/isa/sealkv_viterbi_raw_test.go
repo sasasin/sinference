@@ -73,117 +73,124 @@ func TestSealKVViterbiRawBitExactAndBenchR9700(t *testing.T) {
 	defer rec.Free()
 
 	for _, bits := range []int{4, 2} {
-		specIR := sealKVViterbiEncodeV2(bits, false)
-		specRaw := BuildSealKVViterbiEncodeV2RawSpec(bits)
-		t.Logf("[bits=%d] IR:  VGPR=%d SGPR=%d LDS=%dB Code=%dB", bits, specIR.VGPRCount, specIR.SGPRCount, specIR.LDSBytes, len(specIR.Code)*4)
-		t.Logf("[bits=%d] Raw: VGPR=%d SGPR=%d LDS=%dB Code=%dB", bits, specRaw.VGPRCount, specRaw.SGPRCount, specRaw.LDSBytes, len(specRaw.Code)*4)
-
-		kIR, err := ctx.LoadSpec(specIR)
-		if err != nil {
-			t.Fatalf("LoadSpec IR(%d): %v", bits, err)
-		}
-		kRaw, err := ctx.LoadSpec(specRaw)
-		if err != nil {
-			t.Fatalf("LoadSpec Raw(%d): %v", bits, err)
-		}
-
-		wordsPerCell := uint64(8 * bits) // 2 halves * 4*bits u32
-		codeBytes := uint64(nTok*2) * wordsPerCell * 4
-		scBytes := uint64(nTok*2) * 4
-
-		bCodeIR, _ := ctx.AllocVRAM(codeBytes)
-		defer bCodeIR.Free()
-		bScIR, _ := ctx.AllocVRAM(scBytes)
-		defer bScIR.Free()
-		bCodeRaw, _ := ctx.AllocVRAM(codeBytes)
-		defer bCodeRaw.Free()
-		bScRaw, _ := ctx.AllocVRAM(scBytes)
-		defer bScRaw.Free()
-
-		runOne := func(k *hsa.Kernel, bCode, bSc *hsa.Buffer, side, totJobs, stride uint32) time.Duration {
-			grid := uint32(nTok * 4)
-			if totJobs > 0 {
-				grid = stride
+		for _, fast := range []bool{false, true} {
+			mode := "V2"
+			specIR := sealKVViterbiEncodeV2(bits, fast)
+			specRaw := BuildSealKVViterbiEncodeV2RawSpec(bits)
+			if fast {
+				mode = "V3Fast"
+				specRaw = BuildSealKVViterbiEncodeV3FastRawSpec(bits)
 			}
-			pc := SealKVViterbiPushConst{
-				ResNormAddr:    bResNorm.Addr,
-				ResScaleAddr:   bResSc.Addr,
-				CodebookAddr:   cbBuf.Addr,
-				CacheCodeAddr:  bCode.Addr,
-				CacheScaleAddr: bSc.Addr,
-				PageToSlotAddr: bP2S.Addr,
-				SysDirAddr:     0,
-				StartTok:       0,
-				Side:           side,
-				TotalJobs:      totJobs,
-				GridStride:     stride,
-			}
-			rec.Reset()
-			ctx.RecordBarrierHostToCompute(rec)
-			if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), grid, 1, 1); err != nil {
-				t.Fatal(err)
-			}
-			ctx.RecordBarrierCompute(rec)
-			t0 := time.Now()
-			if _, err := rec.SubmitAndWait(q); err != nil {
-				t.Fatal(err)
-			}
-			return time.Since(t0)
-		}
+			t.Logf("[bits=%d %s] IR:  VGPR=%d SGPR=%d LDS=%dB Code=%dB", bits, mode, specIR.VGPRCount, specIR.SGPRCount, specIR.LDSBytes, len(specIR.Code)*4)
+			t.Logf("[bits=%d %s] Raw: VGPR=%d SGPR=%d LDS=%dB Code=%dB", bits, mode, specRaw.VGPRCount, specRaw.SGPRCount, specRaw.LDSBytes, len(specRaw.Code)*4)
 
-		// 1. Bit-exactness check (normal + persistent grid-stride mode!)
-		for _, pers := range []struct {
-			name   string
-			tot    uint32
-			stride uint32
-		}{
-			{"direct", 0, 0},
-			{"persistent256", uint32(nTok * 4), 256},
-		} {
-			side := uint32(0)
-			if bits == 2 {
-				side = 1
+			kIR, err := ctx.LoadSpec(specIR)
+			if err != nil {
+				t.Fatalf("LoadSpec IR(%d,%s): %v", bits, mode, err)
 			}
-			clear(bCodeIR.Bytes())
-			clear(bScIR.Bytes())
-			clear(bCodeRaw.Bytes())
-			clear(bScRaw.Bytes())
+			kRaw, err := ctx.LoadSpec(specRaw)
+			if err != nil {
+				t.Fatalf("LoadSpec Raw(%d,%s): %v", bits, mode, err)
+			}
 
-			runOne(kIR, bCodeIR, bScIR, side, pers.tot, pers.stride)
-			runOne(kRaw, bCodeRaw, bScRaw, side, pers.tot, pers.stride)
+			wordsPerCell := uint64(8 * bits) // 2 halves * 4*bits u32
+			codeBytes := uint64(nTok*2) * wordsPerCell * 4
+			scBytes := uint64(nTok*2) * 4
 
-			gotIR := bCodeIR.Bytes()
-			gotRaw := bCodeRaw.Bytes()
-			if !bytes.Equal(gotIR, gotRaw) {
-				diffCnt := 0
-				firstIdx := -1
-				for i := range gotIR {
-					if gotIR[i] != gotRaw[i] {
-						if firstIdx < 0 {
-							firstIdx = i
-						}
-						diffCnt++
-					}
+			bCodeIR, _ := ctx.AllocVRAM(codeBytes)
+			defer bCodeIR.Free()
+			bScIR, _ := ctx.AllocVRAM(scBytes)
+			defer bScIR.Free()
+			bCodeRaw, _ := ctx.AllocVRAM(codeBytes)
+			defer bCodeRaw.Free()
+			bScRaw, _ := ctx.AllocVRAM(scBytes)
+			defer bScRaw.Free()
+
+			runOne := func(k *hsa.Kernel, bCode, bSc *hsa.Buffer, side, totJobs, stride uint32) time.Duration {
+				grid := uint32(nTok * 4)
+				if totJobs > 0 {
+					grid = stride
 				}
-				t.Fatalf("bits=%d (%s) CODE MISMATCH: %d/%d bytes differ (first at byte %d: ir=0x%02x raw=0x%02x)",
-					bits, pers.name, diffCnt, len(gotIR), firstIdx, gotIR[firstIdx], gotRaw[firstIdx])
+				pc := SealKVViterbiPushConst{
+					ResNormAddr:    bResNorm.Addr,
+					ResScaleAddr:   bResSc.Addr,
+					CodebookAddr:   cbBuf.Addr,
+					CacheCodeAddr:  bCode.Addr,
+					CacheScaleAddr: bSc.Addr,
+					PageToSlotAddr: bP2S.Addr,
+					SysDirAddr:     0,
+					StartTok:       0,
+					Side:           side,
+					TotalJobs:      totJobs,
+					GridStride:     stride,
+				}
+				rec.Reset()
+				ctx.RecordBarrierHostToCompute(rec)
+				if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), grid, 1, 1); err != nil {
+					t.Fatal(err)
+				}
+				ctx.RecordBarrierCompute(rec)
+				t0 := time.Now()
+				if _, err := rec.SubmitAndWait(q); err != nil {
+					t.Fatal(err)
+				}
+				return time.Since(t0)
 			}
-			if !bytes.Equal(bScIR.Bytes(), bScRaw.Bytes()) {
-				t.Fatalf("bits=%d (%s) SCALE MISMATCH", bits, pers.name)
-			}
-			t.Logf("[bits=%d %s] BIT-EXACT PASS (%d bytes code + %d bytes scale = 0 bit diffs!)", bits, pers.name, codeBytes, scBytes)
-		}
 
-		// 2. Benchmark 4096 tok (16,384 jobs) — 5 warm runs average
-		const reps = 5
-		var sumIR, sumRaw time.Duration
-		for r := 0; r < reps; r++ {
-			sumIR += runOne(kIR, bCodeIR, bScIR, 0, 0, 0)
-			sumRaw += runOne(kRaw, bCodeRaw, bScRaw, 0, 0, 0)
+			// 1. Bit-exactness check (normal + persistent grid-stride mode!)
+			for _, pers := range []struct {
+				name   string
+				tot    uint32
+				stride uint32
+			}{
+				{"direct", 0, 0},
+				{"persistent256", uint32(nTok * 4), 256},
+			} {
+				side := uint32(0)
+				if bits == 2 {
+					side = 1
+				}
+				clear(bCodeIR.Bytes())
+				clear(bScIR.Bytes())
+				clear(bCodeRaw.Bytes())
+				clear(bScRaw.Bytes())
+
+				runOne(kIR, bCodeIR, bScIR, side, pers.tot, pers.stride)
+				runOne(kRaw, bCodeRaw, bScRaw, side, pers.tot, pers.stride)
+
+				gotIR := bCodeIR.Bytes()
+				gotRaw := bCodeRaw.Bytes()
+				if !bytes.Equal(gotIR, gotRaw) {
+					diffCnt := 0
+					firstIdx := -1
+					for i := range gotIR {
+						if gotIR[i] != gotRaw[i] {
+							if firstIdx < 0 {
+								firstIdx = i
+							}
+							diffCnt++
+						}
+					}
+					t.Fatalf("bits=%d %s (%s) CODE MISMATCH: %d/%d bytes differ (first at byte %d: ir=0x%02x raw=0x%02x)",
+						bits, mode, pers.name, diffCnt, len(gotIR), firstIdx, gotIR[firstIdx], gotRaw[firstIdx])
+				}
+				if !bytes.Equal(bScIR.Bytes(), bScRaw.Bytes()) {
+					t.Fatalf("bits=%d %s (%s) SCALE MISMATCH", bits, mode, pers.name)
+				}
+				t.Logf("[bits=%d %s %s] BIT-EXACT PASS (%d bytes code + %d bytes scale = 0 bit diffs!)", bits, mode, pers.name, codeBytes, scBytes)
+			}
+
+			// 2. Benchmark 4096 tok (16,384 jobs) — 5 warm runs average
+			const reps = 5
+			var sumIR, sumRaw time.Duration
+			for r := 0; r < reps; r++ {
+				sumIR += runOne(kIR, bCodeIR, bScIR, 0, 0, 0)
+				sumRaw += runOne(kRaw, bCodeRaw, bScRaw, 0, 0, 0)
+			}
+			avgIR := float64(sumIR.Microseconds()) / float64(reps) / 1000.0
+			avgRaw := float64(sumRaw.Microseconds()) / float64(reps) / 1000.0
+			t.Logf("[BENCH bits=%d %s, 4096 tok / 16384 jobs] IR=%.3f ms -> Raw=%.3f ms (%.2fx speedup! 18K*12L est: %.1f ms -> %.1f ms)",
+				bits, mode, avgIR, avgRaw, avgIR/avgRaw, avgIR*4.5*12, avgRaw*4.5*12)
 		}
-		avgIR := float64(sumIR.Microseconds()) / float64(reps) / 1000.0
-		avgRaw := float64(sumRaw.Microseconds()) / float64(reps) / 1000.0
-		t.Logf("[BENCH bits=%d, 4096 tok / 16384 jobs] IR=%.3f ms -> Raw=%.3f ms (%.2fx speedup! 18K*12L est: %.1f ms -> %.1f ms)",
-			bits, avgIR, avgRaw, avgIR/avgRaw, avgIR*4.5*12, avgRaw*4.5*12)
 	}
 }
