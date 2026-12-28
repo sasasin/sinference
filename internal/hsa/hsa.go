@@ -893,3 +893,38 @@ func (c *Context) SDMACopySync(dst unsafe.Pointer, dstIsGPU bool, src unsafe.Poi
 	}
 	return nil
 }
+
+// QueryPersistingL2CacheSize returns the currently requested and maximum HW-supported
+// persisting L2/GL2 cache size in bytes (HSA Ext 1.33).
+func (c *Context) QueryPersistingL2CacheSize() (cur, max uint64, err error) {
+	var cc, mm C.uint64_t
+	rc := C.hsa_rt_query_persisting_l2_cache(&cc, &mm)
+	cur = uint64(cc)
+	max = uint64(mm)
+	if rc != 0 {
+		return cur, max, fmt.Errorf("hsa.QueryPersistingL2CacheSize: rc=0x%x", uint32(rc))
+	}
+	return cur, max, nil
+}
+
+// SetPersistingL2CacheSize requests a persisting L2/GL2 cache size in bytes (HSA Ext 1.33).
+func (c *Context) SetPersistingL2CacheSize(bytes uint64) error {
+	if rc := C.hsa_rt_set_persisting_l2_cache(C.uint64_t(bytes)); rc != 0 {
+		return fmt.Errorf("hsa.SetPersistingL2CacheSize(%d): rc=0x%x", bytes, uint32(rc))
+	}
+	return nil
+}
+
+// AISFileRead invokes experimental hsa_amd_ais_file_read (GPU Direct Storage) to read from
+// open file descriptor fd at fileOffset directly into GPU-accessible devicePtr.
+func (c *Context) AISFileRead(fd int, devicePtr unsafe.Pointer, size uint64, fileOffset int64) (copied uint64, status int32, err error) {
+	var cp C.uint64_t
+	var st C.int32_t
+	rc := C.hsa_rt_ais_file_read(C.int(fd), devicePtr, C.uint64_t(size), C.int64_t(fileOffset), &cp, &st)
+	copied = uint64(cp)
+	status = int32(st)
+	if rc != 0 {
+		return copied, status, fmt.Errorf("hsa.AISFileRead(fd=%d, sz=%d, off=%d): rc=0x%x ais_status=%d", fd, size, fileOffset, uint32(rc), status)
+	}
+	return copied, status, nil
+}
