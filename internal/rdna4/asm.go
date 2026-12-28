@@ -797,3 +797,59 @@ func (a *Asm) DSBpermuteB32(vdst, vaddr, vdata uint32) { a.ds(0xB3, vdst, vaddr,
 func (a *Asm) DSSwizzleB32(vdst, vaddr uint32, swizzleMask uint16) {
 	a.ds(0x35, vdst, vaddr, 0, 0, swizzleMask)
 }
+
+// RDNA4 (gfx1201) VOPD Dual-Issue opcodes (64-bit encoding: 0xC8000000).
+// Verified via llvm-mc -arch=amdgcn -mcpu=gfx1201 -show-encoding.
+const (
+	VOPDOpFmacF32    uint32 = 0  // vdst = vdst + src0 * vsrc1
+	VOPDOpMulF32     uint32 = 3  // vdst = src0 * vsrc1
+	VOPDOpAddF32     uint32 = 4  // vdst = src0 + vsrc1
+	VOPDOpSubF32     uint32 = 5  // vdst = src0 - vsrc1
+	VOPDOpMovB32     uint32 = 8  // vdst = src0 (vsrc1 = 0)
+	VOPDOpCndMaskB32 uint32 = 9  // vdst = vcc ? vsrc1 : src0
+	VOPDOpMinNumF32  uint32 = 11 // vdst = min_num(src0, vsrc1)
+	VOPDOpAndB32     uint32 = 18 // opY-only on gfx1201: vdst = src0 & vsrc1
+)
+
+// VOPD emits a 64-bit RDNA4 Dual-Issue instruction:
+//
+//	opX(vdstX, srcX0, vsrcX1) :: opY(vdstY, srcY0, vsrcY1)
+//
+// Hardware requirement: (vdstX & 1) != (vdstY & 1).
+func (a *Asm) VOPD(opX, vdstX, srcX0, vsrcX1, opY, vdstY, srcY0, vsrcY1 uint32) {
+	if (vdstX & 1) == (vdstY & 1) {
+		panic(fmt.Sprintf("VOPD: dst registers must have opposite parity (vdstX=v%d, vdstY=v%d)", vdstX, vdstY))
+	}
+	w0 := uint32(0xC8000000) | (opX << 22) | (opY << 17) | ((vsrcX1 & 0xFF) << 9) | (srcX0 & 0x1FF)
+	w1 := ((vdstX & 0xFF) << 24) | (((vdstY >> 1) & 0x7F) << 17) | ((vsrcY1 & 0xFF) << 9) | (srcY0 & 0x1FF)
+	a.emit(w0)
+	a.emit(w1)
+}
+
+func (a *Asm) VDualSubF32(vdstX, srcX0, vsrcX1, vdstY, srcY0, vsrcY1 uint32) {
+	a.VOPD(VOPDOpSubF32, vdstX, srcX0, vsrcX1, VOPDOpSubF32, vdstY, srcY0, vsrcY1)
+}
+
+func (a *Asm) VDualFmacF32(vdstX, srcX0, vsrcX1, vdstY, srcY0, vsrcY1 uint32) {
+	a.VOPD(VOPDOpFmacF32, vdstX, srcX0, vsrcX1, VOPDOpFmacF32, vdstY, srcY0, vsrcY1)
+}
+
+func (a *Asm) VDualFmacSubF32(vdstX, srcX0, vsrcX1, vdstY, srcY0, vsrcY1 uint32) {
+	a.VOPD(VOPDOpFmacF32, vdstX, srcX0, vsrcX1, VOPDOpSubF32, vdstY, srcY0, vsrcY1)
+}
+
+func (a *Asm) VDualMovB32(vdstX, srcX0, vdstY, srcY0 uint32) {
+	a.VOPD(VOPDOpMovB32, vdstX, srcX0, 0, VOPDOpMovB32, vdstY, srcY0, 0)
+}
+
+func (a *Asm) VDualCndMaskB32(vdstX, srcX0, vsrcX1, vdstY, srcY0, vsrcY1 uint32) {
+	a.VOPD(VOPDOpCndMaskB32, vdstX, srcX0, vsrcX1, VOPDOpCndMaskB32, vdstY, srcY0, vsrcY1)
+}
+
+func (a *Asm) VDualMinNumF32(vdstX, srcX0, vsrcX1, vdstY, srcY0, vsrcY1 uint32) {
+	a.VOPD(VOPDOpMinNumF32, vdstX, srcX0, vsrcX1, VOPDOpMinNumF32, vdstY, srcY0, vsrcY1)
+}
+
+func (a *Asm) VDualFmacAndB32(vdstX, srcX0, vsrcX1, vdstY, srcY0, vsrcY1 uint32) {
+	a.VOPD(VOPDOpFmacF32, vdstX, srcX0, vsrcX1, VOPDOpAndB32, vdstY, srcY0, vsrcY1)
+}

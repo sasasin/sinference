@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/isa"
@@ -173,8 +174,8 @@ func (e *Engine) initSealKVResources() error {
 		e.registerPipeline(e.pipeSealEnc4, "SealKVViterbiEncodeV2_4")
 	}
 	if kBits == 2 || vBits == 2 {
-		if e.pipeSealEnc2, err = e.hsaCtx.LoadSpec(isa.SealKVViterbiEncodeV2Spec(2)); err != nil {
-			return fmt.Errorf("SealKVViterbiEncodeV2(2): %w", err)
+		if e.pipeSealEnc2, err = e.hsaCtx.LoadSpec(isa.SealKVViterbiEncodeV3FastSpec(2)); err != nil {
+			return fmt.Errorf("SealKVViterbiEncodeV3Fast(2): %w", err)
 		}
 		e.registerPipeline(e.pipeSealEnc2, "SealKVViterbiEncodeV2_2")
 	}
@@ -537,6 +538,9 @@ func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, ol
 			GridStride:     kStride,
 		}
 		_ = e.hsaCtx.RecordDispatch(cb, kPipe, unsafe.Pointer(&pcEncK), uint64(uint32(unsafe.Sizeof(pcEncK))), kGrid, 1, 1)
+		if os.Getenv("SINFERENCE_SEAL_Q2_KVBAR") == "1" {
+			e.hsaCtx.RecordBarrierCompute(cb)
+		}
 
 		pcEncV := isa.SealKVViterbiPushConst{
 			ResNormAddr:    e.sealResNorm.Addr,
@@ -572,8 +576,9 @@ func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, ol
 	return nil
 }
 
-// configureSealKVQueue applies hardware queue priority and CU affinity mask to Queue 2
-// for SealKV background Viterbi sealing so main-stream GDN_HC / GDN_Proj kernels do not stall.
+// configureSealKVQueue applies hardware queue priority to Queue 2 for SealKV background
+// Viterbi sealing. Per-layer CU partitioning is performed directly in PM4_IB via SetSEMask
+// (since PM4Recorder programs COMPUTE_STATIC_THREAD_MGMT_SE0..SE3 per command buffer).
 func (e *Engine) configureSealKVQueue() error {
 	if e.kvQueue == 0 {
 		return nil
@@ -582,7 +587,7 @@ func (e *Engine) configureSealKVQueue() error {
 	if err != nil {
 		return err
 	}
-	prio := hsa.QueuePriorityNormal
+	prio := hsa.QueuePriorityLow
 	if v := os.Getenv("SINFERENCE_SEAL_Q2_PRIO"); v != "" {
 		switch v {
 		case "normal":
@@ -596,48 +601,67 @@ func (e *Engine) configureSealKVQueue() error {
 	if err := q.SetPriority(prio); err != nil {
 		return fmt.Errorf("SealKV Queue2 SetPriority(%d): %w", prio, err)
 	}
-	cuLimit := 0
-	if v := os.Getenv("SINFERENCE_SEAL_Q2_CUS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			cuLimit = n
-		}
-	}
-	nCUs := int(e.hsaCtx.Info.CUCount)
-	if nCUs <= 0 {
-		nCUs = 64
-	}
-	if cuLimit > 0 && cuLimit < nCUs {
-		nWords := (nCUs + 31) / 32
-		mask := make([]uint32, nWords)
-		// RDNA4 (gfx1201) requires CU masks aligned to 2-CU WGP pairs (bits 2*w and 2*w+1)!
-		nWGPs := nCUs / 2
-		wgpLimit := (cuLimit + 1) / 2
-		if wgpLimit < 1 {
-			wgpLimit = 1
-		}
-		if wgpLimit > nWGPs {
-			wgpLimit = nWGPs
-		}
-		for i := 0; i < wgpLimit; i++ {
-			wgp := (i * nWGPs) / wgpLimit
-			cu0 := wgp * 2
-			cu1 := cu0 + 1
-			mask[cu0/32] |= 1 << uint(cu0%32)
-			mask[cu1/32] |= 1 << uint(cu1%32)
-		}
-		if err := q.SetCUMask(mask); err != nil {
-			return fmt.Errorf("SealKV Queue2 SetCUMask(%d/%d): %w", wgpLimit*2, nCUs, err)
-		}
-	} else {
-		if err := q.SetCUMask(nil); err != nil {
-			return fmt.Errorf("SealKV Queue2 SetCUMask(clear): %w", err)
-		}
+	// Clear KFD queue-level CU mask; per-layer masking is applied via PM4Recorder.SetSEMask.
+	if err := q.SetCUMask(nil); err != nil {
+		return fmt.Errorf("SealKV Queue2 SetCUMask(clear): %w", err)
 	}
 	return nil
 }
 
+// parseSealQ2SEMask returns the hardware COMPUTE_STATIC_THREAD_MGMT_SE0..SE3 mask to apply
+// on Queue-2 SealKV background sealing for layers l < BlockCount-1.
+func parseSealQ2SEMask() ([4]uint32, bool) {
+	if raw := strings.TrimSpace(os.Getenv("SINFERENCE_SEAL_Q2_SEMASK")); raw != "" {
+		if raw == "all" || raw == "0xffffffff" || raw == "0xFFFFFFFF" {
+			return [4]uint32{0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF}, false
+		}
+		parts := strings.Split(raw, ",")
+		if len(parts) == 1 {
+			v, err := strconv.ParseUint(strings.TrimSpace(parts[0]), 0, 32)
+			if err == nil {
+				u := uint32(v)
+				return [4]uint32{u, u, u, u}, u != 0xFFFFFFFF
+			}
+		} else if len(parts) == 4 {
+			var se [4]uint32
+			ok := true
+			for i := 0; i < 4; i++ {
+				v, err := strconv.ParseUint(strings.TrimSpace(parts[i]), 0, 32)
+				if err != nil {
+					ok = false
+					break
+				}
+				se[i] = uint32(v)
+			}
+			if ok {
+				return se, true
+			}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("SINFERENCE_SEAL_Q2_CUS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			switch n {
+			case 0:
+				return [4]uint32{0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF}, false
+			case 8:
+				return [4]uint32{0x00000003, 0x00000003, 0x00000003, 0x00000003}, true
+			case 16:
+				return [4]uint32{0x00030003, 0x00030003, 0x00030003, 0x00030003}, true
+			case 24:
+				return [4]uint32{0x000F0003, 0x000F0003, 0x000F0003, 0x000F0003}, true
+			case 32:
+				return [4]uint32{0x000F000F, 0x000F000F, 0x000F000F, 0x000F000F}, true
+			}
+		}
+	}
+	// Default: symmetric 16-CU WGP partition (1 WGP/SA across all 4 SEs = 16/64 CUs),
+	// leaving 48 CUs (75%) uncontended for Queue-0 GDN_HC/GDN_Proj while finishing inside
+	// the 3-GDN-layer slack with zero waitKVPrefetch stalls.
+	return [4]uint32{0x00030003, 0x00030003, 0x00030003, 0x00030003}, true
+}
+
 // recordSealDeferredQ2 records the deferred SealBlockMean + SealViterbi4 + SealViterbi2 + KVGather
-// into e.kvCB for asynchronous CU-throttled Queue-2 execution overlapped with Layer l's MoE + next 3 GDN layers!
+// into e.kvCB for asynchronous CU-partitioned Queue-2 execution overlapped with the next 3 GDN layers!
 func (e *Engine) recordSealDeferredQ2(st *SessionState, job sealDeferredJob) (*hsa.PM4Recorder, error) {
 	if !job.active {
 		return nil, nil
@@ -646,12 +670,19 @@ func (e *Engine) recordSealDeferredQ2(st *SessionState, job sealDeferredJob) (*h
 		return nil, err
 	}
 	q2WGs := uint32(0) // unthrottled bursts finish quickly in ~15-20 ms during MoE without pinning LDS on GDN layers!
-	if v := os.Getenv("SINFERENCE_SEAL_Q2_WGS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			q2WGs = uint32(n)
+	if job.layer < e.Cfg.BlockCount-1 {
+		if v := os.Getenv("SINFERENCE_SEAL_Q2_WGS"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				q2WGs = uint32(n)
+			}
 		}
 	}
 	e.hsaCtx.BeginCmd(e.kvCB)
+	if job.layer < e.Cfg.BlockCount-1 {
+		if se, active := parseSealQ2SEMask(); active {
+			e.kvCB.SetSEMask(se[0], se[1], se[2], se[3])
+		}
+	}
 	if err := e.cmdSealEncodeRange(e.kvCB, st, job.layer, job.oldSealed, job.targetSealed, e.sealStageKV.Addr, job.stageBasePos, job.stageT, false, q2WGs); err != nil {
 		return nil, err
 	}

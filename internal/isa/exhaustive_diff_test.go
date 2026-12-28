@@ -1760,8 +1760,18 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			ks := allocHost(t, maxPages*2*4*4)
 			vc := allocHost(t, maxPages*2*4*32*4)
 			vs := allocHost(t, maxPages*2*4*4)
-			kV2, _ := exe.ResolveKernel(fmt.Sprintf("sealkv_viterbi_v2_%db", bits))
-			kV3, _ := exe.ResolveKernel(fmt.Sprintf("sealkv_viterbi_v3fast_%db", bits))
+			kV2, err := exe.ResolveKernel(fmt.Sprintf("sealkv_viterbi_v2_mw_%db", bits))
+			if err != nil {
+				t.Fatal(err)
+			}
+			kV3, err := exe.ResolveKernel(fmt.Sprintf("sealkv_viterbi_v3fast_mw_%db", bits))
+			if err != nil {
+				t.Fatal(err)
+			}
+			vitLocalX := uint32(64)
+			if bits == 2 {
+				vitLocalX = 128
+			}
 			pcV2K := SealKVViterbiPushConst{
 				ResNormAddr: bResNorm.Addr, ResScaleAddr: bResSc.Addr, CodebookAddr: bCB.Addr,
 				CacheCodeAddr: kcV2.Addr, CacheScaleAddr: ksV2.Addr, PageToSlotAddr: bP2S.Addr,
@@ -1775,9 +1785,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			pcV3V.CacheScaleAddr = vs.Addr
 			pcV3V.Side = 1
 			rec.Reset()
-			rec.DispatchDirectArgs(kV2, 32, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV2K), uint64(unsafe.Sizeof(pcV2K)))
-			rec.DispatchDirectArgs(kV3, 32, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3K), uint64(unsafe.Sizeof(pcV3K)))
-			rec.DispatchDirectArgs(kV3, 32, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3V), uint64(unsafe.Sizeof(pcV3V)))
+			rec.DispatchDirectArgs(kV2, vitLocalX, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV2K), uint64(unsafe.Sizeof(pcV2K)))
+			rec.DispatchDirectArgs(kV3, vitLocalX, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3K), uint64(unsafe.Sizeof(pcV3K)))
+			rec.DispatchDirectArgs(kV3, vitLocalX, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3V), uint64(unsafe.Sizeof(pcV3V)))
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)
 			}

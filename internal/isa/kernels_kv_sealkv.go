@@ -31,6 +31,10 @@ type SealKVPrepPushConst struct {
 // storing exact FP16x2 rotated K'/V' into SinkKV (pos < 128), WinKV ring (pos & 511), and optional StageKV.
 // Grid = (4, T, 1) [8 heads/WG], local_size_x = 256.
 func QSANormRoPEKVSealPrepSpec() rdna4.KernelSpec {
+	return BuildQSANormRoPEKVSealPrepRawSpec()
+}
+
+func qsaNormRoPEKVSealPrepIRSpec() rdna4.KernelSpec {
 	const localX = 256
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
