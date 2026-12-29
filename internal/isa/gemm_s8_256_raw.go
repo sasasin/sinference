@@ -17,6 +17,10 @@ import (
 //   - Ping/pong double-buffered LDS reads overlapping 4x GlobalLoadB128 prefetches
 //   - 128-bit coalesced LDS-staged epilogue stores for both F32 (normal/accum) and FP16
 func BuildGemmS8ProdSpec(per256 bool) rdna4.KernelSpec {
+	return buildGemmS8ProdSpecTH(per256, rdna4.THDefault, rdna4.THDefault)
+}
+
+func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 	name := "GemmS8_128x128_Row"
 	if per256 {
 		name = "GemmS8_128x128_256"
@@ -235,10 +239,10 @@ func BuildGemmS8ProdSpec(per256 bool) rdna4.KernelSpec {
 
 	// Issue PROLOGUE global loads (k=0) right now to hide latency behind setup & accumulator zeroing!
 	a.SClause(3)
-	a.GlobalLoadB128Ex(vPrefA0, vXOff0, sXLo, 0, rdna4.THDefault, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(vPrefA1, vXOff1, sXLo, 0, rdna4.THDefault, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(vPrefB0, vWOff0, sWLo, 0, rdna4.THDefault, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(vPrefB1, vWOff1, sWLo, 0, rdna4.THDefault, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefA0, vXOff0, sXLo, 0, thX, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefA1, vXOff1, sXLo, 0, thX, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefB0, vWOff0, sWLo, 0, thW, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefB1, vWOff1, sWLo, 0, thW, rdna4.ScopeCU)
 
 	// Precompute smReadA & smReadB while prologue loads are in flight
 	// subID = lid >> 5 (0..7), subM = subID >> 2 (0..1), subN = subID & 3 (0..3)
@@ -375,10 +379,10 @@ func BuildGemmS8ProdSpec(per256 bool) rdna4.KernelSpec {
 		a.SAddCoU32(sWLo, sWLo, rdna4.SImm(64))
 		a.SAddCoCiU32(sWHi, sWHi, rdna4.SImm(0))
 		a.SClause(3)
-		a.GlobalLoadB128Ex(vPrefA0, vXOff0, sXLo, 0, rdna4.THDefault, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(vPrefA1, vXOff1, sXLo, 0, rdna4.THDefault, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(vPrefB0, vWOff0, sWLo, 0, rdna4.THDefault, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(vPrefB1, vWOff1, sWLo, 0, rdna4.THDefault, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPrefA0, vXOff0, sXLo, 0, thX, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPrefA1, vXOff1, sXLo, 0, thX, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPrefB0, vWOff0, sWLo, 0, thW, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPrefB1, vWOff1, sWLo, 0, thW, rdna4.ScopeCU)
 	}
 
 	emitCommitLDS := func() {

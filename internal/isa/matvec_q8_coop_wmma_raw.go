@@ -194,8 +194,8 @@ func BuildMatVecQ8SoACoopV4WMMARawSpec() rdna4.KernelSpec {
 
 	emitLoadW256 := func(q0, q1, d0, d1 uint32) {
 		a.SClause(3)
-		a.GlobalLoadB128Ex(q0, vQsOff, sWQsLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(q1, vQsOff, sWQsLo, 128, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(q0, vQsOff, sWQsLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(q1, vQsOff, sWQsLo, 128, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.GlobalLoadU16(d0, vScOff, sWScLo, 0)
 		a.GlobalLoadU16(d1, vScOff, sWScLo, 8)
 	}

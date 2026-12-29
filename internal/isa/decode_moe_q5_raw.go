@@ -164,10 +164,10 @@ func BuildMoEUniqDownV2Q50RawSpec() rdna4.KernelSpec {
 	a.SMovB32(sSaveExec2, rdna4.RegVccLo)
 
 	emitLoadPair := func(sAddrLo uint32, tag string) {
-		a.GlobalLoadB128Ex(vP0, vLdOff0, sAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vP0, vLdOff0, sAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.SAndSaveExecB32(sSaveExec, sSaveExec2)
 		a.SCBranchExecZ(tag)
-		a.GlobalLoadB128Ex(vPLast, vLdOff1, sAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPLast, vLdOff1, sAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.Label(tag)
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}

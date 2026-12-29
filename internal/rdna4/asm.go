@@ -98,8 +98,14 @@ const (
 	THLoadNT       uint32 = 1 // TH_LOAD_NT (non-temporal streaming load)
 	THLoadHT       uint32 = 2 // TH_LOAD_HT (high-temporal)
 	THLoadLU       uint32 = 3 // TH_LOAD_LU (last-use)
+	THLoadNTRT     uint32 = 4 // TH_LOAD_NT_RT (L0/L1 non-temporal, L2 regular)
+	THLoadRTNT     uint32 = 5 // TH_LOAD_RT_NT (L0/L1 regular, L2 non-temporal)
+	THLoadNTHT     uint32 = 6 // TH_LOAD_NT_HT (L0/L1 non-temporal, L2 high-temporal)
 	THStoreNT      uint32 = 1 // TH_STORE_NT (non-temporal streaming store)
 	THStoreHT      uint32 = 2 // TH_STORE_HT
+	THStoreNTRT    uint32 = 4 // TH_STORE_NT_RT (L0/L1 non-temporal, L2 regular)
+	THStoreRTNT    uint32 = 5 // TH_STORE_RT_NT (L0/L1 regular, L2 non-temporal)
+	THStoreNTHT    uint32 = 6 // TH_STORE_NT_HT (L0/L1 non-temporal, L2 high-temporal)
 	THAtomicReturn uint32 = 1 // TH_ATOMIC_RETURN (returns old value into vdst)
 )
 
@@ -635,6 +641,9 @@ func (a *Asm) GlobalLoadI8(vdst, vaddr, sbase uint32, off int32) {
 }
 func (a *Asm) GlobalLoadU16(vdst, vaddr, sbase uint32, off int32) {
 	a.vglobalLoad(0x12, vdst, vaddr, sbase, off, THDefault, ScopeCU)
+}
+func (a *Asm) GlobalLoadU16Ex(vdst, vaddr, sbase uint32, off int32, th, scope uint32) {
+	a.vglobalLoad(0x12, vdst, vaddr, sbase, off, th, scope)
 }
 func (a *Asm) GlobalLoadI16(vdst, vaddr, sbase uint32, off int32) {
 	a.vglobalLoad(0x13, vdst, vaddr, sbase, off, THDefault, ScopeCU)

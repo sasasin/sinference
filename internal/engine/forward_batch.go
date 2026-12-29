@@ -90,6 +90,10 @@ func (e *Engine) shard2ExpertPtrs(layer int, eid uint64) (unsafe.Pointer, unsafe
 // cmdMatVecBatch dispatches Y[0..T-1] = scale * W @ X[0..T-1] using Phase 4 optimized batched shaders.
 // For T >= 2 (T=2..16), large Q8_0 SoA & Q6_K matrices automatically route to Wave32 16x16x16 CoopMatrix MMVQ (ONE pass over W!).
 func (e *Engine) cmdMatVecBatch(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA uint64, batchT int, scale float32, accum uint32) {
+	if batchT <= 8 && (gt.typ == gguf.TypeQ6_K || gt.typ == gguf.TypeQ8_0) {
+		cb.SetResourceLimits(hsa.MakeResourceLimits(224, 0))
+		defer cb.SetResourceLimits(0)
+	}
 	l1, l2 := e.lutFor(gt.typ)
 	if batchT == 1 && gt.typ == gguf.TypeQ6_K && gt.cols%512 == 0 {
 		pc := isa.MatVecPushConst{

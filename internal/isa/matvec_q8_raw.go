@@ -30,6 +30,10 @@ func BuildMatVecQ8SoACoopRawSpec(name string) rdna4.KernelSpec {
 }
 
 func buildMatVecQ8SoARawCore(name string, rowsPerWave, maxT int, dynamicT bool) rdna4.KernelSpec {
+	return buildMatVecQ8SoARawCoreTH(name, rowsPerWave, maxT, dynamicT, rdna4.THLoadRTNT, rdna4.THDefault)
+}
+
+func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool, thW, thX uint32) rdna4.KernelSpec {
 	useSmemX := dynamicT
 	const (
 		sWLo, sWHi       = 4, 5
@@ -206,8 +210,8 @@ func buildMatVecQ8SoARawCore(name string, rowsPerWave, maxT int, dynamicT bool) 
 
 	emitLoad512 := func(q0, q1, d0, d1 uint32) {
 		a.SClause(3)
-		a.GlobalLoadB128Ex(q0, vQsOff, sQs0Lo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(q1, vQsOff, sQs1Lo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(q0, vQsOff, sQs0Lo, 0, thW, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(q1, vQsOff, sQs1Lo, 0, thW, rdna4.ScopeCU)
 		a.GlobalLoadU16(d0, vScOff, sSc0Lo, 0)
 		a.GlobalLoadU16(d1, vScOff, sSc1Lo, 0)
 	}
@@ -644,10 +648,10 @@ func buildMatVecQ8SoARawCore(name string, rowsPerWave, maxT int, dynamicT bool) 
 
 		if maxT == 1 {
 			a.SClause(3)
-			a.GlobalLoadB128(vX0+0, vXOff, sCurXLo, 0)
-			a.GlobalLoadB128(vX0+4, vXOff, sCurXLo, 16)
-			a.GlobalLoadB128(vX0+8, vXOff, sCurXLo, 32)
-			a.GlobalLoadB128(vX0+12, vXOff, sCurXLo, 48)
+			a.GlobalLoadB128Ex(vX0+0, vXOff, sCurXLo, 0, thX, rdna4.ScopeCU)
+			a.GlobalLoadB128Ex(vX0+4, vXOff, sCurXLo, 16, thX, rdna4.ScopeCU)
+			a.GlobalLoadB128Ex(vX0+8, vXOff, sCurXLo, 32, thX, rdna4.ScopeCU)
+			a.GlobalLoadB128Ex(vX0+12, vXOff, sCurXLo, 48, thX, rdna4.ScopeCU)
 
 			a.SCmpEqU32(sHasNext, rdna4.SImm(0))
 			a.SCBranchSCC1("t1_skip_pref")

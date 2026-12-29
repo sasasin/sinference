@@ -538,8 +538,8 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 
 	emitLoadW256 := func(vDst, sAddrLo uint32) {
 		a.SClause(1)
-		a.GlobalLoadB128Ex(vDst+0, vOff0, sAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(vDst+4, vOff0, sAddrLo, 512, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vDst+0, vOff0, sAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vDst+4, vOff0, sAddrLo, 512, rdna4.THLoadRTNT, rdna4.ScopeCU)
 	}
 
 	// Cooperative load of up to 8 tokens (tStart..tStart+7) x 256 floats per K-half into smemX[kHalf*8192]!

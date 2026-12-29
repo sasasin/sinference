@@ -180,10 +180,10 @@ func BuildMoEUniqDownV2IQ4NLFastRawSpec(pairsPerWave uint32) rdna4.KernelSpec {
 	a.SMovB32(sSaveExec2, rdna4.RegVccLo)
 
 	emitLoadPair := func(tag string) {
-		a.GlobalLoadB128Ex(vP0, vLdOff0, sDAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vP0, vLdOff0, sDAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.SAndSaveExecB32(sSaveExec, sSaveExec2)
 		a.SCBranchExecZ(tag)
-		a.GlobalLoadB128Ex(vPLast, vLdOff1, sDAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPLast, vLdOff1, sDAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.Label(tag)
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
@@ -587,10 +587,10 @@ func BuildMoEUniqDownV2Q20FastRawSpec(quadsPerWave uint32, valuUnpack bool) rdna
 	a.SMovB32(sSaveExec2, rdna4.RegVccLo)
 
 	emitLoadQuad := func(tag string) {
-		a.GlobalLoadB128Ex(vP0, vLdOff0, sDAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vP0, vLdOff0, sDAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.SAndSaveExecB32(sSaveExec, sSaveExec2)
 		a.SCBranchExecZ(tag)
-		a.GlobalLoadB128Ex(vPLast, vLdOff1, sDAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPLast, vLdOff1, sDAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.Label(tag)
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
@@ -1003,13 +1003,13 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 	a.VLshlrevB32(vSaveOff1, rdna4.SImm(4), vSaveOff1)
 
 	a.SClause(1)
-	a.GlobalLoadB128Ex(vCurLutG, vSaveOff0, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(vCurLutU, vSaveOff0, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vCurLutG, vSaveOff0, sGAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vCurLutU, vSaveOff0, sUAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 	a.SAndSaveExecB32(sTmp1, sSaveExec2)
 	a.SCBranchExecZ("skip_ld1")
 	a.SClause(1)
-	a.GlobalLoadB128Ex(vPrBuf0, vSaveOff1, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(vPrBuf1, vSaveOff1, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrBuf0, vSaveOff1, sGAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrBuf1, vSaveOff1, sUAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 	a.Label("skip_ld1")
 	a.SMovB32(rdna4.RegExecLo, sTmp1)
 
@@ -1268,16 +1268,16 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 		a.SAndSaveExecB32(sTmp1, sSaveExec)
 		a.SCBranchExecZ("skip_nxt_ld0")
 		a.SClause(1)
-		a.GlobalLoadB128Ex(vCurLutG, vSaveOff0, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(vCurLutU, vSaveOff0, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vCurLutG, vSaveOff0, sGAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vCurLutU, vSaveOff0, sUAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.Label("skip_nxt_ld0")
 		a.SMovB32(rdna4.RegExecLo, sTmp1)
 
 		a.SAndSaveExecB32(sTmp1, sSaveExec2)
 		a.SCBranchExecZ("skip_nxt_ld1")
 		a.SClause(1)
-		a.GlobalLoadB128Ex(vPrBuf0, vSaveOff1, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(vPrBuf1, vSaveOff1, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPrBuf0, vSaveOff1, sGAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPrBuf1, vSaveOff1, sUAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.Label("skip_nxt_ld1")
 		a.SMovB32(rdna4.RegExecLo, sTmp1)
 		a.Label("skip_next_grp_pref")

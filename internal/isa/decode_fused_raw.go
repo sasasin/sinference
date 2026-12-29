@@ -139,7 +139,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 
 	emitLoad2048 := func(q, d uint32) {
 		a.SClause(1)
-		a.GlobalLoadB128Ex(q, vQsOff, sQsLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(q, vQsOff, sQsLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.GlobalLoadU16(d, vScOff, sScLo, 0)
 	}
 	emitDecodeWord := func(w uint32) {
@@ -576,7 +576,7 @@ func BuildDecodeHCUpMixRawSpec(batchT int, writeHostX bool) rdna4.KernelSpec {
 	emitLoadRow320 := func(q, d uint32) {
 		a.SMovB32(rdna4.RegExecLo, sMask20)
 		a.SClause(1)
-		a.GlobalLoadB128Ex(q, vQsOff, sQsLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(q, vQsOff, sQsLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.GlobalLoadU16(d, vScOff, sScLo, 0)
 		a.SMovB32(rdna4.RegExecLo, rdna4.SNeg(-1))
 	}
@@ -876,10 +876,10 @@ func BuildDecodeRouterShDotRawSpec(batchT int) rdna4.KernelSpec {
 
 	// Prologue: load iter 0 weights for BOTH row0 & row1 (1024 B/row = 2x B128/row -> 4x B128!)
 	a.SClause(3)
-	a.GlobalLoadB128Ex(vPrefW0+0, vOff0, sWRow0Lo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(vPrefW0+4, vOff0, sWRow0Lo, 512, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(vPrefW1+0, vOff0, sWRow1Lo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(vPrefW1+4, vOff0, sWRow1Lo, 512, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefW0+0, vOff0, sWRow0Lo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefW0+4, vOff0, sWRow0Lo, 512, rdna4.THLoadRTNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefW1+0, vOff0, sWRow1Lo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefW1+4, vOff0, sWRow1Lo, 512, rdna4.THLoadRTNT, rdna4.ScopeCU)
 
 	// 10 unrolled iterations x 256 floats (1024 B/iter) = 2560 floats!
 	for iter := uint32(0); iter < 10; iter++ {
@@ -912,10 +912,10 @@ func BuildDecodeRouterShDotRawSpec(batchT int) rdna4.KernelSpec {
 		if iter < 9 && batchT <= 2 {
 			nxtOff := int32((iter + 1) * 1024)
 			a.SClause(3)
-			a.GlobalLoadB128Ex(vPrefW0+0, vOff0, sWRow0Lo, nxtOff, rdna4.THLoadNT, rdna4.ScopeCU)
-			a.GlobalLoadB128Ex(vPrefW0+4, vOff0, sWRow0Lo, nxtOff+512, rdna4.THLoadNT, rdna4.ScopeCU)
-			a.GlobalLoadB128Ex(vPrefW1+0, vOff0, sWRow1Lo, nxtOff, rdna4.THLoadNT, rdna4.ScopeCU)
-			a.GlobalLoadB128Ex(vPrefW1+4, vOff0, sWRow1Lo, nxtOff+512, rdna4.THLoadNT, rdna4.ScopeCU)
+			a.GlobalLoadB128Ex(vPrefW0+0, vOff0, sWRow0Lo, nxtOff, rdna4.THLoadRTNT, rdna4.ScopeCU)
+			a.GlobalLoadB128Ex(vPrefW0+4, vOff0, sWRow0Lo, nxtOff+512, rdna4.THLoadRTNT, rdna4.ScopeCU)
+			a.GlobalLoadB128Ex(vPrefW1+0, vOff0, sWRow1Lo, nxtOff, rdna4.THLoadRTNT, rdna4.ScopeCU)
+			a.GlobalLoadB128Ex(vPrefW1+4, vOff0, sWRow1Lo, nxtOff+512, rdna4.THLoadRTNT, rdna4.ScopeCU)
 			a.SWaitLoadCnt(4) // waits ONLY for X[0] (& X[1] & vShW)!
 		} else {
 			a.SWaitLoadCnt(0)
@@ -954,10 +954,10 @@ func BuildDecodeRouterShDotRawSpec(batchT int) rdna4.KernelSpec {
 				if iter < 9 && int(t+1) == batchT-1 {
 					nxtOff := int32((iter + 1) * 1024)
 					a.SClause(3)
-					a.GlobalLoadB128Ex(vPrefW0+0, vOff0, sWRow0Lo, nxtOff, rdna4.THLoadNT, rdna4.ScopeCU)
-					a.GlobalLoadB128Ex(vPrefW0+4, vOff0, sWRow0Lo, nxtOff+512, rdna4.THLoadNT, rdna4.ScopeCU)
-					a.GlobalLoadB128Ex(vPrefW1+0, vOff0, sWRow1Lo, nxtOff, rdna4.THLoadNT, rdna4.ScopeCU)
-					a.GlobalLoadB128Ex(vPrefW1+4, vOff0, sWRow1Lo, nxtOff+512, rdna4.THLoadNT, rdna4.ScopeCU)
+					a.GlobalLoadB128Ex(vPrefW0+0, vOff0, sWRow0Lo, nxtOff, rdna4.THLoadRTNT, rdna4.ScopeCU)
+					a.GlobalLoadB128Ex(vPrefW0+4, vOff0, sWRow0Lo, nxtOff+512, rdna4.THLoadRTNT, rdna4.ScopeCU)
+					a.GlobalLoadB128Ex(vPrefW1+0, vOff0, sWRow1Lo, nxtOff, rdna4.THLoadRTNT, rdna4.ScopeCU)
+					a.GlobalLoadB128Ex(vPrefW1+4, vOff0, sWRow1Lo, nxtOff+512, rdna4.THLoadRTNT, rdna4.ScopeCU)
 				}
 			}
 			for k := uint32(0); k < 8; k++ {
@@ -1089,8 +1089,8 @@ func buildDecodeRouterShDotT1FastRawSpec() rdna4.KernelSpec {
 
 	// Prologue: prefetch iter 0 weight
 	a.SClause(1)
-	a.GlobalLoadB128Ex(vPrefW+0, vOff0, sWRowLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(vPrefW+4, vOff0, sWRowLo, 512, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefW+0, vOff0, sWRowLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefW+4, vOff0, sWRowLo, 512, rdna4.THLoadRTNT, rdna4.ScopeCU)
 
 	for iter := uint32(0); iter < 10; iter++ {
 		baseOff := int32(iter * 1024)
@@ -1116,8 +1116,8 @@ func buildDecodeRouterShDotT1FastRawSpec() rdna4.KernelSpec {
 		if iter < 9 {
 			nxtOff := int32((iter + 1) * 1024)
 			a.SClause(1)
-			a.GlobalLoadB128Ex(vPrefW+0, vOff0, sWRowLo, nxtOff, rdna4.THLoadNT, rdna4.ScopeCU)
-			a.GlobalLoadB128Ex(vPrefW+4, vOff0, sWRowLo, nxtOff+512, rdna4.THLoadNT, rdna4.ScopeCU)
+			a.GlobalLoadB128Ex(vPrefW+0, vOff0, sWRowLo, nxtOff, rdna4.THLoadRTNT, rdna4.ScopeCU)
+			a.GlobalLoadB128Ex(vPrefW+4, vOff0, sWRowLo, nxtOff+512, rdna4.THLoadRTNT, rdna4.ScopeCU)
 			a.SWaitLoadCnt(2) // waits for X (and shW on wave 0)!
 		} else {
 			a.SWaitLoadCnt(0)
