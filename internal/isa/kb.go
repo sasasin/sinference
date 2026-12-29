@@ -67,6 +67,15 @@ func NewKB(name string, localX uint32, pcTypes, pcOffs []uint32) *KB {
 	return kb
 }
 
+// EnableDirectUserSGPR opts this kernel into passing <= 64 B kernargs directly via
+// COMPUTE_USER_DATA_0..15 (PM4_IB only), eliminating the initial s_load + s_wait_kmcnt(0).
+func (kb *KB) EnableDirectUserSGPR() {
+	if kb.B.KernargSize == 0 || kb.B.KernargSize > 64 {
+		panic(fmt.Sprintf("isa.KB.EnableDirectUserSGPR(%s): KernargSize=%d exceeds 64 B", kb.B.Name, kb.B.KernargSize))
+	}
+	kb.B.DirectUserSGPR = true
+}
+
 func (kb *KB) Build() rdna4.KernelSpec {
 	if len(kb.pcTypes) != len(kb.pcOffs) {
 		panic(fmt.Sprintf("isa.KB.Build(%s): pcTypes len %d != pcOffs len %d", kb.B.Name, len(kb.pcTypes), len(kb.pcOffs)))

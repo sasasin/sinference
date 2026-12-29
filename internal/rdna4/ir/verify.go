@@ -30,6 +30,11 @@ func (b *Builder) Verify() error {
 	if b.KernargSize%4 != 0 || b.KernargSize > rdna4.MaxKernargBytes {
 		return fmt.Errorf("ir.Verify(%s): invalid KernargSize=%d", b.Name, b.KernargSize)
 	}
+	if b.DirectUserSGPR {
+		if b.KernargSize == 0 || b.KernargSize > 64 {
+			return fmt.Errorf("ir.Verify(%s): DirectUserSGPR requires 0 < KernargSize <= 64, got %d", b.Name, b.KernargSize)
+		}
+	}
 
 	v := &verifier{
 		b:          b,
@@ -121,6 +126,14 @@ func (v *verifier) verifyInst(in *Inst, nonUniformDepth, loopDepth int, dryRun b
 		}
 		if b.KernargSize > 0 && in.ImmU32+sz > b.KernargSize {
 			return fmt.Errorf("ir.Verify(%s): OpArgLoad offset=%d size=%d exceeds KernargSize=%d", b.Name, in.ImmU32, sz, b.KernargSize)
+		}
+		if b.DirectUserSGPR {
+			if in.ImmU32%4 != 0 {
+				return fmt.Errorf("ir.Verify(%s): DirectUserSGPR OpArgLoad offset=%d not 4-byte aligned", b.Name, in.ImmU32)
+			}
+			if sz == 8 && in.ImmU32%8 != 0 {
+				return fmt.Errorf("ir.Verify(%s): DirectUserSGPR 64-bit OpArgLoad offset=%d not 8-byte aligned", b.Name, in.ImmU32)
+			}
 		}
 		dstNU = false
 

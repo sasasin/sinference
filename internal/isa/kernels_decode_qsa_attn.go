@@ -328,6 +328,7 @@ func QSAAttentionSpec() rdna4.KernelSpec {
 	kb := NewKB("qsa_attention", localX,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32},
 		[]uint32{0, 8, 16, 24, 32, 40, 48, 56, 60})
+	kb.EnableDirectUserSGPR()
 	smemRed := kb.DeclareSharedF32(8)
 
 	vMax := kb.DeclareLocal(ir.TF32, kb.F32(-1e30))
@@ -814,6 +815,7 @@ func QSAAttentionGQASplitKVReduceSpec() rdna4.KernelSpec {
 	kb := NewKB("qsa_attn_gqa_splitkv_reduce", localX,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32},
 		[]uint32{0, 8, 16, 24, 28})
+	kb.EnableDirectUserSGPR()
 
 	smemW := kb.DeclareSharedF32(32)
 	vAcc := kb.DeclareLocal(ir.TF32, kb.CF0)

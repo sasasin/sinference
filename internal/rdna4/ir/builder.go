@@ -14,6 +14,7 @@ type Builder struct {
 	EnableWGIdY            bool
 	EnableWGIdZ            bool
 	WGPModeZero            bool
+	DirectUserSGPR         bool // pass <=64 B kernargs directly in COMPUTE_USER_DATA_0..15 (PM4_IB only)
 	AllowNonUniformBarrier bool // explicit escape hatch if a kernel proves uniformity externally
 
 	vals       []valMeta // 1-based (index 0 unused)

@@ -87,4 +87,56 @@ func TestValidateKernelSpecHardwareLimits(t *testing.T) {
 	if _, err := BuildMultiHSACOSafe([]KernelSpec{base, base}); err == nil || !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("expected duplicate kernel name error, got: %v", err)
 	}
+
+	// Standard spec must keep DirectUserSGPR == 0 in InspectKD.
+	elfStd, err := BuildHSACOSafe(base)
+	if err != nil {
+		t.Fatalf("BuildHSACOSafe std failed: %v", err)
+	}
+	kdStd, err := InspectKD(elfStd, base.Name+".kd")
+	if err != nil {
+		t.Fatalf("InspectKD std failed: %v", err)
+	}
+	if kdStd.DirectUserSGPR != 0 || kdStd.UserSGPRCount != 2 {
+		t.Fatalf("unexpected std DirectUserSGPR=%d UserSGPRCount=%d", kdStd.DirectUserSGPR, kdStd.UserSGPRCount)
+	}
+
+	// DirectUserSGPR validation and KD encoding
+	direct := base
+	direct.Name = "ok_direct_8"
+	direct.DirectUserSGPR = 8
+	direct.KernargSize = 32
+	elfDirect, err := BuildHSACOSafe(direct)
+	if err != nil {
+		t.Fatalf("BuildHSACOSafe direct failed: %v", err)
+	}
+	kd, err := InspectKD(elfDirect, "ok_direct_8.kd")
+	if err != nil {
+		t.Fatalf("InspectKD direct failed: %v", err)
+	}
+	if kd.UserSGPRCount != 8 || kd.DirectUserSGPR != 8 || (kd.Rsrc2&0x3E) != (8<<1) {
+		t.Fatalf("unexpected direct UserSGPRCount=%d DirectUserSGPR=%d Rsrc2=0x%08x", kd.UserSGPRCount, kd.DirectUserSGPR, kd.Rsrc2)
+	}
+	if kd.Rsrc2&0x80 == 0 {
+		t.Fatalf("expected TGID_X_EN set in Rsrc2=0x%08x", kd.Rsrc2)
+	}
+
+	// DirectUserSGPR > 16 must fail
+	badDirect := direct
+	badDirect.DirectUserSGPR = 17
+	if err := ValidateKernelSpec(badDirect); err == nil || !strings.Contains(err.Error(), "DirectUserSGPR") {
+		t.Fatalf("expected DirectUserSGPR > 16 error, got: %v", err)
+	}
+	// KernargSize > DirectUserSGPR*4 must fail
+	badSize := direct
+	badSize.KernargSize = 40
+	if err := ValidateKernelSpec(badSize); err == nil || !strings.Contains(err.Error(), "DirectUserSGPR*4") {
+		t.Fatalf("expected KernargSize > DirectUserSGPR*4 error, got: %v", err)
+	}
+	// SGPRCount < DirectUserSGPR must fail
+	badSGPR := direct
+	badSGPR.SGPRCount = 6
+	if err := ValidateKernelSpec(badSGPR); err == nil || !strings.Contains(err.Error(), "SGPRCount") {
+		t.Fatalf("expected SGPRCount < DirectUserSGPR error, got: %v", err)
+	}
 }

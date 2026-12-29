@@ -246,7 +246,7 @@ func (r *PM4Recorder) ensureStaticSHRegs() {
 	r.initedStatic = true
 }
 
-func (r *PM4Recorder) bindKernel(k *Kernel, wgX, wgY, wgZ uint32, kernargVA uint64) {
+func (r *PM4Recorder) bindKernelNoUserData(k *Kernel, wgX, wgY, wgZ uint32) {
 	r.ensureStaticSHRegs()
 	if r.lastEntryVA != k.EntryVA {
 		codeAddr := k.EntryVA >> 8
@@ -266,7 +266,27 @@ func (r *PM4Recorder) bindKernel(k *Kernel, wgX, wgY, wgZ uint32, kernargVA uint
 		r.setSHReg(shComputeNumThreadX, wgX, wgY, wgZ)
 		r.lastWGX, r.lastWGY, r.lastWGZ = wgX, wgY, wgZ
 	}
+}
+
+func (r *PM4Recorder) bindKernel(k *Kernel, wgX, wgY, wgZ uint32, kernargVA uint64) {
+	r.bindKernelNoUserData(k, wgX, wgY, wgZ)
 	r.setSHReg(shComputeUserData0, uint32(kernargVA), uint32(kernargVA>>32))
+}
+
+func (r *PM4Recorder) bindKernelDirect(k *Kernel, wgX, wgY, wgZ uint32, argsPtr unsafe.Pointer, argsSize uint64) {
+	r.bindKernelNoUserData(k, wgX, wgY, wgZ)
+	n := int(k.DirectUserSGPR)
+	var dwords [16]uint32
+	if argsSize > 0 && argsPtr != nil {
+		copyBytes := int(argsSize)
+		if copyBytes > n*4 {
+			copyBytes = n * 4
+		}
+		dst := unsafe.Slice((*byte)(unsafe.Pointer(&dwords[0])), copyBytes)
+		src := unsafe.Slice((*byte)(argsPtr), copyBytes)
+		copy(dst, src)
+	}
+	r.setSHReg(shComputeUserData0, dwords[:n]...)
 }
 
 // WriteData32 emits PACKET3_WRITE_DATA to write a 32-bit value directly from the CP.
@@ -432,6 +452,9 @@ func (r *PM4Recorder) DispatchDirectArgsPtr(k *Kernel, wgX, wgY, wgZ, gridWGX, g
 	if err := validateDispatchArgs(k, wgX, wgY, wgZ, argsPtr, argsSize); err != nil {
 		return nil, err
 	}
+	if k.DirectUserSGPR > 0 {
+		return nil, fmt.Errorf("hsa.PM4Recorder(%s): DispatchDirectArgsPtr unsupported for DirectUserSGPR=%d kernels (use DispatchDirectArgs)", k.Name, k.DirectUserSGPR)
+	}
 	p, va, err := r.Arena.Write(argsPtr, argsSize)
 	if err != nil {
 		return nil, err
@@ -441,8 +464,19 @@ func (r *PM4Recorder) DispatchDirectArgsPtr(k *Kernel, wgX, wgY, wgZ, gridWGX, g
 }
 
 // DispatchDirectArgs copies argsSize bytes from argsPtr into the recorder's KernargArena
-// and records a direct compute dispatch.
+// (or directly into COMPUTE_USER_DATA_0..15 for DirectUserSGPR kernels) and records a direct dispatch.
 func (r *PM4Recorder) DispatchDirectArgs(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ uint32, argsPtr unsafe.Pointer, argsSize uint64) error {
+	if k != nil && k.DirectUserSGPR > 0 {
+		if err := validateDispatchArgs(k, wgX, wgY, wgZ, argsPtr, argsSize); err != nil {
+			return err
+		}
+		if k.DirectUserSGPR > 16 {
+			return fmt.Errorf("hsa.PM4Recorder(%s): DirectUserSGPR=%d exceeds hardware limit 16", k.Name, k.DirectUserSGPR)
+		}
+		r.bindKernelDirect(k, wgX, wgY, wgZ, argsPtr, argsSize)
+		r.emit(pm4Pkt3Compute(pkt3DispatchDirect, 4), gridWGX, gridWGY, gridWGZ, r.curDispatchInitiator())
+		return nil
+	}
 	_, err := r.DispatchDirectArgsPtr(k, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ, argsPtr, argsSize)
 	return err
 }
@@ -467,6 +501,19 @@ func (r *PM4Recorder) DispatchIndirectArgs(k *Kernel, wgX, wgY, wgZ uint32, indi
 	}
 	if indirectBufAddr == 0 {
 		return fmt.Errorf("hsa.PM4Recorder(%s): indirectBufAddr is 0", k.Name)
+	}
+	if k.DirectUserSGPR > 0 {
+		if k.DirectUserSGPR > 16 {
+			return fmt.Errorf("hsa.PM4Recorder(%s): DirectUserSGPR=%d exceeds hardware limit 16", k.Name, k.DirectUserSGPR)
+		}
+		r.bindKernelDirect(k, wgX, wgY, wgZ, argsPtr, argsSize)
+		r.emit(
+			pm4Pkt3Compute(pkt3DispatchIndirect, 3),
+			uint32(indirectBufAddr&0xFFFFFFFF),
+			uint32(indirectBufAddr>>32),
+			r.curDispatchInitiator(),
+		)
+		return nil
 	}
 	_, va, err := r.Arena.Write(argsPtr, argsSize)
 	if err != nil {

@@ -66,18 +66,27 @@ func (b *Builder) Compile() (rdna4.KernelSpec, error) {
 		wgpModeZero = false
 	}
 
+	var directN uint32
+	if b.DirectUserSGPR {
+		directN = b.KernargSize / 4
+		if sgpr < directN {
+			sgpr = (directN + 7) &^ 7
+		}
+	}
+
 	spec := rdna4.KernelSpec{
-		Name:          b.Name,
-		VGPRCount:     vgpr,
-		SGPRCount:     sgpr,
-		LDSBytes:      b.ldsBytes,
-		KernargSize:   b.KernargSize,
-		MaxWGSize:     b.LocalX,
-		EnableWGIdY:   b.EnableWGIdY,
-		EnableWGIdZ:   b.EnableWGIdZ,
-		WGPModeZero:   wgpModeZero,
-		Code:          code,
-		KernargFields: b.collectKernargFields(),
+		Name:           b.Name,
+		VGPRCount:      vgpr,
+		SGPRCount:      sgpr,
+		LDSBytes:       b.ldsBytes,
+		KernargSize:    b.KernargSize,
+		MaxWGSize:      b.LocalX,
+		EnableWGIdY:    b.EnableWGIdY,
+		EnableWGIdZ:    b.EnableWGIdZ,
+		WGPModeZero:    wgpModeZero,
+		DirectUserSGPR: directN,
+		Code:           code,
+		KernargFields:  b.collectKernargFields(),
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		return rdna4.KernelSpec{}, err
@@ -117,6 +126,7 @@ type compiler struct {
 	localAlias []int // Val -> LocalID when coalesced directly into localReg (or -1)
 	localReg   []int // LocalID -> base VGPR (or SGPR if TBool)
 	argLoads   []argLoadEntry
+	wgSBase    uint32 // base SGPR for wgIdX/Y/Z (2 in standard mode, KernargSize/4 in DirectUserSGPR mode)
 
 	hasWMMA    bool   // true if kernel uses WMMALoad/Store (caches laneIdx & halfK in prologue)
 	wmmaLaneV  uint32 // cached v0 & 15
@@ -553,31 +563,47 @@ func (c *compiler) allocateRegisters() error {
 	}
 	walk(c.b.root)
 
-	// Assign persistent prologue SGPRs (starting at s6) for all unique OpArgLoad offsets
+	// Assign persistent prologue SGPRs for all unique OpArgLoad offsets
 	// so kernarg pointers & scalars consume ZERO VGPRs!
-	nextArgS := uint32(6)
-	argMap := make(map[uint64]uint32) // key = (off<<1) | is64
-	for v := 1; v < nVals; v++ {
-		if !c.b.vals[v].isArg || valStart[v] < 0 {
-			continue
+	// In DirectUserSGPR mode, args already live in COMPUTE_USER_DATA s[0..directN-1]
+	// and wgIdX/Y/Z move to s[directN..directN+2].
+	var nextArgS uint32
+	if c.b.DirectUserSGPR {
+		directN := c.b.KernargSize / 4
+		c.wgSBase = directN
+		for v := 1; v < nVals; v++ {
+			if !c.b.vals[v].isArg || valStart[v] < 0 {
+				continue
+			}
+			c.argSReg[v] = int(c.b.vals[v].argOff / 4)
 		}
-		is64 := c.b.vals[v].typ == TU64 || c.b.vals[v].typ == TF64
-		key := uint64(c.b.vals[v].argOff)<<1 | map[bool]uint64{false: 0, true: 1}[is64]
-		if sr, ok := argMap[key]; ok {
-			c.argSReg[v] = int(sr)
-			continue
-		}
-		width := uint32(1)
-		if is64 {
-			width = 2
-			nextArgS = (nextArgS + 1) &^ 1 // 2-aligned for s_load_b64 & VGLOBAL sbase!
-		}
-		if nextArgS+width <= 42 {
-			sr := nextArgS
-			nextArgS += width
-			argMap[key] = sr
-			c.argSReg[v] = int(sr)
-			c.argLoads = append(c.argLoads, argLoadEntry{off: c.b.vals[v].argOff, is64: is64, sreg: sr})
+		nextArgS = (directN + 3 + 1) &^ 1
+	} else {
+		c.wgSBase = 2
+		nextArgS = 6
+		argMap := make(map[uint64]uint32) // key = (off<<1) | is64
+		for v := 1; v < nVals; v++ {
+			if !c.b.vals[v].isArg || valStart[v] < 0 {
+				continue
+			}
+			is64 := c.b.vals[v].typ == TU64 || c.b.vals[v].typ == TF64
+			key := uint64(c.b.vals[v].argOff)<<1 | map[bool]uint64{false: 0, true: 1}[is64]
+			if sr, ok := argMap[key]; ok {
+				c.argSReg[v] = int(sr)
+				continue
+			}
+			width := uint32(1)
+			if is64 {
+				width = 2
+				nextArgS = (nextArgS + 1) &^ 1 // 2-aligned for s_load_b64 & VGLOBAL sbase!
+			}
+			if nextArgS+width <= 42 {
+				sr := nextArgS
+				nextArgS += width
+				argMap[key] = sr
+				c.argSReg[v] = int(sr)
+				c.argLoads = append(c.argLoads, argLoadEntry{off: c.b.vals[v].argOff, is64: is64, sreg: sr})
+			}
 		}
 	}
 
@@ -745,17 +771,20 @@ func (c *compiler) allocateRegisters() error {
 
 func (c *compiler) emitKernel() error {
 	a := c.a
-	// Hardware workgroup IDs on gfx1201: ttmp9 -> s2 (wgIdX), ttmp7 -> s3 (wgIdY), s4 (wgIdZ)
-	a.SMovB32(2, rdna4.RegTTmp9)
-	c.useS(2)
+	// Hardware workgroup IDs on gfx1201: ttmp9 -> wgSBase (wgIdX), ttmp7 -> wgSBase+1 (wgIdY), wgSBase+2 (wgIdZ)
+	if c.b.DirectUserSGPR && c.b.KernargSize >= 4 {
+		c.useS(c.b.KernargSize/4 - 1)
+	}
+	a.SMovB32(c.wgSBase, rdna4.RegTTmp9)
+	c.useS(c.wgSBase)
 	if c.b.EnableWGIdY {
 		if c.b.EnableWGIdZ {
-			a.SAndB32Lit(3, rdna4.RegTTmp7, 0xFFFF)
-			a.SLshrB32(4, rdna4.RegTTmp7, rdna4.SImm(16))
-			c.useS(4)
+			a.SAndB32Lit(c.wgSBase+1, rdna4.RegTTmp7, 0xFFFF)
+			a.SLshrB32(c.wgSBase+2, rdna4.RegTTmp7, rdna4.SImm(16))
+			c.useS(c.wgSBase + 2)
 		} else {
-			a.SMovB32(3, rdna4.RegTTmp7)
-			c.useS(3)
+			a.SMovB32(c.wgSBase+1, rdna4.RegTTmp7)
+			c.useS(c.wgSBase + 1)
 		}
 	}
 	// Load all cached kernarg pointers & scalars once in prologue!
@@ -1013,15 +1042,15 @@ func (c *compiler) emitInst(in *Inst) error {
 		d := c.vr(in.Dst)
 		switch in.ImmU32 {
 		case BuiltinWGIdX:
-			a.VMovB32(d, 2)
+			a.VMovB32(d, c.wgSBase)
 		case BuiltinWGIdY:
-			a.VMovB32(d, 3)
+			a.VMovB32(d, c.wgSBase+1)
 		case BuiltinWGIdZ:
-			a.VMovB32(d, 4)
+			a.VMovB32(d, c.wgSBase+2)
 		case BuiltinLocalIdx:
 			a.VMovB32(d, rdna4.VReg(0))
 		case BuiltinGIdX:
-			a.VMulLoU32Lit(d, 2, c.b.LocalX)
+			a.VMulLoU32Lit(d, c.wgSBase, c.b.LocalX)
 			a.VAddNcU32(d, rdna4.VReg(d), 0)
 		case BuiltinSubLane:
 			a.VAndB32(d, rdna4.SImm(31), 0)

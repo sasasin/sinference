@@ -31,6 +31,7 @@ var (
 func MatVecSpec(typ gguf.TensorType) rdna4.KernelSpec {
 	const localX = 128
 	kb := NewKB(fmt.Sprintf("MatVec_%d", typ), localX, matVecArgTypes, matVecArgOffs)
+	kb.EnableDirectUserSGPR()
 
 	wgX := kb.WGIdX()
 	lid := kb.LocalIdx()
@@ -311,6 +312,7 @@ func MatVecF32_BatchSpec(batchT int) rdna4.KernelSpec {
 	}
 	const localX = 128
 	kb := NewKB(fmt.Sprintf("MatVecF32_B%d", batchT), localX, matVecArgTypes, matVecArgOffs)
+	kb.EnableDirectUserSGPR()
 
 	wgX := kb.WGIdX()
 	lid := kb.LocalIdx()
@@ -459,6 +461,7 @@ func MatVecBF16_SmallRowsBatchSpec(batchT int) rdna4.KernelSpec {
 	}
 	const localX = 256
 	kb := NewKB(fmt.Sprintf("MatVecBF16Small_B%d", batchT), localX, matVecArgTypes, matVecArgOffs)
+	kb.EnableDirectUserSGPR()
 	smem := kb.DeclareSharedF32(uint32(8 * batchT))
 
 	row := kb.WGIdX()
@@ -553,6 +556,7 @@ func MatVecQ8_0_SoA_SmallRowsBatchSpec(batchT int) rdna4.KernelSpec {
 	}
 	const localX = 256
 	kb := NewKB(fmt.Sprintf("MatVecQ8SoASmall_B%d", batchT), localX, matVecArgTypes, matVecArgOffs)
+	kb.EnableDirectUserSGPR()
 	smem := kb.DeclareSharedF32(uint32(8 * batchT))
 
 	row := kb.WGIdX()
@@ -652,6 +656,7 @@ func MatVecQ6_K_BatchSpec(batchT int) rdna4.KernelSpec {
 func MatVecQ4_0_SoA_T1Spec() rdna4.KernelSpec {
 	const localX = 128
 	kb := NewKB("MatVecQ4_0_SoA_T1", localX, matVecArgTypes, matVecArgOffs)
+	kb.EnableDirectUserSGPR()
 	smemXV4 := kb.DeclareSharedVec4F32(64)
 
 	wAddr := kb.ArgU64(0)

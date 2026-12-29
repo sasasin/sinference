@@ -277,9 +277,10 @@ type Kernel struct {
 	PrivateSize    uint32
 	CodeSize       uint32
 	LocalX         uint32 // workgroup local_size_x (from rdna4.KernelSpec.MaxWGSize)
-	VGPRCount    uint32
-	SGPRCount    uint32
-	exec         *Executable // non-nil when owned by LoadSpec
+	VGPRCount      uint32
+	SGPRCount      uint32
+	DirectUserSGPR uint32      // 0 = standard kernarg ptr; 1..16 = direct COMPUTE_USER_DATA_0..15 (PM4_IB only)
+	exec           *Executable // non-nil when owned by LoadSpec
 }
 
 // Destroy unloads the backing executable if this Kernel was created via Context.LoadSpec.
@@ -315,6 +316,7 @@ func (c *Context) LoadSpec(spec rdna4.KernelSpec) (*Kernel, error) {
 	k.MinKernargSize = minKA
 	k.VGPRCount = spec.VGPRCount
 	k.SGPRCount = spec.SGPRCount
+	k.DirectUserSGPR = spec.DirectUserSGPR
 	k.exec = ex
 	return k, nil
 }
@@ -366,10 +368,11 @@ func (e *Executable) ResolveKernel(name string) (*Kernel, error) {
 		Rsrc2:        kd.Rsrc2,
 		Rsrc2WithLDS: kd.Rsrc2 | ((ldsBlocks & 0x1FF) << 15),
 		Rsrc3:        kd.Rsrc3,
-		LDSBytes:     uint32(sym.group_size),
-		KernargSize:  uint32(sym.kernarg_size),
-		PrivateSize:  uint32(sym.private_size),
-		CodeSize:     kd.CodeSize,
+		LDSBytes:       uint32(sym.group_size),
+		KernargSize:    uint32(sym.kernarg_size),
+		PrivateSize:    uint32(sym.private_size),
+		CodeSize:       kd.CodeSize,
+		DirectUserSGPR: kd.DirectUserSGPR,
 	}, nil
 }
 
@@ -763,6 +766,9 @@ func (q *Queue) DispatchAQLAsync(
 	acq, rel uint16,
 	compSig *Signal,
 ) error {
+	if k.DirectUserSGPR > 0 {
+		return fmt.Errorf("hsa.DispatchAQLAsync(%s): DirectUserSGPR=%d kernels require PM4_IB (PM4Recorder)", k.Name, k.DirectUserSGPR)
+	}
 	b := 0
 	if barrier {
 		b = 1
