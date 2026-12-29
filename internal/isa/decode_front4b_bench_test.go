@@ -12,6 +12,9 @@ import (
 )
 
 func TestFront4BDecodeMicrobench(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -390,6 +393,9 @@ func itoaU(v uint32) string {
 }
 
 func TestFront4BMoEAB(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)

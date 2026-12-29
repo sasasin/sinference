@@ -58,6 +58,9 @@ func writeMinimalPLEGGUF(t *testing.T, path string, tensorType gguf.TensorType) 
 // TestPLEUnsupportedTypeRejected verifies that unsupported PLE quantizations (Q5_1, Q5_0)
 // are rejected at startup with a clear error listing supported formats in both engine.Load and oracle.LoadModel.
 func TestPLEUnsupportedTypeRejected(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}
@@ -110,6 +113,9 @@ func TestPLEUnsupportedTypeRejected(t *testing.T) {
 // and 8-prompt Gate B (top-1 match & mean KL <= 0.0025) for all 3 supported PLE formats:
 // IQ4_NL (90 B/row), Q8_0 (170 B/row), and BF16 (320 B/row).
 func TestPLEMultiQuantOracleParity(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}
@@ -292,6 +298,9 @@ func TestPLEMultiQuantOracleParity(t *testing.T) {
 // TestPLEMultiQuantSpeedAndMTPSideEffects measures Prefill throughput, NVMe PLE I/O time,
 // Decode Prose MTP+Suffix speed, and MTP acceptance rate across IQ4_NL, Q8_0, and BF16 PLE tables.
 func TestPLEMultiQuantSpeedAndMTPSideEffects(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}

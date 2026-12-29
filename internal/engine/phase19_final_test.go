@@ -12,6 +12,9 @@ import (
 //   3. ROUTE_V4=2 miss-only X->XHost copy + lazy T=8 Wide Suffix megakernel matches reference with KL=0.00000000 (0-ULP)!
 //   4. Prefill Tail Coalescing (Spec §5.3 #5): prompt of (maxChunk + 3) tokens runs aligned PrefillChunk + ONE 3-token ForwardBatch window with exact top-1 parity!
 func TestPhase19RouteV4MissOnlyLazyWideSuffixAndTailCoalesce(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("model shards not available: %v", err)
 	}

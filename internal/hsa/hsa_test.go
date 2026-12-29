@@ -78,6 +78,9 @@ func buildTestKernels() []byte {
 }
 
 func TestHSARuntimeAndPM4Foundation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := NewContext()
 	if err != nil {
 		t.Fatalf("NewContext: %v", err)
@@ -329,6 +332,9 @@ func TestHSARuntimeAndPM4Foundation(t *testing.T) {
 }
 
 func TestQueuePriorityAndCUMask(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -359,6 +365,9 @@ func TestQueuePriorityAndCUMask(t *testing.T) {
 }
 
 func TestRepeatedContextInitClose(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	const iters = 10
 	var baseName string
 	var baseVRAM uint64

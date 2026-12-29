@@ -18,6 +18,9 @@ var (
 )
 
 func TestVulkan3TierEngineE2E(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}

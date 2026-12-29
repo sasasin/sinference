@@ -13,6 +13,9 @@ import (
 )
 
 func TestPhase6ElasticPressureUnloadAndTransparentReload(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("model not present: %v", err)
 	}
@@ -108,6 +111,9 @@ func TestPhase6ElasticPressureUnloadAndTransparentReload(t *testing.T) {
 }
 
 func TestPhase6ExternalVulkanPressureAutoShrinkAndGrow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("model not present: %v", err)
 	}

@@ -11,6 +11,9 @@ import (
 )
 
 func TestHCWriteNormBatchRawDiff(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)

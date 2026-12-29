@@ -33,7 +33,7 @@
 | **Tier 2** | （既定） | 日常 PR マージ前の回帰ゲート | Tier 1 ＋ エンジン系 8 本（`Issue23`, `Issue24`, `Phase4`, `Phase5` `OPTIN=0/1`, `Phase6`, `Phase7`, `SealKV`） |
 | **Tier 3** | `--full` | リリース前・長文 / QSA 改修時 | Tier 2 ＋ `Issue39`（132K 5 ドメイン Needle+KL, `OPTIN=0`）＋ `Issue18` GPU Indexer 一致検証 |
 
-※ モデル読込を伴う品質ゲート・ベンチマークには `testing.Short()` ガードが入っているため、`go test -short ./...` はモデル不要のテストだけを実行します。
+※ モデル読込または GPU 実行を伴うテストには `testing.Short()` ガードが入っているため、`go test -short -count=1 ./...` は純 CPU・モデル不要のテストだけを高速実行します（ガード漏れは `tools/verify` の静的テストで検知）。
 
 ---
 
@@ -160,7 +160,7 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 
 ### 追加・更新時の最小チェックリスト
 
-1. モデル読込を伴うテストには冒頭に `if testing.Short() { t.Skip(...) }` を必ず入れる。
+1. モデル読込または GPU 実行を伴うテストには冒頭に `if testing.Short() { t.Skip(...) }` を必ず入れる。
 2. 単発の調査・再現ならティアに入れず、継続監視する契約なら上記基準で配置先を選ぶ。
 3. `tools/verify` へ登録するときは [`suites.go`](../tools/verify/suites.go)（定義）、[`report.go`](../tools/verify/report.go)＋[`report_test.go`](../tools/verify/report_test.go)（指標抽出と単体テスト）、本ドキュメント（目安表）の 3 点セットで更新する。
 4. 時間予算（Tier 2 が 8 分超、または `bench` が 35 分超）を超えたら、重複ケースの統合や Tier 3 への移設で棚卸しする。

@@ -94,6 +94,9 @@ func buildNoopKernel(t *testing.T, ctx *Context) *Kernel {
 
 // Probe 1A: Verify PACKET3_WAIT_REG_MEM and PACKET3_COND_EXEC correctness and latency vs existing primitives.
 func TestProbeGPUCtrl_PM4Primitives(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -526,6 +529,9 @@ func buildIdlePollKernel(t *testing.T, ctx *Context, sleepTicks uint16) *Kernel 
 
 // Probe 1B: Verify live AQL queue ring layout and test GPU-side self-dispatch + 1-CU occupancy impact.
 func TestProbeGPUCtrl_SelfDispatch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)

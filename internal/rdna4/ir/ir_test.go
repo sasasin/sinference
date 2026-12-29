@@ -29,6 +29,9 @@ func f32ToBF16(f float32) uint16 {
 }
 
 func TestIRCompilerExhaustiveOnR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Fatalf("hsa.NewContext: %v", err)

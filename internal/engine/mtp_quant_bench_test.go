@@ -13,6 +13,9 @@ import (
 // measuring real full-VRAM segment allocation, acceptance rate, tok/win, MTP ms/win, and net tok/s.
 // Guarded by SINFERENCE_MTP_BENCH_DIR (directory containing mtp-*.gguf files).
 func TestMTPQuantComparison(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	dir := os.Getenv("SINFERENCE_MTP_BENCH_DIR")
 	if dir == "" {
 		t.Skip("set SINFERENCE_MTP_BENCH_DIR to run multi-format MTP benchmark")

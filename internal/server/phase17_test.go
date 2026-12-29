@@ -97,6 +97,9 @@ func TestPhase17ChatTemplateShard1Compliance(t *testing.T) {
 }
 
 func TestPhase17HTTP3ProtocolStreamingCancelAndMetrics(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testS1); err != nil {
 		t.Skipf("model shards not present: %v", err)
 	}

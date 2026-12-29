@@ -33,6 +33,9 @@ func TestPlanChunks(t *testing.T) {
 }
 
 func TestReBARExpertRingStreamR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +81,9 @@ func TestReBARExpertRingStreamR9700(t *testing.T) {
 }
 
 func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Fatal(err)
@@ -464,6 +470,9 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 }
 
 func TestReBARExpertRingStreamBatchSDMAR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Fatal(err)

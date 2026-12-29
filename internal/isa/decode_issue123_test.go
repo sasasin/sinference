@@ -12,6 +12,9 @@ import (
 )
 
 func TestIssue123GDNConvRecDiffAndBench(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -359,6 +362,9 @@ func makeBF16Buf(ctx *hsa.Context, t *testing.T, rows, cols int, rng *rand.Rand)
 }
 
 func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -738,6 +744,9 @@ func fp16BitsToFloat32(h uint16) float32 {
 }
 
 func TestIssue123Step3DiffAndBench(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)

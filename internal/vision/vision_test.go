@@ -16,6 +16,9 @@ import (
 var testMMProj = testutil.MMProj()
 
 func TestVisionEncoderGPUvsCPUAndSpeed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testMMProj); err != nil {
 		t.Skipf("mmproj not present: %v", err)
 	}
