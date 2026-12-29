@@ -66,9 +66,9 @@ var gateCatalog = []Step{
 		Kind:       "gate",
 		Tier:       "fast",
 		Cmd:        "go",
-		Args:       []string{"test", "-count=1", "-skip", "^TestExhaustiveDifferentialAllActiveKernels$", "./internal/isa"},
+		Args:       []string{"test", "-count=1", "./internal/isa"},
 		TimeoutSec: 180,
-		Note:       "Known skip: TestExhaustiveDifferentialAllActiveKernels (Issue #141)",
+		Note:       "All ISA kernel static & GPU differential tests",
 	},
 	{
 		ID:         "gate-issue23",

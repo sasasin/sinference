@@ -77,6 +77,7 @@ func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AllocHostFine(%d): %v", bytes, err)
 		}
+		clear(b.Bytes())
 		t.Cleanup(func() { b.Free() })
 		return b
 	}
@@ -89,6 +90,7 @@ func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
 			b.Free()
 			return allocHost(bytes)
 		}
+		clear(b.Bytes())
 		t.Cleanup(func() { b.Free() })
 		return b
 	}

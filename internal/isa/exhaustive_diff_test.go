@@ -355,7 +355,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		for _, qt := range gateTypes {
 			specs = append(specs, BatchUniqueExpertGateUpSwiGLUV2Spec(qt), BatchMultiExpertGateUpSwiGLUV2Spec(qt))
 		}
-		specs = append(specs, BuildMoEUniqGateUpV2IQ2S16RRawSpec())
+		specs = append(specs, BuildMoEUniqGateUpV2IQ2S16RRawSpec(), BuildMoEUniqGateUpV2IQ2SVDotRawSpec(4))
 		for _, qt := range downTypes {
 			specs = append(specs, BatchUniqueExpertDownV2Spec(qt), BatchMultiExpertDownAccumV2Spec(qt))
 		}
@@ -399,15 +399,27 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			}
 
 			want := make([]float32, 2*I)
+			var wantF16X []float32
+			if qt == gguf.TypeIQ2_S {
+				wantF16X = make([]float32, 2*I)
+			}
 			for tok := 0; tok < 2; tok++ {
 				for r := 0; r < I; r++ {
-					var sg, su float64
+					var sg, su, sg16, su16 float64
 					for c := 0; c < D; c++ {
 						xv := float64(xS[tok*D+c])
 						sg += float64(gDeq[r*D+c]) * xv
 						su += float64(uDeq[r*D+c]) * xv
+						if wantF16X != nil {
+							xv16 := float64(f16BitsToF32(f32ToF16Bits(xS[tok*D+c])))
+							sg16 += float64(gDeq[r*D+c]) * xv16
+							su16 += float64(uDeq[r*D+c]) * xv16
+						}
 					}
 					want[tok*I+r] = float32(silu64(sg) * su)
+					if wantF16X != nil {
+						wantF16X[tok*I+r] = float32(silu64(sg16) * su16)
+					}
 				}
 			}
 
@@ -438,6 +450,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			if d := maxAbsDiff(bHid.F32Slice(), want); d > 5e-3 {
 				t.Errorf("MoE_UniqGateUpV2_%v: maxDiff=%g > 5e-3", qt, d)
 			}
+			var vxOut []float32
 			if qt == gguf.TypeIQ2_S {
 				for i := range bHid.F32Slice() {
 					bHid.F32Slice()[i] = 0
@@ -456,6 +469,26 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 				if d := maxAbsDiff(bHid.F32Slice(), want); d > 5e-3 {
 					t.Errorf("MoE_UniqGateUpV2_%v_16R: maxDiff=%g > 5e-3", qt, d)
 				}
+
+				// Production IQ2_S VDot2F32F16 kernel uses FP16-RTZ input truncation (matching MultiGateUpV2_22).
+				for i := range bHid.F32Slice() {
+					bHid.F32Slice()[i] = 0
+				}
+				kVX, err := exe.ResolveKernel(fmt.Sprintf("MoE_UniqGateUpV2_%d_VX_16R", qt))
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec.Reset()
+				if err := rec.DispatchDirectArgs(kVX, 128, 1, 1, I/16, 1, 1, unsafe.Pointer(&pcU), uint64(unsafe.Sizeof(pcU))); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := rec.SubmitAndWait(q); err != nil {
+					t.Fatal(err)
+				}
+				if d := maxAbsDiff(bHid.F32Slice(), wantF16X); d > 5e-3 {
+					t.Errorf("MoE_UniqGateUpV2_%v_VX_16R: maxDiff=%g > 5e-3", qt, d)
+				}
+				vxOut = append([]float32(nil), bHid.F32Slice()...)
 			}
 
 			// Multi mode (2 independent hit entries)
@@ -480,8 +513,21 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)
 			}
-			if d := maxAbsDiff(bHid.F32Slice(), want); d > 5e-3 {
+			ref := want
+			if wantF16X != nil {
+				ref = wantF16X
+			}
+			if d := maxAbsDiff(bHid.F32Slice(), ref); d > 5e-3 {
 				t.Errorf("MoE_MultiGateUpV2_%v: maxDiff=%g > 5e-3", qt, d)
+			}
+			if vxOut != nil {
+				got := bHid.F32Slice()
+				for i := range vxOut {
+					if math.Float32bits(got[i]) != math.Float32bits(vxOut[i]) {
+						t.Errorf("MoE_MultiGateUpV2_%v vs MoE_UniqGateUpV2_%v_VX_16R mismatch at %d: %g vs %g", qt, qt, i, got[i], vxOut[i])
+						break
+					}
+				}
 			}
 		}
 
