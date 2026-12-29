@@ -25,6 +25,7 @@ type FillU32PushConst struct {
 func FillU32Spec(localX uint32) rdna4.KernelSpec {
 	kb := NewKB(fmt.Sprintf("fill_u32_%d", localX), localX,
 		[]uint32{ArgTypeU64, ArgTypeU32, ArgTypeU32}, []uint32{0, 8, 12})
+	kb.EnableDirectUserSGPR()
 	gid := kb.GIdX()
 	cnt := kb.ArgU32(2)
 	kb.If(kb.ULt(gid, cnt), func() {
@@ -47,6 +48,7 @@ type CopyVec4PushConst struct {
 func CopyVec4Spec(localX uint32) rdna4.KernelSpec {
 	kb := NewKB(fmt.Sprintf("copy_vec4_%d", localX), localX,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32}, []uint32{0, 8, 16, 20})
+	kb.EnableDirectUserSGPR()
 	gid := kb.GIdX()
 	src := kb.ArgU64(0)
 	dst := kb.ArgU64(1)
@@ -84,6 +86,7 @@ type DGCPatchCommitKPushConst struct {
 func DGCPatchCommitKSpec() rdna4.KernelSpec {
 	kb := NewKB("dgc_patch_commit_k", 128,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32}, []uint32{0, 8, 16, 24, 28})
+	kb.EnableDirectUserSGPR()
 	lid := kb.LocalIdx()
 	cmdU32 := kb.ArgU64(0)
 	cntU32 := kb.ArgU64(1)
@@ -129,6 +132,7 @@ func HCWriteNormSpec() rdna4.KernelSpec {
 	pcTypes := []uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeF32}
 	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60}
 	kb := NewKB("hc_write_norm", 256, pcTypes, pcOffs)
+	kb.EnableDirectUserSGPR()
 	smem := kb.DeclareSharedF32(8)
 
 	c := kb.WGIdX()
@@ -213,6 +217,7 @@ type ElemPushConst struct {
 func SiLUDiv4Spec() rdna4.KernelSpec {
 	kb := NewKB("silu_div4", 64,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeF32}, []uint32{0, 8, 16, 24, 28})
+	kb.EnableDirectUserSGPR()
 	gid := kb.GIdX()
 	cnt := kb.ArgU32(3)
 	kb.If(kb.ULt(gid, cnt), func() {
@@ -226,6 +231,7 @@ func SiLUDiv4Spec() rdna4.KernelSpec {
 func HCMixUpSpec() rdna4.KernelSpec {
 	kb := NewKB("hc_mix_up", 128,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeF32}, []uint32{0, 8, 16, 24, 28})
+	kb.EnableDirectUserSGPR()
 	d := kb.GIdX()
 	D := kb.ArgU32(3)
 	kb.If(kb.ULt(d, D), func() {
@@ -246,6 +252,7 @@ func HCMixUpSpec() rdna4.KernelSpec {
 func SwiGLUSpec() rdna4.KernelSpec {
 	kb := NewKB("swiglu", 64,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeF32}, []uint32{0, 8, 16, 24, 28})
+	kb.EnableDirectUserSGPR()
 	i := kb.GIdX()
 	cnt := kb.ArgU32(3)
 	kb.If(kb.ULt(i, cnt), func() {
@@ -258,6 +265,7 @@ func SwiGLUSpec() rdna4.KernelSpec {
 func VecAddScaledSpec() rdna4.KernelSpec {
 	kb := NewKB("vec_add_scaled", 128,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeF32}, []uint32{0, 8, 16, 24, 28})
+	kb.EnableDirectUserSGPR()
 	i := kb.GIdX()
 	cnt := kb.ArgU32(3)
 	kb.If(kb.ULt(i, cnt), func() {
@@ -273,6 +281,7 @@ func VecAddScaledSpec() rdna4.KernelSpec {
 func ZeroBufSpec() rdna4.KernelSpec {
 	kb := NewKB("zero_buf", 256,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeF32}, []uint32{0, 8, 16, 24, 28})
+	kb.EnableDirectUserSGPR()
 	i := kb.GIdX()
 	cnt := kb.ArgU32(3)
 	kb.If(kb.ULt(i, cnt), func() {
@@ -286,6 +295,7 @@ func ZeroBufSpec() rdna4.KernelSpec {
 func MTPFuseRSpec() rdna4.KernelSpec {
 	kb := NewKB("mtp_fuse_r", 128,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeF32}, []uint32{0, 8, 16, 24, 28})
+	kb.EnableDirectUserSGPR()
 	idx := kb.GIdX()
 	tok := kb.WGIdY()
 	D := kb.ArgU32(3)
@@ -316,6 +326,7 @@ type GDNConvPushConst struct {
 func GDNConvSpec() rdna4.KernelSpec {
 	kb := NewKB("gdn_conv", 128,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32}, []uint32{0, 8, 16, 24, 32, 36})
+	kb.EnableDirectUserSGPR()
 	ch := kb.GIdX()
 	C := kb.ArgU32(4)
 	kb.If(kb.ULt(ch, C), func() {
@@ -351,6 +362,7 @@ func GDNConvSpec() rdna4.KernelSpec {
 func GDNL2NormSpec() rdna4.KernelSpec {
 	kb := NewKB("gdn_l2_norm", 128,
 		[]uint32{ArgTypeU64, ArgTypeU32, ArgTypeU32}, []uint32{0, 8, 12})
+	kb.EnableDirectUserSGPR()
 	smem := kb.DeclareSharedF32(4)
 
 	h := kb.WGIdX()
@@ -612,6 +624,7 @@ type ArgmaxTop1ProbPushConst struct {
 func ArgmaxTop1ProbSpec() rdna4.KernelSpec {
 	kb := NewKB("argmax_top1_prob", 256,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32}, []uint32{0, 8, 16, 20})
+	kb.EnableDirectUserSGPR()
 	smemV := kb.DeclareSharedF32(256)
 	smemI := kb.DeclareSharedU32(256)
 	smemSum := kb.DeclareSharedF32(8)
@@ -677,6 +690,7 @@ func ArgmaxTop1ProbStage1Spec() rdna4.KernelSpec {
 	const numWGs = 64
 	kb := NewKB("argmax_top1_prob_stage1", 256,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32}, []uint32{0, 8, 16, 20})
+	kb.EnableDirectUserSGPR()
 	smemV := kb.DeclareSharedF32(256)
 	smemI := kb.DeclareSharedU32(256)
 	smemSum := kb.DeclareSharedF32(8)
@@ -745,6 +759,7 @@ func ArgmaxTop1ProbStage1Spec() rdna4.KernelSpec {
 func ArgmaxTop1ProbStage2Spec() rdna4.KernelSpec {
 	kb := NewKB("argmax_top1_prob_stage2", 64,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32}, []uint32{0, 8, 16, 20})
+	kb.EnableDirectUserSGPR()
 	smemV := kb.DeclareSharedF32(64)
 	smemI := kb.DeclareSharedU32(64)
 	smemSum := kb.DeclareSharedF32(2)
@@ -813,6 +828,7 @@ func ArgmaxTop1ProbStage2GateSpec() rdna4.KernelSpec {
 	pcTypes := []uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32}
 	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 44}
 	kb := NewKB("argmax_top1_prob_stage2_gate", 64, pcTypes, pcOffs)
+	kb.EnableDirectUserSGPR()
 	smemV := kb.DeclareSharedF32(64)
 	smemI := kb.DeclareSharedU32(64)
 	smemSum := kb.DeclareSharedF32(2)

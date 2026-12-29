@@ -31,12 +31,13 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	name := "decode_hc_up_mix_wmma_dyn" + suf
 
 	const (
-		sWUpLo, sWUpHi     = 4, 5
-		sLoLo, sLoHi       = 6, 7
-		sXNLo, sXNHi       = 8, 9
-		sXLo, sXHi         = 10, 11
-		sXHostLo, sXHostHi = 12, 13
-		sBatchT            = 14
+		sWUpLo, sWUpHi     = 0, 1
+		sLoLo, sLoHi       = 2, 3
+		sXNLo, sXNHi       = 4, 5
+		sXLo, sXHi         = 6, 7
+		sXHostLo, sXHostHi = 8, 9
+		sBatchT            = 10
+		sWg                = 31
 		sSubID             = 15
 		sWScLo, sWScHi     = 16, 17
 		sWQsLo, sWQsHi     = 18, 19
@@ -91,11 +92,7 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 
 	a := rdna4.NewAsm()
 	a.VMovB32(vLid, rdna4.VReg(0))
-	a.SMovB32(2, rdna4.RegTTmp9) // wg (0..159)
-	a.SLoadB128(sWUpLo, 0, 0x00) // WUpAddr, LoAddr
-	a.SLoadB128(sXNLo, 0, 0x10)  // XNAddr, XAddr
-	a.SLoadB128(sXHostLo, 0, 0x20) // XHostAddr, BatchT, Pad
-	a.SWaitKMCnt(0)
+	a.SMovB32(sWg, rdna4.RegTTmp9) // wg (0..159)
 
 	a.SCmpEqU32(sBatchT, rdna4.SImm(0))
 	a.SCBranchSCC1("early_exit")
@@ -103,7 +100,7 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	a.VLshrrevB32(vT0, rdna4.SImm(5), vLid)
 	a.VReadFirstLaneB32(sSubID, vT0)
 	a.VAndB32(vLane, rdna4.SImm(31), vLid)
-	a.SLshlB32(sDBase, 2, rdna4.SImm(4)) // wg * 16
+	a.SLshlB32(sDBase, sWg, rdna4.SImm(4)) // wg * 16
 
 	// Compute wave c's Q8_0 SoA weight pointers: (subID * 2560 + wg * 16) * 340
 	a.SMulI32Lit(sTmp0, sSubID, cRowStride)
@@ -351,7 +348,7 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	// Final reduce across c=0..3 & coalesced write to X[t, wg*16 + d] (+ optional ScopeSYS XHost)!
 	// Each wave handles 4 tokens: t = subID*4 .. subID*4+3; lanes 0..15 own d = 0..15 (1x 64B cache line!).
 	a.SMovB32Lit(sQuarter, 0x3E800000)
-	a.SLshlB32(sHostOff, 2, rdna4.SImm(6)) // wg * 64 B
+	a.SLshlB32(sHostOff, sWg, rdna4.SImm(6)) // wg * 64 B
 	a.SLshlB32(sTmp0, sDBase, rdna4.SImm(2))
 	a.VAndB32(vT0, rdna4.SImm(15), vLane) // dLocal (0..15)
 	a.VLshlrevB32(vT1, rdna4.SImm(2), vT0) // dLocal * 4 B
@@ -421,14 +418,15 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 		panic(fmt.Sprintf("BuildDecodeHCUpMixWMMADynRawSpec(%v): %v", writeHostX, err))
 	}
 	spec := rdna4.KernelSpec{
-		Name:        name,
-		VGPRCount:   64,
-		SGPRCount:   40,
-		LDSBytes:    ldsTotal,
-		KernargSize: 48,
-		MaxWGSize:   128,
-		WGPModeZero: true,
-		Code:        words,
+		Name:           name,
+		VGPRCount:      64,
+		SGPRCount:      40,
+		LDSBytes:       ldsTotal,
+		KernargSize:    48,
+		MaxWGSize:      128,
+		WGPModeZero:    true,
+		DirectUserSGPR: 12,
+		Code:           words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},
 			{Offset: 0x08, Size: 8, Kind: 1},
@@ -453,12 +451,13 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	const D = 2560
 	const (
-		sXLo, sXHi         = 4, 5
-		sWRtrLo, sWRtrHi   = 6, 7
-		sRtrOutLo, sRtrHi  = 8, 9
-		sWShLo, sWShHi     = 10, 11
-		sShOutLo, sShOutHi = 12, 13
-		sBatchT            = 14
+		sXLo, sXHi         = 0, 1
+		sWRtrLo, sWRtrHi   = 2, 3
+		sRtrOutLo, sRtrHi  = 4, 5
+		sWShLo, sWShHi     = 6, 7
+		sShOutLo, sShOutHi = 8, 9
+		sBatchT            = 10
+		sWg                = 33
 		sSubID             = 15 // 0..7
 		sRLocal            = 16 // 0..3
 		sKHalf             = 17 // 0..1
@@ -500,11 +499,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 
 	a := rdna4.NewAsm()
 	a.VMovB32(vLid, rdna4.VReg(0))
-	a.SMovB32(2, rdna4.RegTTmp9) // wg (0..127)
-	a.SLoadB128(sXLo, 0, 0x00)   // XAddr, WRouterAddr
-	a.SLoadB128(sRtrOutLo, 0, 0x10)
-	a.SLoadB128(sShOutLo, 0, 0x20) // ShDotOutAddr, BatchT, Pad
-	a.SWaitKMCnt(0)
+	a.SMovB32(sWg, rdna4.RegTTmp9) // wg (0..127)
 
 	a.SCmpEqU32(sBatchT, rdna4.SImm(0))
 	a.SCBranchSCC1("early_exit")
@@ -516,7 +511,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 
 	a.SAndB32(sRLocal, sSubID, rdna4.SImm(3))
 	a.SLshrB32(sKHalf, sSubID, rdna4.SImm(2))
-	a.SLshlB32(sRow, 2, rdna4.SImm(2))
+	a.SLshlB32(sRow, sWg, rdna4.SImm(2))
 	a.SAddCoU32(sRow, sRow, sRLocal)
 	a.SCmpEqU32(sRow, rdna4.SImm(0))
 	a.SCSelectB32(sIsShWave, rdna4.SImm(1), rdna4.SImm(0))
@@ -772,14 +767,15 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 		panic(fmt.Sprintf("BuildDecodeRouterShDotDynRawSpec: %v", err))
 	}
 	spec := rdna4.KernelSpec{
-		Name:        "decode_router_shdot_dyn",
-		VGPRCount:   80,
-		SGPRCount:   40,
-		LDSBytes:    16704,
-		KernargSize: 48,
-		MaxWGSize:   256,
-		WGPModeZero: true,
-		Code:        words,
+		Name:           "decode_router_shdot_dyn",
+		VGPRCount:      80,
+		SGPRCount:      40,
+		LDSBytes:       16704,
+		KernargSize:    48,
+		MaxWGSize:      256,
+		WGPModeZero:    true,
+		DirectUserSGPR: 12,
+		Code:           words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},
 			{Offset: 0x08, Size: 8, Kind: 1},

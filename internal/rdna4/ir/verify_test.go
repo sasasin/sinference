@@ -96,3 +96,50 @@ func TestIRVerifierRejectsInvalidIR(t *testing.T) {
 		}
 	})
 }
+
+func TestIRDirectUserSGPR(t *testing.T) {
+	t.Run("valid_direct_no_sload", func(t *testing.T) {
+		b := NewBuilder("direct_ok", 64, 24)
+		b.DirectUserSGPR = true
+		b.EnableWGIdY = true
+		src := b.ArgU64(0)
+		dst := b.ArgU64(8)
+		n := b.ArgU32(16)
+		idx := b.IAdd(b.GIdX(), b.IMul(b.WGIdY(), n))
+		v := b.LoadU32(src, idx)
+		b.StoreU32(dst, idx, v)
+		spec, err := b.Compile()
+		if err != nil {
+			t.Fatalf("Compile direct_ok: %v", err)
+		}
+		if spec.DirectUserSGPR != 6 {
+			t.Fatalf("expected DirectUserSGPR=6, got %d", spec.DirectUserSGPR)
+		}
+		if spec.SGPRCount < 6 {
+			t.Fatalf("expected SGPRCount >= 6, got %d", spec.SGPRCount)
+		}
+		// Ensure zero SMEM s_load instructions were emitted (SMEM encoding top 6 bits = 111101 => 0xF4xxxxxx).
+		for i, w := range spec.Code {
+			if (w & 0xFC000000) == 0xF4000000 {
+				t.Fatalf("unexpected SMEM instruction at word %d: 0x%08x", i, w)
+			}
+		}
+	})
+
+	t.Run("reject_over_64B", func(t *testing.T) {
+		b := NewBuilder("direct_big", 64, 72)
+		b.DirectUserSGPR = true
+		if err := b.Verify(); err == nil || !strings.Contains(err.Error(), "KernargSize <= 64") {
+			t.Fatalf("expected >64B error, got: %v", err)
+		}
+	})
+
+	t.Run("reject_unaligned_u64", func(t *testing.T) {
+		b := NewBuilder("direct_unaligned", 64, 16)
+		b.DirectUserSGPR = true
+		_ = b.ArgU64(4)
+		if err := b.Verify(); err == nil || !strings.Contains(err.Error(), "8-byte aligned") {
+			t.Fatalf("expected 8-byte alignment error, got: %v", err)
+		}
+	})
+}

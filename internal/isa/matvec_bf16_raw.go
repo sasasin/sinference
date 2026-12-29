@@ -19,15 +19,16 @@ func BuildMatVecBF16BatchRawSpec(batchT int) rdna4.KernelSpec {
 	name := fmt.Sprintf("MatVecBF16_B%d", batchT)
 
 	const (
-		sWLo, sWHi       = 4, 5
-		sXLo, sXHi       = 6, 7
-		sYLo, sYHi       = 8, 9
-		sTmp0            = 10
-		sTmp1            = 11
-		sRows            = 12 // 4-SGPR aligned for SLoadB128!
-		sCols            = 13
-		sScale           = 14
-		sAccum           = 15
+		sWLo, sWHi       = 0, 1
+		sXLo, sXHi       = 2, 3
+		sYLo, sYHi       = 4, 5
+		sRows            = 10 // 0x28
+		sCols            = 11 // 0x2C
+		sScale           = 12 // 0x30
+		sAccum           = 13 // 0x34
+		sTmp0            = 14
+		sTmp1            = 15
+		sWg              = 32
 		sSubID           = 16
 		sRow             = 17
 		sRowLo, sRowHi   = 18, 19
@@ -76,17 +77,13 @@ func BuildMatVecBF16BatchRawSpec(batchT int) rdna4.KernelSpec {
 	}
 
 	a := rdna4.NewAsm()
-	a.SMovB32(2, rdna4.RegTTmp9) // wgIdX
-	a.SLoadB128(sWLo, 0, 0x00)   // WAddr, XAddr
-	a.SLoadB64(sYLo, 0, 0x10)    // YAddr
-	a.SLoadB128(sRows, 0, 0x28)  // Rows, Cols, Scale, Accum
-	a.SWaitKMCnt(0)
+	a.SMovB32(sWg, rdna4.RegTTmp9) // wgIdX
 
 	a.VLshrrevB32(vTmp0, rdna4.SImm(5), 0)
 	a.VReadLaneB32(sSubID, vTmp0, rdna4.SImm(0))
 	a.VAndB32(vLane, rdna4.SImm(31), 0)
 
-	a.SLshlB32(sRow, 2, rdna4.SImm(2))
+	a.SLshlB32(sRow, sWg, rdna4.SImm(2))
 	a.SAddCoU32(sRow, sRow, sSubID)
 	a.SCmpGeU32(sRow, sRows)
 	a.SCBranchSCC1("early_exit")
@@ -281,14 +278,15 @@ func BuildMatVecBF16BatchRawSpec(batchT int) rdna4.KernelSpec {
 		panic(fmt.Sprintf("BuildMatVecBF16BatchRawSpec(%d): %v", batchT, err))
 	}
 	spec := rdna4.KernelSpec{
-		Name:        name,
-		VGPRCount:   vgprCount,
-		SGPRCount:   40,
-		LDSBytes:    0,
-		KernargSize: 56,
-		MaxWGSize:   128,
-		WGPModeZero: true,
-		Code:        words,
+		Name:           name,
+		VGPRCount:      vgprCount,
+		SGPRCount:      40,
+		LDSBytes:       0,
+		KernargSize:    56,
+		MaxWGSize:      128,
+		WGPModeZero:    true,
+		DirectUserSGPR: 14,
+		Code:           words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},
 			{Offset: 0x08, Size: 8, Kind: 1},

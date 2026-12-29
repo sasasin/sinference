@@ -155,6 +155,7 @@ func DecodeSharedGateUpSwiGLUSpec(batchT int) rdna4.KernelSpec {
 	pcTypes := []uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64}
 	pcOffs := []uint32{0, 8, 16, 24}
 	kb := NewKB(fmt.Sprintf("decode_shared_gate_up_swiglu_t%d", batchT), 128, pcTypes, pcOffs)
+	kb.EnableDirectUserSGPR()
 	smemV4 := kb.DeclareSharedVec4F32(uint32(batchT * 64))
 
 	xAddr := kb.ArgU64(0)

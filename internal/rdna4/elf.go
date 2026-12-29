@@ -15,22 +15,25 @@ type KernelSpec struct {
 	KernargSize   uint32 // kernarg struct size in bytes (defaults to 16 if 0)
 	MaxWGSize     uint32 // max flat workgroup size (defaults to 256 if 0)
 	EnableWGIdY   bool   // enables hardware workgroup_id_y (ttmp7 on gfx1201)
-	EnableWGIdZ   bool   // enables hardware workgroup_id_z (ttmp7 high 16 bits on gfx1201)
-	WGPModeZero   bool   // clears WGP_MODE (CU mode: single-CU LDS, matches RADV ACO)
-	Code          []uint32
-	KernargFields []KernargField // optional field metadata for static PushConst verification
+	EnableWGIdZ    bool   // enables hardware workgroup_id_z (ttmp7 high 16 bits on gfx1201)
+	WGPModeZero    bool   // clears WGP_MODE (CU mode: single-CU LDS, matches RADV ACO)
+	DirectUserSGPR uint32 // 0 = kernarg ptr in s[0:1]; 1..16 = args passed directly in s[0..N-1] via COMPUTE_USER_DATA_0..15 (PM4_IB only)
+	Code           []uint32
+	KernargFields  []KernargField // optional field metadata for static PushConst verification
 }
 
 // KernelDescriptorInfo holds the parsed hardware register values from a kernel
 // descriptor (.rodata), used by PM4_IB direct/indirect dispatch.
 type KernelDescriptorInfo struct {
-	EntryOffset int64  // signed byte offset from kernel descriptor VA to .text entry
-	Rsrc1       uint32 // COMPUTE_PGM_RSRC1
-	Rsrc2       uint32 // COMPUTE_PGM_RSRC2 (without LDS_SIZE; PM4 adds LDS_SIZE bits [23:15])
-	Rsrc3       uint32 // COMPUTE_PGM_RSRC3 (INST_PREF_SIZE)
-	LDSBytes    uint32
-	KernargSize uint32
-	CodeSize    uint32
+	EntryOffset   int64  // signed byte offset from kernel descriptor VA to .text entry
+	Rsrc1         uint32 // COMPUTE_PGM_RSRC1
+	Rsrc2         uint32 // COMPUTE_PGM_RSRC2 (without LDS_SIZE; PM4 adds LDS_SIZE bits [23:15])
+	Rsrc3         uint32 // COMPUTE_PGM_RSRC3 (INST_PREF_SIZE)
+	UserSGPRCount  uint32 // COMPUTE_PGM_RSRC2 USER_SGPR_COUNT bits [5:1]
+	DirectUserSGPR uint32 // >0 when ENABLE_SGPR_KERNARG_SEGMENT_PTR == 0 (PM4_IB direct user data)
+	LDSBytes       uint32
+	KernargSize   uint32
+	CodeSize      uint32
 }
 
 // Minimal MessagePack helpers for the AMDGPU metadata .note section.
@@ -81,7 +84,11 @@ func normalizeSpec(spec KernelSpec) KernelSpec {
 		spec.SGPRCount = 32
 	}
 	if spec.KernargSize == 0 {
-		spec.KernargSize = 16
+		if spec.DirectUserSGPR > 0 {
+			spec.KernargSize = spec.DirectUserSGPR * 4
+		} else {
+			spec.KernargSize = 16
+		}
 	}
 	if spec.VGPRCount < 8 {
 		spec.VGPRCount = 8
@@ -182,11 +189,15 @@ func buildKernelDescriptor(spec KernelSpec, entryByteOffset int64) [64]byte {
 	binary.LittleEndian.PutUint32(kd[48:52], rsrc1)
 
 	// COMPUTE_PGM_RSRC2 (offset 52..56):
-	//   USER_SGPR_COUNT = 2 (s[0:1] = kernarg_segment_ptr) -> (2 << 1) = 0x04
+	//   USER_SGPR_COUNT = 2 (s[0:1] = kernarg_segment_ptr) or spec.DirectUserSGPR (1..16)
 	//   ENABLE_SGPR_WORKGROUP_ID_X = 1 -> (1 << 7) = 0x80
 	//   ENABLE_SGPR_WORKGROUP_ID_Y = 1 -> (1 << 8)
 	//   ENABLE_SGPR_WORKGROUP_ID_Z = 1 -> (1 << 9)
-	rsrc2 := uint32(0x00000084)
+	userSGPR := uint32(2)
+	if spec.DirectUserSGPR > 0 {
+		userSGPR = spec.DirectUserSGPR
+	}
+	rsrc2 := ((userSGPR & 0x1F) << 1) | 0x00000080
 	if spec.EnableWGIdY {
 		rsrc2 |= (1 << 8)
 	}
@@ -196,9 +207,13 @@ func buildKernelDescriptor(spec KernelSpec, entryByteOffset int64) [64]byte {
 	binary.LittleEndian.PutUint32(kd[52:56], rsrc2)
 
 	// KERNEL_CODE_PROPERTIES (offset 56..60):
-	//   ENABLE_SGPR_KERNARG_SEGMENT_PTR = 1 (bit 3 = 0x0008)
+	//   ENABLE_SGPR_KERNARG_SEGMENT_PTR = 1 (bit 3 = 0x0008) when DirectUserSGPR == 0
 	//   ENABLE_WAVEFRONT_SIZE32 = 1 (bit 10 = 0x0400)
-	binary.LittleEndian.PutUint32(kd[56:60], 0x00000408)
+	props := uint32(0x00000408)
+	if spec.DirectUserSGPR > 0 {
+		props = 0x00000400
+	}
+	binary.LittleEndian.PutUint32(kd[56:60], props)
 	return kd
 }
 
@@ -242,6 +257,21 @@ func ValidateKernelSpec(raw KernelSpec) error {
 	}
 	if raw.VGPRCount > MaxVGPRPerLane {
 		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): VGPRCount=%d exceeds gfx1201 limit %d", raw.Name, raw.VGPRCount, MaxVGPRPerLane)
+	}
+	if raw.DirectUserSGPR > 16 {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): DirectUserSGPR=%d exceeds hardware limit 16", raw.Name, raw.DirectUserSGPR)
+	}
+	if raw.DirectUserSGPR > 0 {
+		if raw.KernargSize > raw.DirectUserSGPR*4 {
+			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): KernargSize=%d exceeds DirectUserSGPR*4=%d", raw.Name, raw.KernargSize, raw.DirectUserSGPR*4)
+		}
+		sgpr := raw.SGPRCount
+		if sgpr == 0 {
+			sgpr = 32
+		}
+		if sgpr < raw.DirectUserSGPR {
+			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): SGPRCount=%d smaller than DirectUserSGPR=%d", raw.Name, sgpr, raw.DirectUserSGPR)
+		}
 	}
 
 	spec := normalizeSpec(raw)
@@ -615,13 +645,22 @@ func InspectKD(elf []byte, symName string) (KernelDescriptorInfo, error) {
 		return KernelDescriptorInfo{}, fmt.Errorf("rdna4.InspectKD: symbol %q not found", symName)
 	}
 	kd := elf[kdOff : kdOff+64]
+	rsrc2 := binary.LittleEndian.Uint32(kd[52:56])
+	props := binary.LittleEndian.Uint32(kd[56:60])
+	userSGPR := (rsrc2 >> 1) & 0x1F
+	var directUserSGPR uint32
+	if (props&0x0008) == 0 && userSGPR > 0 {
+		directUserSGPR = userSGPR
+	}
 	return KernelDescriptorInfo{
-		LDSBytes:    binary.LittleEndian.Uint32(kd[0:4]),
-		KernargSize: binary.LittleEndian.Uint32(kd[8:12]),
-		EntryOffset: int64(binary.LittleEndian.Uint64(kd[16:24])),
-		Rsrc3:       binary.LittleEndian.Uint32(kd[44:48]),
-		Rsrc1:       binary.LittleEndian.Uint32(kd[48:52]),
-		Rsrc2:       binary.LittleEndian.Uint32(kd[52:56]),
-		CodeSize:    codeSz,
+		LDSBytes:       binary.LittleEndian.Uint32(kd[0:4]),
+		KernargSize:    binary.LittleEndian.Uint32(kd[8:12]),
+		EntryOffset:    int64(binary.LittleEndian.Uint64(kd[16:24])),
+		Rsrc3:          binary.LittleEndian.Uint32(kd[44:48]),
+		Rsrc1:          binary.LittleEndian.Uint32(kd[48:52]),
+		Rsrc2:          rsrc2,
+		UserSGPRCount:  userSGPR,
+		DirectUserSGPR: directUserSGPR,
+		CodeSize:       codeSz,
 	}, nil
 }

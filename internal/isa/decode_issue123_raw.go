@@ -1014,12 +1014,13 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 	)
 
 	const (
-		sXLo, sXHi       = 4, 5   // 0x00
-		sWGLo, sWGHi     = 6, 7   // 0x08
-		sWULo, sWUHi     = 8, 9   // 0x10
-		sOutLo, sOutHi   = 10, 11 // 0x18
-		sBatchT          = 12     // 0x20
-		sSubID           = 14     // 0..3
+		sXLo, sXHi       = 0, 1 // 0x00
+		sWGLo, sWGHi     = 2, 3 // 0x08
+		sWULo, sWUHi     = 4, 5 // 0x10
+		sOutLo, sOutHi   = 6, 7 // 0x18
+		sBatchT          = 8    // 0x20
+		sWg              = 32
+		sSubID           = 14 // 0..3
 		sRow             = 15     // 0..639
 		sGScLo, sGScHi   = 16, 17
 		sGQsLo, sGQsHi   = 18, 19
@@ -1062,11 +1063,7 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 
 	a := rdna4.NewAsm()
 	a.VMovB32(vLid, rdna4.VReg(0))
-	a.SMovB32(2, rdna4.RegTTmp9) // wg (0..159)
-	a.SLoadB128(sXLo, 0, 0x00)   // X, WGate
-	a.SLoadB128(sWULo, 0, 0x10)  // WUp, ShHidOut
-	a.SLoadB32(sBatchT, 0, 0x20) // BatchT
-	a.SWaitKMCnt(0)
+	a.SMovB32(sWg, rdna4.RegTTmp9) // wg (0..159)
 
 	a.SCmpEqU32(sBatchT, rdna4.SImm(0))
 	a.SCBranchSCC1("early_exit")
@@ -1074,7 +1071,7 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 	a.VLshrrevB32(vT0, rdna4.SImm(5), vLid)
 	a.VReadFirstLaneB32(sSubID, vT0)
 	a.VAndB32(vLane, rdna4.SImm(31), vLid)
-	a.SLshlB32(sRow, 2, rdna4.SImm(2))
+	a.SLshlB32(sRow, sWg, rdna4.SImm(2))
 	a.SAddCoU32(sRow, sRow, sSubID)
 
 	// Weight row pointers
@@ -1278,14 +1275,15 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 		panic(fmt.Sprintf("BuildDecodeSharedGateUpSwiGLUDynRawSpec: %v", err))
 	}
 	spec := rdna4.KernelSpec{
-		Name:        "decode_shared_gate_up_swiglu_dyn",
-		VGPRCount:   96,
-		SGPRCount:   48,
-		LDSBytes:    ldsBytes,
-		KernargSize: 40,
-		MaxWGSize:   128,
-		WGPModeZero: true,
-		Code:        words,
+		Name:           "decode_shared_gate_up_swiglu_dyn",
+		VGPRCount:      96,
+		SGPRCount:      48,
+		LDSBytes:       ldsBytes,
+		KernargSize:    40,
+		MaxWGSize:      128,
+		WGPModeZero:    true,
+		DirectUserSGPR: 10,
+		Code:           words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1},
 			{Offset: 0x08, Size: 8, Kind: 1},

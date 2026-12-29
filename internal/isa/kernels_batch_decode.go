@@ -176,6 +176,7 @@ func hcWriteNormBatchIRUnused() rdna4.KernelSpec {
 func HCMixUpBatchSpec() rdna4.KernelSpec {
 	kb := NewKB("hc_mix_up_batch", 128,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeF32}, []uint32{0, 8, 16, 24, 28})
+	kb.EnableDirectUserSGPR()
 	d := kb.GIdX()
 	tok := kb.WGIdY()
 	D := kb.ArgU32(3)
@@ -213,6 +214,7 @@ func GDNConvBatchSpec() rdna4.KernelSpec {
 	pcTypes := []uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32}
 	pcOffs := []uint32{0, 8, 16, 24, 32, 36, 40, 44}
 	kb := NewKB("gdn_conv_batch", 128, pcTypes, pcOffs)
+	kb.EnableDirectUserSGPR()
 	vH0 := kb.DeclareLocal(ir.TF32, kb.CF0)
 	vH1 := kb.DeclareLocal(ir.TF32, kb.CF0)
 	vH2 := kb.DeclareLocal(ir.TF32, kb.CF0)
@@ -314,6 +316,7 @@ func GDNConvL2BatchSpec() rdna4.KernelSpec {
 	pcTypes := []uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32}
 	pcOffs := []uint32{0, 8, 16, 24, 32, 36, 40, 44}
 	kb := NewKB("gdn_conv_l2_batch", 128, pcTypes, pcOffs)
+	kb.EnableDirectUserSGPR()
 	smemRed := kb.DeclareSharedF32(4)
 	vH0 := kb.DeclareLocal(ir.TF32, kb.CF0)
 	vH1 := kb.DeclareLocal(ir.TF32, kb.CF0)
@@ -418,6 +421,7 @@ func GDNConvL2BatchSpec() rdna4.KernelSpec {
 func GDNL2NormBatchSpec() rdna4.KernelSpec {
 	kb := NewKB("gdn_l2_norm_batch", 128,
 		[]uint32{ArgTypeU64, ArgTypeU32, ArgTypeU32}, []uint32{0, 8, 12})
+	kb.EnableDirectUserSGPR()
 	smem := kb.DeclareSharedF32(4)
 
 	h := kb.WGIdX()
@@ -706,6 +710,7 @@ func ReduceExpertDownSpec() rdna4.KernelSpec {
 	pcTypes := []uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32}
 	pcOffs := []uint32{0, 8, 16, 24, 32, 40, 48, 52, 56, 60}
 	kb := NewKB("reduce_expert_down", 128, pcTypes, pcOffs)
+	kb.EnableDirectUserSGPR()
 
 	d := kb.GIdX()
 	tokIdx := kb.WGIdY()
