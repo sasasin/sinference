@@ -1,0 +1,114 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+
+	"github.com/sasasin/sinference/internal/envcheck"
+	"github.com/sasasin/sinference/internal/hsa"
+)
+
+type doctorOutput struct {
+	Env    envcheck.Report        `json:"env"`
+	Probes []envcheck.ProbeResult `json:"probes"`
+	ReBAR  *hsa.ReBARProbeResult  `json:"rebar_probe,omitempty"`
+	OK     bool                   `json:"ok"`
+}
+
+func runDoctor(args []string, errOut io.Writer) int {
+	fs := flag.NewFlagSet("sinference doctor", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	asJSON := fs.Bool("json", false, "output JSON report")
+	strict := fs.Bool("strict", false, "exit non-zero on warnings/degraded states as well as errors")
+	odirectDir := fs.String("odirect-dir", ".", "directory for temporary O_DIRECT mincore probe file")
+	fs.Usage = func() {
+		fmt.Fprintf(errOut, "Usage: sinference doctor [flags]\n\n")
+		fmt.Fprintf(errOut, "Inspect OS, BIOS, firmware, io_uring, THP, ReBAR, and side-effect health.\n\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	ctx, err := hsa.NewContext()
+	if err != nil {
+		fmt.Fprintf(errOut, "HSA init failed: %v\n", err)
+		return 1
+	}
+	defer ctx.Close()
+
+	rep := envcheck.Inspect(envcheck.InspectOptions{HSAInfo: &ctx.Info})
+	probes := []envcheck.ProbeResult{
+		envcheck.ProbeMadviseEffects(),
+		envcheck.ProbeODirectNoPageCache(*odirectDir),
+	}
+
+	rebarRes, rebarErr := ctx.ProbeReBARAccess()
+	var rebarPtr *hsa.ReBARProbeResult
+	if rebarErr != nil {
+		probes = append(probes, envcheck.ProbeResult{
+			Name:   "rebar_access",
+			Passed: false,
+			Detail: rebarErr.Error(),
+		})
+	} else {
+		rebarPtr = &rebarRes
+		probes = append(probes, envcheck.ProbeResult{
+			Name:   "rebar_access",
+			Passed: rebarRes.Passed,
+			Detail: rebarRes.Detail,
+		})
+	}
+
+	allProbesOK := true
+	for _, p := range probes {
+		if !p.Passed && !p.Skipped {
+			allProbesOK = false
+		}
+	}
+	ok := !rep.HasErrors() && allProbesOK
+	if *strict && rep.Degraded() {
+		ok = false
+	}
+
+	out := doctorOutput{
+		Env:    rep,
+		Probes: probes,
+		ReBAR:  rebarPtr,
+		OK:     ok,
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(out)
+	} else {
+		for _, line := range rep.SummaryLines() {
+			fmt.Println(line)
+		}
+		for _, p := range probes {
+			st := "PASS"
+			if p.Skipped {
+				st = "SKIP"
+			} else if !p.Passed {
+				st = "FAIL"
+			}
+			fmt.Printf("[doctor] %-22s %s | %s\n", p.Name, st, p.Detail)
+		}
+		if ok {
+			fmt.Println("DOCTOR PASS")
+		} else {
+			fmt.Println("DOCTOR FAIL")
+		}
+	}
+	if !ok {
+		return 1
+	}
+	return 0
+}
