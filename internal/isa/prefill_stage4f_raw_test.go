@@ -11,6 +11,9 @@ import (
 )
 
 func TestPrefillStage4FRawVsIR(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	rt, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA init: %v", err)

@@ -13,6 +13,9 @@ import (
 )
 
 func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	// Compile ALL 43 Phase 2B kernels (including all active MoE dtype variants) into ONE .hsaco!
 	specs := []rdna4.KernelSpec{
 		FusedHCDownInjectSingleReadSpec(),

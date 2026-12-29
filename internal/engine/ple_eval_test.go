@@ -68,6 +68,9 @@ func defaultMITPPLCorpus() pplCorpus {
 // TestEvalPerplexityMatchesForwardToken verifies that GPU batched EvalPerplexity (OPTIN=0)
 // matches token-by-token ForwardToken FP64 log-softmax NLL accumulation.
 func TestEvalPerplexityMatchesForwardToken(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}
@@ -125,6 +128,9 @@ func TestEvalPerplexityMatchesForwardToken(t *testing.T) {
 // SINFERENCE_PPL_OPTIN=1 to evaluate OPTIN=1 (default 0 = strict FP32/FP16 deterministic),
 // and SINFERENCE_PPL_OUT=/path/to/results.json to save detailed per-passage JSON metrics.
 func TestPLEStep1PerplexityComparison(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}

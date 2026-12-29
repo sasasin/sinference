@@ -11,6 +11,9 @@ import (
 // TestIssue22SamplingDecodeProfile measures Decode throughput, DecodeProfile breakdown, and 10ns GPUProfiler stats
 // for Greedy and Non-Greedy (temp=1.0, top_k=20, top_p=0.95, presence_penalty=0 and 1.5) paths.
 func TestIssue22SamplingDecodeProfile(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}
@@ -154,6 +157,9 @@ func TestIssue22SamplingDecodeProfile(t *testing.T) {
 // covering temp/top_k/top_p combinations, presence/frequency/repetition penalties, thinking_temperature
 // split, and top_k<=0 CPU fallback.
 func TestIssue22GPUSamplingExactMatch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}

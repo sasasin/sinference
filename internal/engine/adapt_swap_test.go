@@ -40,6 +40,9 @@ func readSelfMajorFaults() (int64, bool) {
 //     (zero TierSSD exile, zero NVMe major page faults during decode, bit-exact cold weights in Tier-2 RAM).
 //  2. ElasticSnapshot() never blocks while Generate() is running (used by /metrics and /v1/elastic).
 func TestAdaptiveCacheSymmetricRAMSwap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	s1, s2, s3 := testutil.Shard1(), testutil.Shard2(), testutil.PLE()
 	if _, err := os.Stat(s1); err != nil {
 		t.Skipf("model shards not present: %v", err)

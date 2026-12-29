@@ -70,6 +70,9 @@ func phase3BSpecs() []rdna4.KernelSpec {
 }
 
 func TestPhase3BCompileAndLoadAll(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	specs := phase3BSpecs()
 	maxVGPR := uint32(0)
 	for _, sp := range specs {
@@ -107,6 +110,9 @@ func TestPhase3BCompileAndLoadAll(t *testing.T) {
 }
 
 func TestPhase3BVisionKernelsR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -358,6 +364,9 @@ func TestPhase3BVisionKernelsR9700(t *testing.T) {
 }
 
 func TestPhase3BGPUSamplingR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -460,6 +469,9 @@ func TestPhase3BGPUSamplingR9700(t *testing.T) {
 }
 
 func TestPhase3BDecodeQSAAttnAndSplitKVR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -602,6 +614,9 @@ func TestPhase3BDecodeQSAAttnAndSplitKVR9700(t *testing.T) {
 }
 
 func TestPhase3BSealKVEndToEndR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)

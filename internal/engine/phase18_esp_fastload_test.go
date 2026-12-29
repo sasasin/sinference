@@ -85,6 +85,9 @@ func TestPhase18AdaptProfileSaveReloadAndIOUringBatch(t *testing.T) {
 }
 
 func TestPhase18ESPAddModeSingleLayerAndMultiVector(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("model shards not present: %v", err)
 	}

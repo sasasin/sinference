@@ -14,6 +14,9 @@ import (
 
 // TestProfileLayer0GPU measures exact GPU microseconds for EVERY dispatch inside a single GDN layer at T=1 and T=4.
 func TestProfileLayer0GPU(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}
@@ -142,6 +145,9 @@ func TestProfileLayer0GPU(t *testing.T) {
 }
 
 func TestPhase4FullVRAMDecodeBenchmark(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}

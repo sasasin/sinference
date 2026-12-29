@@ -54,7 +54,7 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 - `power1_cap`（基準計測 `275 W`）を明示指示なく変更しない。
 - 性能比較は **同一 `power1_cap`・同一 `kvQuant`・クリーン条件（`SINFERENCE_GPUPROF=0`）** の結果同士で行う。
 - 既存ベンチマークのワークロード（プロンプト・トークン数・採点条件）を勝手に改変しない。
-- モデル読込を伴うテストには冒頭に `if testing.Short() { t.Skip(...) }` を必ず入れる。
+- モデル読込または GPU 実行を伴うテストには冒頭に `if testing.Short() { t.Skip(...) }` を必ず入れる（`go test -short -count=1 ./...` の並列 GPU 競合を防止し、`tools/verify` の静的テストで漏れを検知する）。
 - 新規ベンチマークは [`internal/testutil/bench_config.go`](internal/testutil/bench_config.go) の統一環境変数（`SINFERENCE_KV_QUANT` / `SINFERENCE_GPUPROF` / `SINFERENCE_BENCH_DEPTHS`）に従う。ティア追加の判断基準は [docs/verification-guide.md](docs/verification-guide.md) セクション 5 を参照。
 
 ## 5. 品質の不変条件

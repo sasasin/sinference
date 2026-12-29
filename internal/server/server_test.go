@@ -37,6 +37,9 @@ func TestParserThinkAndToolCall(t *testing.T) {
 }
 
 func TestHTTPServerMultiProtocolE2E(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	s1 := testutil.Shard1()
 	s2 := testutil.Shard2()
 	s3 := testutil.PLE()

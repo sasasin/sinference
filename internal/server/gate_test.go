@@ -548,6 +548,9 @@ func TestServerQueueTimeout503AndPrometheusWaitingMetric(t *testing.T) {
 }
 
 func TestRealEngineConcurrentMetricsRaceFreeAndMaxQueue0(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	s1 := testutil.Shard1()
 	s2 := testutil.Shard2()
 	s3 := testutil.PLE()

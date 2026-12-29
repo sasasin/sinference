@@ -242,6 +242,9 @@ func stripTrailingSpecial(s string) string {
 // and Step 3 (36 blind A/B prompts with exact-match diffing & randomized blind pairs) across IQ4_NL, Q8_0, and BF16
 // at temperature=0. Set SINFERENCE_EVAL_OUT=/path/to/dir to save full outputs and blind A/B packets.
 func TestPLEStep2And3Benchmark(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}

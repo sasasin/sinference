@@ -51,6 +51,9 @@ func f32ToBF16Bits(f float32) uint16 {
 }
 
 func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	// 1. Build ALL 17 Phase-2 kernels into ONE multi-kernel .hsaco!
 	rawGemmF32, err := BuildGemmS8RowSpec("GemmS8_Raw_F32", GemmS8ISAOpts{
 		VGPRCount: 144, SchedMode: SchedSplit144, UseClause: true, UseL2Swiz: true, WGPModeZero: true, SkipWaitDS0: true,

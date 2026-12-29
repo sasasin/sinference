@@ -12,6 +12,9 @@ import (
 )
 
 func TestSealKVViterbiMWBitExactAndBenchR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -192,6 +195,9 @@ func TestSealKVViterbiMWBitExactAndBenchR9700(t *testing.T) {
 }
 
 func TestSealKVViterbiSEMaskScalingR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)

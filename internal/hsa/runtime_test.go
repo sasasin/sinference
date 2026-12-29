@@ -13,6 +13,9 @@ import (
 )
 
 func TestHSARuntimePrimitivesR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -156,6 +159,9 @@ func TestHSARuntimePrimitivesR9700(t *testing.T) {
 }
 
 func TestTimelineSignalInvariantsAndTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -266,6 +272,9 @@ func TestTimelineSignalInvariantsAndTimeout(t *testing.T) {
 }
 
 func TestTimelineMultiGoroutineMultiQueueRace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)

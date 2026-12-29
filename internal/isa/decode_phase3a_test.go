@@ -182,6 +182,9 @@ func siluF32(x float32) float32 {
 }
 
 func TestPhase3A_DecodeCoreCompileAndLoadAll(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -312,6 +315,9 @@ func TestPhase3A_DecodeCoreCompileAndLoadAll(t *testing.T) {
 }
 
 func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -538,6 +544,9 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 }
 
 func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -831,6 +840,9 @@ func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
 }
 
 func TestFront4AQ6KRealisticAccuracy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)

@@ -11,6 +11,9 @@ import (
 )
 
 func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	rawSpecs := []rdna4.KernelSpec{
 		BuildQSATopKSelectV3RawSpec(),
 		BuildSealKVBlockMeanRawSpec(),

@@ -41,6 +41,9 @@ func cpuSealRHT256Inv(in [256]float32) [256]float32 {
 }
 
 func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)
@@ -376,6 +379,9 @@ func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
 }
 
 func TestBenchQSAPrefillAttnV5(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	ctx, err := hsa.NewContext()
 	if err != nil {
 		t.Skipf("HSA unavailable: %v", err)

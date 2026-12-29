@@ -9,6 +9,9 @@ import (
 )
 
 func TestLongContext32KElasticPrefillAndDecode(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-loading test in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("model not present: %v", err)
 	}

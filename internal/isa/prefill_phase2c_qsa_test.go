@@ -11,6 +11,9 @@ import (
 )
 
 func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
 	specs := []rdna4.KernelSpec{
 		QSAIdxPoolKSpec(),
 		QSAIdxNormQSpec(),
