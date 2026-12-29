@@ -94,7 +94,7 @@ type megaState struct {
 	routeOutBuf      *hsa.Buffer               // 48 x 3072 B HOST_CACHED SysRAM MegaRouteOut (GPU->CPU Doorbell!)
 	hRouteOut        [48]*isa.MegaRouteOut
 	layerDoorbellSeq [48]uint32
-	layerEv          [48]*hsa.Event // Per-layer Vulkan 1.4 VkEvent (layerEv[0] = PLE+L0 sync; layerEv[1..47] = legacy event fallback)
+	layerEv          [48]*hsa.Event // Per-layer host-to-GPU Event (layerEv[0] = PLE+L0 sync; layerEv[1..47] = fast/legacy miss sync)
 	winSeqBuf        *hsa.Buffer    // 128 B HOST_CACHED: u32[0]=winSeq, u32[16]=sparseNotify, u32[17]=sparseMissCnt
 	hWinSeq          []uint32
 	cpuDoneSeqBuf    *hsa.Buffer    // 48 x 128 B HOST_CACHED: [l*32]=CPU->GPU doneSeq, [l*32+16]=GPU->CPU ackSeq
@@ -632,7 +632,7 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 		rtrFlags |= e.gttMaxExpertsForLayer(l, bt) << isa.GPURouterMaxGTTShift
 		recordLayerWait := func() {
 			if syncMode == syncModeFast {
-				pIdx := cb.CondExecBegin(ms.moeHdrBuf.Addr + 12) // skip 1-wave wait kernel on 0-miss layers (~0.26 us)
+				pIdx := cb.CondExecBegin(ms.moeHdrBuf.Addr + 12) // skip CP WAIT_REG_MEM on 0-miss layers (~0.26 us)
 				_ = e.hsaCtx.RecordWaitEventHost(cb, ms.layerEv[l])
 				cb.CondExecEnd(pIdx)
 				cb.CSPartialFlush()

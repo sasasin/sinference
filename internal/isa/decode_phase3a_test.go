@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/gguf"
@@ -744,6 +746,36 @@ func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
 		t.Fatalf("WaitCPUMiss did not ack doneSeq[16]=1 (got %d)", bDoneSeq.U32Slice()[16])
 	}
 	t.Logf("GPURouterPlan_B4 + WaitCPUMiss PASS: hits=%d uniq=%d misses=%d readySeq=%d", hdr.TotalHits, hdr.NumUnique, hdr.MissCount, ro.ReadySeq)
+
+	// 3b. WaitCPUMiss delayed wakeup (verifies s_sleep backoff loop stalls until CPU publishes wantSeq)
+	bDoneSeq.U32Slice()[0] = 0
+	bDoneSeq.U32Slice()[16] = 0
+	rec.Reset()
+	rec.DispatchDirectArgs(kWait, 1, 1, 1, 1, 1, 1, unsafe.Pointer(&pcW), uint64(unsafe.Sizeof(pcW)))
+	if err := rec.Upload(); err != nil {
+		t.Fatalf("Upload WaitCPUMiss delayed: %v", err)
+	}
+	waitSig, err := ctx.CreateSignal(1)
+	if err != nil {
+		t.Fatalf("CreateSignal: %v", err)
+	}
+	defer waitSig.Destroy()
+	if err := rec.SubmitAsync(q, true, hsa.FenceSystem, hsa.FenceSystem, waitSig); err != nil {
+		t.Fatalf("SubmitAsync WaitCPUMiss delayed: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if got := atomic.LoadUint32(&bDoneSeq.U32Slice()[16]); got != 0 {
+		atomic.StoreUint32(&bDoneSeq.U32Slice()[0], 1)
+		t.Fatalf("WaitCPUMiss did not stall before doneSeq reached wantSeq: ack=%d", got)
+	}
+	atomic.StoreUint32(&bDoneSeq.U32Slice()[0], 1)
+	if err := waitSig.WaitZero(ctx.TimeoutTicks(5), true); err != nil {
+		t.Fatalf("WaitCPUMiss delayed wakeup timed out: %v", err)
+	}
+	if got := atomic.LoadUint32(&bDoneSeq.U32Slice()[16]); got != 1 {
+		t.Fatalf("WaitCPUMiss delayed wakeup ack mismatch: got %d want 1", got)
+	}
+	t.Log("WaitCPUMiss delayed wakeup PASS")
 
 	// 4. MoE V2 Q2_0 GateUpSwiGLU + Down + ReduceExpertDown (real model dims D=2560, I=640)
 	const D = 2560

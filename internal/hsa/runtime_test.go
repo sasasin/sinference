@@ -384,3 +384,147 @@ func TestTimelineMultiGoroutineMultiQueueRace(t *testing.T) {
 	}
 	t.Logf("Multi-goroutine (%d workers x %d iters across 4 queues) -race stress test PASS", numWorkers, itersPerWorker)
 }
+
+func TestCondExecWaitEventAndCloseDrain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short")
+	}
+	ctx, err := NewContext()
+	if err != nil {
+		t.Skipf("HSA unavailable: %v", err)
+	}
+	defer ctx.Close()
+
+	// (a) CondExec + RecordWaitEventHost (HW PACKET3_WAIT_REG_MEM)
+	condVRAM, err := ctx.AllocVRAM(4096)
+	if err != nil {
+		t.Fatalf("AllocVRAM condVRAM: %v", err)
+	}
+	defer condVRAM.Free()
+
+	outBuf, err := ctx.AllocHostFine(64)
+	if err != nil {
+		t.Fatalf("AllocHostFine outBuf: %v", err)
+	}
+	defer outBuf.Free()
+	outU32 := outBuf.U32Slice()
+
+	ev, err := ctx.NewEvent()
+	if err != nil {
+		t.Fatalf("NewEvent: %v", err)
+	}
+	defer ev.Destroy()
+
+	rec, err := ctx.NewPM4Recorder(4096, 4096)
+	if err != nil {
+		t.Fatalf("NewPM4Recorder: %v", err)
+	}
+	defer rec.Free()
+
+	// cond == 0: CondExec must skip RecordWaitEventHost even though ev is unset.
+	outU32[0] = 0
+	outU32[1] = 0
+	ev.Reset()
+	ctx.BeginCmd(rec)
+	rec.WriteData32(condVRAM.Addr, 0)
+	rec.BarrierCompute(true)
+	pIdx := rec.CondExecBegin(condVRAM.Addr)
+	if err := ctx.RecordWaitEventHost(rec, ev); err != nil {
+		t.Fatalf("RecordWaitEventHost(skip): %v", err)
+	}
+	rec.WriteData32(outBuf.Addr, 0x1111)
+	rec.CondExecEnd(pIdx)
+	rec.WriteData32(outBuf.Addr+4, 0x2222)
+	if err := ctx.EndCmd(rec); err != nil {
+		t.Fatalf("EndCmd(skip): %v", err)
+	}
+	if err := ctx.SubmitAndWait(0, rec); err != nil {
+		t.Fatalf("CondExec skip stalled or failed: %v", err)
+	}
+	if outU32[0] != 0 || outU32[1] != 0x2222 {
+		t.Fatalf("CondExec skip mismatch: out[0]=0x%x out[1]=0x%x (want 0, 0x2222)", outU32[0], outU32[1])
+	}
+
+	// cond == 1: CondExec must enter RecordWaitEventHost, stall until ev.Set(), then finish.
+	outU32[0] = 0
+	outU32[1] = 0
+	ev.Reset()
+	ctx.BeginCmd(rec)
+	rec.WriteData32(condVRAM.Addr, 1)
+	rec.BarrierCompute(true)
+	pIdx = rec.CondExecBegin(condVRAM.Addr)
+	if err := ctx.RecordWaitEventHost(rec, ev); err != nil {
+		t.Fatalf("RecordWaitEventHost(wait): %v", err)
+	}
+	rec.WriteData32(outBuf.Addr, 0x1111)
+	rec.CondExecEnd(pIdx)
+	rec.WriteData32(outBuf.Addr+4, 0x2222)
+	if err := ctx.EndCmd(rec); err != nil {
+		t.Fatalf("EndCmd(wait): %v", err)
+	}
+	tl := ctx.NewTimeline()
+	defer tl.Destroy()
+	if err := ctx.SubmitTimeline(0, rec, nil, 0, tl, 1); err != nil {
+		t.Fatalf("SubmitTimeline(wait): %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if atomic.LoadUint32(&outU32[0]) != 0 || atomic.LoadUint32(&outU32[1]) != 0 {
+		ev.Set()
+		t.Fatalf("CondExec wait did not stall: out[0]=0x%x out[1]=0x%x", outU32[0], outU32[1])
+	}
+	ev.Set()
+	if err := ctx.WaitTimeline(tl, 1, 5_000_000_000); err != nil {
+		t.Fatalf("WaitTimeline(wait): %v", err)
+	}
+	if outU32[0] != 0x1111 || outU32[1] != 0x2222 {
+		t.Fatalf("CondExec wait mismatch: out[0]=0x%x out[1]=0x%x (want 0x1111, 0x2222)", outU32[0], outU32[1])
+	}
+
+	// (b) Context.Close() drains active queues before destroying them, is idempotent, and rejects Queue().
+	ctx2, err := NewContext()
+	if err != nil {
+		t.Fatalf("NewContext(ctx2): %v", err)
+	}
+	drainBuf, err := ctx2.AllocHostFine(256)
+	if err != nil {
+		ctx2.Close()
+		t.Fatalf("AllocHostFine(drainBuf): %v", err)
+	}
+	defer drainBuf.Free()
+	drainU32 := drainBuf.U32Slice()
+	clear(drainU32)
+
+	recDrain, err := ctx2.NewPM4Recorder(4096, 4096)
+	if err != nil {
+		ctx2.Close()
+		t.Fatalf("NewPM4Recorder(recDrain): %v", err)
+	}
+	defer recDrain.Free()
+	ctx2.BeginCmd(recDrain)
+	for i := uint32(0); i < 64; i++ {
+		recDrain.WriteData32(drainBuf.Addr+uint64(i)*4, 0xD000+i)
+	}
+	if err := ctx2.EndCmd(recDrain); err != nil {
+		ctx2.Close()
+		t.Fatalf("EndCmd(recDrain): %v", err)
+	}
+	tl2 := ctx2.NewTimeline()
+	defer tl2.Destroy()
+	if err := ctx2.SubmitTimeline(0, recDrain, nil, 0, tl2, 1); err != nil {
+		ctx2.Close()
+		t.Fatalf("SubmitTimeline(recDrain): %v", err)
+	}
+	// Intentionally skip WaitTimeline and close directly to verify best-effort queue drain.
+	ctx2.Close()
+	for i := uint32(0); i < 64; i++ {
+		if got := atomic.LoadUint32(&drainU32[i]); got != 0xD000+i {
+			t.Fatalf("Context.Close did not drain queue: drain[%d]=0x%x want 0x%x", i, got, 0xD000+i)
+		}
+	}
+	// Idempotent second Close() and Queue() error after close.
+	ctx2.Close()
+	if _, err := ctx2.Queue(0); err == nil {
+		t.Fatalf("expected error from Queue(0) after Context.Close()")
+	}
+	t.Log("CondExec + WaitRegMem RecordWaitEventHost + Context.Close drain PASS")
+}
