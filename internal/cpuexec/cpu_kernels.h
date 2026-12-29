@@ -8,6 +8,11 @@
 extern "C" {
 #endif
 
+#define SINF_IQ2XXS_GRID_LEN  256
+#define SINF_IQ2S_GRID_LEN    1024
+#define SINF_KSIGNS_IQ2XS_LEN 128
+#define SINF_KVALUES_IQ4NL_LEN 16
+
 typedef struct sinf_cpu_tables {
     const uint64_t* iq2xxs_grid;
     const uint64_t* iq2s_grid;
@@ -30,6 +35,9 @@ typedef struct sinf_cpu_pool sinf_cpu_pool;
 sinf_cpu_pool* sinf_cpu_pool_create(int num_workers, const int* core_ids, const sinf_cpu_tables* tables);
 void           sinf_cpu_pool_destroy(sinf_cpu_pool* pool);
 void           sinf_cpu_pool_set_active(sinf_cpu_pool* pool, int active);
+/* Returns 1 if pool holds independent C-owned copies matching src_tables byte-for-byte
+ * and none of the internal table pointers alias src_tables; otherwise returns 0. */
+int            sinf_cpu_pool_tables_owned(const sinf_cpu_pool* pool, const sinf_cpu_tables* src_tables);
 
 /* Executes count miss experts in parallel across pinned physical cores and accumulates into out[d_model]. */
 void sinf_cpu_pool_run_experts(

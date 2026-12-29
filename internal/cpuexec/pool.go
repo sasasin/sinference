@@ -1,7 +1,7 @@
 package cpuexec
 
 /*
-#cgo CFLAGS: -O3
+#cgo CFLAGS: -O3 -fno-strict-aliasing
 #cgo LDFLAGS: -lm -lpthread
 #include "cpu_kernels.h"
 */
@@ -30,39 +30,51 @@ type MissExpert struct {
 type Pool struct {
 	c          *C.sinf_cpu_pool
 	numWorkers int
+	coreIDs    []int
 }
 
-// NewPool creates a physical-core-pinned worker pool (reserving core 0 for GPU host orchestration).
+// NewPool creates a physical-core-pinned worker pool (reserving physical core 0 for GPU host orchestration).
 func NewPool(numWorkers int) *Pool {
-	if numWorkers <= 0 {
-		ncpu := runtime.NumCPU()
-		// On 12-core/24-thread Ryzen 9 3900XT, physical cores are 0..11; use cores 1..11 (11 workers).
-		phys := ncpu / 2
-		if phys < 2 {
-			phys = ncpu
-		}
-		numWorkers = phys - 1
-		if numWorkers < 1 {
-			numWorkers = 1
-		}
-		if numWorkers > 11 {
-			numWorkers = 11
-		}
-	}
+	topo := DetectCPUTopology()
+	selected := selectWorkerCores(topo, numWorkers, runtime.NumCPU())
+	numWorkers = len(selected)
 	cores := make([]C.int, numWorkers)
-	for i := 0; i < numWorkers; i++ {
-		cores[i] = C.int(i + 1)
+	for i, cid := range selected {
+		cores[i] = C.int(cid)
 	}
-	tbl := C.sinf_cpu_tables{
+	tbl := buildCTables()
+	return &Pool{
+		c:          C.sinf_cpu_pool_create(C.int(numWorkers), &cores[0], &tbl),
+		numWorkers: numWorkers,
+		coreIDs:    selected,
+	}
+}
+
+func buildCTables() C.sinf_cpu_tables {
+	return C.sinf_cpu_tables{
 		iq2xxs_grid:   (*C.uint64_t)(unsafe.Pointer(&quant.IQ2XXSGrid()[0])),
 		iq2s_grid:     (*C.uint64_t)(unsafe.Pointer(&quant.IQ2SGrid()[0])),
 		ksigns_iq2xs:  (*C.uint8_t)(unsafe.Pointer(&quant.KSignsIQ2XS()[0])),
 		kvalues_iq4nl: (*C.int8_t)(unsafe.Pointer(&quant.KValuesIQ4NL()[0])),
 	}
-	return &Pool{
-		c:          C.sinf_cpu_pool_create(C.int(numWorkers), &cores[0], &tbl),
-		numWorkers: numWorkers,
+}
+
+// CoreIDs returns a copy of the logical CPU IDs assigned to worker threads.
+func (p *Pool) CoreIDs() []int {
+	if p == nil || len(p.coreIDs) == 0 {
+		return nil
 	}
+	out := make([]int, len(p.coreIDs))
+	copy(out, p.coreIDs)
+	return out
+}
+
+func (p *Pool) tablesOwned() bool {
+	if p == nil || p.c == nil {
+		return false
+	}
+	tbl := buildCTables()
+	return C.sinf_cpu_pool_tables_owned(p.c, &tbl) == 1
 }
 
 func (p *Pool) Close() {
