@@ -683,17 +683,21 @@ func BuildMoEUniqDownV2Q20FastRawSpec(quadsPerWave uint32, valuUnpack bool) rdna
 			a.DSLoadB32(vW+8+k*2+1, vT1, ldsLut)
 		}
 		a.SWaitDSCnt(0)
-		for p := uint32(0); p < 8; p++ {
-			a.VMovB32(vT0, rdna4.VReg(vW+8+p))
-			a.VCvtF32F16E64(vW+p*2+0, rdna4.VReg(vT0), false)
-			a.VCvtF32F16E64(vW+p*2+1, rdna4.VReg(vT0), true)
-		}
 	}
 
 	emitDotQ2 := func(t, vXSrc uint32) {
-		a.VDualMulF32(vT0, rdna4.VReg(vW+0), vXSrc+0, vT1, rdna4.VReg(vW+1), vXSrc+1)
-		for i := uint32(2); i < 16; i += 2 {
-			a.VDualFmacF32(vT0, rdna4.VReg(vW+i), vXSrc+i, vT1, rdna4.VReg(vW+i+1), vXSrc+i+1)
+		if valuUnpack {
+			a.VDualMulF32(vT0, rdna4.VReg(vW+0), vXSrc+0, vT1, rdna4.VReg(vW+1), vXSrc+1)
+			for i := uint32(2); i < 16; i += 2 {
+				a.VDualFmacF32(vT0, rdna4.VReg(vW+i), vXSrc+i, vT1, rdna4.VReg(vW+i+1), vXSrc+i+1)
+			}
+		} else {
+			a.VMovB32(vT0, rdna4.SImm(0))
+			a.VMovB32(vT1, rdna4.SImm(0))
+			for p := uint32(0); p < 8; p++ {
+				a.VFmaMixF32Lo16(vT0, rdna4.VReg(vW+8+p), rdna4.VReg(vXSrc+p*2+0), rdna4.VReg(vT0))
+				a.VFmaMixF32Hi16(vT1, rdna4.VReg(vW+8+p), rdna4.VReg(vXSrc+p*2+1), rdna4.VReg(vT1))
+			}
 		}
 		a.VAddF32(vT0, rdna4.VReg(vT0), vT1)
 		a.VFmacF32(vAcc+t, rdna4.VReg(vD), vT0)

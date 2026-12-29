@@ -145,6 +145,14 @@ func (a *Asm) SNotB32(sdst, src0 uint32)         { a.sop1(0x1E, sdst, src0) }
 func (a *Asm) SAndSaveExecB32(sdst, src0 uint32) { a.sop1(0x20, sdst, src0) }
 func (a *Asm) SOrSaveExecB32(sdst, src0 uint32)  { a.sop1(0x22, sdst, src0) }
 
+// RDNA4 SALU Float conversion instructions (SOP1, gfx1201).
+func (a *Asm) SCvtF32I32(sdst, src0 uint32) { a.sop1(0x64, sdst, src0) }
+func (a *Asm) SCvtF32U32(sdst, src0 uint32) { a.sop1(0x65, sdst, src0) }
+func (a *Asm) SCvtI32F32(sdst, src0 uint32) { a.sop1(0x66, sdst, src0) }
+func (a *Asm) SCvtU32F32(sdst, src0 uint32) { a.sop1(0x67, sdst, src0) }
+func (a *Asm) SCvtF16F32(sdst, src0 uint32) { a.sop1(0x68, sdst, src0) }
+func (a *Asm) SCvtF32F16(sdst, src0 uint32) { a.sop1(0x69, sdst, src0) }
+
 func (a *Asm) sop2(op, sdst, src0, src1 uint32) {
 	a.emit(0x80000000 | ((op & 0x7F) << 23) | ((sdst & 0x7F) << 16) | ((src1 & 0xFF) << 8) | (src0 & 0xFF))
 }
@@ -171,6 +179,14 @@ func (a *Asm) SMulHiU32(sdst, src0, src1 uint32)   { a.sop2(0x2D, sdst, src0, sr
 func (a *Asm) SMulHiI32(sdst, src0, src1 uint32)   { a.sop2(0x2E, sdst, src0, src1) }
 func (a *Asm) SCSelectB32(sdst, src0, src1 uint32) { a.sop2(0x30, sdst, src0, src1) }
 
+// RDNA4 SALU Float ALU instructions (SOP2, gfx1201).
+func (a *Asm) SAddF32(sdst, src0, src1 uint32)    { a.sop2(0x40, sdst, src0, src1) }
+func (a *Asm) SSubF32(sdst, src0, src1 uint32)    { a.sop2(0x41, sdst, src0, src1) }
+func (a *Asm) SMinNumF32(sdst, src0, src1 uint32) { a.sop2(0x42, sdst, src0, src1) }
+func (a *Asm) SMaxNumF32(sdst, src0, src1 uint32) { a.sop2(0x43, sdst, src0, src1) }
+func (a *Asm) SMulF32(sdst, src0, src1 uint32)    { a.sop2(0x44, sdst, src0, src1) }
+func (a *Asm) SFmacF32(sdst, src0, src1 uint32)   { a.sop2(0x47, sdst, src0, src1) }
+
 func (a *Asm) SAddCoU32Lit(sdst, src0, lit uint32) { a.sop2(0x00, sdst, src0, SrcLit); a.emit(lit) }
 func (a *Asm) SSubCoU32Lit(sdst, src0, lit uint32) { a.sop2(0x01, sdst, src0, SrcLit); a.emit(lit) }
 func (a *Asm) SMulI32Lit(sdst, src0, lit uint32)   { a.sop2(0x2C, sdst, src0, SrcLit); a.emit(lit) }
@@ -192,6 +208,8 @@ func (a *Asm) SCmpGtU32(src0, src1 uint32) { a.sopc(0x08, src0, src1) }
 func (a *Asm) SCmpGeU32(src0, src1 uint32) { a.sopc(0x09, src0, src1) }
 func (a *Asm) SCmpLtU32(src0, src1 uint32) { a.sopc(0x0A, src0, src1) }
 func (a *Asm) SCmpLeU32(src0, src1 uint32) { a.sopc(0x0B, src0, src1) }
+func (a *Asm) SCmpLtF32(src0, src1 uint32) { a.sopc(0x41, src0, src1) }
+func (a *Asm) SCmpGtF32(src0, src1 uint32) { a.sopc(0x44, src0, src1) }
 func (a *Asm) SCmpLtU32Lit(src0, lit uint32) {
 	a.sopc(0x0A, src0, SrcLit)
 	a.emit(lit)
@@ -581,9 +599,49 @@ func (a *Asm) vop3p(op7, vdst, src0, src1, src2, opselHi, negLo uint32) {
 	a.emit(w0, w1)
 }
 
+func (a *Asm) vop3pSel(op7, vdst, src0, src1, src2, opSel, opSelHi, negLo uint32) {
+	// VOP3P encoding with op_sel bits [13:11] (gfx1201).
+	w0 := 0xCC000000 | ((op7 & 0x7F) << 16) | (((opSelHi >> 2) & 1) << 14) | ((opSel & 7) << 11) | (vdst & 0xFF)
+	w1 := ((negLo & 7) << 29) | ((opSelHi & 3) << 27) | ((src2 & 0x1FF) << 18) | ((src1 & 0x1FF) << 9) | (src0 & 0x1FF)
+	a.emit(w0, w1)
+}
+
 func (a *Asm) VPkFmaF16(vdst, src0, src1, src2 uint32) { a.vop3p(0x0E, vdst, src0, src1, src2, 7, 0) }
 func (a *Asm) VPkAddF16(vdst, src0, src1 uint32)       { a.vop3p(0x0F, vdst, src0, src1, 0x80, 7, 0) }
 func (a *Asm) VPkMulF16(vdst, src0, src1 uint32)       { a.vop3p(0x10, vdst, src0, src1, 0x80, 7, 0) }
+func (a *Asm) VPkMaxNumF16(vdst, src0, src1 uint32)    { a.vop3p(0x1C, vdst, src0, src1, 0x80, 7, 0) }
+
+// Mixed-precision FMA (VOP3P, gfx1201).
+// opSelHi bit i=1 marks operand i as FP16 (opSel bit i chooses hi=1/lo=0); bit i=0 marks operand i as FP32.
+func (a *Asm) VFmaMixF32(vdst, src0, src1, src2, opSel, opSelHi uint32) {
+	a.vop3pSel(0x20, vdst, src0, src1, src2, opSel, opSelHi, 0)
+}
+func (a *Asm) VFmaMixLoF16(vdst, src0, src1, src2, opSel, opSelHi uint32) {
+	a.vop3pSel(0x21, vdst, src0, src1, src2, opSel, opSelHi, 0)
+}
+func (a *Asm) VFmaMixHiF16(vdst, src0, src1, src2, opSel, opSelHi uint32) {
+	a.vop3pSel(0x22, vdst, src0, src1, src2, opSel, opSelHi, 0)
+}
+
+// VFmaMixF32Lo16 computes f32(src0.lo_f16) * f32(src1) + f32(src2).
+func (a *Asm) VFmaMixF32Lo16(vdst, src0, src1, src2 uint32) {
+	a.VFmaMixF32(vdst, src0, src1, src2, 0, 1)
+}
+
+// VFmaMixF32Hi16 computes f32(src0.hi_f16) * f32(src1) + f32(src2).
+func (a *Asm) VFmaMixF32Hi16(vdst, src0, src1, src2 uint32) {
+	a.VFmaMixF32(vdst, src0, src1, src2, 1, 1)
+}
+
+// VFmaMixF32PairLo16 computes f32(src0.lo_f16) * f32(src1.lo_f16) + f32(src2).
+func (a *Asm) VFmaMixF32PairLo16(vdst, src0, src1, src2 uint32) {
+	a.VFmaMixF32(vdst, src0, src1, src2, 0, 3)
+}
+
+// VFmaMixF32PairHi16 computes f32(src0.hi_f16) * f32(src1.hi_f16) + f32(src2).
+func (a *Asm) VFmaMixF32PairHi16(vdst, src0, src1, src2 uint32) {
+	a.VFmaMixF32(vdst, src0, src1, src2, 3, 3)
+}
 func (a *Asm) VDot2F32F16(vdst, src0, src1, src2 uint32) {
 	a.vop3p(0x13, vdst, src0, src1, src2, 7, 0)
 }

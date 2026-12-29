@@ -539,17 +539,11 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 	a.DSLoadB128(vPV0, vOff, ldsV)
 	a.SWaitDSCnt(0)
 
-	// Dot product Q8 · K8 (exact sequential order for bit-exact SealKV attention)
+	// Dot product Q8 · K8 via v_fma_mix_f32 (0-ULP FP32 accumulation, zero FP16 unpack)
+	a.VMovB32(vDot, rdna4.SImm(0))
 	for pair := uint32(0); pair < 4; pair++ {
-		a.VCvtF32F16E64(vF0, rdna4.VReg(vPK0+pair), false)
-		a.VCvtF32F16E64(vF1, rdna4.VReg(vPK0+pair), true)
-		if pair == 0 {
-			a.VMulF32(vDot, rdna4.VReg(vQ0+0), vF0)
-			a.VFmaF32(vDot, rdna4.VReg(vQ0+1), rdna4.VReg(vF1), rdna4.VReg(vDot))
-		} else {
-			a.VFmaF32(vDot, rdna4.VReg(vQ0+pair*2), rdna4.VReg(vF0), rdna4.VReg(vDot))
-			a.VFmaF32(vDot, rdna4.VReg(vQ0+pair*2+1), rdna4.VReg(vF1), rdna4.VReg(vDot))
-		}
+		a.VFmaMixF32Lo16(vDot, rdna4.VReg(vPK0+pair), rdna4.VReg(vQ0+pair*2), rdna4.VReg(vDot))
+		a.VFmaMixF32Hi16(vDot, rdna4.VReg(vPK0+pair), rdna4.VReg(vQ0+pair*2+1), rdna4.VReg(vDot))
 	}
 	emitWave32SumF32(a, vDot, vT0, sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi)
 	a.VMulF32(vDot, sInvSqrt256, vDot)
@@ -569,9 +563,8 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 		a.VDualMulF32(vAcc0+pair*2, rdna4.VReg(vAcc0+pair*2), vAlpha, vAcc0+pair*2+1, rdna4.VReg(vAcc0+pair*2+1), vAlpha)
 	}
 	for pair := uint32(0); pair < 4; pair++ {
-		a.VCvtF32F16E64(vF0, rdna4.VReg(vPV0+pair), false)
-		a.VCvtF32F16E64(vF1, rdna4.VReg(vPV0+pair), true)
-		a.VDualFmacF32(vAcc0+pair*2, rdna4.VReg(vP), vF0, vAcc0+pair*2+1, rdna4.VReg(vP), vF1)
+		a.VFmaMixF32Lo16(vAcc0+pair*2, rdna4.VReg(vPV0+pair), rdna4.VReg(vP), rdna4.VReg(vAcc0+pair*2))
+		a.VFmaMixF32Hi16(vAcc0+pair*2+1, rdna4.VReg(vPV0+pair), rdna4.VReg(vP), rdna4.VReg(vAcc0+pair*2+1))
 	}
 
 	a.SAddCoU32(sJ, sJ, rdna4.SImm(1))

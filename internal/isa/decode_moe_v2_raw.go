@@ -453,11 +453,13 @@ func buildMoEGateUpV2IQ2SRawCore(uniqueMode bool, rowGroups uint32) rdna4.Kernel
 	)
 	emitDotTok := func(t uint32, vXSrc uint32) {
 		if uniqueMode {
-			a.VMulF32(vT4, rdna4.VReg(vWG+0), vXSrc+0)
-			a.VMulF32(vT5, rdna4.VReg(vWU+0), vXSrc+0)
-			for i := uint32(1); i < 8; i++ {
-				a.VFmacF32(vT4, rdna4.VReg(vWG+i), vXSrc+i)
-				a.VFmacF32(vT5, rdna4.VReg(vWU+i), vXSrc+i)
+			a.VMovB32(vT4, rdna4.SImm(0))
+			a.VMovB32(vT5, rdna4.SImm(0))
+			for wi := uint32(0); wi < 4; wi++ {
+				a.VFmaMixF32Lo16(vT4, rdna4.VReg(vCurLutG+wi), rdna4.VReg(vXSrc+wi*2+0), rdna4.VReg(vT4))
+				a.VFmaMixF32Lo16(vT5, rdna4.VReg(vCurLutU+wi), rdna4.VReg(vXSrc+wi*2+0), rdna4.VReg(vT5))
+				a.VFmaMixF32Hi16(vT4, rdna4.VReg(vCurLutG+wi), rdna4.VReg(vXSrc+wi*2+1), rdna4.VReg(vT4))
+				a.VFmaMixF32Hi16(vT5, rdna4.VReg(vCurLutU+wi), rdna4.VReg(vXSrc+wi*2+1), rdna4.VReg(vT5))
 			}
 			a.VFmacF32(vG+t, rdna4.VReg(vCurDbG), vT4)
 			a.VFmacF32(vU+t, rdna4.VReg(vCurDbU), vT5)
@@ -523,18 +525,10 @@ func buildMoEGateUpV2IQ2SRawCore(uniqueMode bool, rowGroups uint32) rdna4.Kernel
 	a.DSLoadB128(vCurLutU, vT1, ldsGrid)
 	a.SWaitDSCnt(0)
 
-	// Apply sign XOR masks & unpack ONCE to F32 (while X[0..1] finish arriving!)
+	// Apply sign XOR masks (v_fma_mix_f32 consumes packed FP16x2 directly without unpack!).
 	for wi := uint32(0); wi < 4; wi++ {
 		a.VXorB32(vCurLutG+wi, rdna4.VReg(vCurLutG+wi), vSmG+wi)
 		a.VXorB32(vCurLutU+wi, rdna4.VReg(vCurLutU+wi), vSmU+wi)
-	}
-	if uniqueMode {
-		for wi := uint32(0); wi < 4; wi++ {
-			a.VCvtF32F16E64(vWG+wi*2+0, rdna4.VReg(vCurLutG+wi), false)
-			a.VCvtF32F16E64(vWG+wi*2+1, rdna4.VReg(vCurLutG+wi), true)
-			a.VCvtF32F16E64(vWU+wi*2+0, rdna4.VReg(vCurLutU+wi), false)
-			a.VCvtF32F16E64(vWU+wi*2+1, rdna4.VReg(vCurLutU+wi), true)
-		}
 	}
 
 	// Wait for X[0] (and X[1] if sCount >= 2 — already overlapped with LDS decode & unpack!)
@@ -1358,18 +1352,13 @@ func BuildMoEUniqDownV2Q20RawSpec() rdna4.KernelSpec {
 		a.DSLoadB32(vW+8+k*2+1, vT1, ldsLut)
 	}
 	a.SWaitDSCnt(0)
-	for p := uint32(0); p < 8; p++ {
-		a.VMovB32(vT0, rdna4.VReg(vW+8+p))
-		a.VCvtF32F16E64(vW+p*2+0, rdna4.VReg(vT0), false)
-		a.VCvtF32F16E64(vW+p*2+1, rdna4.VReg(vT0), true)
-	}
 
 	emitDotQ2 := func(t uint32) {
-		a.VMulF32(vT0, rdna4.VReg(vW+0), vX+0)
-		a.VMulF32(vT1, rdna4.VReg(vW+1), vX+1)
-		for i := uint32(2); i < 16; i += 2 {
-			a.VFmacF32(vT0, rdna4.VReg(vW+i), vX+i)
-			a.VFmacF32(vT1, rdna4.VReg(vW+i+1), vX+i+1)
+		a.VMovB32(vT0, rdna4.SImm(0))
+		a.VMovB32(vT1, rdna4.SImm(0))
+		for p := uint32(0); p < 8; p++ {
+			a.VFmaMixF32Lo16(vT0, rdna4.VReg(vW+8+p), rdna4.VReg(vX+p*2+0), rdna4.VReg(vT0))
+			a.VFmaMixF32Hi16(vT1, rdna4.VReg(vW+8+p), rdna4.VReg(vX+p*2+1), rdna4.VReg(vT1))
 		}
 		a.VAddF32(vT0, rdna4.VReg(vT0), vT1)
 		a.VFmacF32(vAcc+t, rdna4.VReg(vD), vT0)
@@ -1755,31 +1744,16 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 	// Exact FP32 FMA (matches T=1 bit-for-bit for Gate A) + ping-pong X[0..3] prefetching (uses vPrefLutG/U = 16..23 as vX1!).
 	const vX1XXS = vPrefLutG // 16..23 (free since grid is in LDS!)
 	emitDotTokXXS := func(t uint32, vXSrc uint32) {
-		if uniqueMode {
-			a.VMulF32(vT4, rdna4.VReg(vWG+0), vXSrc+0)
-			a.VMulF32(vT5, rdna4.VReg(vWU+0), vXSrc+0)
-			for i := uint32(1); i < 8; i++ {
-				a.VFmacF32(vT4, rdna4.VReg(vWG+i), vXSrc+i)
-				a.VFmacF32(vT5, rdna4.VReg(vWU+i), vXSrc+i)
-			}
-			a.VFmacF32(vG+t, rdna4.VReg(vCurDbG), vT4)
-			a.VFmacF32(vU+t, rdna4.VReg(vCurDbU), vT5)
-		} else {
-			a.VMovB32(vT4, rdna4.SImm(0))
-			a.VMovB32(vT5, rdna4.SImm(0))
-			for wi := uint32(0); wi < 4; wi++ {
-				a.VCvtF32F16E64(vT0, rdna4.VReg(vCurLutG+wi), false)
-				a.VCvtF32F16E64(vT1, rdna4.VReg(vCurLutU+wi), false)
-				a.VFmacF32(vT4, rdna4.VReg(vT0), vXSrc+wi*2+0)
-				a.VFmacF32(vT5, rdna4.VReg(vT1), vXSrc+wi*2+0)
-				a.VCvtF32F16E64(vT0, rdna4.VReg(vCurLutG+wi), true)
-				a.VCvtF32F16E64(vT1, rdna4.VReg(vCurLutU+wi), true)
-				a.VFmacF32(vT4, rdna4.VReg(vT0), vXSrc+wi*2+1)
-				a.VFmacF32(vT5, rdna4.VReg(vT1), vXSrc+wi*2+1)
-			}
-			a.VFmacF32(vG+t, rdna4.VReg(vCurDbG), vT4)
-			a.VFmacF32(vU+t, rdna4.VReg(vCurDbU), vT5)
+		a.VMovB32(vT4, rdna4.SImm(0))
+		a.VMovB32(vT5, rdna4.SImm(0))
+		for wi := uint32(0); wi < 4; wi++ {
+			a.VFmaMixF32Lo16(vT4, rdna4.VReg(vCurLutG+wi), rdna4.VReg(vXSrc+wi*2+0), rdna4.VReg(vT4))
+			a.VFmaMixF32Lo16(vT5, rdna4.VReg(vCurLutU+wi), rdna4.VReg(vXSrc+wi*2+0), rdna4.VReg(vT5))
+			a.VFmaMixF32Hi16(vT4, rdna4.VReg(vCurLutG+wi), rdna4.VReg(vXSrc+wi*2+1), rdna4.VReg(vT4))
+			a.VFmaMixF32Hi16(vT5, rdna4.VReg(vCurLutU+wi), rdna4.VReg(vXSrc+wi*2+1), rdna4.VReg(vT5))
 		}
+		a.VFmacF32(vG+t, rdna4.VReg(vCurDbG), vT4)
+		a.VFmacF32(vU+t, rdna4.VReg(vCurDbU), vT5)
 	}
 
 	a.SMovB32(sB, rdna4.SImm(0))
@@ -1809,14 +1783,6 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 	for wi := uint32(0); wi < 4; wi++ {
 		a.VXorB32(vCurLutG+wi, rdna4.VReg(vCurLutG+wi), vSmG+wi)
 		a.VXorB32(vCurLutU+wi, rdna4.VReg(vCurLutU+wi), vSmU+wi)
-	}
-	if uniqueMode {
-		for wi := uint32(0); wi < 4; wi++ {
-			a.VCvtF32F16E64(vWG+wi*2+0, rdna4.VReg(vCurLutG+wi), false)
-			a.VCvtF32F16E64(vWG+wi*2+1, rdna4.VReg(vCurLutG+wi), true)
-			a.VCvtF32F16E64(vWU+wi*2+0, rdna4.VReg(vCurLutU+wi), false)
-			a.VCvtF32F16E64(vWU+wi*2+1, rdna4.VReg(vCurLutU+wi), true)
-		}
 	}
 	a.SWaitLoadCnt(0)
 	emitDotTokXXS(0, vX)
