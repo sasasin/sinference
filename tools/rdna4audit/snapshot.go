@@ -24,6 +24,7 @@ type Snapshot struct {
 	Unused      UnusedReport         `json:"unused"`
 	ROCm        ROCmDiffReport       `json:"rocm"`
 	ABI         ABICheckReport       `json:"abi"`
+	Boundary    BoundaryReport       `json:"boundary"`
 }
 
 func gitInfo(repoRoot string) (commit, branch string, dirty bool) {
@@ -59,6 +60,13 @@ func buildSnapshot(repoRoot string, opts ROCmOptions) (Snapshot, error) {
 	}
 	commit, branch, dirty := gitInfo(repoRoot)
 	fp := envcheck.CollectFingerprint("", "", "")
+	boundary, err := scanBoundary(repoRoot, BoundaryOptions{
+		ROCmDir: opts.ROCmDir,
+		Env:     &fp,
+	})
+	if err != nil {
+		return Snapshot{}, err
+	}
 	return Snapshot{
 		GeneratedAt: time.Now().Format(time.RFC3339),
 		GitCommit:   commit,
@@ -69,6 +77,7 @@ func buildSnapshot(repoRoot string, opts ROCmOptions) (Snapshot, error) {
 		Unused:      unused,
 		ROCm:        rocm,
 		ABI:         abi,
+		Boundary:    boundary,
 	}, nil
 }
 
@@ -136,6 +145,9 @@ func renderReportMD(s Snapshot, top int) string {
 	fmt.Fprintln(&b)
 	fmt.Fprint(&b, renderROCmDiffMD(s.ROCm, top))
 	fmt.Fprint(&b, renderABICheckMD(s.ABI))
+	if len(s.Boundary.Categories) > 0 {
+		fmt.Fprint(&b, renderBoundaryMD(s.Boundary))
+	}
 	return b.String()
 }
 
@@ -234,6 +246,11 @@ func diffSnapshots(base, target Snapshot) string {
 	fmt.Fprintf(&b, "- HSA ABI 突合: `%d/%d` (mismatches `%d`) → `%d/%d` (mismatches `%d`)\n",
 		base.ABI.PassedChecks, base.ABI.TotalChecks, len(base.ABI.Mismatches),
 		target.ABI.PassedChecks, target.ABI.TotalChecks, len(target.ABI.Mismatches))
+	if base.Boundary.TotalUsed > 0 || target.Boundary.TotalUsed > 0 {
+		fmt.Fprintf(&b, "- 外界接点カバレッジ: `%d/%d (%.1f%%, %s)` → `%d/%d (%.1f%%, %s)`\n",
+			base.Boundary.TotalDefined, base.Boundary.TotalUsed, base.Boundary.TotalDefPct, base.Boundary.VerifiedStatus,
+			target.Boundary.TotalDefined, target.Boundary.TotalUsed, target.Boundary.TotalDefPct, target.Boundary.VerifiedStatus)
+	}
 	envDiffs := envcheck.DiffFingerprints(base.Env, target.Env)
 	fmt.Fprintf(&b, "- 環境フィンガープリント差分: `%s`\n", envcheck.FormatDiffs(envDiffs))
 	fmt.Fprintln(&b)

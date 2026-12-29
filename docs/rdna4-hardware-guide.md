@@ -32,6 +32,7 @@ go run ./tools/rdna4audit unused --all    # 全 *Asm メソッド
 go run ./tools/rdna4audit rocm-diff       # hipBLASLt/rocBLAS .hsaco・HSA ヘッダ・nvd.h 差分
 go run ./tools/rdna4audit rocm-diff --all-hsaco --top 60
 go run ./tools/rdna4audit check-abi       # hsa_abi.h / loader 構造体と ROCm 実ヘッダの突合
+go run ./tools/rdna4audit boundary        # 全 7 外界接点の定義カバレッジ × 現環境検証状態（--json 可）
 go run ./tools/rdna4audit check-isa "global_load_tr_b128 v[4:7], v1, s[4:5]" "ds_load_tr16_b128 v[4:7], v1"
 ```
 
@@ -42,7 +43,7 @@ go run ./tools/rdna4audit check-isa "global_load_tr_b128 v[4:7], v1, s[4:5]" "ds
 - `tools/verify` が使う `verifylogs/latest` とはディレクトリが分離されており、互いに上書きしません。
 - スナップショットから確定した新しい事実（非対応命令、見送り判定、待機中プリミティブ）は本ドキュメントの台帳に反映します。
 
-### 3 つの点検軸
+### 4 つの点検軸
 
 1. **`unused`（埋蔵資産の検出）**: `go/ast` で `internal/rdna4/asm.go` の公開 `*Asm` 命令メソッドと、`internal/isa/`（本番 / テスト分離）・`internal/rdna4/ir/` からの呼び出し回数を集計します。
 2. **`rocm-diff`（AMD 公式バイナリ・ヘッダとの差分）**:
@@ -50,6 +51,7 @@ go run ./tools/rdna4audit check-isa "global_load_tr_b128 v[4:7], v1, s[4:5]" "ds
    - `<rocm>/include/hsa/*.h` の `HSA_API` 関数一覧と `internal/hsa/hsa_loader.c` の `LOAD_SYM` / `dlsym` を突合します。
    - `/usr/src/amdgpu-*/amd/amdgpu/nvd.h`（`--nvd` で指定可）の `PACKET3_*` 定数と `internal/hsa/pm4.go` の `pkt3*` 定数を突合します。
 3. **`check-isa`（`gfx1201` 実在・エンコード検証）**: 候補命令を `llvm-mc -arch=amdgcn -mcpu=gfx1201 -show-encoding` に通し、別 SKU（`gfx1250` 等）専用命令の混入を除外して機械語エンコードを確認します。
+4. **`boundary`（外界接点カバレッジの 2 軸集計）**: HSA ABI・`dlsym` シンボル・PM4 / SH レジスタ・GPU Kernarg 構造体・OS/BIOS/sysfs/syscall・GPU POST（キャッシュ一貫性／時計／カナリア／回収）・CPU 0-ULP / Oracle / テレメトリの 7 カテゴリについて、「定義カバレッジ（`Used` / `Defined` / `Def%` / `Gaps`）」と「現環境検証状態（`verifylogs/last_verified_env.json` との照合: `MATCH` / `STALE` / `NO_BASELINE`）」を一覧化します（`--json` / `--stamp` 対応、`all` にも自動統合）。
 
 ---
 

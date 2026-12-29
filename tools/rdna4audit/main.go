@@ -29,6 +29,8 @@ func main() {
 		err = cmdCheckISA(args)
 	case "check-abi":
 		err = cmdCheckABI(args)
+	case "boundary":
+		err = cmdBoundary(args)
 	case "all":
 		err = cmdAll(args)
 	case "diff":
@@ -74,7 +76,13 @@ Commands:
                 --rocm   ROCm root (default: auto-detect /opt/rocm)
                 --json   Output JSON
 
-  all         Run unused + rocm-diff + check-abi and save snapshot.json + report.md under
+  boundary    Summarize definition coverage and current-env verification status
+              across all 7 external interface boundaries (GPU-free)
+                --rocm   ROCm root (default: auto-detect /opt/rocm)
+                --stamp  Path to last_verified_env.json (default: verifylogs/last_verified_env.json)
+                --json   Output JSON
+
+  all         Run unused + rocm-diff + check-abi + boundary and save snapshot.json + report.md under
               verifylogs/rdna4audit/<YYYYMMDD_HHMMSS>_<git-sha>_rocm<ver>/
                 --rocm       ROCm root (default: auto-detect /opt/rocm)
                 --nvd        Path to amdgpu nvd.h (default: auto-detect /usr/src/amdgpu-*)
@@ -241,6 +249,34 @@ func cmdCheckABI(args []string) error {
 	return nil
 }
 
+func cmdBoundary(args []string) error {
+	fs := flag.NewFlagSet("boundary", flag.ContinueOnError)
+	rocmOpt := fs.String("rocm", "", "ROCm root directory")
+	stampOpt := fs.String("stamp", "", "path to last_verified_env.json")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	root, err := findRepoRoot()
+	if err != nil {
+		return err
+	}
+	rep, err := scanBoundary(root, BoundaryOptions{
+		ROCmDir:   *rocmOpt,
+		StampPath: *stampOpt,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+	fmt.Print(renderBoundaryTable(rep))
+	return nil
+}
+
 func cmdAll(args []string) error {
 	fs := flag.NewFlagSet("all", flag.ContinueOnError)
 	rocmOpt := fs.String("rocm", "", "ROCm root directory")
@@ -270,7 +306,7 @@ func cmdAll(args []string) error {
 	fmt.Printf("Snapshot written: %s\n", dir)
 	fmt.Printf("  - snapshot.json\n")
 	fmt.Printf("  - report.md\n")
-	fmt.Printf("Summary: asm=%d (0-prod=%d), rocm=%s, hsaco=%d, unmatched_mnemonics=%d, hsa_used=%d/%d, pm4_used=%d/%d, abi=%d/%d(mismatches=%d,skipped=%v)\n",
+	fmt.Printf("Summary: asm=%d (0-prod=%d), rocm=%s, hsaco=%d, unmatched_mnemonics=%d, hsa_used=%d/%d, pm4_used=%d/%d, abi=%d/%d(mismatches=%d,skipped=%v), boundary=%d/%d(%.1f%%,%s)\n",
 		snap.Unused.TotalMethods,
 		snap.Unused.ZeroProdCount,
 		snap.ROCmVersion,
@@ -284,6 +320,10 @@ func cmdAll(args []string) error {
 		snap.ABI.TotalChecks,
 		len(snap.ABI.Mismatches),
 		snap.ABI.Skipped,
+		snap.Boundary.TotalDefined,
+		snap.Boundary.TotalUsed,
+		snap.Boundary.TotalDefPct,
+		snap.Boundary.VerifiedStatus,
 	)
 	if verStatus, verDiffs, _ := envcheck.CheckVerifiedEnv(envcheck.DefaultVerifiedEnvPath(root), snap.Env); verStatus == "STALE" {
 		fmt.Printf("ENV ALERT: unverified environment change detected: %s (recommend: go run ./tools/verify gate --env-check)\n",
