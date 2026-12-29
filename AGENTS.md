@@ -56,8 +56,6 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 - 既存ベンチマークのワークロード（プロンプト・トークン数・採点条件）を勝手に改変しない。
 - モデル読込を伴うテストには冒頭に `if testing.Short() { t.Skip(...) }` を必ず入れる。
 - 新規ベンチマークは [`internal/testutil/bench_config.go`](internal/testutil/bench_config.go) の統一環境変数（`SINFERENCE_KV_QUANT` / `SINFERENCE_GPUPROF` / `SINFERENCE_BENCH_DEPTHS`）に従う。ティア追加の判断基準は [docs/verification-guide.md](docs/verification-guide.md) セクション 5 を参照。
-- **既知の暫定回避（解消後に削除）**:
-  - Issue #141: `TestExhaustiveDifferentialAllActiveKernels` 内の `MoE_MultiGateUpV2_IQ2_S` 差分検証が失敗中のため、`tools/verify` の `isa` ステップで該当テストのみスキップする。
 
 ## 5. 品質の不変条件
 

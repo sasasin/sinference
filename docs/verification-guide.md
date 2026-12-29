@@ -29,7 +29,7 @@
 
 | ティア | フラグ | 用途 | 対象 |
 |---|---|---|---|
-| **Tier 1** | `--fast` | 実装中の確認（モデル不要） | `vet`, `unit`（`rdna4`/`quant`/`testutil`/`tools/verify`）, `isa`※ |
+| **Tier 1** | `--fast` | 実装中の確認（モデル不要） | `vet`, `unit`（`rdna4`/`quant`/`testutil`/`tools/verify`）, `isa` |
 | **Tier 2** | （既定） | 日常 PR マージ前の回帰ゲート | Tier 1 ＋ エンジン系 8 本（`Issue23`, `Issue24`, `Phase4`, `Phase5` `OPTIN=0/1`, `Phase6`, `Phase7`, `SealKV`） |
 | **Tier 3** | `--full` | リリース前・長文 / QSA 改修時 | Tier 2 ＋ `Issue39`（132K 5 ドメイン Needle+KL, `OPTIN=0`）＋ `Issue18` GPU Indexer 一致検証 |
 
@@ -98,7 +98,7 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 | 項目 | 実測時間 |
 |---|---:|
 | `vet` + `unit` | 約 `5 s` |
-| `isa`（既知スキップあり） | `41.7 s` |
+| `isa` | `41.7 s` |
 | `gate-issue23` | `35.7 s` |
 | `gate-issue24` | `34.8 s` |
 | `gate-phase4` | `40.5 s` |
@@ -164,9 +164,3 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 2. 単発の調査・再現ならティアに入れず、継続監視する契約なら上記基準で配置先を選ぶ。
 3. `tools/verify` へ登録するときは [`suites.go`](../tools/verify/suites.go)（定義）、[`report.go`](../tools/verify/report.go)＋[`report_test.go`](../tools/verify/report_test.go)（指標抽出と単体テスト）、本ドキュメント（目安表）の 3 点セットで更新する。
 4. 時間予算（Tier 2 が 8 分超、または `bench` が 35 分超）を超えたら、重複ケースの統合や Tier 3 への移設で棚卸しする。
-
----
-
-## 6. 切り出し済みの既知事項
-
-- **Issue #141**: `TestExhaustiveDifferentialAllActiveKernels` 内の `MoE_MultiGateUpV2_IQ2_S` 差分検証が失敗する既知問題。解消までは `tools/verify` の `isa` ステップで該当テストのみスキップします。
