@@ -462,3 +462,64 @@ func TestAsmSub3WaitDelayDeallocEncodings(t *testing.T) {
 		}
 	}
 }
+
+func TestAsmSub4FmaMixAndSALUFloatEncodings(t *testing.T) {
+	a := NewAsm()
+	a.VFmaMixF32(0, VReg(1), VReg(2), VReg(3), 0, 0)
+	a.VFmaMixF32Lo16(0, VReg(1), VReg(2), VReg(3))
+	a.VFmaMixF32Hi16(0, VReg(1), VReg(2), VReg(3))
+	a.VFmaMixF32PairLo16(0, VReg(1), VReg(2), VReg(3))
+	a.VFmaMixF32PairHi16(0, VReg(1), VReg(2), VReg(3))
+	a.VFmaMixLoF16(0, VReg(1), VReg(2), VReg(3), 0, 7)
+	a.VFmaMixHiF16(0, VReg(1), VReg(2), VReg(3), 0, 7)
+	a.VPkMaxNumF16(0, VReg(1), VReg(2))
+	a.SAddF32(4, 5, 6)
+	a.SSubF32(4, 5, 6)
+	a.SMinNumF32(4, 5, 6)
+	a.SMaxNumF32(4, 5, 6)
+	a.SMulF32(4, 5, 6)
+	a.SFmacF32(4, 5, 6)
+	a.SCvtF32I32(4, 5)
+	a.SCvtF32U32(4, 5)
+	a.SCvtI32F32(4, 5)
+	a.SCvtU32F32(4, 5)
+	a.SCvtF16F32(4, 5)
+	a.SCvtF32F16(4, 5)
+	a.SCmpLtF32(4, 5)
+	a.SCmpGtF32(4, 5)
+	a.SEndPgm()
+	words, err := a.Finalize()
+	if err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	elf := BuildHSACO(KernelSpec{Name: "sub4_enc", VGPRCount: 8, SGPRCount: 16, Code: words})
+	dis := disassembleHSACO(t, elf)
+	for _, s := range []string{
+		"v_fma_mix_f32 v0, v1, v2, v3",
+		"v_fma_mix_f32 v0, v1, v2, v3 op_sel_hi:[1,0,0]",
+		"v_fma_mix_f32 v0, v1, v2, v3 op_sel:[1,0,0] op_sel_hi:[1,0,0]",
+		"v_fma_mix_f32 v0, v1, v2, v3 op_sel_hi:[1,1,0]",
+		"v_fma_mix_f32 v0, v1, v2, v3 op_sel:[1,1,0] op_sel_hi:[1,1,0]",
+		"v_fma_mixlo_f16 v0, v1, v2, v3 op_sel_hi:[1,1,1]",
+		"v_fma_mixhi_f16 v0, v1, v2, v3 op_sel_hi:[1,1,1]",
+		"v_pk_max_num_f16 v0, v1, v2",
+		"s_add_f32 s4, s5, s6",
+		"s_sub_f32 s4, s5, s6",
+		"s_min_num_f32 s4, s5, s6",
+		"s_max_num_f32 s4, s5, s6",
+		"s_mul_f32 s4, s5, s6",
+		"s_fmac_f32 s4, s5, s6",
+		"s_cvt_f32_i32 s4, s5",
+		"s_cvt_f32_u32 s4, s5",
+		"s_cvt_i32_f32 s4, s5",
+		"s_cvt_u32_f32 s4, s5",
+		"s_cvt_f16_f32 s4, s5",
+		"s_cvt_f32_f16 s4, s5",
+		"s_cmp_lt_f32 s4, s5",
+		"s_cmp_gt_f32 s4, s5",
+	} {
+		if !strings.Contains(dis, s) {
+			t.Errorf("missing disassembled instruction %q\nfull disassembly:\n%s", s, dis)
+		}
+	}
+}
