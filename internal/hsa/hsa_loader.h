@@ -127,6 +127,13 @@ int hsa_rt_sdma_copy_async(
 int hsa_rt_query_persisting_l2_cache(uint64_t* cur_bytes, uint64_t* max_bytes);
 int hsa_rt_set_persisting_l2_cache(uint64_t bytes);
 int hsa_rt_ais_file_read(int fd, void* device_ptr, uint64_t size, int64_t file_offset, uint64_t* size_copied, int32_t* ais_status);
+int hsa_rt_memory_fill(void* ptr, uint32_t value, size_t count_dwords);
+int hsa_rt_memory_async_batch_copy_linear(
+    void* const* dsts, int dst_is_gpu,
+    const void* const* srcs, int src_is_gpu,
+    const size_t* sizes,
+    int count,
+    uint64_t completion_signal);
 
 #ifdef __cplusplus
 }

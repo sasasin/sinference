@@ -949,3 +949,45 @@ func (c *Context) AISFileRead(fd int, devicePtr unsafe.Pointer, size uint64, fil
 	}
 	return copied, status, nil
 }
+
+// MemoryFill invokes hsa_amd_memory_fill to fill countDwords uint32 values at dst.
+func (c *Context) MemoryFill(dst unsafe.Pointer, value uint32, countDwords uint64) error {
+	if rc := C.hsa_rt_memory_fill(dst, C.uint32_t(value), C.size_t(countDwords)); rc != 0 {
+		return fmt.Errorf("hsa.MemoryFill(cnt=%d): rc=0x%x", countDwords, uint32(rc))
+	}
+	return nil
+}
+
+// MemoryAsyncBatchCopyLinear submits up to 256 linear async copies in a single
+// hsa_amd_memory_async_batch_copy call. compSig must be initialized to len(sizes).
+func (c *Context) MemoryAsyncBatchCopyLinear(
+	dsts []unsafe.Pointer, dstIsGPU bool,
+	srcs []unsafe.Pointer, srcIsGPU bool,
+	sizes []uint64,
+	compSig *Signal,
+) error {
+	n := len(sizes)
+	if n == 0 || len(dsts) != n || len(srcs) != n || n > 256 {
+		return fmt.Errorf("hsa.MemoryAsyncBatchCopyLinear: invalid len (dsts=%d srcs=%d sizes=%d)", len(dsts), len(srcs), n)
+	}
+	var cSizes [256]C.size_t
+	for i, s := range sizes {
+		cSizes[i] = C.size_t(s)
+	}
+	dg, sg := 0, 0
+	if dstIsGPU {
+		dg = 1
+	}
+	if srcIsGPU {
+		sg = 1
+	}
+	rc := C.hsa_rt_memory_async_batch_copy_linear(
+		(*unsafe.Pointer)(&dsts[0]), C.int(dg),
+		(*unsafe.Pointer)(&srcs[0]), C.int(sg),
+		&cSizes[0], C.int(n), C.uint64_t(compSig.handle),
+	)
+	if rc != 0 {
+		return fmt.Errorf("hsa.MemoryAsyncBatchCopyLinear(n=%d): rc=0x%x", n, uint32(rc))
+	}
+	return nil
+}

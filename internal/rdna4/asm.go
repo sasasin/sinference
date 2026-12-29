@@ -819,6 +819,31 @@ func (a *Asm) GlobalLoadB128Ex(vdst, vaddr, sbase uint32, off int32, th, scope u
 	a.vglobalLoad(0x17, vdst, vaddr, sbase, off, th, scope)
 }
 
+// Hardware-transposed global loads for WMMA fragments (gfx1201).
+func (a *Asm) GlobalLoadTrB128(vdst, vaddr, sbase uint32, off int32) {
+	a.vglobalLoad(0x57, vdst, vaddr, sbase, off, THDefault, ScopeCU)
+}
+func (a *Asm) GlobalLoadTrB64(vdst, vaddr, sbase uint32, off int32) {
+	a.vglobalLoad(0x58, vdst, vaddr, sbase, off, THDefault, ScopeCU)
+}
+
+// VBUFFER (96-bit) buffer_load_* with offen=1 and soffset=null (0x7C) for hardware OOB zero-fill (gfx1201).
+func (a *Asm) vbufferLoad(op uint32, vdst, vaddr, rsrc uint32, off int32) {
+	w0 := 0xC405007C | ((op & 0x3) << 14)
+	w1 := 0x40800000 | ((rsrc & 0x7F) << 9) | (vdst & 0xFF)
+	w2 := ((uint32(off) & 0xFFFFFF) << 8) | (vaddr & 0xFF)
+	a.emit(w0, w1, w2)
+}
+func (a *Asm) BufferLoadB32(vdst, vaddr, rsrc uint32, off int32) {
+	a.vbufferLoad(0, vdst, vaddr, rsrc, off)
+}
+func (a *Asm) BufferLoadB64(vdst, vaddr, rsrc uint32, off int32) {
+	a.vbufferLoad(1, vdst, vaddr, rsrc, off)
+}
+func (a *Asm) BufferLoadB128(vdst, vaddr, rsrc uint32, off int32) {
+	a.vbufferLoad(3, vdst, vaddr, rsrc, off)
+}
+
 func (a *Asm) GlobalStoreB8(vaddr, vdata, sbase uint32, off int32) {
 	a.vglobalStore(0x18, vaddr, vdata, sbase, off, THDefault, ScopeCU)
 }
