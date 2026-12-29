@@ -400,6 +400,17 @@ func BuildSealKVBlockMeanRawSpec() rdna4.KernelSpec {
 		EnableWGIdY: true,
 		EnableWGIdZ: true,
 		WGPModeZero: true,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 8, Kind: 1},
+			{Offset: 0x20, Size: 8, Kind: 1},
+			{Offset: 0x28, Size: 4, Kind: 2},
+			{Offset: 0x2C, Size: 4, Kind: 2},
+			{Offset: 0x30, Size: 4, Kind: 2},
+			{Offset: 0x34, Size: 4, Kind: 2},
+		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(sealkv_block_mean): %v", err))
@@ -1047,6 +1058,26 @@ func BuildSealStageToINT8RotRawSpec(kBits, vBits int) rdna4.KernelSpec {
 		MaxWGSize:   256,
 		KernargSize: 128,
 		WGPModeZero: true,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 8, Kind: 1},
+			{Offset: 0x20, Size: 8, Kind: 1},
+			{Offset: 0x28, Size: 8, Kind: 1},
+			{Offset: 0x30, Size: 8, Kind: 1},
+			{Offset: 0x38, Size: 8, Kind: 1},
+			{Offset: 0x40, Size: 8, Kind: 1},
+			{Offset: 0x48, Size: 8, Kind: 1},
+			{Offset: 0x50, Size: 8, Kind: 1},
+			{Offset: 0x58, Size: 8, Kind: 1},
+			{Offset: 0x60, Size: 8, Kind: 1},
+			{Offset: 0x68, Size: 8, Kind: 1},
+			{Offset: 0x70, Size: 4, Kind: 2},
+			{Offset: 0x74, Size: 4, Kind: 2},
+			{Offset: 0x78, Size: 4, Kind: 2},
+			{Offset: 0x7C, Size: 4, Kind: 2},
+		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(seal_stage_to_int8_rot_k%dv%d): %v", kBits, vBits, err))

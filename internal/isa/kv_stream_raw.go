@@ -452,6 +452,27 @@ func BuildKVPageTransferRawSpec(isScatter bool) rdna4.KernelSpec {
 		MaxWGSize:   256,
 		KernargSize: 120,
 		WGPModeZero: true,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 8, Kind: 1},
+			{Offset: 0x20, Size: 8, Kind: 1},
+			{Offset: 0x28, Size: 8, Kind: 1},
+			{Offset: 0x30, Size: 8, Kind: 1},
+			{Offset: 0x38, Size: 8, Kind: 1},
+			{Offset: 0x40, Size: 8, Kind: 1},
+			{Offset: 0x48, Size: 4, Kind: 2},
+			{Offset: 0x4C, Size: 4, Kind: 2},
+			{Offset: 0x50, Size: 4, Kind: 2},
+			{Offset: 0x54, Size: 4, Kind: 2},
+			{Offset: 0x58, Size: 4, Kind: 2},
+			{Offset: 0x5C, Size: 4, Kind: 2},
+			{Offset: 0x60, Size: 8, Kind: 1},
+			{Offset: 0x68, Size: 8, Kind: 1},
+			{Offset: 0x70, Size: 4, Kind: 2},
+			{Offset: 0x74, Size: 4, Kind: 2},
+		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(%s): %v", name, err))

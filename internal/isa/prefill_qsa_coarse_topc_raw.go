@@ -827,6 +827,17 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 		MaxWGSize:   256,
 		KernargSize: 48,
 		WGPModeZero: true,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 4, Kind: 2},
+			{Offset: 0x1C, Size: 4, Kind: 2},
+			{Offset: 0x20, Size: 4, Kind: 2},
+			{Offset: 0x24, Size: 4, Kind: 2},
+			{Offset: 0x28, Size: 4, Kind: 2},
+			{Offset: 0x2C, Size: 4, Kind: 2},
+		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(qsa_coarse_top_c): %v", err))

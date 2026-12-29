@@ -20,6 +20,7 @@ type Snapshot struct {
 	ROCmVersion string         `json:"rocm_version"`
 	Unused      UnusedReport   `json:"unused"`
 	ROCm        ROCmDiffReport `json:"rocm"`
+	ABI         ABICheckReport `json:"abi"`
 }
 
 func gitInfo(repoRoot string) (commit, branch string, dirty bool) {
@@ -49,6 +50,10 @@ func buildSnapshot(repoRoot string, opts ROCmOptions) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
+	abi, err := checkABI(repoRoot, opts.ROCmDir)
+	if err != nil {
+		return Snapshot{}, err
+	}
 	commit, branch, dirty := gitInfo(repoRoot)
 	return Snapshot{
 		GeneratedAt: time.Now().Format(time.RFC3339),
@@ -58,6 +63,7 @@ func buildSnapshot(repoRoot string, opts ROCmOptions) (Snapshot, error) {
 		ROCmVersion: rocm.ROCmVersion,
 		Unused:      unused,
 		ROCm:        rocm,
+		ABI:         abi,
 	}, nil
 }
 
@@ -119,6 +125,7 @@ func renderReportMD(s Snapshot, top int) string {
 	}
 	fmt.Fprintln(&b)
 	fmt.Fprint(&b, renderROCmDiffMD(s.ROCm, top))
+	fmt.Fprint(&b, renderABICheckMD(s.ABI))
 	return b.String()
 }
 
@@ -214,6 +221,9 @@ func diffSnapshots(base, target Snapshot) string {
 		base.ROCm.HSAUsedCount, base.ROCm.HSATotalCount, target.ROCm.HSAUsedCount, target.ROCm.HSATotalCount)
 	fmt.Fprintf(&b, "- PM4 使用中 / 総数: `%d/%d` → `%d/%d`\n",
 		base.ROCm.PM4UsedCount, base.ROCm.PM4TotalCount, target.ROCm.PM4UsedCount, target.ROCm.PM4TotalCount)
+	fmt.Fprintf(&b, "- HSA ABI 突合: `%d/%d` (mismatches `%d`) → `%d/%d` (mismatches `%d`)\n",
+		base.ABI.PassedChecks, base.ABI.TotalChecks, len(base.ABI.Mismatches),
+		target.ABI.PassedChecks, target.ABI.TotalChecks, len(target.ABI.Mismatches))
 	fmt.Fprintln(&b)
 
 	// Zero-prod asm.go diff

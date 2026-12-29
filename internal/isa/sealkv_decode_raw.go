@@ -609,6 +609,25 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 		EnableWGIdY: true,
 		EnableWGIdZ: true,
 		WGPModeZero: true,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 8, Kind: 1},
+			{Offset: 0x20, Size: 8, Kind: 1},
+			{Offset: 0x28, Size: 8, Kind: 1},
+			{Offset: 0x30, Size: 8, Kind: 1},
+			{Offset: 0x38, Size: 8, Kind: 1},
+			{Offset: 0x40, Size: 8, Kind: 1},
+			{Offset: 0x48, Size: 8, Kind: 1},
+			{Offset: 0x50, Size: 8, Kind: 1},
+			{Offset: 0x58, Size: 8, Kind: 1},
+			{Offset: 0x60, Size: 8, Kind: 1},
+			{Offset: 0x68, Size: 8, Kind: 1},
+			{Offset: 0x70, Size: 8, Kind: 1},
+			{Offset: 0x78, Size: 4, Kind: 2},
+			{Offset: 0x7C, Size: 4, Kind: 2},
+		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(qsa_attn_sealkv_splitkv_s1_k%dv%d): %v", kBits, vBits, err))
@@ -855,6 +874,13 @@ func BuildQSAAttentionSealKVSplitKVReduceRawSpec() rdna4.KernelSpec {
 		KernargSize: 32,
 		EnableWGIdY: true,
 		WGPModeZero: true,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 4, Kind: 2},
+			{Offset: 0x1C, Size: 4, Kind: 2},
+		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(qsa_attn_sealkv_splitkv_reduce): %v", err))

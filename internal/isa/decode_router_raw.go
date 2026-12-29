@@ -261,6 +261,20 @@ func BuildMTPRouterTop10RawSpec() rdna4.KernelSpec {
 		MaxWGSize:   256,
 		KernargSize: 88,
 		WGPModeZero: true,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 8, Kind: 1},
+			{Offset: 0x20, Size: 8, Kind: 1},
+			{Offset: 0x28, Size: 8, Kind: 1},
+			{Offset: 0x30, Size: 8, Kind: 1},
+			{Offset: 0x38, Size: 8, Kind: 1},
+			{Offset: 0x40, Size: 8, Kind: 1},
+			{Offset: 0x48, Size: 8, Kind: 1},
+			{Offset: 0x50, Size: 4, Kind: 2},
+			{Offset: 0x54, Size: 4, Kind: 2},
+		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(mtp_router_top10): %v", err))
@@ -1641,6 +1655,21 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 		MaxWGSize:   localX,
 		KernargSize: 96,
 		WGPModeZero: true,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 8, Kind: 1},
+			{Offset: 0x20, Size: 8, Kind: 1},
+			{Offset: 0x28, Size: 8, Kind: 1},
+			{Offset: 0x30, Size: 8, Kind: 1},
+			{Offset: 0x38, Size: 8, Kind: 1},
+			{Offset: 0x40, Size: 4, Kind: 2},
+			{Offset: 0x44, Size: 4, Kind: 2},
+			{Offset: 0x48, Size: 8, Kind: 1},
+			{Offset: 0x50, Size: 8, Kind: 1},
+			{Offset: 0x58, Size: 8, Kind: 1},
+		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(GPURouterPlan_B%d): %v", batchT, err))

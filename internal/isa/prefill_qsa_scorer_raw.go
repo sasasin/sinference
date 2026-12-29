@@ -894,16 +894,53 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 	if err != nil {
 		panic(fmt.Sprintf("BuildQSAScorerS8RawSpec(%d): %v", mode, err))
 	}
+	var kFields []rdna4.KernargField
+	if mode == 0 {
+		kFields = []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 8, Kind: 1},
+			{Offset: 0x20, Size: 4, Kind: 2},
+			{Offset: 0x24, Size: 4, Kind: 2},
+			{Offset: 0x28, Size: 4, Kind: 2},
+			{Offset: 0x2C, Size: 4, Kind: 2},
+			{Offset: 0x30, Size: 4, Kind: 2},
+			{Offset: 0x34, Size: 4, Kind: 2},
+			{Offset: 0x38, Size: 4, Kind: 2},
+			{Offset: 0x3C, Size: 4, Kind: 2},
+		}
+	} else {
+		kFields = []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 8, Kind: 1},
+			{Offset: 0x30, Size: 4, Kind: 2},
+			{Offset: 0x34, Size: 4, Kind: 2},
+			{Offset: 0x38, Size: 4, Kind: 2},
+			{Offset: 0x3C, Size: 4, Kind: 2},
+			{Offset: 0x68, Size: 8, Kind: 1},
+		}
+		if mode == 2 {
+			kFields = append(kFields,
+				rdna4.KernargField{Offset: 0x70, Size: 8, Kind: 1},
+				rdna4.KernargField{Offset: 0x78, Size: 4, Kind: 2},
+				rdna4.KernargField{Offset: 0x7C, Size: 4, Kind: 2},
+			)
+		}
+	}
 	spec := rdna4.KernelSpec{
-		Name:        name,
-		Code:        code,
-		VGPRCount:   112,
-		SGPRCount:   80,
-		LDSBytes:    ldsBytes,
-		MaxWGSize:   256,
-		EnableWGIdY: true,
-		KernargSize: kernargSize,
-		WGPModeZero: true,
+		Name:          name,
+		Code:          code,
+		VGPRCount:     112,
+		SGPRCount:     80,
+		LDSBytes:      ldsBytes,
+		MaxWGSize:     256,
+		EnableWGIdY:   true,
+		KernargSize:   kernargSize,
+		WGPModeZero:   true,
+		KernargFields: kFields,
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(%s): %v", name, err))

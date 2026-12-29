@@ -280,6 +280,13 @@ func BuildDequantQ8FP16RawSpec() rdna4.KernelSpec {
 		MaxWGSize:   256,
 		KernargSize: 32,
 		WGPModeZero: true,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 4, Kind: 2},
+			{Offset: 0x1C, Size: 4, Kind: 2},
+		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(DequantQ8FP16): %v", err))
@@ -469,6 +476,13 @@ func BuildDequantQ8S8256RawSpec() rdna4.KernelSpec {
 		EnableWGIdY: true,
 		KernargSize: 32,
 		WGPModeZero: true,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 4, Kind: 2},
+			{Offset: 0x1C, Size: 4, Kind: 2},
+		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(DequantQ8S8256): %v", err))
@@ -756,6 +770,13 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 		EnableWGIdY: true,
 		KernargSize: 32,
 		WGPModeZero: true,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0x00, Size: 8, Kind: 1},
+			{Offset: 0x08, Size: 8, Kind: 1},
+			{Offset: 0x10, Size: 8, Kind: 1},
+			{Offset: 0x18, Size: 4, Kind: 2},
+			{Offset: 0x1C, Size: 4, Kind: 2},
+		},
 	}
 	if err := rdna4.ValidateKernelSpec(spec); err != nil {
 		panic(fmt.Sprintf("ValidateKernelSpec(DequantQ6S8256): %v", err))

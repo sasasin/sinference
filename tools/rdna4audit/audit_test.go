@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -167,5 +168,69 @@ func TestSnapshotRoundTripAndDiff(t *testing.T) {
 		if !strings.Contains(diffMD, want) {
 			t.Errorf("diff output missing %q:\n%s", want, diffMD)
 		}
+	}
+}
+
+func TestCheckABI(t *testing.T) {
+	inc, err := detectROCmIncludeDir("")
+	if err != nil || inc == "" {
+		t.Skip("ROCm HSA headers not installed")
+	}
+	root, err := findRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := checkABI(root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Skipped {
+		t.Skipf("checkABI skipped: %s", rep.SkipReason)
+	}
+	if rep.TotalChecks < 50 {
+		t.Fatalf("expected >= 50 ABI checks, got %d", rep.TotalChecks)
+	}
+	if len(rep.Mismatches) > 0 {
+		t.Fatalf("HSA ABI mismatches detected: %+v", rep.Mismatches)
+	}
+}
+
+func TestCheckABIDetectsMismatch(t *testing.T) {
+	inc, err := detectROCmIncludeDir("")
+	if err != nil || inc == "" {
+		t.Skip("ROCm HSA headers not installed")
+	}
+	root, err := findRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig, err := os.ReadFile(filepath.Join(root, "internal", "hsa", "hsa_abi.h"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.Replace(string(orig), "#define HSA_QUEUE_TYPE_SINGLE 1", "#define HSA_QUEUE_TYPE_SINGLE 99", 1)
+	if tampered == string(orig) {
+		t.Fatalf("failed to tamper HSA_QUEUE_TYPE_SINGLE in test copy")
+	}
+	tmpHeader := filepath.Join(t.TempDir(), "hsa_abi.h")
+	if err := os.WriteFile(tmpHeader, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := checkABIWithHeader(tmpHeader, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Skipped {
+		t.Skipf("checkABIWithHeader skipped: %s", rep.SkipReason)
+	}
+	found := false
+	for _, m := range rep.Mismatches {
+		if m.Name == "HSA_QUEUE_TYPE_SINGLE" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected HSA_QUEUE_TYPE_SINGLE mismatch, got %+v", rep.Mismatches)
 	}
 }

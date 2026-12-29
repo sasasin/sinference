@@ -25,6 +25,8 @@ func main() {
 		err = cmdROCmDiff(args)
 	case "check-isa":
 		err = cmdCheckISA(args)
+	case "check-abi":
+		err = cmdCheckABI(args)
 	case "all":
 		err = cmdAll(args)
 	case "diff":
@@ -65,7 +67,12 @@ Commands:
                 --json   Output JSON
                 [inst...]
 
-  all         Run unused + rocm-diff and save snapshot.json + report.md under
+  check-abi   Compare internal/hsa/hsa_abi.h and loader struct offsets against
+              real ROCm headers (skipped cleanly when headers are absent)
+                --rocm   ROCm root (default: auto-detect /opt/rocm)
+                --json   Output JSON
+
+  all         Run unused + rocm-diff + check-abi and save snapshot.json + report.md under
               verifylogs/rdna4audit/<YYYYMMDD_HHMMSS>_<git-sha>_rocm<ver>/
                 --rocm       ROCm root (default: auto-detect /opt/rocm)
                 --nvd        Path to amdgpu nvd.h (default: auto-detect /usr/src/amdgpu-*)
@@ -202,6 +209,36 @@ func cmdCheckISA(args []string) error {
 	return nil
 }
 
+func cmdCheckABI(args []string) error {
+	fs := flag.NewFlagSet("check-abi", flag.ContinueOnError)
+	rocmOpt := fs.String("rocm", "", "ROCm root directory")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	root, err := findRepoRoot()
+	if err != nil {
+		return err
+	}
+	rep, err := checkABI(root, *rocmOpt)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return err
+		}
+	} else {
+		fmt.Print(renderABICheckMD(rep))
+	}
+	if len(rep.Mismatches) > 0 {
+		return fmt.Errorf("HSA ABI mismatch detected: %d/%d checks failed", len(rep.Mismatches), rep.TotalChecks)
+	}
+	return nil
+}
+
 func cmdAll(args []string) error {
 	fs := flag.NewFlagSet("all", flag.ContinueOnError)
 	rocmOpt := fs.String("rocm", "", "ROCm root directory")
@@ -231,7 +268,7 @@ func cmdAll(args []string) error {
 	fmt.Printf("Snapshot written: %s\n", dir)
 	fmt.Printf("  - snapshot.json\n")
 	fmt.Printf("  - report.md\n")
-	fmt.Printf("Summary: asm=%d (0-prod=%d), rocm=%s, hsaco=%d, unmatched_mnemonics=%d, hsa_used=%d/%d, pm4_used=%d/%d\n",
+	fmt.Printf("Summary: asm=%d (0-prod=%d), rocm=%s, hsaco=%d, unmatched_mnemonics=%d, hsa_used=%d/%d, pm4_used=%d/%d, abi=%d/%d(mismatches=%d,skipped=%v)\n",
 		snap.Unused.TotalMethods,
 		snap.Unused.ZeroProdCount,
 		snap.ROCmVersion,
@@ -241,6 +278,10 @@ func cmdAll(args []string) error {
 		snap.ROCm.HSATotalCount,
 		snap.ROCm.PM4UsedCount,
 		snap.ROCm.PM4TotalCount,
+		snap.ABI.PassedChecks,
+		snap.ABI.TotalChecks,
+		len(snap.ABI.Mismatches),
+		snap.ABI.Skipped,
 	)
 	return nil
 }
