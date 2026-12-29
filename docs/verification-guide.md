@@ -29,7 +29,7 @@
 
 | ティア | フラグ | 用途 | 対象 |
 |---|---|---|---|
-| **Tier 1** | `--fast` | 実装中の確認（モデル不要） | `vet`, `unit`（`rdna4`/`quant`/`testutil`/`tools/verify`）, `isa` |
+| **Tier 1** | `--fast` | 実装中の確認（モデル不要） | `vet`, `unit`（`rdna4`/`quant`/`testutil`/`tools/verify`/`tools/rdna4audit`）, `isa` |
 | **Tier 2** | （既定） | 日常 PR マージ前の回帰ゲート | Tier 1 ＋ エンジン系 8 本（`Issue23`, `Issue24`, `Phase4`, `Phase5` `OPTIN=0/1`, `Phase6`, `Phase7`, `SealKV`） |
 | **Tier 3** | `--full` | リリース前・長文 / QSA 改修時 | Tier 2 ＋ `Issue39`（132K 5 ドメイン Needle+KL, `OPTIN=0`）＋ `Issue18` GPU Indexer 一致検証 |
 
@@ -128,6 +128,7 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 
 - **Chrome Trace / Perfetto タイムライン出力**: `TestPiSessionProfileBench` に `SINFERENCE_PI_TRACE_OUT=/tmp/trace.json` を指定します（[`pi_session_bench_test.go`](../internal/engine/pi_session_bench_test.go#L515)）。
 - **パイプライン静的統計（VGPR / SGPR / LDS 等）**: `TestPhase8PipelineStaticStats`（[`phase8_profile_test.go`](../internal/engine/phase8_profile_test.go#L14)）。
+- **ROCm / ドライバ更新時の仕様差分・機能台帳**: `go run ./tools/rdna4audit all` と [rdna4-hardware-guide.md](rdna4-hardware-guide.md)。
 
 ---
 

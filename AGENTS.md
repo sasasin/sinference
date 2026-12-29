@@ -20,7 +20,9 @@
 - `internal/server`, `internal/lifecycle`: OpenAI 互換 HTTP サーバ・ライフサイクル管理
 - `internal/testutil`: テスト用モデルパス解決・ベンチマーク統一環境変数（[`bench_config.go`](internal/testutil/bench_config.go)）
 - `tools/verify`: 品質ゲート・ベンチマーク実行・ログ集計・差分比較ツール
+- `tools/rdna4audit`: RDNA 4 (`gfx1201`) 仕様・ROCm バイナリ差分・埋蔵資産の棚卸しツール（GPU 不要）
 - `docs/verification-guide.md`: 検証ポリシー・所要時間内訳・分析手順・ティア追加基準
+- `docs/rdna4-hardware-guide.md`: `gfx1201` 機能判定台帳・待機中プリミティブ・ROCm 更新時の再点検手順
 
 ## 3. 検証・ベンチマークコマンド
 
@@ -43,9 +45,13 @@ go run ./tools/verify bench --prof --only issue18,issue63-aiperf --kv int8 --dep
 # 集計・過去ラン比較（ログ保存先: verifylogs/）
 go run ./tools/verify report
 go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
+
+# RDNA 4 仕様・ROCm 差分棚卸し（GPU 不要、保存先: verifylogs/rdna4audit/）
+go run ./tools/rdna4audit all
+go run ./tools/rdna4audit diff verifylogs/rdna4audit/<base> verifylogs/rdna4audit/latest
 ```
 
-詳細・ティア定義・環境変数・分析手順は [docs/verification-guide.md](docs/verification-guide.md) を参照してください。
+詳細・ティア定義・環境変数・分析手順は [docs/verification-guide.md](docs/verification-guide.md)、`gfx1201` 機能台帳と ROCm 更新時の再点検手順は [docs/rdna4-hardware-guide.md](docs/rdna4-hardware-guide.md) を参照してください。
 
 ## 4. GPU・計測・テストの厳守ルール
 
