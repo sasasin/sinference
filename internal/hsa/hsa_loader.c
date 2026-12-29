@@ -30,6 +30,38 @@ HSA_FN(hsa_status_t, hsa_amd_memory_lock, (void*, size_t, hsa_agent_t*, int, voi
 HSA_FN(hsa_status_t, hsa_amd_memory_unlock, (void*))
 HSA_FN(hsa_status_t, hsa_amd_memory_async_copy, (void*, hsa_agent_t, const void*, hsa_agent_t, size_t, uint32_t, const hsa_signal_t*, hsa_signal_t))
 HSA_FN(hsa_status_t, hsa_amd_memory_async_copy_on_engine, (void*, hsa_agent_t, const void*, hsa_agent_t, size_t, uint32_t, const hsa_signal_t*, hsa_signal_t, hsa_amd_sdma_engine_id_t, bool))
+HSA_FN(hsa_status_t, hsa_amd_memory_fill, (void*, uint32_t, size_t))
+typedef struct {
+    uint16_t version;
+    uint16_t type;
+    uint16_t num_entries;
+    uint16_t traffic_class;
+    hsa_signal_t completion_signal;
+    void* src;
+    hsa_agent_t src_agent;
+    hsa_agent_t dst_agent;
+    void* dst;
+    size_t size;
+    size_t unused_size;
+    struct {
+        uint16_t function;
+        uint16_t scope;
+        uint32_t reserved;
+        void* addr;
+        uint64_t value;
+        uint64_t mask;
+    } wait;
+    struct {
+        uint16_t operation;
+        uint16_t scope;
+        uint32_t reserved;
+        void* addr;
+        uint64_t data;
+    } signal;
+    uint64_t reserved1[1];
+} sinf_hsa_copy_op_t;
+_Static_assert(sizeof(sinf_hsa_copy_op_t) == 128, "hsa_amd_memory_copy_op_t must be 128 bytes");
+HSA_FN(hsa_status_t, hsa_amd_memory_async_batch_copy, (const sinf_hsa_copy_op_t*, uint32_t, uint32_t, const hsa_signal_t*))
 HSA_FN(hsa_status_t, hsa_queue_create, (hsa_agent_t, uint32_t, hsa_queue_type32_t, void (*)(hsa_status_t, hsa_queue_t*, void*), void*, uint32_t, uint32_t, hsa_queue_t**))
 HSA_FN(hsa_status_t, hsa_queue_destroy, (hsa_queue_t*))
 HSA_FN(uint64_t, hsa_queue_add_write_index_relaxed, (const hsa_queue_t*, uint64_t))
@@ -206,6 +238,8 @@ int hsa_rt_init(HsaEnv* env) {
     p_hsa_amd_queue_cu_set_mask = dlsym(g_hsa_dl, "hsa_amd_queue_cu_set_mask");
     p_hsa_amd_agent_set_attribute = dlsym(g_hsa_dl, "hsa_amd_agent_set_attribute");
     p_hsa_amd_ais_file_read = dlsym(g_hsa_dl, "hsa_amd_ais_file_read");
+    p_hsa_amd_memory_fill = dlsym(g_hsa_dl, "hsa_amd_memory_fill");
+    p_hsa_amd_memory_async_batch_copy = dlsym(g_hsa_dl, "hsa_amd_memory_async_batch_copy");
 
     hsa_status_t st = p_hsa_init();
     if (st != HSA_STATUS_SUCCESS) {
@@ -666,5 +700,38 @@ int hsa_rt_ais_file_read(int fd, void* device_ptr, uint64_t size, int64_t file_o
     hsa_status_t st = p_hsa_amd_ais_file_read(h, device_ptr, size, file_offset, &copied, &ast);
     if (size_copied) *size_copied = copied;
     if (ais_status) *ais_status = ast;
+    return (st == HSA_STATUS_SUCCESS) ? 0 : (int)st;
+}
+
+int hsa_rt_memory_fill(void* ptr, uint32_t value, size_t count_dwords) {
+    if (!p_hsa_amd_memory_fill) return -1;
+    hsa_status_t st = p_hsa_amd_memory_fill(ptr, value, count_dwords);
+    return (st == HSA_STATUS_SUCCESS) ? 0 : (int)st;
+}
+
+int hsa_rt_memory_async_batch_copy_linear(
+    void* const* dsts, int dst_is_gpu,
+    const void* const* srcs, int src_is_gpu,
+    const size_t* sizes,
+    int count,
+    uint64_t completion_signal) {
+    if (!p_hsa_amd_memory_async_batch_copy) return -1;
+    if (count <= 0 || count > 256) return -2;
+    sinf_hsa_copy_op_t ops[256];
+    memset(ops, 0, (size_t)count * sizeof(ops[0]));
+    hsa_agent_t da = { dst_is_gpu ? g_env.gpu_agent : g_env.cpu_agent };
+    hsa_agent_t sa = { src_is_gpu ? g_env.gpu_agent : g_env.cpu_agent };
+    hsa_signal_t sig = { completion_signal };
+    for (int i = 0; i < count; i++) {
+        ops[i].version = 1; // HSA_AMD_MEMORY_COPY_OP_VERSION
+        ops[i].type = 0;    // HSA_AMD_MEMORY_COPY_OP_LINEAR
+        ops[i].completion_signal = sig;
+        ops[i].src = (void*)srcs[i];
+        ops[i].src_agent = sa;
+        ops[i].dst_agent = da;
+        ops[i].dst = dsts[i];
+        ops[i].size = sizes[i];
+    }
+    hsa_status_t st = p_hsa_amd_memory_async_batch_copy(ops, (uint32_t)count, 0, NULL);
     return (st == HSA_STATUS_SUCCESS) ? 0 : (int)st;
 }

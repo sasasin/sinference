@@ -26,8 +26,10 @@ const (
 	pkt3CondExec         uint32 = 0x22
 	pkt3WriteData        uint32 = 0x37
 	pkt3WaitRegMem       uint32 = 0x3C
+	pkt3CopyData         uint32 = 0x40
 	pkt3EventWrite       uint32 = 0x46
 	pkt3ReleaseMem       uint32 = 0x49
+	pkt3DmaData          uint32 = 0x50
 	pkt3AcquireMem       uint32 = 0x58
 	pkt3SetSHReg         uint32 = 0x76
 
@@ -311,6 +313,70 @@ func (r *PM4Recorder) WriteData64(gpuAddr uint64, val uint64) {
 		uint32(val&0xFFFFFFFF),
 		uint32(val>>32),
 	)
+}
+
+// CopyData64 emits PACKET3_COPY_DATA (0x40) copying 64 bits from srcAddr to dstAddr via TC_L2.
+func (r *PM4Recorder) CopyData64(dstAddr, srcAddr uint64) {
+	const ctrl = uint32(2<<0) | uint32(2<<8) | uint32(1<<16) | uint32(1<<20) // SRC=TC_L2, DST=TC_L2, 64-bit, WR_CONFIRM
+	r.emit(
+		pm4Pkt3(pkt3CopyData, 5),
+		ctrl,
+		uint32(srcAddr),
+		uint32(srcAddr>>32),
+		uint32(dstAddr),
+		uint32(dstAddr>>32),
+	)
+}
+
+// DMADataFill emits PACKET3_DMA_DATA (0x50) filling byteCount bytes (< 64 MiB) at dstAddr
+// with the 32-bit pattern val directly from the Compute MEC (no CU waves consumed).
+func (r *PM4Recorder) DMADataFill(dstAddr uint64, val uint32, byteCount uint32) {
+	const maxByteCount = (1 << 26) - 1
+	const ctrl = uint32(2<<29) | uint32(3<<20) | uint32(1<<31) // SRC=DATA, DST=L2, CP_SYNC
+	off := uint64(0)
+	rem := byteCount
+	for rem > 0 {
+		chunk := rem
+		if chunk > maxByteCount {
+			chunk = maxByteCount &^ 3
+		}
+		r.emit(
+			pm4Pkt3(pkt3DmaData, 6),
+			ctrl,
+			val,
+			0,
+			uint32(dstAddr+off),
+			uint32((dstAddr+off)>>32),
+			uint32(1<<30)|chunk, // RAW_WAIT | BYTE_COUNT
+		)
+		off += uint64(chunk)
+		rem -= chunk
+	}
+}
+
+// DMADataCopy emits PACKET3_DMA_DATA (0x50) copying byteCount bytes from srcAddr to dstAddr via L2.
+func (r *PM4Recorder) DMADataCopy(dstAddr, srcAddr uint64, byteCount uint32) {
+	const maxByteCount = (1 << 26) - 1
+	const ctrl = uint32(3<<29) | uint32(3<<20) | uint32(1<<31) // SRC=L2, DST=L2, CP_SYNC
+	off := uint64(0)
+	rem := byteCount
+	for rem > 0 {
+		chunk := rem
+		if chunk > maxByteCount {
+			chunk = maxByteCount &^ 3
+		}
+		r.emit(
+			pm4Pkt3(pkt3DmaData, 6),
+			ctrl,
+			uint32(srcAddr+off),
+			uint32((srcAddr+off)>>32),
+			uint32(dstAddr+off),
+			uint32((dstAddr+off)>>32),
+			uint32(1<<30)|chunk, // RAW_WAIT | BYTE_COUNT
+		)
+		off += uint64(chunk)
+		rem -= chunk
+	}
 }
 
 func (r *PM4Recorder) resetSHCache() {

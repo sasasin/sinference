@@ -572,3 +572,32 @@ func TestAsmSub5TwoAddrLDSAndFusedALU3Encodings(t *testing.T) {
 		}
 	}
 }
+
+func TestAsmSub6TrAndBufferLoadEncodings(t *testing.T) {
+	a := NewAsm()
+	a.GlobalLoadTrB128(4, 1, 4, 16)
+	a.GlobalLoadTrB64(4, 1, 4, 8)
+	a.BufferLoadB32(4, 1, 0, 0)
+	a.BufferLoadB32(4, 1, 4, 0)
+	a.BufferLoadB64(4, 1, 12, 8)
+	a.BufferLoadB128(4, 1, 12, 16)
+	a.SEndPgm()
+	words, err := a.Finalize()
+	if err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	elf := BuildHSACO(KernelSpec{Name: "sub6_enc", VGPRCount: 8, SGPRCount: 16, Code: words})
+	dis := disassembleHSACO(t, elf)
+	for _, s := range []string{
+		"global_load_tr_b128 v[4:7], v1, s[4:5] offset:16",
+		"global_load_tr_b64 v[4:5], v1, s[4:5] offset:8",
+		"buffer_load_b32 v4, v1, s[0:3], null offen",
+		"buffer_load_b32 v4, v1, s[4:7], null offen",
+		"buffer_load_b64 v[4:5], v1, s[12:15], null offen offset:8",
+		"buffer_load_b128 v[4:7], v1, s[12:15], null offen offset:16",
+	} {
+		if !strings.Contains(dis, s) {
+			t.Errorf("missing disassembled instruction %q\nfull disassembly:\n%s", s, dis)
+		}
+	}
+}
