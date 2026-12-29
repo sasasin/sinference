@@ -34,9 +34,10 @@ go vet ./...
 go test -short -count=1 ./...
 go run ./tools/verify gate --fast
 
-# PR マージ前（Tier 1〜2） / 長文・QSA 改修時（Tier 1〜3）
+# PR マージ前（Tier 1〜2） / 長文・QSA 改修時（Tier 1〜3） / 環境更新後スモーク
 go run ./tools/verify gate
 go run ./tools/verify gate --full
+go run ./tools/verify gate --env-check
 
 # ベンチマーク（既定はクリーン計測: SINFERENCE_GPUPROF=0）
 go run ./tools/verify bench
@@ -46,7 +47,9 @@ go run ./tools/verify bench --prof --only issue18,issue63-aiperf --kv int8 --dep
 go run ./tools/verify report
 go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 
-# RDNA 4 仕様・ROCm 差分棚卸し（GPU 不要、保存先: verifylogs/rdna4audit/）
+# RDNA 4 仕様・ROCm 差分棚卸し・外界接点カバレッジ（GPU 不要、保存先: verifylogs/rdna4audit/）
+go run ./tools/rdna4audit check-abi
+go run ./tools/rdna4audit boundary
 go run ./tools/rdna4audit all
 go run ./tools/rdna4audit diff verifylogs/rdna4audit/<base> verifylogs/rdna4audit/latest
 ```

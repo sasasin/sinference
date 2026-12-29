@@ -129,6 +129,8 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 - **Chrome Trace / Perfetto タイムライン出力**: `TestPiSessionProfileBench` に `SINFERENCE_PI_TRACE_OUT=/tmp/trace.json` を指定します（[`pi_session_bench_test.go`](../internal/engine/pi_session_bench_test.go#L515)）。
 - **パイプライン静的統計（VGPR / SGPR / LDS 等）**: `TestPhase8PipelineStaticStats`（[`phase8_profile_test.go`](../internal/engine/phase8_profile_test.go#L14)）。
 - **ROCm / ドライバ更新時の仕様差分・機能台帳**: `go run ./tools/rdna4audit all` と [rdna4-hardware-guide.md](rdna4-hardware-guide.md)。
+- **外界接点カバレッジ一覧（GPU 不要）**: `go run ./tools/rdna4audit boundary`（`--json` 可）。7 カテゴリの定義カバレッジと直近環境フィンガープリント照合結果を確認できます。
+- **起動時自己診断**: `go run ./cmd/sinference doctor -strict`（OS/BIOS/FW/`io_uring`・副作用プローブ・7 項目 GPU POST）。
 - **環境更新後スモークゲート（約 1〜2 分）**: OS・カーネル・`linux-firmware`・ROCm・GCC・Go・BIOS 設定を更新した直後は `go run ./tools/verify gate --env-check` を実行します（`vet` → `unit` → `rdna4audit check-abi` → `sinference doctor -strict` → `gate-phase7`）。PASS すると `verifylogs/last_verified_env.json`（`.gitignore` 対象）に環境フィンガープリントが記録され、以降 `sinference serve` / `doctor` / `rdna4audit all` 実行時に 1 項目でも変化があれば差分付きで警告されます。
 - **任意の Ubuntu `apt` フック例**（`/etc/apt/apt.conf.d/99sinference-env-notify`）:
   ```text

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sasasin/sinference/internal/envcheck"
 )
 
 func TestScanUnusedRealRepo(t *testing.T) {
@@ -232,5 +235,124 @@ func TestCheckABIDetectsMismatch(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected HSA_QUEUE_TYPE_SINGLE mismatch, got %+v", rep.Mismatches)
+	}
+}
+
+func TestScanBoundaryRealRepo(t *testing.T) {
+	root, err := findRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := scanBoundary(root, BoundaryOptions{
+		StampPath: filepath.Join(t.TempDir(), "nonexistent.json"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Categories) != 7 {
+		t.Fatalf("expected 7 boundary categories, got %d", len(rep.Categories))
+	}
+	if rep.VerifiedStatus != "NO_BASELINE" {
+		t.Fatalf("expected NO_BASELINE for missing stamp, got %q", rep.VerifiedStatus)
+	}
+	if rep.TotalUsed < 250 {
+		t.Fatalf("expected >= 250 total boundary items, got %d", rep.TotalUsed)
+	}
+	table := renderBoundaryTable(rep)
+	md := renderBoundaryMD(rep)
+	for _, want := range []string{"HSA ABI enums/structs", "HSA dlsym symbols", "PM4 packets / SH regs", "GPU Kernarg structs", "OS / BIOS / sysfs / io", "GPU Cache/Clock/Canary/Reclaim", "CPU 0-ULP / Oracle / Telemetry"} {
+		if !strings.Contains(table, want) {
+			t.Errorf("boundary table missing %q:\n%s", want, table)
+		}
+		if !strings.Contains(md, want) {
+			t.Errorf("boundary md missing %q:\n%s", want, md)
+		}
+	}
+}
+
+func TestScanBoundaryEnvMatchAndStale(t *testing.T) {
+	root, err := findRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	runDir := filepath.Join(tmpDir, "run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	meta := map[string]any{
+		"mode": "gate-env-check",
+		"steps": []map[string]string{
+			{"id": "vet", "status": "PASS"},
+			{"id": "unit", "status": "PASS"},
+			{"id": "abi-check", "status": "PASS"},
+			{"id": "doctor", "status": "PASS"},
+			{"id": "gate-phase7", "status": "PASS"},
+		},
+	}
+	mb, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "meta.json"), mb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fp := envcheck.Fingerprint{
+		KernelRelease: "7.0.0-test",
+		ROCmVersion:   "10.2.0",
+		GoVersion:     "go1.27.5",
+		ReBAREnabled:  true,
+		PCIeLinkSpeed: "32.0 GT/s PCIe",
+		PCIeLinkWidth: 16,
+	}
+	stampPath := filepath.Join(tmpDir, "last_verified_env.json")
+	if err := envcheck.SaveVerifiedEnv(stampPath, envcheck.VerifiedEnvStamp{
+		VerifiedAt:  "2026-12-29T00:00:00Z",
+		GitCommit:   "abc1234",
+		Mode:        "gate-env-check",
+		RunDir:      runDir,
+		Fingerprint: fp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Matching env -> MATCH
+	repMatch, err := scanBoundary(root, BoundaryOptions{StampPath: stampPath, Env: &fp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repMatch.VerifiedStatus != "MATCH" {
+		t.Fatalf("expected MATCH, got %q", repMatch.VerifiedStatus)
+	}
+	foundDoctor := false
+	for _, c := range repMatch.Categories {
+		if c.Name == "OS / BIOS / sysfs / io" && strings.Contains(c.Verified, "PASS (doctor via gate-env-check)") {
+			foundDoctor = true
+		}
+	}
+	if !foundDoctor {
+		t.Fatalf("expected OS/BIOS category verified via doctor, got %+v", repMatch.Categories)
+	}
+
+	// Changed kernel + ReBAR -> STALE with diffs
+	fpDrifted := fp
+	fpDrifted.KernelRelease = "7.0.1-new"
+	fpDrifted.ReBAREnabled = false
+	repStale, err := scanBoundary(root, BoundaryOptions{StampPath: stampPath, Env: &fpDrifted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repStale.VerifiedStatus != "STALE" {
+		t.Fatalf("expected STALE, got %q", repStale.VerifiedStatus)
+	}
+	if !strings.Contains(repStale.VerifiedDiffs, "kernel_release:7.0.0-test->7.0.1-new") ||
+		!strings.Contains(repStale.VerifiedDiffs, "rebar_enabled:true->false") {
+		t.Fatalf("unexpected STALE diffs: %q", repStale.VerifiedDiffs)
+	}
+	for _, c := range repStale.Categories {
+		if c.Name == "GPU Cache/Clock/Canary/Reclaim" && !strings.HasPrefix(c.Verified, "STALE (") {
+			t.Fatalf("expected GPU POST category to be STALE, got %q", c.Verified)
+		}
 	}
 }
