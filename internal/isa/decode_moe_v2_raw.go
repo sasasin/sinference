@@ -294,13 +294,13 @@ func buildMoEGateUpV2IQ2SRawCore(uniqueMode bool, rowGroups uint32) rdna4.Kernel
 
 	// Issue GDDR6 weights FIRST, then immediately overlap all 8x L1/L2 LUT loads behind GDDR6 latency!
 	a.SClause(1)
-	a.GlobalLoadB128Ex(8, vPrOff0, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(12, vPrOff0, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(8, vPrOff0, sGAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(12, vPrOff0, sUAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 	a.SAndSaveExecB32(sTmp1, sSaveExec2)
 	a.SCBranchExecZ("skip_ld1")
 	a.SClause(1)
-	a.GlobalLoadB128Ex(16, vPrOff1, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(20, vPrOff1, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(16, vPrOff1, sGAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(20, vPrOff1, sUAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 	a.Label("skip_ld1")
 	a.SMovB32(rdna4.RegExecLo, sTmp1)
 
@@ -616,16 +616,16 @@ func buildMoEGateUpV2IQ2SRawCore(uniqueMode bool, rowGroups uint32) rdna4.Kernel
 		a.SAndSaveExecB32(sTmp1, sSaveExec)
 		a.SCBranchExecZ("skip_nxt_ld0")
 		a.SClause(1)
-		a.GlobalLoadB128Ex(8, vSaveOff0, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(12, vSaveOff0, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(8, vSaveOff0, sGAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(12, vSaveOff0, sUAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.Label("skip_nxt_ld0")
 		a.SMovB32(rdna4.RegExecLo, sTmp1)
 
 		a.SAndSaveExecB32(sTmp1, sSaveExec2)
 		a.SCBranchExecZ("skip_nxt_ld1")
 		a.SClause(1)
-		a.GlobalLoadB128Ex(16, vSaveOff1, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-		a.GlobalLoadB128Ex(20, vSaveOff1, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(16, vSaveOff1, sGAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(20, vSaveOff1, sUAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.Label("skip_nxt_ld1")
 		a.SMovB32(rdna4.RegExecLo, sTmp1)
 		a.Label("skip_next_grp_pref")
@@ -918,10 +918,10 @@ func BuildMoEUniqDownV2IQ4NLRawSpec() rdna4.KernelSpec {
 	a.SMovB32(sSaveExec2, rdna4.RegVccLo)
 
 	emitLoadPair := func(sAddrLo uint32, tag string) {
-		a.GlobalLoadB128Ex(vP0, vLdOff0, sAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vP0, vLdOff0, sAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.SAndSaveExecB32(sSaveExec, sSaveExec2)
 		a.SCBranchExecZ(tag)
-		a.GlobalLoadB128Ex(vPLast, vLdOff1, sAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPLast, vLdOff1, sAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.Label(tag)
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
@@ -1292,10 +1292,10 @@ func BuildMoEUniqDownV2Q20RawSpec() rdna4.KernelSpec {
 	// Load all 4 rows (<= 720 B) into per-wave LDS in 1..2 B128 bursts!
 	a.VCmpGtU32(sRemV4, vLane)
 	a.SMovB32(sSaveExec2, rdna4.RegVccLo)
-	a.GlobalLoadB128Ex(vP0, vLdOff0, sDAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vP0, vLdOff0, sDAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 	a.SAndSaveExecB32(sSaveExec, sSaveExec2)
 	a.SCBranchExecZ("q2_ld_skip")
-	a.GlobalLoadB128Ex(vPLast, vLdOff1, sDAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPLast, vLdOff1, sDAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 	a.Label("q2_ld_skip")
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
@@ -1642,16 +1642,16 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 	a.VLshlrevB32(vT7, rdna4.SImm(4), vLid) // lid * 16 for smemSign
 
 	a.SClause(4)
-	a.GlobalLoadB128Ex(vCurLutG, vT0, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(vCurLutU, vT0, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vCurLutG, vT0, sGAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vCurLutU, vT0, sUAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 	a.GlobalLoadB128(vSmG, vT7, sLut2Lo, 0)    // 128 threads load 2,048 B smemSign!
 	a.GlobalLoadB128(vX+0, vT7, sLutLo, 0)    // 128 threads load 2,048 B smemGrid lo!
 	a.GlobalLoadB128(vX+4, vT7, sLutLo, 2048) // 128 threads load 2,048 B smemGrid hi!
 	a.SAndSaveExecB32(sTmp1, sSaveExec2)
 	a.SCBranchExecZ("xxs_skip_ld1")
 	a.SClause(1)
-	a.GlobalLoadB128Ex(vPrefLutG, vT2, sGAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.GlobalLoadB128Ex(vPrefLutU, vT2, sUAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefLutG, vT2, sGAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vPrefLutU, vT2, sUAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 	a.Label("xxs_skip_ld1")
 	a.SMovB32(rdna4.RegExecLo, sTmp1)
 
@@ -2056,10 +2056,10 @@ func BuildMoEMultiDownV2Q20RawSpec() rdna4.KernelSpec {
 	a.VMovB32(vTot, rdna4.SImm(0))
 
 	emitLoadQuad := func(sAddrLo uint32, tag string) {
-		a.GlobalLoadB128Ex(vP0, vLdOff0, sAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vP0, vLdOff0, sAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.SAndSaveExecB32(sSaveExec, sSaveExec2)
 		a.SCBranchExecZ(tag)
-		a.GlobalLoadB128Ex(vPLast, vLdOff1, sAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPLast, vLdOff1, sAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.Label(tag)
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
@@ -2419,10 +2419,10 @@ func BuildMoEMultiDownV2IQ4NLRawSpec() rdna4.KernelSpec {
 	a.VMovB32(vTot1, rdna4.SImm(0))
 
 	emitLoadPair := func(sAddrLo uint32, tag string) {
-		a.GlobalLoadB128Ex(vP0, vLdOff0, sAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vP0, vLdOff0, sAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.SAndSaveExecB32(sSaveExec, sSaveExec2)
 		a.SCBranchExecZ(tag)
-		a.GlobalLoadB128Ex(vPLast, vLdOff1, sAddrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB128Ex(vPLast, vLdOff1, sAddrLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.Label(tag)
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}

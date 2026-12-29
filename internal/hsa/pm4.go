@@ -45,12 +45,16 @@ const (
 	shComputeResourceLimits  uint32 = 0x1bb5 - 0x19a0 // 0x215
 	shComputeStaticThreadSE0 uint32 = 0x1bb6 - 0x19a0 // 0x216
 	shComputeStaticThreadSE2 uint32 = 0x1bb9 - 0x19a0 // 0x219
-	shComputePgmRsrc3        uint32 = 0x1bc8 - 0x19a0 // 0x228
-	shComputeStaticThreadSE4 uint32 = 0x1bcb - 0x19a0 // 0x22B
-	shComputeUserData0       uint32 = 0x1be0 - 0x19a0 // 0x240
+	shComputePgmRsrc3           uint32 = 0x1bc8 - 0x19a0 // 0x228
+	shComputeStaticThreadSE4    uint32 = 0x1bcb - 0x19a0 // 0x22B
+	shComputeDispatchInterleave uint32 = 0x1bcf - 0x19a0 // 0x22F
+	shComputeUserData0          uint32 = 0x1be0 - 0x19a0 // 0x240
 
 	// COMPUTE_DISPATCH_INITIATOR: COMPUTE_SHADER_EN(1<<0) | FORCE_START_AT_000(1<<2) | CS_W32_EN(1<<15)
-	computeDispatchInitiatorW32 uint32 = 0x00008005
+	computeDispatchInitiatorW32   uint32 = 0x00008005
+	computeDispatchOrderMode      uint32 = 1 << 6
+	computeDispatchInterleave2DEn uint32 = 1 << 18
+	defaultDispatchInterleave1D   uint32 = 0x40
 
 	// RELEASE_MEM constants (gfx1201 / nvd.h + soc24_enum.h)
 	eventBottomOfPipeTS uint32 = 0x28
@@ -66,6 +70,22 @@ func PM4TicksToUS(deltaTicks uint64) float64 {
 	return float64(deltaTicks) * (PM4TimestampPeriodNS / 1000.0)
 }
 
+// MakeResourceLimits packs COMPUTE_RESOURCE_LIMITS (0x1bb5) fields for gfx1201.
+// Pass 0 for a field to leave it uncapped.
+func MakeResourceLimits(wavesPerSH, tgPerCU uint32) uint32 {
+	return (wavesPerSH & 0x3FF) | ((tgPerCU & 0xF) << 12)
+}
+
+// MakeDispatchInterleave1D packs COMPUTE_DISPATCH_INTERLEAVE (0x1bcf) INTERLEAVE_1D.
+func MakeDispatchInterleave1D(size uint32) uint32 {
+	return size & 0x3FF
+}
+
+// MakeDispatchInterleave2D packs COMPUTE_DISPATCH_INTERLEAVE (0x1bcf) 2D tile sizes (xSize, ySize).
+func MakeDispatchInterleave2D(xSize, ySize uint32) uint32 {
+	return ((xSize & 0xF) << 16) | ((ySize & 0xF) << 24)
+}
+
 // PM4Recorder records a reusable sequence of Compute MEC PM4 commands into an
 // executable GPU VRAM indirect buffer paired with a KernargArena.
 type PM4Recorder struct {
@@ -75,9 +95,13 @@ type PM4Recorder struct {
 	dw    []uint32
 
 	// Stateful SH_REG tracking to avoid redundant register writes across dispatches
-	initedStatic bool
-	seMask       [4]uint32
-	lastEntryVA  uint64
+	initedStatic          bool
+	seMask                [4]uint32
+	resourceLimits        uint32
+	dispatchInterleave    uint32
+	hasDispatchInterleave bool
+	dispatchInitiator     uint32
+	lastEntryVA           uint64
 	lastRsrc1    uint32
 	lastRsrc2    uint32
 	lastRsrc3    uint32
@@ -102,11 +126,12 @@ func (c *Context) NewPM4Recorder(ibCapacityBytes, kernargCapacityBytes uint64) (
 		return nil, err
 	}
 	return &PM4Recorder{
-		ctx:    c,
-		ibBuf:  ibBuf,
-		Arena:  arena,
-		dw:     make([]uint32, 0, ibCapacityBytes/4),
-		seMask: [4]uint32{0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF},
+		ctx:               c,
+		ibBuf:             ibBuf,
+		Arena:             arena,
+		dw:                make([]uint32, 0, ibCapacityBytes/4),
+		seMask:            [4]uint32{0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF},
+		dispatchInitiator: computeDispatchInitiatorW32,
 	}, nil
 }
 
@@ -131,6 +156,10 @@ func (r *PM4Recorder) Reset() {
 	r.Arena.Reset()
 	r.initedStatic = false
 	r.seMask = [4]uint32{0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF}
+	r.resourceLimits = 0
+	r.dispatchInterleave = 0
+	r.hasDispatchInterleave = false
+	r.dispatchInitiator = computeDispatchInitiatorW32
 	r.lastEntryVA = 0
 	r.lastRsrc1 = 0
 	r.lastRsrc2 = 0
@@ -147,6 +176,45 @@ func (r *PM4Recorder) SetSEMask(se0, se1, se2, se3 uint32) {
 	if r.initedStatic {
 		r.setSHReg(shComputeStaticThreadSE0, se0, se1)
 		r.setSHReg(shComputeStaticThreadSE2, se2, se3)
+	}
+}
+
+// SetResourceLimits configures COMPUTE_RESOURCE_LIMITS (0x1bb5) for subsequent dispatches
+// recorded in this PM4Recorder.
+func (r *PM4Recorder) SetResourceLimits(limits uint32) {
+	r.resourceLimits = limits
+	if r.initedStatic {
+		r.setSHReg(shComputeResourceLimits, limits)
+	}
+}
+
+// SetDispatchInterleave configures COMPUTE_DISPATCH_INTERLEAVE (0x1bcf) and
+// COMPUTE_DISPATCH_INITIATOR flags (INTERLEAVE_2D_EN / ORDER_MODE) for subsequent dispatches.
+func (r *PM4Recorder) SetDispatchInterleave(interleave uint32, interleave2DEn, orderMode bool) {
+	r.dispatchInterleave = interleave
+	r.hasDispatchInterleave = true
+	init := computeDispatchInitiatorW32
+	if interleave2DEn {
+		init |= computeDispatchInterleave2DEn
+	}
+	if orderMode {
+		init |= computeDispatchOrderMode
+	}
+	r.dispatchInitiator = init
+	if r.initedStatic {
+		r.setSHReg(shComputeDispatchInterleave, interleave)
+	}
+}
+
+// ResetDispatchInterleave restores COMPUTE_DISPATCH_INITIATOR to default Wave32 flags and,
+// if SetDispatchInterleave was previously called on this recorder, restores INTERLEAVE_1D=0x40.
+func (r *PM4Recorder) ResetDispatchInterleave() {
+	r.dispatchInitiator = computeDispatchInitiatorW32
+	if r.hasDispatchInterleave {
+		r.dispatchInterleave = defaultDispatchInterleave1D
+		if r.initedStatic {
+			r.setSHReg(shComputeDispatchInterleave, defaultDispatchInterleave1D)
+		}
 	}
 }
 
@@ -167,11 +235,14 @@ func (r *PM4Recorder) ensureStaticSHRegs() {
 	if r.initedStatic {
 		return
 	}
-	r.setSHReg(shComputeResourceLimits, 0)
+	r.setSHReg(shComputeResourceLimits, r.resourceLimits)
 	r.setSHReg(shComputeStaticThreadSE0, r.seMask[0], r.seMask[1])
 	r.setSHReg(shComputeStaticThreadSE2, r.seMask[2], r.seMask[3])
 	r.setSHReg(shComputeStaticThreadSE4, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
 	r.setSHReg(shComputeStartX, 0, 0, 0)
+	if r.hasDispatchInterleave {
+		r.setSHReg(shComputeDispatchInterleave, r.dispatchInterleave)
+	}
 	r.initedStatic = true
 }
 
@@ -319,11 +390,18 @@ func (r *PM4Recorder) BarrierCompute(flushL2 bool) {
 	r.AcquireMem(flushL2)
 }
 
+func (r *PM4Recorder) curDispatchInitiator() uint32 {
+	if r.dispatchInitiator == 0 {
+		return computeDispatchInitiatorW32
+	}
+	return r.dispatchInitiator
+}
+
 // DispatchDirect records a compute dispatch with explicit workgroup counts (gridWGX/Y/Z).
 // Note: unlike HSA AQL, PM4 DISPATCH_DIRECT takes WORKGROUP counts directly (matching Vulkan vkCmdDispatch).
 func (r *PM4Recorder) DispatchDirect(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ uint32, kernargVA uint64) {
 	r.bindKernel(k, wgX, wgY, wgZ, kernargVA)
-	r.emit(pm4Pkt3Compute(pkt3DispatchDirect, 4), gridWGX, gridWGY, gridWGZ, computeDispatchInitiatorW32)
+	r.emit(pm4Pkt3Compute(pkt3DispatchDirect, 4), gridWGX, gridWGY, gridWGZ, r.curDispatchInitiator())
 }
 
 func validateDispatchArgs(k *Kernel, wgX, wgY, wgZ uint32, argsPtr unsafe.Pointer, argsSize uint64) error {
@@ -378,7 +456,7 @@ func (r *PM4Recorder) DispatchIndirect(k *Kernel, wgX, wgY, wgZ uint32, indirect
 		pm4Pkt3Compute(pkt3DispatchIndirect, 3),
 		uint32(indirectBufAddr&0xFFFFFFFF),
 		uint32(indirectBufAddr>>32),
-		computeDispatchInitiatorW32,
+		r.curDispatchInitiator(),
 	)
 }
 

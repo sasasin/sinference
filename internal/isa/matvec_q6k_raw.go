@@ -224,8 +224,8 @@ func buildMatVecQ6K1RRawCore(name string, maxT int) rdna4.KernelSpec {
 
 	emitLoadPair := func() {
 		a.SClause(3)
-		a.GlobalLoadB64Ex(vPrefQL, vOffQL, sQLLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-		a.GlobalLoadB32Ex(vPrefQH, vOffQH, sQHLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+		a.GlobalLoadB64Ex(vPrefQL, vOffQL, sQLLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
+		a.GlobalLoadB32Ex(vPrefQH, vOffQH, sQHLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 		a.GlobalLoadB32(vPrefSc, vOffSc, sScLo, 0)
 		a.GlobalLoadU16(vPrefD, vOffD, sDLo, 0)
 	}
@@ -416,6 +416,10 @@ func buildMatVecQ6K1RRawCore(name string, maxT int) rdna4.KernelSpec {
 //         1-VGPR pre-swizzled Sc, VOPD dual-issue, zero LDS, VGPR=64, SGPR=56
 // =========================================================================
 func buildMatVecQ6K2RT1RawCore(name string, rowsPerWave int) rdna4.KernelSpec {
+	return buildMatVecQ6K2RT1RawCoreTH(name, rowsPerWave, rdna4.THLoadRTNT, rdna4.THDefault)
+}
+
+func buildMatVecQ6K2RT1RawCoreTH(name string, rowsPerWave int, thW, thX uint32) rdna4.KernelSpec {
 	numRowPairs := uint32(rowsPerWave / 2)
 	const (
 		sWLo, sWHi       = 4, 5
@@ -533,15 +537,15 @@ func buildMatVecQ6K2RT1RawCore(name string, rowsPerWave int) rdna4.KernelSpec {
 
 	emitLoadPair2R := func() {
 		a.SClause(3)
-		a.GlobalLoadB64(vPrefQL0, vOffQL, sR0QLLo, 0)
-		a.GlobalLoadB32(vPrefQH0, vOffQH, sR0QHLo, 0)
-		a.GlobalLoadB32(vPrefSc0, vOffSc, sR0ScLo, 0)
-		a.GlobalLoadU16(vPrefD0, vOffD, sR0DLo, 0)
+		a.GlobalLoadB64Ex(vPrefQL0, vOffQL, sR0QLLo, 0, thW, rdna4.ScopeCU)
+		a.GlobalLoadB32Ex(vPrefQH0, vOffQH, sR0QHLo, 0, thW, rdna4.ScopeCU)
+		a.GlobalLoadB32Ex(vPrefSc0, vOffSc, sR0ScLo, 0, rdna4.THDefault, rdna4.ScopeCU)
+		a.GlobalLoadU16Ex(vPrefD0, vOffD, sR0DLo, 0, rdna4.THDefault, rdna4.ScopeCU)
 		a.SClause(3)
-		a.GlobalLoadB64(vPrefQL1, vOffQL, sR1QLLo, 0)
-		a.GlobalLoadB32(vPrefQH1, vOffQH, sR1QHLo, 0)
-		a.GlobalLoadB32(vPrefSc1, vOffSc, sR1ScLo, 0)
-		a.GlobalLoadU16(vPrefD1, vOffD, sR1DLo, 0)
+		a.GlobalLoadB64Ex(vPrefQL1, vOffQL, sR1QLLo, 0, thW, rdna4.ScopeCU)
+		a.GlobalLoadB32Ex(vPrefQH1, vOffQH, sR1QHLo, 0, thW, rdna4.ScopeCU)
+		a.GlobalLoadB32Ex(vPrefSc1, vOffSc, sR1ScLo, 0, rdna4.THDefault, rdna4.ScopeCU)
+		a.GlobalLoadU16Ex(vPrefD1, vOffD, sR1DLo, 0, rdna4.THDefault, rdna4.ScopeCU)
 	}
 	emitCommitPair2R := func() {
 		a.VMovB32(vCurQl0_0, rdna4.VReg(vPrefQL0+0))
@@ -597,10 +601,10 @@ func buildMatVecQ6K2RT1RawCore(name string, rowsPerWave int) rdna4.KernelSpec {
 
 	a.Label("pair_loop")
 	a.SClause(3)
-	a.GlobalLoadB128(vX0+0, vXOff, sCurXLo, 0)
-	a.GlobalLoadB128(vX0+4, vXOff, sCurXLo, 128)
-	a.GlobalLoadB128(vX0+8, vXOff, sCurXLo, 256)
-	a.GlobalLoadB128(vX0+12, vXOff, sCurXLo, 384)
+	a.GlobalLoadB128Ex(vX0+0, vXOff, sCurXLo, 0, thX, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vX0+4, vXOff, sCurXLo, 128, thX, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vX0+8, vXOff, sCurXLo, 256, thX, rdna4.ScopeCU)
+	a.GlobalLoadB128Ex(vX0+12, vXOff, sCurXLo, 384, thX, rdna4.ScopeCU)
 
 	a.SAddCoU32(sP, sP, rdna4.SImm(1))
 	a.SAddCoU32Lit(sR0QLLo, sR0QLLo, 256)
@@ -717,6 +721,10 @@ func buildMatVecQ6K2RT1RawCore(name string, rowsPerWave int) rdna4.KernelSpec {
 //         scale-FMAs, zero SLoad, VGPR=96, SGPR=64
 // =========================================================================
 func buildMatVecQ6K2RCoopRawCore(name string, rowsPerWave int) rdna4.KernelSpec {
+	return buildMatVecQ6K2RCoopRawCoreTH(name, rowsPerWave, rdna4.THLoadRTNT, rdna4.THDefault)
+}
+
+func buildMatVecQ6K2RCoopRawCoreTH(name string, rowsPerWave int, thW, thX uint32) rdna4.KernelSpec {
 	numRowPairs := uint32(rowsPerWave / 2)
 	const (
 		sWLo, sWHi       = 4, 5
@@ -855,15 +863,15 @@ func buildMatVecQ6K2RCoopRawCore(name string, rowsPerWave int) rdna4.KernelSpec 
 
 	emitLoadPair2R := func() {
 		a.SClause(3)
-		a.GlobalLoadB64(vPrefQL0, vOffQL, sR0QLLo, 0)
-		a.GlobalLoadB32(vPrefQH0, vOffQH, sR0QHLo, 0)
-		a.GlobalLoadB32(vPrefSc0, vOffSc, sR0ScLo, 0)
-		a.GlobalLoadU16(vPrefD0, vOffD, sR0DLo, 0)
+		a.GlobalLoadB64Ex(vPrefQL0, vOffQL, sR0QLLo, 0, thW, rdna4.ScopeCU)
+		a.GlobalLoadB32Ex(vPrefQH0, vOffQH, sR0QHLo, 0, thW, rdna4.ScopeCU)
+		a.GlobalLoadB32Ex(vPrefSc0, vOffSc, sR0ScLo, 0, rdna4.THDefault, rdna4.ScopeCU)
+		a.GlobalLoadU16Ex(vPrefD0, vOffD, sR0DLo, 0, rdna4.THDefault, rdna4.ScopeCU)
 		a.SClause(3)
-		a.GlobalLoadB64(vPrefQL1, vOffQL, sR1QLLo, 0)
-		a.GlobalLoadB32(vPrefQH1, vOffQH, sR1QHLo, 0)
-		a.GlobalLoadB32(vPrefSc1, vOffSc, sR1ScLo, 0)
-		a.GlobalLoadU16(vPrefD1, vOffD, sR1DLo, 0)
+		a.GlobalLoadB64Ex(vPrefQL1, vOffQL, sR1QLLo, 0, thW, rdna4.ScopeCU)
+		a.GlobalLoadB32Ex(vPrefQH1, vOffQH, sR1QHLo, 0, thW, rdna4.ScopeCU)
+		a.GlobalLoadB32Ex(vPrefSc1, vOffSc, sR1ScLo, 0, rdna4.THDefault, rdna4.ScopeCU)
+		a.GlobalLoadU16Ex(vPrefD1, vOffD, sR1DLo, 0, rdna4.THDefault, rdna4.ScopeCU)
 	}
 	emitCommitPair2R := func() {
 		a.VMovB32(vCurQl0_0, rdna4.VReg(vPrefQL0+0))

@@ -252,6 +252,17 @@ func TestAsmAllEncodingsAgainstLLVMObjdump(t *testing.T) {
 	a.GlobalAtomicOrB32(0, 2, 3, 4, 0, false, ScopeDEV)
 	a.GlobalAtomicAddF32(0, 2, 3, 4, 0, false, ScopeDEV)
 
+	// Hierarchical RDNA4 Temporal Hints (TH)
+	a.GlobalLoadB128Ex(8, 2, 4, 0, THLoadHT, ScopeCU)
+	a.GlobalLoadB128Ex(8, 2, 4, 0, THLoadLU, ScopeCU)
+	a.GlobalLoadB128Ex(8, 2, 4, 0, THLoadNTRT, ScopeCU)
+	a.GlobalLoadB128Ex(8, 2, 4, 0, THLoadRTNT, ScopeCU)
+	a.GlobalLoadB128Ex(8, 2, 4, 0, THLoadNTHT, ScopeCU)
+	a.GlobalStoreB128Ex(2, 8, 4, 0, THStoreHT, ScopeCU)
+	a.GlobalStoreB128Ex(2, 8, 4, 0, THStoreNTRT, ScopeCU)
+	a.GlobalStoreB128Ex(2, 8, 4, 0, THStoreRTNT, ScopeCU)
+	a.GlobalStoreB128Ex(2, 8, 4, 0, THStoreNTHT, ScopeCU)
+
 	// DS / LDS
 	a.DSLoadU8(1, 2, 16)
 	a.DSLoadU16(1, 2, 16)
@@ -330,6 +341,15 @@ func TestAsmAllEncodingsAgainstLLVMObjdump(t *testing.T) {
 		"global_store_b32 v2, v1, s[4:5] th:TH_STORE_NT scope:SCOPE_SYS",
 		"global_atomic_add_u32 v1, v2, v3, s[4:5] th:TH_ATOMIC_RETURN scope:SCOPE_DEV",
 		"global_atomic_add_f32 v2, v3, s[4:5] scope:SCOPE_DEV",
+		"global_load_b128 v[8:11], v2, s[4:5] th:TH_LOAD_HT",
+		"global_load_b128 v[8:11], v2, s[4:5] th:TH_LOAD_LU",
+		"global_load_b128 v[8:11], v2, s[4:5] th:TH_LOAD_NT_RT",
+		"global_load_b128 v[8:11], v2, s[4:5] th:TH_LOAD_RT_NT",
+		"global_load_b128 v[8:11], v2, s[4:5] th:TH_LOAD_NT_HT",
+		"global_store_b128 v2, v[8:11], s[4:5] th:TH_STORE_HT",
+		"global_store_b128 v2, v[8:11], s[4:5] th:TH_STORE_NT_RT",
+		"global_store_b128 v2, v[8:11], s[4:5] th:TH_STORE_RT_NT",
+		"global_store_b128 v2, v[8:11], s[4:5] th:TH_STORE_NT_HT",
 		"ds_load_b128 v[1:4], v5 offset:16",
 		"ds_store_b128 v2, v[4:7] offset:16",
 		"ds_bpermute_b32 v1, v2, v3",
