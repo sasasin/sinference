@@ -18,6 +18,8 @@ import (
 	"github.com/sasasin/sinference/internal/diag"
 	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
+	"github.com/sasasin/sinference/internal/envcheck"
+	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/lifecycle"
 	"github.com/sasasin/sinference/internal/server"
 )
@@ -31,7 +33,7 @@ func runServe(args []string, errOut io.Writer) int {
 		printFlagGroup(errOut, fs, "Model & server flags:", []string{
 			"listen", "shard1", "shard2", "ple", "mmproj", "mtp",
 			"profile", "draft-vocab", "lazy-load", "idle-unload",
-			"max-queue", "queue-timeout", "diag",
+			"max-queue", "queue-timeout", "diag", "strict-env",
 		})
 		printFlagGroup(errOut, fs, "Memory budget flags (all GPU/SysRAM tiers self-arbitrate inside these headrooms):", []string{
 			"elastic-vram-keep-mib", "elastic-sysram-keep-mib", "elastic-pressure-unload-s", "max-ctx",
@@ -86,6 +88,7 @@ func runServe(args []string, errOut io.Writer) int {
 	idleUnload := fs.Int("idle-unload", 0, "automatically unload model after N idle seconds (0 = disabled)")
 	maxQueue := fs.Int("max-queue", 0, "maximum queued inference requests behind the active request (0 = reject immediately with 503)")
 	queueTimeout := fs.Int("queue-timeout", 30, "maximum seconds a queued request may wait before returning 503 (0 = wait until disconnect; used when -max-queue > 0)")
+	strictEnv := fs.Bool("strict-env", false, "abort startup if environment health check reports any error or degraded state")
 	var diagCats diagFlag
 	fs.Var(&diagCats, "diag", "enable diagnostic logs: all, off, or comma-separated subset of req,elastic,lifecycle,vulkan (repeatable; vulkan shows Mesa conformance warnings)")
 
@@ -162,6 +165,28 @@ func runServe(args []string, errOut io.Writer) int {
 
 	diag.Set(diagCats.mask)
 	applyVulkanDiagEnv(diagCats.mask)
+
+	var envOpts envcheck.InspectOptions
+	if !*lazyLoad || *strictEnv {
+		if probeCtx, errCtx := hsa.NewContext(); errCtx == nil {
+			info := probeCtx.Info
+			envOpts.HSAInfo = &info
+			probeCtx.Close()
+		} else {
+			fmt.Fprintf(errOut, "HSA init failed during startup envcheck: %v\n", errCtx)
+			if *strictEnv {
+				return 1
+			}
+		}
+	}
+	envRep := envcheck.Inspect(envOpts)
+	for _, line := range envRep.SummaryLines() {
+		log.Print(line)
+	}
+	if *strictEnv && envRep.Degraded() {
+		fmt.Fprintf(errOut, "startup aborted by -strict-env (%d error(s), %d warning(s))\n", len(envRep.Errors), len(envRep.Warnings))
+		return 1
+	}
 
 	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, max-queue=%d, queue-timeout=%ds, diag=%s, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, max-ctx=%d, kv-resident=%d, kv-quant=%s, vision=%v, mtp=%v, spec=%v, adapt=%v)",
 		*addr, *lazyLoad, *idleUnload, *maxQueue, *queueTimeout, diagCats.mask.String(), *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload, *maxCtx, *kvCells, *kvQuant, *mmproj != "", *mtp != "", !*disableSpec, adaptCfg.Enabled)

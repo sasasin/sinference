@@ -205,6 +205,17 @@ type expertPlanEntry struct {
 	toVRAM        bool
 }
 
+var ioUringFallbackWarnOnce sync.Once
+
+func warnIOUringFallback(stage string, err error) {
+	if err == nil {
+		return
+	}
+	ioUringFallbackWarnOnce.Do(func() {
+		log.Printf("[fastload] DEGRADED: io_uring unavailable in %s (%v); falling back to syscall.Pread", stage, err)
+	})
+}
+
 // loadExpertsFast2Stage implements Section 4.2's 2-Stage One-Pass Parallel O_DIRECT FASTLOAD:
 //   - Waits on opts.VisionGate (if provided) right before sizing Tier 1 VRAM segments.
 //   - Stage 1 (Blocking -> READY): 4-thread parallel O_DIRECT read of VRAM-hot experts in file-offset order
@@ -429,7 +440,10 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					ring, _ := iouring.NewRing(128) // nil -> graceful fallback to syscall.Pread
+					ring, errRing := iouring.NewRing(128) // nil -> graceful fallback to syscall.Pread
+					if errRing != nil {
+						warnIOUringFallback("stage1", errRing)
+					}
 					if ring != nil {
 						defer ring.Close()
 					}
@@ -598,7 +612,10 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 					restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
 					defer restore()
 				}
-				ring, _ := iouring.NewRing(128)
+				ring, errRing := iouring.NewRing(128)
+				if errRing != nil {
+					warnIOUringFallback("phase2", errRing)
+				}
 				if ring != nil {
 					defer ring.Close()
 				}
