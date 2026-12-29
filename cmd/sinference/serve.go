@@ -20,6 +20,7 @@ import (
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/envcheck"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/lifecycle"
 	"github.com/sasasin/sinference/internal/server"
 )
@@ -33,7 +34,7 @@ func runServe(args []string, errOut io.Writer) int {
 		printFlagGroup(errOut, fs, "Model & server flags:", []string{
 			"listen", "shard1", "shard2", "ple", "mmproj", "mtp",
 			"profile", "draft-vocab", "lazy-load", "idle-unload",
-			"max-queue", "queue-timeout", "diag", "strict-env",
+			"max-queue", "queue-timeout", "diag", "strict-env", "skip-gpu-post",
 		})
 		printFlagGroup(errOut, fs, "Memory budget flags (all GPU/SysRAM tiers self-arbitrate inside these headrooms):", []string{
 			"elastic-vram-keep-mib", "elastic-sysram-keep-mib", "elastic-pressure-unload-s", "max-ctx",
@@ -89,6 +90,7 @@ func runServe(args []string, errOut io.Writer) int {
 	maxQueue := fs.Int("max-queue", 0, "maximum queued inference requests behind the active request (0 = reject immediately with 503)")
 	queueTimeout := fs.Int("queue-timeout", 30, "maximum seconds a queued request may wait before returning 503 (0 = wait until disconnect; used when -max-queue > 0)")
 	strictEnv := fs.Bool("strict-env", false, "abort startup if environment health check reports any error or degraded state")
+	skipGPUPost := fs.Bool("skip-gpu-post", false, "skip lightweight startup GPU POST self-tests")
 	var diagCats diagFlag
 	fs.Var(&diagCats, "diag", "enable diagnostic logs: all, off, or comma-separated subset of req,elastic,lifecycle,vulkan (repeatable; vulkan shows Mesa conformance warnings)")
 
@@ -167,10 +169,20 @@ func runServe(args []string, errOut io.Writer) int {
 	applyVulkanDiagEnv(diagCats.mask)
 
 	var envOpts envcheck.InspectOptions
+	var postFailed bool
 	if !*lazyLoad || *strictEnv {
 		if probeCtx, errCtx := hsa.NewContext(); errCtx == nil {
 			info := probeCtx.Info
 			envOpts.HSAInfo = &info
+			if !*skipGPUPost {
+				postRep := isa.RunGPUPOST(probeCtx, isa.GPUPOSTOptions{Full: false})
+				for _, line := range postRep.SummaryLines() {
+					log.Print(line)
+				}
+				if !postRep.Passed {
+					postFailed = true
+				}
+			}
 			probeCtx.Close()
 		} else {
 			fmt.Fprintf(errOut, "HSA init failed during startup envcheck: %v\n", errCtx)
@@ -182,6 +194,10 @@ func runServe(args []string, errOut io.Writer) int {
 	envRep := envcheck.Inspect(envOpts)
 	for _, line := range envRep.SummaryLines() {
 		log.Print(line)
+	}
+	if postFailed {
+		fmt.Fprintf(errOut, "startup aborted: GPU POST failed (use -skip-gpu-post only for emergency diagnostics)\n")
+		return 1
 	}
 	if *strictEnv && envRep.Degraded() {
 		fmt.Fprintf(errOut, "startup aborted by -strict-env (%d error(s), %d warning(s))\n", len(envRep.Errors), len(envRep.Warnings))

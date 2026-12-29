@@ -495,16 +495,26 @@ func (b *Buffer) F32Slice() []float32 {
 }
 
 func (b *Buffer) Free() {
+	_ = b.FreeErr()
+}
+
+// FreeErr releases the buffer and returns any HSA runtime error code.
+func (b *Buffer) FreeErr() error {
 	if b == nil || b.Ptr == nil {
-		return
+		return nil
 	}
+	var rc C.int
 	if b.Kind == BufLockedHost {
-		C.hsa_rt_memory_unlock(b.hostOrig)
+		rc = C.hsa_rt_memory_unlock(b.hostOrig)
 	} else {
-		C.hsa_rt_free(b.Ptr)
+		rc = C.hsa_rt_free(b.Ptr)
 	}
 	b.Ptr = nil
 	b.Addr = 0
+	if rc != 0 {
+		return fmt.Errorf("hsa.Buffer.Free: rc=0x%x", uint32(rc))
+	}
+	return nil
 }
 
 // KernargArena is a 64-byte-aligned bump allocator over chunked BufKernarg slabs.

@@ -71,7 +71,7 @@ void* hsa_rt_alloc_vram(size_t bytes);
 void* hsa_rt_alloc_vram_exec(size_t bytes);
 void* hsa_rt_alloc_host_fine(size_t bytes);
 void* hsa_rt_alloc_kernarg(size_t bytes);
-void  hsa_rt_free(void* ptr);
+int   hsa_rt_free(void* ptr);
 int   hsa_rt_allow_cpu_access(void* gpu_ptr);
 int   hsa_rt_memory_lock(void* host_ptr, size_t bytes, void** dev_ptr);
 int   hsa_rt_memory_unlock(void* host_ptr);

@@ -389,8 +389,9 @@ void* hsa_rt_alloc_kernarg(size_t bytes) {
     return ptr;
 }
 
-void hsa_rt_free(void* ptr) {
-    if (ptr) p_hsa_amd_memory_pool_free(ptr);
+int hsa_rt_free(void* ptr) {
+    if (!ptr) return 0;
+    return (int)p_hsa_amd_memory_pool_free(ptr);
 }
 
 int hsa_rt_allow_cpu_access(void* gpu_ptr) {

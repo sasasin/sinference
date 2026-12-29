@@ -9,13 +9,15 @@ import (
 
 	"github.com/sasasin/sinference/internal/envcheck"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/isa"
 )
 
 type doctorOutput struct {
-	Env    envcheck.Report        `json:"env"`
-	Probes []envcheck.ProbeResult `json:"probes"`
-	ReBAR  *hsa.ReBARProbeResult  `json:"rebar_probe,omitempty"`
-	OK     bool                   `json:"ok"`
+	Env     envcheck.Report        `json:"env"`
+	Probes  []envcheck.ProbeResult `json:"probes"`
+	ReBAR   *hsa.ReBARProbeResult  `json:"rebar_probe,omitempty"`
+	GPUPost *isa.GPUPOSTReport     `json:"gpu_post,omitempty"`
+	OK      bool                   `json:"ok"`
 }
 
 func runDoctor(args []string, errOut io.Writer) int {
@@ -66,22 +68,25 @@ func runDoctor(args []string, errOut io.Writer) int {
 		})
 	}
 
+	postRep := isa.RunGPUPOST(ctx, isa.GPUPOSTOptions{Full: true})
+
 	allProbesOK := true
 	for _, p := range probes {
 		if !p.Passed && !p.Skipped {
 			allProbesOK = false
 		}
 	}
-	ok := !rep.HasErrors() && allProbesOK
+	ok := !rep.HasErrors() && allProbesOK && postRep.Passed
 	if *strict && rep.Degraded() {
 		ok = false
 	}
 
 	out := doctorOutput{
-		Env:    rep,
-		Probes: probes,
-		ReBAR:  rebarPtr,
-		OK:     ok,
+		Env:     rep,
+		Probes:  probes,
+		ReBAR:   rebarPtr,
+		GPUPost: &postRep,
+		OK:      ok,
 	}
 
 	if *asJSON {
@@ -100,6 +105,9 @@ func runDoctor(args []string, errOut io.Writer) int {
 				st = "FAIL"
 			}
 			fmt.Printf("[doctor] %-22s %s | %s\n", p.Name, st, p.Detail)
+		}
+		for _, line := range postRep.SummaryLines() {
+			fmt.Println(line)
 		}
 		if ok {
 			fmt.Println("DOCTOR PASS")
