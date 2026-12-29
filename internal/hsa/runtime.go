@@ -5,8 +5,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
-
-	"github.com/sasasin/sinference/internal/rdna4"
 )
 
 // DispatchHook receives optional profiling callbacks during PM4 command recording.
@@ -34,6 +32,9 @@ func (c *Context) Queue(qIdx uint32) (*Queue, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return nil, fmt.Errorf("hsa.Context.Queue(%d): context closed", qIdx)
+	}
 	if c.queues[qIdx] != nil {
 		return c.queues[qIdx], nil
 	}
@@ -590,63 +591,15 @@ func (e *Event) Destroy() {
 	}
 }
 
-func (c *Context) ensureEventWaitKernel() (*Kernel, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.eventWaitKern != nil {
-		return c.eventWaitKern, nil
-	}
-	// Minimal 1-wave volatile spin kernel:
-	//   kernarg[0..7] = uint64 flagAddr
-	//   loops global_load_b32 (TH_LOAD_NT | SCOPE_SYS) until *flagAddr != 0
-	a := rdna4.NewAsm()
-	a.SLoadB64(2, 0, 0)         // s[2:3] = flagAddr
-	a.SWaitKMCnt(0)             // wait for smem
-	a.VMovB32(0, rdna4.SImm(0)) // v0 = 0 (offset 0)
-	a.Label("spin")
-	a.GlobalLoadB32Ex(1, 0, 2, 0, rdna4.THLoadNT, rdna4.ScopeSYS)
-	a.SWaitLoadCnt(0)
-	a.VCmpEqU32(rdna4.SImm(0), 1) // vcc_lo = (0 == v1)
-	a.SCBranchVccNZ("spin")       // if v1 == 0, keep spinning
-	a.SEndPgm()
-	code, err := a.Finalize()
-	if err != nil {
-		return nil, err
-	}
-	k, err := c.LoadSpec(rdna4.KernelSpec{
-		Name:        "hsa_event_wait_host",
-		VGPRCount:   8,
-		SGPRCount:   16,
-		KernargSize: 16,
-		MaxWGSize:   32,
-		Code:        code,
-	})
-	if err != nil {
-		return nil, err
-	}
-	c.eventWaitKern = k
-	return k, nil
-}
-
 // RecordWaitEventHost stalls the GPU command stream inside rec until ev.Set() is called from the CPU,
-// without flushing GL2 (using the 1-wave hsa_event_wait_host spin kernel + CSPartialFlush).
+// using hardware MEC PACKET3_WAIT_REG_MEM (CACHE_POLICY=BYPASS, zero CU waves consumed, no GL2 flush)
+// followed by CSPartialFlush to drain any prior compute waves.
 // Prefer wrapping with CP CondExecBegin/CondExecEnd when a zero-cost skip condition exists.
 func (c *Context) RecordWaitEventHost(rec *PM4Recorder, ev *Event) error {
 	if ev == nil || ev.buf == nil {
 		return fmt.Errorf("hsa.RecordWaitEventHost: nil event")
 	}
-	k, err := c.ensureEventWaitKernel()
-	if err != nil {
-		return err
-	}
-	var args struct {
-		FlagAddr uint64
-		Pad      uint64
-	}
-	args.FlagAddr = ev.buf.Addr
-	if err := rec.DispatchDirectArgs(k, 32, 1, 1, 1, 1, 1, unsafe.Pointer(&args), 16); err != nil {
-		return err
-	}
+	rec.WaitRegMem(ev.buf.Addr, WaitRegMemFuncEq, 1, 0xFFFFFFFF, 10, true)
 	rec.CSPartialFlush()
 	return nil
 }

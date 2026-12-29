@@ -772,29 +772,56 @@ type WaitCPUMissPushConst struct {
 }
 
 // WaitCPUMissSpec polls DoneSeqAddr via non-clobbering PCIe CAS(expected=wantSeq, desired=wantSeq) until seen >= wantSeq,
+// with s_sleep(4) backoff and a finite iteration cap as a safety valve against infinite GPU spins,
 // then acknowledges exit on doneU32[16] (+64B) via AtomicExchange.
 // Grid = Indirect({0|1, 1, 1}), localX = 1.
 func WaitCPUMissSpec() rdna4.KernelSpec {
-	const localX = 1
-	kb := NewKB("WaitCPUMiss", localX, []uint32{ArgTypeU64, ArgTypeU64}, []uint32{0, 8})
+	a := rdna4.NewAsm()
+	a.SLoadB64(2, 0, 0)         // s[2:3] = DoneSeqAddr
+	a.SLoadB64(4, 0, 8)         // s[4:5] = MoEHdrAddr
+	a.SWaitKMCnt(0)
+	a.VMovB32(0, rdna4.SImm(0)) // v0 = byte offset 0
+	a.GlobalLoadB32Ex(1, 0, 4, 40, rdna4.THDefault, rdna4.ScopeDEV) // v1 = wantSeq (hdr[10])
+	a.SWaitLoadCnt(0)
+	a.VMovB32(2, rdna4.VReg(1)) // v[2:3] = {wantSeq, wantSeq} for non-clobbering CAS
+	a.VMovB32(3, rdna4.VReg(1))
+	a.SMovB32Lit(6, 0x01000000) // iteration cap (~16.7M polls with s_sleep 4)
+	a.Label("poll")
+	a.GlobalAtomicCmpSwapB32(4, 0, 2, 2, 0, true, rdna4.ScopeSYS) // v4 = seen
+	a.SWaitLoadCnt(0)
+	a.VCmpLtU32(rdna4.VReg(4), 1) // vcc_lo = (seen < wantSeq)
+	a.SCBranchVccZ("done")
+	a.SSubCoU32(6, 6, rdna4.SImm(1))
+	a.SCmpEqU32(6, rdna4.SImm(0))
+	a.SCBranchSCC1("done")
+	a.SSleep(4)
+	a.SBranch("poll")
+	a.Label("done")
+	a.SWaitLoadCnt(0)
+	a.SWaitStoreCnt(0)
+	a.GlobalAtomicSwapB32(5, 0, 4, 2, 64, true, rdna4.ScopeSYS) // v5 = ackPrev (doneU32[16])
+	a.SWaitLoadCnt(0)
+	a.VXorB32(5, rdna4.VReg(4), 5) // v5 = seen ^ ackPrev
+	a.GlobalStoreB32(0, 5, 4, 60)  // hdr[15] = seen ^ ackPrev
+	a.SWaitStoreCnt(0)
+	a.SEndPgm()
 
-	doneAddr := kb.ArgU64(0)
-	hdrAddr := kb.ArgU64(1)
-	wantSeq := kb.LoadU32(hdrAddr, kb.U32(10), ir.MemDeviceScope)
-
-	vSeen := kb.DeclareLocal(ir.TU32, kb.C0)
-	kb.While(func() ir.Val {
-		seen := kb.AtomicCmpSwapGlobalU32(doneAddr, kb.C0, wantSeq, wantSeq, ir.MemSystemScope)
-		kb.StoreLocal(vSeen, seen)
-		return kb.ULt(seen, wantSeq)
-	}, func() {})
-
-	kb.MemoryBarrier()
-	seen := kb.LoadLocal(vSeen)
-	ackPrev := kb.AtomicExchangeGlobalU32(doneAddr, kb.C16, seen, ir.MemSystemScope)
-	kb.StoreU32(hdrAddr, kb.U32(15), kb.BitXor(seen, ackPrev))
-
-	return kb.Build()
+	code, err := a.Finalize()
+	if err != nil {
+		panic("WaitCPUMissSpec: " + err.Error())
+	}
+	return rdna4.KernelSpec{
+		Name:        "WaitCPUMiss",
+		VGPRCount:   8,
+		SGPRCount:   16,
+		KernargSize: 16,
+		MaxWGSize:   1,
+		Code:        code,
+		KernargFields: []rdna4.KernargField{
+			{Offset: 0, Size: 8, Kind: 1},
+			{Offset: 8, Size: 8, Kind: 1},
+		},
+	}
 }
 
 // =========================================================================

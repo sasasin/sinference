@@ -125,9 +125,8 @@ type Context struct {
 	mu     sync.Mutex
 	closed bool
 
-	queues        [8]*Queue
-	queueMu       [8]sync.Mutex
-	eventWaitKern *Kernel
+	queues  [8]*Queue
+	queueMu [8]sync.Mutex
 
 	indirectGateBuf   *Buffer
 	indirectGateAlloc func(gx, gy, gz uint32) uint64
@@ -163,23 +162,40 @@ func NewContext() (*Context, error) {
 	return &Context{Info: info}, nil
 }
 
-// Close releases Context-owned queues and helper kernels.
+// Close drains active queues (best-effort, bounded) and destroys Context-owned queues.
 // The underlying HSA runtime stays initialized for the process lifetime to avoid unstable repeated init/shutdown.
 func (c *Context) Close() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.closed {
-		if c.eventWaitKern != nil {
-			c.eventWaitKern.Destroy()
-			c.eventWaitKern = nil
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	var qs [len(c.queues)]*Queue
+	for i := range c.queues {
+		qs[i] = c.queues[i]
+		c.queues[i] = nil
+	}
+	c.mu.Unlock()
+
+	// Best-effort drain of each active queue before destroying it so MES/CP
+	// does not receive REMOVE_QUEUE while waves or PM4 IBs are still in flight.
+	for i, q := range qs {
+		if q == nil {
+			continue
 		}
-		for i := range c.queues {
-			if c.queues[i] != nil {
-				c.queues[i].Destroy()
-				c.queues[i] = nil
+		if sig, err := c.CreateSignal(1); err == nil {
+			c.queueMu[i].Lock()
+			err = q.EnqueueBarrierAND(nil, sig)
+			c.queueMu[i].Unlock()
+			if err == nil {
+				_ = sig.WaitZero(c.TimeoutTicks(5), true)
 			}
+			sig.Destroy()
 		}
-		c.closed = true
+		c.queueMu[i].Lock()
+		q.Destroy()
+		c.queueMu[i].Unlock()
 	}
 }
 
