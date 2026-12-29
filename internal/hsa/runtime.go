@@ -527,10 +527,6 @@ func (c *Context) WaitTimeline(t *Timeline, value uint64, timeoutNS uint64) erro
 		t.completed = watermark
 	}
 	keep := t.quarantine[:0]
-	for _, o := range t.orphans {
-		o.compSig.Destroy()
-	}
-	t.orphans = nil
 	for _, r := range t.quarantine {
 		if t.completed >= r.retireAfter && t.waitRefs[r.sig] == 0 {
 			if err := t.checkRecycleSafeLocked(r.sig); err != nil {

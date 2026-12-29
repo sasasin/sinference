@@ -1,6 +1,6 @@
 # 品質ゲート・ベンチマーク検証ガイド
 
-`sinference` の品質ゲートとベンチマークは、純 Go ランナー [`tools/verify`](../tools/verify/main.go) に統一されています。並列 GPU 実行の排他ロック、エンジン系ゲートのプロセス隔離、`verifylogs/` へのログ保存、`summary.md` の自動生成・差分比較まで 1 コマンドで完結します。
+`sinference` の品質ゲートとベンチマークは、純 Go ランナー [`tools/verify`](../tools/verify/main.go) に統一されています。並列 GPU 実行の排他ロック、エンジン系ゲートのステップ別実行、`verifylogs/` へのログ保存、`summary.md` の自動生成・差分比較まで 1 コマンドで完結します。
 
 ---
 
@@ -169,5 +169,4 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 
 ## 6. 切り出し済みの既知事項
 
-- **Issue #140**: 同一プロセス内で `Load`/`Close`（`hsa_init`/`hsa_shut_down`）を繰り返すと不安定になる問題。解消までは `tools/verify` がエンジン系ゲートを 1 テスト 1 プロセスに隔離して実行します。
 - **Issue #141**: `TestExhaustiveDifferentialAllActiveKernels` 内の `MoE_MultiGateUpV2_IQ2_S` 差分検証が失敗する既知問題。解消までは `tools/verify` の `isa` ステップで該当テストのみスキップします。
