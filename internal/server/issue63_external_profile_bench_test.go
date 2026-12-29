@@ -19,6 +19,7 @@ import (
 	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/lifecycle"
+	"github.com/sasasin/sinference/internal/testutil"
 )
 
 // TestIssue63ExternalBenchWithProfiler launches an in-process OpenAI-compatible HTTP server
@@ -28,9 +29,9 @@ import (
 //
 // Gated by SINFERENCE_ISSUE63_BENCH (skipped when unset or under -short):
 //   - SINFERENCE_ISSUE63_BENCH=benchy_empty | benchy_depth | aiperf | all
-//   - SINFERENCE_KV_QUANT=sealkv42 (default) | int8 | sealkv4 | sealkv2
-//   - SINFERENCE_ISSUE63_GPUPROF=1 (default: 1; set 0 for uninstrumented clean run)
-//   - SINFERENCE_ISSUE63_DEPTHS="16384,65536,131072,262144,524288,983040" (optional override)
+//   - SINFERENCE_KV_QUANT=int8 (default) | sealkv42 | sealkv4 | sealkv2
+//   - SINFERENCE_GPUPROF=0 (default: 0; set 1 to enable 10ns GPUProfiler breakdowns)
+//   - SINFERENCE_BENCH_DEPTHS="16384,65536,131072,262144,524288,983040" (optional override)
 //   - SINFERENCE_ISSUE63_DISABLE_SPEC=1 (optional: disable MTP/speculative decoding)
 //   - SINFERENCE_ISSUE63_TOKENIZER=Qwen/Qwen3.8-Flash-Next (optional override)
 func TestIssue63ExternalBenchWithProfiler(t *testing.T) {
@@ -50,11 +51,8 @@ func TestIssue63ExternalBenchWithProfiler(t *testing.T) {
 		t.Skipf("local model not present (%s): %v", shard1, err)
 	}
 
-	kvQuant := strings.TrimSpace(os.Getenv("SINFERENCE_KV_QUANT"))
-	if kvQuant == "" {
-		kvQuant = "sealkv42"
-	}
-	enableGPUProf := strings.TrimSpace(os.Getenv("SINFERENCE_ISSUE63_GPUPROF")) != "0"
+	kvQuant := testutil.BenchKVQuant()
+	enableGPUProf := testutil.BenchGPUProf()
 	disableSpec := strings.TrimSpace(os.Getenv("SINFERENCE_ISSUE63_DISABLE_SPEC")) == "1"
 	tokenizerRef := strings.TrimSpace(os.Getenv("SINFERENCE_ISSUE63_TOKENIZER"))
 	if tokenizerRef == "" {
@@ -210,17 +208,7 @@ func TestIssue63ExternalBenchWithProfiler(t *testing.T) {
 	}
 
 	if wantDepth {
-		depths := []string{"16384", "65536", "131072", "262144", "524288", "983040"}
-		if env := strings.TrimSpace(os.Getenv("SINFERENCE_ISSUE63_DEPTHS")); env != "" {
-			depths = nil
-			for _, p := range strings.Split(env, ",") {
-				if p = strings.TrimSpace(p); p != "" {
-					if _, err := strconv.Atoi(p); err == nil {
-						depths = append(depths, p)
-					}
-				}
-			}
-		}
+		depths := testutil.BenchDepthStrings([]string{"16384", "65536", "131072", "262144", "524288", "983040"})
 		args := []string{
 			"llama-benchy",
 			"--base-url", ts.URL + "/v1",

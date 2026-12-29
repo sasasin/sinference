@@ -27,6 +27,9 @@ func readProcessRSSBytes() uint64 {
 }
 
 func TestPhase6ElasticVRAMSpillCompactionAndRAMGrow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 Phase 6 elastic gate in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("model not present: %v", err)
 	}

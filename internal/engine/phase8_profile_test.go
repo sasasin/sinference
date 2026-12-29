@@ -6,19 +6,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sasasin/sinference/internal/testutil"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
 // TestPhase8PipelineStaticStats dumps RADV ACO compiler statistics (SGPR, VGPR, Spills, CodeSize, LDS, Waves/SIMD)
 // for all Decode, Megakernel, and Prefill pipelines via VK_KHR_pipeline_executable_properties.
 func TestPhase8PipelineStaticStats(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 pipeline static stats in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}
-	kvQuant := strings.TrimSpace(os.Getenv("SINFERENCE_KV_QUANT"))
-	if kvQuant == "" {
-		kvQuant = "int8"
-	}
+	kvQuant := testutil.BenchKVQuant()
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
 		Shard2Path:           testShard2,
@@ -53,20 +54,24 @@ func TestPhase8PipelineStaticStats(t *testing.T) {
 }
 
 // TestPhase8PrefillProfile runs full-VRAM 4K & 18K Prefill with both clean wall-time measurement
-// and 10ns-precision GPU dispatch timestamp + CPU/ReBAR overlap profiling.
+// and (when SINFERENCE_GPUPROF=1) 10ns-precision GPU dispatch timestamp + CPU/ReBAR overlap profiling.
 func TestPhase8PrefillProfile(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 Phase 8 prefill profile in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
-		PLEPath:         testPLE,
+		PLEPath:            testPLE,
 		ProfilePath:        testProfile,
 		ESPPath:            testESP,
 		KeepVRAMMiB:        5120,
 		CopyRAMExperts:     os.Getenv("SINFERENCE_BENCH_COPY_RAM") == "1",
 		KVResidentCells:    32768,
+		KVQuant:            testutil.BenchKVQuant(),
 		DisableSpeculative: true,
 	})
 	if err != nil {
@@ -112,7 +117,10 @@ func TestPhase8PrefillProfile(t *testing.T) {
 			prof.EmbMS, prof.PLEMS, prof.GDNMS, prof.QSAMS, prof.QSAIdxMS, prof.RouterMS, prof.MoEMS, prof.LMHeadMS)
 	}
 
-	// 2. Instrumented 10ns GPU dispatch profiling at 4K and 18K
+	// 2. Instrumented 10ns GPU dispatch profiling at 4K and 18K (SINFERENCE_GPUPROF=1)
+	if !testutil.BenchGPUProf() {
+		return
+	}
 	gp, err := NewGPUProfiler(eng.hsaCtx, 32768)
 	if err != nil {
 		t.Fatalf("NewGPUProfiler: %v", err)
@@ -142,9 +150,12 @@ func TestPhase8PrefillProfile(t *testing.T) {
 	}
 }
 
-// TestPhase8DecodeProfile runs full-VRAM Decode benchmarks (clean + warm-cache + 10ns GPU dispatch profiling
-// + Doorbell/CPU-miss overlap + MTP 3-step draft breakdown).
+// TestPhase8DecodeProfile runs full-VRAM Decode benchmarks (clean + warm-cache, and when SINFERENCE_GPUPROF=1,
+// 10ns GPU dispatch profiling + Doorbell/CPU-miss overlap + MTP 3-step draft breakdown).
 func TestPhase8DecodeProfile(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 Phase 8 decode profile in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}
@@ -154,7 +165,7 @@ func TestPhase8DecodeProfile(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:      testShard1,
 		Shard2Path:      testShard2,
-		PLEPath:      testPLE,
+		PLEPath:         testPLE,
 		ProfilePath:     testProfile,
 		ESPPath:         testESP,
 		MTPPath:         testMTP,
@@ -163,6 +174,7 @@ func TestPhase8DecodeProfile(t *testing.T) {
 		MaxVRAMSegments: 0,
 		CopyRAMExperts:  true,
 		KVResidentCells: 16384,
+		KVQuant:         testutil.BenchKVQuant(),
 		Adapt:           DefaultAdaptConfig(),
 	})
 	if err != nil {
@@ -231,7 +243,10 @@ func TestPhase8DecodeProfile(t *testing.T) {
 	runClean("JSON WideSuffix (p1)", pEdit, 96, false)
 	runClean("JSON WideSuffix (p2)", pEdit, 96, false)
 
-	// 2. Instrumented 10ns GPU dispatch profiling
+	// 2. Instrumented 10ns GPU dispatch profiling (SINFERENCE_GPUPROF=1)
+	if !testutil.BenchGPUProf() {
+		return
+	}
 	gp, err := NewGPUProfiler(eng.hsaCtx, 32768)
 	if err != nil {
 		t.Fatalf("NewGPUProfiler: %v", err)

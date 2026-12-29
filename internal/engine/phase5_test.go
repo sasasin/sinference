@@ -64,6 +64,9 @@ func softmaxKL(pLogits, qLogits []float32) (kl float64, top1P, top1Q int, cosSim
 // TestPhase5GateBQualityAndESP verifies Phase 5 PrefillChunk against exact T=1 Decode reference
 // across 8 diverse prompts (EN/JA/Code/JSON/Math/ESP=ON), verifying top-1 match & mean KL <= 0.0025!
 func TestPhase5GateBQualityAndESP(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 Phase 5 Gate B in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}
@@ -192,6 +195,9 @@ func TestPhase5GateBQualityAndESP(t *testing.T) {
 
 // TestPhase5PrefillBenchmark measures full-VRAM Phase 5 Prefill throughput across 2K / 4K / 18K prompts on R9700.
 func TestPhase5PrefillBenchmark(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 Phase 5 prefill benchmark in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sasasin/sinference/internal/testutil"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
@@ -213,10 +214,8 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 		t.Skipf("MTP model not present: %v", err)
 	}
 
-	kvQuant := strings.TrimSpace(os.Getenv("SINFERENCE_KV_QUANT"))
-	if kvQuant == "" {
-		kvQuant = "int8"
-	}
+	kvQuant := testutil.BenchKVQuant()
+	enableGPUProf := testutil.BenchGPUProf()
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
 		Shard2Path:           testShard2,
@@ -284,23 +283,18 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 	}
 
 	// Context lengths to benchmark across all boundaries
-	// Can be filtered via SINFERENCE_ISSUE18_LENS="512,4096,32768,131072,262144,524288,983040"
-	targets := []int{512, 4096, 32768, 131072, 262144, 524288, 983040}
-	if env := strings.TrimSpace(os.Getenv("SINFERENCE_ISSUE18_LENS")); env != "" {
-		targets = nil
-		for _, s := range strings.Split(env, ",") {
-			var v int
-			if _, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &v); err == nil && v > 0 {
-				targets = append(targets, v)
-			}
-		}
-	}
+	// Can be filtered via SINFERENCE_BENCH_DEPTHS="512,4096,32768,131072,262144,524288,983040"
+	targets := testutil.BenchDepths([]int{512, 4096, 32768, 131072, 262144, 524288, 983040})
 
-	gp, err := NewGPUProfiler(eng.hsaCtx, 65536)
-	if err != nil {
-		t.Fatalf("NewGPUProfiler: %v", err)
+	var gp *GPUProfiler
+	if enableGPUProf {
+		var err error
+		gp, err = NewGPUProfiler(eng.hsaCtx, 65536)
+		if err != nil {
+			t.Fatalf("NewGPUProfiler: %v", err)
+		}
+		defer gp.Close()
 	}
-	defer gp.Close()
 
 	argmax := func(v []float32) int32 {
 		best := 0
@@ -542,8 +536,8 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 			benchSpec(label+"-kvMiss", 24)
 		}
 
-		// 4. 10ns GPUProfiler breakdown at key lengths (T=1, 4 steps + T=4 verify, 2 steps)
-		if gpuProfLengths[targetLen] {
+		// 4. 10ns GPUProfiler breakdown at key lengths (T=1, 4 steps + T=4 verify, 2 steps; SINFERENCE_GPUPROF=1)
+		if enableGPUProf && gpuProfLengths[targetLen] {
 			eng.AttachGPUProfiler(gp)
 			gp.Reset()
 			t0 := time.Now()

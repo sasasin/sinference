@@ -65,10 +65,7 @@ func TestPiSessionProfileBench(t *testing.T) {
 		plePath = envPLE
 	}
 
-	kvQuant := strings.TrimSpace(os.Getenv("SINFERENCE_KV_QUANT"))
-	if kvQuant == "" {
-		kvQuant = "int8"
-	}
+	kvQuant := testutil.BenchKVQuant()
 	tLoad := time.Now()
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,

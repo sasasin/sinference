@@ -35,3 +35,6 @@ go.work.sum
 
 # Local model files
 /models/
+
+# Verification and benchmark logs
+/verifylogs/
