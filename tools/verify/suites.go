@@ -77,7 +77,7 @@ var gateCatalog = []Step{
 		Cmd:        "go",
 		Args:       []string{"test", "-v", "-count=1", "-timeout", "300s", "-run", "^TestIssue23MTPEarlyStopExactMatch$", "./internal/engine"},
 		TimeoutSec: 330,
-		Note:       "Isolated 1-test-per-process (Issue #140)",
+		Note:       "MTP early-stop exact match",
 	},
 	{
 		ID:         "gate-issue24",
@@ -86,7 +86,7 @@ var gateCatalog = []Step{
 		Cmd:        "go",
 		Args:       []string{"test", "-v", "-count=1", "-timeout", "300s", "-run", "^TestIssue24SyncModeExactMatch$", "./internal/engine"},
 		TimeoutSec: 330,
-		Note:       "Isolated 1-test-per-process (Issue #140)",
+		Note:       "Sync mode exact match",
 	},
 	{
 		ID:         "gate-phase4",
@@ -95,7 +95,7 @@ var gateCatalog = []Step{
 		Cmd:        "go",
 		Args:       []string{"test", "-v", "-count=1", "-timeout", "300s", "-run", "^TestPhase4MTPAcceptanceAndGateA$", "./internal/engine"},
 		TimeoutSec: 330,
-		Note:       "Isolated 1-test-per-process (Issue #140)",
+		Note:       "MTP acceptance & Gate A",
 	},
 	{
 		ID:         "gate-phase5-optin0",
@@ -105,7 +105,7 @@ var gateCatalog = []Step{
 		Args:       []string{"test", "-v", "-count=1", "-timeout", "300s", "-run", "^TestPhase5GateBQualityAndESP$", "./internal/engine"},
 		Env:        []string{"SINFERENCE_OPTIN=0"},
 		TimeoutSec: 330,
-		Note:       "OPTIN=0 reference path; isolated process (Issue #140)",
+		Note:       "OPTIN=0 reference path",
 	},
 	{
 		ID:         "gate-phase5-optin1",
@@ -115,7 +115,7 @@ var gateCatalog = []Step{
 		Args:       []string{"test", "-v", "-count=1", "-timeout", "300s", "-run", "^TestPhase5GateBQualityAndESP$", "./internal/engine"},
 		Env:        []string{"SINFERENCE_OPTIN=1"},
 		TimeoutSec: 330,
-		Note:       "OPTIN=1 fast path; isolated process (Issue #140)",
+		Note:       "OPTIN=1 fast path",
 	},
 	{
 		ID:         "gate-phase6",
@@ -124,7 +124,7 @@ var gateCatalog = []Step{
 		Cmd:        "go",
 		Args:       []string{"test", "-v", "-count=1", "-timeout", "300s", "-run", "^TestPhase6ElasticVRAMSpillCompactionAndRAMGrow$", "./internal/engine"},
 		TimeoutSec: 330,
-		Note:       "Isolated 1-test-per-process (Issue #140)",
+		Note:       "Elastic VRAM spill/compaction & RAM grow",
 	},
 	{
 		ID:         "gate-phase7",
@@ -133,7 +133,7 @@ var gateCatalog = []Step{
 		Cmd:        "go",
 		Args:       []string{"test", "-v", "-count=1", "-timeout", "300s", "-run", "^TestPhase7MegakernelGateAAndLayerSpeed$", "./internal/engine"},
 		TimeoutSec: 330,
-		Note:       "Isolated 1-test-per-process (Issue #140)",
+		Note:       "Megakernel Gate A & layer speed",
 	},
 	{
 		ID:         "gate-sealkv",
@@ -142,7 +142,7 @@ var gateCatalog = []Step{
 		Cmd:        "go",
 		Args:       []string{"test", "-v", "-count=1", "-timeout", "300s", "-run", "^TestSealKVGuardrailMTPAndCheckpoint$", "./internal/engine"},
 		TimeoutSec: 330,
-		Note:       "Isolated 1-test-per-process (Issue #140)",
+		Note:       "SealKV MTP & checkpoint guardrail",
 	},
 	{
 		ID:         "gate-issue39",
@@ -152,7 +152,7 @@ var gateCatalog = []Step{
 		Args:       []string{"test", "-v", "-count=1", "-timeout", "600s", "-run", "^TestIssue39LongCtxCoarseFineQualityAndKL$", "./internal/engine"},
 		Env:        []string{"SINFERENCE_OPTIN=0"},
 		TimeoutSec: 630,
-		Note:       "132K 5-domain Needle+KL (OPTIN=0); isolated process (Issue #140)",
+		Note:       "132K 5-domain Needle+KL (OPTIN=0)",
 	},
 	{
 		ID:         "gate-issue18-idx",
@@ -161,7 +161,7 @@ var gateCatalog = []Step{
 		Cmd:        "go",
 		Args:       []string{"test", "-v", "-count=1", "-timeout", "300s", "-run", "^TestIssue18GPUDecodeIdxExactMatch$", "./internal/engine"},
 		TimeoutSec: 330,
-		Note:       "4K/40K GPU decode indexer exact match; isolated process (Issue #140)",
+		Note:       "4K/40K GPU decode indexer exact match",
 	},
 }
 

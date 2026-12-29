@@ -357,3 +357,81 @@ func TestQueuePriorityAndCUMask(t *testing.T) {
 	}
 	t.Logf("Queue priority (LOW/NORMAL) & CU mask (16 CUs / clear) OK on %s (%d CUs)", ctx.Info.GPUName, ctx.Info.CUCount)
 }
+
+func TestRepeatedContextInitClose(t *testing.T) {
+	const iters = 10
+	var baseName string
+	var baseVRAM uint64
+	host := make([]byte, 4096)
+
+	for i := 0; i < iters; i++ {
+		ctx, err := NewContext()
+		if err != nil {
+			if i == 0 {
+				t.Skipf("HSA unavailable: %v", err)
+			}
+			t.Fatalf("iter %d: NewContext: %v", i, err)
+		}
+		if i == 0 {
+			baseName = ctx.Info.GPUName
+			baseVRAM = ctx.Info.VRAMBytes
+		} else {
+			if ctx.Info.GPUName != baseName || ctx.Info.VRAMBytes != baseVRAM {
+				ctx.Close()
+				t.Fatalf("iter %d: GPU info mismatch: got (%q, %d), want (%q, %d)",
+					i, ctx.Info.GPUName, ctx.Info.VRAMBytes, baseName, baseVRAM)
+			}
+		}
+
+		vram, err := ctx.AllocVRAM(4096)
+		if err != nil {
+			ctx.Close()
+			t.Fatalf("iter %d: AllocVRAM: %v", i, err)
+		}
+		fine, err := ctx.AllocHostFine(4096)
+		if err != nil {
+			vram.Free()
+			ctx.Close()
+			t.Fatalf("iter %d: AllocHostFine: %v", i, err)
+		}
+		locked, err := ctx.LockHostMemory(unsafe.Pointer(&host[0]), uint64(len(host)))
+		if err != nil {
+			fine.Free()
+			vram.Free()
+			ctx.Close()
+			t.Fatalf("iter %d: LockHostMemory: %v", i, err)
+		}
+		rec, err := ctx.NewPM4Recorder(4096, 4096)
+		if err != nil {
+			locked.Free()
+			fine.Free()
+			vram.Free()
+			ctx.Close()
+			t.Fatalf("iter %d: NewPM4Recorder: %v", i, err)
+		}
+
+		want := uint32(0x12345678 + i)
+		fine.U32Slice()[0] = 0
+		rec.Reset()
+		rec.WriteData32(fine.Addr, want)
+		if err := ctx.SubmitAndWait(0, rec); err != nil {
+			rec.Free()
+			locked.Free()
+			fine.Free()
+			vram.Free()
+			ctx.Close()
+			t.Fatalf("iter %d: SubmitAndWait: %v", i, err)
+		}
+		got := fine.U32Slice()[0]
+		rec.Free()
+		locked.Free()
+		fine.Free()
+		vram.Free()
+		ctx.Close()
+
+		if got != want {
+			t.Fatalf("iter %d: WriteData32 mismatch: got 0x%08X, want 0x%08X", i, got, want)
+		}
+	}
+	t.Logf("Repeated NewContext/Close %d/%d OK on %s (VRAM=%d MiB)", iters, iters, baseName, baseVRAM>>20)
+}

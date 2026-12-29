@@ -10,6 +10,7 @@
 
 static void* g_hsa_dl = NULL;
 static HsaEnv g_env;
+static int g_hsa_inited = 0;
 static hsa_ven_amd_loader_1_03_pfn_t g_loader_ext;
 static int g_has_loader_ext = 0;
 
@@ -150,6 +151,10 @@ static void* open_hsa_so(void) {
 
 int hsa_rt_init(HsaEnv* env) {
     memset(env, 0, sizeof(*env));
+    if (g_hsa_inited) {
+        *env = g_env;
+        return 0;
+    }
     if (!g_hsa_dl) {
         g_hsa_dl = open_hsa_so();
         if (!g_hsa_dl) {
@@ -213,6 +218,7 @@ int hsa_rt_init(HsaEnv* env) {
     if (!env->gpu_agent || !env->cpu_agent) {
         snprintf(env->err, sizeof(env->err), "missing HSA agents (gpu=%llu cpu=%llu)",
                  (unsigned long long)env->gpu_agent, (unsigned long long)env->cpu_agent);
+        p_hsa_shut_down();
         return -1;
     }
 
@@ -238,11 +244,13 @@ int hsa_rt_init(HsaEnv* env) {
     }
 
     g_env = *env;
+    g_hsa_inited = 1;
     return 0;
 }
 
 void hsa_rt_shutdown(void) {
-    if (p_hsa_shut_down) p_hsa_shut_down();
+    // Keep hsa_init() alive for the process lifetime so repeated Context lifecycles
+    // do not tear down and re-initialize ROCr/KFD mid-process. The OS cleans up on exit.
 }
 
 int hsa_rt_load_executable(const void* elf_bytes, size_t elf_len, HsaExecutable* out, char* err, size_t err_len) {

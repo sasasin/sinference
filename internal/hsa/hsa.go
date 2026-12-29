@@ -135,7 +135,8 @@ type Context struct {
 
 var hsaRuntimeMu sync.Mutex
 
-// NewContext initializes libhsa-runtime64.so.1 via dlopen and discovers the gfx1201 GPU.
+// NewContext initializes libhsa-runtime64.so.1 via dlopen once per process and discovers the gfx1201 GPU.
+// The HSA runtime stays initialized for the process lifetime; Context.Close releases Context-owned resources.
 func NewContext() (*Context, error) {
 	hsaRuntimeMu.Lock()
 	var env C.HsaEnv
@@ -162,7 +163,8 @@ func NewContext() (*Context, error) {
 	return &Context{Info: info}, nil
 }
 
-// Close shuts down the HSA runtime reference and releases Context-owned queues/kernels.
+// Close releases Context-owned queues and helper kernels.
+// The underlying HSA runtime stays initialized for the process lifetime to avoid unstable repeated init/shutdown.
 func (c *Context) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -177,9 +179,6 @@ func (c *Context) Close() {
 				c.queues[i] = nil
 			}
 		}
-		hsaRuntimeMu.Lock()
-		C.hsa_rt_shutdown()
-		hsaRuntimeMu.Unlock()
 		c.closed = true
 	}
 }
