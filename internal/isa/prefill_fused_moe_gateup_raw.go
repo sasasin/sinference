@@ -466,8 +466,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		// pO = ((odd * sc3 + 0x00100010) << 3) & 0xFF00FF00
 		a.VMadU32U24(vT4, rdna4.VReg(vT4), rdna4.VReg(vSc3), sC00100010)
 		a.VLshlrevB32(vT4, rdna4.SImm(3), vT4)
-		a.VAndB32(vT4, sCFF00FF00, vT4)
-		a.VOrB32(vT3, rdna4.VReg(vT3), vT4) // p
+		a.VAndOrB32(vT3, rdna4.VReg(vT4), sCFF00FF00, rdna4.VReg(vT3)) // p
 		// t = (s4 * 0x00204081) & 0x01010101; mask = (t << 8) - t; dst = (p ^ mask) + t
 		a.VMulU32U24(vT4, sC00204081, vS4)
 		a.VAndB32(vT4, sC01010101, vT4) // t
@@ -903,9 +902,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 			a.DSStoreB128(vSmWrX0, vPrefX0, ldsA)
 			a.DSStoreB128(vSmWrX0, vPrefX1, ldsA+uint16((mTile/2)*int(smStrideB)))
 		} else {
-			a.SClause(1)
-			a.DSStoreB64(vSmWrX0, vPrefX0+0, ldsA)
-			a.DSStoreB64(vSmWrX0, vPrefX0+2, ldsA+8)
+			a.DSStore2AddrB64(vSmWrX0, vPrefX0+0, vPrefX0+2, 0, 1)
 		}
 
 		if isIQ2S {

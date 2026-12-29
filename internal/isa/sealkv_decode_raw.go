@@ -333,8 +333,7 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 		if bits == 2 {
 			// cur32 = isHi16 ? ((w0 >> 16) | (w1 << 16)) : w0
 			a.VLshrrevB32(vT2, rdna4.SImm(16), vWCur)
-			a.VLshlrevB32(vT3, rdna4.SImm(16), vWNxt)
-			a.VOrB32(vT2, rdna4.VReg(vT2), vT3)
+			a.VLshlOrB32(vT2, rdna4.VReg(vWNxt), rdna4.SImm(16), rdna4.VReg(vT2))
 			a.VAndB32(vT3, rdna4.SImm(1), vLInHalf)
 			a.VCmpNeU32(rdna4.SImm(0), vT3)
 			a.VCndMaskB32E64(vWCur, rdna4.VReg(vWCur), rdna4.VReg(vT2), rdna4.RegVccLo)
@@ -355,8 +354,7 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 					a.VAndB32Lit(vAddr, 1023, vAddr)
 				} else {
 					a.VLshrrevB32(vAddr, rdna4.SImm(bitOff), vWCur)
-					a.VLshlrevB32(vOff, rdna4.SImm(32-bitOff), vWNxt)
-					a.VOrB32(vAddr, rdna4.VReg(vAddr), vOff)
+					a.VLshlOrB32(vAddr, rdna4.VReg(vWNxt), rdna4.SImm(32-bitOff), rdna4.VReg(vAddr))
 					a.VAndB32Lit(vAddr, 1023, vAddr)
 				}
 			} else {

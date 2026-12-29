@@ -316,13 +316,11 @@ func buildMoEGateUpV2IQ2SRawCore(uniqueMode bool, rowGroups uint32) rdna4.Kernel
 	a.VAndB32(vT2, rdna4.SImm(1), vLid)
 	a.VLshlrevB32(vT2, rdna4.SImm(15), vT2)
 	a.VAndB32(vT3, rdna4.SImm(2), vLid)
-	a.VLshlrevB32(vT3, rdna4.SImm(30), vT3)
-	a.VOrB32(vT2, rdna4.VReg(vT2), vT3) // w0
+	a.VLshlOrB32(vT2, rdna4.VReg(vT3), rdna4.SImm(30), rdna4.VReg(vT2)) // w0
 	a.VAndB32(vT3, rdna4.SImm(4), vLid)
 	a.VLshlrevB32(vT3, rdna4.SImm(13), vT3)
 	a.VAndB32(vT4, rdna4.SImm(8), vLid)
-	a.VLshlrevB32(vT4, rdna4.SImm(28), vT4)
-	a.VOrB32(vT3, rdna4.VReg(vT3), vT4) // w1
+	a.VLshlOrB32(vT3, rdna4.VReg(vT4), rdna4.SImm(28), rdna4.VReg(vT3)) // w1
 	a.VLshlrevB32(vT4, rdna4.SImm(3), vLid)
 	a.DSStoreB64(vT4, vT2, ldsSign16)
 	a.Label("skip_sign16")
@@ -1222,8 +1220,7 @@ func BuildMoEUniqDownV2Q20RawSpec() rdna4.KernelSpec {
 	emitQ2F16(vB0, vT0)
 	a.VLshrrevB32(vT1, rdna4.SImm(2), vLid)
 	emitQ2F16(vB1, vT1)
-	a.VLshlrevB32(vB1, rdna4.SImm(16), vB1)
-	a.VOrB32(vB0, rdna4.VReg(vB0), vB1)
+	a.VLshlOrB32(vB0, rdna4.VReg(vB1), rdna4.SImm(16), rdna4.VReg(vB0))
 	a.VLshlrevB32(vT0, rdna4.SImm(2), vLid)
 	a.DSStoreB32(vT0, vB0, ldsLut)
 	a.Label("skip_q2lut")
@@ -1714,8 +1711,7 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 		a.VCvtF32F16E64(vDU, rdna4.VReg(vDU), false)
 
 		// aux1G = auxLoG | (auxHiG << 16); scale = aux1G >> 28 (= auxHiG >> 12!)
-		a.VLshlrevB32(vT2, rdna4.SImm(16), vAuxHiG)
-		a.VOrB32(vT2, rdna4.VReg(vT2), vAuxLoG)
+		a.VLshlOrB32(vT2, rdna4.VReg(vAuxHiG), rdna4.SImm(16), rdna4.VReg(vAuxLoG))
 		a.VLshrrevB32(vT3, rdna4.SImm(12), vAuxHiG)
 		a.VCvtF32U32(vT3, rdna4.VReg(vT3))
 		a.VAddF32(vT3, rdna4.SFltPos05, vT3)
@@ -1725,8 +1721,7 @@ func BuildMoEGateUpV2IQ2XXSRawSpec(uniqueMode bool) rdna4.KernelSpec {
 		a.VAndB32Lit(dstSgnG, 127, dstSgnG)
 		a.VLshlrevB32(dstSgnG, rdna4.SImm(4), dstSgnG) // byte offset into ldsSign!
 
-		a.VLshlrevB32(vT2, rdna4.SImm(16), vAuxHiU)
-		a.VOrB32(vT2, rdna4.VReg(vT2), vAuxLoU)
+		a.VLshlOrB32(vT2, rdna4.VReg(vAuxHiU), rdna4.SImm(16), rdna4.VReg(vAuxLoU))
 		a.VLshrrevB32(vT3, rdna4.SImm(12), vAuxHiU)
 		a.VCvtF32U32(vT3, rdna4.VReg(vT3))
 		a.VAddF32(vT3, rdna4.SFltPos05, vT3)
