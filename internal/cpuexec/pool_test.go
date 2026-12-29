@@ -14,6 +14,9 @@ import (
 )
 
 func TestAVX2MissPoolMatchesQuantReference(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-backed AVX2 miss pool test in -short mode")
+	}
 	shard2Path := testutil.Shard2()
 	if _, err := os.Stat(shard2Path); err != nil {
 		t.Skipf("shard2 not present: %v", err)

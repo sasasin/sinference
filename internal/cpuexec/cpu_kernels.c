@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #pragma GCC target("avx2,fma,f16c")
+#pragma STDC FP_CONTRACT OFF
 #include "cpu_kernels.h"
 #include <immintrin.h>
 #include <math.h>
@@ -441,6 +442,10 @@ typedef struct qsa_heap_item {
 struct sinf_cpu_pool {
     int num_workers;
     sinf_cpu_tables tables;
+    _Alignas(64) uint64_t own_iq2xxs_grid[SINF_IQ2XXS_GRID_LEN];
+    _Alignas(64) uint64_t own_iq2s_grid[SINF_IQ2S_GRID_LEN];
+    _Alignas(64) uint8_t  own_ksigns_iq2xs[SINF_KSIGNS_IQ2XS_LEN];
+    _Alignas(64) int8_t   own_kvalues_iq4nl[SINF_KVALUES_IQ4NL_LEN];
     pthread_t* threads;
     int* core_ids;
 
@@ -1158,7 +1163,24 @@ sinf_cpu_pool* sinf_cpu_pool_create(int num_workers, const int* core_ids, const 
     init_avx2_luts(tables);
     sinf_cpu_pool* p = (sinf_cpu_pool*)calloc(1, sizeof(*p));
     p->num_workers = num_workers;
-    p->tables = *tables;
+    if (tables) {
+        if (tables->iq2xxs_grid) {
+            memcpy(p->own_iq2xxs_grid, tables->iq2xxs_grid, sizeof(p->own_iq2xxs_grid));
+        }
+        if (tables->iq2s_grid) {
+            memcpy(p->own_iq2s_grid, tables->iq2s_grid, sizeof(p->own_iq2s_grid));
+        }
+        if (tables->ksigns_iq2xs) {
+            memcpy(p->own_ksigns_iq2xs, tables->ksigns_iq2xs, sizeof(p->own_ksigns_iq2xs));
+        }
+        if (tables->kvalues_iq4nl) {
+            memcpy(p->own_kvalues_iq4nl, tables->kvalues_iq4nl, sizeof(p->own_kvalues_iq4nl));
+        }
+    }
+    p->tables.iq2xxs_grid   = p->own_iq2xxs_grid;
+    p->tables.iq2s_grid     = p->own_iq2s_grid;
+    p->tables.ksigns_iq2xs  = p->own_ksigns_iq2xs;
+    p->tables.kvalues_iq4nl = p->own_kvalues_iq4nl;
     p->threads = (pthread_t*)calloc((size_t)num_workers, sizeof(pthread_t));
     p->core_ids = (int*)calloc((size_t)num_workers, sizeof(int));
     p->hid_cap = 256;
@@ -1182,6 +1204,20 @@ sinf_cpu_pool* sinf_cpu_pool_create(int num_workers, const int* core_ids, const 
         pthread_create(&p->threads[i], NULL, worker_main, wa);
     }
     return p;
+}
+
+int sinf_cpu_pool_tables_owned(const sinf_cpu_pool* p, const sinf_cpu_tables* src) {
+    if (!p || !src) return 0;
+    if (!src->iq2xxs_grid || !src->iq2s_grid || !src->ksigns_iq2xs || !src->kvalues_iq4nl) return 0;
+    if (p->tables.iq2xxs_grid != p->own_iq2xxs_grid || p->tables.iq2xxs_grid == src->iq2xxs_grid) return 0;
+    if (p->tables.iq2s_grid != p->own_iq2s_grid || p->tables.iq2s_grid == src->iq2s_grid) return 0;
+    if (p->tables.ksigns_iq2xs != p->own_ksigns_iq2xs || p->tables.ksigns_iq2xs == src->ksigns_iq2xs) return 0;
+    if (p->tables.kvalues_iq4nl != p->own_kvalues_iq4nl || p->tables.kvalues_iq4nl == src->kvalues_iq4nl) return 0;
+    if (memcmp(p->own_iq2xxs_grid, src->iq2xxs_grid, sizeof(p->own_iq2xxs_grid)) != 0) return 0;
+    if (memcmp(p->own_iq2s_grid, src->iq2s_grid, sizeof(p->own_iq2s_grid)) != 0) return 0;
+    if (memcmp(p->own_ksigns_iq2xs, src->ksigns_iq2xs, sizeof(p->own_ksigns_iq2xs)) != 0) return 0;
+    if (memcmp(p->own_kvalues_iq4nl, src->kvalues_iq4nl, sizeof(p->own_kvalues_iq4nl)) != 0) return 0;
+    return 1;
 }
 
 void sinf_cpu_pool_destroy(sinf_cpu_pool* p) {

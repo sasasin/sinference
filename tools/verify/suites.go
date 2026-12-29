@@ -57,9 +57,9 @@ var gateCatalog = []Step{
 		Kind:       "gate",
 		Tier:       "fast",
 		Cmd:        "go",
-		Args:       []string{"test", "-count=1", "./internal/rdna4", "./internal/quant", "./internal/testutil", "./tools/verify", "./tools/rdna4audit"},
+		Args:       []string{"test", "-short", "-count=1", "./internal/rdna4", "./internal/quant", "./internal/testutil", "./internal/cpuexec", "./tools/verify", "./tools/rdna4audit"},
 		TimeoutSec: 180,
-		Note:       "Model-free unit tests (rdna4, quant, testutil, tools/verify, tools/rdna4audit)",
+		Note:       "Model-free unit tests (rdna4, quant, testutil, cpuexec, tools/verify, tools/rdna4audit)",
 	},
 	{
 		ID:         "isa",

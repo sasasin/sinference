@@ -49,20 +49,7 @@ func ParseAuxCPUs(spec string, numWorkers int) ([]int, error) {
 	}
 	ncpu := runtime.NumCPU()
 	if strings.EqualFold(s, "auto") {
-		phys := ncpu / 2
-		if phys < 2 || ncpu <= numWorkers+1 {
-			return nil, nil
-		}
-		// Spare logical cores outside [0 .. numWorkers] (physical host core 0 + physical worker cores 1..numWorkers)
-		var out []int
-		start := numWorkers + 1
-		if phys > start {
-			start = phys
-		}
-		for c := start; c < ncpu; c++ {
-			out = append(out, c)
-		}
-		return out, nil
+		return selectAutoAuxCPUs(DetectCPUTopology(), numWorkers), nil
 	}
 	var out []int
 	seen := make(map[int]bool)
