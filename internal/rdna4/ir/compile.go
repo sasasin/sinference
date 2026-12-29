@@ -1609,8 +1609,7 @@ func (c *compiler) emitInst(in *Inst) error {
 	case OpMemoryBarrier:
 		a.SWaitStoreCnt(0)
 		c.pendingScopedStore = false
-		a.SWaitLoadCnt(0)
-		a.SWaitDSCnt(0)
+		a.SWaitLoadCntDSCnt(0, 0)
 		c.loadWaitedSeq = c.loadSeq
 		c.dsWaitedSeq = c.dsSeq
 

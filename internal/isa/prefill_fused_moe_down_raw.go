@@ -1106,7 +1106,7 @@ func BuildGroupedFusedMoEDownRawSpec(dType gguf.TensorType, tail bool) rdna4.Ker
 		}
 	}
 
-	a.SWaitStoreCnt(0)
+	rdna4.EmitDeallocVGPRsEpilogue(a, true)
 	a.Label("early_exit")
 	a.SEndPgm()
 

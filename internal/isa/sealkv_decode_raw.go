@@ -265,8 +265,7 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 	a.SClause(1)
 	a.GlobalLoadB128(vQ0+0, vOff, sQFullLo, 0)
 	a.GlobalLoadB128(vQ0+4, vOff, sQFullLo, 16)
-	a.SWaitLoadCnt(0)
-	a.SWaitDSCnt(0)
+	a.SWaitLoadCntDSCnt(0, 0)
 	a.SBarrier()
 
 	// Precompute lane constants for decode & LDS indexing.

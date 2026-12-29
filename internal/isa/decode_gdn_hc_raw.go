@@ -607,8 +607,7 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	a.Label("prol_skip_qk")
 
 	a.SWaitKMCnt(0) // dtBias, ssmA ready
-	a.SWaitLoadCnt(0)
-	a.SWaitDSCnt(0)
+	a.SWaitLoadCntDSCnt(0, 0)
 	a.SBarrier()
 
 	a.SMovB32(sT, rdna4.SImm(0))

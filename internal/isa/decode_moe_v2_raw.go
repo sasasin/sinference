@@ -2514,8 +2514,7 @@ func BuildMoEMultiDownV2IQ4NLRawSpec() rdna4.KernelSpec {
 			a.DSLoadB32(vLo+k, vT0, ldsLut)
 			a.DSLoadB32(vHi+k, vT1, ldsLut)
 		}
-		a.SWaitDSCnt(0)
-		a.SWaitLoadCnt(0)
+		a.SWaitLoadCntDSCnt(0, 0)
 
 		a.VMulF32(vT0, rdna4.VReg(vLo+0), vXLo+0)
 		a.VMulF32(vT1, rdna4.VReg(vHi+0), vXHi+0)
