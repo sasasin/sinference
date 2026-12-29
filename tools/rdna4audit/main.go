@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/sasasin/sinference/internal/envcheck"
 )
 
 func main() {
@@ -283,6 +285,10 @@ func cmdAll(args []string) error {
 		len(snap.ABI.Mismatches),
 		snap.ABI.Skipped,
 	)
+	if verStatus, verDiffs, _ := envcheck.CheckVerifiedEnv(envcheck.DefaultVerifiedEnvPath(root), snap.Env); verStatus == "STALE" {
+		fmt.Printf("ENV ALERT: unverified environment change detected: %s (recommend: go run ./tools/verify gate --env-check)\n",
+			envcheck.FormatDiffs(verDiffs))
+	}
 	return nil
 }
 

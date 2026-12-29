@@ -9,18 +9,21 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/sasasin/sinference/internal/envcheck"
 )
 
 // Snapshot is saved as snapshot.json under verifylogs/rdna4audit/<run>/.
 type Snapshot struct {
-	GeneratedAt string         `json:"generated_at"`
-	GitCommit   string         `json:"git_commit"`
-	GitBranch   string         `json:"git_branch"`
-	GitDirty    bool           `json:"git_dirty"`
-	ROCmVersion string         `json:"rocm_version"`
-	Unused      UnusedReport   `json:"unused"`
-	ROCm        ROCmDiffReport `json:"rocm"`
-	ABI         ABICheckReport `json:"abi"`
+	GeneratedAt string               `json:"generated_at"`
+	GitCommit   string               `json:"git_commit"`
+	GitBranch   string               `json:"git_branch"`
+	GitDirty    bool                 `json:"git_dirty"`
+	ROCmVersion string               `json:"rocm_version"`
+	Env         envcheck.Fingerprint `json:"env"`
+	Unused      UnusedReport         `json:"unused"`
+	ROCm        ROCmDiffReport       `json:"rocm"`
+	ABI         ABICheckReport       `json:"abi"`
 }
 
 func gitInfo(repoRoot string) (commit, branch string, dirty bool) {
@@ -55,12 +58,14 @@ func buildSnapshot(repoRoot string, opts ROCmOptions) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	commit, branch, dirty := gitInfo(repoRoot)
+	fp := envcheck.CollectFingerprint("", "", "")
 	return Snapshot{
 		GeneratedAt: time.Now().Format(time.RFC3339),
 		GitCommit:   commit,
 		GitBranch:   branch,
 		GitDirty:    dirty,
 		ROCmVersion: rocm.ROCmVersion,
+		Env:         fp,
 		Unused:      unused,
 		ROCm:        rocm,
 		ABI:         abi,
@@ -109,6 +114,11 @@ func renderReportMD(s Snapshot, top int) string {
 	fmt.Fprintf(&b, "- 生成日時: `%s`\n", s.GeneratedAt)
 	fmt.Fprintf(&b, "- コミット: `%s`（branch: `%s`, dirty: `%v`）\n", s.GitCommit, s.GitBranch, s.GitDirty)
 	fmt.Fprintf(&b, "- ROCm: `%s`\n", s.ROCmVersion)
+	if s.Env.KernelRelease != "" || s.Env.Firmware.MEC != "" {
+		fmt.Fprintf(&b, "- 環境: kernel=`%s`, go=`%s`, mec=`%s`, mes=`%s`, sdma=`%s`, smc=`%s`, ReBAR=`%v`, PCIe=`%s x%d`\n",
+			s.Env.KernelRelease, s.Env.GoVersion, s.Env.Firmware.MEC, s.Env.Firmware.MES,
+			s.Env.Firmware.SDMA, s.Env.Firmware.SMC, s.Env.ReBAREnabled, s.Env.PCIeLinkSpeed, s.Env.PCIeLinkWidth)
+	}
 	fmt.Fprintln(&b)
 
 	fmt.Fprintln(&b, "## 1. `asm.go` 埋蔵資産（本番呼び出し 0 回 / 1〜3 回）")
@@ -224,6 +234,8 @@ func diffSnapshots(base, target Snapshot) string {
 	fmt.Fprintf(&b, "- HSA ABI 突合: `%d/%d` (mismatches `%d`) → `%d/%d` (mismatches `%d`)\n",
 		base.ABI.PassedChecks, base.ABI.TotalChecks, len(base.ABI.Mismatches),
 		target.ABI.PassedChecks, target.ABI.TotalChecks, len(target.ABI.Mismatches))
+	envDiffs := envcheck.DiffFingerprints(base.Env, target.Env)
+	fmt.Fprintf(&b, "- 環境フィンガープリント差分: `%s`\n", envcheck.FormatDiffs(envDiffs))
 	fmt.Fprintln(&b)
 
 	// Zero-prod asm.go diff

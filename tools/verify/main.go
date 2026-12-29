@@ -51,6 +51,7 @@ func usage() {
 Commands:
   gate    Run quality gates (default: standard tier)
             --fast       Tier 1 only (vet, unit, isa)
+            --env-check  Post-update smoke (vet, unit, abi-check, doctor, gate-phase7)
             --full       Tier 1-3 (adds Issue #39 132K Needle+KL and Issue #18 GPU Indexer)
             --only       Comma-separated gate IDs
             --fail-fast  Stop on first failure
@@ -78,6 +79,7 @@ Commands:
 func cmdGate(args []string) (int, error) {
 	fs := flag.NewFlagSet("gate", flag.ContinueOnError)
 	fast := fs.Bool("fast", false, "run Tier 1 (fast) gates only")
+	envCheck := fs.Bool("env-check", false, "run post-update environment smoke gate")
 	full := fs.Bool("full", false, "run Tier 1-3 (full) gates")
 	only := fs.String("only", "", "comma-separated gate IDs")
 	failFast := fs.Bool("fail-fast", false, "stop on first failure")
@@ -86,12 +88,24 @@ func cmdGate(args []string) (int, error) {
 	if err := fs.Parse(args); err != nil {
 		return 2, err
 	}
-	if *fast && *full {
-		return 2, fmt.Errorf("cannot specify both --fast and --full")
+	modeFlags := 0
+	if *fast {
+		modeFlags++
+	}
+	if *envCheck {
+		modeFlags++
+	}
+	if *full {
+		modeFlags++
+	}
+	if modeFlags > 1 {
+		return 2, fmt.Errorf("cannot combine --fast, --env-check, and --full")
 	}
 	tier := "standard"
 	if *fast {
 		tier = "fast"
+	} else if *envCheck {
+		tier = "env-check"
 	} else if *full {
 		tier = "full"
 	}

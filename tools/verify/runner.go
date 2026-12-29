@@ -13,22 +13,25 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/sasasin/sinference/internal/envcheck"
 )
 
 // RunMeta captures environment and step execution metadata persisted in meta.json.
 type RunMeta struct {
-	Mode            string     `json:"mode"`
-	GPUProf         bool       `json:"gpu_prof"`
-	Commit          string     `json:"commit"`
-	Branch          string     `json:"branch"`
-	Dirty           bool       `json:"dirty"`
-	PowerCapUW      string     `json:"power_cap_uw,omitempty"`
-	PowerCapDefault string     `json:"power_cap_default_uw,omitempty"`
-	ROCmVersion     string     `json:"rocm_version,omitempty"`
-	StartedAt       string     `json:"started_at"`
-	FinishedAt      string     `json:"finished_at"`
-	DurationSec     float64    `json:"duration_sec"`
-	Steps           []StepMeta `json:"steps"`
+	Mode            string               `json:"mode"`
+	GPUProf         bool                 `json:"gpu_prof"`
+	Commit          string               `json:"commit"`
+	Branch          string               `json:"branch"`
+	Dirty           bool                 `json:"dirty"`
+	PowerCapUW      string               `json:"power_cap_uw,omitempty"`
+	PowerCapDefault string               `json:"power_cap_default_uw,omitempty"`
+	ROCmVersion     string               `json:"rocm_version,omitempty"`
+	EnvFingerprint  envcheck.Fingerprint `json:"env_fingerprint"`
+	StartedAt       string               `json:"started_at"`
+	FinishedAt      string               `json:"finished_at"`
+	DurationSec     float64              `json:"duration_sec"`
+	Steps           []StepMeta           `json:"steps"`
 }
 
 // StepMeta records the result of a single executed step.
@@ -190,6 +193,7 @@ func runPlan(mode string, gpuProf bool, steps []Step, outDir string, failFast, d
 		PowerCapUW:      powerCap,
 		PowerCapDefault: powerDef,
 		ROCmVersion:     rocmVer,
+		EnvFingerprint:  envcheck.CollectFingerprint("", "", ""),
 		StartedAt:       start.Format(time.RFC3339),
 	}
 
@@ -273,6 +277,20 @@ func runPlan(mode string, gpuProf bool, steps []Step, outDir string, failFast, d
 	meta.DurationSec = end.Sub(start).Seconds()
 	if err := writeMeta(outDir, meta); err != nil {
 		return 1, err
+	}
+	if !anyFail && (mode == "gate-env-check" || mode == "gate-standard" || mode == "gate-full" || mode == "all") {
+		stampPath := envcheck.DefaultVerifiedEnvPath(repoRoot)
+		if err := envcheck.SaveVerifiedEnv(stampPath, envcheck.VerifiedEnvStamp{
+			VerifiedAt:  meta.FinishedAt,
+			GitCommit:   meta.Commit,
+			Mode:        mode,
+			RunDir:      outDir,
+			Fingerprint: meta.EnvFingerprint,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not save verified env stamp: %v\n", err)
+		} else {
+			fmt.Printf("==> Verified env stamp updated: %s\n", stampPath)
+		}
 	}
 
 	summary, err := GenerateSummary(outDir)
