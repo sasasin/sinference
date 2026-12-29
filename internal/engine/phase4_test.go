@@ -19,6 +19,9 @@ var (
 // 1. MTP drafter (mtp-q2_0.gguf + 58,625-vocab narrowed head) loads and achieves high acceptance rate.
 // 2. Gate A: Speculative decode (MTP + Wide Suffix + Shadow) produces BIT-EXACT identical token IDs vs T=1 baseline!
 func TestPhase4MTPAcceptanceAndGateA(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 Phase 4 MTP gate in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}

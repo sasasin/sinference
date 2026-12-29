@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sasasin/sinference/internal/testutil"
 )
 
 // TestIssue17LongCtxPrefillProfileBench profiles Prefill across 0 .. 960K (~1M) context tiers:
@@ -22,10 +24,8 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 		t.Skipf("model not present: %v", err)
 	}
 
-	kvQuant := strings.TrimSpace(os.Getenv("SINFERENCE_KV_QUANT"))
-	if kvQuant == "" {
-		kvQuant = "int8"
-	}
+	kvQuant := testutil.BenchKVQuant()
+	enableGPUProf := testutil.BenchGPUProf()
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
@@ -85,22 +85,17 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 		t.Fatalf("warmup prefill: %v", err)
 	}
 
-	gp, err := NewGPUProfiler(eng.hsaCtx, 65536)
-	if err != nil {
-		t.Fatalf("NewGPUProfiler: %v", err)
-	}
-	defer gp.Close()
-
-	targets := []int{0, 14336, 36864, 131072, 245760, 266240, 524288, 983040}
-	if env := strings.TrimSpace(os.Getenv("SINFERENCE_ISSUE17_LENS")); env != "" {
-		targets = nil
-		for _, s := range strings.Split(env, ",") {
-			var v int
-			if _, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &v); err == nil && v >= 0 {
-				targets = append(targets, v)
-			}
+	var gp *GPUProfiler
+	if enableGPUProf {
+		var err error
+		gp, err = NewGPUProfiler(eng.hsaCtx, 65536)
+		if err != nil {
+			t.Fatalf("NewGPUProfiler: %v", err)
 		}
+		defer gp.Close()
 	}
+
+	targets := testutil.BenchDepths([]int{0, 14336, 36864, 131072, 245760, 266240, 524288, 983040})
 
 	gpuProfTargets := map[int]bool{0: true, 131072: true, 266240: true, 983040: true}
 
@@ -224,7 +219,7 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 		label := fmt.Sprintf("P%dK", prefixLen/1024)
 		t.Logf("==================== Prefill Prefix Target: %dK (%d tokens) ====================", prefixLen/1024, prefixLen)
 		// 1. Bulk continuation (+18K = 18,432 tok)
-		runMeasure(label+"-bulk18K", prefixLen, 18432, gpuProfTargets[prefixLen])
+		runMeasure(label+"-bulk18K", prefixLen, 18432, enableGPUProf && gpuProfTargets[prefixLen])
 		// 2. Incremental chat/agent continuation (+2K = 2,048 tok)
 		runMeasure(label+"-incr2K", prefixLen, 2048, false)
 	}

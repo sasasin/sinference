@@ -363,6 +363,10 @@ sinference serve \
   -draft-vocab ./models/draft_vocab_ja_en_code.bin
 ```
 
+## 品質ゲート・ベンチマーク
+
+品質ゲート（Tier 1〜3）およびベンチマークは `go run ./tools/verify` に統一されています。ログは `verifylogs/` 配下に自動保存され、`summary.md` の生成・差分比較まで行えます。手順・環境変数・所要時間の目安は [docs/verification-guide.md](docs/verification-guide.md) を参照してください。
+
 ## ライセンス
 
 本リポジトリは [MIT License](LICENSE) の下で公開されています。

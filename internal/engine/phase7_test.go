@@ -46,6 +46,9 @@ func logitsKL(ref, cand []float32) (kl float64, maxDiff float64, refTop1, candTo
 }
 
 func TestPhase7MegakernelGateAAndLayerSpeed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 Phase 7 megakernel gate in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sasasin/sinference/internal/testutil"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
@@ -16,8 +17,11 @@ import (
 //   1. Decode Prose MTP+Suffix (p1 -> p2 warm)  [target: > 125 tok/s on p2]
 //   2. Standalone Prefill 16K / 18K / 32K       [target: > 6,150 tok/s]
 //   3. Multi-turn pi-agent session 0 -> 190K context (thinking + tool-call JSON + delta tool outputs)
-//      with per-turn Prefill/Decode/QSA/MTP telemetry + 10ns GPUProf dispatch breakdown!
+//      with per-turn Prefill/Decode/QSA/MTP telemetry (+ 10ns GPUProf when SINFERENCE_GPUPROF=1).
 func TestPiAgentWorkloadProfile(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 pi-agent workload benchmark in -short")
+	}
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("model not present: %v", err)
 	}
@@ -25,10 +29,8 @@ func TestPiAgentWorkloadProfile(t *testing.T) {
 		t.Skipf("MTP model not present: %v", err)
 	}
 
-	kvQuant := strings.TrimSpace(os.Getenv("SINFERENCE_KV_QUANT"))
-	if kvQuant == "" {
-		kvQuant = "int8"
-	}
+	kvQuant := testutil.BenchKVQuant()
+	enableGPUProf := testutil.BenchGPUProf()
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
 		Shard2Path:           testShard2,
@@ -122,11 +124,15 @@ func TestPiAgentWorkloadProfile(t *testing.T) {
 		return tps
 	}
 
-	gp, err := NewGPUProfiler(eng.hsaCtx, 65536)
-	if err != nil {
-		t.Fatalf("NewGPUProfiler: %v", err)
+	var gp *GPUProfiler
+	if enableGPUProf {
+		var err error
+		gp, err = NewGPUProfiler(eng.hsaCtx, 65536)
+		if err != nil {
+			t.Fatalf("NewGPUProfiler: %v", err)
+		}
+		defer gp.Close()
 	}
-	defer gp.Close()
 
 	var proseP2TPS float64
 	if wantSuite("1") {
@@ -134,7 +140,7 @@ func TestPiAgentWorkloadProfile(t *testing.T) {
 		proseP2TPS = runProse("Prose MTP+Suffix (p2)")
 
 		// GPUProf on Prose MTP+Suffix (p2-like warm pass)
-		if os.Getenv("SINFERENCE_PI_SKIP_GPUPROF") != "1" {
+		if enableGPUProf {
 			eng.ResetSession(eng.activeSession, false)
 			eng.AttachGPUProfiler(gp)
 			gp.Reset()
@@ -205,7 +211,7 @@ func TestPiAgentWorkloadProfile(t *testing.T) {
 		}
 
 		// GPUProf on 16K Prefill
-		if os.Getenv("SINFERENCE_PI_SKIP_GPUPROF") != "1" {
+		if enableGPUProf {
 			eng.ResetSession(eng.activeSession, false)
 			eng.AttachGPUProfiler(gp)
 			gp.Reset()
@@ -336,19 +342,21 @@ func TestPiAgentWorkloadProfile(t *testing.T) {
 			snapT.VRAMFreeBytes>>20, snapT.RAMAvailBytes>>20, snapT.SSDExperts)
 	}
 
-	// GPUProf on 190K Decode (16 tokens) so we see exact hardware kernel breakdown at 190K!
-	convo.WriteString("<|im_start|>user\nGive a 2-sentence final conclusion.<|im_end|>\n<|im_start|>assistant\n<think>\n")
-	toks190K := eng.Tokenizer.Encode(convo.String(), true)
-	eng.AttachGPUProfiler(gp)
-	gp.Reset()
-	t190 := time.Now()
-	_, err = eng.Generate(GenerateRequest{PromptTokens: toks190K, MaxTokens: 24, Sampling: greedy})
-	if err != nil {
-		t.Fatalf("GPUProf 190K decode: %v", err)
+	// GPUProf on 190K Decode (24 tokens) when SINFERENCE_GPUPROF=1
+	if enableGPUProf {
+		convo.WriteString("<|im_start|>user\nGive a 2-sentence final conclusion.<|im_end|>\n<|im_start|>assistant\n<think>\n")
+		toks190K := eng.Tokenizer.Encode(convo.String(), true)
+		eng.AttachGPUProfiler(gp)
+		gp.Reset()
+		t190 := time.Now()
+		_, err = eng.Generate(GenerateRequest{PromptTokens: toks190K, MaxTokens: 24, Sampling: greedy})
+		if err != nil {
+			t.Fatalf("GPUProf 190K decode: %v", err)
+		}
+		gp.SetWallMS(float64(time.Since(t190).Microseconds()) / 1000.0)
+		eng.AttachGPUProfiler(nil)
+		t.Logf("\n%s", gp.FormatSummary(fmt.Sprintf("Suite3: 190K Context Turn (%d tok ctx, 24 gen)", len(toks190K)), 22))
 	}
-	gp.SetWallMS(float64(time.Since(t190).Microseconds()) / 1000.0)
-	eng.AttachGPUProfiler(nil)
-	t.Logf("\n%s", gp.FormatSummary(fmt.Sprintf("Suite3: 190K Context Turn (%d tok ctx, 24 gen)", len(toks190K)), 22))
 
 	t.Logf("[SUMMARY] Prose_p2=%.2f tok/s | Prose_postPF=%.2f tok/s | pi_0_to_190K: Prefill=%d new tok in %.1fs (%.0f tok/s), Decode=%d tok in %.1fs (%.1f tok/s)",
 		proseP2TPS, prosePostPF,

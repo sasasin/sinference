@@ -4,6 +4,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/sasasin/sinference/internal/testutil"
 )
 
 // TestPrefillStartup0To128KBench measures cold-start Prefill throughput & fixed-overhead breakdown
@@ -33,6 +35,7 @@ func TestPrefillStartup0To128KBench(t *testing.T) {
 		KeepVRAMMiB:          1280,
 		ElasticSysRAMKeepMiB: 4096,
 		KVResidentCells:      32768,
+		KVQuant:              testutil.BenchKVQuant(),
 		MaxContextLength:     1048576,
 	})
 	if err != nil {
@@ -45,8 +48,8 @@ func TestPrefillStartup0To128KBench(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	snap0 := eng.ElasticSnapshot()
-	t.Logf("[Env] PLE=%s (%s) VRAM=%d exp (%d/%d segs, free=%dMiB) RAM=%d exp (avail=%dMiB)",
-		plePath, eng.PLEType(), snap0.VRAMExperts, snap0.VRAMSegs, snap0.VRAMMaxSegs,
+	t.Logf("[Env] kvQuant=%s PLE=%s (%s) VRAM=%d exp (%d/%d segs, free=%dMiB) RAM=%d exp (avail=%dMiB)",
+		eng.kvQuant.String(), plePath, eng.PLEType(), snap0.VRAMExperts, snap0.VRAMSegs, snap0.VRAMMaxSegs,
 		snap0.VRAMFreeBytes>>20, snap0.RAMExperts, snap0.RAMAvailBytes>>20)
 
 	// Build a high-entropy token stream (like llama-benchy's random vocabulary prompts) so BF16 PLE

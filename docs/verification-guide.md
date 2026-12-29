@@ -1,0 +1,173 @@
+# 品質ゲート・ベンチマーク検証ガイド
+
+`sinference` の品質ゲートとベンチマークは、純 Go ランナー [`tools/verify`](../tools/verify/main.go) に統一されています。並列 GPU 実行の排他ロック、エンジン系ゲートのプロセス隔離、`verifylogs/` へのログ保存、`summary.md` の自動生成・差分比較まで 1 コマンドで完結します。
+
+---
+
+## 1. 運用ポリシー
+
+### ログ規約（`verifylogs/`）
+
+- 実行ごとに `verifylogs/<YYYYMMDD_HHMMSS>_<git-sha>_<mode>/` を自動作成し、`verifylogs/latest` シンボリックリンクを更新します（`/verifylogs/` は `.gitignore` 対象）。
+- 同時実行を防ぐため `verifylogs/.lock` で排他ロック（`flock`）を取ります。
+- 各ランのフォルダに以下を保存します。
+  - `01_<step>.log`, `02_<step>.log`, ... : ステップごとの生ログ
+  - `meta.json` : コミット、ブランチ、dirty 有無、`power1_cap`、ROCm バージョン、プロファイラ ON/OFF、各ステップの結果と実測秒数
+  - `summary.md` : 健全性チェック・品質ゲート証跡・ベンチマーク主要指標・GPU プロファイル要約
+
+### 統一環境変数（[`internal/testutil/bench_config.go`](../internal/testutil/bench_config.go)）
+
+全ベンチマークスイートが共通の環境変数とデフォルト値を参照します。`go run ./tools/verify` を使う場合はフラグから自動設定されます。
+
+| 環境変数 | デフォルト | 内容 |
+|---|---|---|
+| `SINFERENCE_KV_QUANT` | `int8` | KV キャッシュ量子化モード（`int8` / `sealkv42` 等）。`Startup` や `Phase8` も含め全スイートで参照 |
+| `SINFERENCE_GPUPROF` | `0`（OFF） | `1`（または `true`/`yes`/`on`）のとき 10 ns `GPUProfiler` 計測を実行 |
+| `SINFERENCE_BENCH_DEPTHS` | スイート既定 | カンマ区切りのコンテキスト深度フィルタ（例: `4096,983040`）。`issue17` / `issue18` / `issue63` 共通 |
+
+### 品質ゲートの 3 ティア
+
+| ティア | フラグ | 用途 | 対象 |
+|---|---|---|---|
+| **Tier 1** | `--fast` | 実装中の確認（モデル不要） | `vet`, `unit`（`rdna4`/`quant`/`testutil`/`tools/verify`）, `isa`※ |
+| **Tier 2** | （既定） | 日常 PR マージ前の回帰ゲート | Tier 1 ＋ エンジン系 8 本（`Issue23`, `Issue24`, `Phase4`, `Phase5` `OPTIN=0/1`, `Phase6`, `Phase7`, `SealKV`） |
+| **Tier 3** | `--full` | リリース前・長文 / QSA 改修時 | Tier 2 ＋ `Issue39`（132K 5 ドメイン Needle+KL, `OPTIN=0`）＋ `Issue18` GPU Indexer 一致検証 |
+
+※ モデル読込を伴う品質ゲート・ベンチマークには `testing.Short()` ガードが入っているため、`go test -short ./...` はモデル不要のテストだけを実行します。
+
+---
+
+## 2. 実行コマンド
+
+すべてのコマンドはリポジトリルートで実行します。
+
+```bash
+# 利用できるゲート・ベンチマーク ID の確認
+go run ./tools/verify list
+
+# 実行せず計画だけ確認
+go run ./tools/verify gate --full --dry-run
+go run ./tools/verify bench --dry-run
+
+# 品質ゲート
+go run ./tools/verify gate --fast     # Tier 1（約 1 分）
+go run ./tools/verify gate            # Tier 1〜2（既定・約 6 分）
+go run ./tools/verify gate --full     # Tier 1〜3（約 11 分）
+
+# ベンチマーク単体（既定はクリーン計測: SINFERENCE_GPUPROF=0）
+go run ./tools/verify bench
+
+# プロファイラ ON で特定項目だけピンポイント計測
+go run ./tools/verify bench --prof --only issue18,issue63-aiperf --kv int8 --depths 983040
+go run ./tools/verify bench --prof --only pi-1 --kv int8
+
+# 完全品質ゲート + ベンチマーク（1 ランフォルダに連続記録）
+go run ./tools/verify all
+
+# ログ再集計・過去ランとの差分比較
+go run ./tools/verify report
+go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
+```
+
+`--only` で指定できる主なベンチマーク別名:
+- `pi-1` / `pi-2` / `pi-3`（`SINFERENCE_PI_SUITE` を設定）
+- `issue63-empty` / `issue63-depth` / `issue63-aiperf`（`SINFERENCE_ISSUE63_BENCH` を設定）
+
+---
+
+## 3. 所要時間の目安と内訳
+
+以下は環境変数統一前の `main`（`88621d3`, AMD Radeon AI PRO R9700, `power1_cap=275 W`, ROCm 10.2.0）で実測した目安です。統一後は `SINFERENCE_GPUPROF=0` で `phase8` / `issue17` / `issue18` の GPUProf フェーズが省かれるため、クリーン計測はさらに短くなります。
+
+### ベンチマーク（統一前の実測: 12 実行 = 約 30.9 分）
+
+| スイート ID | `kvQuant` | 実測時間 |
+|---|---|---:|
+| `phase8-prefill` | `int8` | `28.5 s` |
+| `phase8-decode` | `int8` | `44.1 s` |
+| `startup` | `int8`（Run 1 / Run 2※） | `85.9 s` / `73.9 s` |
+| `pi` | `int8` / `sealkv42` | `103.2 s` / `104.5 s` |
+| `issue17` | `int8` / `sealkv42` | `106.8 s` / `94.2 s` |
+| `issue18` | `int8` / `sealkv42` | `70.8 s` / `65.7 s` |
+| `issue63`（`BENCH=all`, `GPUPROF=0`） | `int8` / `sealkv42` | `522.5 s` / `551.8 s` |
+
+※ 統一前は `startup` が `SINFERENCE_KV_QUANT` 未参照でした。統一後は `int8` と `sealkv42` の両方を正しく計測します。
+
+### 品質ゲート（実測合計: 約 10.8 分）
+
+| 項目 | 実測時間 |
+|---|---:|
+| `vet` + `unit` | 約 `5 s` |
+| `isa`（既知スキップあり） | `41.7 s` |
+| `gate-issue23` | `35.7 s` |
+| `gate-issue24` | `34.8 s` |
+| `gate-phase4` | `40.5 s` |
+| `gate-phase5-optin0` / `gate-phase5-optin1` | `63.4 s` / `35.4 s` |
+| `gate-phase6` | `40.2 s` |
+| `gate-phase7` | `34.9 s` |
+| `gate-sealkv` | `76.5 s` |
+| `gate-issue39`（`OPTIN=0`） | `242.9 s` |
+
+---
+
+## 4. 実行後の分析手順
+
+1. **`verifylogs/latest/summary.md` の Health Check を確認する**
+   - `Steps PASS / FAIL` に FAIL がないこと
+   - `Coherence PASSED / FAILED` に FAILED がないこと、`Max worker_errors` が `0` であること
+   - `GPUProfiler Overflow=true` が `0` であること（`1` 以上ならディスパッチが欠落しているためクエリ上限を見直す）
+   - `Min observed freeVRAM` に極端な落ち込み（TTM 退避の兆候）がないこと
+2. **改善前後を比較する**
+   - 必ず同一 `power1_cap`・同一 `kvQuant`・同一クリーン条件（`GPUPROF=0`）のラン同士を `go run ./tools/verify report --diff` で比較します（`power_cap` が異なる場合は警告が表示されます）。
+3. **ボトルネックを切り分ける（`--prof` ランの生ログ / `summary.md`）**
+   - `GPU/Wall % >= 90〜99%`: GPU 計算・帯域・電力上限律速。`Top Kernels` 上位のカーネル最適化・融合・VOPD 化を検討します（18K Prefill は `275 W` 上限付近）。
+   - `GPU/Wall % < 80〜85%`: CPU 側待ち・同期・転送の隙間あり。`[CPU / Sync Events]`、`CBs`、`Barriers`、ステージ内訳の `CPU` / `Ready` / `Recl` / `Adapt` を確認します。
+   - `Calls` が多く `Avg_us` / `AvgWGs` が小さいカーネルは呼び出し削減・隣接融合の候補、`Calls` が少なく `Avg_us` が大きいカーネルは計算・帯域効率の改善候補です。
+
+### 補足ツール
+
+- **Chrome Trace / Perfetto タイムライン出力**: `TestPiSessionProfileBench` に `SINFERENCE_PI_TRACE_OUT=/tmp/trace.json` を指定します（[`pi_session_bench_test.go`](../internal/engine/pi_session_bench_test.go#L515)）。
+- **パイプライン静的統計（VGPR / SGPR / LDS 等）**: `TestPhase8PipelineStaticStats`（[`phase8_profile_test.go`](../internal/engine/phase8_profile_test.go#L14)）。
+
+---
+
+## 5. テスト・ベンチマークの追加判断基準
+
+ティアが肥大化して日常的に回せなくなるのを防ぐため、新規のテスト・ベンチマークは「既存テストが見逃す新しい契約か」「時間予算に収まるか」の 2 軸で配置先を決めます。
+
+### 品質ゲートへの追加基準
+
+時間予算の目安は **Tier 1: 〜1 分、Tier 2: 合計 6〜8 分（1 本 60 秒以内）、Tier 3: 合計 12〜15 分** です。
+
+| 行き先 | 入れる条件 | 入れないもの |
+|---|---|---|
+| **Tier 1 (`--fast`)** | モデル不要で数秒〜数十秒以内に終わり、決定的に PASS/FAIL するテスト（量子化、IR/ISA、カーネル単体差分、純 Go ロジック、ランナー）。新しいモデル不要パッケージを作ったら原則 `unit` に追加 | モデルファイルが必要なテスト、数分かかる探索テスト |
+| **Tier 2（既定 `gate`）** | 実モデルが必要で **1 本 60 秒以内** に終わり、日常改修で壊れたら致命的かつ Tier 1 では検知できない本番契約（MTP/Greedy 一致、Prefill vs Decode の KL、Elastic 伸縮、SealKV / チェックポイント整合性など） | 特定バグだけの再現テスト（既存ゲートへのケース追加または単体テストに落とす）、1 本 2 分以上かかる長文テスト |
+| **Tier 3 (`--full`)** | **1 本 1〜5 分** かかり、長文（32K〜960K）や大規模コーパスでしか露出しない品質契約（Needle-in-a-Haystack、長文 KL、長文 KV ストリーミング / GPU Indexer 一致など） | 一過性の実験評価 |
+| **ティアに入れない（`*_test.go` のみ）** | 原因調査プローブ（`*_probe_test.go`）、特定 Issue の再現テスト（`*_repro_test.go`）、手動環境変数ガード付きのオフライン評価（PPL 計測など） | — |
+
+迷ったときは、新ゲートを 1 本足す前に Tier 1 単体テストまたは既存ゲートへの 1 ケース追加で済まないかを先に検討します。
+
+### ベンチマーク（`bench`）への追加基準
+
+次の 3 つをすべて満たす場合のみ追加します。
+
+1. 既存の 7 スイートが測っていない **新しいワークロード軸** である（例: `concurrency > 1`、Vision/MMProj 推論など）。
+2. 今後も継続して回帰監視したい本番ユースケースである。
+3. [`internal/testutil/bench_config.go`](../internal/testutil/bench_config.go) の統一環境変数（`SINFERENCE_KV_QUANT` / `SINFERENCE_GPUPROF` / `SINFERENCE_BENCH_DEPTHS`）に従い、[`tools/verify/report.go`](../tools/verify/report.go) で自動抽出・`--diff` 比較できるログを出せる。
+
+単一カーネルのマイクロベンチ（必要時だけ `go test -run`）、一時的な A/B 比較テスト、既存スイートの条件違い（`--kv` / `--depths` / `--only` 別名で表現できるもの）は追加しません。
+
+### 追加・更新時の最小チェックリスト
+
+1. モデル読込を伴うテストには冒頭に `if testing.Short() { t.Skip(...) }` を必ず入れる。
+2. 単発の調査・再現ならティアに入れず、継続監視する契約なら上記基準で配置先を選ぶ。
+3. `tools/verify` へ登録するときは [`suites.go`](../tools/verify/suites.go)（定義）、[`report.go`](../tools/verify/report.go)＋[`report_test.go`](../tools/verify/report_test.go)（指標抽出と単体テスト）、本ドキュメント（目安表）の 3 点セットで更新する。
+4. 時間予算（Tier 2 が 8 分超、または `bench` が 35 分超）を超えたら、重複ケースの統合や Tier 3 への移設で棚卸しする。
+
+---
+
+## 6. 切り出し済みの既知事項
+
+- **Issue #140**: 同一プロセス内で `Load`/`Close`（`hsa_init`/`hsa_shut_down`）を繰り返すと不安定になる問題。解消までは `tools/verify` がエンジン系ゲートを 1 テスト 1 プロセスに隔離して実行します。
+- **Issue #141**: `TestExhaustiveDifferentialAllActiveKernels` 内の `MoE_MultiGateUpV2_IQ2_S` 差分検証が失敗する既知問題。解消までは `tools/verify` の `isa` ステップで該当テストのみスキップします。
