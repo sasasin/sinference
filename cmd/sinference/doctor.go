@@ -13,11 +13,14 @@ import (
 )
 
 type doctorOutput struct {
-	Env     envcheck.Report        `json:"env"`
-	Probes  []envcheck.ProbeResult `json:"probes"`
-	ReBAR   *hsa.ReBARProbeResult  `json:"rebar_probe,omitempty"`
-	GPUPost *isa.GPUPOSTReport     `json:"gpu_post,omitempty"`
-	OK      bool                   `json:"ok"`
+	Env            envcheck.Report            `json:"env"`
+	Fingerprint    envcheck.Fingerprint       `json:"fingerprint"`
+	VerifiedStatus string                     `json:"verified_status"`
+	VerifiedDiffs  []envcheck.FingerprintDiff `json:"verified_diffs,omitempty"`
+	Probes         []envcheck.ProbeResult     `json:"probes"`
+	ReBAR          *hsa.ReBARProbeResult      `json:"rebar_probe,omitempty"`
+	GPUPost        *isa.GPUPOSTReport         `json:"gpu_post,omitempty"`
+	OK             bool                       `json:"ok"`
 }
 
 func runDoctor(args []string, errOut io.Writer) int {
@@ -46,6 +49,8 @@ func runDoctor(args []string, errOut io.Writer) int {
 	defer ctx.Close()
 
 	rep := envcheck.Inspect(envcheck.InspectOptions{HSAInfo: &ctx.Info})
+	fp := envcheck.CollectFingerprint(ctx.Info.DRMCardSysfsDir, ctx.Info.GPUName, ctx.Info.HSASoPath)
+	verStatus, verDiffs, verStamp := envcheck.CheckVerifiedEnv("verifylogs/last_verified_env.json", fp)
 	probes := []envcheck.ProbeResult{
 		envcheck.ProbeMadviseEffects(),
 		envcheck.ProbeODirectNoPageCache(*odirectDir),
@@ -82,11 +87,14 @@ func runDoctor(args []string, errOut io.Writer) int {
 	}
 
 	out := doctorOutput{
-		Env:     rep,
-		Probes:  probes,
-		ReBAR:   rebarPtr,
-		GPUPost: &postRep,
-		OK:      ok,
+		Env:            rep,
+		Fingerprint:    fp,
+		VerifiedStatus: verStatus,
+		VerifiedDiffs:  verDiffs,
+		Probes:         probes,
+		ReBAR:          rebarPtr,
+		GPUPost:        &postRep,
+		OK:             ok,
 	}
 
 	if *asJSON {
@@ -96,6 +104,15 @@ func runDoctor(args []string, errOut io.Writer) int {
 	} else {
 		for _, line := range rep.SummaryLines() {
 			fmt.Println(line)
+		}
+		if verStatus == "STALE" {
+			fmt.Printf("[envfp] STALE | changes: %s (last verified: %s, commit=%s; recommend: go run ./tools/verify gate --env-check)\n",
+				envcheck.FormatDiffs(verDiffs), verStamp.VerifiedAt, verStamp.GitCommit)
+		} else if verStatus == "MATCH" {
+			fmt.Printf("[envfp] MATCH | last verified: %s (mode=%s, commit=%s)\n",
+				verStamp.VerifiedAt, verStamp.Mode, verStamp.GitCommit)
+		} else {
+			fmt.Printf("[envfp] NO_BASELINE | run `go run ./tools/verify gate --env-check` to record baseline\n")
 		}
 		for _, p := range probes {
 			st := "PASS"

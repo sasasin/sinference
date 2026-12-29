@@ -195,6 +195,16 @@ func runServe(args []string, errOut io.Writer) int {
 	for _, line := range envRep.SummaryLines() {
 		log.Print(line)
 	}
+	var fpDRM, fpGPU, fpSO string
+	if envOpts.HSAInfo != nil {
+		fpDRM = envOpts.HSAInfo.DRMCardSysfsDir
+		fpGPU = envOpts.HSAInfo.GPUName
+		fpSO = envOpts.HSAInfo.HSASoPath
+	}
+	fp := envcheck.CollectFingerprint(fpDRM, fpGPU, fpSO)
+	if verStatus, verDiffs, _ := envcheck.CheckVerifiedEnv("verifylogs/last_verified_env.json", fp); verStatus == "STALE" {
+		log.Printf("[envcheck] WARN unverified environment change detected: %s (recommend: go run ./tools/verify gate --env-check)", envcheck.FormatDiffs(verDiffs))
+	}
 	if postFailed {
 		fmt.Fprintf(errOut, "startup aborted: GPU POST failed (use -skip-gpu-post only for emergency diagnostics)\n")
 		return 1

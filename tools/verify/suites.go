@@ -243,9 +243,38 @@ func buildGatePlan(opts GateOptions) ([]Step, error) {
 	if tier == "" {
 		tier = "standard"
 	}
+	if tier == "env-check" {
+		byID := make(map[string]Step, len(gateCatalog))
+		for _, s := range gateCatalog {
+			byID[s.ID] = s
+		}
+		return []Step{
+			byID["vet"],
+			byID["unit"],
+			{
+				ID:         "abi-check",
+				Kind:       "gate",
+				Tier:       "env-check",
+				Cmd:        "go",
+				Args:       []string{"run", "./tools/rdna4audit", "check-abi"},
+				TimeoutSec: 120,
+				Note:       "Verify hsa_abi.h and loader struct offsets against installed ROCm headers",
+			},
+			{
+				ID:         "doctor",
+				Kind:       "gate",
+				Tier:       "env-check",
+				Cmd:        "go",
+				Args:       []string{"run", "./cmd/sinference", "doctor", "-strict"},
+				TimeoutSec: 120,
+				Note:       "OS/BIOS/FW/io_uring health, side-effect probes, and full 7-check GPU POST",
+			},
+			byID["gate-phase7"],
+		}, nil
+	}
 	maxRank := tierRank(tier)
 	if maxRank == 0 {
-		return nil, fmt.Errorf("unknown gate tier %q (want fast, standard, or full)", tier)
+		return nil, fmt.Errorf("unknown gate tier %q (want fast, env-check, standard, or full)", tier)
 	}
 
 	if len(opts.Only) > 0 {

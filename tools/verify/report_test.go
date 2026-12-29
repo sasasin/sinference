@@ -17,6 +17,20 @@ func TestBuildPlans(t *testing.T) {
 		t.Fatalf("fast tier: got %d steps, want 3", len(fast))
 	}
 
+	envChk, err := buildGatePlan(GateOptions{Tier: "env-check"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEnvIDs := []string{"vet", "unit", "abi-check", "doctor", "gate-phase7"}
+	if len(envChk) != len(wantEnvIDs) {
+		t.Fatalf("env-check tier: got %d steps, want %d", len(envChk), len(wantEnvIDs))
+	}
+	for i, w := range wantEnvIDs {
+		if envChk[i].ID != w {
+			t.Fatalf("env-check step %d: got %q, want %q", i, envChk[i].ID, w)
+		}
+	}
+
 	std, err := buildGatePlan(GateOptions{Tier: "standard"})
 	if err != nil {
 		t.Fatal(err)

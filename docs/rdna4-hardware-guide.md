@@ -31,6 +31,7 @@ go run ./tools/rdna4audit unused          # 本番呼び出し 0 回 / 1〜3 回
 go run ./tools/rdna4audit unused --all    # 全 *Asm メソッド
 go run ./tools/rdna4audit rocm-diff       # hipBLASLt/rocBLAS .hsaco・HSA ヘッダ・nvd.h 差分
 go run ./tools/rdna4audit rocm-diff --all-hsaco --top 60
+go run ./tools/rdna4audit check-abi       # hsa_abi.h / loader 構造体と ROCm 実ヘッダの突合
 go run ./tools/rdna4audit check-isa "global_load_tr_b128 v[4:7], v1, s[4:5]" "ds_load_tr16_b128 v[4:7], v1"
 ```
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -73,6 +74,7 @@ type Server struct {
 	segCache      PromptSegmentCache
 	reqSeq        atomic.Int64
 	started       time.Time
+	telemetry     *PassiveTelemetry
 	mux           *http.ServeMux
 }
 
@@ -93,6 +95,7 @@ func NewWithOptions(eng *engine.Engine, opts Options) *Server {
 		retryAfterSec: opts.RetryAfterSec,
 		maxBodyBytes:  opts.MaxBodyBytes,
 		started:       time.Now(),
+		telemetry:     newPassiveTelemetry(),
 		mux:           http.NewServeMux(),
 	}
 	s.registerRoutes()
@@ -111,6 +114,7 @@ func NewWithManagerOptions(mgr *lifecycle.Manager, opts Options) *Server {
 		retryAfterSec: opts.RetryAfterSec,
 		maxBodyBytes:  opts.MaxBodyBytes,
 		started:       time.Now(),
+		telemetry:     newPassiveTelemetry(),
 		mux:           http.NewServeMux(),
 	}
 	s.registerRoutes()
@@ -208,7 +212,28 @@ func formatStopToken(eng *engine.Engine, stopTok int32) string {
 }
 
 func (s *Server) logRequestCompletion(endpoint, reqID string, stream bool, eng *engine.Engine, sp engine.SamplingParams, res *engine.GenerateResult, apiFinish string) {
-	if res == nil || !diag.Enabled(diag.Req) {
+	if res == nil {
+		return
+	}
+	if s.telemetry != nil {
+		rssKB, cachedKB := readOSMemSnapshot()
+		var vramUsed uint64
+		if _, used, _, ok := engine.ReadSysfsVRAM(); ok {
+			vramUsed = used
+		}
+		ev := TelemetryEvent{
+			DecodeToks:    len(res.Tokens),
+			DecodeSec:     res.DecodeMS / 1000.0,
+			Tokens:        res.Tokens,
+			VRAMUsedBytes: vramUsed,
+			ProcessRSSKB:  rssKB,
+			OSCachedKB:    cachedKB,
+		}
+		for _, w := range s.telemetry.Observe(ev) {
+			log.Print(w)
+		}
+	}
+	if !diag.Enabled(diag.Req) {
 		return
 	}
 	tail := res.Tokens
