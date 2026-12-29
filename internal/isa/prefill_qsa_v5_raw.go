@@ -392,17 +392,13 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		a.VPermLaneX16B32(vTmp, vVal, rdna4.SImm(0), rdna4.SImm(0))
 		a.VMaxNumF32(vVal, rdna4.VReg(vVal), vTmp)
 	}
-	// Helper: 8-byte aligned DSStoreB64 x 8 into 264-B-strided smemKV (ZERO misaligned DSStoreB128!)
+	// Helper: 8-byte aligned DSStore2AddrB64 x 4 into 264-B-strided smemKV (ldsKV == 0)
 	emitStoreKV64 := func() {
-		a.SClause(7)
-		a.DSStoreB64(vSmKVWr, vPref+0, ldsKV)
-		a.DSStoreB64(vSmKVWr, vPref+2, ldsKV+8)
-		a.DSStoreB64(vSmKVWr, vPref+4, ldsKV+64)
-		a.DSStoreB64(vSmKVWr, vPref+6, ldsKV+72)
-		a.DSStoreB64(vSmKVWr, vPref+8, ldsKV+128)
-		a.DSStoreB64(vSmKVWr, vPref+10, ldsKV+136)
-		a.DSStoreB64(vSmKVWr, vPref+12, ldsKV+192)
-		a.DSStoreB64(vSmKVWr, vPref+14, ldsKV+200)
+		a.SClause(3)
+		a.DSStore2AddrB64(vSmKVWr, vPref+0, vPref+2, 0, 1)
+		a.DSStore2AddrB64(vSmKVWr, vPref+4, vPref+6, 8, 9)
+		a.DSStore2AddrB64(vSmKVWr, vPref+8, vPref+10, 16, 17)
+		a.DSStore2AddrB64(vSmKVWr, vPref+12, vPref+14, 24, 25)
 	}
 
 	// Helper: exact IEEE-754 FDiv(numSrc, vDen) -> vDst using 3 scratch VGPRs (s0, s1, s2)

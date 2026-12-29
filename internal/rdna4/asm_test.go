@@ -523,3 +523,52 @@ func TestAsmSub4FmaMixAndSALUFloatEncodings(t *testing.T) {
 		}
 	}
 }
+
+func TestAsmSub5TwoAddrLDSAndFusedALU3Encodings(t *testing.T) {
+	a := NewAsm()
+	a.DSLoad2AddrB32(4, 1, 0, 1)
+	a.DSLoad2AddrStride64B32(4, 1, 0, 1)
+	a.DSLoad2AddrB64(4, 1, 0, 1)
+	a.DSLoad2AddrStride64B64(4, 1, 0, 1)
+	a.DSStore2AddrB32(1, 4, 5, 0, 1)
+	a.DSStore2AddrStride64B32(1, 4, 5, 0, 1)
+	a.DSStore2AddrB64(1, 4, 6, 0, 1)
+	a.DSStore2AddrStride64B64(1, 4, 6, 0, 1)
+	a.VMin3U32(0, VReg(1), VReg(2), VReg(3))
+	a.VMax3U32(0, VReg(1), VReg(2), VReg(3))
+	a.VMin3NumF32(0, VReg(1), VReg(2), VReg(3))
+	a.VMax3NumF32(0, VReg(1), VReg(2), VReg(3))
+	a.VAdd3U32(0, VReg(1), VReg(2), VReg(3))
+	a.VLshlOrB32(0, VReg(1), SImm(4), VReg(2))
+	a.VAndOrB32Lit(0, VReg(1), 0xFF, VReg(2))
+	a.VMadCoU64U32(0, RegVccLo, VReg(2), VReg(3), VReg(4))
+	a.SEndPgm()
+	words, err := a.Finalize()
+	if err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	elf := BuildHSACO(KernelSpec{Name: "sub5_enc", VGPRCount: 8, SGPRCount: 16, Code: words})
+	dis := disassembleHSACO(t, elf)
+	for _, s := range []string{
+		"ds_load_2addr_b32 v[4:5], v1 offset1:1",
+		"ds_load_2addr_stride64_b32 v[4:5], v1 offset1:1",
+		"ds_load_2addr_b64 v[4:7], v1 offset1:1",
+		"ds_load_2addr_stride64_b64 v[4:7], v1 offset1:1",
+		"ds_store_2addr_b32 v1, v4, v5 offset1:1",
+		"ds_store_2addr_stride64_b32 v1, v4, v5 offset1:1",
+		"ds_store_2addr_b64 v1, v[4:5], v[6:7] offset1:1",
+		"ds_store_2addr_stride64_b64 v1, v[4:5], v[6:7] offset1:1",
+		"v_min3_u32 v0, v1, v2, v3",
+		"v_max3_u32 v0, v1, v2, v3",
+		"v_min3_num_f32 v0, v1, v2, v3",
+		"v_max3_num_f32 v0, v1, v2, v3",
+		"v_add3_u32 v0, v1, v2, v3",
+		"v_lshl_or_b32 v0, v1, 4, v2",
+		"v_and_or_b32 v0, v1, 0xff, v2",
+		"v_mad_co_u64_u32 v[0:1], vcc_lo, v2, v3, v[4:5]",
+	} {
+		if !strings.Contains(dis, s) {
+			t.Errorf("missing disassembled instruction %q\nfull disassembly:\n%s", s, dis)
+		}
+	}
+}

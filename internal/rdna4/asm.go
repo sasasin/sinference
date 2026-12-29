@@ -528,6 +528,31 @@ func (a *Asm) VCmpLtF32E64(sdst, src0, src1 uint32) {
 func (a *Asm) VMed3NumF32(vdst, src0, src1, src2 uint32) {
 	a.vop3(0x231, vdst, src0, src1, src2, 0)
 }
+func (a *Asm) VMin3U32(vdst, src0, src1, src2 uint32) {
+	a.vop3(0x21B, vdst, src0, src1, src2, 0)
+}
+func (a *Asm) VMax3U32(vdst, src0, src1, src2 uint32) {
+	a.vop3(0x21E, vdst, src0, src1, src2, 0)
+}
+func (a *Asm) VMin3NumF32(vdst, src0, src1, src2 uint32) {
+	a.vop3(0x229, vdst, src0, src1, src2, 0)
+}
+func (a *Asm) VMax3NumF32(vdst, src0, src1, src2 uint32) {
+	a.vop3(0x22A, vdst, src0, src1, src2, 0)
+}
+func (a *Asm) VAdd3U32(vdst, src0, src1, src2 uint32) {
+	a.vop3(0x255, vdst, src0, src1, src2, 0)
+}
+func (a *Asm) VLshlOrB32(vdst, src0, src1, src2 uint32) {
+	a.vop3(0x256, vdst, src0, src1, src2, 0)
+}
+func (a *Asm) VAndOrB32Lit(vdst, src0, lit, src2 uint32) {
+	a.vop3(0x257, vdst, src0, SrcLit, src2, 0)
+	a.emit(lit)
+}
+func (a *Asm) VMadCoU64U32(vdst, sdst, src0, src1, src2 uint32) {
+	a.vop3b(0x2FE, vdst, sdst, src0, src1, src2)
+}
 
 func (a *Asm) VMulLoU32(vdst, src0, src1 uint32) { a.vop3(0x32C, vdst, src0, src1, 0x80, 0) }
 func (a *Asm) VMulLoU32Lit(vdst, src0, lit uint32) {
@@ -925,6 +950,32 @@ func (a *Asm) DSLoadI16(vdst, vaddr uint32, off uint16)  { a.ds(0x3B, vdst, vadd
 func (a *Asm) DSLoadU16(vdst, vaddr uint32, off uint16)  { a.ds(0x3C, vdst, vaddr, 0, 0, off) }
 func (a *Asm) DSLoadB64(vdst, vaddr uint32, off uint16)  { a.ds(0x76, vdst, vaddr, 0, 0, off) }
 func (a *Asm) DSLoadB128(vdst, vaddr uint32, off uint16) { a.ds(0xFF, vdst, vaddr, 0, 0, off) }
+
+// 2-address LDS ops (gfx1201). off0/off1 are scaled by element size (B32: 4B, Stride64 B32: 256B, B64: 8B, Stride64 B64: 512B).
+func (a *Asm) DSLoad2AddrB32(vdst, vaddr uint32, off0, off1 uint8) {
+	a.ds(0x37, vdst, vaddr, 0, 0, uint16(off0)|(uint16(off1)<<8))
+}
+func (a *Asm) DSLoad2AddrStride64B32(vdst, vaddr uint32, off0, off1 uint8) {
+	a.ds(0x38, vdst, vaddr, 0, 0, uint16(off0)|(uint16(off1)<<8))
+}
+func (a *Asm) DSLoad2AddrB64(vdst, vaddr uint32, off0, off1 uint8) {
+	a.ds(0x77, vdst, vaddr, 0, 0, uint16(off0)|(uint16(off1)<<8))
+}
+func (a *Asm) DSLoad2AddrStride64B64(vdst, vaddr uint32, off0, off1 uint8) {
+	a.ds(0x78, vdst, vaddr, 0, 0, uint16(off0)|(uint16(off1)<<8))
+}
+func (a *Asm) DSStore2AddrB32(vaddr, vdata0, vdata1 uint32, off0, off1 uint8) {
+	a.ds(0x0E, 0, vaddr, vdata0, vdata1, uint16(off0)|(uint16(off1)<<8))
+}
+func (a *Asm) DSStore2AddrStride64B32(vaddr, vdata0, vdata1 uint32, off0, off1 uint8) {
+	a.ds(0x0F, 0, vaddr, vdata0, vdata1, uint16(off0)|(uint16(off1)<<8))
+}
+func (a *Asm) DSStore2AddrB64(vaddr, vdata0, vdata1 uint32, off0, off1 uint8) {
+	a.ds(0x4E, 0, vaddr, vdata0, vdata1, uint16(off0)|(uint16(off1)<<8))
+}
+func (a *Asm) DSStore2AddrStride64B64(vaddr, vdata0, vdata1 uint32, off0, off1 uint8) {
+	a.ds(0x4F, 0, vaddr, vdata0, vdata1, uint16(off0)|(uint16(off1)<<8))
+}
 
 func (a *Asm) DSBpermuteB32(vdst, vaddr, vdata uint32) { a.ds(0xB3, vdst, vaddr, vdata, 0, 0) }
 func (a *Asm) DSSwizzleB32(vdst, vaddr uint32, swizzleMask uint16) {
