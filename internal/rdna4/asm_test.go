@@ -409,3 +409,56 @@ func TestBuildMultiHSACOAndInspectKD(t *testing.T) {
 		t.Fatalf("multi-kernel disassembly missing symbols:\n%s", dis)
 	}
 }
+
+func TestAsmSub3WaitDelayDeallocEncodings(t *testing.T) {
+	a := NewAsm()
+	a.SDelayAlu(MakeDelayAlu(DelayVALUDep1, DelaySkipNext, DelayVALUDep2))
+	a.SDelayAlu(MakeDelayAlu(DelayTrans32Dep1, DelaySkipSame, DelayNone))
+	a.SWaitLoadCntDSCnt(2, 3)
+	a.SWaitStoreCntDSCnt(1, 2)
+	a.SWaitAlu(WaitAluDepCtrSASDst0)
+	a.SWaitAlu(WaitAluDepCtrVMVSrc0)
+	a.SWaitAlu(MakeWaitAlu(1, 7, 1))
+	a.SSendMsg(MsgDeallocVGPRs)
+	a.SEndPgm()
+	words, err := a.Finalize()
+	if err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	want := []uint32{
+		0xBF870111, // s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_2)
+		0xBF870005, // s_delay_alu instid0(TRANS32_DEP_1)
+		0xBFC80203, // s_wait_loadcnt_dscnt 0x203
+		0xBFC90102, // s_wait_storecnt_dscnt 0x102
+		0xBF88FF9E, // s_wait_alu depctr_sa_sdst(0)
+		0xBF88FF83, // s_wait_alu depctr_vm_vsrc(0)
+		0xBF881F9F, // s_wait_alu depctr_va_vdst(1)
+		0xBFB60003, // s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)
+		0xBFB00000, // s_endpgm
+	}
+	if len(words) != len(want) {
+		t.Fatalf("word count mismatch: got %d want %d", len(words), len(want))
+	}
+	for i := range want {
+		if words[i] != want[i] {
+			t.Errorf("word[%d] = 0x%08x, want 0x%08x", i, words[i], want[i])
+		}
+	}
+
+	elf := BuildHSACO(KernelSpec{Name: "sub3_enc", VGPRCount: 8, SGPRCount: 16, Code: words})
+	dis := disassembleHSACO(t, elf)
+	for _, s := range []string{
+		"s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_2)",
+		"s_delay_alu instid0(TRANS32_DEP_1)",
+		"s_wait_loadcnt_dscnt 0x203",
+		"s_wait_storecnt_dscnt 0x102",
+		"s_wait_alu depctr_sa_sdst(0)",
+		"s_wait_alu depctr_vm_vsrc(0)",
+		"s_wait_alu depctr_va_vdst(1)",
+		"s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)",
+	} {
+		if !strings.Contains(dis, s) {
+			t.Errorf("missing disassembled instruction %q\nfull disassembly:\n%s", s, dis)
+		}
+	}
+}

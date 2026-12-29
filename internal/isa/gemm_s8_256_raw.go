@@ -723,8 +723,7 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 
 				a.Label(fmt.Sprintf("f32v4_acc_%d_%d_%d", hm, half, rBlk))
 				a.GlobalLoadB128(84, 79, sYLo, 0)
-				a.SWaitDSCnt(0)
-				a.SWaitLoadCnt(0)
+				a.SWaitLoadCntDSCnt(0, 0)
 				a.VAddF32(80, rdna4.VReg(80), 84)
 				a.VAddF32(81, rdna4.VReg(81), 85)
 				a.VAddF32(82, rdna4.VReg(82), 86)
@@ -908,7 +907,7 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 	}
 
 	a.Label("epilog_done")
-	a.SWaitStoreCnt(0)
+	rdna4.EmitDeallocVGPRsEpilogue(a, true)
 	a.Label("early_exit")
 	a.SEndPgm()
 

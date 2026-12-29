@@ -218,9 +218,56 @@ func (a *Asm) SCBranchExecNZ(label string) { a.branch(0xBFA60000, label) }
 // RDNA4 Synchronization, Wait Counters, Clauses & Control
 // =========================================================================
 
+// s_delay_alu instid / instskip constants (gfx1201).
+const (
+	DelayNone        uint16 = 0
+	DelayVALUDep1    uint16 = 1
+	DelayVALUDep2    uint16 = 2
+	DelayVALUDep3    uint16 = 3
+	DelayVALUDep4    uint16 = 4
+	DelayTrans32Dep1 uint16 = 5
+	DelayTrans32Dep2 uint16 = 6
+	DelayTrans32Dep3 uint16 = 7
+	DelaySALUCycle1  uint16 = 9
+	DelaySALUCycle2  uint16 = 10
+	DelaySALUCycle3  uint16 = 11
+
+	DelaySkipSame uint16 = 0
+	DelaySkipNext uint16 = 1
+	DelaySkip1    uint16 = 2
+	DelaySkip2    uint16 = 3
+	DelaySkip3    uint16 = 4
+	DelaySkip4    uint16 = 5
+)
+
+// MakeDelayAlu packs instid0, instskip, and instid1 for s_delay_alu (0xBF87).
+func MakeDelayAlu(instID0, instSkip, instID1 uint16) uint16 {
+	return (instID0 & 0xF) | ((instSkip & 0x7) << 4) | ((instID1 & 0xF) << 7)
+}
+
+// s_wait_alu depctr masks and s_sendmsg constants (gfx1201).
+const (
+	WaitAluNoWait        uint16 = 0xFF9F
+	WaitAluDepCtrSASDst0 uint16 = 0xFF9E // depctr_sa_sdst(0)
+	WaitAluDepCtrVMVSrc0 uint16 = 0xFF83 // depctr_vm_vsrc(0)
+
+	MsgDeallocVGPRs uint16 = 3
+)
+
+// MakeWaitAlu packs depctr_va_vdst (0..15), depctr_vm_vsrc (0..7), and depctr_sa_sdst (0..1)
+// for s_wait_alu (0xBF88), keeping all other dependency counters at max (no-wait).
+func MakeWaitAlu(vaVdst, vmVsrc, saSdst uint16) uint16 {
+	v := WaitAluNoWait &^ (0xF000 | 0x001C | 0x0001)
+	v |= (vaVdst & 0xF) << 12
+	v |= (vmVsrc & 0x7) << 2
+	v |= saSdst & 0x1
+	return v
+}
+
 func (a *Asm) SNop(n uint16)          { a.emit(0xBF800000 | uint32(n&0xF)) }
 func (a *Asm) SSleep(n uint16)        { a.emit(0xBF830000 | uint32(n&0x7F)) }
 func (a *Asm) SClause(nMinus1 uint16) { a.emit(0xBF850000 | uint32(nMinus1&0x3F)) }
+func (a *Asm) SDelayAlu(simm uint16)  { a.emit(0xBF870000 | uint32(simm)) }
 func (a *Asm) SWaitAlu(simm uint16)   { a.emit(0xBF880000 | uint32(simm)) }
 func (a *Asm) SBarrierSignal()        { a.emit(0xBE804EC1) } // s_barrier_signal -1
 func (a *Asm) SBarrierWait()          { a.emit(0xBF94FFFF) } // s_barrier_wait -1
@@ -230,10 +277,29 @@ func (a *Asm) SBarrier() {
 }
 func (a *Asm) SEndPgm()               { a.emit(0xBFB00000) }
 func (a *Asm) SSetPrio(p uint16)      { a.emit(0xBFB50000 | uint32(p&3)) }
+func (a *Asm) SSendMsg(msg uint16)    { a.emit(0xBFB60000 | uint32(msg)) }
 func (a *Asm) SWaitLoadCnt(n uint16)  { a.emit(0xBFC00000 | uint32(n)) }
 func (a *Asm) SWaitStoreCnt(n uint16) { a.emit(0xBFC10000 | uint32(n)) }
 func (a *Asm) SWaitDSCnt(n uint16)    { a.emit(0xBFC60000 | uint32(n)) }
 func (a *Asm) SWaitKMCnt(n uint16)    { a.emit(0xBFC70000 | uint32(n)) }
+func (a *Asm) SWaitLoadCntDSCnt(loadCnt, dsCnt uint16) {
+	a.emit(0xBFC80000 | ((uint32(loadCnt) & 0x3F) << 8) | (uint32(dsCnt) & 0x3F))
+}
+func (a *Asm) SWaitStoreCntDSCnt(storeCnt, dsCnt uint16) {
+	a.emit(0xBFC90000 | ((uint32(storeCnt) & 0x3F) << 8) | (uint32(dsCnt) & 0x3F))
+}
+
+// EmitDeallocVGPRsEpilogue releases VGPRs before waiting on stores and exiting.
+// No VGPR may be read or written after SSendMsg(MsgDeallocVGPRs).
+func EmitDeallocVGPRsEpilogue(a *Asm, hasDS bool) {
+	if hasDS {
+		a.SWaitDSCnt(0)
+	}
+	a.SWaitAlu(WaitAluDepCtrVMVSrc0)
+	a.SSendMsg(MsgDeallocVGPRs)
+	a.SWaitStoreCnt(0)
+	a.SEndPgm()
+}
 
 // =========================================================================
 // Vector ALU: VOP1 (32-bit, or 64-bit with literal)

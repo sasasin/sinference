@@ -1191,8 +1191,7 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 	a.DSLoadB64(vSmU+2, vT5, ldsSign16)
 	a.DSLoadB128(vXPK0, vXOff, ldsX)
 
-	a.SWaitDSCnt(0)
-	a.SWaitLoadCnt(0)
+	a.SWaitLoadCntDSCnt(0, 0)
 	for wi := uint32(0); wi < 4; wi++ {
 		a.VXorB32(vCurLutG+wi, rdna4.VReg(vCurLutG+wi), vSmG+wi)
 		a.VXorB32(vCurLutU+wi, rdna4.VReg(vCurLutU+wi), vSmU+wi)

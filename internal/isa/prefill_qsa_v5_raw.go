@@ -408,10 +408,15 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	// Helper: exact IEEE-754 FDiv(numSrc, vDen) -> vDst using 3 scratch VGPRs (s0, s1, s2)
 	emitExactDiv := func(vDst, numSrc, vDen, r, errV, q uint32) {
 		a.VRcpF32(r, rdna4.VReg(vDen))
+		a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayTrans32Dep1, rdna4.DelaySkipSame, rdna4.DelayNone))
 		a.VFmaF32Mod(errV, rdna4.VReg(vDen), rdna4.VReg(r), rdna4.SFltPos1, rdna4.NegSrc0)
+		a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayVALUDep1, rdna4.DelaySkipSame, rdna4.DelayNone))
 		a.VFmaF32(r, rdna4.VReg(errV), rdna4.VReg(r), rdna4.VReg(r))
+		a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayVALUDep1, rdna4.DelaySkipSame, rdna4.DelayNone))
 		a.VMulF32(q, numSrc, r)
+		a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayVALUDep1, rdna4.DelaySkipSame, rdna4.DelayNone))
 		a.VFmaF32Mod(errV, rdna4.VReg(vDen), rdna4.VReg(q), numSrc, rdna4.NegSrc0)
+		a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayVALUDep1, rdna4.DelaySkipSame, rdna4.DelayNone))
 		a.VFmaF32(vDst, rdna4.VReg(errV), rdna4.VReg(r), rdna4.VReg(q))
 	}
 
@@ -1527,16 +1532,20 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 		a.SClause(1)
 		a.DSLoadB128(vW1+0, vW3+1, ldsKV)
 		a.DSLoadB128(vW1+4, vW3+1, ldsKV+16)
-		a.SWaitLoadCnt(0)
-		a.SWaitDSCnt(0)
+		a.SWaitLoadCntDSCnt(0, 0)
 
 		// o[j] = a[j] * sigmoid(g[j]) (exact IEEE-754 FDiv matching IR!)
 		for j := uint32(0); j < 8; j++ {
 			a.VMulF32(vW4+0, sB0, vW0+j)
+			a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayVALUDep1, rdna4.DelaySkipSame, rdna4.DelayNone))
 			a.VMinNumF32(vW4+0, sBNext, vW4+0)
+			a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayVALUDep1, rdna4.DelaySkipSame, rdna4.DelayNone))
 			a.VExpF32(vW4+0, rdna4.VReg(vW4+0))
+			a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayTrans32Dep1, rdna4.DelaySkipSame, rdna4.DelayNone))
 			a.VAddF32(vW4+0, rdna4.SFltPos1, vW4+0)
+			a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayVALUDep1, rdna4.DelaySkipSame, rdna4.DelayNone))
 			emitExactDiv(vW4+0, rdna4.SFltPos1, vW4+0, vW4+1, vW4+2, vW4+3)
+			a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayVALUDep1, rdna4.DelaySkipSame, rdna4.DelayNone))
 			a.VMulF32(vW1+j, rdna4.VReg(vW1+j), vW4+0)
 		}
 
@@ -1622,8 +1631,7 @@ func BuildQSAPrefillAttnV5RawSpec(name string, isRotated bool) rdna4.KernelSpec 
 	}
 
 	a.Label("epi_done")
-	a.SWaitStoreCnt(0)
-	a.SEndPgm()
+	rdna4.EmitDeallocVGPRsEpilogue(a, true)
 
 	words, err := a.Finalize()
 	if err != nil {

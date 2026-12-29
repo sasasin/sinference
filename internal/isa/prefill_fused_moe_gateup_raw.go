@@ -1775,7 +1775,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		}
 	}
 
-	a.SWaitStoreCnt(0)
+	rdna4.EmitDeallocVGPRsEpilogue(a, true)
 	a.Label("early_exit")
 	a.SEndPgm()
 

@@ -722,7 +722,7 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	}
 
 	a.Label("epi_done")
-	a.SWaitStoreCnt(0)
+	rdna4.EmitDeallocVGPRsEpilogue(a, true)
 	a.Label("early_exit")
 	a.SEndPgm()
 

@@ -1012,8 +1012,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	for rs := uint32(0); rs < 4; rs++ {
 		a.DSLoadB32(vT0+4+rs, vT0+0, ldsBet+uint16(rs*64))
 	}
-	a.SWaitLoadCnt(0)
-	a.SWaitDSCnt(0)
+	a.SWaitLoadCntDSCnt(0, 0)
 	for rs := uint32(0); rs < 4; rs++ {
 		a.VAddNcU32(vT0+1, rdna4.SImm(rs*16), vRow16)
 		a.VAddNcU32(vT0+1, sT0, vT0+1)
