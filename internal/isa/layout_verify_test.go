@@ -2,7 +2,14 @@ package isa
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
 	"reflect"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/sasasin/sinference/internal/gguf"
@@ -61,6 +68,18 @@ func checkKernelStructLayout(t *testing.T, spec rdna4.KernelSpec, pushConst any)
 	structSize := uint32(rt.Size())
 	if structSize > spec.KernargSize {
 		t.Errorf("kernel %q: PushConst %s size=%d > spec.KernargSize=%d", spec.Name, rt.Name(), structSize, spec.KernargSize)
+	}
+	if len(spec.KernargFields) == 0 {
+		t.Errorf("kernel %q: PushConst %s supplied (%d B) but spec.KernargFields is empty", spec.Name, rt.Name(), structSize)
+	}
+	if spec.DirectUserSGPR > 0 {
+		limit := spec.DirectUserSGPR * 4
+		if structSize > limit {
+			t.Errorf("kernel %q: PushConst %s size=%d > DirectUserSGPR*4=%d", spec.Name, rt.Name(), structSize, limit)
+		}
+		if spec.KernargSize > limit {
+			t.Errorf("kernel %q: spec.KernargSize=%d > DirectUserSGPR*4=%d", spec.Name, spec.KernargSize, limit)
+		}
 	}
 	fields := make(map[uint32]structFieldInfo)
 	flattenStructFields(rt, 0, fields)
@@ -310,10 +329,19 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 		add(MatVecQ6_K_BatchSpec(bt), MatVecPushConst{})
 	}
 	add(MatVecQ4_0_SoA_T1Spec(), MatVecPushConst{})
+	add(BuildMatVecQ6KT1FastSpec(2), MatVecPushConst{})
+	add(BuildMatVecQ6KT1FastSpec(4), MatVecPushConst{})
+	add(BuildMatVecQ6KT1FastSpec(8), MatVecPushConst{})
+	add(MatVecQ6_K_CoopFP16V2_16RSpec(), MatVecCoopPushConst{})
 	add(MatVecQ6_K_CoopFP16V2Spec(), MatVecCoopPushConst{})
 	add(MatVecQ6_K_CoopFP16V2_32RSpec(), MatVecCoopPushConst{})
+	add(MatVecQ6_K_CoopWMMA64Spec(), MatVecCoopPushConst{})
+	add(MatVecQ6_K_CoopWMMA16Spec(), MatVecCoopPushConst{})
 	add(MatVecQ8_0_SoA_CoopFP16V3Spec(), MatVecCoopPushConst{})
 	add(MatVecQ8_0_SoA_CoopFP16V4Spec(), MatVecCoopPushConst{})
+	add(BuildMoEUniqGateUpV2IQ2SVDotRawSpec(4), BatchMultiExpertPushConst{})
+	add(BuildMoEUniqDownV2IQ4NLFastRawSpec(8), BatchMultiExpertPushConst{})
+	add(BuildMoEUniqDownV2Q20FastRawSpec(4, true), BatchMultiExpertPushConst{})
 
 	for _, qt := range []gguf.TensorType{
 		gguf.TypeQ2_0, gguf.TypeIQ2_XXS, gguf.TypeIQ2_S, gguf.TypeIQ4_NL, gguf.TypeQ8_0,
@@ -387,4 +415,80 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 		})
 	}
 	t.Logf("Verified PushConst layout & hardware limits across %d kernel specs", len(entries))
+}
+
+func TestLayoutVerifyCoversAllProdSpecs(t *testing.T) {
+	root := filepath.Join("..", "..")
+	fset := token.NewFileSet()
+
+	used := make(map[string]bool)
+	for _, dir := range []string{"internal/engine", "internal/prefill", "internal/vision", "cmd"} {
+		base := filepath.Join(root, dir)
+		err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			f, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				return err
+			}
+			ast.Inspect(f, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				pkg, ok := sel.X.(*ast.Ident)
+				if ok && pkg.Name == "isa" && strings.HasSuffix(sel.Sel.Name, "Spec") {
+					used[sel.Sel.Name] = true
+				}
+				return true
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", base, err)
+		}
+	}
+
+	selfFile, err := parser.ParseFile(fset, "layout_verify_test.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse layout_verify_test.go: %v", err)
+	}
+	tested := make(map[string]bool)
+	for _, decl := range selfFile.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "TestPushConstLayoutAllKernels" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok && strings.HasSuffix(id.Name, "Spec") {
+				tested[id.Name] = true
+			}
+			return true
+		})
+	}
+
+	var missing []string
+	for name := range used {
+		if !tested[name] {
+			missing = append(missing, name)
+		}
+	}
+	sort.Strings(missing)
+	if len(missing) > 0 {
+		t.Fatalf("production *Spec functions missing from TestPushConstLayoutAllKernels (%d): %s",
+			len(missing), strings.Join(missing, ", "))
+	}
+	t.Logf("All %d production isa.*Spec constructors are covered by TestPushConstLayoutAllKernels", len(used))
 }

@@ -682,6 +682,18 @@ func (q *Queue) RingInfo() (QueueRingInfo, error) {
 	if C.hsa_rt_queue_get_ring_info(q.ptr, &ri) != 0 {
 		return QueueRingInfo{}, fmt.Errorf("hsa.Queue.RingInfo failed")
 	}
+	if ri.base_address == 0 {
+		return QueueRingInfo{}, fmt.Errorf("hsa.Queue.RingInfo: invalid base_address=0")
+	}
+	if ri.size == 0 || (ri.size&(ri.size-1)) != 0 {
+		return QueueRingInfo{}, fmt.Errorf("hsa.Queue.RingInfo: invalid non-power-of-two size=%d", ri.size)
+	}
+	if ri.write_dispatch_id_addr == 0 || ri.read_dispatch_id_addr == 0 {
+		return QueueRingInfo{}, fmt.Errorf("hsa.Queue.RingInfo: invalid dispatch id pointers (w=0x%x r=0x%x)", ri.write_dispatch_id_addr, ri.read_dispatch_id_addr)
+	}
+	if ri.doorbell_signal_handle == 0 {
+		return QueueRingInfo{}, fmt.Errorf("hsa.Queue.RingInfo: invalid doorbell_signal_handle=0")
+	}
 	return QueueRingInfo{
 		BaseAddress:         uint64(ri.base_address),
 		Size:                uint32(ri.size),
