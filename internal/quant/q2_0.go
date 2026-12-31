@@ -64,134 +64,85 @@ func F32ToBF16(f float32) uint16 {
 // Searches both d > 0 (codebook {-d, 0, +d, +2d}) and d < 0 (codebook {-2|d|, -|d|, 0, +|d|})
 // with alternating Lloyd-Max coordinate descent and selects the candidate with minimum exact MSE
 // after FP16 scale quantization.
+func quantizeQ2_0Code(v float32) (uint8, float32) {
+	switch {
+	case v < -0.5:
+		return 0, -1
+	case v < 0.5:
+		return 1, 0
+	case v < 1.5:
+		return 2, 1
+	default:
+		return 3, 2
+	}
+}
+
+func refineQ2_0Candidate(x []float32, dInit float32, qCur *[64]uint8) (uint16, float32, bool) {
+	d := dInit
+	if d == 0 {
+		return 0, 0, false
+	}
+	for range 5 {
+		invD := 1.0 / d
+		var num, den float32
+		for i := range 64 {
+			_, k := quantizeQ2_0Code(x[i] * invD)
+			num += x[i] * k
+			den += k * k
+		}
+		if den == 0 {
+			break
+		}
+		dNew := num / den
+		if dNew == 0 {
+			break
+		}
+		if math.Abs(float64(dNew-d)) <= 1e-6*math.Abs(float64(d)) {
+			d = dNew
+			break
+		}
+		d = dNew
+	}
+	d16 := F32ToFP16(d)
+	dq := FP16ToF32(d16)
+	if dq == 0 {
+		return 0, 0, false
+	}
+	invDQ := 1.0 / dq
+	var errSum float32
+	for i := range 64 {
+		q, k := quantizeQ2_0Code(x[i] * invDQ)
+		qCur[i] = q
+		diff := x[i] - dq*k
+		errSum += diff * diff
+	}
+	return d16, errSum, true
+}
+
 func QuantizeQ2_0Block(x []float32, dst []byte) {
-	var minV, maxV float32
+	minV, maxV := x[0], x[0]
 	var sumSq float32
-	minV = x[0]
-	maxV = x[0]
 	for i := range 64 {
 		v := x[i]
-		if v < minV {
-			minV = v
-		}
-		if v > maxV {
-			maxV = v
-		}
+		minV = min(minV, v)
+		maxV = max(maxV, v)
 		sumSq += v * v
 	}
 	if minV == 0 && maxV == 0 {
-		for i := range 18 {
-			dst[i] = 0
-		}
+		clear(dst[:18])
 		return
 	}
-
 	rms := float32(math.Sqrt(float64(sumSq) / 64.0))
-	dPosRange := maxV * 0.5
-	if -minV > dPosRange {
-		dPosRange = -minV
-	}
-	dNegRange := -minV * 0.5
-	if maxV > dNegRange {
-		dNegRange = maxV
-	}
-
-	// Evaluate 4 initializations: positive/negative range-based and RMS-based scales.
-	inits := [4]float32{
-		dPosRange,
-		-dNegRange,
-		0.85 * rms,
-		-0.85 * rms,
-	}
-
+	inits := [4]float32{max(maxV*0.5, -minV), -max(-minV*0.5, maxV), 0.85 * rms, -0.85 * rms}
 	var bestD16 uint16
-	var bestQ [64]uint8
+	var bestQ, qCur [64]uint8
 	bestErr := float32(math.MaxFloat32)
-
-	var qCur [64]uint8
 	for _, dInit := range inits {
-		d := dInit
-		if d == 0 {
-			continue
-		}
-		for range 5 {
-			invD := 1.0 / d
-			var num, den float32
-			for i := range 64 {
-				v := x[i] * invD
-				var k float32
-				switch {
-				case v < -0.5:
-					k = -1
-
-				case v < 0.5:
-					k = 0
-
-				case v < 1.5:
-					k = 1
-
-				default:
-					k = 2
-
-				}
-				num += x[i] * k
-				den += k * k
-			}
-			if den == 0 {
-				break
-			}
-			dNew := num / den
-			if dNew == 0 {
-				break
-			}
-			if math.Abs(float64(dNew-d)) <= 1e-6*math.Abs(float64(d)) {
-				d = dNew
-				break
-			}
-			d = dNew
-		}
-
-		// Snap scale to FP16 and compute exact quantized MSE.
-		d16 := F32ToFP16(d)
-		dq := FP16ToF32(d16)
-		if dq == 0 {
-			continue
-		}
-		invDQ := 1.0 / dq
-		var errSum float32
-		for i := range 64 {
-			v := x[i] * invDQ
-			var q uint8
-			var k float32
-			switch {
-			case v < -0.5:
-				q = 0
-				k = -1
-
-			case v < 0.5:
-				q = 1
-				k = 0
-
-			case v < 1.5:
-				q = 2
-				k = 1
-
-			default:
-				q = 3
-				k = 2
-
-			}
-			qCur[i] = q
-			diff := x[i] - dq*k
-			errSum += diff * diff
-		}
-		if errSum < bestErr {
-			bestErr = errSum
-			bestD16 = d16
-			bestQ = qCur
+		d16, errSum, ok := refineQ2_0Candidate(x, dInit, &qCur)
+		if ok && errSum < bestErr {
+			bestErr, bestD16, bestQ = errSum, d16, qCur
 		}
 	}
-
 	binary.LittleEndian.PutUint16(dst[0:2], bestD16)
 	for j := range 16 {
 		dst[2+j] = bestQ[4*j+0] | (bestQ[4*j+1] << 2) | (bestQ[4*j+2] << 4) | (bestQ[4*j+3] << 6)
@@ -368,88 +319,69 @@ func nearestIQ4NL(v float32) uint8 {
 //	blk[2:18] = 16 bytes; low nibble j -> x[j], high nibble j -> x[j+16], decoded as d * kvaluesIQ4NL[q]
 //
 // Evaluates both d > 0 and d < 0 with alternating least-squares refinement and picks the minimum exact MSE.
+func refineIQ4NLCandidate(x []float32, dInit float32, qCur *[32]uint8) (uint16, float32, bool) {
+	d := dInit
+	if d == 0 {
+		return 0, 0, false
+	}
+	for range 4 {
+		invD := 1.0 / d
+		var num, den float32
+		for i := range 32 {
+			q := nearestIQ4NL(x[i] * invD)
+			c := float32(kvaluesIQ4NL[q])
+			num += x[i] * c
+			den += c * c
+		}
+		if den == 0 {
+			break
+		}
+		dNew := num / den
+		if dNew == 0 {
+			break
+		}
+		if math.Abs(float64(dNew-d)) <= 1e-5*math.Abs(float64(d)) {
+			d = dNew
+			break
+		}
+		d = dNew
+	}
+	d16 := F32ToFP16(d)
+	dq := FP16ToF32(d16)
+	if dq == 0 {
+		return 0, 0, false
+	}
+	invDQ := 1.0 / dq
+	var errSum float32
+	for i := range 32 {
+		q := nearestIQ4NL(x[i] * invDQ)
+		qCur[i] = q
+		diff := x[i] - dq*float32(kvaluesIQ4NL[q])
+		errSum += diff * diff
+	}
+	return d16, errSum, true
+}
+
 func QuantizeIQ4_NLBlock(x []float32, dst []byte) {
-	var minV, maxV float32
-	minV = x[0]
-	maxV = x[0]
+	minV, maxV := x[0], x[0]
 	for i := 1; i < 32; i++ {
-		if x[i] < minV {
-			minV = x[i]
-		}
-		if x[i] > maxV {
-			maxV = x[i]
-		}
+		minV = min(minV, x[i])
+		maxV = max(maxV, x[i])
 	}
 	if minV == 0 && maxV == 0 {
-		for i := range 18 {
-			dst[i] = 0
-		}
+		clear(dst[:18])
 		return
 	}
-
-	dPos := maxV / 113.0
-	if -minV/127.0 > dPos {
-		dPos = -minV / 127.0
-	}
-	dNeg := -minV / 113.0
-	if maxV/127.0 > dNeg {
-		dNeg = maxV / 127.0
-	}
-	inits := [2]float32{dPos, -dNeg}
-
+	inits := [2]float32{max(maxV/113.0, -minV/127.0), -max(-minV/113.0, maxV/127.0)}
 	var bestD16 uint16
-	var bestQ [32]uint8
+	var bestQ, qCur [32]uint8
 	bestErr := float32(math.MaxFloat32)
-
-	var qCur [32]uint8
 	for _, dInit := range inits {
-		d := dInit
-		if d == 0 {
-			continue
-		}
-		for range 4 {
-			invD := 1.0 / d
-			var num, den float32
-			for i := range 32 {
-				q := nearestIQ4NL(x[i] * invD)
-				c := float32(kvaluesIQ4NL[q])
-				num += x[i] * c
-				den += c * c
-			}
-			if den == 0 {
-				break
-			}
-			dNew := num / den
-			if dNew == 0 {
-				break
-			}
-			if math.Abs(float64(dNew-d)) <= 1e-5*math.Abs(float64(d)) {
-				d = dNew
-				break
-			}
-			d = dNew
-		}
-
-		d16 := F32ToFP16(d)
-		dq := FP16ToF32(d16)
-		if dq == 0 {
-			continue
-		}
-		invDQ := 1.0 / dq
-		var errSum float32
-		for i := range 32 {
-			q := nearestIQ4NL(x[i] * invDQ)
-			qCur[i] = q
-			diff := x[i] - dq*float32(kvaluesIQ4NL[q])
-			errSum += diff * diff
-		}
-		if errSum < bestErr {
-			bestErr = errSum
-			bestD16 = d16
-			bestQ = qCur
+		d16, errSum, ok := refineIQ4NLCandidate(x, dInit, &qCur)
+		if ok && errSum < bestErr {
+			bestErr, bestD16, bestQ = errSum, d16, qCur
 		}
 	}
-
 	binary.LittleEndian.PutUint16(dst[0:2], bestD16)
 	for j := range 16 {
 		dst[2+j] = (bestQ[j] & 0x0F) | ((bestQ[j+16] & 0x0F) << 4)

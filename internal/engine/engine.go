@@ -3369,7 +3369,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 						maps.Copy(winCounts, genCounts)
 					}
 					vr = speculative.VerifyWindowStochastic(
-						winLogits, e.Cfg.VocabSize, drafts, basePos, inThinking, hasThinkTempSplit,
+						winLogits, speculative.VerifyWindowConfig{VocabSize: e.Cfg.VocabSize, Drafts: drafts, BasePos: basePos, InThinking: inThinking, HasThinkingTempSplit: hasThinkTempSplit},
 						func(row []float32, draftTok int32, inThink bool, pos uint64) (bool, int32) {
 							var qDist *isa.DraftDistStep
 							stepIdx := int(pos - (basePos + 1))

@@ -9,21 +9,30 @@ type SamplerFunc func(logits []float32, inThinking bool, pos uint64) int32
 // returning (accepted, emittedToken).
 type StochasticVerifyFunc func(logits []float32, draftTok int32, inThinking bool, pos uint64) (accepted bool, tok int32)
 
+// VerifyWindowConfig groups window layout and thinking-phase parameters for speculative verification.
+type VerifyWindowConfig struct {
+	VocabSize            int
+	Drafts               []int32
+	BasePos              uint64
+	InThinking           bool
+	HasThinkingTempSplit bool
+}
+
 // VerifyWindowStochastic performs exact lossless Leviathan/Chen stochastic speculative verification
 // for a window [baseTok, draft[0], ..., draft[K-1]], preserving exact target marginal distribution p(x)
 // and exact </think> phase temperature boundary truncation (Spec §3.4).
 func VerifyWindowStochastic(
 	logits []float32,
-	vocabSize int,
-	drafts []int32,
-	basePos uint64,
-	inThinking bool,
-	hasThinkingTempSplit bool,
+	cfg VerifyWindowConfig,
 	verify StochasticVerifyFunc,
 	sampleBonus SamplerFunc,
 ) VerifyResult {
+	vocabSize := cfg.VocabSize
+	drafts := cfg.Drafts
+	basePos := cfg.BasePos
+	hasThinkingTempSplit := cfg.HasThinkingTempSplit
 	K := len(drafts)
-	curThinking := inThinking
+	curThinking := cfg.InThinking
 	emitted := make([]int32, 0, K+1)
 
 	for i := range K {
@@ -110,15 +119,15 @@ type VerifyResult struct {
 // hasThinkingTempSplit should be true when ThinkingTemperature >= 0 && ThinkingTemperature != Temperature (Section 3.4).
 func VerifyWindow(
 	logits []float32,
-	vocabSize int,
-	drafts []int32,
-	basePos uint64,
-	inThinking bool,
-	hasThinkingTempSplit bool,
+	cfg VerifyWindowConfig,
 	sample SamplerFunc,
 ) VerifyResult {
+	vocabSize := cfg.VocabSize
+	drafts := cfg.Drafts
+	basePos := cfg.BasePos
+	hasThinkingTempSplit := cfg.HasThinkingTempSplit
 	K := len(drafts)
-	curThinking := inThinking
+	curThinking := cfg.InThinking
 	emitted := make([]int32, 0, K+1)
 
 	for i := range K {

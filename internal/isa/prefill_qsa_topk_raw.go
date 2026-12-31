@@ -287,7 +287,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 		a.VCmpGtU32(rdna4.SImm(8), vT0) // count < 8
 		a.SAndSaveExecB32(sExecSave, rdna4.RegVccLo)
 		a.SCBranchExecZ(lblDone)
-		a.GlobalAtomicAddU32(vOld, vWordOff, vOne, sChosLo, 0, true, rdna4.ScopeDEV)
+		a.GlobalAtomicAddU32(vOld, vWordOff, vOne, sChosLo, rdna4.AtomicOpts{Off: 0, Ret: true, Scope: rdna4.ScopeDEV})
 		a.SWaitLoadCnt(0)
 		a.SCmpEqU32(sHasUsedBits, rdna4.SImm(0))
 		a.SCBranchSCC1(lblDone)
@@ -298,7 +298,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 		a.VLshlrevB32(vWordOff, rdna4.SImm(2), vWordOff)
 		a.VAndB32(vBitMask, rdna4.SImm(31), vPage)
 		a.VLshlrevB32(vBitMask, rdna4.VReg(vBitMask), vOne)
-		a.GlobalAtomicOrB32(0, vWordOff, vBitMask, sUsedLo, 0, false, rdna4.ScopeDEV)
+		a.GlobalAtomicOrB32(0, vWordOff, vBitMask, sUsedLo, rdna4.AtomicOpts{Off: 0, Ret: false, Scope: rdna4.ScopeDEV})
 		a.SBranch(lblDone)
 
 		// Non-refcount usedBits path
@@ -316,7 +316,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 		a.VCmpEqU32(rdna4.SImm(0), vT0)
 		a.SAndSaveExecB32(sTmp0, rdna4.RegVccLo)
 		a.SCBranchExecZ(lblDone)
-		a.GlobalAtomicOrB32(0, vWordOff, vBitMask, sUsedLo, 0, false, rdna4.ScopeDEV)
+		a.GlobalAtomicOrB32(0, vWordOff, vBitMask, sUsedLo, rdna4.AtomicOpts{Off: 0, Ret: false, Scope: rdna4.ScopeDEV})
 
 		a.Label(lblDone)
 		a.SMovB32(rdna4.RegExecLo, sExecSave)

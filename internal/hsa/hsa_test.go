@@ -35,7 +35,7 @@ func buildTestKernels() []byte {
 	a2.SCBranchExecZ("done")
 	a2.VMovB32(2, rdna4.SImm(0))
 	a2.VMovB32(1, rdna4.SImm(1))
-	a2.GlobalAtomicAddU32(3, 2, 1, 2, 0, true, rdna4.ScopeDEV)
+	a2.GlobalAtomicAddU32(3, 2, 1, 2, rdna4.AtomicOpts{Off: 0, Ret: true, Scope: rdna4.ScopeDEV})
 	a2.SWaitLoadCnt(0)
 	a2.Label("done")
 	a2.SEndPgm()

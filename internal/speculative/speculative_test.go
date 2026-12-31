@@ -95,13 +95,13 @@ func TestVerifyWindowLosslessAndThinkBoundary(t *testing.T) {
 	}
 
 	// Case 1: All 3 drafts accepted + bonus token
-	res1 := VerifyWindow(makeLogits([]int32{2, 3, 4, 7}), vocab, []int32{2, 3, 4}, 10, false, false, greedy)
+	res1 := VerifyWindow(makeLogits([]int32{2, 3, 4, 7}), VerifyWindowConfig{VocabSize: vocab, Drafts: []int32{2, 3, 4}, BasePos: 10}, greedy)
 	if res1.CommitCount != 4 || res1.LastRIndex != 3 || !reflect.DeepEqual(res1.EmittedTokens, []int32{2, 3, 4, 7}) {
 		t.Fatalf("case 1 failed: %+v", res1)
 	}
 
 	// Case 2: Rejection at draft[1]
-	res2 := VerifyWindow(makeLogits([]int32{2, 9, 4, 7}), vocab, []int32{2, 3, 4}, 10, false, false, greedy)
+	res2 := VerifyWindow(makeLogits([]int32{2, 9, 4, 7}), VerifyWindowConfig{VocabSize: vocab, Drafts: []int32{2, 3, 4}, BasePos: 10}, greedy)
 	if res2.CommitCount != 2 || res2.LastRIndex != 1 || !reflect.DeepEqual(res2.EmittedTokens, []int32{2, 9}) {
 		t.Fatalf("case 2 failed: %+v", res2)
 	}
@@ -122,7 +122,7 @@ func TestVerifyWindowLosslessAndThinkBoundary(t *testing.T) {
 	lg[0*vocab+0] = 999
 	lg[1*vocab+1] = 11
 	lg[1*vocab+2] = 22
-	res3 := VerifyWindow(lg, vocab, []int32{thinkEnd, 22, 33}, 100, true, true, sampleThink)
+	res3 := VerifyWindow(lg, VerifyWindowConfig{VocabSize: vocab, Drafts: []int32{thinkEnd, 22, 33}, BasePos: 100, InThinking: true, HasThinkingTempSplit: true}, sampleThink)
 	if !res3.TruncatedAtThinkEnd || res3.CommitCount != 2 || res3.EndThinking != false || !reflect.DeepEqual(res3.EmittedTokens, []int32{thinkEnd, 11}) {
 		t.Fatalf("case 3 </think> boundary failed: %+v", res3)
 	}

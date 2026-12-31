@@ -93,25 +93,25 @@ func (c *compiler) emitGlobalAtomic(in *Inst) {
 	}
 	switch in.ImmU32 {
 	case AtomicAddU32:
-		a.GlobalAtomicAddU32(c.vr(in.Dst), vt0, valR, rdna4.VGlobalSAddrOff, 0, true, scope)
+		a.GlobalAtomicAddU32(c.vr(in.Dst), vt0, valR, rdna4.VGlobalSAddrOff, rdna4.AtomicOpts{Off: 0, Ret: true, Scope: scope})
 		a.SWaitLoadCnt(0)
 	case AtomicAddF32:
-		a.GlobalAtomicAddF32(0, vt0, valR, rdna4.VGlobalSAddrOff, 0, false, scope)
+		a.GlobalAtomicAddF32(0, vt0, valR, rdna4.VGlobalSAddrOff, rdna4.AtomicOpts{Off: 0, Ret: false, Scope: scope})
 		a.SWaitStoreCnt(0)
 	case AtomicOrU32:
-		a.GlobalAtomicOrB32(c.vr(in.Dst), vt0, valR, rdna4.VGlobalSAddrOff, 0, true, scope)
+		a.GlobalAtomicOrB32(c.vr(in.Dst), vt0, valR, rdna4.VGlobalSAddrOff, rdna4.AtomicOpts{Off: 0, Ret: true, Scope: scope})
 		a.SWaitLoadCnt(0)
 	case AtomicMaxU32:
-		a.GlobalAtomicMaxU32(c.vr(in.Dst), vt0, valR, rdna4.VGlobalSAddrOff, 0, true, scope)
+		a.GlobalAtomicMaxU32(c.vr(in.Dst), vt0, valR, rdna4.VGlobalSAddrOff, rdna4.AtomicOpts{Off: 0, Ret: true, Scope: scope})
 		a.SWaitLoadCnt(0)
 	case AtomicExchangeU32:
-		a.GlobalAtomicSwapB32(c.vr(in.Dst), vt0, valR, rdna4.VGlobalSAddrOff, 0, true, scope)
+		a.GlobalAtomicSwapB32(c.vr(in.Dst), vt0, valR, rdna4.VGlobalSAddrOff, rdna4.AtomicOpts{Off: 0, Ret: true, Scope: scope})
 		a.SWaitLoadCnt(0)
 	case AtomicCmpSwapU32:
 		vt2 := c.vt(2)
 		a.VMovB32(vt2, rdna4.VReg(valR))
 		a.VMovB32(vt2+1, rdna4.VReg(c.valV(in.Args[3], 10)))
-		a.GlobalAtomicCmpSwapB32(c.vr(in.Dst), vt0, vt2, rdna4.VGlobalSAddrOff, 0, true, scope)
+		a.GlobalAtomicCmpSwapB32(c.vr(in.Dst), vt0, vt2, rdna4.VGlobalSAddrOff, rdna4.AtomicOpts{Off: 0, Ret: true, Scope: scope})
 		a.SWaitLoadCnt(0)
 	}
 }

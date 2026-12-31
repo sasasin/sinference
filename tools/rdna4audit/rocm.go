@@ -240,7 +240,7 @@ func methodNameToMnemonic(name string) string {
 
 func collectImplementedMnemonics(repoRoot string) (map[string]bool, error) {
 	impl := make(map[string]bool)
-	asmPath := filepath.Join(repoRoot, "internal", "rdna4", "asm.go")
+	asmPath := filepath.Join(repoRoot, "internal", "rdna4")
 	methods, err := extractAsmMethods(asmPath)
 	if err != nil {
 		return nil, err

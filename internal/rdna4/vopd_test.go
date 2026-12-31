@@ -90,13 +90,13 @@ func TestVOPDBankAndConstraintChecks(t *testing.T) {
 		NewAsm().VDualFmacF32(0, VReg(1), 2, 1, VReg(3), 6)
 	})
 	mustPanic("opY-only opcode in opX", func() {
-		NewAsm().VOPD(VOPDOpAndB32, 0, VReg(1), 2, VOPDOpFmacF32, 1, VReg(3), 4)
+		NewAsm().VOPD(VOPDOp{VOPDOpAndB32, 0, VReg(1), 2}, VOPDOp{VOPDOpFmacF32, 1, VReg(3), 4})
 	})
 	mustPanic("literal 255 in srcX0", func() {
-		NewAsm().VOPD(VOPDOpFmacF32, 0, 255, 2, VOPDOpFmacF32, 1, VReg(3), 4)
+		NewAsm().VOPD(VOPDOp{VOPDOpFmacF32, 0, 255, 2}, VOPDOp{VOPDOpFmacF32, 1, VReg(3), 4})
 	})
 	mustPanic("literal 255 in srcY0", func() {
-		NewAsm().VOPD(VOPDOpFmacF32, 0, VReg(1), 2, VOPDOpFmacF32, 1, 255, 4)
+		NewAsm().VOPD(VOPDOp{VOPDOpFmacF32, 0, VReg(1), 2}, VOPDOp{VOPDOpFmacF32, 1, 255, 4})
 	})
 
 	// Valid edge cases must not panic.

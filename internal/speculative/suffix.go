@@ -124,6 +124,46 @@ func (sd *SuffixDrafter) Append(newToks []int32) {
 	}
 }
 
+func (sd *SuffixDrafter) findMatchingContinuation(tail []int32, minOrder int, maxCont func(n int) int) ([]int32, int) {
+	tailLen := len(tail)
+	for n := tailLen; n >= minOrder; n-- {
+		h := hashNGram(tail[tailLen-n : tailLen])
+		r, ok := sd.index[n][h]
+		if !ok || r.count == 0 {
+			continue
+		}
+		for step := 0; step < int(r.count); step++ {
+			idx := (int(r.head) - 1 - step) & (SuffixMaxWays - 1)
+			endPos := int(r.pos[idx])
+			startPos := endPos + 1 - n
+			if endPos+1 >= len(sd.tokens) || startPos < 0 {
+				continue
+			}
+			if !tokensEqual(sd.tokens[startPos:startPos+n], tail[tailLen-n:tailLen]) {
+				continue
+			}
+			avail := len(sd.tokens) - (endPos + 1)
+			limit := min(avail, maxCont(n))
+			if limit <= 0 {
+				continue
+			}
+			out := make([]int32, limit)
+			copy(out, sd.tokens[endPos+1:endPos+1+limit])
+			return out, n
+		}
+	}
+	return nil, 0
+}
+
+func tokensEqual(a, b []int32) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // DraftAfter proposes continuation tokens given a pending suffix sequence (e.g. [baseTok, mtpDrafts...]),
 // requiring at least minOrder-gram match (default 3) so MTP drafts can be extended for FREE on prompt/context phrases!
 func (sd *SuffixDrafter) DraftAfter(pending []int32, minOrder int, maxExtra int) []int32 {
@@ -142,49 +182,13 @@ func (sd *SuffixDrafter) DraftAfter(pending []int32, minOrder int, maxExtra int)
 		copy(tail[:needHist], sd.tokens[len(sd.tokens)-needHist:])
 		copy(tail[needHist:tailLen], pending)
 	}
-	for n := tailLen; n >= minOrder; n-- {
-		h := hashNGram(tail[tailLen-n : tailLen])
-		r, ok := sd.index[n][h]
-		if !ok || r.count == 0 {
-			continue
+	out, _ := sd.findMatchingContinuation(tail[:tailLen], minOrder, func(n int) int {
+		if n < 4 && maxExtra > 4 {
+			return 4
 		}
-		for step := 0; step < int(r.count); step++ {
-			idx := (int(r.head) - 1 - step) & (SuffixMaxWays - 1)
-			endPos := int(r.pos[idx])
-			if endPos+1 >= len(sd.tokens) {
-				continue
-			}
-			startPos := endPos + 1 - n
-			if startPos < 0 {
-				continue
-			}
-			match := true
-			for j := 0; j < n; j++ {
-				if sd.tokens[startPos+j] != tail[tailLen-n+j] {
-					match = false
-					break
-				}
-			}
-			if !match {
-				continue
-			}
-			avail := len(sd.tokens) - (endPos + 1)
-			limit := maxExtra
-			if n < 4 && limit > 4 {
-				limit = 4
-			}
-			if avail < limit {
-				limit = avail
-			}
-			if limit <= 0 {
-				continue
-			}
-			out := make([]int32, limit)
-			copy(out, sd.tokens[endPos+1:endPos+1+limit])
-			return out
-		}
-	}
-	return nil
+		return maxExtra
+	})
+	return out
 }
 
 // Draft proposes up to maxDraft continuation tokens given the current token history (including the pending baseTok).
@@ -219,54 +223,20 @@ func (sd *SuffixDrafter) DraftWithMinOrder(baseTok int32, minOrder int, maxDraft
 	tail[prevCount] = baseTok
 
 	// Search longest n-gram match first (tailLen .. minOrder)
-	for n := tailLen; n >= minOrder; n-- {
-		h := hashNGram(tail[tailLen-n : tailLen])
-		r, ok := sd.index[n][h]
-		if !ok || r.count == 0 {
-			continue
+	out, matched := sd.findMatchingContinuation(tail[:tailLen], minOrder, func(n int) int {
+		limit := ShortSuffixMaxK
+		if n >= 4 {
+			limit = WideSuffixMaxK
 		}
-		// Pick most recent exact match (verify tokens to avoid hash collision!) with at least 1 continuation token
-		for step := 0; step < int(r.count); step++ {
-			idx := (int(r.head) - 1 - step) & (SuffixMaxWays - 1)
-			endPos := int(r.pos[idx])
-			if endPos+1 >= len(sd.tokens) {
-				continue
-			}
-			startPos := endPos + 1 - n
-			if startPos < 0 {
-				continue
-			}
-			match := true
-			for j := 0; j < n; j++ {
-				if sd.tokens[startPos+j] != tail[tailLen-n+j] {
-					match = false
-					break
-				}
-			}
-			if !match {
-				continue
-			}
-			avail := len(sd.tokens) - (endPos + 1)
-			limit := ShortSuffixMaxK
-			isWide := false
-			if n >= 4 {
-				limit = WideSuffixMaxK
-				isWide = true
-			}
-			if limit > maxDraft {
-				limit = maxDraft
-			}
-			if avail > limit {
-				avail = limit
-			}
-			if avail >= 1 {
-				out := make([]int32, avail)
-				copy(out, sd.tokens[endPos+1:endPos+1+avail])
-				return out, n, isWide
-			}
+		if limit > maxDraft {
+			return maxDraft
 		}
+		return limit
+	})
+	if len(out) == 0 {
+		return nil, 0, false
 	}
-	return nil, 0, false
+	return out, matched, matched >= 4
 }
 
 // ShadowAutomaton predicts deterministic escaped JSON / unified diff continuations from source text in the prompt!
@@ -310,7 +280,7 @@ func (sa *ShadowAutomaton) ensureSourceText() string {
 // DraftJSONOrDiff inspects the trailing generated text; when editing/quoting prompt text inside a JSON string
 // (with \" / \n escapes) or unified diff (+/- lines), proposes up to maxDraft tokens!
 func (sa *ShadowAutomaton) DraftJSONOrDiff(recentTokens []int32, maxDraft int) []int32 {
-	if sa == nil || (!sa.sourceDecoded && len(sa.sourceTokens) == 0) || (sa.sourceDecoded && sa.sourceText == "") || len(recentTokens) < 4 || maxDraft <= 0 {
+	if !sa.canDraft(recentTokens, maxDraft) {
 		return nil
 	}
 	if maxDraft > WideSuffixMaxK {
@@ -324,61 +294,90 @@ func (sa *ShadowAutomaton) DraftJSONOrDiff(recentTokens []int32, maxDraft int) [
 	if len(tail) < 10 {
 		return nil
 	}
-
-	// Mode 1: JSON-escaped substring match (unescape trailing fragment, locate in sourceText, re-escape continuation!)
-	if strings.Contains(tail, `\"`) || strings.Contains(tail, `\n`) {
-		anchor := tail
-		if len(anchor) > 32 {
-			anchor = anchor[len(anchor)-32:]
-		}
-		unesc := unescapeJSONFrag(anchor)
-		if len(unesc) >= 10 {
-			src := sa.ensureSourceText()
-			if idx := strings.LastIndex(src, unesc); idx >= 0 {
-				after := src[idx+len(unesc):]
-				if len(after) > 80 {
-					after = after[:80]
-				}
-				if len(after) >= 4 {
-					escCont := escapeJSONFrag(after)
-					toks := sa.encoder(escCont)
-					if len(toks) > maxDraft {
-						toks = toks[:maxDraft]
-					}
-					if len(toks) >= 2 {
-						return toks
-					}
-				}
-			}
-		}
+	if toks := sa.draftJSONEscape(tail, maxDraft); toks != nil {
+		return toks
 	}
+	return sa.draftUnifiedDiff(tail, maxDraft)
+}
 
-	// Mode 2: Unified diff line continuation (after "\n " or "\n-" or "\n+")
-	if nl := strings.LastIndexByte(tail, '\n'); nl >= 0 && nl+2 < len(tail) {
-		prefix := tail[nl+1]
-		if prefix == ' ' || prefix == '-' || prefix == '+' {
-			frag := tail[nl+2:]
-			if len(frag) >= 8 {
-				src := sa.ensureSourceText()
-				if idx := strings.LastIndex(src, frag); idx >= 0 {
-					after := src[idx+len(frag):]
-					if endNL := strings.IndexByte(after, '\n'); endNL > 0 {
-						cont := after[:endNL+1]
-						if len(cont) >= 4 {
-							toks := sa.encoder(cont)
-							if len(toks) > maxDraft {
-								toks = toks[:maxDraft]
-							}
-							if len(toks) >= 2 {
-								return toks
-							}
-						}
-					}
-				}
-			}
-		}
+func (sa *ShadowAutomaton) canDraft(recentTokens []int32, maxDraft int) bool {
+	if sa == nil || len(recentTokens) < 4 || maxDraft <= 0 {
+		return false
 	}
-	return nil
+	if !sa.sourceDecoded {
+		return len(sa.sourceTokens) > 0
+	}
+	return sa.sourceText != ""
+}
+
+func (sa *ShadowAutomaton) encodeCont(cont string, maxDraft int) []int32 {
+	toks := sa.encoder(cont)
+	if len(toks) > maxDraft {
+		toks = toks[:maxDraft]
+	}
+	if len(toks) < 2 {
+		return nil
+	}
+	return toks
+}
+
+// Mode 1: JSON-escaped substring match (unescape trailing fragment, locate in sourceText, re-escape continuation!)
+func (sa *ShadowAutomaton) draftJSONEscape(tail string, maxDraft int) []int32 {
+	if !strings.Contains(tail, `\"`) && !strings.Contains(tail, `\n`) {
+		return nil
+	}
+	anchor := tail
+	if len(anchor) > 32 {
+		anchor = anchor[len(anchor)-32:]
+	}
+	unesc := unescapeJSONFrag(anchor)
+	if len(unesc) < 10 {
+		return nil
+	}
+	src := sa.ensureSourceText()
+	idx := strings.LastIndex(src, unesc)
+	if idx < 0 {
+		return nil
+	}
+	after := src[idx+len(unesc):]
+	if len(after) > 80 {
+		after = after[:80]
+	}
+	if len(after) < 4 {
+		return nil
+	}
+	return sa.encodeCont(escapeJSONFrag(after), maxDraft)
+}
+
+// Mode 2: Unified diff line continuation (after "\n " or "\n-" or "\n+")
+func (sa *ShadowAutomaton) draftUnifiedDiff(tail string, maxDraft int) []int32 {
+	nl := strings.LastIndexByte(tail, '\n')
+	if nl < 0 || nl+2 >= len(tail) {
+		return nil
+	}
+	prefix := tail[nl+1]
+	if prefix != ' ' && prefix != '-' && prefix != '+' {
+		return nil
+	}
+	frag := tail[nl+2:]
+	if len(frag) < 8 {
+		return nil
+	}
+	src := sa.ensureSourceText()
+	idx := strings.LastIndex(src, frag)
+	if idx < 0 {
+		return nil
+	}
+	after := src[idx+len(frag):]
+	endNL := strings.IndexByte(after, '\n')
+	if endNL <= 0 {
+		return nil
+	}
+	cont := after[:endNL+1]
+	if len(cont) < 4 {
+		return nil
+	}
+	return sa.encodeCont(cont, maxDraft)
 }
 
 func unescapeJSONFrag(s string) string {

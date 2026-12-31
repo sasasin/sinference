@@ -278,7 +278,7 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 		// Partial NeoX RoPE(64) on (v[0], v[1])
 		a.VDualMulF32(vT0, rdna4.VReg(vVBase+0), vCos, vT1, rdna4.VReg(vVBase+1), vSin)
 		a.VDualMulF32(vT2, rdna4.VReg(vVBase+0), vSin, vT3, rdna4.VReg(vVBase+1), vCos)
-		a.VOPD(rdna4.VOPDOpSubF32, vVBase+0, rdna4.VReg(vT0), vT1, rdna4.VOPDOpAddF32, vVBase+1, rdna4.VReg(vT2), vT3)
+		a.VOPD(rdna4.VOPDOp{Op: rdna4.VOPDOpSubF32, Dst: vVBase + 0, Src0: rdna4.VReg(vT0), VSrc1: vT1}, rdna4.VOPDOp{Op: rdna4.VOPDOpAddF32, Dst: vVBase + 1, Src0: rdna4.VReg(vT2), VSrc1: vT3})
 		_ = sNormPair
 	}
 

@@ -790,7 +790,7 @@ func WaitCPUMissSpec() rdna4.KernelSpec {
 	a.VMovB32(3, rdna4.VReg(1))
 	a.SMovB32Lit(6, 0x01000000) // iteration cap (~16.7M polls with s_sleep 4)
 	a.Label("poll")
-	a.GlobalAtomicCmpSwapB32(4, 0, 2, 2, 0, true, rdna4.ScopeSYS) // v4 = seen
+	a.GlobalAtomicCmpSwapB32(4, 0, 2, 2, rdna4.AtomicOpts{Off: 0, Ret: true, Scope: rdna4.ScopeSYS}) // v4 = seen
 	a.SWaitLoadCnt(0)
 	a.VCmpLtU32(rdna4.VReg(4), 1) // vcc_lo = (seen < wantSeq)
 	a.SCBranchVccZ("done")
@@ -802,7 +802,7 @@ func WaitCPUMissSpec() rdna4.KernelSpec {
 	a.Label("done")
 	a.SWaitLoadCnt(0)
 	a.SWaitStoreCnt(0)
-	a.GlobalAtomicSwapB32(5, 0, 4, 2, 64, true, rdna4.ScopeSYS) // v5 = ackPrev (doneU32[16])
+	a.GlobalAtomicSwapB32(5, 0, 4, 2, rdna4.AtomicOpts{Off: 64, Ret: true, Scope: rdna4.ScopeSYS}) // v5 = ackPrev (doneU32[16])
 	a.SWaitLoadCnt(0)
 	a.VXorB32(5, rdna4.VReg(4), 5) // v5 = seen ^ ackPrev
 	a.GlobalStoreB32(0, 5, 4, 60)  // hdr[15] = seen ^ ackPrev
