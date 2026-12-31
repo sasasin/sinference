@@ -398,3 +398,54 @@ func TestScanBoundaryEnvMatchAndStale(t *testing.T) {
 		}
 	}
 }
+
+func TestParseHSARuntimeDisasm(t *testing.T) {
+	affected := `
+00000000001e63b0 <__fmm_release_locked>:
+  1e6511: e8 da f7 00 00  callq 0x1f5cf0 <munmap@plt>
+  1e6527: ff 50 08        callq *0x8(%rax)
+00000000001e6650 <mmap_aperture_release>:
+  1e6673: e8 18 06 01 00  callq 0x1f6c90 <mbind@plt>
+  1e6685: e9 66 f6 00 00  jmp   0x1f5cf0 <munmap@plt>
+`
+	gotAff := parseHSARuntimeDisasm(affected)
+	if gotAff.Status != "affected" || !gotAff.FmmReleaseCallsMunmap || !gotAff.MmapApertureCallsMunmap {
+		t.Fatalf("expected affected, got %+v", gotAff)
+	}
+
+	fixed := `
+00000000001e63b0 <__fmm_release_locked>:
+  1e6527: ff 50 08        callq *0x8(%rax)
+00000000001e6650 <mmap_aperture_release>:
+  1e6673: e8 18 06 01 00  callq 0x1f6c90 <mbind@plt>
+  1e6685: e9 66 f6 00 00  jmp   0x1f5cf0 <munmap@plt>
+`
+	gotFix := parseHSARuntimeDisasm(fixed)
+	if gotFix.Status != "fixed" {
+		t.Fatalf("expected fixed, got %+v", gotFix)
+	}
+
+	unknown := `
+00000000001e63b0 <__fmm_release_locked>:
+  1e6511: e8 da f7 00 00  callq 0x1f5cf0 <munmap@plt>
+`
+	gotUnk := parseHSARuntimeDisasm(unknown)
+	if gotUnk.Status != "unknown" {
+		t.Fatalf("expected unknown, got %+v", gotUnk)
+	}
+}
+
+func TestAuditHSARuntimeLive(t *testing.T) {
+	rocmDir, err := detectROCmDir("")
+	if err != nil {
+		t.Skipf("ROCm not available: %v", err)
+	}
+	llvmObjdump := filepath.Join(rocmDir, "lib", "llvm", "bin", "llvm-objdump")
+	res := auditHSARuntimeDoubleMunmap(llvmObjdump, rocmDir)
+	if res.Status == "skipped" {
+		t.Skipf("HSA runtime audit skipped: %s", res.Detail)
+	}
+	if res.Status != "affected" && res.Status != "fixed" {
+		t.Fatalf("unexpected live HSA runtime audit status: %+v", res)
+	}
+}

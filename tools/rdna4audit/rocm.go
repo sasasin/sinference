@@ -35,25 +35,37 @@ type PM4Packet struct {
 	Opcode string `json:"opcode"`
 }
 
+// HSARuntimeAudit records static disassembly status for libhsa-runtime64.so.1 double-munmap.
+type HSARuntimeAudit struct {
+	LibraryPath             string `json:"library_path,omitempty"`
+	Status                  string `json:"status"` // "affected" | "fixed" | "unknown" | "skipped"
+	FmmReleaseCallsMunmap   bool   `json:"fmm_release_calls_munmap"`
+	FmmReleaseCallsIndirect bool   `json:"fmm_release_calls_indirect"`
+	MmapApertureCallsMbind  bool   `json:"mmap_aperture_calls_mbind"`
+	MmapApertureCallsMunmap bool   `json:"mmap_aperture_calls_munmap"`
+	Detail                  string `json:"detail,omitempty"`
+}
+
 // ROCmDiffReport holds the 3-layer outer join against local ROCm & amdgpu headers.
 type ROCmDiffReport struct {
-	ROCmDir            string          `json:"rocm_dir"`
-	ROCmVersion        string          `json:"rocm_version"`
-	NVDPath            string          `json:"nvd_path,omitempty"`
-	HSACOs             []string        `json:"hsacos"`
-	TotalInsts         int             `json:"total_insts"`
-	UniqueMnemonics    int             `json:"unique_mnemonics"`
-	ImplementedCount   int             `json:"implemented_count"`
-	UnmatchedMnemonics []MnemonicCount `json:"unmatched_mnemonics"`
-	AllMnemonics       []MnemonicCount `json:"all_mnemonics,omitempty"`
-	HSATotalCount      int             `json:"hsa_total_count"`
-	HSAUsedCount       int             `json:"hsa_used_count"`
-	HSAUsedSymbols     []string        `json:"hsa_used_symbols"`
-	HSAUnusedSymbols   []string        `json:"hsa_unused_symbols"`
-	PM4TotalCount      int             `json:"pm4_total_count"`
-	PM4UsedCount       int             `json:"pm4_used_count"`
-	PM4UsedPackets     []PM4Packet     `json:"pm4_used_packets"`
-	PM4UnusedPackets   []PM4Packet     `json:"pm4_unused_packets"`
+	ROCmDir            string           `json:"rocm_dir"`
+	ROCmVersion        string           `json:"rocm_version"`
+	NVDPath            string           `json:"nvd_path,omitempty"`
+	HSACOs             []string         `json:"hsacos"`
+	TotalInsts         int              `json:"total_insts"`
+	UniqueMnemonics    int              `json:"unique_mnemonics"`
+	ImplementedCount   int              `json:"implemented_count"`
+	UnmatchedMnemonics []MnemonicCount  `json:"unmatched_mnemonics"`
+	AllMnemonics       []MnemonicCount  `json:"all_mnemonics,omitempty"`
+	HSATotalCount      int              `json:"hsa_total_count"`
+	HSAUsedCount       int              `json:"hsa_used_count"`
+	HSAUsedSymbols     []string         `json:"hsa_used_symbols"`
+	HSAUnusedSymbols   []string         `json:"hsa_unused_symbols"`
+	PM4TotalCount      int              `json:"pm4_total_count"`
+	PM4UsedCount       int              `json:"pm4_used_count"`
+	PM4UsedPackets     []PM4Packet      `json:"pm4_used_packets"`
+	PM4UnusedPackets   []PM4Packet      `json:"pm4_unused_packets"`
+	HSARuntime         *HSARuntimeAudit `json:"hsa_runtime,omitempty"`
 }
 
 func detectROCmDir(override string) (string, error) {
@@ -134,14 +146,16 @@ func findGFX1201HSACOs(rocmDir string, allHSACO bool) []string {
 }
 
 var (
-	reObjdumpInst = regexp.MustCompile(`^\s*([a-z][a-z0-9_]+)(?:\s+.*)?//\s+[0-9A-Fa-f]{8,}:`)
-	reDisasmLit   = regexp.MustCompile(`"([a-z][a-z0-9_]+)\s`)
-	reHSAApi      = regexp.MustCompile(`\bHSA_API\s+(hsa_[a-z0-9_]+)\s*\(`)
-	reHSAApiLine  = regexp.MustCompile(`^hsa_status_t\s+HSA_API\s+(hsa_[a-z0-9_]+)\s*\(`)
-	reLoadSym     = regexp.MustCompile(`LOAD_SYM\((hsa_[a-z0-9_]+)\)`)
-	reDlsym       = regexp.MustCompile(`dlsym\([^,]+,\s*"(hsa_[a-z0-9_]+)"\)`)
-	rePacket3Def  = regexp.MustCompile(`^#define\s+(PACKET3_[A-Z0-9_]+)\s+(0x[0-9A-Fa-f]+)`)
-	rePkt3Const   = regexp.MustCompile(`\b(pkt3[A-Z][A-Za-z0-9_]*)\s+uint32\s*=\s*(0x[0-9A-Fa-f]+)`)
+	reObjdumpInst   = regexp.MustCompile(`^\s*([a-z][a-z0-9_]+)(?:\s+.*)?//\s+[0-9A-Fa-f]{8,}:`)
+	reDisasmFuncHdr = regexp.MustCompile(`^[0-9A-Fa-f]+\s+<([^>]+)>:$`)
+	reIndirectCall  = regexp.MustCompile(`\bcallq?\s+\*`)
+	reDisasmLit     = regexp.MustCompile(`"([a-z][a-z0-9_]+)\s`)
+	reHSAApi        = regexp.MustCompile(`\bHSA_API\s+(hsa_[a-z0-9_]+)\s*\(`)
+	reHSAApiLine    = regexp.MustCompile(`^hsa_status_t\s+HSA_API\s+(hsa_[a-z0-9_]+)\s*\(`)
+	reLoadSym       = regexp.MustCompile(`LOAD_SYM\((hsa_[a-z0-9_]+)\)`)
+	reDlsym         = regexp.MustCompile(`dlsym\([^,]+,\s*"(hsa_[a-z0-9_]+)"\)`)
+	rePacket3Def    = regexp.MustCompile(`^#define\s+(PACKET3_[A-Z0-9_]+)\s+(0x[0-9A-Fa-f]+)`)
+	rePkt3Const     = regexp.MustCompile(`\b(pkt3[A-Z][A-Za-z0-9_]*)\s+uint32\s*=\s*(0x[0-9A-Fa-f]+)`)
 )
 
 func normalizeMnemonic(m string) string {
@@ -508,6 +522,8 @@ func scanROCmDiff(repoRoot string, opts ROCmOptions) (ROCmDiffReport, error) {
 		return ROCmDiffReport{}, err
 	}
 
+	hsaRuntime := auditHSARuntimeDoubleMunmap(llvmObjdump, rocmDir)
+
 	return ROCmDiffReport{
 		ROCmDir:            rocmDir,
 		ROCmVersion:        detectROCmVersion(rocmDir),
@@ -526,5 +542,91 @@ func scanROCmDiff(repoRoot string, opts ROCmOptions) (ROCmDiffReport, error) {
 		PM4UsedCount:       len(pm4Used),
 		PM4UsedPackets:     pm4Used,
 		PM4UnusedPackets:   pm4Unused,
+		HSARuntime:         hsaRuntime,
 	}, nil
+}
+
+func detectHSARuntimeLib(rocmDir string) string {
+	candidates := []string{filepath.Join(rocmDir, "lib", "libhsa-runtime64.so.1")}
+	if matches, _ := filepath.Glob(filepath.Join(rocmDir, "core-*", "lib", "libhsa-runtime64.so.1")); len(matches) > 0 {
+		sort.Strings(matches)
+		candidates = append(candidates, matches[len(matches)-1])
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			if resolved, err := filepath.EvalSymlinks(c); err == nil {
+				return resolved
+			}
+			return c
+		}
+	}
+	return ""
+}
+
+func parseHSARuntimeDisasm(disasm string) HSARuntimeAudit {
+	var a HSARuntimeAudit
+	var section string
+	foundFmm, foundAperture := false, false
+	sc := bufio.NewScanner(strings.NewReader(disasm))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if m := reDisasmFuncHdr.FindStringSubmatch(line); m != nil {
+			section = m[1]
+			foundFmm = foundFmm || section == "__fmm_release_locked"
+			foundAperture = foundAperture || section == "mmap_aperture_release"
+			continue
+		}
+		recordHSARuntimeInsn(&a, section, line)
+	}
+	a.Status, a.Detail = classifyHSARuntimeAudit(a, foundFmm, foundAperture)
+	return a
+}
+
+func recordHSARuntimeInsn(a *HSARuntimeAudit, section, line string) {
+	switch section {
+	case "__fmm_release_locked":
+		if strings.Contains(line, "<munmap@plt>") {
+			a.FmmReleaseCallsMunmap = true
+		}
+		if reIndirectCall.MatchString(line) {
+			a.FmmReleaseCallsIndirect = true
+		}
+	case "mmap_aperture_release":
+		if strings.Contains(line, "<mbind@plt>") {
+			a.MmapApertureCallsMbind = true
+		}
+		if strings.Contains(line, "<munmap@plt>") {
+			a.MmapApertureCallsMunmap = true
+		}
+	}
+}
+
+func classifyHSARuntimeAudit(a HSARuntimeAudit, foundFmm, foundAperture bool) (string, string) {
+	if !foundFmm || !foundAperture {
+		return "unknown", fmt.Sprintf("symbols missing (fmm=%v, mmap_aperture_release=%v)", foundFmm, foundAperture)
+	}
+	if a.FmmReleaseCallsMunmap && a.FmmReleaseCallsIndirect && a.MmapApertureCallsMunmap {
+		return "affected", "__fmm_release_locked calls munmap before aperture->release (mmap_aperture_release calls munmap)"
+	}
+	return "fixed", fmt.Sprintf("fmm_munmap=%v fmm_indir=%v aperture_mbind=%v aperture_munmap=%v",
+		a.FmmReleaseCallsMunmap, a.FmmReleaseCallsIndirect, a.MmapApertureCallsMbind, a.MmapApertureCallsMunmap)
+}
+
+func auditHSARuntimeDoubleMunmap(llvmObjdump, rocmDir string) *HSARuntimeAudit {
+	libPath := detectHSARuntimeLib(rocmDir)
+	if libPath == "" {
+		return &HSARuntimeAudit{Status: "skipped", Detail: "libhsa-runtime64.so.1 not found"}
+	}
+	if _, err := os.Stat(llvmObjdump); err != nil {
+		return &HSARuntimeAudit{LibraryPath: libPath, Status: "skipped", Detail: "llvm-objdump not found"}
+	}
+	cmd := exec.CommandContext(context.Background(), llvmObjdump, "-d",
+		"--disassemble-symbols=__fmm_release_locked,mmap_aperture_release", libPath)
+	out, err := cmd.Output()
+	if err != nil {
+		return &HSARuntimeAudit{LibraryPath: libPath, Status: "unknown", Detail: err.Error()}
+	}
+	res := parseHSARuntimeDisasm(string(out))
+	res.LibraryPath = libPath
+	return &res
 }
