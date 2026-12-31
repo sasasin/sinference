@@ -105,6 +105,27 @@ func f32CosMaxDiff(got, want []float32) (cos, maxDiff float64) {
 	return cos, maxDiff
 }
 
+type postKernels struct {
+	noop, fill64, fill256, copy256 *hsa.Kernel
+	iq2s, iq4nl, gemmS8, sealMean  *hsa.Kernel
+}
+
+func resolvePOSTKernels(exe *hsa.Executable, specs []rdna4.KernelSpec) (postKernels, error) {
+	var pk postKernels
+	ptrs := [8]**hsa.Kernel{
+		&pk.noop, &pk.fill64, &pk.fill256, &pk.copy256,
+		&pk.iq2s, &pk.iq4nl, &pk.gemmS8, &pk.sealMean,
+	}
+	for i, dst := range ptrs {
+		k, err := exe.ResolveKernel(specs[i].Name)
+		if err != nil {
+			return postKernels{}, err
+		}
+		*dst = k
+	}
+	return pk, nil
+}
+
 // RunGPUPOST executes model-free hardware self-tests against Raw HSA / PM4_IB / RDNA4 (gfx1201).
 // Lightweight startup mode (Full=false) checks PM4 DirectUserSGPR, ACQUIRE_MEM coherence,
 // PM4 timestamp frequency, AQL queue ring wrap, and 4 production canary kernels.
@@ -118,7 +139,6 @@ func RunGPUPOST(ctx *hsa.Context, opts GPUPOSTOptions) GPUPOSTReport {
 		}
 		rep.Checks = append(rep.Checks, c)
 	}
-
 	if ctx == nil {
 		add(GPUPOSTCheck{Name: "init", Passed: false, Detail: "nil hsa.Context"})
 		rep.Duration = time.Since(tStart)
@@ -149,58 +169,12 @@ func RunGPUPOST(ctx *hsa.Context, opts GPUPOSTOptions) GPUPOSTReport {
 	}
 	defer exe.Destroy()
 
-	resolve := func(name string) (*hsa.Kernel, error) {
-		return exe.ResolveKernel(name)
-	}
-	kNoop, err := resolve(specs[0].Name)
+	pk, err := resolvePOSTKernels(exe, specs)
 	if err != nil {
 		add(GPUPOSTCheck{Name: "resolve", Passed: false, Detail: err.Error()})
 		rep.Duration = time.Since(tStart)
 		return rep
 	}
-	kFill64, err := resolve(specs[1].Name)
-	if err != nil {
-		add(GPUPOSTCheck{Name: "resolve", Passed: false, Detail: err.Error()})
-		rep.Duration = time.Since(tStart)
-		return rep
-	}
-	kFill256, err := resolve(specs[2].Name)
-	if err != nil {
-		add(GPUPOSTCheck{Name: "resolve", Passed: false, Detail: err.Error()})
-		rep.Duration = time.Since(tStart)
-		return rep
-	}
-	kCopy256, err := resolve(specs[3].Name)
-	if err != nil {
-		add(GPUPOSTCheck{Name: "resolve", Passed: false, Detail: err.Error()})
-		rep.Duration = time.Since(tStart)
-		return rep
-	}
-	kIQ2S, err := resolve(specs[4].Name)
-	if err != nil {
-		add(GPUPOSTCheck{Name: "resolve", Passed: false, Detail: err.Error()})
-		rep.Duration = time.Since(tStart)
-		return rep
-	}
-	kIQ4NL, err := resolve(specs[5].Name)
-	if err != nil {
-		add(GPUPOSTCheck{Name: "resolve", Passed: false, Detail: err.Error()})
-		rep.Duration = time.Since(tStart)
-		return rep
-	}
-	kGemmS8, err := resolve(specs[6].Name)
-	if err != nil {
-		add(GPUPOSTCheck{Name: "resolve", Passed: false, Detail: err.Error()})
-		rep.Duration = time.Since(tStart)
-		return rep
-	}
-	kSealMean, err := resolve(specs[7].Name)
-	if err != nil {
-		add(GPUPOSTCheck{Name: "resolve", Passed: false, Detail: err.Error()})
-		rep.Duration = time.Since(tStart)
-		return rep
-	}
-
 	rec, err := ctx.NewPM4Recorder(256*1024, 64*1024)
 	if err != nil {
 		add(GPUPOSTCheck{Name: "pm4_recorder", Passed: false, Detail: err.Error()})
@@ -209,27 +183,14 @@ func RunGPUPOST(ctx *hsa.Context, opts GPUPOSTOptions) GPUPOSTReport {
 	}
 	defer rec.Free()
 
-	// 1. PM4_IB + DirectUserSGPR smoke check
-	add(postCheckPM4DirectSGPR(ctx, rec, kFill64, opts.InjectFailure == "pm4_direct_sgpr"))
-
-	// 2. ACQUIRE_MEM cache coherence check across back-to-back dispatches
-	add(postCheckAcquireMemCoherence(ctx, rec, kFill256, kCopy256, opts.InjectFailure == "acquire_mem_coherence"))
-
-	// 3. PM4 timestamp frequency sanity check vs CPU monotonic clock
-	add(postCheckPM4TimestampFreq(ctx, rec, kNoop, opts.InjectFailure == "pm4_timestamp_freq"))
-
-	// 4. AQL queue ring wrap check (minimum queue size wrapped >2x)
-	add(postCheckQueueRingWrap(ctx, kNoop, kFill64, opts.InjectFailure == "queue_ring_wrap"))
-
-	// 5. Canary kernels (IQ2_S, IQ4_NL, GemmS8 WMMA, SealKV BlockMean)
-	add(postCheckCanaryKernels(ctx, rec, kIQ2S, kIQ4NL, kGemmS8, kSealMean, opts.InjectFailure == "canary_kernels"))
-
+	add(postCheckPM4DirectSGPR(ctx, rec, pk.fill64, opts.InjectFailure == "pm4_direct_sgpr"))
+	add(postCheckAcquireMemCoherence(ctx, rec, pk.fill256, pk.copy256, opts.InjectFailure == "acquire_mem_coherence"))
+	add(postCheckPM4TimestampFreq(ctx, rec, pk.noop, opts.InjectFailure == "pm4_timestamp_freq"))
+	add(postCheckQueueRingWrap(ctx, pk.noop, pk.fill64, opts.InjectFailure == "queue_ring_wrap"))
+	add(postCheckCanaryKernels(ctx, rec, pk, opts.InjectFailure == "canary_kernels"))
 	if opts.Full {
-		// 6. Compute x SDMA concurrent overlap probe
-		add(postCheckComputeSDMAOverlap(ctx, kCopy256, opts.InjectFailure == "compute_sdma_overlap"))
-
-		// 7. VRAM free reclaim side-effect check
-		add(postCheckVRAMFreeReclaim(ctx, rec, kFill256, opts.InjectFailure == "vram_free_reclaim"))
+		add(postCheckComputeSDMAOverlap(ctx, pk.copy256, opts.InjectFailure == "compute_sdma_overlap"))
+		add(postCheckVRAMFreeReclaim(ctx, rec, pk.fill256, opts.InjectFailure == "vram_free_reclaim"))
 	}
 
 	rep.Duration = time.Since(tStart)
@@ -503,8 +464,29 @@ func postCheckQueueRingWrap(ctx *hsa.Context, kNoop, kFill64 *hsa.Kernel, inject
 	}
 }
 
-func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4NL, kGemmS8, kSealMean *hsa.Kernel, injectFail bool) GPUPOSTCheck {
+func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, pk postKernels, injectFail bool) GPUPOSTCheck {
 	t0 := time.Now()
+	iq2Cos, iq4Cos, err := canaryMatVecChecks(ctx, rec, pk.iq2s, pk.iq4nl, injectFail)
+	if err != nil {
+		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+	}
+	maxGemmDiff, err := canaryGemmS8Check(ctx, rec, pk.gemmS8)
+	if err != nil {
+		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+	}
+	nonZero, totalRN, err := canarySealKVBlockMeanCheck(ctx, rec, pk.sealMean)
+	if err != nil {
+		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+	}
+	return GPUPOSTCheck{
+		Name:     "canary_kernels",
+		Passed:   true,
+		Detail:   fmt.Sprintf("IQ2_S(cos=%.6f) IQ4_NL(cos=%.6f) GemmS8(diff=%.1e) SealKV(%d/%d nz)", iq2Cos, iq4Cos, maxGemmDiff, nonZero, totalRN),
+		Duration: time.Since(t0),
+	}
+}
+
+func canaryMatVecChecks(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4NL *hsa.Kernel, injectFail bool) (iq2Cos, iq4Cos float64, err error) {
 	const (
 		mvRows = 64
 		mvCols = 256
@@ -515,33 +497,31 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 	}
 	bX, err := ctx.AllocHostFine(uint64(len(x) * 4))
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, 0, err
 	}
 	defer bX.Free()
 	copy(bX.F32Slice(), x)
 
 	bY, err := ctx.AllocHostFine(uint64(mvRows * 4))
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, 0, err
 	}
 	defer bY.Free()
 
 	bLutS, err := ctx.AllocHostFine(uint64(len(quant.IQ2SGrid()) * 8))
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, 0, err
 	}
 	defer bLutS.Free()
 	copy(unsafe.Slice((*uint64)(bLutS.Ptr), len(quant.IQ2SGrid())), quant.IQ2SGrid()[:])
 
 	bLut4, err := ctx.AllocHostFine(uint64(len(quant.KValuesIQ4NL())))
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, 0, err
 	}
 	defer bLut4.Free()
 	copy(bLut4.Bytes(), unsafe.Slice((*byte)(unsafe.Pointer(&quant.KValuesIQ4NL()[0])), len(quant.KValuesIQ4NL())))
 
-	// 5a. IQ2_S & 5b. IQ4_NL MatVec
-	var iq2Cos, iq4Cos float64
 	for _, tc := range []struct {
 		name   string
 		typ    gguf.TensorType
@@ -556,7 +536,7 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 		w := makePOSTSynthQuant(tc.typ, mvRows, mvCols, tc.seed)
 		bW, err := ctx.AllocHostFine(uint64(len(w)))
 		if err != nil {
-			return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+			return 0, 0, err
 		}
 		copy(bW.Bytes(), w)
 		clear(bY.Bytes())
@@ -571,7 +551,7 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 		err = ctx.SubmitAndWait(0, rec)
 		bW.Free()
 		if err != nil {
-			return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: fmt.Sprintf("%s submit: %v", tc.name, err), Duration: time.Since(t0)}
+			return 0, 0, fmt.Errorf("%s submit: %w", tc.name, err)
 		}
 
 		ref := make([]float32, mvRows)
@@ -582,40 +562,37 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 		cos, maxDiff := f32CosMaxDiff(bY.F32Slice(), ref)
 		*tc.cosOut = cos
 		if cos < 0.9999 || maxDiff > 1e-4 {
-			return GPUPOSTCheck{
-				Name:     "canary_kernels",
-				Passed:   false,
-				Detail:   fmt.Sprintf("%s canary mismatch cos=%.6f maxDiff=%.2e", tc.name, cos, maxDiff),
-				Duration: time.Since(t0),
-			}
+			return 0, 0, fmt.Errorf("%s canary mismatch cos=%.6f maxDiff=%.2e", tc.name, cos, maxDiff)
 		}
 	}
+	return iq2Cos, iq4Cos, nil
+}
 
-	// 5c. GemmS8Coop128x128 (per-row, M=128, N=128, K=128)
+func canaryGemmS8Check(ctx *hsa.Context, rec *hsa.PM4Recorder, kGemmS8 *hsa.Kernel) (float64, error) {
 	const gM, gN, gK = 128, 128, 128
 	bXS8, err := ctx.AllocHostFine(gM * gK)
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, err
 	}
 	defer bXS8.Free()
 	bWS8, err := ctx.AllocHostFine(gN * gK)
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, err
 	}
 	defer bWS8.Free()
 	bXSc, err := ctx.AllocHostFine(gM * 4)
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, err
 	}
 	defer bXSc.Free()
 	bWSc, err := ctx.AllocHostFine(gN * 4)
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, err
 	}
 	defer bWSc.Free()
 	bYG, err := ctx.AllocHostFine(gM * gN * 4)
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, err
 	}
 	defer bYG.Free()
 
@@ -644,7 +621,7 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 	_ = ctx.RecordDispatch(rec, kGemmS8, unsafe.Pointer(&pcG), uint64(unsafe.Sizeof(pcG)), hsa.D3(1, 1, 1))
 	_ = ctx.EndCmd(rec)
 	if err := ctx.SubmitAndWait(0, rec); err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: fmt.Sprintf("GemmS8 submit: %v", err), Duration: time.Since(t0)}
+		return 0, fmt.Errorf("GemmS8 submit: %w", err)
 	}
 	gotYG := bYG.F32Slice()
 	var maxGemmDiff float64
@@ -661,33 +638,30 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 		}
 	}
 	if maxGemmDiff > 1e-3 {
-		return GPUPOSTCheck{
-			Name:     "canary_kernels",
-			Passed:   false,
-			Detail:   fmt.Sprintf("GemmS8 canary mismatch maxDiff=%.3e", maxGemmDiff),
-			Duration: time.Since(t0),
-		}
+		return 0, fmt.Errorf("GemmS8 canary mismatch maxDiff=%.3e", maxGemmDiff)
 	}
+	return maxGemmDiff, nil
+}
 
-	// 5d. SealKV BlockMean (1 block = 16 tokens, 2 kvh, 2 sides, 256 dim)
+func canarySealKVBlockMeanCheck(ctx *hsa.Context, rec *hsa.PM4Recorder, kSealMean *hsa.Kernel) (nonZero, total int, err error) {
 	bWin, err := ctx.AllocHostFine(512 * 2 * 2 * 128 * 4)
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, 0, err
 	}
 	defer bWin.Free()
 	bMean, err := ctx.AllocHostFine(1 * 2 * 68 * 4)
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, 0, err
 	}
 	defer bMean.Free()
 	bResNorm, err := ctx.AllocHostFine(16 * 2 * 2 * 256 * 4)
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, 0, err
 	}
 	defer bResNorm.Free()
 	bResSc, err := ctx.AllocHostFine(16 * 2 * 2 * 4)
 	if err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
+		return 0, 0, err
 	}
 	defer bResSc.Free()
 
@@ -709,38 +683,21 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 	_ = ctx.RecordDispatch(rec, kSealMean, unsafe.Pointer(&pcBMS), uint64(unsafe.Sizeof(pcBMS)), hsa.D3(1, 2, 2))
 	_ = ctx.EndCmd(rec)
 	if err := ctx.SubmitAndWait(0, rec); err != nil {
-		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: fmt.Sprintf("SealKVBlockMean submit: %v", err), Duration: time.Since(t0)}
+		return 0, 0, fmt.Errorf("SealKVBlockMean submit: %w", err)
 	}
 	rn := bResNorm.F32Slice()
-	nonZero := 0
 	for i, v := range rn {
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return GPUPOSTCheck{
-				Name:     "canary_kernels",
-				Passed:   false,
-				Detail:   fmt.Sprintf("SealKVBlockMean NaN/Inf at idx=%d", i),
-				Duration: time.Since(t0),
-			}
+			return 0, 0, fmt.Errorf("SealKVBlockMean NaN/Inf at idx=%d", i)
 		}
 		if v != 0 {
 			nonZero++
 		}
 	}
 	if nonZero == 0 {
-		return GPUPOSTCheck{
-			Name:     "canary_kernels",
-			Passed:   false,
-			Detail:   "SealKVBlockMean produced all zeros",
-			Duration: time.Since(t0),
-		}
+		return 0, 0, fmt.Errorf("SealKVBlockMean produced all zeros")
 	}
-
-	return GPUPOSTCheck{
-		Name:     "canary_kernels",
-		Passed:   true,
-		Detail:   fmt.Sprintf("IQ2_S(cos=%.6f) IQ4_NL(cos=%.6f) GemmS8(diff=%.1e) SealKV(%d/%d nz)", iq2Cos, iq4Cos, maxGemmDiff, nonZero, len(rn)),
-		Duration: time.Since(t0),
-	}
+	return nonZero, len(rn), nil
 }
 
 func postCheckComputeSDMAOverlap(ctx *hsa.Context, kCopy256 *hsa.Kernel, injectFail bool) GPUPOSTCheck {

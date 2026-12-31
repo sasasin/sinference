@@ -109,9 +109,26 @@ func ViTBF16GemmSpec() rdna4.KernelSpec {
 	kb := NewKB("vit_bf16_gemm", localX,
 		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32, ArgTypeU32, ArgTypeU32},
 		[]uint32{0, 8, 16, 24, 32, 40, 44, 48, 52})
-	smemA := kb.DeclareSharedF32(BM * BK)
-	smemB := kb.DeclareSharedF32(BN * BK)
+	b := newViTBF16GemmBuilder(kb, BM, BN, BK)
+	b.emitMainLoop()
+	b.emitEpilogue()
+	return kb.Build()
+}
 
+type vitBF16GemmBuilder struct {
+	kb                                  *KB
+	smemA, smemB                        ir.SharedArray
+	acc                                 [16]ir.LocalVar
+	vTmp, vOut                          ir.LocalVar
+	xAddr, wAddr, bAddr, resAddr, yAddr ir.Val
+	mDim, nDim, kDim, flags             ir.Val
+	mTileBase, nTileBase, ty, tx        ir.Val
+	tmBase, tnBase                      ir.Val
+}
+
+func newViTBF16GemmBuilder(kb *KB, bm, bn, bk uint32) *vitBF16GemmBuilder {
+	smemA := kb.DeclareSharedF32(bm * bk)
+	smemB := kb.DeclareSharedF32(bn * bk)
 	var acc [16]ir.LocalVar
 	for i := range 16 {
 		acc[i] = kb.DeclareLocal(ir.TF32, kb.CF0)
@@ -124,9 +141,9 @@ func ViTBF16GemmSpec() rdna4.KernelSpec {
 	bAddr := kb.ArgU64(2)
 	resAddr := kb.ArgU64(3)
 	yAddr := kb.ArgU64(4)
-	M := kb.ArgU32(5)
-	N := kb.ArgU32(6)
-	K := kb.ArgU32(7)
+	mDim := kb.ArgU32(5)
+	nDim := kb.ArgU32(6)
+	kDim := kb.ArgU32(7)
 	flags := kb.ArgU32(8)
 
 	lid := kb.LocalIdx()
@@ -137,58 +154,83 @@ func ViTBF16GemmSpec() rdna4.KernelSpec {
 	c64 := kb.U32(64)
 	mTileBase := kb.IMul(wgM, c64)
 	nTileBase := kb.IMul(wgN, c64)
-
 	ty := kb.Shr(lid, kb.C4)
 	tx := kb.BitAnd(lid, c15)
-	tmBase := kb.Shl(ty, kb.C2)
-	tnBase := kb.Shl(tx, kb.C2)
+	return &vitBF16GemmBuilder{
+		kb:        kb,
+		smemA:     smemA,
+		smemB:     smemB,
+		acc:       acc,
+		vTmp:      vTmp,
+		vOut:      vOut,
+		xAddr:     xAddr,
+		wAddr:     wAddr,
+		bAddr:     bAddr,
+		resAddr:   resAddr,
+		yAddr:     yAddr,
+		mDim:      mDim,
+		nDim:      nDim,
+		kDim:      kDim,
+		flags:     flags,
+		mTileBase: mTileBase,
+		nTileBase: nTileBase,
+		ty:        ty,
+		tx:        tx,
+		tmBase:    kb.Shl(ty, kb.C2),
+		tnBase:    kb.Shl(tx, kb.C2),
+	}
+}
 
-	kb.ForU32(kb.C0, K, kb.C16, func(k0 ir.Val) {
-		kCol := kb.IAdd(k0, tx)
-		kValid := kb.ULt(kCol, K)
+func (b *vitBF16GemmBuilder) emitMainLoop() {
+	kb := b.kb
+	kb.ForU32(kb.C0, b.kDim, kb.C16, func(k0 ir.Val) {
+		kCol := kb.IAdd(k0, b.tx)
+		kValid := kb.ULt(kCol, b.kDim)
 		for p := range uint32(4) {
-			rowLocal := kb.IAdd(ty, kb.U32(p*16))
-			smIdx := kb.IAdd(kb.Shl(rowLocal, kb.C4), tx)
+			rowLocal := kb.IAdd(b.ty, kb.U32(p*16))
+			smIdx := kb.IAdd(kb.Shl(rowLocal, kb.C4), b.tx)
 
-			mIdx := kb.IAdd(mTileBase, rowLocal)
-			kb.StoreLocal(vTmp, kb.CF0)
-			kb.If(kb.LogAnd(kb.ULt(mIdx, M), kValid), func() {
-				kb.StoreLocal(vTmp, kb.LoadF32(xAddr, kb.IAdd(kb.IMul(mIdx, K), kCol)))
+			mIdx := kb.IAdd(b.mTileBase, rowLocal)
+			kb.StoreLocal(b.vTmp, kb.CF0)
+			kb.If(kb.LogAnd(kb.ULt(mIdx, b.mDim), kValid), func() {
+				kb.StoreLocal(b.vTmp, kb.LoadF32(b.xAddr, kb.IAdd(kb.IMul(mIdx, b.kDim), kCol)))
 			})
-			kb.StoreShared(smemA, smIdx, kb.LoadLocal(vTmp))
+			kb.StoreShared(b.smemA, smIdx, kb.LoadLocal(b.vTmp))
 
-			nIdx := kb.IAdd(nTileBase, rowLocal)
-			kb.StoreLocal(vTmp, kb.CF0)
-			kb.If(kb.LogAnd(kb.ULt(nIdx, N), kValid), func() {
-				kb.StoreLocal(vTmp, kb.UnpackBF16Low(kb.LoadU16(wAddr, kb.IAdd(kb.IMul(nIdx, K), kCol))))
+			nIdx := kb.IAdd(b.nTileBase, rowLocal)
+			kb.StoreLocal(b.vTmp, kb.CF0)
+			kb.If(kb.LogAnd(kb.ULt(nIdx, b.nDim), kValid), func() {
+				kb.StoreLocal(b.vTmp, kb.UnpackBF16Low(kb.LoadU16(b.wAddr, kb.IAdd(kb.IMul(nIdx, b.kDim), kCol))))
 			})
-			kb.StoreShared(smemB, smIdx, kb.LoadLocal(vTmp))
+			kb.StoreShared(b.smemB, smIdx, kb.LoadLocal(b.vTmp))
 		}
 		kb.WorkgroupBarrier()
 
 		kb.ForU32(kb.C0, kb.C16, kb.C1, func(kk ir.Val) {
-			var aReg [4]ir.Val
-			var bReg [4]ir.Val
+			var aReg, bReg [4]ir.Val
 			for r := range uint32(4) {
-				mr := kb.IAdd(tmBase, kb.U32(r))
-				aReg[r] = kb.LoadShared(smemA, kb.IAdd(kb.Shl(mr, kb.C4), kk))
+				mr := kb.IAdd(b.tmBase, kb.U32(r))
+				aReg[r] = kb.LoadShared(b.smemA, kb.IAdd(kb.Shl(mr, kb.C4), kk))
 			}
 			for c := range uint32(4) {
-				nc := kb.IAdd(tnBase, kb.U32(c))
-				bReg[c] = kb.LoadShared(smemB, kb.IAdd(kb.Shl(nc, kb.C4), kk))
+				nc := kb.IAdd(b.tnBase, kb.U32(c))
+				bReg[c] = kb.LoadShared(b.smemB, kb.IAdd(kb.Shl(nc, kb.C4), kk))
 			}
 			for r := range 4 {
 				for c := range 4 {
-					kb.StoreLocal(acc[r*4+c], kb.FMA(aReg[r], bReg[c], kb.LoadLocal(acc[r*4+c])))
+					kb.StoreLocal(b.acc[r*4+c], kb.FMA(aReg[r], bReg[c], kb.LoadLocal(b.acc[r*4+c])))
 				}
 			}
 		})
 		kb.WorkgroupBarrier()
 	})
+}
 
-	hasBias := kb.INe(kb.BitAnd(flags, kb.C1), kb.C0)
-	hasGelu := kb.INe(kb.BitAnd(flags, kb.C2), kb.C0)
-	hasRes := kb.INe(kb.BitAnd(flags, kb.C4), kb.C0)
+func (b *vitBF16GemmBuilder) emitEpilogue() {
+	kb := b.kb
+	hasBias := kb.INe(kb.BitAnd(b.flags, kb.C1), kb.C0)
+	hasGelu := kb.INe(kb.BitAnd(b.flags, kb.C2), kb.C0)
+	hasRes := kb.INe(kb.BitAnd(b.flags, kb.C4), kb.C0)
 
 	cSqrt2Pi := kb.F32(float32(math.Sqrt(2.0 / math.Pi)))
 	cGeluK := kb.F32(0.044715)
@@ -198,40 +240,39 @@ func ViTBF16GemmSpec() rdna4.KernelSpec {
 
 	var biasReg [4]ir.Val
 	for c := range uint32(4) {
-		nc := kb.IAdd(nTileBase, kb.IAdd(tnBase, kb.U32(c)))
-		kb.StoreLocal(vTmp, kb.CF0)
-		kb.If(kb.LogAnd(hasBias, kb.ULt(nc, N)), func() {
-			kb.StoreLocal(vTmp, kb.LoadF32(bAddr, nc))
+		nc := kb.IAdd(b.nTileBase, kb.IAdd(b.tnBase, kb.U32(c)))
+		kb.StoreLocal(b.vTmp, kb.CF0)
+		kb.If(kb.LogAnd(hasBias, kb.ULt(nc, b.nDim)), func() {
+			kb.StoreLocal(b.vTmp, kb.LoadF32(b.bAddr, nc))
 		})
-		biasReg[c] = kb.LoadLocal(vTmp)
+		biasReg[c] = kb.LoadLocal(b.vTmp)
 	}
 
 	for r := range uint32(4) {
-		mIdx := kb.IAdd(mTileBase, kb.IAdd(tmBase, kb.U32(r)))
-		kb.If(kb.ULt(mIdx, M), func() {
-			rowOff := kb.IMul(mIdx, N)
+		mIdx := kb.IAdd(b.mTileBase, kb.IAdd(b.tmBase, kb.U32(r)))
+		kb.If(kb.ULt(mIdx, b.mDim), func() {
+			rowOff := kb.IMul(mIdx, b.nDim)
 			for c := range uint32(4) {
-				nIdx := kb.IAdd(nTileBase, kb.IAdd(tnBase, kb.U32(c)))
-				kb.If(kb.ULt(nIdx, N), func() {
-					val := kb.FAdd(kb.LoadLocal(acc[r*4+c]), biasReg[c])
-					kb.StoreLocal(vOut, val)
+				nIdx := kb.IAdd(b.nTileBase, kb.IAdd(b.tnBase, kb.U32(c)))
+				kb.If(kb.ULt(nIdx, b.nDim), func() {
+					val := kb.FAdd(kb.LoadLocal(b.acc[r*4+c]), biasReg[c])
+					kb.StoreLocal(b.vOut, val)
 
 					kb.If(hasGelu, func() {
 						x := val
 						x3 := kb.FMul(kb.FMul(x, x), x)
 						y := kb.FMul(cSqrt2Pi, kb.FMA(cGeluK, x3, x))
 						eArg := kb.FClamp(kb.FMul(cNeg2, y), cClampLo, cClampHi)
-						kb.StoreLocal(vOut, kb.FDiv(x, kb.FAdd(kb.CF1, kb.Exp(eArg))))
+						kb.StoreLocal(b.vOut, kb.FDiv(x, kb.FAdd(kb.CF1, kb.Exp(eArg))))
 					})
 					kb.If(hasRes, func() {
-						kb.StoreLocal(vOut, kb.FAdd(kb.LoadLocal(vOut), kb.LoadF32(resAddr, kb.IAdd(rowOff, nIdx))))
+						kb.StoreLocal(b.vOut, kb.FAdd(kb.LoadLocal(b.vOut), kb.LoadF32(b.resAddr, kb.IAdd(rowOff, nIdx))))
 					})
-					kb.StoreF32(yAddr, kb.IAdd(rowOff, nIdx), kb.LoadLocal(vOut))
+					kb.StoreF32(b.yAddr, kb.IAdd(rowOff, nIdx), kb.LoadLocal(b.vOut))
 				})
 			}
 		})
 	}
-	return kb.Build()
 }
 
 // ViT2DRoPEPushConst is the 32-byte kernarg block for ViT2DRoPESpec.
