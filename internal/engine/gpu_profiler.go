@@ -432,6 +432,47 @@ func (p *GPUProfiler) OnCopyBuffer(cb *hsa.PM4Recorder, size uint64) {
 	})
 }
 
+func foldKernelAgg(dst map[string]*KernelAgg, key, name, scope string, d pendingDispatch, dt float64) {
+	ka := dst[key]
+	if ka == nil {
+		ka = &KernelAgg{Name: name, Scope: scope, MinUS: math.MaxFloat64}
+		dst[key] = ka
+	}
+	ka.Calls++
+	ka.TotalUS += dt
+	ka.MinUS = min(ka.MinUS, dt)
+	ka.MaxUS = max(ka.MaxUS, dt)
+	ka.TotalWGs += int64(d.gx) * int64(d.gy) * int64(d.gz)
+	ka.CopyBytes += d.copyBytes
+}
+
+func (p *GPUProfiler) recordFlushDispatchLocked(d pendingDispatch, ts []uint64, usPerTick float64) {
+	if int(d.endQ) >= len(ts) || int(d.startQ) >= len(ts) {
+		return
+	}
+	var dt float64
+	if ts[d.endQ] >= ts[d.startQ] {
+		dt = float64(ts[d.endQ]-ts[d.startQ]) * usPerTick
+	}
+	p.totalGPUUS += dt
+	foldKernelAgg(p.byKernel, d.scope+"|"+d.name, d.name, d.scope, d, dt)
+	foldKernelAgg(p.byKernelOnly, d.name, d.name, "*", d, dt)
+	sa := p.byScope[d.scope]
+	if sa == nil {
+		sa = &ScopeAgg{Scope: d.scope}
+		p.byScope[d.scope] = sa
+	}
+	sa.Dispatches++
+	sa.TotalUS += dt
+	if p.traceEnabled && len(p.traceEvents) < 200000 {
+		tsRel := float64(ts[d.startQ]-p.baseGPUTick) * usPerTick
+		p.traceEvents = append(p.traceEvents, chromeTraceEvent{
+			Name: d.name, Cat: d.scope, Ph: "X", Ts: tsRel, Dur: dt, Pid: 1, Tid: 1,
+			Args: map[string]any{"layer": d.layer, "grid": fmt.Sprintf("%dx%dx%d", d.gx, d.gy, d.gz)},
+		})
+	}
+}
+
 // Flush reads back all completed timestamp queries since the last Flush and folds them into totals.
 func (p *GPUProfiler) Flush() error {
 	if p == nil {
@@ -451,76 +492,13 @@ func (p *GPUProfiler) Flush() error {
 	}
 	usPerTick := p.periodNS / 1000.0
 	for _, d := range p.pending {
-		if int(d.endQ) >= len(ts) || int(d.startQ) >= len(ts) {
-			continue
-		}
-		var dt float64
-		if ts[d.endQ] >= ts[d.startQ] {
-			dt = float64(ts[d.endQ]-ts[d.startQ]) * usPerTick
-		}
-		p.totalGPUUS += dt
-
-		sk := d.scope + "|" + d.name
-		ka := p.byKernel[sk]
-		if ka == nil {
-			ka = &KernelAgg{Name: d.name, Scope: d.scope, MinUS: math.MaxFloat64}
-			p.byKernel[sk] = ka
-		}
-		ka.Calls++
-		ka.TotalUS += dt
-		if dt < ka.MinUS {
-			ka.MinUS = dt
-		}
-		if dt > ka.MaxUS {
-			ka.MaxUS = dt
-		}
-		ka.TotalWGs += int64(d.gx) * int64(d.gy) * int64(d.gz)
-		ka.CopyBytes += d.copyBytes
-
-		ko := p.byKernelOnly[d.name]
-		if ko == nil {
-			ko = &KernelAgg{Name: d.name, Scope: "*", MinUS: math.MaxFloat64}
-			p.byKernelOnly[d.name] = ko
-		}
-		ko.Calls++
-		ko.TotalUS += dt
-		if dt < ko.MinUS {
-			ko.MinUS = dt
-		}
-		if dt > ko.MaxUS {
-			ko.MaxUS = dt
-		}
-		ko.TotalWGs += int64(d.gx) * int64(d.gy) * int64(d.gz)
-		ko.CopyBytes += d.copyBytes
-
-		sa := p.byScope[d.scope]
-		if sa == nil {
-			sa = &ScopeAgg{Scope: d.scope}
-			p.byScope[d.scope] = sa
-		}
-		sa.Dispatches++
-		sa.TotalUS += dt
-
-		if p.traceEnabled && len(p.traceEvents) < 200000 {
-			tsRel := float64(ts[d.startQ]-p.baseGPUTick) * usPerTick
-			p.traceEvents = append(p.traceEvents, chromeTraceEvent{
-				Name: d.name,
-				Cat:  d.scope,
-				Ph:   "X",
-				Ts:   tsRel,
-				Dur:  dt,
-				Pid:  1,
-				Tid:  1,
-				Args: map[string]any{"layer": d.layer, "grid": fmt.Sprintf("%dx%dx%d", d.gx, d.gy, d.gz)},
-			})
-		}
+		p.recordFlushDispatchLocked(d, ts, usPerTick)
 	}
 	for _, sp := range p.cbSpans {
 		if int(sp.lastQ) < len(ts) && int(sp.firstQ) < len(ts) && ts[sp.lastQ] >= ts[sp.firstQ] {
 			p.totalCBWallUS += float64(ts[sp.lastQ]-ts[sp.firstQ]) * usPerTick
 		}
 	}
-
 	p.pending = p.pending[:0]
 	p.cbSpans = p.cbSpans[:0]
 	p.nextQ = 0

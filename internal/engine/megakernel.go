@@ -684,10 +684,10 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 
 				selBDA := e.scSelIdent.Addr
 				if longCtxGPU {
-					e.cmdGPUDecodeIdx(cb, sess, l, bt, idxKDst, e.scLiveBasePos.Addr, 0, 0)
+					e.cmdGPUDecodeIdx(cb, gpuDecodeIdxArgs{st: sess, layer: l, T: bt, idxKCurBDA: idxKDst, liveBasePosBDA: e.scLiveBasePos.Addr})
 					selBDA = e.scSel.Addr
 				}
-				e.cmdSealKVAttentionDecode(cb, sess, l, e.scQFull.Addr, selBDA, e.scWidths.Addr, e.scQSAOut.Addr, QSASelStride, bt, e.scLiveSealEnd.Addr+uint64(qIdx)*4)
+				e.cmdSealKVAttentionDecode(cb, sealAttnArgs{st: sess, layer: l, qFullAddr: e.scQFull.Addr, selAddr: selBDA, widthsAddr: e.scWidths.Addr, outAddr: e.scQSAOut.Addr, selStride: QSASelStride, T: uint32(bt), liveSealEndBDA: e.scLiveSealEnd.Addr + uint64(qIdx)*4})
 				e.hsaCtx.RecordBarrierCompute(cb)
 			} else {
 				pcQNorm := isa.QSANormRoPEKVBatchPushConst{
@@ -712,7 +712,7 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 
 				selBDA := e.scSelIdent.Addr
 				if longCtxGPU {
-					e.cmdGPUDecodeIdx(cb, sess, l, bt, idxKDst, e.scLiveBasePos.Addr, 0, 0)
+					e.cmdGPUDecodeIdx(cb, gpuDecodeIdxArgs{st: sess, layer: l, T: bt, idxKCurBDA: idxKDst, liveBasePosBDA: e.scLiveBasePos.Addr})
 					selBDA = e.scSel.Addr
 				}
 

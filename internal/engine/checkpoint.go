@@ -5,6 +5,8 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"github.com/sasasin/sinference/internal/hsa"
 )
 
 const (
@@ -147,68 +149,33 @@ func clearSessionCheckpoints(st *SessionState) {
 	st.checkpoints = st.checkpoints[:0]
 }
 
-// SaveCheckpoint captures an off-heap snapshot of SessionState at st.Pos (~4-7 ms on R9700).
-// If a checkpoint at the exact same Pos already exists, replaces it in place.
-func (e *Engine) SaveCheckpoint(st *SessionState) error {
-	if st == nil || st.Pos <= 0 || e.hsaCtx == nil {
-		return nil
-	}
-	if err := e.waitPendingCommit(); err != nil {
-		return err
-	}
-	if err := e.waitKVPrefetch(); err != nil {
-		return err
-	}
-
-	slabBytes := e.checkpointGPUSlabBytes(st)
-	needSys := slabBytes
-	if e.cpStageBuf == nil || e.cpStageBuf.Size < slabBytes {
-		needSys += slabBytes
-	}
-	// Honor elastic-sysram-keep: evict older checkpoints first if tight, and NEVER evict Tier-2 RAM
-	// experts just to hoard checkpoints — skip saving cleanly if SysRAM headroom is still below keep!
-	if !e.ensureSysRAMBudget(st, needSys, false) {
-		return nil
-	}
-	if err := e.ensureCheckpointStageBuf(slabBytes); err != nil {
-		return err
-	}
-
-	// 1. Copy all GPU recurrent/conv state into HOST_CACHED staging buffer in ONE CB (~4 ms at 28 GB/s!)
-	e.hsaCtx.BeginCmd(e.cbA)
+func (e *Engine) recordCheckpointCopy(cb *hsa.PM4Recorder, st *SessionState, toStage bool) {
 	var off uint64
+	copyPair := func(gpuAddr uint64, sz uint64) {
+		stageAddr := e.cpStageBuf.Addr + off
+		if toStage {
+			e.cmdCopyBytes(cb, gpuAddr, stageAddr, sz)
+		} else {
+			e.cmdCopyBytes(cb, stageAddr, gpuAddr, sz)
+		}
+		off += align64(sz)
+	}
 	if st.pleConvHistBuf != nil {
-		e.cmdCopyBytes(e.cbA, st.pleConvHistBuf.Addr, e.cpStageBuf.Addr+off, st.pleConvHistBuf.Size)
-		off += align64(st.pleConvHistBuf.Size)
+		copyPair(st.pleConvHistBuf.Addr, st.pleConvHistBuf.Size)
 	}
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if !e.layers[l].isQSA {
-			e.cmdCopyBytes(e.cbA, st.gdnStateBufs[l].Addr, e.cpStageBuf.Addr+off, st.gdnStateBufs[l].Size)
-			off += align64(st.gdnStateBufs[l].Size)
-			e.cmdCopyBytes(e.cbA, st.gdnHistBufs[l].Addr, e.cpStageBuf.Addr+off, st.gdnHistBufs[l].Size)
-			off += align64(st.gdnHistBufs[l].Size)
+			copyPair(st.gdnStateBufs[l].Addr, st.gdnStateBufs[l].Size)
+			copyPair(st.gdnHistBufs[l].Addr, st.gdnHistBufs[l].Size)
 		} else if l < len(st.sealLayers) && st.sealLayers[l] != nil {
 			sl := st.sealLayers[l]
-			e.cmdCopyBytes(e.cbA, sl.sinkBuf.Addr, e.cpStageBuf.Addr+off, sl.sinkBuf.Size)
-			off += align64(sl.sinkBuf.Size)
-			e.cmdCopyBytes(e.cbA, sl.winBuf.Addr, e.cpStageBuf.Addr+off, sl.winBuf.Size)
-			off += align64(sl.winBuf.Size)
+			copyPair(sl.sinkBuf.Addr, sl.sinkBuf.Size)
+			copyPair(sl.winBuf.Addr, sl.winBuf.Size)
 		}
 	}
-	if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
-		return err
-	}
-	if err := e.hsaCtx.SubmitAndWait(0, e.cbA); err != nil {
-		return err
-	}
+}
 
-	// 2. Allocate off-heap mmap slab & parallel-copy from staging buffer
-	slab, err := mmapOffHeapBytes(slabBytes)
-	if err != nil {
-		return err
-	}
-	parallelCopyBytes(slab, e.hCPStage[:slabBytes])
-
+func (e *Engine) captureCheckpointHostMirrors(st *SessionState, slab []byte) *PrefixCheckpoint {
 	cp := &PrefixCheckpoint{
 		Pos:        st.Pos,
 		Tokens:     append([]int32(nil), st.Tokens[:st.Pos]...),
@@ -221,7 +188,6 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 	for i := range 9 {
 		cp.pleConvHist[i] = append([]float32(nil), st.pleConvHist[i]...)
 	}
-
 	kd := e.Cfg.IdxKeyDim
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if !e.layers[l].isQSA {
@@ -234,55 +200,140 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 		cp.idxDead[qi] = append([]float32(nil), st.idxDead[l]...)
 		nP := len(st.idxPooled[l]) / kd
 		cp.idxPoolCount[qi] = nP
-		remStart := nP * e.Cfg.CompressRatio
-		if remStart < st.idxKRaw[l].Len() {
-			tailN := st.idxKRaw[l].Len() - remStart
-			cp.idxKTail[qi] = make([][]float32, tailN)
-			for j := range tailN {
-				if row := st.idxKRaw[l].Get(remStart + j); row != nil {
-					cp.idxKTail[qi][j] = append([]float32(nil), row...)
-				}
-			}
-		}
+		cp.idxKTail[qi] = snapshotRingTail(&st.idxKRaw[l], nP*e.Cfg.CompressRatio, st.idxKRaw[l].Len())
 	}
 	if e.mtp != nil && st.Pos > 1 {
 		mtpLen := st.Pos - 1
 		mRemStart := (mtpLen / e.Cfg.CompressRatio) * e.Cfg.CompressRatio
-		if mRemStart < e.mtp.idxKRaw.Len() {
-			mTailN := mtpLen - mRemStart
-			if mTailN > 0 {
-				cp.mtpIdxKTail = make([][]float32, mTailN)
-				for j := range mTailN {
-					if row := e.mtp.idxKRaw.Get(mRemStart + j); row != nil {
-						cp.mtpIdxKTail[j] = append([]float32(nil), row...)
-					}
-				}
-			}
+		cp.mtpIdxKTail = snapshotRingTail(&e.mtp.idxKRaw, mRemStart, mtpLen)
+	}
+	return cp
+}
+
+func snapshotRingTail(ring *idxRawTail, start, end int) [][]float32 {
+	if start >= end || start >= ring.Len() {
+		return nil
+	}
+	tailN := min(end, ring.Len()) - start
+	if tailN <= 0 {
+		return nil
+	}
+	out := make([][]float32, tailN)
+	for j := range tailN {
+		if row := ring.Get(start + j); row != nil {
+			out[j] = append([]float32(nil), row...)
 		}
 	}
+	return out
+}
 
-	// Replace existing checkpoint at same Pos, or append & enforce MaxSessionCheckpoints cap.
+func appendCheckpointWithCap(st *SessionState, cp *PrefixCheckpoint) {
 	for i, existing := range st.checkpoints {
 		if existing.Pos == cp.Pos {
 			existing.Close()
 			st.checkpoints[i] = cp
-			return nil
+			return
 		}
 	}
 	st.checkpoints = append(st.checkpoints, cp)
-	if len(st.checkpoints) > MaxSessionCheckpoints {
-		// Evict the oldest non-16K-aligned turn checkpoint first, else oldest checkpoint.
-		evictIdx := 0
-		for i, c := range st.checkpoints[:len(st.checkpoints)-1] {
-			if c.Pos%DefaultCheckpointInterval != 0 {
-				evictIdx = i
-				break
-			}
-		}
-		st.checkpoints[evictIdx].Close()
-		st.checkpoints = append(st.checkpoints[:evictIdx], st.checkpoints[evictIdx+1:]...)
+	if len(st.checkpoints) <= MaxSessionCheckpoints {
+		return
 	}
+	// Evict the oldest non-16K-aligned turn checkpoint first, else oldest checkpoint.
+	evictIdx := 0
+	for i, c := range st.checkpoints[:len(st.checkpoints)-1] {
+		if c.Pos%DefaultCheckpointInterval != 0 {
+			evictIdx = i
+			break
+		}
+	}
+	st.checkpoints[evictIdx].Close()
+	st.checkpoints = append(st.checkpoints[:evictIdx], st.checkpoints[evictIdx+1:]...)
+}
+
+// SaveCheckpoint captures an off-heap snapshot of SessionState at st.Pos (~4-7 ms on R9700).
+// If a checkpoint at the exact same Pos already exists, replaces it in place.
+func (e *Engine) SaveCheckpoint(st *SessionState) error {
+	if st == nil || st.Pos <= 0 || e.hsaCtx == nil {
+		return nil
+	}
+	if err := e.waitPendingCommit(); err != nil {
+		return err
+	}
+	if err := e.waitKVPrefetch(); err != nil {
+		return err
+	}
+	slabBytes := e.checkpointGPUSlabBytes(st)
+	needSys := slabBytes
+	if e.cpStageBuf == nil || e.cpStageBuf.Size < slabBytes {
+		needSys += slabBytes
+	}
+	if !e.ensureSysRAMBudget(st, needSys, false) {
+		return nil
+	}
+	if err := e.ensureCheckpointStageBuf(slabBytes); err != nil {
+		return err
+	}
+	e.hsaCtx.BeginCmd(e.cbA)
+	e.recordCheckpointCopy(e.cbA, st, true)
+	if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
+		return err
+	}
+	if err := e.hsaCtx.SubmitAndWait(0, e.cbA); err != nil {
+		return err
+	}
+	slab, err := mmapOffHeapBytes(slabBytes)
+	if err != nil {
+		return err
+	}
+	parallelCopyBytes(slab, e.hCPStage[:slabBytes])
+	appendCheckpointWithCap(st, e.captureCheckpointHostMirrors(st, slab))
 	return nil
+}
+
+func (e *Engine) restoreCheckpointQSALayer(st *SessionState, cp *PrefixCheckpoint, l int) {
+	kd := e.Cfg.IdxKeyDim
+	qi := e.qsaLayerIdx[l]
+	copy(st.idxDead[l], cp.idxDead[qi])
+	nP := cp.idxPoolCount[qi]
+	need := nP * kd
+	st.idxPooled[l] = st.idxPooled[l][:need]
+	if len(st.idxPooledS8[l]) > need {
+		st.idxPooledS8[l] = st.idxPooledS8[l][:need]
+	}
+	if len(st.idxPooledSc[l]) > nP {
+		st.idxPooledSc[l] = st.idxPooledSc[l][:nP]
+	}
+	if l < len(st.idxPoolS8Synced) && st.idxPoolS8Synced[l] > nP {
+		st.idxPoolS8Synced[l] = nP
+	}
+	if e.optInFast && nP > 0 && !e.gpuDecodeIdxEnabled() {
+		st.syncIdxPooledS8(l, kd)
+	}
+	st.idxKRaw[l].ResetAt(nP * e.Cfg.CompressRatio)
+	for _, row := range cp.idxKTail[qi] {
+		if row != nil {
+			st.idxKRaw[l].Append(append([]float32(nil), row...))
+		} else {
+			st.idxKRaw[l].Append(nil)
+		}
+	}
+	if l < len(st.sealLayers) && st.sealLayers[l] != nil {
+		st.sealLayers[l].sealedEnd = cp.sealSealedEnd[qi]
+		if st.kvLayers[l] != nil {
+			st.kvLayers[l].RollbackToPos(cp.sealSealedEnd[qi])
+		}
+	} else if st.kvLayers[l] != nil {
+		st.kvLayers[l].RollbackToPos(cp.Pos)
+	}
+}
+
+func (e *Engine) restoreCheckpointQSALayers(st *SessionState, cp *PrefixCheckpoint) {
+	for l := 0; l < e.Cfg.BlockCount; l++ {
+		if e.layers[l].isQSA {
+			e.restoreCheckpointQSALayer(st, cp, l)
+		}
+	}
 }
 
 // RestoreCheckpoint rolls SessionState back to checkpoint cp (restoring GDN/PLE/Indexer/KV/MTP in ~4-7 ms).
@@ -298,54 +349,26 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 	}
 	e.kvPfStageLayer = -1
 	e.kvPfStageReadyP = 0
-
-	// Verify append-only idxPooled invariant before mutating session state.
 	kd := e.Cfg.IdxKeyDim
 	for l := 0; l < e.Cfg.BlockCount; l++ {
-		if !e.layers[l].isQSA {
-			continue
-		}
-		qi := e.qsaLayerIdx[l]
-		if len(st.idxPooled[l]) < cp.idxPoolCount[qi]*kd {
+		if e.layers[l].isQSA && len(st.idxPooled[l]) < cp.idxPoolCount[e.qsaLayerIdx[l]]*kd {
+			qi := e.qsaLayerIdx[l]
 			return fmt.Errorf("RestoreCheckpoint: layer %d idxPooled len %d < checkpoint %d", l, len(st.idxPooled[l]), cp.idxPoolCount[qi]*kd)
 		}
 	}
-
 	slabBytes := uint64(len(cp.gpuSlab))
 	if err := e.ensureCheckpointStageBuf(slabBytes); err != nil {
 		return err
 	}
 	parallelCopyBytes(e.hCPStage[:slabBytes], cp.gpuSlab)
-
-	// 1. Upload all GPU recurrent/conv state back to VRAM in ONE CB (~4 ms!)
 	e.hsaCtx.BeginCmd(e.cbA)
-	var off uint64
-	if st.pleConvHistBuf != nil {
-		e.cmdCopyBytes(e.cbA, e.cpStageBuf.Addr+off, st.pleConvHistBuf.Addr, st.pleConvHistBuf.Size)
-		off += align64(st.pleConvHistBuf.Size)
-	}
-	for l := 0; l < e.Cfg.BlockCount; l++ {
-		if !e.layers[l].isQSA {
-			e.cmdCopyBytes(e.cbA, e.cpStageBuf.Addr+off, st.gdnStateBufs[l].Addr, st.gdnStateBufs[l].Size)
-			off += align64(st.gdnStateBufs[l].Size)
-			e.cmdCopyBytes(e.cbA, e.cpStageBuf.Addr+off, st.gdnHistBufs[l].Addr, st.gdnHistBufs[l].Size)
-			off += align64(st.gdnHistBufs[l].Size)
-		} else if l < len(st.sealLayers) && st.sealLayers[l] != nil {
-			sl := st.sealLayers[l]
-			e.cmdCopyBytes(e.cbA, e.cpStageBuf.Addr+off, sl.sinkBuf.Addr, sl.sinkBuf.Size)
-			off += align64(sl.sinkBuf.Size)
-			e.cmdCopyBytes(e.cbA, e.cpStageBuf.Addr+off, sl.winBuf.Addr, sl.winBuf.Size)
-			off += align64(sl.winBuf.Size)
-		}
-	}
+	e.recordCheckpointCopy(e.cbA, st, false)
 	if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
 		return err
 	}
 	if err := e.hsaCtx.SubmitAndWait(0, e.cbA); err != nil {
 		return err
 	}
-
-	// 2. Restore host state, QSA Indexer, KV layer page tables, and MTP state
 	st.Pos = cp.Pos
 	st.Tokens = append(st.Tokens[:0], cp.Tokens...)
 	st.ESPOn = cp.ESPOn
@@ -354,53 +377,10 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 	for i := range 9 {
 		copy(st.pleConvHist[i], cp.pleConvHist[i])
 	}
-
-	for l := 0; l < e.Cfg.BlockCount; l++ {
-		if !e.layers[l].isQSA {
-			continue
-		}
-		qi := e.qsaLayerIdx[l]
-		copy(st.idxDead[l], cp.idxDead[qi])
-		nP := cp.idxPoolCount[qi]
-		need := nP * kd
-		st.idxPooled[l] = st.idxPooled[l][:need]
-		if len(st.idxPooledS8[l]) > need {
-			st.idxPooledS8[l] = st.idxPooledS8[l][:need]
-		}
-		if len(st.idxPooledSc[l]) > nP {
-			st.idxPooledSc[l] = st.idxPooledSc[l][:nP]
-		}
-		if l < len(st.idxPoolS8Synced) && st.idxPoolS8Synced[l] > nP {
-			st.idxPoolS8Synced[l] = nP
-		}
-		if e.optInFast && nP > 0 && !e.gpuDecodeIdxEnabled() {
-			st.syncIdxPooledS8(l, kd)
-		}
-
-		remStart := nP * e.Cfg.CompressRatio
-		st.idxKRaw[l].ResetAt(remStart)
-		for _, row := range cp.idxKTail[qi] {
-			if row != nil {
-				st.idxKRaw[l].Append(append([]float32(nil), row...))
-			} else {
-				st.idxKRaw[l].Append(nil)
-			}
-		}
-		if l < len(st.sealLayers) && st.sealLayers[l] != nil {
-			st.sealLayers[l].sealedEnd = cp.sealSealedEnd[qi]
-			if st.kvLayers[l] != nil {
-				st.kvLayers[l].RollbackToPos(cp.sealSealedEnd[qi])
-			}
-		} else if st.kvLayers[l] != nil {
-			st.kvLayers[l].RollbackToPos(cp.Pos)
-		}
-	}
-
+	e.restoreCheckpointQSALayers(st, cp)
 	if e.mtp != nil {
 		e.mtp.RollbackWithTail(cp.Pos, cp.mtpIdxKTail)
 	}
-
-	// Drop any checkpoints strictly after cp.Pos (they belonged to the diverged suffix!)
 	kept := st.checkpoints[:0]
 	for _, c := range st.checkpoints {
 		if c.Pos <= cp.Pos {

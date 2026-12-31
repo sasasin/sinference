@@ -36,88 +36,94 @@ func (e *Engine) canUseGPUSampling(sp SamplingParams, penCount int) bool {
 	return true
 }
 
+type gpuSampleParamArgs struct {
+	sp                SamplingParams
+	batchT            int
+	drafts            []int32
+	startPos          uint64
+	inThinking        bool
+	hasThinkTempSplit bool
+	isSpeculative     bool
+	basePenCount      int
+	penIdx            map[int32]int
+	draftDistSteps    int
+	draftDistAddr     uint64
+}
+
+func (e *Engine) appendDraftZeroPenalties(basePenCount int, drafts []int32, penIdx map[int32]int) int {
+	totalPen := basePenCount
+	var seenZero [MaxBatchT]int32
+	nSeen := 0
+	for _, d := range drafts {
+		if _, exists := penIdx[d]; exists {
+			continue
+		}
+		dup := false
+		for j := range nSeen {
+			if seenZero[j] == d {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		seenZero[nSeen] = d
+		nSeen++
+		e.hPenaltyEntries[totalPen*2] = uint32(d)
+		e.hPenaltyEntries[totalPen*2+1] = 0
+		totalPen++
+	}
+	return totalPen
+}
+
 // prepareGPUSampleParam populates the HOST_COHERENT GPUSampleParam struct (and appends up to T-1
 // zero-base unique draft tokens to hPenaltyEntries when penalties are active) before submitting
 // a zero-rerecord mode==2 command buffer.
-func (e *Engine) prepareGPUSampleParam(
-	sp SamplingParams,
-	T int,
-	drafts []int32,
-	startPos uint64,
-	inThinking bool,
-	hasThinkTempSplit bool,
-	isSpeculative bool,
-	basePenCount int,
-	penIdx map[int32]int,
-	draftDistSteps int,
-	draftDistAddr uint64,
-) {
+func (e *Engine) prepareGPUSampleParam(a gpuSampleParamArgs) {
 	topK := uint32(1)
-	if sp.Temperature > 0 || sp.ThinkingTemperature > 0 {
-		topK = uint32(sp.TopK)
+	if a.sp.Temperature > 0 || a.sp.ThinkingTemperature > 0 {
+		topK = uint32(a.sp.TopK)
 	}
 	var flags uint32
-	if inThinking {
+	if a.inThinking {
 		flags |= isa.GPUSampleFlagInThinking
 	}
-	if hasThinkTempSplit {
+	if a.hasThinkTempSplit {
 		flags |= isa.GPUSampleFlagHasThinkTempSplit
 	}
-	hasPen := sp.HasPenalties()
+	hasPen := a.sp.HasPenalties()
 	if hasPen {
 		flags |= isa.GPUSampleFlagHasPenalties
 	}
-	if isSpeculative {
+	if a.isSpeculative {
 		flags |= isa.GPUSampleFlagIsSpeculative
 	}
-
-	totalPen := basePenCount
-	if hasPen && len(drafts) > 0 {
-		var seenZero [MaxBatchT]int32
-		nSeen := 0
-		for _, d := range drafts {
-			if _, exists := penIdx[d]; exists {
-				continue
-			}
-			dup := false
-			for j := 0; j < nSeen; j++ {
-				if seenZero[j] == d {
-					dup = true
-					break
-				}
-			}
-			if dup {
-				continue
-			}
-			seenZero[nSeen] = d
-			nSeen++
-			e.hPenaltyEntries[totalPen*2] = uint32(d)
-			e.hPenaltyEntries[totalPen*2+1] = 0
-			totalPen++
-		}
+	totalPen := a.basePenCount
+	if hasPen && len(a.drafts) > 0 {
+		totalPen = e.appendDraftZeroPenalties(a.basePenCount, a.drafts, a.penIdx)
 	}
-
 	p := isa.GPUSampleParam{
-		Temperature:         sp.Temperature,
-		ThinkingTemperature: sp.ThinkingTemperature,
-		TopP:                sp.TopP,
-		PresencePenalty:     sp.PresencePenalty,
-		FrequencyPenalty:    sp.FrequencyPenalty,
-		RepetitionPenalty:   sp.RepetitionPenalty,
-		Seed:                sp.Seed,
-		StartPos:            startPos,
+		Temperature:         a.sp.Temperature,
+		ThinkingTemperature: a.sp.ThinkingTemperature,
+		TopP:                a.sp.TopP,
+		PresencePenalty:     a.sp.PresencePenalty,
+		FrequencyPenalty:    a.sp.FrequencyPenalty,
+		RepetitionPenalty:   a.sp.RepetitionPenalty,
+		Seed:                a.sp.Seed,
+		StartPos:            a.startPos,
 		VocabSize:           uint32(e.Cfg.VocabSize),
-		BatchT:              uint32(T),
+		BatchT:              uint32(a.batchT),
 		TopK:                topK,
 		Flags:               flags,
 		PenaltyCount:        uint32(totalPen),
 		TokenThinkStart:     uint32(tokenizer.TokenThinkStart),
 		TokenThinkEnd:       uint32(tokenizer.TokenThinkEnd),
-		DraftDistSteps:      uint32(draftDistSteps),
-		DraftDistAddr:       draftDistAddr,
+		DraftDistSteps:      uint32(a.draftDistSteps),
+		DraftDistAddr:       a.draftDistAddr,
 	}
-	for i := 0; i < len(drafts) && i < len(p.Drafts); i++ {
-		p.Drafts[i] = uint32(drafts[i])
+	for i := 0; i < len(a.drafts) && i < len(p.Drafts); i++ {
+		p.Drafts[i] = uint32(a.drafts[i])
 	}
 	*e.hSampleParam = p
 }

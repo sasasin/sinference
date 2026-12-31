@@ -2492,7 +2492,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					}
 				}
 				var errSeal error
-				if pendingSealJob, errSeal = e.cmdSealKVPrepAndSealEx(e.cbA, st, l, gl, basePos, T, ws.Buf12K.Addr, kCurBDA, vCurBDA, chunkPos3DAddr, false, deferSealToQ2); errSeal != nil {
+				if pendingSealJob, errSeal = e.cmdSealKVPrepAndSealEx(e.cbA, sealPrepArgs{st: st, layer: l, gl: gl, basePos: basePos, T: T, qFullAddr: ws.Buf12K.Addr, kInAddr: kCurBDA, vInAddr: vCurBDA, pos3DAddr: chunkPos3DAddr, deferSealToQ2: deferSealToQ2}); errSeal != nil {
 					return nil, errSeal
 				}
 			} else {
@@ -2974,7 +2974,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							if ws.QSAScores != nil && ws.QSAScores.Size > s2Bytes {
 								s2BDA, s2Bytes = ws.QSAScores.Addr, ws.QSAScores.Size
 							}
-							e.cmdSealStageFP16Selective(e.cbA, st, l, pStart, pEndAll, s2BDA, s2Bytes)
+							e.cmdSealStageFP16Selective(e.cbA, sealStageSelectiveArgs{st: st, layer: l, pStart: pStart, pEnd: pEndAll, stage2BDA: s2BDA, stage2Bytes: s2Bytes})
 
 						case useSelectiveStage:
 							if minRefsKV > 0 && refCntBDA != 0 {
@@ -3249,7 +3249,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						if ws.QSAScores != nil && ws.QSAScores.Size > s2Bytes {
 							s2BDA, s2Bytes = ws.QSAScores.Addr, ws.QSAScores.Size
 						}
-						e.cmdSealStageFP16Selective(e.cbA, st, l, pStart, pEndAll, s2BDA, s2Bytes)
+						e.cmdSealStageFP16Selective(e.cbA, sealStageSelectiveArgs{st: st, layer: l, pStart: pStart, pEnd: pEndAll, stage2BDA: s2BDA, stage2Bytes: s2Bytes})
 
 					case useSelectiveStage:
 						e.cmdSelectiveStageEvictedKV(e.cbA, st, l, pStart)
@@ -3827,7 +3827,7 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 				sA := selBDA + uint64(tOff+off)*prefill.QSASelStride*4
 				wA := widthsBDA + uint64(tOff+off)*4
 				oA := outAddr + uint64(off)*outStrideElem*4
-				e.cmdSealKVAttentionDecode(cb, st, l, qA, sA, wA, oA, prefill.QSASelStride, bt, 0)
+				e.cmdSealKVAttentionDecode(cb, sealAttnArgs{st: st, layer: l, qFullAddr: qA, selAddr: sA, widthsAddr: wA, outAddr: oA, selStride: prefill.QSASelStride, T: uint32(bt)})
 				if off+bt < subT {
 					e.hsaCtx.RecordBarrierCompute(cb)
 				}
@@ -3910,7 +3910,7 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 			qAddr := ws.Buf12K.Addr + uint64(tOff)*uint64(cfg.NHead*2*cfg.HeadDim)*4
 			sAddr := selBDA + uint64(tOff)*prefill.QSASelStride*4
 			wAddr := widthsBDA + uint64(tOff)*4
-			e.cmdSealKVAttention(cb, st, l, qAddr, sAddr, wAddr, outAddr, prefill.QSASelStride, uint32(subT), padFlag)
+			e.cmdSealKVAttention(cb, sealAttnArgs{st: st, layer: l, qFullAddr: qAddr, selAddr: sAddr, widthsAddr: wAddr, outAddr: outAddr, selStride: prefill.QSASelStride, T: uint32(subT), padOutF16: padFlag})
 
 		}
 
