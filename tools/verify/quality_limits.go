@@ -21,11 +21,8 @@ type funcBaseline struct {
 // fileLineBaselines records existing production files exceeding MaxFileLines.
 // Entries may not grow and must be removed once the file is brought within MaxFileLines.
 var fileLineBaselines = map[string]int{
-	"internal/engine/adapt.go":                        1291,
-	"internal/engine/elastic_ops.go":                  2196,
 	"internal/engine/engine.go":                       3570,
 	"internal/engine/forward_batch.go":                2444,
-	"internal/engine/megakernel.go":                   1902,
 	"internal/engine/mtp.go":                          2818,
 	"internal/engine/prefill_chunk.go":                5248,
 	"internal/isa/decode_fused_raw.go":                1169,
@@ -56,17 +53,6 @@ var fileLineBaselines = map[string]int{
 // funcQualityBaselines records existing production functions exceeding any target limit.
 // Key format: "<slash-relative-path>::<FuncName>" or "<slash-relative-path>::(<Recv>).<Method>".
 var funcQualityBaselines = map[string]funcBaseline{
-	"internal/engine/adapt.go::(*AdaptiveCache).StepWindow":                                        {Lines: 136, Cyclo: 46, Cognit: 78, Depth: 3, Params: 1},
-	"internal/engine/adapt.go::(*AdaptiveCache).advanceD2HToH2DLocked":                             {Lines: 135, Cyclo: 37, Cognit: 65, Depth: 6, Params: 4},
-	"internal/engine/adapt.go::(*AdaptiveCache).commitLocked":                                      {Lines: 165, Cyclo: 47, Cognit: 88, Depth: 7, Params: 3},
-	"internal/engine/adapt.go::(*AdaptiveCache).scheduleSwapsLocked":                               {Lines: 359, Cyclo: 88, Cognit: 194, Depth: 5, Params: 4},
-	"internal/engine/adapt.go::NewAdaptiveCache":                                                   {Lines: 85, Cyclo: 21, Cognit: 32, Depth: 3, Params: 3},
-	"internal/engine/elastic_ops.go::(*Engine).GrowRAMOneSegment":                                  {Lines: 106, Cyclo: 21, Cognit: 37, Depth: 4, Params: 0},
-	"internal/engine/elastic_ops.go::(*Engine).compactSpillLocked":                                 {Lines: 166, Cyclo: 28, Cognit: 45, Depth: 4, Params: 0},
-	"internal/engine/elastic_ops.go::(*Engine).ensureQSAScoreBuffersWithBudget":                    {Lines: 71, Cyclo: 20, Cognit: 42, Depth: 5, Params: 3},
-	"internal/engine/elastic_ops.go::(*Engine).growVRAMOneSegmentCoreLocked":                       {Lines: 331, Cyclo: 63, Cognit: 128, Depth: 6, Params: 3},
-	"internal/engine/elastic_ops.go::(*Engine).reclaimAutoSpilledPrefillVRAMForSession":            {Lines: 122, Cyclo: 45, Cognit: 61, Depth: 3, Params: 2},
-	"internal/engine/elastic_ops.go::(*Engine).shrinkTailVRAMSegmentLocked":                        {Lines: 170, Cyclo: 32, Cognit: 74, Depth: 5, Params: 1},
 	"internal/engine/engine.go::(*Engine).Close":                                                   {Lines: 160, Cyclo: 29, Cognit: 43, Depth: 3, Params: 0},
 	"internal/engine/engine.go::(*Engine).Generate":                                                {Lines: 721, Cyclo: 207, Cognit: 542, Depth: 8, Params: 1},
 	"internal/engine/engine.go::(*Engine).NewSession":                                              {Lines: 122, Cyclo: 21, Cognit: 49, Depth: 4, Params: 0},
@@ -80,14 +66,6 @@ var funcQualityBaselines = map[string]funcBaseline{
 	"internal/engine/forward_batch.go::(*Engine).cmdMatVecBatch":                                   {Lines: 125, Cyclo: 44, Cognit: 64, Depth: 4, Params: 7},
 	"internal/engine/forward_batch.go::(*Engine).forwardBatchCore":                                 {Lines: 1890, Cyclo: 488, Cognit: 1732, Depth: 9, Params: 9},
 	"internal/engine/forward_batch.go::(*Engine).recordHCReadBatch":                                {Lines: 39, Cyclo: 7, Cognit: 4, Depth: 1, Params: 10},
-	"internal/engine/megakernel.go::(*Engine).closeMegakernel":                                     {Lines: 58, Cyclo: 21, Cognit: 32, Depth: 3, Params: 0},
-	"internal/engine/megakernel.go::(*Engine).cmdFusedHCRead":                                      {Lines: 122, Cyclo: 25, Cognit: 30, Depth: 3, Params: 12},
-	"internal/engine/megakernel.go::(*Engine).cmdMegaGDNPartAEx":                                   {Lines: 91, Cyclo: 7, Cognit: 7, Depth: 2, Params: 7},
-	"internal/engine/megakernel.go::(*Engine).ensurePreRecChain47Impl":                             {Lines: 272, Cyclo: 53, Cognit: 67, Depth: 4, Params: 4},
-	"internal/engine/megakernel.go::(*Engine).initMegakernel":                                      {Lines: 367, Cyclo: 59, Cognit: 78, Depth: 3, Params: 2},
-	"internal/engine/megakernel.go::(*Engine).recordDeferredAdaptAndMetrics":                       {Lines: 40, Cyclo: 10, Cognit: 26, Depth: 5, Params: 2},
-	"internal/engine/megakernel.go::(*Engine).recordPreRecPLEAndQSA":                               {Lines: 130, Cyclo: 15, Cognit: 36, Depth: 4, Params: 3},
-	"internal/engine/megakernel.go::(*Engine).runSparseCPUMissLoop":                                {Lines: 49, Cyclo: 13, Cognit: 30, Depth: 4, Params: 3},
 	"internal/engine/mtp.go::(*MTPDrafter).DraftFromGPURWithSampling":                              {Lines: 199, Cyclo: 73, Cognit: 167, Depth: 6, Params: 6},
 	"internal/engine/mtp.go::(*MTPDrafter).DraftWithSampling":                                      {Lines: 205, Cyclo: 60, Cognit: 114, Depth: 4, Params: 6},
 	"internal/engine/mtp.go::(*MTPDrafter).RebuildPreRecCB":                                        {Lines: 382, Cyclo: 75, Cognit: 215, Depth: 6, Params: 0},
