@@ -373,7 +373,7 @@ func (c *Controller) Step(now time.Time) Action {
 			c.vramLowSince = now
 		}
 		if now.Sub(c.vramLowSince) >= c.cfg.DwellDuration {
-			var action Action = ActionNone
+			action := ActionNone
 			shrunk := 0
 			if snap.VRAMMappedBytes > snap.VRAMFloorSegBytes {
 				deficitMiB := uint64(0)

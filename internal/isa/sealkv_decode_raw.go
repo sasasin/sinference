@@ -347,15 +347,19 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 		emitCBAddr := func(vAddr, k uint32) {
 			if bits == 4 {
 				bitOff := k * 4
-				if bitOff == 0 {
+				switch {
+				case bitOff == 0:
 					a.VAndB32Lit(vAddr, 1023, vWCur)
-				} else if bitOff <= 22 {
+
+				case bitOff <= 22:
 					a.VLshrrevB32(vAddr, rdna4.SImm(bitOff), vWCur)
 					a.VAndB32Lit(vAddr, 1023, vAddr)
-				} else {
+
+				default:
 					a.VLshrrevB32(vAddr, rdna4.SImm(bitOff), vWCur)
 					a.VLshlOrB32(vAddr, rdna4.VReg(vWNxt), rdna4.SImm(32-bitOff), rdna4.VReg(vAddr))
 					a.VAndB32Lit(vAddr, 1023, vAddr)
+
 				}
 			} else {
 				bitOff := k * 2

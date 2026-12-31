@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -300,7 +301,7 @@ func scanHSACOsWithObjdump(llvmObjdump string, hsacos []string) (scanned []strin
 		if !isELFFile(path) {
 			continue
 		}
-		cmd := exec.Command(llvmObjdump, "-d", "--mcpu=gfx1201", path)
+		cmd := exec.CommandContext(context.Background(), llvmObjdump, "-d", "--mcpu=gfx1201", path)
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			return nil, nil, 0, err

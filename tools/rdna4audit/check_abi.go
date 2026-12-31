@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -191,11 +192,11 @@ int main(void) {
 	if err := os.WriteFile(cPath, []byte(src), 0o600); err != nil {
 		return nil, nil, err
 	}
-	cmd := exec.Command(cc, "-O0", "-o", binPath, cPath)
+	cmd := exec.CommandContext(context.Background(), cc, "-O0", "-o", binPath, cPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return nil, nil, fmt.Errorf("compile local ABI probe failed: %v\n%s", err, strings.TrimSpace(string(out)))
+		return nil, nil, fmt.Errorf("compile local ABI probe failed: %w\n%s", err, strings.TrimSpace(string(out)))
 	}
-	out, err := exec.Command(binPath).Output()
+	out, err := exec.CommandContext(context.Background(), binPath).Output()
 	if err != nil {
 		return nil, nil, fmt.Errorf("run local ABI probe failed: %w", err)
 	}
@@ -311,7 +312,7 @@ int main(void) {
 		return ABICheckReport{}, err
 	}
 	var stderr bytes.Buffer
-	compileCmd := exec.Command(cc, "-O0", "-I"+incDir, "-o", binPath, cPath)
+	compileCmd := exec.CommandContext(context.Background(), cc, "-O0", "-I"+incDir, "-o", binPath, cPath)
 	compileCmd.Stderr = &stderr
 	if err := compileCmd.Run(); err != nil {
 		return ABICheckReport{
@@ -325,7 +326,7 @@ int main(void) {
 		}, nil
 	}
 
-	out, err := exec.Command(binPath).Output()
+	out, err := exec.CommandContext(context.Background(), binPath).Output()
 	if err != nil {
 		return ABICheckReport{}, fmt.Errorf("run ROCm ABI probe failed: %w", err)
 	}

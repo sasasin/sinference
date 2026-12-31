@@ -90,8 +90,8 @@ func TestIssue63ExternalBenchWithProfiler(t *testing.T) {
 			PLEPath:              ple,
 			MTPPath:              mtp,
 			ProfilePath:          profile,
-			KeepVRAMMiB:          uint64(elCfg.VRAMKeepMiB),
-			ElasticSysRAMKeepMiB: uint64(elCfg.SysRAMKeepMiB),
+			KeepVRAMMiB:          elCfg.VRAMKeepMiB,
+			ElasticSysRAMKeepMiB: elCfg.SysRAMKeepMiB,
 			CopyRAMExperts:       true,
 			KVResidentCells:      32768,
 			MaxContextLength:     1048576,
@@ -181,7 +181,7 @@ func TestIssue63ExternalBenchWithProfiler(t *testing.T) {
 	runCmd := func(name string, args ...string) {
 		t.Helper()
 		t.Logf("[Issue63 Exec] %s %s", name, strings.Join(args, " "))
-		cmd := exec.Command(name, args...)
+		cmd := exec.CommandContext(t.Context(), name, args...)
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		cmd.Stderr = &out

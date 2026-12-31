@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -35,7 +36,7 @@ func runDoctor(args []string, errOut io.Writer) int {
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		if err == flag.ErrHelp {
+		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
@@ -105,13 +106,14 @@ func runDoctor(args []string, errOut io.Writer) int {
 		for _, line := range rep.SummaryLines() {
 			fmt.Println(line)
 		}
-		if verStatus == "STALE" {
+		switch verStatus {
+		case "STALE":
 			fmt.Printf("[envfp] STALE | changes: %s (last verified: %s, commit=%s; recommend: go run ./tools/verify gate --env-check)\n",
 				envcheck.FormatDiffs(verDiffs), verStamp.VerifiedAt, verStamp.GitCommit)
-		} else if verStatus == "MATCH" {
+		case "MATCH":
 			fmt.Printf("[envfp] MATCH | last verified: %s (mode=%s, commit=%s)\n",
 				verStamp.VerifiedAt, verStamp.Mode, verStamp.GitCommit)
-		} else {
+		default:
 			fmt.Printf("[envfp] NO_BASELINE | run `go run ./tools/verify gate --env-check` to record baseline\n")
 		}
 		for _, p := range probes {

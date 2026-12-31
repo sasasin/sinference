@@ -355,7 +355,7 @@ func readPowerWatts(sysfsDir string) float64 {
 	if sysfsDir == "" {
 		return 0
 	}
-	matches, _ := filepath.Glob(filepath.Join(sysfsDir, "hwmon/hwmon*/power1_average"))
+	matches, _ := filepath.Glob(filepath.Join(sysfsDir, "hwmon", "hwmon*", "power1_average"))
 	for _, m := range matches {
 		if b, err := os.ReadFile(m); err == nil {
 			if uw, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64); err == nil {

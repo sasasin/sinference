@@ -334,11 +334,12 @@ func (c *compiler) allocateRegisters() error {
 			if in.Op == OpLocalStore && in.LocalID == lid {
 				return true
 			}
-			if in.Op == OpIf {
+			switch in.Op {
+			case OpIf:
 				if storesLocal(in.Then, lid) || storesLocal(in.Else, lid) {
 					return true
 				}
-			} else if in.Op == OpLoop {
+			case OpLoop:
 				if storesLocal(in.Cond, lid) || storesLocal(in.Body, lid) || storesLocal(in.Step, lid) {
 					return true
 				}
@@ -357,9 +358,10 @@ func (c *compiler) allocateRegisters() error {
 					cnt++
 				}
 			}
-			if in.Op == OpIf {
+			switch in.Op {
+			case OpIf:
 				cnt += countUsesIn(in.Then, v) + countUsesIn(in.Else, v)
-			} else if in.Op == OpLoop {
+			case OpLoop:
 				cnt += countUsesIn(in.Cond, v) + countUsesIn(in.Body, v) + countUsesIn(in.Step, v)
 				if in.CondVal == v {
 					cnt++
@@ -455,10 +457,11 @@ func (c *compiler) allocateRegisters() error {
 		// Recurse into structured control-flow bodies
 		for i := range insts {
 			in := &insts[i]
-			if in.Op == OpIf {
+			switch in.Op {
+			case OpIf:
 				coalesceBlock(in.Then)
 				coalesceBlock(in.Else)
-			} else if in.Op == OpLoop {
+			case OpLoop:
 				coalesceBlock(in.Cond)
 				coalesceBlock(in.Body)
 				coalesceBlock(in.Step)
@@ -611,11 +614,12 @@ func (c *compiler) allocateRegisters() error {
 		if t == TVoid {
 			continue
 		}
-		if t == TBool {
+		switch {
+		case t == TBool:
 			sRanges = append(sRanges, liveRange{id: v, width: 1, isS: true, start: valStart[v], end: valEnd[v]})
-		} else if c.b.vals[v].isConst || c.argSReg[v] >= 0 || c.localAlias[v] >= 0 {
+		case c.b.vals[v].isConst || c.argSReg[v] >= 0 || c.localAlias[v] >= 0:
 			continue // rematerialized on demand or coalesced into localReg -> 0 extra VGPRs!
-		} else {
+		default:
 			vRanges = append(vRanges, liveRange{id: v, width: t.VGPRWidth(), start: valStart[v], end: valEnd[v]})
 		}
 	}
@@ -853,11 +857,12 @@ func (c *compiler) sr(v Val) uint32 {
 }
 
 func (c *compiler) emitMovLitV(dst, val uint32) {
-	if val <= 64 {
+	switch {
+	case val <= 64:
 		c.a.VMovB32(dst, rdna4.SImm(val))
-	} else if int32(val) >= -16 && int32(val) <= -1 {
+	case int32(val) >= -16 && int32(val) <= -1:
 		c.a.VMovB32(dst, rdna4.SNeg(int32(val)))
-	} else {
+	default:
 		c.a.VMovB32Lit(dst, val)
 	}
 }
@@ -1064,14 +1069,15 @@ func (c *compiler) emitInst(in *Inst) error {
 	case OpLocalStore:
 		lr := uint32(c.localReg[in.LocalID])
 		t := c.b.locals[in.LocalID]
-		if t == TBool {
+		switch {
+		case t == TBool:
 			// Respect exec_lo so inactive lanes do not overwrite their lane bit in lr!
 			st0 := c.st(0)
 			st1 := c.st(1)
 			a.SAndB32(st0, c.sr(in.Args[0]), rdna4.RegExecLo)
 			a.SAndNot1B32(st1, lr, rdna4.RegExecLo)
 			a.SOrB32(lr, st0, st1)
-		} else if t.VGPRWidth() == 1 {
+		case t.VGPRWidth() == 1:
 			if enc, ok := c.tryInlineOrSGPR(in.Args[0]); ok {
 				a.VMovB32(lr, enc)
 			} else if lit, ok := c.tryConst32(in.Args[0]); ok {
@@ -1079,7 +1085,7 @@ func (c *compiler) emitInst(in *Inst) error {
 			} else {
 				c.emitCopyVal(lr, c.valV(in.Args[0], 0), t)
 			}
-		} else {
+		default:
 			c.emitCopyVal(lr, c.valV(in.Args[0], 0), t)
 		}
 		return nil

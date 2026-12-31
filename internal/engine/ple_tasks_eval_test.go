@@ -38,7 +38,7 @@ func isASCIIWord(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
 			return false
 		}
 	}
@@ -235,7 +235,7 @@ func gradePythonTask(output string, tc pleCodeTask) (bool, string) {
 func stripTrailingSpecial(s string) string {
 	s = strings.TrimSpace(s)
 	// Trim any trailing non-printable runes
-	return strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) })
+	return strings.TrimFunc(s, unicode.IsSpace)
 }
 
 // TestPLEStep2And3Benchmark executes Issue #16 Step 2 (200 auto-graded tasks: 100 QA, 60 Tool-Calling, 40 Coding)

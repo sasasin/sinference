@@ -277,14 +277,15 @@ func (e *Engine) recordGDNLayerPartA(cb *hsa.PM4Recorder, st *SessionState, l in
 
 	hasPrev := uint32(1)
 	espLayer := l - 1
-	if l == 0 {
+	switch l {
+	case 0:
 		// Copy CPU-prepared scRHost (initial embeddings) into pure DEVICE_LOCAL scR!
 		e.cmdCopyF32(cb, e.scRHost.Addr, e.scR.Addr, T*cfg.HCD)
 		e.hsaCtx.RecordBarrierCompute(cb)
 		hasPrev = 0
 		addCPUMiss = false
 		espLayer = -1
-	} else if l == cfg.PLELayer {
+	case cfg.PLELayer:
 		// PLE GPU shader already flushed Layer 0 prevOut and updated pure DEVICE_LOCAL scR directly!
 		hasPrev = 0
 		addCPUMiss = false
@@ -635,16 +636,20 @@ func (e *Engine) forwardBatchCore(
 			}
 		}
 		var errChain error
-		if !shortCtxAll {
+		switch {
+		case !shortCtxAll:
 			if errPrep := e.prepareGPUDecodeIdxStep(st, basePos, T); errPrep != nil {
 				errChain = errPrep
 			} else {
 				errChain = e.ensurePreRecChain47Long(st, T, mode)
 			}
-		} else if useSingleCB {
+
+		case useSingleCB:
 			errChain = e.ensurePreRecChain47(st, T, mode)
-		} else {
+
+		default:
 			errChain = e.ensurePreRecFullChain(st, T, mode)
+
 		}
 		if errChain == nil {
 			// 2. Write live ReBAR scalars ONCE for all 12 QSA layers!
@@ -659,12 +664,11 @@ func (e *Engine) forwardBatchCore(
 			// 3. Submit ALL 48 layers + PLE + LMHead in ONE SINGLE vkQueueSubmit2 (useSingleCB), or Layer 0 + per-layer CBs!
 			var wSem *hsa.Timeline
 			wVal := megaChainWait
-			megaChainWait = 0
 			if wVal != 0 {
 				wSem = e.semGPU
 			}
 			var curSig uint64
-			var deferredPostWaitMode int = -1
+			deferredPostWaitMode := -1
 			if useSingleCB {
 				syncMode := e.currentSyncMode()
 				var curWinSeq uint32
@@ -960,7 +964,6 @@ func (e *Engine) forwardBatchCore(
 
 		if skipNextPartA {
 			skipNextPartA = false
-			hasPrev = 1
 		} else {
 			// --- Layer 1 PLE (100% GPU PLEApplyBatch + Layer-0 overlapped io_uring O_DIRECT!) ---
 			if gl.hasPLE {
@@ -1019,7 +1022,6 @@ func (e *Engine) forwardBatchCore(
 					pleSig := e.semSeq
 					var wSem *hsa.Timeline
 					wVal := megaChainWait
-					megaChainWait = 0
 					if wVal != 0 {
 						wSem = e.semGPU
 					}
@@ -1060,7 +1062,6 @@ func (e *Engine) forwardBatchCore(
 						wm := 0
 						if pendingCPUMiss {
 							wm = 1
-							pendingCPUMiss = false
 						}
 						var targetCB *hsa.PM4Recorder
 						dynSlot := -1
@@ -1105,7 +1106,8 @@ func (e *Engine) forwardBatchCore(
 						}
 					}
 					pendingCPUMiss = e.waitDoorbellAndRunCPUMisses(l, T, prof)
-					if usePreRec && l+1 < cfg.BlockCount && !e.layers[l+1].isQSA && l+1 != cfg.PLELayer {
+					switch {
+					case usePreRec && l+1 < cfg.BlockCount && !e.layers[l+1].isQSA && l+1 != cfg.PLELayer:
 						// Zero-bubble chain-submit Layer l+1 (GDN) while Layer l's MoE is still finishing on GPU!
 						nextWM := 0
 						if pendingCPUMiss {
@@ -1119,10 +1121,12 @@ func (e *Engine) forwardBatchCore(
 							return nil, err
 						}
 						megaInFlightSig = nextSig
-					} else if e.GPUProf == nil && l+1 < cfg.BlockCount {
+
+					case e.GPUProf == nil && l+1 < cfg.BlockCount:
 						// Zero-bubble handoff to next layer (PLE, dynamic T=5..16 GDN, or QSA): next layer chains on sigVal via double-buffered cbA/cbB!
 						megaChainWait = sigVal
-					} else {
+
+					default:
 						var tWait time.Time
 						if e.GPUProf != nil {
 							tWait = time.Now()
@@ -1134,6 +1138,7 @@ func (e *Engine) forwardBatchCore(
 							e.GPUProf.RecordCPU("Decode/GDN", "WaitGPU_AfterDoorbell", float64(time.Since(tWait).Microseconds()))
 							_ = e.GPUProf.Flush()
 						}
+
 					}
 					if prof != nil {
 						prof.GDNPartAMS += float64(time.Since(t0).Microseconds()) / 1000.0
@@ -1174,7 +1179,6 @@ func (e *Engine) forwardBatchCore(
 				if prof != nil {
 					prof.GDNPartAMS += float64(time.Since(t0).Microseconds()) / 1000.0
 				}
-				hasPrev = 1
 			} else {
 				if prof != nil {
 					t0 = time.Now()
@@ -1829,7 +1833,6 @@ func (e *Engine) forwardBatchCore(
 				if prof != nil {
 					prof.QSAPart2MS += float64(time.Since(t0).Microseconds()) / 1000.0
 				}
-				hasPrev = 1
 			}
 		} // end !skipNextPartA
 
@@ -2020,12 +2023,16 @@ func (e *Engine) forwardBatchCore(
 					LutAddr: dL1, Lut2Addr: dL2,
 					TotalHits: uint32(numUnique), Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 				}
-				if layerDownType == gguf.TypeIQ4_NL && cfg.D%64 == 0 && e.pipeUniqDownIQ4NL64R != nil {
+				switch {
+				case layerDownType == gguf.TypeIQ4_NL && cfg.D%64 == 0 && e.pipeUniqDownIQ4NL64R != nil:
 					_ = e.hsaCtx.RecordDispatch(e.cbB, e.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), uint32(cfg.D/64), uint32(numUnique), 1)
-				} else if layerDownType == gguf.TypeQ2_0 && cfg.D%64 == 0 && e.pipeUniqDownQ20_64R != nil {
+
+				case layerDownType == gguf.TypeQ2_0 && cfg.D%64 == 0 && e.pipeUniqDownQ20_64R != nil:
 					_ = e.hsaCtx.RecordDispatch(e.cbB, e.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), uint32(cfg.D/64), uint32(numUnique), 1)
-				} else {
+
+				default:
 					_ = e.hsaCtx.RecordDispatch(e.cbB, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), uint32(cfg.D/16), uint32(numUnique), 1)
+
 				}
 			}
 			e.hsaCtx.RecordBarrierCompute(e.cbB)
@@ -2067,21 +2074,24 @@ func (e *Engine) forwardBatchCore(
 			return nil, err
 		}
 
-		if chainNext {
+		switch {
+		case chainNext:
 			// ZERO-WAIT PAIR-SUBMIT: Layer l MoE + Layer l+1 GDN PartA execute back-to-back in ONE vkQueueSubmit2!
 			nextCB := e.preRecGDN[T-1][0][e.gdnLayerIdx[l+1]]
 			if err := e.hsaCtx.SubmitPairAndWait(0, e.cbB, nextCB); err != nil {
 				return nil, err
 			}
 			skipNextPartA = true
-		} else if len(misses) == 0 {
+
+		case len(misses) == 0:
 			if err := e.hsaCtx.SubmitAndWait(0, e.cbB); err != nil {
 				return nil, err
 			}
 			if e.GPUProf != nil {
 				_ = e.GPUProf.Flush()
 			}
-		} else {
+
+		default:
 			// OVERLAP: Submit GPU Hits asynchronously while 11 spin-wait AVX2 cores execute all CPU misses!
 			e.semSeq++
 			sigVal := e.semSeq
@@ -2108,6 +2118,7 @@ func (e *Engine) forwardBatchCore(
 				e.GPUProf.RecordCPU("Decode/MoE", "WaitGPU_AfterCPUMiss", float64(time.Since(tCPU).Microseconds()))
 				_ = e.GPUProf.Flush()
 			}
+
 		}
 		if prof != nil {
 			prof.MoEWallMS += float64(time.Since(t0).Microseconds()) / 1000.0
@@ -2124,7 +2135,6 @@ func (e *Engine) forwardBatchCore(
 			cbSig[s] = 0
 		}
 	}
-	megaChainWait = 0
 	if layerGPUIdxPrepared {
 		e.scheduleAsyncKVPromote(st, basePos, T, prof)
 	}
@@ -2315,17 +2325,6 @@ func (e *Engine) dequantPLEMissedSets(m *iouring.PLESetMisses, missRaw []byte) e
 		off += sb
 	}
 	return nil
-}
-
-func (e *Engine) advancePLEHist(st *SessionState, k int) {
-	for t := range k {
-		old0 := st.pleConvHist[0]
-		for i := range 8 {
-			st.pleConvHist[i] = st.pleConvHist[i+1]
-		}
-		copy(old0, st.pendingPLENormed[t])
-		st.pleConvHist[8] = old0
-	}
 }
 
 // CommitBatch finalizes exact bit-identical recurrent, conv, PLE, and Indexer state for acceptedK in [1..pendingT]

@@ -356,9 +356,10 @@ func TestFront4BDecodeMicrobench(t *testing.T) {
 	t.Log("=== GPURouterPlan ===")
 	for _, bt := range []uint32{4, 8, 10} {
 		kName := "GPURouterPlan_B0"
-		if bt == 4 {
+		switch bt {
+		case 4:
 			kName = "GPURouterPlan_B4"
-		} else if bt == 8 {
+		case 8:
 			kName = "GPURouterPlan_B8"
 		}
 		pcRt := GPURouterPushConst{

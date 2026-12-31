@@ -95,13 +95,15 @@ func TestSealKVViterbiMWBitExactAndBenchR9700(t *testing.T) {
 		scBytes := uint64(nTok*2) * 4
 
 		bCode1W, _ := ctx.AllocVRAM(codeBytes)
-		defer bCode1W.Free()
 		bSc1W, _ := ctx.AllocVRAM(scBytes)
-		defer bSc1W.Free()
 		bCodeMW, _ := ctx.AllocVRAM(codeBytes)
-		defer bCodeMW.Free()
 		bScMW, _ := ctx.AllocVRAM(scBytes)
-		defer bScMW.Free()
+		freeAll := func() {
+			bCode1W.Free()
+			bSc1W.Free()
+			bCodeMW.Free()
+			bScMW.Free()
+		}
 
 		runOne := func(k *hsa.Kernel, bCode, bSc *hsa.Buffer, side, totJobs, stride uint32) time.Duration {
 			grid := uint32(nTok * 4)
@@ -163,10 +165,12 @@ func TestSealKVViterbiMWBitExactAndBenchR9700(t *testing.T) {
 						diffCnt++
 					}
 				}
+				freeAll()
 				t.Fatalf("bits=%d %s (%s) MW CODE MISMATCH: %d/%d bytes (first=%d: IR=0x%02x MW=0x%02x)",
 					bits, mode, pers.name, diffCnt, len(g1), first, g1[first], g2[first])
 			}
 			if !bytes.Equal(bSc1W.Bytes(), bScMW.Bytes()) {
+				freeAll()
 				t.Fatalf("bits=%d %s (%s) MW SCALE MISMATCH", bits, mode, pers.name)
 			}
 			t.Logf("[bits=%d %s %s] MW BIT-EXACT PASS (0 bit diffs!)", bits, mode, pers.name)
@@ -184,6 +188,7 @@ func TestSealKVViterbiMWBitExactAndBenchR9700(t *testing.T) {
 		avgIR := float64(sumIR.Microseconds()) / float64(reps) / 1000.0
 		avgMW := float64(sumMW.Microseconds()) / float64(reps) / 1000.0
 		t.Logf("[BENCH bits=%d %s, 4096 tok] IR=%.3f ms -> MW=%.3f ms (%.2fx!)", bits, mode, avgIR, avgMW, avgIR/avgMW)
+		freeAll()
 	}
 }
 

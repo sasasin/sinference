@@ -517,12 +517,6 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 			} else if bt <= 4 {
 				kDn = kDn4
 			}
-			if bt == 2 || bt == 3 || bt == 5 {
-				bt = 4
-				if tc.T-t0 == 5 {
-					bt = 6
-				}
-			}
 			pcDn := DecodeHCDownSiLUPushConst{
 				WAddr: bWDown.Addr,
 				XAddr: bXN0.Addr + uint64(t0)*HCD*4,

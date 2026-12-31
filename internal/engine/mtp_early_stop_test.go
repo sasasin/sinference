@@ -175,7 +175,7 @@ func TestIssue23MTPEarlyStopExactMatch(t *testing.T) {
 	// 3. Verify 2051-token boundary transition (GPU early-stop fast path -> long-context Block Indexer fallback).
 	var sb strings.Builder
 	for i := range 120 {
-		sb.WriteString(fmt.Sprintf("Entry %03d: Vulkan compute pipelines dispatch Wave32 subgroups across GDDR6 memory banks. ", i))
+		fmt.Fprintf(&sb, "Entry %03d: Vulkan compute pipelines dispatch Wave32 subgroups across GDDR6 memory banks. ", i)
 	}
 	filler := eng.Tokenizer.Encode(sb.String(), false)
 	if len(filler) > 2020 {
@@ -396,5 +396,4 @@ func TestIssue23MTPEarlyStopProfile(t *testing.T) {
 		runMode("1CB", map[string]string{"SINFERENCE_MTP_1CB": "1", "SINFERENCE_MTP_2STAGE": "0"}, specs, cums)
 		runMode("2STAGE", map[string]string{"SINFERENCE_MTP_1CB": "0", "SINFERENCE_MTP_2STAGE": "1"}, []int{4, 5}, cums)
 	}
-	_ = fmt.Sprintf("")
 }

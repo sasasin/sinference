@@ -1004,8 +1004,8 @@ func (c *Context) MemoryAsyncBatchCopyLinear(
 		sg = 1
 	}
 	rc := C.hsa_rt_memory_async_batch_copy_linear(
-		(*unsafe.Pointer)(&dsts[0]), C.int(dg),
-		(*unsafe.Pointer)(&srcs[0]), C.int(sg),
+		&dsts[0], C.int(dg),
+		&srcs[0], C.int(sg),
 		&cSizes[0], C.int(n), C.uint64_t(compSig.handle),
 	)
 	if rc != 0 {

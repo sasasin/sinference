@@ -120,14 +120,19 @@ func QuantizeQ2_0Block(x []float32, dst []byte) {
 			for i := range 64 {
 				v := x[i] * invD
 				var k float32
-				if v < -0.5 {
+				switch {
+				case v < -0.5:
 					k = -1
-				} else if v < 0.5 {
+
+				case v < 0.5:
 					k = 0
-				} else if v < 1.5 {
+
+				case v < 1.5:
 					k = 1
-				} else {
+
+				default:
 					k = 2
+
 				}
 				num += x[i] * k
 				den += k * k
@@ -158,18 +163,23 @@ func QuantizeQ2_0Block(x []float32, dst []byte) {
 			v := x[i] * invDQ
 			var q uint8
 			var k float32
-			if v < -0.5 {
+			switch {
+			case v < -0.5:
 				q = 0
 				k = -1
-			} else if v < 0.5 {
+
+			case v < 0.5:
 				q = 1
 				k = 0
-			} else if v < 1.5 {
+
+			case v < 1.5:
 				q = 2
 				k = 1
-			} else {
+
+			default:
 				q = 3
 				k = 2
+
 			}
 			qCur[i] = q
 			diff := x[i] - dq*k

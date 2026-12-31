@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -338,7 +339,7 @@ func findGofmtViolations(root string) ([]string, error) {
 	for start := 0; start < len(files); start += chunkSize {
 		end := min(start+chunkSize, len(files))
 		args := append([]string{"-s", "-l"}, files[start:end]...)
-		cmd := exec.Command("gofmt", args...)
+		cmd := exec.CommandContext(context.Background(), "gofmt", args...)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr

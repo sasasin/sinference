@@ -366,11 +366,12 @@ func (e *Engine) initMegakernel(sess *SessionState, uploader *StagingUploader) e
 		}
 		hcFlags := isa.MegaFlagHasPrev | isa.MegaFlagWithInj
 		xHostOrRHost := e.scXHost.Addr
-		if l == 0 {
+		switch l {
+		case 0:
 			hcFlags &^= isa.MegaFlagHasPrev
 			hcFlags |= isa.MegaFlagCopyR
 			xHostOrRHost = e.scRHost.Addr // reused by MegaFlagCopyR!
-		} else if l == e.Cfg.PLELayer {
+		case e.Cfg.PLELayer:
 			hcFlags &^= isa.MegaFlagHasPrev
 		}
 		hcDesc := isa.MegaQSAHCDesc{
@@ -742,7 +743,8 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 	if e.mtp != nil {
 		e.cmdCopyF32(cb, e.scR.Addr, e.scRHost.Addr, bt*cfg.HCD)
 	}
-	if mode == 0 && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil {
+	switch {
+	case mode == 0 && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil:
 		e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogitsDev.Addr, bt, 1.0, 0)
 		e.hsaCtx.RecordBarrierCompute(cb)
 		vBytes := uint64(cfg.VocabSize) * 4
@@ -763,10 +765,13 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 			}
 			_ = e.hsaCtx.RecordDispatch(cb, e.pipeArgmaxTop1S2, unsafe.Pointer(&pcArg2), uint64(uint32(unsafe.Sizeof(pcArg2))), 1, 1, 1)
 		}
-	} else if mode == 2 && e.scLogitsDev != nil && e.pipeSamplePenalty != nil && e.pipeSampleTopKS1 != nil && e.pipeSampleVerifyS2 != nil {
+
+	case mode == 2 && e.scLogitsDev != nil && e.pipeSamplePenalty != nil && e.pipeSampleTopKS1 != nil && e.pipeSampleVerifyS2 != nil:
 		e.cmdGPUSampleVerify(cb, bt)
-	} else {
+
+	default:
 		e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogits.Addr, bt, 1.0, 0)
+
 	}
 	if err := e.hsaCtx.EndCmd(cb); err != nil {
 		return err
@@ -966,7 +971,8 @@ func (e *Engine) recordPreRecLMHead(bt int, mode int) error {
 		if e.mtp != nil {
 			e.cmdCopyF32(cb, e.scR.Addr, e.scRHost.Addr, bt*cfg.HCD)
 		}
-		if mode == 0 && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil {
+		switch {
+		case mode == 0 && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil:
 			e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogitsDev.Addr, bt, 1.0, 0)
 			e.hsaCtx.RecordBarrierCompute(cb)
 			vBytes := uint64(cfg.VocabSize) * 4
@@ -987,10 +993,13 @@ func (e *Engine) recordPreRecLMHead(bt int, mode int) error {
 				}
 				_ = e.hsaCtx.RecordDispatch(cb, e.pipeArgmaxTop1S2, unsafe.Pointer(&pcArg2), uint64(uint32(unsafe.Sizeof(pcArg2))), 1, 1, 1)
 			}
-		} else if mode == 2 && e.scLogitsDev != nil && e.pipeSamplePenalty != nil && e.pipeSampleTopKS1 != nil && e.pipeSampleVerifyS2 != nil {
+
+		case mode == 2 && e.scLogitsDev != nil && e.pipeSamplePenalty != nil && e.pipeSampleTopKS1 != nil && e.pipeSampleVerifyS2 != nil:
 			e.cmdGPUSampleVerify(cb, bt)
-		} else {
+
+		default:
 			e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogits.Addr, bt, 1.0, 0)
+
 		}
 		if err := e.hsaCtx.EndCmd(cb); err != nil {
 			return err
@@ -1111,21 +1120,25 @@ func (e *Engine) syncExpertTableEntry(flat int) {
 		return
 	}
 	loc := &e.expertLocs[flat]
-	if loc.Tier == TierVRAM && loc.BDAGate != 0 {
+	switch {
+	case loc.Tier == TierVRAM && loc.BDAGate != 0:
 		e.mega.hExpTable[flat] = isa.ExpertTableEntry{
 			BDAGate: loc.BDAGate,
 			BDAUp:   loc.BDAUp,
 			BDADown: loc.BDADown,
 		}
-	} else if loc.Tier == TierRAM && loc.GTTBDAGate != 0 {
+
+	case loc.Tier == TierRAM && loc.GTTBDAGate != 0:
 		// Tag GTT-pinned TierRAM experts in bit 0 of BDAGate (BDAs are >=64B aligned).
 		e.mega.hExpTable[flat] = isa.ExpertTableEntry{
 			BDAGate: loc.GTTBDAGate | 1,
 			BDAUp:   loc.GTTBDAUp,
 			BDADown: loc.GTTBDADown,
 		}
-	} else {
+
+	default:
 		e.mega.hExpTable[flat] = isa.ExpertTableEntry{}
+
 	}
 }
 
@@ -1381,12 +1394,13 @@ func (e *Engine) cmdMegaGDNPartAEx(cb *hsa.PM4Recorder, st *SessionState, l int,
 	}
 	copyR := false
 	espLayer := l - 1
-	if l == 0 {
+	switch l {
+	case 0:
 		hasPrev = 0
 		copyR = true
 		addCPUMiss = false
 		espLayer = -1
-	} else if l == cfg.PLELayer {
+	case cfg.PLELayer:
 		hasPrev = 0
 		addCPUMiss = false
 		espLayer = -1
@@ -1526,12 +1540,16 @@ func (e *Engine) cmdGPURouterAndIndirectMoEEx(cb *hsa.PM4Recorder, l int, T int,
 			LutAddr: dL1, Lut2Addr: dL2,
 			TotalHits: 0xFFFFFFFF, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 		}
-		if layerDownType == gguf.TypeIQ4_NL && cfg.D%64 == 0 && e.pipeUniqDownIQ4NL64R != nil && cfg.D/64 == 40 {
+		switch {
+		case layerDownType == gguf.TypeIQ4_NL && cfg.D%64 == 0 && e.pipeUniqDownIQ4NL64R != nil && cfg.D/64 == 40:
 			_ = e.hsaCtx.RecordDispatchIndirect(cb, e.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), ms.moeHdrBuf, 64, uint32(cfg.D/64), maxSlots, 1)
-		} else if layerDownType == gguf.TypeQ2_0 && cfg.D%64 == 0 && e.pipeUniqDownQ20_64R != nil && cfg.D/64 == 40 {
+
+		case layerDownType == gguf.TypeQ2_0 && cfg.D%64 == 0 && e.pipeUniqDownQ20_64R != nil && cfg.D/64 == 40:
 			_ = e.hsaCtx.RecordDispatchIndirect(cb, e.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), ms.moeHdrBuf, 64, uint32(cfg.D/64), maxSlots, 1)
-		} else {
+
+		default:
 			_ = e.hsaCtx.RecordDispatchIndirect(cb, e.uniqDownPipes[layerDownType], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), ms.moeHdrBuf, 28, uint32(cfg.D/16), maxSlots, 1)
+
 		}
 		e.hsaCtx.RecordBarrierCompute(cb)
 
@@ -1605,6 +1623,7 @@ func (e *Engine) runCPUMissesCore(l int, T int, missCnt int, wantPadSeq uint32, 
 	misses := missBuf[:missCnt]
 	for i := range missCnt {
 		for atomic.LoadUint32(&ro.Misses[i].Pad) < wantPadSeq {
+			continue
 		}
 	}
 	baseFlat := l * e.Cfg.ExpertCount
@@ -1679,6 +1698,7 @@ func (e *Engine) waitDoorbellAndRunCPUMissesIndirect(l int, T int, winSeq uint32
 		tSpin = time.Now()
 	}
 	for atomic.LoadUint32(&ro.ReadySeq) < wantSeq {
+		continue
 	}
 	if e.GPUProf != nil {
 		e.GPUProf.RecordCPU("Decode/Doorbell", "DoorbellSpinWait", float64(time.Since(tSpin).Microseconds()))
@@ -1827,6 +1847,7 @@ func (e *Engine) waitDoorbellAndRunCPUMissesFull(l int, T int, prof *DecodeProfi
 		tSpin = time.Now()
 	}
 	for atomic.LoadUint32(&ro.ReadySeq) < wantSeq {
+		continue
 	}
 	if e.GPUProf != nil {
 		e.GPUProf.RecordCPU("Decode/Doorbell", "DoorbellSpinWait", float64(time.Since(tSpin).Microseconds()))

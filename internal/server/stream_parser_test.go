@@ -246,7 +246,7 @@ func TestServerToolCallInsideUnclosedThinkingAcrossEndpoints(t *testing.T) {
 		"messages":        []any{map[string]any{"role": "user", "content": "check logs"}},
 	})
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(oaiStreamReq)))
+	srv.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(oaiStreamReq)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("OpenAI SSE HTTP %d: %s", rec.Code, rec.Body.String())
 	}
@@ -269,7 +269,7 @@ func TestServerToolCallInsideUnclosedThinkingAcrossEndpoints(t *testing.T) {
 		"messages":        []any{map[string]any{"role": "user", "content": "check logs"}},
 	})
 	rec2 := httptest.NewRecorder()
-	srv.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(oaiReq)))
+	srv.ServeHTTP(rec2, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(oaiReq)))
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("OpenAI JSON HTTP %d: %s", rec2.Code, rec2.Body.String())
 	}
@@ -310,7 +310,7 @@ func TestServerToolCallInsideUnclosedThinkingAcrossEndpoints(t *testing.T) {
 		"messages": []any{map[string]any{"role": "user", "content": "check logs"}},
 	})
 	rec3 := httptest.NewRecorder()
-	srv.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(anthReq)))
+	srv.ServeHTTP(rec3, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", bytes.NewReader(anthReq)))
 	if rec3.Code != http.StatusOK {
 		t.Fatalf("Anthropic SSE HTTP %d: %s", rec3.Code, rec3.Body.String())
 	}
@@ -327,7 +327,7 @@ func TestServerToolCallInsideUnclosedThinkingAcrossEndpoints(t *testing.T) {
 		"input":           "check logs",
 	})
 	rec4 := httptest.NewRecorder()
-	srv.ServeHTTP(rec4, httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(respReq)))
+	srv.ServeHTTP(rec4, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", bytes.NewReader(respReq)))
 	if rec4.Code != http.StatusOK {
 		t.Fatalf("Responses SSE HTTP %d: %s", rec4.Code, rec4.Body.String())
 	}
@@ -571,7 +571,7 @@ func TestFeedTokenAndParseTokenOutputIsolatePlainBPETagsFromSpecialTokens(t *tes
 		"messages":        []any{map[string]any{"role": "user", "content": "explain tags"}},
 	})
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody)))
+	srv.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
 	}
@@ -614,7 +614,7 @@ func TestFeedTokenAndParseTokenOutputIsolatePlainBPETagsFromSpecialTokens(t *tes
 		"messages":        []any{map[string]any{"role": "user", "content": "explain tags"}},
 	})
 	recStream := httptest.NewRecorder()
-	srv.ServeHTTP(recStream, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(streamBody)))
+	srv.ServeHTTP(recStream, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(streamBody)))
 	if recStream.Code != http.StatusOK {
 		t.Fatalf("SSE HTTP %d: %s", recStream.Code, recStream.Body.String())
 	}
@@ -706,7 +706,7 @@ func TestServerRequestCompletionDiagnosticLog(t *testing.T) {
 	})
 	// Default (diag.None): [req] log must be suppressed.
 	recOff := httptest.NewRecorder()
-	srv.ServeHTTP(recOff, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+	srv.ServeHTTP(recOff, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
 	if recOff.Code != http.StatusOK {
 		t.Fatalf("HTTP %d: %s", recOff.Code, recOff.Body.String())
 	}
@@ -717,7 +717,7 @@ func TestServerRequestCompletionDiagnosticLog(t *testing.T) {
 	// Enabled (diag.Req): [req] log must be emitted.
 	diag.Set(diag.Req)
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+	srv.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
 	}

@@ -409,15 +409,19 @@ func scanISASpecs(repoRoot string) (specs []ISASpecUsage, total, dead, testOnly,
 		tc := isaTestCallCounts[fd.name]
 		cls := "prod"
 		if !prodReach {
-			if strings.HasSuffix(fd.name, "IRSpec") && diffRefNames[fd.name] {
+			switch {
+			case strings.HasSuffix(fd.name, "IRSpec") && diffRefNames[fd.name]:
 				cls = "diff-ref"
 				diffRef++
-			} else if tc > 0 {
+
+			case tc > 0:
 				cls = "test-only"
 				testOnly++
-			} else {
+
+			default:
 				cls = "dead"
 				dead++
+
 			}
 		}
 		// Subtract self reference? ast.Inspect ran on Body only, so refs in Body are calls/self-refs.

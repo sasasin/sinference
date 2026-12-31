@@ -705,8 +705,6 @@ type Engine struct {
 	hShGateDot      []float32
 	hESPFlag        []uint32
 	hPLEEmb         []float32
-	hPLEKey         []float32
-	hPLEVal         []float32
 	hLogits         []float32
 	hTop1Out        []uint32
 	hSampleParam    *isa.GPUSampleParam
@@ -1331,24 +1329,24 @@ func (e *Engine) compilePipelines() error {
 		e.registerPipeline(pu, "UniqGateUpV2_"+gt.String())
 		e.uniqGateUpPipes[gt] = pu
 	}
-	if p16, err := e.hsaCtx.LoadSpec(isa.BuildMoEUniqGateUpV2IQ2SVDotRawSpec(4)); err != nil {
+	p16, err := e.hsaCtx.LoadSpec(isa.BuildMoEUniqGateUpV2IQ2SVDotRawSpec(4))
+	if err != nil {
 		return fmt.Errorf("UniqGateUpV2_IQ2_S_VX_16R: %w", err)
-	} else {
-		e.registerPipeline(p16, "UniqGateUpV2_IQ2_S_VX_16R")
-		e.pipeUniqGateUpIQ2S16R = p16
 	}
-	if pDn4, err := e.hsaCtx.LoadSpec(isa.BuildMoEUniqDownV2IQ4NLFastRawSpec(8)); err != nil {
+	e.registerPipeline(p16, "UniqGateUpV2_IQ2_S_VX_16R")
+	e.pipeUniqGateUpIQ2S16R = p16
+	pDn4, err := e.hsaCtx.LoadSpec(isa.BuildMoEUniqDownV2IQ4NLFastRawSpec(8))
+	if err != nil {
 		return fmt.Errorf("UniqDownV2_IQ4_NL_64R: %w", err)
-	} else {
-		e.registerPipeline(pDn4, "UniqDownV2_IQ4_NL_64R")
-		e.pipeUniqDownIQ4NL64R = pDn4
 	}
-	if pDn2, err := e.hsaCtx.LoadSpec(isa.BuildMoEUniqDownV2Q20FastRawSpec(4, true)); err != nil {
+	e.registerPipeline(pDn4, "UniqDownV2_IQ4_NL_64R")
+	e.pipeUniqDownIQ4NL64R = pDn4
+	pDn2, err := e.hsaCtx.LoadSpec(isa.BuildMoEUniqDownV2Q20FastRawSpec(4, true))
+	if err != nil {
 		return fmt.Errorf("UniqDownV2_Q2_0_64R_VU: %w", err)
-	} else {
-		e.registerPipeline(pDn2, "UniqDownV2_Q2_0_64R_VU")
-		e.pipeUniqDownQ20_64R = pDn2
 	}
+	e.registerPipeline(pDn2, "UniqDownV2_Q2_0_64R_VU")
+	e.pipeUniqDownQ20_64R = pDn2
 	for _, gt := range []gguf.TensorType{gguf.TypeIQ4_NL, gguf.TypeQ8_0} {
 		p, err := e.hsaCtx.LoadSpec(isa.BatchMultiExpertGateUpSwiGLUV2Spec(gt))
 		if err != nil {
@@ -1467,7 +1465,6 @@ func (e *Engine) compilePipelines() error {
 	}
 	e.registerPipeline(e.pipeQ6T1_32R, "MatVecQ6K_T1_32R")
 
-	var err error
 	if e.pipeHCNorm, err = e.hsaCtx.LoadSpec(isa.HCWriteNormSpec()); err != nil {
 		return err
 	}
@@ -1787,24 +1784,24 @@ func (e *Engine) allocScratch() error {
 		e.scratchAll = append(e.scratchAll, b)
 		return b, b.Ptr, nil
 	}
-	if b, p, err := allocHostCoherent(256); err != nil {
+	bSP, pSP, err := allocHostCoherent(256)
+	if err != nil {
 		return err
-	} else {
-		e.scSampleParam = b
-		e.hSampleParam = (*isa.GPUSampleParam)(p)
 	}
-	if b, p, err := allocHostCoherent(uint64(isa.GPUSampleMaxPenalties * 8)); err != nil {
+	e.scSampleParam = bSP
+	e.hSampleParam = (*isa.GPUSampleParam)(pSP)
+	bPE, pPE, err := allocHostCoherent(uint64(isa.GPUSampleMaxPenalties * 8))
+	if err != nil {
 		return err
-	} else {
-		e.scPenaltyEntries = b
-		e.hPenaltyEntries = unsafe.Slice((*uint32)(p), isa.GPUSampleMaxPenalties*2)
 	}
-	if b, p, err := allocHostCoherent(128); err != nil {
+	e.scPenaltyEntries = bPE
+	e.hPenaltyEntries = unsafe.Slice((*uint32)(pPE), isa.GPUSampleMaxPenalties*2)
+	bSO, pSO, err := allocHostCoherent(128)
+	if err != nil {
 		return err
-	} else {
-		e.scSampleOut = b
-		e.hSampleOut = (*isa.GPUSampleOut)(p)
 	}
+	e.scSampleOut = bSO
+	e.hSampleOut = (*isa.GPUSampleOut)(pSO)
 	if e.scESPFlag, e.hESPFlag, err = allocHostReadU32(4); err != nil {
 		return err
 	}
@@ -2323,216 +2320,6 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, opts Options) err
 	return nil
 }
 
-// loadExperts3Tier loads experts into Tier 1 (Discrete 512 MiB BDA VRAM segments) and Tier 2 (Off-Heap mmap Complement Pool).
-func (e *Engine) loadExperts3Tier(uploader *StagingUploader, opts Options) error {
-	profile, err := LoadExpertProfile(opts.ProfilePath, e.Cfg.BlockCount, e.Cfg.ExpertCount)
-	if err != nil {
-		return err
-	}
-
-	// Query free VRAM budget to determine number of 512 MiB Tier 1 VRAM segments
-	budget, err := e.hsaCtx.QueryVRAMBudget()
-	if err != nil {
-		return err
-	}
-	availVRAM := budget.FreeBytes
-	keepBytes := opts.KeepVRAMMiB * (1 << 20)
-	maxSegs := 0
-	if availVRAM > keepBytes {
-		maxSegs = int((availVRAM - keepBytes) / SegmentBytes)
-	}
-	if opts.MaxVRAMSegments > 0 && maxSegs > opts.MaxVRAMSegments {
-		maxSegs = opts.MaxVRAMSegments
-	}
-
-	// Pre-resolve shard2 slices for all 48 layers' expert tensors
-	type layerExpRaw struct {
-		gType, dType     gguf.TensorType
-		gRaw, uRaw, dRaw []byte
-		gSz, uSz, dSz    uint64
-	}
-	lRaw := make([]layerExpRaw, e.Cfg.BlockCount)
-	for l := 0; l < e.Cfg.BlockCount; l++ {
-		p := fmt.Sprintf("blk.%d.", l)
-		gTi := e.shard2.TensorMap[p+"ffn_gate_exps.weight"]
-		uTi := e.shard2.TensorMap[p+"ffn_up_exps.weight"]
-		dTi := e.shard2.TensorMap[p+"ffn_down_exps.weight"]
-		gRaw, _ := e.shard2.RawBytes(gTi)
-		uRaw, _ := e.shard2.RawBytes(uTi)
-		dRaw, _ := e.shard2.RawBytes(dTi)
-		lRaw[l] = layerExpRaw{
-			gType: gTi.Type, dType: dTi.Type,
-			gRaw: gRaw, uRaw: uRaw, dRaw: dRaw,
-			gSz: gTi.SizeBytes / uint64(e.Cfg.ExpertCount),
-			uSz: uTi.SizeBytes / uint64(e.Cfg.ExpertCount),
-			dSz: dTi.SizeBytes / uint64(e.Cfg.ExpertCount),
-		}
-	}
-
-	// Fill Tier 1 VRAM segments in profile hotness order, batching uploads into 64 MiB host chunk for speed
-	var curVRAM *VRAMSegment
-	hostPack := make([]byte, 64<<20)
-	packBaseOff := uint64(0)
-	packLen := uint64(0)
-	flushPack := func() error {
-		if packLen == 0 || curVRAM == nil {
-			return nil
-		}
-		if err := uploader.Upload(curVRAM.Buf, packBaseOff, hostPack[:packLen]); err != nil {
-			return err
-		}
-		packLen = 0
-		return nil
-	}
-
-	var curRAM *RAMSegment
-	vramCount := 0
-	ramCount := 0
-
-	for _, pe := range profile {
-		l := int(pe.Layer)
-		eid := uint64(pe.Expert)
-		flat := l*e.Cfg.ExpertCount + int(eid)
-		lr := &lRaw[l]
-
-		gOff := eid * lr.gSz
-		uOff := eid * lr.uSz
-		dOff := eid * lr.dSz
-		gBytes := lr.gRaw[gOff : gOff+lr.gSz]
-		uBytes := lr.uRaw[uOff : uOff+lr.uSz]
-		dBytes := lr.dRaw[dOff : dOff+lr.dSz]
-
-		aG := align64(lr.gSz)
-		aU := align64(lr.uSz)
-		aD := align64(lr.dSz)
-		blobSz := aG + aU + aD
-
-		placedVRAM := false
-		if maxSegs > 0 {
-			if curVRAM == nil || curVRAM.Used+blobSz > SegmentBytes {
-				if err := flushPack(); err != nil {
-					return err
-				}
-				if len(e.vramSegs) < maxSegs {
-					b, err := e.hsaCtx.AllocVRAM(SegmentBytes)
-					if err != nil {
-						b, err = e.hsaCtx.AllocVRAM(SegmentBytes)
-					}
-					if err == nil {
-						curVRAM = &VRAMSegment{Buf: b}
-						e.vramSegs = append(e.vramSegs, curVRAM)
-						packBaseOff = 0
-						packLen = 0
-					}
-				}
-			}
-			if curVRAM != nil && curVRAM.Used+blobSz <= SegmentBytes {
-				if packLen+blobSz > uint64(len(hostPack)) {
-					if err := flushPack(); err != nil {
-						return err
-					}
-					packBaseOff = curVRAM.Used
-				}
-				segOff := curVRAM.Used
-				copy(hostPack[packLen:packLen+lr.gSz], gBytes)
-				copy(hostPack[packLen+aG:packLen+aG+lr.uSz], uBytes)
-				copy(hostPack[packLen+aG+aU:packLen+aG+aU+lr.dSz], dBytes)
-				packLen += blobSz
-				curVRAM.Used += blobSz
-
-				e.expertLocs[flat] = ExpertLoc{
-					Tier:     TierVRAM,
-					SegIdx:   len(e.vramSegs) - 1,
-					Offset:   segOff,
-					GateType: lr.gType,
-					DownType: lr.dType,
-					GateSize: lr.gSz,
-					UpSize:   lr.uSz,
-					DownSize: lr.dSz,
-					BDAGate:  curVRAM.Buf.Addr + segOff,
-					BDAUp:    curVRAM.Buf.Addr + segOff + aG,
-					BDADown:  curVRAM.Buf.Addr + segOff + aG + aU,
-				}
-				vramCount++
-				placedVRAM = true
-			}
-		}
-
-		if !placedVRAM {
-			if opts.CopyRAMExperts {
-				if curRAM == nil || curRAM.Used+blobSz > SegmentBytes {
-					seg, err := AllocRAMSegment(12)
-					if err != nil {
-						return err
-					}
-					e.ramSegs = append(e.ramSegs, seg)
-					curRAM = seg
-				}
-				segOff := curRAM.Used
-				copy(curRAM.Mem[segOff:segOff+lr.gSz], gBytes)
-				copy(curRAM.Mem[segOff+aG:segOff+aG+lr.uSz], uBytes)
-				copy(curRAM.Mem[segOff+aG+aU:segOff+aG+aU+lr.dSz], dBytes)
-				curRAM.Used += blobSz
-				e.expertLocs[flat] = ExpertLoc{
-					Tier:     TierRAM,
-					SegIdx:   len(e.ramSegs) - 1,
-					Offset:   segOff,
-					GateType: lr.gType,
-					DownType: lr.dType,
-					GateSize: lr.gSz,
-					UpSize:   lr.uSz,
-					DownSize: lr.dSz,
-					PtrGate:  unsafe.Pointer(&curRAM.Mem[segOff]),
-					PtrUp:    unsafe.Pointer(&curRAM.Mem[segOff+aG]),
-					PtrDown:  unsafe.Pointer(&curRAM.Mem[segOff+aG+aU]),
-				}
-			} else {
-				// Zero-copy Shard 2 mmap fallback (disjoint from VRAM, zero Go heap)
-				e.expertLocs[flat] = ExpertLoc{
-					Tier:     TierRAM,
-					SegIdx:   -1,
-					GateType: lr.gType,
-					DownType: lr.dType,
-					GateSize: lr.gSz,
-					UpSize:   lr.uSz,
-					DownSize: lr.dSz,
-					PtrGate:  unsafe.Pointer(&gBytes[0]),
-					PtrUp:    unsafe.Pointer(&uBytes[0]),
-					PtrDown:  unsafe.Pointer(&dBytes[0]),
-				}
-			}
-			ramCount++
-		}
-	}
-	if err := flushPack(); err != nil {
-		return err
-	}
-	if opts.CopyRAMExperts && e.hsaCtx != nil {
-		for i, seg := range e.ramSegs {
-			if seg == nil || seg.Mem == nil {
-				continue
-			}
-			if !e.canLockRAMSegmentGTT() {
-				continue
-			}
-			if errLock := seg.LockGTT(e.hsaCtx); errLock != nil {
-				continue
-			}
-			for flat := range e.expertLocs {
-				loc := &e.expertLocs[flat]
-				if loc.Tier == TierRAM && loc.SegIdx == i && loc.PtrGate != nil {
-					loc.GTTBDAGate = seg.GTTAddrOf(loc.PtrGate)
-					loc.GTTBDAUp = seg.GTTAddrOf(loc.PtrUp)
-					loc.GTTBDADown = seg.GTTAddrOf(loc.PtrDown)
-				}
-			}
-		}
-	}
-
-	e.Metrics.setTierCounts(vramCount, ramCount, len(e.vramSegs), len(e.ramSegs))
-	return nil
-}
-
 // NewSession allocates VRAM GDN recurrent state (108 MiB) & QSA INT8 KV resident cache (~390 MiB).
 func (e *Engine) NewSession() (*SessionState, error) {
 	st := &SessionState{
@@ -2811,56 +2598,6 @@ func (e *Engine) lutForUniqGateUp(t gguf.TensorType) (uint64, uint64) {
 	}
 }
 
-func (e *Engine) cmdMatVec(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA uint64, scale float32, accum uint32) {
-	l1, l2 := e.lutFor(gt.typ)
-	pc := isa.MatVecPushConst{
-		WAddr: gt.bda, XAddr: xBDA, YAddr: yBDA,
-		LutAddr: l1, Lut2Addr: l2,
-		Rows: gt.rows, Cols: gt.cols,
-		Scale: scale, Accum: accum,
-	}
-	if gt.typ == gguf.TypeQ6_K && gt.cols%512 == 0 {
-		if gt.rows >= 16384 && e.pipeQ6T1_32R != nil {
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_32R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+31)/32, 1, 1)
-			return
-		}
-		if gt.rows >= 1024 && gt.rows <= 3072 && e.pipeQ6T1_8R != nil {
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_8R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+7)/8, 1, 1)
-			return
-		}
-		if gt.rows >= 1024 && e.pipeQ6T1_16R != nil {
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_16R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+15)/16, 1, 1)
-			return
-		}
-	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.matVecPipes[gt.typ], unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (gt.rows+3)/4, 1, 1)
-}
-
-func (e *Engine) cmdMatVecRaw(cb *hsa.PM4Recorder, typ gguf.TensorType, wBDA uint64, rows, cols uint32, xBDA, yBDA uint64, scale float32, accum uint32) {
-	l1, l2 := e.lutFor(typ)
-	pc := isa.MatVecPushConst{
-		WAddr: wBDA, XAddr: xBDA, YAddr: yBDA,
-		LutAddr: l1, Lut2Addr: l2,
-		Rows: rows, Cols: cols,
-		Scale: scale, Accum: accum,
-	}
-	if typ == gguf.TypeQ6_K && cols%512 == 0 {
-		if rows >= 16384 && e.pipeQ6T1_32R != nil {
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_32R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (rows+31)/32, 1, 1)
-			return
-		}
-		if rows >= 1024 && rows <= 3072 && e.pipeQ6T1_8R != nil {
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_8R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (rows+7)/8, 1, 1)
-			return
-		}
-		if rows >= 1024 && e.pipeQ6T1_16R != nil {
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipeQ6T1_16R, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (rows+15)/16, 1, 1)
-			return
-		}
-	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.matVecPipes[typ], unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (rows+3)/4, 1, 1)
-}
-
 func (e *Engine) pleHashKeys(tokens []int32, pos int) (k2, k3 uint64) {
 	eos := e.Cfg.PLEEOSTokenID
 	t0 := tokens[pos]
@@ -2889,18 +2626,6 @@ func (e *Engine) pleHashKeys(tokens []int32, pos int) (k2, k3 uint64) {
 	return mixed2, mixed3
 }
 
-func (e *Engine) pleHashRows(tokens []int32, pos int) [16]uint64 {
-	mixed2, mixed3 := e.pleHashKeys(tokens, pos)
-	var rows [16]uint64
-	for h := range 8 {
-		rows[h] = e.Cfg.PLEHeadOffsets[h] + (mixed2 % e.Cfg.PLEHeadSizes[h])
-	}
-	for h := 8; h < 16; h++ {
-		rows[h] = e.Cfg.PLEHeadOffsets[h] + (mixed3 % e.Cfg.PLEHeadSizes[h])
-	}
-	return rows
-}
-
 func rmsNormCPU(dst, src, w []float32, eps float64) {
 	var sq float64
 	for _, v := range src {
@@ -2910,18 +2635,6 @@ func rmsNormCPU(dst, src, w []float32, eps float64) {
 	rs := float32(1.0 / math.Sqrt(sq/float64(len(src))+eps))
 	for i, v := range src {
 		dst[i] = v * w[i] * rs
-	}
-}
-
-func applyPartialRoPECPU(vec []float32, pos, ropeDim int, freqBase float64) {
-	half := ropeDim / 2
-	p := float64(pos)
-	for i := range half {
-		theta := p * math.Pow(freqBase, -2.0*float64(i)/float64(ropeDim))
-		c, s := float32(math.Cos(theta)), float32(math.Sin(theta))
-		x0, x1 := vec[i], vec[i+half]
-		vec[i] = x0*c - x1*s
-		vec[i+half] = x0*s + x1*c
 	}
 }
 
@@ -3185,10 +2898,12 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		if maxReuse >= len(req.PromptTokens) {
 			maxReuse = len(req.PromptTokens) - 1
 		}
-		if maxReuse == len(st.Tokens) && maxReuse > 0 {
+		switch {
+		case maxReuse == len(st.Tokens) && maxReuse > 0:
 			// Exact tail append: 0 ms reuse!
 			common = maxReuse
-		} else if maxReuse > 0 {
+
+		case maxReuse > 0:
 			// Diverged or truncated prompt: restore deepest matching off-heap checkpoint <= maxReuse!
 			if cp := findBestCheckpoint(st, req.PromptTokens, maxReuse, req.ESPOn, reqESPKey); cp != nil {
 				if err := e.RestoreCheckpoint(st, cp); err != nil {
@@ -3199,8 +2914,10 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			} else {
 				common = 0
 			}
-		} else {
+
+		default:
 			common = 0
+
 		}
 	}
 	if common == 0 {
@@ -3616,7 +3333,8 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 
 				var vr speculative.VerifyResult
 				specPath := "spec_cpu"
-				if isPureGreedy {
+				switch {
+				case isPureGreedy:
 					specPath = "spec_greedy"
 					if _, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, true, false, false, topIDsBuf[:len(win)]); err != nil {
 						return nil, fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
@@ -3626,7 +3344,8 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					if e.ProfileDecode != nil {
 						e.ProfileDecode.VerifyMS += float64(time.Since(tVer).Microseconds()) / 1000.0
 					}
-				} else if e.canUseGPUSampling(req.Sampling, penCount) {
+
+				case e.canUseGPUSampling(req.Sampling, penCount):
 					specPath = "spec_gpu"
 					e.prepareGPUSampleParam(req.Sampling, len(win), drafts, basePos+1, inThinking, hasThinkTempSplit, true, penCount, penIdx, draftDistSteps, draftDistBDA)
 					if _, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, false, true, false, nil); err != nil {
@@ -3637,7 +3356,8 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					if e.ProfileDecode != nil {
 						e.ProfileDecode.VerifyMS += float64(time.Since(tVer).Microseconds()) / 1000.0
 					}
-				} else {
+
+				default:
 					winLogits, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, false, false, true, nil)
 					if err != nil {
 						return nil, fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
@@ -3669,6 +3389,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					if e.ProfileDecode != nil {
 						e.ProfileDecode.VerifyMS += float64(time.Since(tVer).Microseconds()) / 1000.0
 					}
+
 				}
 				if err := e.CommitBatch(st, vr.CommitCount); err != nil {
 					return nil, fmt.Errorf("spec commit (k=%d): %w", vr.CommitCount, err)
@@ -3757,25 +3478,29 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 				suffix.Append([]int32{baseTok})
 				var nextID int32
 				t1Path := "t1_cpu"
-				if isPureGreedy {
+				switch {
+				case isPureGreedy:
 					t1Path = "t1_greedy"
 					if _, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, true, false, false, topIDsBuf[:1]); err != nil {
 						return nil, fmt.Errorf("decode step: %w", err)
 					}
 					nextID = topIDsBuf[0]
-				} else if e.canUseGPUSampling(req.Sampling, penCount) {
+
+				case e.canUseGPUSampling(req.Sampling, penCount):
 					t1Path = "t1_gpu"
 					e.prepareGPUSampleParam(req.Sampling, 1, nil, uint64(st.Pos)+1, inThinking, hasThinkTempSplit, false, penCount, penIdx, 0, 0)
 					if _, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, false, true, false, nil); err != nil {
 						return nil, fmt.Errorf("decode step gpu-sample: %w", err)
 					}
 					nextID = int32(e.hSampleOut.NextBaseTok)
-				} else {
+
+				default:
 					stepLogits, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, false, false, true, nil)
 					if err != nil {
 						return nil, fmt.Errorf("decode step: %w", err)
 					}
 					nextID = SampleWithPenalties(stepLogits, genCounts, req.Sampling, inThinking, uint64(st.Pos))
+
 				}
 				if e.mtp != nil && !e.disableSpeculative {
 					// Fix Phase 15 MTP 1-token KV hole on T=1 fallback: persist (baseTok, lastR) at old basePos-1 before updating lastR!

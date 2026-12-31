@@ -1,7 +1,6 @@
 package isa
 
 import (
-	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -395,7 +394,7 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 	add(ViTSpatialMergeSpec(), ViTSpatialMergePushConst{})
 
 	for _, e := range entries {
-		t.Run(fmt.Sprintf("%s", e.spec.Name), func(t *testing.T) {
+		t.Run(e.spec.Name, func(t *testing.T) {
 			checkKernelStructLayout(t, e.spec, e.pc)
 		})
 	}

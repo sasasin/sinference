@@ -94,7 +94,7 @@ func TestProbeGTTMiss_LockScaling(t *testing.T) {
 			break
 		}
 		segs = append(segs, seg)
-		sentinel := uint32(0xA5000000 | uint32(s))
+		sentinel := 0xA5000000 | uint32(s)
 		*(*uint32)(unsafe.Pointer(&seg.Mem[0])) = sentinel
 
 		t0 := time.Now()
@@ -465,12 +465,16 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 						LutAddr: dL1, Lut2Addr: dL2,
 						TotalHits: numUniq, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 					}
-					if pk.dType == gguf.TypeIQ4_NL && cfg.D%64 == 0 && eng.pipeUniqDownIQ4NL64R != nil {
+					switch {
+					case pk.dType == gguf.TypeIQ4_NL && cfg.D%64 == 0 && eng.pipeUniqDownIQ4NL64R != nil:
 						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
-					} else if pk.dType == gguf.TypeQ2_0 && cfg.D%64 == 0 && eng.pipeUniqDownQ20_64R != nil {
+
+					case pk.dType == gguf.TypeQ2_0 && cfg.D%64 == 0 && eng.pipeUniqDownQ20_64R != nil:
 						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
-					} else {
+
+					default:
 						_ = ctx.RecordDispatch(rec, eng.uniqDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), numUniq, 1)
+
 					}
 					ctx.RecordBarrierCompute(rec)
 					pcRed := isa.BatchMultiExpertPushConst{
@@ -491,7 +495,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GTT warmup T=%d miss=%d: %v", T, missCnt, err)
 			}
-			var gttBestUS float64 = 1e9
+			var gttBestUS = 1e9
 			for range 5 {
 				_ = ctx.SDMACopySync(outDev.Ptr, true, zeroHost.Ptr, false, uint64(T*cfg.D*4), sdmaEng)
 				if _, err := rec.SubmitAndWait(q); err != nil {
@@ -510,7 +514,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 			// (B) SDMA Staging -> VRAM MoE
 			fillPlans(true)
 			recordMoE(nUniq)
-			var sdmaBestUS, vramBestUS float64 = 1e9, 1e9
+			var sdmaBestUS, vramBestUS = 1e9, 1e9
 			for range 5 {
 				_ = ctx.SDMACopySync(outDev.Ptr, true, zeroHost.Ptr, false, uint64(T*cfg.D*4), sdmaEng)
 				tS := time.Now()
@@ -535,7 +539,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 			// (C) CPU AVX2
 			clear(cpuOut[:T*cfg.D])
 			eng.cpuPool.RunExpertsBatch(cpuMisses, xF32[:T*cfg.D], cpuOut[:T*cfg.D], T, cfg.D, cfg.ExpertFFNDim) // warmup
-			var cpuBestUS float64 = 1e9
+			var cpuBestUS = 1e9
 			for range 5 {
 				clear(cpuOut[:T*cfg.D])
 				tC := time.Now()
@@ -546,7 +550,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 			}
 
 			cosSim, maxDiff := probeCosAndMaxDiff(cpuOut[:T*cfg.D], gttGot)
-			label := "T=" + string(rune('0'+T/10))
+			var label string
 			if T < 10 {
 				label = "T=" + string(rune('0'+T))
 			} else {
@@ -877,12 +881,16 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 						LutAddr: dL1, Lut2Addr: dL2,
 						TotalHits: numUniq, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 					}
-					if pk.dType == gguf.TypeIQ4_NL && eng.pipeUniqDownIQ4NL64R != nil {
+					switch {
+					case pk.dType == gguf.TypeIQ4_NL && eng.pipeUniqDownIQ4NL64R != nil:
 						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
-					} else if pk.dType == gguf.TypeQ2_0 && eng.pipeUniqDownQ20_64R != nil {
+
+					case pk.dType == gguf.TypeQ2_0 && eng.pipeUniqDownQ20_64R != nil:
 						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
-					} else {
+
+					default:
 						_ = ctx.RecordDispatch(rec, eng.uniqDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), numUniq, 1)
+
 					}
 					ctx.RecordBarrierCompute(rec)
 					pcRed := isa.BatchMultiExpertPushConst{
@@ -899,7 +907,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 			nUniq := fillPlans(false)
 			recordMoE(nUniq)
 			_, _ = rec.SubmitAndWait(q) // warmup
-			var gttBestUS float64 = 1e9
+			var gttBestUS = 1e9
 			for range 5 {
 				if _, err := rec.SubmitAndWait(q); err != nil {
 					t.Fatalf("GTT run: %v", err)
@@ -912,7 +920,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 			// (B) Async Dual-SDMA (1 contiguous op/expert, split 0x1/0x2, single wait) -> VRAM MoE
 			fillPlans(true)
 			recordMoE(nUniq)
-			var sdmaBestUS, vramBestUS float64 = 1e9, 1e9
+			var sdmaBestUS, vramBestUS = 1e9, 1e9
 			var totalBytes uint64
 			for i := range missCnt {
 				totalBytes += stageTotal[i]
@@ -976,7 +984,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 			// (C) CPU AVX2
 			clear(cpuOut[:T*cfg.D])
 			eng.cpuPool.RunExpertsBatch(cpuMisses, xF32[:T*cfg.D], cpuOut[:T*cfg.D], T, cfg.D, cfg.ExpertFFNDim)
-			var cpuBestUS float64 = 1e9
+			var cpuBestUS = 1e9
 			for range 5 {
 				tC := time.Now()
 				eng.cpuPool.RunExpertsBatch(cpuMisses, xF32[:T*cfg.D], cpuOut[:T*cfg.D], T, cfg.D, cfg.ExpertFFNDim)
@@ -985,7 +993,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 				}
 			}
 
-			label := "T=" + string(rune('0'+T/10))
+			var label string
 			if T < 10 {
 				label = "T=" + string(rune('0'+T))
 			} else {

@@ -631,10 +631,11 @@ func InspectKD(elf []byte, symName string) (KernelDescriptorInfo, error) {
 		name := readCStr(nameOff)
 		val := binary.LittleEndian.Uint64(elf[p+8 : p+16])
 		sz := binary.LittleEndian.Uint64(elf[p+16 : p+24])
-		if name == symName {
+		switch name {
+		case symName:
 			kdOff = val
 			foundKD = true
-		} else if name == funcName {
+		case funcName:
 			codeSz = uint32(sz)
 		}
 	}

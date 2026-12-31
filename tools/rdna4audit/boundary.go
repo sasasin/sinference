@@ -668,12 +668,16 @@ func applyEnvVerification(rep *BoundaryReport, abiRep ABICheckReport, meta verif
 				// Already computed live against installed ROCm headers.
 				continue
 			}
-			if status == "STALE" {
+			switch {
+			case status == "STALE":
 				cat.Verified = "STALE (" + rep.VerifiedDiffs + ")"
-			} else if status == "MATCH" && hasMeta && meta.stepPassed("abi-check") {
+
+			case status == "MATCH" && hasMeta && meta.stepPassed("abi-check"):
 				cat.Verified = "PASS (abi-check via " + meta.Mode + ")"
-			} else if status == "NO_BASELINE" {
+
+			case status == "NO_BASELINE":
 				cat.Verified = "SKIPPED (no ROCm headers)"
+
 			}
 		case "HSA dlsym symbols":
 			switch status {
@@ -695,12 +699,16 @@ func applyEnvVerification(rep *BoundaryReport, abiRep ABICheckReport, meta verif
 			case "NO_BASELINE":
 				cat.Verified = "UNVERIFIED (run gate --env-check)"
 			case "MATCH":
-				if hasMeta && meta.stepPassed("doctor") {
+				switch {
+				case hasMeta && meta.stepPassed("doctor"):
 					cat.Verified = "PASS (doctor via " + meta.Mode + ")"
-				} else if hasMeta && meta.stepPassed("isa") {
+
+				case hasMeta && meta.stepPassed("isa"):
 					cat.Verified = "PASS (isa via " + meta.Mode + ")"
-				} else {
+
+				default:
 					cat.Verified = "PASS (stamp " + rep.VerifiedMode + ")"
+
 				}
 			}
 		case "GPU Kernarg structs":
@@ -710,14 +718,19 @@ func applyEnvVerification(rep *BoundaryReport, abiRep ABICheckReport, meta verif
 			case "NO_BASELINE":
 				cat.Verified = "UNVERIFIED (run gate --fast)"
 			case "MATCH":
-				if hasMeta && meta.stepPassed("isa") {
+				switch {
+				case hasMeta && meta.stepPassed("isa"):
 					cat.Verified = "PASS (isa via " + meta.Mode + ")"
-				} else if hasMeta && meta.unitCoversISA() {
+
+				case hasMeta && meta.unitCoversISA():
 					cat.Verified = "PASS (unit/layout via " + meta.Mode + ")"
-				} else if hasMeta && meta.stepPassed("unit") {
+
+				case hasMeta && meta.stepPassed("unit"):
 					cat.Verified = "STATIC (run gate --fast for isa)"
-				} else {
+
+				default:
 					cat.Verified = "PASS (stamp " + rep.VerifiedMode + ")"
+
 				}
 			}
 		case "OS / BIOS / sysfs / io", "GPU Cache/Clock/Canary/Reclaim":

@@ -123,7 +123,7 @@ func TestPhase17HTTP3ProtocolStreamingCancelAndMetrics(t *testing.T) {
 		"stream_options":  map[string]any{"include_usage": true},
 		"messages":        []any{map[string]any{"role": "user", "content": "Say hello in one word."}},
 	})
-	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(oaBody))
+	req1 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(oaBody))
 	rec1 := httptest.NewRecorder()
 	srv.ServeHTTP(rec1, req1)
 	if rec1.Code != http.StatusOK {
@@ -143,7 +143,7 @@ func TestPhase17HTTP3ProtocolStreamingCancelAndMetrics(t *testing.T) {
 		"stream":            true,
 		"input":             "What is 3 + 4? Reply with the number only.",
 	})
-	req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(respBody))
+	req2 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", bytes.NewReader(respBody))
 	rec2 := httptest.NewRecorder()
 	srv.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
@@ -168,7 +168,7 @@ func TestPhase17HTTP3ProtocolStreamingCancelAndMetrics(t *testing.T) {
 		"stop_sequences": []string{"STOP_NOW"},
 		"messages":       []any{map[string]any{"role": "user", "content": "Output: ALPHA STOP_NOW BETA"}},
 	})
-	req3 := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(anthBody))
+	req3 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", bytes.NewReader(anthBody))
 	rec3 := httptest.NewRecorder()
 	srv.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusOK {
@@ -183,13 +183,13 @@ func TestPhase17HTTP3ProtocolStreamingCancelAndMetrics(t *testing.T) {
 	// 4. Request cancellation propagation (pre-cancelled context must return immediately without hanging)
 	cCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	req4 := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(respBody)).WithContext(cCtx)
+	req4 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", bytes.NewReader(respBody)).WithContext(cCtx)
 	rec4 := httptest.NewRecorder()
 	srv.ServeHTTP(rec4, req4)
 	t.Logf("[Cancellation] pre-cancelled request exited cleanly (status=%d, body=%dB)", rec4.Code, rec4.Body.Len())
 
 	// 5. GET /metrics vLLM Prometheus compatibility + tier experts
-	req5 := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req5 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
 	rec5 := httptest.NewRecorder()
 	srv.ServeHTTP(rec5, req5)
 	met := rec5.Body.String()

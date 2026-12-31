@@ -567,14 +567,6 @@ func (p *pleSlabPool) canGrowLocked() (bool, int64) {
 	return false, 0
 }
 
-func (p *pleSlabPool) mappedBytesLocked() uint64 {
-	b := uint64(len(p.order)) * PLESlabBytes
-	if len(p.order) > 0 && !p.idxCold {
-		b += uint64(len(p.idxRaw))
-	}
-	return b
-}
-
 // PLECacheStats reports live PLE hot cache telemetry for GET /v1/elastic and diagnostics.
 type PLECacheStats struct {
 	Enabled            bool    `json:"enabled"`
@@ -1627,7 +1619,7 @@ func (p *PLEReader) readSetsCompactCore(
 		p.nextStage ^= 1
 		p.compactMu.Unlock()
 		stage = &p.compactStages[slot]
-		if err = stage.acquire(needRawBytes, T*2); err != nil {
+		if err := stage.acquire(needRawBytes, T*2); err != nil {
 			return nil, nil, 0, nil, err
 		}
 		uniqRaw = stage.rawMmap[:needRawBytes]

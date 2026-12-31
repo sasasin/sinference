@@ -30,7 +30,8 @@ func f16BitsToF32(h uint16) float32 {
 	sign := uint32(h&0x8000) << 16
 	exp := int((h >> 10) & 0x1F)
 	mant := uint32(h & 0x3FF)
-	if exp == 0 {
+	switch exp {
+	case 0:
 		if mant == 0 {
 			return math.Float32frombits(sign)
 		}
@@ -40,7 +41,7 @@ func f16BitsToF32(h uint16) float32 {
 		}
 		exp++
 		mant &= 0x3FF
-	} else if exp == 31 {
+	case 31:
 		return math.Float32frombits(sign | 0x7F800000 | (mant << 13))
 	}
 	return math.Float32frombits(sign | uint32(exp+127-15)<<23 | (mant << 13))

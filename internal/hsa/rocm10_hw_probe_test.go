@@ -1,7 +1,6 @@
 package hsa
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -302,11 +301,11 @@ func TestProbeROCm10_AISFileRead(t *testing.T) {
 
 	// Also log live power1_average / cap for reference.
 	if ctx.Info.DRMCardSysfsDir != "" {
-		matches, _ := filepath.Glob(filepath.Join(ctx.Info.DRMCardSysfsDir, "hwmon/hwmon*/power1_average"))
+		matches, _ := filepath.Glob(filepath.Join(ctx.Info.DRMCardSysfsDir, "hwmon", "hwmon*", "power1_average"))
 		for _, m := range matches {
 			if b, err := os.ReadFile(m); err == nil {
 				if uw, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64); err == nil {
-					t.Logf("[Probe 5B Info] %s = %.1f W", fmt.Sprintf("%s", m), float64(uw)/1e6)
+					t.Logf("[Probe 5B Info] %s = %.1f W", m, float64(uw)/1e6)
 				}
 			}
 		}

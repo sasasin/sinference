@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -29,7 +30,7 @@ type Snapshot struct {
 
 func gitInfo(repoRoot string) (commit, branch string, dirty bool) {
 	run := func(args ...string) string {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(context.Background(), "git", args...)
 		cmd.Dir = repoRoot
 		b, err := cmd.Output()
 		if err != nil {

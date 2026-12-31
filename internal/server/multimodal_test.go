@@ -118,7 +118,7 @@ func TestHTTPMultimodalOpenAIAndAnthropicE2E(t *testing.T) {
 			},
 		},
 	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(oaBody))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(oaBody))
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -154,7 +154,7 @@ func TestHTTPMultimodalOpenAIAndAnthropicE2E(t *testing.T) {
 			},
 		},
 	})
-	req2 := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(anthBody))
+	req2 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", bytes.NewReader(anthBody))
 	rec2 := httptest.NewRecorder()
 	srv.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {

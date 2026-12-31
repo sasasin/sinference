@@ -792,7 +792,8 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 
 	effEvery := ac.cfg.Every
 	effMaxSwaps := ac.cfg.MaxSwaps
-	if ac.lastHitRate > 0 && ac.lastHitRate < 0.90 {
+	switch {
+	case ac.lastHitRate > 0 && ac.lastHitRate < 0.90:
 		// Aggressive domain-shift warm-up (<90% hit): async swap every window (48 experts/batch on 0-CU SDMA!).
 		if ac.useSDMA {
 			effEvery = 1
@@ -807,7 +808,8 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 				effMaxSwaps = 24
 			}
 		}
-	} else if ac.lastHitRate > 0 && ac.lastHitRate < 0.975 {
+
+	case ac.lastHitRate > 0 && ac.lastHitRate < 0.975:
 		// Domain/Prose warm-up (90..97.5% hit): async swap every window on 0-CU SDMA (48 experts/batch).
 		if ac.useSDMA {
 			effEvery = 1
@@ -822,7 +824,8 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 				effMaxSwaps = 24
 			}
 		}
-	} else if ac.lastHitRate > 0 && ac.lastHitRate < 0.992 {
+
+	case ac.lastHitRate > 0 && ac.lastHitRate < 0.992:
 		// Warm steady-state (97.5..99.2% hit): swap every window on 0-CU SDMA (32 experts/batch).
 		if ac.useSDMA {
 			effEvery = 1
@@ -837,7 +840,8 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 				effMaxSwaps = 16
 			}
 		}
-	} else if ac.lastHitRate > 0 && ac.lastHitRate < 0.996 {
+
+	case ac.lastHitRate > 0 && ac.lastHitRate < 0.996:
 		if ac.useSDMA && effEvery > 2 {
 			effEvery = 2
 		} else if effEvery > 4 {
@@ -846,6 +850,7 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 		if effMaxSwaps < 16 {
 			effMaxSwaps = 16
 		}
+
 	}
 
 	if ac.windows%effEvery != 0 {

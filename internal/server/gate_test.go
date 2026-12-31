@@ -166,15 +166,21 @@ func TestServerReject503WithRetryAfterAndNoPrework(t *testing.T) {
 	defer ts.Close()
 
 	// Start request 1 and wait until it is actively generating.
-	firstDone := make(chan *http.Response, 1)
+	type postResult struct {
+		status int
+		body   []byte
+	}
+	firstDone := make(chan postResult, 1)
 	go func() {
-		resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
+		resp, err := testHTTPPost(t, ts.URL+"/v1/chat/completions", "application/json",
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"first"}],"stream":true}`))
 		if err != nil {
 			t.Errorf("first req failed: %v", err)
 			return
 		}
-		firstDone <- resp
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		firstDone <- postResult{status: resp.StatusCode, body: body}
 	}()
 	<-started
 
@@ -206,7 +212,7 @@ func TestServerReject503WithRetryAfterAndNoPrework(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		resp, err := http.Post(ts.URL+tc.path, "application/json", strings.NewReader(tc.body))
+		resp, err := testHTTPPost(t, ts.URL+tc.path, "application/json", strings.NewReader(tc.body))
 		if err != nil {
 			t.Fatalf("%s: post failed: %v", tc.name, err)
 		}
@@ -233,7 +239,7 @@ func TestServerReject503WithRetryAfterAndNoPrework(t *testing.T) {
 	}
 
 	// Check /metrics and /health visibility while busy
-	mResp, err := http.Get(ts.URL + "/metrics?format=json")
+	mResp, err := testHTTPGet(t, ts.URL+"/metrics?format=json")
 	if err != nil {
 		t.Fatalf("/metrics json: %v", err)
 	}
@@ -244,7 +250,7 @@ func TestServerReject503WithRetryAfterAndNoPrework(t *testing.T) {
 		t.Fatalf("unexpected metrics json: %+v", mJSON)
 	}
 
-	hResp, err := http.Get(ts.URL + "/health")
+	hResp, err := testHTTPGet(t, ts.URL+"/health")
 	if err != nil {
 		t.Fatalf("/health: %v", err)
 	}
@@ -257,10 +263,8 @@ func TestServerReject503WithRetryAfterAndNoPrework(t *testing.T) {
 
 	close(releaseFirst)
 	r1 := <-firstDone
-	body1, _ := io.ReadAll(r1.Body)
-	r1.Body.Close()
-	if r1.StatusCode != http.StatusOK || !strings.Contains(string(body1), "data: [DONE]") {
-		t.Fatalf("first request failed: status=%d body=%s", r1.StatusCode, string(body1))
+	if r1.status != http.StatusOK || !strings.Contains(string(r1.body), "data: [DONE]") {
+		t.Fatalf("first request failed: status=%d body=%s", r1.status, string(r1.body))
 	}
 }
 
@@ -300,7 +304,7 @@ func TestServerVisionRunsOnlyAfterGateAcquired(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
+		resp, err := testHTTPPost(t, ts.URL+"/v1/chat/completions", "application/json",
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"llm1"}]}`))
 		if err == nil {
 			resp.Body.Close()
@@ -310,7 +314,7 @@ func TestServerVisionRunsOnlyAfterGateAcquired(t *testing.T) {
 
 	// Second request with structured multimodal content arrives while LLM is active.
 	wg.Go(func() {
-		resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
+		resp, err := testHTTPPost(t, ts.URL+"/v1/chat/completions", "application/json",
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"img"}]}]}`))
 		if err != nil {
 			t.Errorf("second req failed: %v", err)
@@ -365,7 +369,7 @@ func TestServerMaxCtxPrecheckReturns400BeforeSSE(t *testing.T) {
 	}
 
 	for _, ep := range endpoints {
-		resp, err := http.Post(ts.URL+ep.path, "application/json", strings.NewReader(ep.body))
+		resp, err := testHTTPPost(t, ts.URL+ep.path, "application/json", strings.NewReader(ep.body))
 		if err != nil {
 			t.Fatalf("%s: %v", ep.path, err)
 		}
@@ -398,7 +402,7 @@ func TestServerStreamErrorPropagationAll3Protocols(t *testing.T) {
 	defer ts.Close()
 
 	// 1. OpenAI chat completions SSE: must include error payload before [DONE]
-	resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
+	resp, err := testHTTPPost(t, ts.URL+"/v1/chat/completions", "application/json",
 		strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`))
 	if err != nil {
 		t.Fatal(err)
@@ -410,7 +414,7 @@ func TestServerStreamErrorPropagationAll3Protocols(t *testing.T) {
 	}
 
 	// 2. OpenAI responses SSE: must emit event: error + response.failed and NOT response.completed
-	resp, err = http.Post(ts.URL+"/v1/responses", "application/json",
+	resp, err = testHTTPPost(t, ts.URL+"/v1/responses", "application/json",
 		strings.NewReader(`{"model":"m","input":"hi","stream":true}`))
 	if err != nil {
 		t.Fatal(err)
@@ -422,7 +426,7 @@ func TestServerStreamErrorPropagationAll3Protocols(t *testing.T) {
 	}
 
 	// 3. Anthropic messages SSE: must emit event: error and NOT fake stop_reason=end_turn / message_stop
-	resp, err = http.Post(ts.URL+"/v1/messages", "application/json",
+	resp, err = testHTTPPost(t, ts.URL+"/v1/messages", "application/json",
 		strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`))
 	if err != nil {
 		t.Fatal(err)
@@ -440,7 +444,7 @@ func TestServerRequestBodyLimit413(t *testing.T) {
 	defer ts.Close()
 
 	oversized := `{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("a", 512) + `"}]}`
-	resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(oversized))
+	resp, err := testHTTPPost(t, ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(oversized))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +476,7 @@ func TestServerQueueTimeout503AndPrometheusWaitingMetric(t *testing.T) {
 	firstDone := make(chan struct{})
 	go func() {
 		defer close(firstDone)
-		resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
+		resp, err := testHTTPPost(t, ts.URL+"/v1/chat/completions", "application/json",
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hold"}]}`))
 		if err == nil {
 			_, _ = io.Copy(io.Discard, resp.Body)
@@ -482,22 +486,33 @@ func TestServerQueueTimeout503AndPrometheusWaitingMetric(t *testing.T) {
 	<-firstStarted
 
 	// Launch waiter that will sit in queue and hit QueueTimeout -> 503 + Retry-After
-	waiterDone := make(chan *http.Response, 1)
+	type waiterResult struct {
+		status     int
+		retryAfter string
+		body       []byte
+	}
+	waiterDone := make(chan waiterResult, 1)
 	go func() {
-		resp, err := http.Post(ts.URL+"/v1/messages", "application/json",
+		resp, err := testHTTPPost(t, ts.URL+"/v1/messages", "application/json",
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"wait"}],"stream":true}`))
 		if err != nil {
 			t.Errorf("waiter post: %v", err)
 			return
 		}
-		waiterDone <- resp
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		waiterDone <- waiterResult{
+			status:     resp.StatusCode,
+			retryAfter: resp.Header.Get("Retry-After"),
+			body:       body,
+		}
 	}()
 
 	// Poll until Prometheus /metrics shows vllm:num_requests_waiting == 1
 	sawWaiting := false
 	deadline := time.Now().Add(100 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		r, err := http.Get(ts.URL + "/metrics")
+		r, err := testHTTPGet(t, ts.URL+"/metrics")
 		if err == nil {
 			raw, _ := io.ReadAll(r.Body)
 			r.Body.Close()
@@ -513,20 +528,18 @@ func TestServerQueueTimeout503AndPrometheusWaitingMetric(t *testing.T) {
 	}
 
 	wResp := <-waiterDone
-	wBody, _ := io.ReadAll(wResp.Body)
-	wResp.Body.Close()
-	if wResp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("waiter status=%d, want 503 (body=%s)", wResp.StatusCode, string(wBody))
+	if wResp.status != http.StatusServiceUnavailable {
+		t.Fatalf("waiter status=%d, want 503 (body=%s)", wResp.status, string(wResp.body))
 	}
-	if wResp.Header.Get("Retry-After") != "4" {
-		t.Fatalf("Retry-After=%q, want 4", wResp.Header.Get("Retry-After"))
+	if wResp.retryAfter != "4" {
+		t.Fatalf("Retry-After=%q, want 4", wResp.retryAfter)
 	}
-	if !strings.Contains(string(wBody), "overloaded_error") {
-		t.Fatalf("expected Anthropic overloaded_error body, got %s", string(wBody))
+	if !strings.Contains(string(wResp.body), "overloaded_error") {
+		t.Fatalf("expected Anthropic overloaded_error body, got %s", string(wResp.body))
 	}
 
 	// Verify queue_timeout_requests_total incremented
-	mResp, err := http.Get(ts.URL + "/metrics?format=json")
+	mResp, err := testHTTPGet(t, ts.URL+"/metrics?format=json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -578,15 +591,15 @@ func TestRealEngineConcurrentMetricsRaceFreeAndMaxQueue0(t *testing.T) {
 	var pollWG sync.WaitGroup
 	pollWG.Go(func() {
 		for ctx.Err() == nil {
-			if r, err := http.Get(ts.URL + "/metrics?format=json"); err == nil {
+			if r, err := testHTTPGet(t, ts.URL+"/metrics?format=json"); err == nil {
 				_, _ = io.Copy(io.Discard, r.Body)
 				r.Body.Close()
 			}
-			if r, err := http.Get(ts.URL + "/metrics"); err == nil {
+			if r, err := testHTTPGet(t, ts.URL+"/metrics"); err == nil {
 				_, _ = io.Copy(io.Discard, r.Body)
 				r.Body.Close()
 			}
-			if r, err := http.Get(ts.URL + "/health"); err == nil {
+			if r, err := testHTTPGet(t, ts.URL+"/health"); err == nil {
 				_, _ = io.Copy(io.Discard, r.Body)
 				r.Body.Close()
 			}
@@ -603,7 +616,7 @@ func TestRealEngineConcurrentMetricsRaceFreeAndMaxQueue0(t *testing.T) {
 	for range 2 {
 		go func() {
 			body := `{"model":"Qwen3.8-Flash-Next-UD-IQ2_XS","messages":[{"role":"user","content":"Count from 1 to 20 separated by spaces."}],"temperature":0,"max_tokens":32}`
-			resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+			resp, err := testHTTPPost(t, ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
 			if err != nil {
 				t.Errorf("post failed: %v", err)
 				results <- resInfo{status: -1}

@@ -970,11 +970,9 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 			if ReadMemAvailableBytes() >= sysKeepBytes+needBytes {
 				canSpill = true
 			}
-		} else {
+		} else if ReadMemAvailableBytes() >= needBytes+(1<<30) {
 			// No explicit sysram keep: allow spill as long as at least 1 GiB safety headroom remains.
-			if ReadMemAvailableBytes() >= needBytes+(1<<30) {
-				canSpill = true
-			}
+			canSpill = true
 		}
 	}
 
@@ -1004,12 +1002,15 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 			}
 		}
 		e.elasticMu.Lock()
-		if errAlloc != nil {
+		switch {
+		case errAlloc != nil:
 			canSpill = false
-		} else if d2hErr != nil {
+
+		case d2hErr != nil:
 			spSeg.Free()
 			canSpill = false
-		} else {
+
+		default:
 			e.locMu.Lock()
 			cur := uint64(0)
 			for _, it := range items {
@@ -1045,6 +1046,7 @@ func (e *Engine) shrinkTailVRAMSegmentLocked(sysRAMKeepMiB uint64) (spilled, ssd
 			}
 			e.spillSegs[spID] = spSeg
 			spilled = len(items)
+
 		}
 	}
 
@@ -1177,12 +1179,12 @@ func (e *Engine) reclaimAutoSpilledPrefillVRAMForSession(st *SessionState, stPos
 			e.prepareElasticOpLocked()
 			didPrep = true
 		}
-		restored, okFast, err := e.restoreOneContiguousSpillLocked()
+		_, okFast, err := e.restoreOneContiguousSpillLocked()
 		if err != nil {
 			break
 		}
 		if !okFast {
-			restored, _, _, err = e.growVRAMOneSegmentCoreLocked(false, false, false)
+			restored, _, _, err := e.growVRAMOneSegmentCoreLocked(false, false, false)
 			if err != nil || restored == 0 {
 				break
 			}

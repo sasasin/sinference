@@ -3,6 +3,7 @@ package iouring
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -278,7 +279,7 @@ func (c *PLESlabCache) LoadFile(path string, budgetBytes int64, meta PLECacheMet
 
 	// Read 4 KiB header
 	nHdr, err := f.Read(buf[:plePersistHeaderSize])
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return 0, "", err
 	}
 	if nHdr < plePersistHeaderSize {

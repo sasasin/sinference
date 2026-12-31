@@ -174,7 +174,7 @@ func buildSealKVViterbiMWRawSpec(bits int, fastMode bool) rdna4.KernelSpec {
 
 	a.SMovB32Lit(sFInf, math.Float32bits(float32(1e30)))
 	a.SMovB32Lit(sNegOne, 0xFFFFFFFF)
-	a.SMovB32Lit(sNotPMask, ^uint32(P-1))
+	a.SMovB32Lit(sNotPMask, ^(P - 1))
 	a.SMovB32Lit(sPermX4Lo, 0x32107654)
 	a.SMovB32Lit(sPermX4Hi, 0xBA98FEDC)
 	a.SMovB32Lit(sPermX8Lo, 0xFEDCBA98)

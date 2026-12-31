@@ -116,7 +116,7 @@ func (p *Pool) RunExpertsBatch(experts []MissExpert, x []float32, out []float32,
 		return
 	}
 	var cExpsStack [160]C.sinf_miss_expert
-	cExps := cExpsStack[:0]
+	var cExps []C.sinf_miss_expert
 	if len(experts) > len(cExpsStack) {
 		cExps = make([]C.sinf_miss_expert, len(experts))
 	} else {

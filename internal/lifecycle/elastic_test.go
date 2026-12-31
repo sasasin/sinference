@@ -215,7 +215,6 @@ func TestPhase6ExternalVulkanPressureAutoShrinkAndGrow(t *testing.T) {
 	for _, eb := range extBufs {
 		eb.Free()
 	}
-	extBufs = nil
 	t.Logf("Released 4 GiB external GPU pressure; waiting for automatic 1-seg/step VRAM recovery...")
 
 	deadline = time.Now().Add(12 * time.Second)
