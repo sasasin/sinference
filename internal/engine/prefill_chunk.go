@@ -3427,8 +3427,8 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				// Copy last token's already-flushed R into e.scR -> run T=1 output_hc collapse + output.weight!
 				e.cmdCopyBytes(e.cbA, ws.RFull.Addr+lastRByteOff, e.scR.Addr, uint64(cfg.HCD*4))
 				e.hsaCtx.RecordBarrierCompute(e.cbA)
-				e.recordHCReadBatch(e.cbA, 1, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, 0, false, -1)
-				e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.Addr, e.scLogits.Addr, 1, 1.0, 0)
+				e.recordHCReadBatch(e.cbA, hcReadBatchArgs{T: 1, normBDA: e.outputHCNorm, down: e.outputHCDown, up: e.outputHCUp, inj: gpuTensor{}, withInj: false, hasPrev: 0, addCPUMiss: false, espLayer: -1})
+				e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.Addr, e.scLogits.Addr, 1)
 			}
 			if fusedMTP {
 				if e.GPUProf != nil {
@@ -3451,9 +3451,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			e.cmdCopyBytes(e.cbA, ws.PrevOut.Addr+uint64(T-1)*uint64(cfg.D)*4, e.scPrevOut.Addr, uint64(cfg.D*4))
 			e.cmdCopyBytes(e.cbA, ws.PrevInj.Addr+uint64(T-1)*4*4, e.scPrevInj.Addr, 16)
 			e.hsaCtx.RecordBarrierCompute(e.cbA)
-			e.recordHCReadBatch(e.cbA, 1, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, 1, false, cfg.BlockCount-1)
+			e.recordHCReadBatch(e.cbA, hcReadBatchArgs{T: 1, normBDA: e.outputHCNorm, down: e.outputHCDown, up: e.outputHCUp, inj: gpuTensor{}, withInj: false, hasPrev: 1, addCPUMiss: false, espLayer: cfg.BlockCount - 1})
 			e.cmdCopyF32(e.cbA, e.scR.Addr, e.scRHost.Addr, cfg.HCD)
-			e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.Addr, e.scLogits.Addr, 1, 1.0, 0)
+			e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.Addr, e.scLogits.Addr, 1)
 		}
 		if e.GPUProf != nil {
 			e.GPUProf.EndCB(e.cbA)

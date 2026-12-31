@@ -476,7 +476,7 @@ func (r *generateRun) verifySpecWindow(win, drafts []int32, basePos uint64, dist
 	e := r.e
 	switch {
 	case r.isPureGreedy:
-		if _, err := e.forwardBatchCore(r.st, win, true, r.req.ESPOn, false, true, false, false, r.topIDsBuf[:len(win)]); err != nil {
+		if _, err := e.forwardBatchCore(r.st, forwardBatchArgs{tokens: win, computeLogits: true, espOn: r.req.ESPOn, greedyArgmax: true, outTopIDs: r.topIDsBuf[:len(win)]}); err != nil {
 			return speculative.VerifyResult{}, "", fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
 		}
 		tVer := time.Now()
@@ -487,7 +487,7 @@ func (r *generateRun) verifySpecWindow(win, drafts []int32, basePos uint64, dist
 		return vr, "spec_greedy", nil
 	case e.canUseGPUSampling(r.req.Sampling, r.penCount):
 		e.prepareGPUSampleParam(gpuSampleParamArgs{sp: r.req.Sampling, batchT: len(win), drafts: drafts, startPos: basePos + 1, inThinking: r.inThinking, hasThinkTempSplit: r.hasThinkTempSplit, isSpeculative: true, basePenCount: r.penCount, penIdx: r.penIdx, draftDistSteps: distSteps, draftDistAddr: distBDA})
-		if _, err := e.forwardBatchCore(r.st, win, true, r.req.ESPOn, false, false, true, false, nil); err != nil {
+		if _, err := e.forwardBatchCore(r.st, forwardBatchArgs{tokens: win, computeLogits: true, espOn: r.req.ESPOn, gpuSample: true}); err != nil {
 			return speculative.VerifyResult{}, "", fmt.Errorf("spec verify batch gpu-sample (T=%d): %w", len(win), err)
 		}
 		tVer := time.Now()
@@ -497,7 +497,7 @@ func (r *generateRun) verifySpecWindow(win, drafts []int32, basePos uint64, dist
 		}
 		return vr, "spec_gpu", nil
 	default:
-		winLogits, err := e.forwardBatchCore(r.st, win, true, r.req.ESPOn, false, false, false, true, nil)
+		winLogits, err := e.forwardBatchCore(r.st, forwardBatchArgs{tokens: win, computeLogits: true, espOn: r.req.ESPOn, borrowLogits: true})
 		if err != nil {
 			return speculative.VerifyResult{}, "", fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
 		}
@@ -602,19 +602,19 @@ func (r *generateRun) runT1Step(wantThinkEndBoundary bool) error {
 	switch {
 	case r.isPureGreedy:
 		t1Path = "t1_greedy"
-		if _, err := e.forwardBatchCore(r.st, []int32{r.baseTok}, true, r.req.ESPOn, true, true, false, false, r.topIDsBuf[:1]); err != nil {
+		if _, err := e.forwardBatchCore(r.st, forwardBatchArgs{tokens: []int32{r.baseTok}, computeLogits: true, espOn: r.req.ESPOn, commit: true, greedyArgmax: true, outTopIDs: r.topIDsBuf[:1]}); err != nil {
 			return fmt.Errorf("decode step: %w", err)
 		}
 		nextID = r.topIDsBuf[0]
 	case e.canUseGPUSampling(r.req.Sampling, r.penCount):
 		t1Path = "t1_gpu"
 		e.prepareGPUSampleParam(gpuSampleParamArgs{sp: r.req.Sampling, batchT: 1, startPos: uint64(r.st.Pos) + 1, inThinking: r.inThinking, hasThinkTempSplit: r.hasThinkTempSplit, basePenCount: r.penCount, penIdx: r.penIdx})
-		if _, err := e.forwardBatchCore(r.st, []int32{r.baseTok}, true, r.req.ESPOn, true, false, true, false, nil); err != nil {
+		if _, err := e.forwardBatchCore(r.st, forwardBatchArgs{tokens: []int32{r.baseTok}, computeLogits: true, espOn: r.req.ESPOn, commit: true, gpuSample: true}); err != nil {
 			return fmt.Errorf("decode step gpu-sample: %w", err)
 		}
 		nextID = int32(e.hSampleOut.NextBaseTok)
 	default:
-		stepLogits, err := e.forwardBatchCore(r.st, []int32{r.baseTok}, true, r.req.ESPOn, true, false, false, true, nil)
+		stepLogits, err := e.forwardBatchCore(r.st, forwardBatchArgs{tokens: []int32{r.baseTok}, computeLogits: true, espOn: r.req.ESPOn, commit: true, borrowLogits: true})
 		if err != nil {
 			return fmt.Errorf("decode step: %w", err)
 		}

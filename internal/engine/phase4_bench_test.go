@@ -64,28 +64,28 @@ func TestProfileLayer0GPU(t *testing.T) {
 		ctx.RecordBarrierCompute(cb)
 		mark("HCWriteNorm")
 
-		eng.cmdMatVecBatch(cb, gl.hcAttnDown, eng.scXN.Addr, eng.scLo.Addr, T, 1.0, 0)
+		eng.cmdMatVecBatch(cb, gl.hcAttnDown, eng.scXN.Addr, eng.scLo.Addr, T)
 		ctx.RecordBarrierCompute(cb)
 		mark("hcAttnDown(320x10240 Q8)")
 
-		eng.cmdMatVecBatch(cb, gl.hcAttnInject, eng.scXN.Addr, eng.scPrevInj.Addr, T, 1.0, 0)
+		eng.cmdMatVecBatch(cb, gl.hcAttnInject, eng.scXN.Addr, eng.scPrevInj.Addr, T)
 		ctx.RecordBarrierCompute(cb)
 		mark("hcAttnInj(4x10240 BF16)")
 
-		eng.cmdMatVecBatch(cb, gl.hcAttnUp, eng.scLo.Addr, eng.scUp.Addr, T, 1.0, 0)
+		eng.cmdMatVecBatch(cb, gl.hcAttnUp, eng.scLo.Addr, eng.scUp.Addr, T)
 		ctx.RecordBarrierCompute(cb)
 		mark("hcAttnUp(10240x320 Q8)")
 
-		eng.cmdMatVecBatch(cb, gl.attnQKV, eng.scX.Addr, eng.scQKVIn.Addr, T, 1.0, 0)
+		eng.cmdMatVecBatch(cb, gl.attnQKV, eng.scX.Addr, eng.scQKVIn.Addr, T)
 		ctx.RecordBarrierCompute(cb)
 		mark("attnQKV(10240x2560 Q8)")
 
-		eng.cmdMatVecBatch(cb, gl.attnGate, eng.scX.Addr, eng.scZ.Addr, T, 1.0, 0)
+		eng.cmdMatVecBatch(cb, gl.attnGate, eng.scX.Addr, eng.scZ.Addr, T)
 		ctx.RecordBarrierCompute(cb)
 		mark("attnGate(6144x2560 Q6K)")
 
-		eng.cmdMatVecBatch(cb, gl.ssmAlpha, eng.scX.Addr, eng.scAlpha.Addr, T, 1.0, 0)
-		eng.cmdMatVecBatch(cb, gl.ssmBeta, eng.scX.Addr, eng.scBeta.Addr, T, 1.0, 0)
+		eng.cmdMatVecBatch(cb, gl.ssmAlpha, eng.scX.Addr, eng.scAlpha.Addr, T)
+		eng.cmdMatVecBatch(cb, gl.ssmBeta, eng.scX.Addr, eng.scBeta.Addr, T)
 		ctx.RecordBarrierCompute(cb)
 		mark("ssmAlpha+Beta(48x2560 BF16)")
 
@@ -114,16 +114,16 @@ func TestProfileLayer0GPU(t *testing.T) {
 		ctx.RecordBarrierCompute(cb)
 		mark("GDNRecurrence")
 
-		eng.cmdMatVecBatch(cb, gl.ssmOut, eng.scGDNOut.Addr, eng.scPrevOut.Addr, T, 1.0, 0)
+		eng.cmdMatVecBatch(cb, gl.ssmOut, eng.scGDNOut.Addr, eng.scPrevOut.Addr, T)
 		ctx.RecordBarrierCompute(cb)
 		mark("ssmOut(2560x6144 Q8)")
 
-		eng.cmdMatVecBatch(cb, gl.ffnGateInp, eng.scX.Addr, eng.scRouter.Addr, T, 1.0, 0)
+		eng.cmdMatVecBatch(cb, gl.ffnGateInp, eng.scX.Addr, eng.scRouter.Addr, T)
 		ctx.RecordBarrierCompute(cb)
 		mark("Router(512x2560 F32)")
 
-		eng.cmdMatVecBatch(cb, gl.ffnGateShexp, eng.scX.Addr, eng.scShGate.Addr, T, 1.0, 0)
-		eng.cmdMatVecBatch(cb, gl.ffnUpShexp, eng.scX.Addr, eng.scShUp.Addr, T, 1.0, 0)
+		eng.cmdMatVecBatch(cb, gl.ffnGateShexp, eng.scX.Addr, eng.scShGate.Addr, T)
+		eng.cmdMatVecBatch(cb, gl.ffnUpShexp, eng.scX.Addr, eng.scShUp.Addr, T)
 		ctx.RecordBarrierCompute(cb)
 		mark("SharedGate+Up(2x640x2560 Q8)")
 

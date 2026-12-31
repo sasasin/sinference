@@ -148,8 +148,8 @@ func (e *Engine) evalChunkNLL(ps *prefillState, T int, nextTargets []int32, espO
 		e.hsaCtx.BeginCmd(e.cbA)
 		e.cmdCopyBytes(e.cbA, ws.RFull.Addr+uint64(base)*rRowBytes, e.scR.Addr, uint64(bt)*rRowBytes)
 		e.hsaCtx.RecordBarrierCompute(e.cbA)
-		e.recordHCReadBatch(e.cbA, bt, e.outputHCNorm, e.outputHCDown, e.outputHCUp, gpuTensor{}, false, 0, false, -1)
-		e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.Addr, e.scLogits.Addr, bt, 1.0, 0)
+		e.recordHCReadBatch(e.cbA, hcReadBatchArgs{T: bt, normBDA: e.outputHCNorm, down: e.outputHCDown, up: e.outputHCUp, inj: gpuTensor{}, withInj: false, hasPrev: 0, addCPUMiss: false, espLayer: -1})
+		e.cmdMatVecBatch(e.cbA, e.outputWeight, e.scX.Addr, e.scLogits.Addr, bt)
 		if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
 			return 0, 0, err
 		}

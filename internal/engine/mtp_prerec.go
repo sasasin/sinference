@@ -69,8 +69,8 @@ func (m *MTPDrafter) recordMTPBatchPrepFront(cb *hsa.PM4Recorder, btAll int) {
 		_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPEmbNorm, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), hsa.D3(1, 1, 1))
 	}
 	e.hsaCtx.RecordBarrierCompute(cb)
-	e.cmdMatVecBatch(cb, m.fcEmb, m.scEmbDev.Addr, m.scEmbProj.Addr, btAll, 1.0, 0)
-	e.cmdMatVecBatch(cb, m.fcHid, m.scHidNormDev.Addr, m.scHidProj.Addr, btAll*cfg.HC, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.fcEmb, m.scEmbDev.Addr, m.scEmbProj.Addr, btAll)
+	e.cmdMatVecBatch(cb, m.fcHid, m.scHidNormDev.Addr, m.scHidProj.Addr, btAll*cfg.HC)
 	e.hsaCtx.RecordBarrierCompute(cb)
 	for t := range btAll {
 		pcFuse := isa.ElemPushConst{
@@ -83,7 +83,7 @@ func (m *MTPDrafter) recordMTPBatchPrepFront(cb *hsa.PM4Recorder, btAll int) {
 	if e.mega != nil {
 		e.cmdFusedHCRead(cb, fusedHCReadArgs{T: btAll, normBDA: m.hcAttnNorm, down: m.hcAttnDown, up: m.hcAttnUp, inj: m.hcAttnInject, withInj: true, espLayer: -1})
 	} else {
-		e.recordHCReadBatch(cb, btAll, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
+		e.recordHCReadBatch(cb, hcReadBatchArgs{T: btAll, normBDA: m.hcAttnNorm, down: m.hcAttnDown, up: m.hcAttnUp, inj: m.hcAttnInject, withInj: true, hasPrev: 0, addCPUMiss: false, espLayer: -1})
 	}
 }
 
@@ -145,10 +145,10 @@ func (m *MTPDrafter) recordPreRecPrepAndPopShort(cb *hsa.PM4Recorder, popBT int,
 	qFullStride := uint64(cfg.NHead * cfg.HeadDim * 2 * 4)
 	baseQFullBDA := e.scQFull.Addr + uint64(popBT)*qFullStride
 	m.cmdMatVecT1(cb, m.attnQ, e.scX.Addr+baseXOff, baseQFullBDA)
-	e.cmdMatVecBatch(cb, m.attnK, e.scX.Addr, e.scKCur.Addr, btAll, 1.0, 0)
-	e.cmdMatVecBatch(cb, m.attnV, e.scX.Addr, e.scVCur.Addr, btAll, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.attnK, e.scX.Addr, e.scKCur.Addr, btAll)
+	e.cmdMatVecBatch(cb, m.attnV, e.scX.Addr, e.scVCur.Addr, btAll)
 	if popBT > 0 && m.idxQKProj.bda != 0 {
-		e.cmdMatVecBatch(cb, m.idxQKProj, e.scX.Addr, m.scIdxQK.Addr, popBT, 1.0, 0)
+		e.cmdMatVecBatch(cb, m.idxQKProj, e.scX.Addr, m.scIdxQK.Addr, popBT)
 	}
 	e.hsaCtx.RecordBarrierCompute(cb)
 	pcQNorm := isa.QSANormRoPEKVBatchPushConst{
@@ -202,9 +202,9 @@ func (m *MTPDrafter) recordPreRecPrepAndPopLong(cb *hsa.PM4Recorder, popBT int, 
 	qFullStride := uint64(cfg.NHead * cfg.HeadDim * 2 * 4)
 	baseQFullBDA := e.scQFull.Addr + uint64(popBT)*qFullStride
 	m.cmdMatVecT1(cb, m.attnQ, e.scX.Addr+baseXOff, baseQFullBDA)
-	e.cmdMatVecBatch(cb, m.attnK, e.scX.Addr, e.scKCur.Addr, btAll, 1.0, 0)
-	e.cmdMatVecBatch(cb, m.attnV, e.scX.Addr, e.scVCur.Addr, btAll, 1.0, 0)
-	e.cmdMatVecBatch(cb, m.idxQKProj, e.scX.Addr, m.scIdxQK.Addr, btAll, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.attnK, e.scX.Addr, e.scKCur.Addr, btAll)
+	e.cmdMatVecBatch(cb, m.attnV, e.scX.Addr, e.scVCur.Addr, btAll)
+	e.cmdMatVecBatch(cb, m.idxQKProj, e.scX.Addr, m.scIdxQK.Addr, btAll)
 	e.hsaCtx.RecordBarrierCompute(cb)
 	pcQNorm := isa.QSANormRoPEKVBatchPushConst{
 		QFullAddr: e.scQFull.Addr, KInAddr: e.scKCur.Addr, VInAddr: e.scVCur.Addr,
@@ -406,7 +406,7 @@ func (m *MTPDrafter) cmdMatVecT1(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA u
 		_ = e.hsaCtx.RecordDispatch(cb, e.pipeMatVecQ4SoAT1, unsafe.Pointer(&pcQ4), uint64(uint32(unsafe.Sizeof(pcQ4))), hsa.D3((gt.rows+7)/8, 1, 1))
 		return
 	}
-	e.cmdMatVecBatch(cb, gt, xBDA, yBDA, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, gt, xBDA, yBDA, 1)
 }
 
 type mtpStepCBArgs struct {
@@ -465,8 +465,8 @@ func (m *MTPDrafter) recordStepFront(cb *hsa.PM4Recorder, a mtpStepCBArgs) {
 		e.hsaCtx.RecordBarrierCompute(cb)
 		hidInBDA = m.scHidNormDev.Addr
 	}
-	e.cmdMatVecBatch(cb, m.fcEmb, a.embInBDA, m.scEmbProj.Addr, 1, 1.0, 0)
-	e.cmdMatVecBatch(cb, m.fcHid, hidInBDA, m.scHidProj.Addr, 4, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.fcEmb, a.embInBDA, m.scEmbProj.Addr, 1)
+	e.cmdMatVecBatch(cb, m.fcHid, hidInBDA, m.scHidProj.Addr, 4)
 	e.hsaCtx.RecordBarrierCompute(cb)
 	pcFuse := isa.ElemPushConst{AAddr: m.scEmbProj.Addr, BAddr: m.scHidProj.Addr, CAddr: e.scR.Addr, Count: uint32(cfg.D)}
 	_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), hsa.D3(uint32((cfg.HCD+127)/128), 1, 1))
@@ -474,7 +474,7 @@ func (m *MTPDrafter) recordStepFront(cb *hsa.PM4Recorder, a mtpStepCBArgs) {
 	if e.mega != nil {
 		e.cmdFusedHCRead(cb, fusedHCReadArgs{T: 1, normBDA: m.hcAttnNorm, down: m.hcAttnDown, up: m.hcAttnUp, inj: m.hcAttnInject, withInj: true, espLayer: -1})
 	} else {
-		e.recordHCReadBatch(cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
+		e.recordHCReadBatch(cb, hcReadBatchArgs{T: 1, normBDA: m.hcAttnNorm, down: m.hcAttnDown, up: m.hcAttnUp, inj: m.hcAttnInject, withInj: true, hasPrev: 0, addCPUMiss: false, espLayer: -1})
 	}
 }
 
@@ -483,8 +483,8 @@ func (m *MTPDrafter) recordStepCBGatedEx(cb *hsa.PM4Recorder, a mtpStepCBArgs) {
 	cfg := &e.Cfg
 	m.recordStepFront(cb, a)
 	m.cmdMatVecT1(cb, m.attnQ, e.scX.Addr, e.scQFull.Addr)
-	e.cmdMatVecBatch(cb, m.attnK, e.scX.Addr, e.scKCur.Addr, 1, 1.0, 0)
-	e.cmdMatVecBatch(cb, m.attnV, e.scX.Addr, e.scVCur.Addr, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.attnK, e.scX.Addr, e.scKCur.Addr, 1)
+	e.cmdMatVecBatch(cb, m.attnV, e.scX.Addr, e.scVCur.Addr, 1)
 	e.hsaCtx.RecordBarrierCompute(cb)
 	pcQNorm := isa.QSANormRoPEKVBatchPushConst{
 		QFullAddr: e.scQFull.Addr, KInAddr: e.scKCur.Addr, VInAddr: e.scVCur.Addr,
@@ -545,9 +545,9 @@ func (m *MTPDrafter) recordStepCBGatedLongEx(cb *hsa.PM4Recorder, a mtpStepCBArg
 	cfg := &e.Cfg
 	m.recordStepFront(cb, a)
 	m.cmdMatVecT1(cb, m.attnQ, e.scX.Addr, e.scQFull.Addr)
-	e.cmdMatVecBatch(cb, m.attnK, e.scX.Addr, e.scKCur.Addr, 1, 1.0, 0)
-	e.cmdMatVecBatch(cb, m.attnV, e.scX.Addr, e.scVCur.Addr, 1, 1.0, 0)
-	e.cmdMatVecBatch(cb, m.idxQKProj, e.scX.Addr, e.scDecIdxQDev.Addr, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.attnK, e.scX.Addr, e.scKCur.Addr, 1)
+	e.cmdMatVecBatch(cb, m.attnV, e.scX.Addr, e.scVCur.Addr, 1)
+	e.cmdMatVecBatch(cb, m.idxQKProj, e.scX.Addr, e.scDecIdxQDev.Addr, 1)
 	e.hsaCtx.RecordBarrierCompute(cb)
 	pcQNorm := isa.QSANormRoPEKVBatchPushConst{
 		QFullAddr: e.scQFull.Addr, KInAddr: e.scKCur.Addr, VInAddr: e.scVCur.Addr,
@@ -620,16 +620,16 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, a mtpPost
 	if e.mega != nil {
 		e.cmdFusedHCRead(cb, fusedHCReadArgs{T: 1, normBDA: m.hcFFNNorm, down: m.hcFFNDown, up: m.hcFFNUp, inj: m.hcFFNInject, withInj: true, hasPrev: 1, espLayer: -1})
 	} else {
-		e.recordHCReadBatch(cb, 1, m.hcFFNNorm, m.hcFFNDown, m.hcFFNUp, m.hcFFNInject, true, 1, false, -1)
+		e.recordHCReadBatch(cb, hcReadBatchArgs{T: 1, normBDA: m.hcFFNNorm, down: m.hcFFNDown, up: m.hcFFNUp, inj: m.hcFFNInject, withInj: true, hasPrev: 1, addCPUMiss: false, espLayer: -1})
 	}
-	e.cmdMatVecBatch(cb, m.ffnGateInp, e.scX.Addr, e.scRouter.Addr, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.ffnGateInp, e.scX.Addr, e.scRouter.Addr, 1)
 	if e.mega != nil && e.mega.pipeShGateUp[0] != nil && m.ffnGateShexp.typ == gguf.TypeQ8_0 && m.ffnUpShexp.typ == gguf.TypeQ8_0 {
 		pcSh := isa.DecodeSharedGateUpPushConst{XAddr: e.scX.Addr, WShGateAddr: m.ffnGateShexp.bda, WShUpAddr: m.ffnUpShexp.bda, ShHidOutAddr: e.scShHid.Addr}
 		_ = e.hsaCtx.RecordDispatch(cb, e.mega.pipeShGateUp[0], unsafe.Pointer(&pcSh), uint64(uint32(unsafe.Sizeof(pcSh))), hsa.D3(uint32(cfg.SharedFFNDim/4), 1, 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 	} else {
-		e.cmdMatVecBatch(cb, m.ffnGateShexp, e.scX.Addr, e.scShGate.Addr, 1, 1.0, 0)
-		e.cmdMatVecBatch(cb, m.ffnUpShexp, e.scX.Addr, e.scShUp.Addr, 1, 1.0, 0)
+		e.cmdMatVecBatch(cb, m.ffnGateShexp, e.scX.Addr, e.scShGate.Addr, 1)
+		e.cmdMatVecBatch(cb, m.ffnUpShexp, e.scX.Addr, e.scShUp.Addr, 1)
 		e.hsaCtx.RecordBarrierCompute(cb)
 		pcShSwi := isa.ElemPushConst{AAddr: e.scShGate.Addr, BAddr: e.scShUp.Addr, CAddr: e.scShHid.Addr, Count: uint32(cfg.SharedFFNDim)}
 		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint64(uint32(unsafe.Sizeof(pcShSwi))), hsa.D3(uint32((cfg.SharedFFNDim+63)/64), 1, 1))
@@ -642,7 +642,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, a mtpPost
 	}
 	_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPRouter, unsafe.Pointer(&pcRoute), uint64(uint32(unsafe.Sizeof(pcRoute))), hsa.D3(1, 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
-	e.cmdMatVecBatch(cb, m.ffnDownShexp, e.scShHid.Addr, e.scPrevOut.Addr, 1, 1.0, 0)
+	e.cmdMatVecBatch(cb, m.ffnDownShexp, e.scShHid.Addr, e.scPrevOut.Addr, 1)
 	var guLut, dnLut uint64
 	if m.expGateUpType == gguf.TypeIQ4_NL {
 		guLut = e.lutIQ4BDA
@@ -667,13 +667,13 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, a mtpPost
 	if e.mega != nil {
 		e.cmdFusedHCRead(cb, fusedHCReadArgs{T: 1, normBDA: m.outHCNorm, down: m.outHCDown, up: m.outHCUp, hasPrev: 1, espLayer: -1})
 	} else {
-		e.recordHCReadBatch(cb, 1, m.outHCNorm, m.outHCDown, m.outHCUp, gpuTensor{}, false, 1, false, -1)
+		e.recordHCReadBatch(cb, hcReadBatchArgs{T: 1, normBDA: m.outHCNorm, down: m.outHCDown, up: m.outHCUp, inj: gpuTensor{}, withInj: false, hasPrev: 1, addCPUMiss: false, espLayer: -1})
 	}
 	if m.draftHeadQ4 && e.pipeMatVecQ4SoAT1 != nil {
 		pcQ4 := isa.MatVecPushConst{WAddr: m.draftHead.bda, XAddr: e.scX.Addr, YAddr: m.scLogits.Addr, Rows: m.draftHead.rows, Cols: m.draftHead.cols, Scale: 1.0}
 		_ = e.hsaCtx.RecordDispatch(cb, e.pipeMatVecQ4SoAT1, unsafe.Pointer(&pcQ4), uint64(uint32(unsafe.Sizeof(pcQ4))), hsa.D3((m.draftHead.rows+7)/8, 1, 1))
 	} else {
-		e.cmdMatVecBatch(cb, m.draftHead, e.scX.Addr, m.scLogits.Addr, 1, 1.0, 0)
+		e.cmdMatVecBatch(cb, m.draftHead, e.scX.Addr, m.scLogits.Addr, 1)
 	}
 	e.hsaCtx.RecordBarrierCompute(cb)
 	m.recordMTPSampleOrArgmax(cb, a)
