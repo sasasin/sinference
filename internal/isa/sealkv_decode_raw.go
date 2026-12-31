@@ -26,23 +26,23 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 	)
 
 	const (
-		sQFullLo, sQFullHi         = 4, 5   // 0x00
-		sKCacheLo, sKCacheHi       = 6, 7   // 0x08
-		sVCacheLo, sVCacheHi       = 8, 9   // 0x10
-		sKScLo, sKScHi             = 10, 11 // 0x18
-		sVScLo, sVScHi             = 12, 13 // 0x20
-		sSelLo, sSelHi             = 14, 15 // 0x28
-		sWidthsLo, sWidthsHi       = 16, 17 // 0x30
-		sPartLo, sPartHi           = 18, 19 // 0x38
-		sP2SLo, sP2SHi             = 20, 21 // 0x40
-		sSysDirLo, sSysDirHi       = 22, 23 // 0x48
-		sSinkLo, sSinkHi           = 24, 25 // 0x50
-		sWinLo, sWinHi             = 26, 27 // 0x58
-		sMeanLo, sMeanHi           = 28, 29 // 0x60
-		sCBLo, sCBHi               = 30, 31 // 0x68
+		sQFullLo, sQFullHi               = 4, 5   // 0x00
+		sKCacheLo, sKCacheHi             = 6, 7   // 0x08
+		sVCacheLo, sVCacheHi             = 8, 9   // 0x10
+		sKScLo, sKScHi                   = 10, 11 // 0x18
+		sVScLo, sVScHi                   = 12, 13 // 0x20
+		sSelLo, sSelHi                   = 14, 15 // 0x28
+		sWidthsLo, sWidthsHi             = 16, 17 // 0x30
+		sPartLo, sPartHi                 = 18, 19 // 0x38
+		sP2SLo, sP2SHi                   = 20, 21 // 0x40
+		sSysDirLo, sSysDirHi             = 22, 23 // 0x48
+		sSinkLo, sSinkHi                 = 24, 25 // 0x50
+		sWinLo, sWinHi                   = 26, 27 // 0x58
+		sMeanLo, sMeanHi                 = 28, 29 // 0x60
+		sCBLo, sCBHi                     = 30, 31 // 0x68
 		sSealedEndPtrLo, sSealedEndPtrHi = 32, 33 // 0x70
-		sStrideAndSplit            = 34     // 0x78
-		sSealedEndPC               = 35     // 0x7C
+		sStrideAndSplit                  = 34     // 0x78
+		sSealedEndPC                     = 35     // 0x7C
 
 		// Active dynamic pointers (even SGPR pairs for VGLOBAL sbase!)
 		sEffKLo, sEffKHi     = 36, 37
@@ -50,85 +50,85 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 		sEffKScLo, sEffKScHi = 40, 41
 		sEffVScLo, sEffVScHi = 42, 43
 
-		sKvh         = 44
-		sTok         = 45
-		sSplit       = 46
-		sSubID       = 47
-		sQH          = 48
-		sSelStride   = 49
-		sNumSplits   = 50
-		sSealedEnd   = 51
-		sWidth       = 52
-		sSelBase     = 53
-		sSplitStart  = 54
-		sSplitEnd    = 55
-		sSlotIdx     = 56
-		sTileBase    = 57
-		sTileCnt     = 58
-		sJ           = 59
-		sSlot        = 60
-		sEffPage     = 61
-		sCellHead    = 62
-		sRecBase     = 63
-		sScKLo       = 64
-		sScKHi       = 65
-		sMuScK       = 66
-		sScVLo       = 67
-		sScVHi       = 68
-		sMuScV       = 69
-		sLog2E       = 70
-		sInvSqrt256  = 71
-		sNegHuge     = 72
-		sPermX4Lo    = 73
-		sPermX4Hi    = 74
-		sPermX8Lo    = 75
-		sPermX8Hi    = 76
-		sSaveExec    = 77
-		sTmp0        = 78
-		sTmp1        = 79
-		sTmp2        = 80
-		sTmp3        = 81
-		sHasP2S      = 82
-		sHasSys      = 83
-		sKCurSc      = 84
-		sVCurSc      = 85
-		sHBase       = 86
-		sIsHiHalf    = 87
-		sMuWordOff   = 88
-		sNegEight    = 89
-		sRawChunk    = 90
-		sChunk       = 91
+		sKvh        = 44
+		sTok        = 45
+		sSplit      = 46
+		sSubID      = 47
+		sQH         = 48
+		sSelStride  = 49
+		sNumSplits  = 50
+		sSealedEnd  = 51
+		sWidth      = 52
+		sSelBase    = 53
+		sSplitStart = 54
+		sSplitEnd   = 55
+		sSlotIdx    = 56
+		sTileBase   = 57
+		sTileCnt    = 58
+		sJ          = 59
+		sSlot       = 60
+		sEffPage    = 61
+		sCellHead   = 62
+		sRecBase    = 63
+		sScKLo      = 64
+		sScKHi      = 65
+		sMuScK      = 66
+		sScVLo      = 67
+		sScVHi      = 68
+		sMuScV      = 69
+		sLog2E      = 70
+		sInvSqrt256 = 71
+		sNegHuge    = 72
+		sPermX4Lo   = 73
+		sPermX4Hi   = 74
+		sPermX8Lo   = 75
+		sPermX8Hi   = 76
+		sSaveExec   = 77
+		sTmp0       = 78
+		sTmp1       = 79
+		sTmp2       = 80
+		sTmp3       = 81
+		sHasP2S     = 82
+		sHasSys     = 83
+		sKCurSc     = 84
+		sVCurSc     = 85
+		sHBase      = 86
+		sIsHiHalf   = 87
+		sMuWordOff  = 88
+		sNegEight   = 89
+		sRawChunk   = 90
+		sChunk      = 91
 	)
 
 	const (
-		vLid    = 0
-		vLane   = 1
-		vMax    = 2
-		vSum    = 3
-		vAcc0   = 4  // 4..11 (8 f32 accumulators, 4-aligned for B128 store!)
-		vQ0     = 12 // 12..19 (8 f32 Q values, 4-aligned for B128 load!)
-		vPK0    = 20 // 20..23 (4 u32 = 8 fp16 K values, 4-aligned for DSLoad/StoreB128!)
-		vPV0    = 24 // 24..27 (4 u32 = 8 fp16 V values, 4-aligned for DSLoad/StoreB128!)
-		vT0     = 28
-		vT1     = 29
-		vT2     = 30
-		vT3     = 31
-		vMW     = 32
-		vWCur   = 33
-		vWNxt   = 34
+		vLid     = 0
+		vLane    = 1
+		vMax     = 2
+		vSum     = 3
+		vAcc0    = 4  // 4..11 (8 f32 accumulators, 4-aligned for B128 store!)
+		vQ0      = 12 // 12..19 (8 f32 Q values, 4-aligned for B128 load!)
+		vPK0     = 20 // 20..23 (4 u32 = 8 fp16 K values, 4-aligned for DSLoad/StoreB128!)
+		vPV0     = 24 // 24..27 (4 u32 = 8 fp16 V values, 4-aligned for DSLoad/StoreB128!)
+		vT0      = 28
+		vT1      = 29
+		vT2      = 30
+		vT3      = 31
+		vMW      = 32
+		vWCur    = 33
+		vWNxt    = 34
 		vLInHalf = 35
-		vSmDst  = 36
-		vOff    = 37
-		vF0     = 38
-		vF1     = 39
-		vH0     = 40
-		vH1     = 41
-		vDot    = 42
-		vAlpha  = 43
-		vP      = 44
-		vNewM   = 45
-		vSc     = 46
-		vSmBase = 47
+		vSmDst   = 36
+		vOff     = 37
+		vF0      = 38
+		vF1      = 39
+		vH0      = 40
+		vH1      = 41
+		vDot     = 42
+		vAlpha   = 43
+		vP       = 44
+		vNewM    = 45
+		vSc      = 46
+		vSmBase  = 47
 	)
 
 	a := rdna4.NewAsm()
@@ -173,7 +173,7 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 	// Init online softmax state.
 	a.VMovB32(vMax, sNegHuge)
 	a.VMovB32(vSum, rdna4.SImm(0))
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.VMovB32(vAcc0+j, rdna4.SImm(0))
 	}
 
@@ -378,10 +378,10 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 			}
 			a.VCvtF32U32(vDst, rdna4.VReg(vDst))
 			a.VSubF32Mod(vDst, rdna4.VReg(vDst), sNegEight, 0) // u32ToF32(muNib) - 8.0
-			a.VMulF32(vDst, sTmp2, vDst)                        // * muSc
+			a.VMulF32(vDst, sTmp2, vDst)                       // * muSc
 		}
 		_ = pfx
-		for pair := uint32(0); pair < 4; pair++ {
+		for pair := range uint32(4) {
 			k0, k1 := pair*2, pair*2+1
 			emitCBAddr(vT2, k0)
 			emitCBAddr(vT3, k1)
@@ -539,7 +539,7 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 
 	// Dot product Q8 · K8 via v_fma_mix_f32 (0-ULP FP32 accumulation, zero FP16 unpack)
 	a.VMovB32(vDot, rdna4.SImm(0))
-	for pair := uint32(0); pair < 4; pair++ {
+	for pair := range uint32(4) {
 		a.VFmaMixF32Lo16(vDot, rdna4.VReg(vPK0+pair), rdna4.VReg(vQ0+pair*2), rdna4.VReg(vDot))
 		a.VFmaMixF32Hi16(vDot, rdna4.VReg(vPK0+pair), rdna4.VReg(vQ0+pair*2+1), rdna4.VReg(vDot))
 	}
@@ -557,10 +557,10 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 	a.VFmaF32(vSum, rdna4.VReg(vSum), rdna4.VReg(vAlpha), rdna4.VReg(vP))
 
 	// V accum: batch all 4x VDualMulF32(alpha) before VDualFmacF32 to eliminate RAW stalls & halve VALU.
-	for pair := uint32(0); pair < 4; pair++ {
+	for pair := range uint32(4) {
 		a.VDualMulF32(vAcc0+pair*2, rdna4.VReg(vAcc0+pair*2), vAlpha, vAcc0+pair*2+1, rdna4.VReg(vAcc0+pair*2+1), vAlpha)
 	}
-	for pair := uint32(0); pair < 4; pair++ {
+	for pair := range uint32(4) {
 		a.VFmaMixF32Lo16(vAcc0+pair*2, rdna4.VReg(vPV0+pair), rdna4.VReg(vP), rdna4.VReg(vAcc0+pair*2))
 		a.VFmaMixF32Hi16(vAcc0+pair*2+1, rdna4.VReg(vPV0+pair), rdna4.VReg(vP), rdna4.VReg(vAcc0+pair*2+1))
 	}
@@ -641,11 +641,11 @@ func BuildQSAAttentionSealKVGQASplitKVStage1RawSpec(kBits, vBits int) rdna4.Kern
 // Uses QSAAttentionSplitReducePushConst (32 bytes).
 func BuildQSAAttentionSealKVSplitKVReduceRawSpec() rdna4.KernelSpec {
 	const (
-		sPartLo, sPartHi   = 4, 5   // 0x00
-		sQFullLo, sQFullHi = 6, 7   // 0x08
-		sOutLo, sOutHi     = 8, 9   // 0x10
-		sNumSplits         = 10     // 0x18
-		sPad               = 11     // 0x1C
+		sPartLo, sPartHi   = 4, 5 // 0x00
+		sQFullLo, sQFullHi = 6, 7 // 0x08
+		sOutLo, sOutHi     = 8, 9 // 0x10
+		sNumSplits         = 10   // 0x18
+		sPad               = 11   // 0x1C
 		sQH                = 12
 		sTok               = 13
 		sHeadBase          = 14
@@ -670,21 +670,21 @@ func BuildQSAAttentionSealKVSplitKVReduceRawSpec() rdna4.KernelSpec {
 	)
 
 	const (
-		vLane  = 0
-		vAcc0  = 4  // 4..11 (8 f32 accumulators)
-		vTmp0  = 12 // 12..19 (8 f32 load / FWHT scratch)
-		vMVal  = 20
-		vLVal  = 21
-		vMMax  = 22
-		vWVal  = 23
-		vTotL  = 24
-		vInvL  = 25
-		vWOut  = 26
-		vOff   = 27
-		vT0    = 28
-		vT1    = 29
-		vT2    = 30
-		vT3    = 31
+		vLane = 0
+		vAcc0 = 4  // 4..11 (8 f32 accumulators)
+		vTmp0 = 12 // 12..19 (8 f32 load / FWHT scratch)
+		vMVal = 20
+		vLVal = 21
+		vMMax = 22
+		vWVal = 23
+		vTotL = 24
+		vInvL = 25
+		vWOut = 26
+		vOff  = 27
+		vT0   = 28
+		vT1   = 29
+		vT2   = 30
+		vT3   = 31
 	)
 
 	a := rdna4.NewAsm()
@@ -741,7 +741,7 @@ func BuildQSAAttentionSealKVSplitKVReduceRawSpec() rdna4.KernelSpec {
 	a.VMulF32(vWOut, rdna4.VReg(vWVal), vInvL)
 
 	// Accumulate weighted partials directly from registers via VReadLaneB32.
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.VMovB32(vAcc0+j, rdna4.SImm(0))
 	}
 	a.SMovB32(sS, rdna4.SImm(0))
@@ -757,7 +757,7 @@ func BuildQSAAttentionSealKVSplitKVReduceRawSpec() rdna4.KernelSpec {
 	a.VLshlrevB32(vOff, rdna4.SImm(2), vLane)
 	a.VAddNcU32(vOff, sTmp0, vOff)
 	a.SClause(7)
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.GlobalLoadB32(vTmp0+j, vOff, sPartLo, int32(j*32*4))
 	}
 	a.SWaitLoadCnt(0)
@@ -771,7 +771,7 @@ func BuildQSAAttentionSealKVSplitKVReduceRawSpec() rdna4.KernelSpec {
 
 	// Zero-LDS Inverse SealKV RHT: FWHT256(v * s) / 16
 	// 1. Sign flip using sealSignMask[0..7]
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.SMovB32Lit(sSignMask, sealSignMask[j])
 		a.VMovB32(vT0, sSignMask)
 		a.VLshrrevB32(vT0, rdna4.VReg(vLane), vT0)
@@ -781,12 +781,12 @@ func BuildQSAAttentionSealKVSplitKVReduceRawSpec() rdna4.KernelSpec {
 	}
 
 	// 2. Inter-lane FWHT butterflies (bits 0..4: XOR 1, 2, 4, 8, 16) — ZERO LDS!
-	for b := uint32(0); b < 5; b++ {
+	for b := range uint32(5) {
 		mask := uint32(1) << b
 		a.VAndB32(vT0, rdna4.SImm(mask), vLane)
 		a.VCmpNeU32(rdna4.SImm(0), vT0)
 		a.SMovB32(sIsHiMask, rdna4.RegVccLo)
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			switch b {
 			case 0:
 				a.VMovB32DPP(vTmp0+j, vAcc0+j, rdna4.DPPQuadPerm(1, 0, 3, 2))
@@ -844,18 +844,18 @@ func BuildQSAAttentionSealKVSplitKVReduceRawSpec() rdna4.KernelSpec {
 	a.VLshlrevB32(vOff, rdna4.SImm(2), vLane)
 	a.VAddNcU32(vT3, sGateBase, vOff)
 	a.SClause(7)
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.GlobalLoadB32(vTmp0+j, vT3, sQFullLo, int32(j*32*4))
 	}
 	a.SWaitLoadCnt(0)
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.VMulF32(vAcc0+j, sInv16, vAcc0+j)
 		emitSigmoidF32(a, vTmp0+j, vTmp0+j, sLog2E)
 		a.VMulF32(vAcc0+j, rdna4.VReg(vAcc0+j), vTmp0+j)
 	}
 	a.VAddNcU32(vOff, sOutBase, vOff)
 	a.SClause(7)
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.GlobalStoreB32(vOff, vAcc0+j, sOutLo, int32(j*32*4))
 	}
 	a.SEndPgm()

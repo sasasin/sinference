@@ -81,7 +81,7 @@ func TestMoEWaveReduceHCWriteNormDiffAndBenchR9700(t *testing.T) {
 	quantQ16 := func(src []float32, dstQ []int16, dstSc []float32) {
 		for blk := 0; blk < len(src)/32; blk++ {
 			var ma float32
-			for i := 0; i < 32; i++ {
+			for i := range 32 {
 				v := float32(math.Abs(float64(src[blk*32+i])))
 				if v > ma {
 					ma = v
@@ -92,7 +92,7 @@ func TestMoEWaveReduceHCWriteNormDiffAndBenchR9700(t *testing.T) {
 			if ma > 1e-30 {
 				inv = 32767.0 / ma
 			}
-			for i := 0; i < 32; i++ {
+			for i := range 32 {
 				qv := int(math.RoundToEven(float64(src[blk*32+i] * inv)))
 				if qv > 32767 {
 					qv = 32767
@@ -213,7 +213,7 @@ func TestMoEWaveReduceHCWriteNormDiffAndBenchR9700(t *testing.T) {
 	for u, c := range cnts {
 		tokOffU32[u*2+0] = perm[u]
 		tokOffU32[u*2+1] = (off << 5) | c
-		for k := uint32(0); k < c; k++ {
+		for k := range c {
 			rowU32[off+k] = off + k
 			wtF32[off+k] = 0.05 + rng.Float32()*0.2
 		}
@@ -237,10 +237,10 @@ func TestMoEWaveReduceHCWriteNormDiffAndBenchR9700(t *testing.T) {
 	}
 
 	type fc struct {
-		name      string
-		shExpF16  bool
-		useQ16    bool
-		espMode   int // 0=off, 1=proj-sub, 2=add
+		name     string
+		shExpF16 bool
+		useQ16   bool
+		espMode  int // 0=off, 1=proj-sub, 2=add
 	}
 	for _, tc := range []fc{
 		{"F32_Q16_NoESP", false, true, 0},
@@ -458,10 +458,10 @@ func TestMoEWaveReduceHCWriteNormDiffAndBenchR9700(t *testing.T) {
 	btu := unsafe.Slice((*uint32)(bBTokOff.Ptr), BT*2)
 	bru := unsafe.Slice((*uint32)(bBRow.Ptr), BRows)
 	bwf := bBWt.F32Slice()
-	for tok := uint32(0); tok < BT; tok++ {
+	for tok := range BT {
 		btu[tok*2+0] = tok
 		btu[tok*2+1] = ((tok * 10) << 5) | 10
-		for k := uint32(0); k < 10; k++ {
+		for k := range uint32(10) {
 			idx := tok*10 + k
 			bru[idx] = idx
 			bwf[idx] = 0.1
@@ -493,7 +493,7 @@ func TestMoEWaveReduceHCWriteNormDiffAndBenchR9700(t *testing.T) {
 		_, _ = rec.SubmitAndWait(q)
 		const reps = 8
 		var sum time.Duration
-		for r := 0; r < reps; r++ {
+		for range reps {
 			t0 := time.Now()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)

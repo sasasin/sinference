@@ -127,10 +127,10 @@ func (c *Context) ProbeReBARAccess() (ReBARProbeResult, error) {
 	sHi := unsafe.Slice((*uint32)(unsafe.Add(buf.Ptr, testOffset)), chunkDwords)
 
 	t0 := time.Now()
-	for i := 0; i < chunkDwords; i++ {
+	for i := range chunkDwords {
 		s0[i] = uint32(0xA5A50000) ^ uint32(i)
 	}
-	for i := 0; i < chunkDwords; i++ {
+	for i := range chunkDwords {
 		sHi[i] = uint32(0x5A5A0000) ^ uint32(i*3+7)
 	}
 	elapsed := time.Since(t0).Seconds()

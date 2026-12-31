@@ -14,7 +14,7 @@ import (
 var (
 	testShard1  = testutil.Shard1()
 	testShard2  = testutil.Shard2()
-	testPLE  = testutil.PLE()
+	testPLE     = testutil.PLE()
 	testProfile = testutil.Profile()
 	testMMProj  = testutil.MMProj()
 )
@@ -33,7 +33,7 @@ func TestFullVRAMFastStartupVisionAndLazyUnload(t *testing.T) {
 		EngineOpts: engine.Options{
 			Shard1Path:      testShard1,
 			Shard2Path:      testShard2,
-			PLEPath:      testPLE,
+			PLEPath:         testPLE,
 			ProfilePath:     testProfile,
 			KeepVRAMMiB:     2048,
 			MaxVRAMSegments: 0, // FULL AUTO VRAM FILL!

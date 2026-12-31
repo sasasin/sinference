@@ -51,7 +51,7 @@ func TestAdaptiveCacheSymmetricRAMSwap(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:      s1,
 		Shard2Path:      s2,
-		PLEPath:      s3,
+		PLEPath:         s3,
 		ProfilePath:     testutil.Profile(),
 		MTPPath:         testutil.MTP(),
 		DraftVocabPath:  testutil.DraftVocab(),

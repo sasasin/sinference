@@ -52,7 +52,7 @@ func fusedHCDownInjectSingleReadIRSpec() rdna4.KernelSpec {
 	vPX := kb.DeclareLocal(ir.TVec4U32, cV4Zero)
 	vPW3 := kb.DeclareLocal(ir.TVec4U32, cV4Zero)
 	var vC [6]ir.LocalVar
-	for hn := 0; hn < 6; hn++ {
+	for hn := range 6 {
 		vC[hn] = kb.DeclareLocal(ir.TMatC_F32, kb.WMMAZero(ir.TMatC_F32))
 	}
 
@@ -104,36 +104,36 @@ func fusedHCDownInjectSingleReadIRSpec() rdna4.KernelSpec {
 
 	storeV4U32 := func(smem ir.SharedArray, smBase, uv4, ok ir.Val) {
 		vSel := kb.Select(ok, uv4, cV4Zero)
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			kb.StoreShared(smem, kb.IAdd(smBase, kb.U32(wi)), kb.Extract(vSel, wi))
 		}
 	}
 	storeV4U32NoMask := func(smem ir.SharedArray, smBase, uv4 ir.Val) {
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			kb.StoreShared(smem, kb.IAdd(smBase, kb.U32(wi)), kb.Extract(uv4, wi))
 		}
 	}
 
 	var offA [2]ir.Val
 	mOff := kb.IMul(subMInWG, c18)
-	for ks := uint32(0); ks < 2; ks++ {
+	for ks := range uint32(2) {
 		offA[ks] = kb.IAdd(mOff, kb.U32(ks*8))
 	}
 	var offB [6][2]ir.Val
-	for hn := uint32(0); hn < 5; hn++ {
+	for hn := range uint32(5) {
 		nOff := kb.IMul(kb.IAdd(subNInWG, kb.U32(hn*16)), c18)
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			offB[hn][ks] = kb.IAdd(nOff, kb.U32(ks*8))
 		}
 	}
-	for ks := uint32(0); ks < 2; ks++ {
+	for ks := range uint32(2) {
 		offB[5][ks] = kb.IAdd(kb.IMul(c320, c18), kb.U32(ks*8))
 	}
 
 	emitWMMA := func() {
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			a0 := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemA, offA[ks], c18, ir.WMMARowMajor)
-			for hn := 0; hn < 5; hn++ {
+			for hn := range 5 {
 				b := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, offB[hn][ks], c18, ir.WMMAColMajor)
 				kb.StoreLocal(vC[hn], kb.WMMAMulAdd(a0, b, kb.LoadLocal(vC[hn])))
 			}
@@ -185,11 +185,11 @@ func fusedHCDownInjectSingleReadIRSpec() rdna4.KernelSpec {
 	isEvenCol := kb.IEq(kb.BitAnd(lane, kb.C1), kb.C0)
 	mBaseHM := kb.IAdd(subMBase, rmBase)
 
-	for hn := uint32(0); hn < 5; hn++ {
+	for hn := range uint32(5) {
 		mat := kb.LoadLocal(vC[hn])
 		colGlob := kb.IAdd(subNInWG, kb.IAdd(kb.U32(hn*16), rnLane))
 		colPair := kb.Shr(colGlob, kb.C1)
-		for eIdx := uint32(0); eIdx < 8; eIdx++ {
+		for eIdx := range uint32(8) {
 			v := kb.SiLU(kb.FMul(kb.WMMAExtract(mat, eIdx), kb.CFQuarter))
 			v1 := kb.SubgroupShuffleXor(v, kb.C1)
 			pk := kb.PackHalf2x16(v, v1)
@@ -202,7 +202,7 @@ func fusedHCDownInjectSingleReadIRSpec() rdna4.KernelSpec {
 	kb.If(isInjWave, func() {
 		mat := kb.LoadLocal(vC[5])
 		kb.If(kb.ULt(rnLane, kb.C4), func() {
-			for eIdx := uint32(0); eIdx < 8; eIdx++ {
+			for eIdx := range uint32(8) {
 				mGlob := kb.IAdd(mBaseHM, kb.U32(eIdx))
 				kb.If(kb.ULt(mGlob, M), func() {
 					kb.StoreF32(y2Addr, kb.IAdd(kb.Shl(mGlob, kb.C2), rnLane), kb.WMMAExtract(mat, eIdx))
@@ -286,13 +286,13 @@ func FusedHCDownInjectSmallTSpec() rdna4.KernelSpec {
 	smA1 := kb.IAdd(waveLDSBase, kb.IAdd(kb.IMul(ldRow1, c18), ldColU32))
 
 	var offAB [2]ir.Val
-	for ks := uint32(0); ks < 2; ks++ {
+	for ks := range uint32(2) {
 		offAB[ks] = kb.IAdd(waveLDSBase, kb.U32(ks*8))
 	}
 
 	storeV4U32 := func(smem ir.SharedArray, smBase, uv4, ok ir.Val) {
 		vSel := kb.Select(ok, uv4, cV4Zero)
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			kb.StoreShared(smem, kb.IAdd(smBase, kb.U32(wi)), kb.Extract(vSel, wi))
 		}
 	}
@@ -309,7 +309,7 @@ func FusedHCDownInjectSmallTSpec() rdna4.KernelSpec {
 		storeV4U32(smemB, smA0, b0, nOk0)
 		storeV4U32(smemB, smA1, b1, nOk1)
 		kb.SubgroupBarrier()
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			ma := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemA, offAB[ks], c18, ir.WMMARowMajor)
 			mb := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, offAB[ks], c18, ir.WMMAColMajor)
 			kb.StoreLocal(vC, kb.WMMAMulAdd(ma, mb, kb.LoadLocal(vC)))
@@ -323,7 +323,7 @@ func FusedHCDownInjectSmallTSpec() rdna4.KernelSpec {
 	redBase := kb.Shl(subID, kb.C8)
 
 	mat := kb.LoadLocal(vC)
-	for eIdx := uint32(0); eIdx < 8; eIdx++ {
+	for eIdx := range uint32(8) {
 		rInTile := kb.IAdd(rmBase, kb.U32(eIdx))
 		idx := kb.IAdd(redBase, kb.IAdd(kb.Shl(rInTile, kb.C4), rnLane))
 		kb.StoreShared(smemRed, idx, kb.WMMAExtract(mat, eIdx))
@@ -336,7 +336,7 @@ func FusedHCDownInjectSmallTSpec() rdna4.KernelSpec {
 		kb.IfElse(isDownTile, func() {
 			colGlob := kb.IAdd(tileNBase, rnLane)
 			colPair := kb.Shr(colGlob, kb.C1)
-			for eIdx := uint32(0); eIdx < 8; eIdx++ {
+			for eIdx := range uint32(8) {
 				rInTile := kb.IAdd(rmBase, kb.U32(eIdx))
 				cell := kb.IAdd(kb.Shl(rInTile, kb.C4), rnLane)
 				s01 := kb.FAdd(kb.LoadShared(smemRed, cell), kb.LoadShared(smemRed, kb.IAdd(cell, c256)))
@@ -351,7 +351,7 @@ func FusedHCDownInjectSmallTSpec() rdna4.KernelSpec {
 			}
 		}, func() {
 			kb.If(kb.LogAnd(hasInj, kb.ULt(rnLane, kb.C4)), func() {
-				for eIdx := uint32(0); eIdx < 8; eIdx++ {
+				for eIdx := range uint32(8) {
 					rInTile := kb.IAdd(rmBase, kb.U32(eIdx))
 					cell := kb.IAdd(kb.Shl(rInTile, kb.C4), rnLane)
 					s01 := kb.FAdd(kb.LoadShared(smemRed, cell), kb.LoadShared(smemRed, kb.IAdd(cell, c256)))
@@ -401,13 +401,13 @@ func fusedHCUpMixQuant256Spec(name string, outXAsF16 bool) rdna4.KernelSpec {
 	smemMax := kb.DeclareSharedF32(32 * 4)
 
 	var accX [4][8]ir.LocalVar
-	for hn := 0; hn < 4; hn++ {
-		for e := 0; e < 8; e++ {
+	for hn := range 4 {
+		for e := range 8 {
 			accX[hn][e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 		}
 	}
 	var vC [4]ir.LocalVar
-	for hn := 0; hn < 4; hn++ {
+	for hn := range 4 {
 		vC[hn] = kb.DeclareLocal(ir.TMatC_F32, kb.WMMAZero(ir.TMatC_F32))
 	}
 	vPrefLo := kb.DeclareLocal(ir.TVec4U32, cV4Zero)
@@ -451,13 +451,13 @@ func fusedHCUpMixQuant256Spec(name string, outXAsF16 bool) rdna4.KernelSpec {
 	xnLdColU32 := kb.Shl(xnLdColV4, kb.C2)
 
 	var offA [2]ir.Val
-	for ks := uint32(0); ks < 2; ks++ {
+	for ks := range uint32(2) {
 		offA[ks] = kb.IAdd(kb.IMul(subMInWG, c18), kb.U32(ks*8))
 	}
 	var offB [4][2]ir.Val
-	for hn := uint32(0); hn < 4; hn++ {
+	for hn := range uint32(4) {
 		nOff := kb.IMul(kb.IAdd(subNInWG, kb.U32(hn*16)), c18)
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			offB[hn][ks] = kb.IAdd(nOff, kb.U32(ks*8))
 		}
 	}
@@ -468,12 +468,12 @@ func fusedHCUpMixQuant256Spec(name string, outXAsF16 bool) rdna4.KernelSpec {
 
 	emitWMMA := func() {
 		var a [2]ir.Val
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			a[ks] = kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemA, offA[ks], c18, ir.WMMARowMajor)
 		}
-		for hn := uint32(0); hn < 4; hn++ {
+		for hn := range uint32(4) {
 			cur := kb.LoadLocal(vC[hn])
-			for ks := uint32(0); ks < 2; ks++ {
+			for ks := range uint32(2) {
 				b := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, offB[hn][ks], c18, ir.WMMAColMajor)
 				cur = kb.WMMAMulAdd(a[ks], b, cur)
 			}
@@ -482,7 +482,7 @@ func fusedHCUpMixQuant256Spec(name string, outXAsF16 bool) rdna4.KernelSpec {
 	}
 
 	kb.ForU32(kb.C0, kb.C4, kb.C1, func(c ir.Val) {
-		for hn := 0; hn < 4; hn++ {
+		for hn := range 4 {
 			kb.StoreLocal(vC[hn], kb.WMMAZero(ir.TMatC_F32))
 		}
 		c2560Off := kb.IMul(c, c2560)
@@ -491,14 +491,14 @@ func fusedHCUpMixQuant256Spec(name string, outXAsF16 bool) rdna4.KernelSpec {
 		// Preload k = 0
 		kb.If(isALoader, func() {
 			lv := kb.Select(mOkA, kb.LoadVec4U32(loAddr, loRowBaseV4), cV4Zero)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemA, kb.IAdd(smABase, kb.U32(wi)), kb.Extract(lv, wi))
 			}
 		})
-		for s := uint32(0); s < 4; s++ {
+		for s := range uint32(4) {
 			wv := kb.LoadVec4U32(wUpAddr, kb.IAdd(wRow0, kb.IMul(kb.U32(s), wRowStride)))
 			sb := kb.IAdd(smB0Base, kb.IMul(kb.U32(s), smBStride))
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemB, kb.IAdd(sb, kb.U32(wi)), kb.Extract(wv, wi))
 			}
 		}
@@ -512,20 +512,20 @@ func fusedHCUpMixQuant256Spec(name string, outXAsF16 bool) rdna4.KernelSpec {
 			})
 			wK0 := kb.IAdd(wRow0, kV8)
 			var pW [4]ir.Val
-			for s := uint32(0); s < 4; s++ {
+			for s := range uint32(4) {
 				pW[s] = kb.LoadVec4U32(wUpAddr, kb.IAdd(wK0, kb.IMul(kb.U32(s), wRowStride)))
 			}
 			emitWMMA()
 			kb.WorkgroupBarrier()
 			kb.If(isALoader, func() {
 				lv := kb.LoadLocal(vPrefLo)
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					kb.StoreShared(smemA, kb.IAdd(smABase, kb.U32(wi)), kb.Extract(lv, wi))
 				}
 			})
-			for s := uint32(0); s < 4; s++ {
+			for s := range uint32(4) {
 				sb := kb.IAdd(smB0Base, kb.IMul(kb.U32(s), smBStride))
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					kb.StoreShared(smemB, kb.IAdd(sb, kb.U32(wi)), kb.Extract(pW[s], wi))
 				}
 			}
@@ -536,23 +536,23 @@ func fusedHCUpMixQuant256Spec(name string, outXAsF16 bool) rdna4.KernelSpec {
 
 		// Stage XN into smemB
 		xnColBaseV8 := kb.IAdd(kb.IMul(c, c320), kb.IAdd(dBaseV8, xnLdColV4))
-		for rs := uint32(0); rs < 4; rs++ {
+		for rs := range uint32(4) {
 			rLoc := kb.IAdd(xnLdRow0, kb.U32(rs*8))
 			mGlob := kb.IAdd(tileMBase, rLoc)
 			mSafe := kb.Select(kb.ULt(mGlob, T), mGlob, kb.C0)
 			xv := kb.LoadVec4U32NT(xnAddr, kb.IAdd(kb.IMul(mSafe, c1280), xnColBaseV8))
 			sb := kb.IAdd(kb.IMul(rLoc, c130), xnLdColU32)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemB, kb.IAdd(sb, kb.U32(wi)), kb.Extract(xv, wi))
 			}
 		}
 		kb.WorkgroupBarrier()
 
-		for hn := uint32(0); hn < 4; hn++ {
+		for hn := range uint32(4) {
 			mat := kb.LoadLocal(vC[hn])
 			col256 := kb.IAdd(subNInWG, kb.IAdd(kb.U32(hn*16), rnLane))
 			colPair := kb.Shr(col256, kb.C1)
-			for eIdx := uint32(0); eIdx < 8; eIdx++ {
+			for eIdx := range uint32(8) {
 				r32 := kb.IAdd(subMInWG, kb.IAdd(rmBase, kb.U32(eIdx)))
 				pkU32 := kb.LoadShared(smemB, kb.IAdd(kb.IMul(r32, c130), colPair))
 				xnF := kb.Select(isOddCol, kb.UnpackFP16High(pkU32), kb.UnpackFP16Low(pkU32))
@@ -574,12 +574,12 @@ func fusedHCUpMixQuant256Spec(name string, outXAsF16 bool) rdna4.KernelSpec {
 	cFF := kb.U32(0xFF)
 	c24 := kb.U32(24)
 
-	for eIdx := uint32(0); eIdx < 8; eIdx++ {
+	for eIdx := range uint32(8) {
 		rIn32 := kb.IAdd(subMInWG, kb.IAdd(rmBase, kb.U32(eIdx)))
 		mGlob := kb.IAdd(tileMBase, rIn32)
 		mOk := kb.ULt(mGlob, T)
 		maxLocal := kb.CF0
-		for hn := uint32(0); hn < 4; hn++ {
+		for hn := range uint32(4) {
 			v := kb.FMul(kb.LoadLocal(accX[hn][eIdx]), kb.CFQuarter)
 			kb.StoreLocal(accX[hn][eIdx], v)
 			maxLocal = kb.FMax(maxLocal, kb.FAbs(v))
@@ -605,7 +605,7 @@ func fusedHCUpMixQuant256Spec(name string, outXAsF16 bool) rdna4.KernelSpec {
 	}
 	kb.WorkgroupBarrier()
 
-	for eIdx := uint32(0); eIdx < 8; eIdx++ {
+	for eIdx := range uint32(8) {
 		rIn32 := kb.IAdd(subMInWG, kb.IAdd(rmBase, kb.U32(eIdx)))
 		mGlob := kb.IAdd(tileMBase, rIn32)
 		mBase := kb.Shl(rIn32, kb.C2)
@@ -618,7 +618,7 @@ func fusedHCUpMixQuant256Spec(name string, outXAsF16 bool) rdna4.KernelSpec {
 		kb.If(kb.LogAnd(mOk, kb.LogAnd(isSubN0, isRowLeader)), func() {
 			kb.StoreF32(xScAddr, kb.IAdd(kb.IMul(mGlob, c10), blk256), sc)
 		})
-		for hn := uint32(0); hn < 4; hn++ {
+		for hn := range uint32(4) {
 			v := kb.LoadLocal(accX[hn][eIdx])
 			q0 := kb.BitAnd(kb.BitcastU32(kb.F32ToClampedS8(kb.FMul(v, invSc), cfNeg127, cf127)), cFF)
 			pk := kb.BitOr(

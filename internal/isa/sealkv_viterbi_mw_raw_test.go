@@ -177,7 +177,7 @@ func TestSealKVViterbiMWBitExactAndBenchR9700(t *testing.T) {
 		runOne(kMW, bCodeMW, bScMW, 0, 0, 0)
 		const reps = 8
 		var sumIR, sumMW time.Duration
-		for r := 0; r < reps; r++ {
+		for range reps {
 			sumIR += runOne(k1W, bCode1W, bSc1W, 0, 0, 0)
 			sumMW += runOne(kMW, bCodeMW, bScMW, 0, 0, 0)
 		}
@@ -272,7 +272,7 @@ func TestSealKVViterbiSEMaskScalingR9700(t *testing.T) {
 		}
 		const reps = 4
 		var sum time.Duration
-		for r := 0; r < reps; r++ {
+		for range reps {
 			t0 := time.Now()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)

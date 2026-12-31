@@ -21,19 +21,19 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 	numTiles := rowsPerWG / 16
 
 	const (
-		sWLo, sWHi         = 4, 5
-		sXLo, sXHi         = 6, 7
-		sYLo, sYHi         = 8, 9
-		sTmp0              = 10
-		sTmp1              = 11
-		sRows              = 12 // 4-SGPR aligned for SLoadB128!
-		sCols              = 13
-		sScale             = 14
-		sAccum             = 15
-		sBatchT            = 16
-		sWgRowBase         = 17
-		sTileRowBase       = 18
-		sRowMaxInTile      = 19
+		sWLo, sWHi       = 4, 5
+		sXLo, sXHi       = 6, 7
+		sYLo, sYHi       = 8, 9
+		sTmp0            = 10
+		sTmp1            = 11
+		sRows            = 12 // 4-SGPR aligned for SLoadB128!
+		sCols            = 13
+		sScale           = 14
+		sAccum           = 15
+		sBatchT          = 16
+		sWgRowBase       = 17
+		sTileRowBase     = 18
+		sRowMaxInTile    = 19
 		sNb              = 20
 		sRowBytes        = 21
 		sCurXLo, sCurXHi = 22, 23
@@ -44,14 +44,14 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 		sSubID           = 28
 		sRowsBytes       = 29
 		sNeg32           = 30
-		sTileIdx           = 31
-		sQLLo, sQLHi       = 32, 33
-		sQHLo, sQHHi       = 34, 35
-		sScLo, sScHi       = 36, 37
-		sDLo, sDHi         = 38, 39
-		sQHPlane           = 40
-		sScPlane           = 41
-		sDPlane            = 42
+		sTileIdx         = 31
+		sQLLo, sQLHi     = 32, 33
+		sQHLo, sQHHi     = 34, 35
+		sScLo, sScHi     = 36, 37
+		sDLo, sDHi       = 38, 39
+		sQHPlane         = 40
+		sScPlane         = 41
+		sDPlane          = 42
 	)
 
 	// LDS map (8,448 B total, smemRaw completely eliminated!):
@@ -240,7 +240,7 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 	a.SMovB32(sCurXLo, sXLo)
 	a.SMovB32(sCurXHi, sXHi)
 	a.SMovB32(sB, rdna4.SImm(0))
-	for r := uint32(0); r < 8; r++ {
+	for r := range uint32(8) {
 		a.VMovB32(r, rdna4.SImm(0))
 	}
 
@@ -271,7 +271,7 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 		a.VBfeI32(vSc+1, rdna4.VReg(scR), rdna4.SImm(8), rdna4.SImm(8))
 		a.VBfeI32(vSc+2, rdna4.VReg(scR), rdna4.SImm(16), rdna4.SImm(8))
 		a.VBfeI32(vSc+3, rdna4.VReg(scR), rdna4.SImm(24), rdna4.SImm(8))
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a.VCvtF32I32(vSc+i, rdna4.VReg(vSc+i))
 		}
 		a.VDualMulF32(vSc+0, rdna4.VReg(vD), vSc+0, vSc+1, rdna4.VReg(vD), vSc+1)
@@ -280,14 +280,14 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 		ql0R := uint32(vQL + h*2 + 0)
 		ql32R := uint32(vQL + h*2 + 1)
 		qhR := uint32(vQH + h)
-		for quad := uint32(0); quad < 4; quad++ {
+		for quad := range uint32(4) {
 			qlReg := ql0R
 			if quad&1 == 1 {
 				qlReg = ql32R
 			}
 			hiNib := quad >= 2
 			qhBit := quad * 2
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				sh := k * 8
 				if hiNib {
 					a.VBfeU32(vT4, rdna4.VReg(qlReg), rdna4.SImm(sh+4), rdna4.SImm(4))
@@ -339,11 +339,11 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 		} else {
 			a.SWaitLoadCnt(0)
 		}
-		for p := uint32(0); p < 4; p++ {
+		for p := range uint32(4) {
 			a.VCvtPkRtzF16F32(vT0+p, rdna4.VReg(vPongA+p*2), vPongA+p*2+1)
 		}
 		a.DSStoreB128(vSmWrX, vT0, 0)
-		for p := uint32(0); p < 4; p++ {
+		for p := range uint32(4) {
 			a.VCvtPkRtzF16F32(vT0+p, rdna4.VReg(vPingA+p*2), vPingA+p*2+1)
 		}
 		a.DSStoreB128(vSmWrX, vT0, 16)
@@ -409,7 +409,7 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 	a.DSLoadB128(vQL+0, vT1, 2048)
 	a.DSLoadB128(vQL+4, vT1, 2064)
 	a.SWaitDSCnt(0)
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		a.VAddF32(e, rdna4.VReg(e), vPingA+e)
 		a.VAddF32(vPongA+e, rdna4.VReg(vPongA+e), vQL+e)
 		a.VAddF32(e, rdna4.VReg(e), vPongA+e)
@@ -427,7 +427,7 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 
 	a.VMulLoU32(vT4, rdna4.VReg(vT2), sRowsBytes)
 
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		a.VAddNcU32(vT1, rdna4.SImm(e), vT3)
 		a.VCmpGtU32(sRows, vT1)
 		a.SAndSaveExecB32(sTmp0, rdna4.RegVccLo)

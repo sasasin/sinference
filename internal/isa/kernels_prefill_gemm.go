@@ -122,7 +122,7 @@ func QuantizePerRowFP16ToS8Spec() rdna4.KernelSpec {
 		maxPart := b.ForU32Accum(lid, colsV8, b.ConstU32(128), b.ConstF32(0), func(i8, curMax ir.Val) ir.Val {
 			xv := b.LoadVec4U32(src, b.IAdd(rowBaseV8, i8))
 			m := curMax
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				w := b.Extract(xv, wi)
 				m = b.FMax(m, b.FMax(b.FAbs(b.UnpackFP16Low(w)), b.FAbs(b.UnpackFP16High(w))))
 			}
@@ -144,13 +144,13 @@ func QuantizePerRowFP16ToS8Spec() rdna4.KernelSpec {
 		b.ForU32(lid, colsV8, b.ConstU32(128), func(i8 ir.Val) {
 			xv := b.LoadVec4U32(src, b.IAdd(rowBaseV8, i8))
 			var f [8]ir.Val
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				w := b.Extract(xv, wi)
 				f[wi*2+0] = b.UnpackFP16Low(w)
 				f[wi*2+1] = b.UnpackFP16High(w)
 			}
 			dstBase := b.IAdd(rowBaseV4, b.Shl(i8, b.ConstU32(1)))
-			for h := uint32(0); h < 2; h++ {
+			for h := range uint32(2) {
 				pk := pack4S32ToS8U32(b,
 					f32ToClampedS8(b, b.FMul(f[h*4+0], invSc), cfNeg127, cf127),
 					f32ToClampedS8(b, b.FMul(f[h*4+1], invSc), cfNeg127, cf127),
@@ -239,7 +239,7 @@ func QuantizePerBlock256FP16ToS8Spec() rdna4.KernelSpec {
 		xv := b.LoadVec4U32(src, b.IAdd(b.IMul(row, colsV8), v8Off))
 
 		var f [8]ir.Val
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			w := b.Extract(xv, wi)
 			f[wi*2+0] = b.UnpackFP16Low(w)
 			f[wi*2+1] = b.UnpackFP16High(w)
@@ -255,7 +255,7 @@ func QuantizePerBlock256FP16ToS8Spec() rdna4.KernelSpec {
 		b.If(b.IEq(lane, b.ConstU32(0)), func() { b.StoreF32(scAddr, b.IAdd(b.IMul(row, nBlk), blk), sc) })
 
 		dstBase := b.IAdd(b.IMul(row, colsV4), b.Shl(v8Off, b.ConstU32(1)))
-		for h := uint32(0); h < 2; h++ {
+		for h := range uint32(2) {
 			pk := pack4S32ToS8U32(b,
 				f32ToClampedS8(b, b.FMul(f[h*4+0], invSc), cfNeg127, cf127),
 				f32ToClampedS8(b, b.FMul(f[h*4+1], invSc), cfNeg127, cf127),
@@ -409,7 +409,7 @@ func dequantQ8_0SoAToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 			b32Base := b.IAdd(b.Shl(blk, b.ConstU32(3)), b.Shr(lane, b.ConstU32(3)))
 			var fVals [8]ir.Val
 			m := b.ConstF32(0)
-			for wi := uint32(0); wi < 2; wi++ {
+			for wi := range uint32(2) {
 				w := b.LoadU32(qsBase, b.IAdd(u32Base, b.ConstU32(wi*32)))
 				d := b.UnpackFP16Low(b.LoadU16(rowBase, b.IAdd(b32Base, b.ConstU32(wi*4))))
 				f0 := b.FMul(d, b.S32ToF32(b.BitFieldSExtract(w, b.ConstU32(0), b.ConstU32(8))))
@@ -429,7 +429,7 @@ func dequantQ8_0SoAToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 				b.StoreF32(scAddr, b.IAdd(b.IMul(row, nb256), blk), sc)
 			})
 			dstOff := b.IAdd(b.IMul(row, b.Shr(cols, b.ConstU32(2))), u32Base)
-			for wi := uint32(0); wi < 2; wi++ {
+			for wi := range uint32(2) {
 				pk := pack4S32ToS8U32(b,
 					f32ToClampedS8(b, b.FMul(fVals[wi*4+0], invSc), cfNeg127, cf127),
 					f32ToClampedS8(b, b.FMul(fVals[wi*4+1], invSc), cfNeg127, cf127),
@@ -592,11 +592,11 @@ func dequantQ6_KToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 			qhOff := b.BitOr(b.Shl(b.BitAnd(lane, b.ConstU32(28)), b.ConstU32(1)), b.BitAnd(lane, b.ConstU32(3)))
 
 			var vf [8]ir.Val
-			for half := uint32(0); half < 2; half++ {
+			for half := range uint32(2) {
 				ql0 := b.LoadU8(qlBase, b.IAdd(b.ConstU32(half*8), qlOff))
 				ql1 := b.LoadU8(qlBase, b.IAdd(b.ConstU32(half*8+4), qlOff))
 				qhB := b.LoadU8(qhBase, b.IAdd(b.ConstU32(half*4), qhOff))
-				for q := uint32(0); q < 4; q++ {
+				for q := range uint32(4) {
 					qlB := ql0
 					if (q & 1) == 1 {
 						qlB = ql1
@@ -631,7 +631,7 @@ func dequantQ6_KToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 			isPackLeader := b.IEq(b.BitAnd(lane, b.ConstU32(3)), b.ConstU32(0))
 			packCol := b.Shr(lane, b.ConstU32(2))
 			cFF := b.ConstU32(0xFF)
-			for idx := uint32(0); idx < 8; idx++ {
+			for idx := range uint32(8) {
 				q0 := b.BitAnd(b.BitcastU32(f32ToClampedS8(b, b.FMul(vf[idx], invSc), cfNeg127, cf127)), cFF)
 				pk := b.BitOr(
 					b.BitOr(q0, b.Shl(b.SubgroupShuffleXor(q0, b.ConstU32(1)), b.ConstU32(8))),
@@ -772,7 +772,7 @@ func GemmFP16Coop128x128Spec(wIsF32 bool) rdna4.KernelSpec {
 	tileNBase := b.Shl(wgN, b.ConstU32(7))
 
 	var vC [8]ir.LocalVar
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		vC[i] = b.DeclareLocal(ir.TMatC_F32, b.WMMAZero(ir.TMatC_F32))
 	}
 
@@ -788,7 +788,7 @@ func GemmFP16Coop128x128Spec(wIsF32 bool) rdna4.KernelSpec {
 	b.ForU32(b.ConstU32(0), K, b.ConstU32(32), func(kBase ir.Val) {
 		kCol0 := b.IAdd(kBase, b.Shl(ldColPair, b.ConstU32(1)))
 		kInBounds := b.ULt(kCol0, K)
-		for ri := uint32(0); ri < 8; ri++ {
+		for ri := range uint32(8) {
 			lr := b.IAdd(ldRowBase, b.ConstU32(ri*16))
 			smIdx := b.IAdd(b.IMul(lr, b.ConstU32(20)), ldColPair)
 
@@ -821,17 +821,17 @@ func GemmFP16Coop128x128Spec(wIsF32 bool) rdna4.KernelSpec {
 		}
 		b.WorkgroupBarrier()
 
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			kElemOff := b.ConstU32(ks * 16)
 			var mB [2]ir.Val
-			for hn := uint32(0); hn < 2; hn++ {
+			for hn := range uint32(2) {
 				bRow := b.IAdd(subNInWG, b.ConstU32(hn*16))
 				mB[hn] = b.WMMALoadShared(ir.TMatB_F16, smemB, b.IAdd(b.IMul(bRow, s40), kElemOff), s40, ir.WMMAColMajor)
 			}
-			for hm := uint32(0); hm < 4; hm++ {
+			for hm := range uint32(4) {
 				aRow := b.IAdd(subMInWG, b.ConstU32(hm*16))
 				mA := b.WMMALoadShared(ir.TMatA_F16, smemA, b.IAdd(b.IMul(aRow, s40), kElemOff), s40, ir.WMMARowMajor)
-				for hn := uint32(0); hn < 2; hn++ {
+				for hn := range uint32(2) {
 					ci := hm*2 + hn
 					b.StoreLocal(vC[ci], b.WMMAMulAdd(mA, mB[hn], b.LoadLocal(vC[ci])))
 				}
@@ -846,13 +846,13 @@ func GemmFP16Coop128x128Spec(wIsF32 bool) rdna4.KernelSpec {
 	isSiLU := b.INe(b.BitAnd(flags, b.ConstU32(2)), b.ConstU32(0))
 	isOutF16 := b.INe(b.BitAnd(flags, b.ConstU32(4)), b.ConstU32(0))
 
-	for hm := uint32(0); hm < 4; hm++ {
-		for hn := uint32(0); hn < 2; hn++ {
+	for hm := range uint32(4) {
+		for hn := range uint32(2) {
 			ci := hm*2 + hn
 			gCol := b.IAdd(tileNBase, b.IAdd(subNInWG, b.IAdd(b.ConstU32(hn*16), rnLane)))
 			mat := b.LoadLocal(vC[ci])
 			b.If(b.ULt(gCol, N), func() {
-				for e := uint32(0); e < 8; e++ {
+				for e := range uint32(8) {
 					gRow := b.IAdd(tileMBase, b.IAdd(subMInWG, b.IAdd(b.ConstU32(hm*16+e), rmBase)))
 					b.If(b.ULt(gRow, M), func() {
 						val := b.FMul(b.WMMAExtract(mat, e), gScale)
@@ -921,26 +921,26 @@ func gemmFP16F16XF32OutIRSpec() rdna4.KernelSpec {
 	tileNBase := b.Shl(wgN, b.ConstU32(7))
 
 	var vC [8]ir.LocalVar
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		vC[i] = b.DeclareLocal(ir.TMatC_F32, b.WMMAZero(ir.TMatC_F32))
 	}
 
 	// 128 rows x 32 FP16s = 128 x 4 uvec4 = 512 uvec4 -> 2 uvec4 per thread (256 threads)!
-	ldRow0 := b.Shr(lid, b.ConstU32(2))         // 0..63
-	ldColV4 := b.BitAnd(lid, b.ConstU32(3))     // 0..3 (each uvec4 = 8 FP16s = 4 u32)
-	ldColU32 := b.Shl(ldColV4, b.ConstU32(2))   // 0, 4, 8, 12
+	ldRow0 := b.Shr(lid, b.ConstU32(2))       // 0..63
+	ldColV4 := b.BitAnd(lid, b.ConstU32(3))   // 0..3 (each uvec4 = 8 FP16s = 4 u32)
+	ldColU32 := b.Shl(ldColV4, b.ConstU32(2)) // 0, 4, 8, 12
 	kV8 := b.Shr(K, b.ConstU32(3))
 	s40 := b.ConstU32(40)
 
 	storeV4 := func(arr ir.SharedArray, u32Off, v4 ir.Val) {
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			b.StoreShared(arr, b.IAdd(u32Off, b.ConstU32(wi)), b.Extract(v4, wi))
 		}
 	}
 
 	b.ForU32(b.ConstU32(0), K, b.ConstU32(32), func(kBase ir.Val) {
 		kOffV8 := b.IAdd(b.Shr(kBase, b.ConstU32(3)), ldColV4)
-		for r := uint32(0); r < 2; r++ {
+		for r := range uint32(2) {
 			lr := ldRow0
 			if r == 1 {
 				lr = b.IAdd(ldRow0, b.ConstU32(64))
@@ -961,17 +961,17 @@ func gemmFP16F16XF32OutIRSpec() rdna4.KernelSpec {
 		}
 		b.WorkgroupBarrier()
 
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			kElemOff := b.ConstU32(ks * 16)
 			var mB [2]ir.Val
-			for hn := uint32(0); hn < 2; hn++ {
+			for hn := range uint32(2) {
 				bRow := b.IAdd(subNInWG, b.ConstU32(hn*16))
 				mB[hn] = b.WMMALoadShared(ir.TMatB_F16, smemB, b.IAdd(b.IMul(bRow, s40), kElemOff), s40, ir.WMMAColMajor)
 			}
-			for hm := uint32(0); hm < 4; hm++ {
+			for hm := range uint32(4) {
 				aRow := b.IAdd(subMInWG, b.ConstU32(hm*16))
 				mA := b.WMMALoadShared(ir.TMatA_F16, smemA, b.IAdd(b.IMul(aRow, s40), kElemOff), s40, ir.WMMARowMajor)
-				for hn := uint32(0); hn < 2; hn++ {
+				for hn := range uint32(2) {
 					ci := hm*2 + hn
 					b.StoreLocal(vC[ci], b.WMMAMulAdd(mA, mB[hn], b.LoadLocal(vC[ci])))
 				}
@@ -989,15 +989,15 @@ func gemmFP16F16XF32OutIRSpec() rdna4.KernelSpec {
 	isSplit48 := b.INe(b.BitAnd(flags, b.ConstU32(32)), b.ConstU32(0))
 	c48 := b.ConstU32(48)
 
-	for hm := uint32(0); hm < 4; hm++ {
-		for hn := uint32(0); hn < 2; hn++ {
+	for hm := range uint32(4) {
+		for hn := range uint32(2) {
 			ci := hm*2 + hn
 			gCol := b.IAdd(tileNBase, b.IAdd(subNInWG, b.IAdd(b.ConstU32(hn*16), rnLane)))
 			mat := b.LoadLocal(vC[ci])
 			b.If(b.ULt(gCol, N), func() {
 				isHi48 := b.UGe(gCol, c48)
 				nHi := b.ISub(gCol, c48)
-				for e := uint32(0); e < 8; e++ {
+				for e := range uint32(8) {
 					gRow := b.IAdd(tileMBase, b.IAdd(subMInWG, b.IAdd(b.ConstU32(hm*16+e), rmBase)))
 					b.If(b.ULt(gRow, M), func() {
 						val := b.FMul(b.WMMAExtract(mat, e), gScale)

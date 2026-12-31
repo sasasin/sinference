@@ -8,13 +8,13 @@ import (
 // KernelSpec describes a single RDNA4 (gfx1201) Wave32 compute kernel to be
 // packaged into an AMDHSA Code Object v6 ELF64 (.hsaco) binary.
 type KernelSpec struct {
-	Name          string
-	VGPRCount     uint32 // rounded up to multiple of 8 (min 8); gfx1201 gran = (vgpr/8) - 1
-	SGPRCount     uint32 // defaults to 32 if 0
-	LDSBytes      uint32 // static workgroup LDS allocation in bytes
-	KernargSize   uint32 // kernarg struct size in bytes (defaults to 16 if 0)
-	MaxWGSize     uint32 // max flat workgroup size (defaults to 256 if 0)
-	EnableWGIdY   bool   // enables hardware workgroup_id_y (ttmp7 on gfx1201)
+	Name           string
+	VGPRCount      uint32 // rounded up to multiple of 8 (min 8); gfx1201 gran = (vgpr/8) - 1
+	SGPRCount      uint32 // defaults to 32 if 0
+	LDSBytes       uint32 // static workgroup LDS allocation in bytes
+	KernargSize    uint32 // kernarg struct size in bytes (defaults to 16 if 0)
+	MaxWGSize      uint32 // max flat workgroup size (defaults to 256 if 0)
+	EnableWGIdY    bool   // enables hardware workgroup_id_y (ttmp7 on gfx1201)
 	EnableWGIdZ    bool   // enables hardware workgroup_id_z (ttmp7 high 16 bits on gfx1201)
 	WGPModeZero    bool   // clears WGP_MODE (CU mode: single-CU LDS, zero cross-CU barriers)
 	DirectUserSGPR uint32 // 0 = kernarg ptr in s[0:1]; 1..16 = args passed directly in s[0..N-1] via COMPUTE_USER_DATA_0..15 (PM4_IB only)
@@ -25,15 +25,15 @@ type KernelSpec struct {
 // KernelDescriptorInfo holds the parsed hardware register values from a kernel
 // descriptor (.rodata), used by PM4_IB direct/indirect dispatch.
 type KernelDescriptorInfo struct {
-	EntryOffset   int64  // signed byte offset from kernel descriptor VA to .text entry
-	Rsrc1         uint32 // COMPUTE_PGM_RSRC1
-	Rsrc2         uint32 // COMPUTE_PGM_RSRC2 (without LDS_SIZE; PM4 adds LDS_SIZE bits [23:15])
-	Rsrc3         uint32 // COMPUTE_PGM_RSRC3 (INST_PREF_SIZE)
+	EntryOffset    int64  // signed byte offset from kernel descriptor VA to .text entry
+	Rsrc1          uint32 // COMPUTE_PGM_RSRC1
+	Rsrc2          uint32 // COMPUTE_PGM_RSRC2 (without LDS_SIZE; PM4 adds LDS_SIZE bits [23:15])
+	Rsrc3          uint32 // COMPUTE_PGM_RSRC3 (INST_PREF_SIZE)
 	UserSGPRCount  uint32 // COMPUTE_PGM_RSRC2 USER_SGPR_COUNT bits [5:1]
 	DirectUserSGPR uint32 // >0 when ENABLE_SGPR_KERNARG_SEGMENT_PTR == 0 (PM4_IB direct user data)
 	LDSBytes       uint32
-	KernargSize   uint32
-	CodeSize      uint32
+	KernargSize    uint32
+	CodeSize       uint32
 }
 
 // Minimal MessagePack helpers for the AMDGPU metadata .note section.
@@ -166,10 +166,7 @@ func buildKernelDescriptor(spec KernelSpec, entryByteOffset int64) [64]byte {
 
 	// COMPUTE_PGM_RSRC3 (offset 44..48):
 	//   bits [11:4] = INST_PREF_SIZE in 128-byte cache lines (clamped 1..15)
-	prefLines := uint32((len(spec.Code)*4 + 127) / 128)
-	if prefLines > 15 {
-		prefLines = 15
-	}
+	prefLines := min(uint32((len(spec.Code)*4+127)/128), 15)
 	if prefLines < 1 {
 		prefLines = 1
 	}
@@ -447,11 +444,11 @@ func buildMultiHSACOValidated(rawSpecs []KernelSpec) []byte {
 
 	// 1. ELF64 Header
 	copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
-	buf[4] = 2     // ELFCLASS64
-	buf[5] = 1     // ELFDATA2LSB
-	buf[6] = 1     // EV_CURRENT
-	buf[7] = 64    // ELFOSABI_AMDGPU_HSA
-	buf[8] = 4     // ELFABIVERSION_AMDGPU_HSA_V6
+	buf[4] = 2                                         // ELFCLASS64
+	buf[5] = 1                                         // ELFDATA2LSB
+	buf[6] = 1                                         // EV_CURRENT
+	buf[7] = 64                                        // ELFOSABI_AMDGPU_HSA
+	buf[8] = 4                                         // ELFABIVERSION_AMDGPU_HSA_V6
 	binary.LittleEndian.PutUint16(buf[16:18], 3)       // ET_DYN
 	binary.LittleEndian.PutUint16(buf[18:20], 224)     // EM_AMDGPU
 	binary.LittleEndian.PutUint32(buf[20:24], 1)       // EV_CURRENT
@@ -588,7 +585,7 @@ func InspectKD(elf []byte, symName string) (KernelDescriptorInfo, error) {
 	}
 
 	var dynsymOff, dynsymSz, dynstrOff, dynstrSz uint64
-	for i := uint64(0); i < shnum; i++ {
+	for i := range shnum {
 		sh := elf[shoff+i*shentsize:]
 		shType := binary.LittleEndian.Uint32(sh[4:8])
 		off := binary.LittleEndian.Uint64(sh[24:32])

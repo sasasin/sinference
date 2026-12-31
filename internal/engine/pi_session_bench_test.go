@@ -203,10 +203,7 @@ func TestPiSessionProfileBench(t *testing.T) {
 	t.Logf("========== PHASE 1: Early Session Multi-Turn Replay (T001..T004, 14.5K -> 27.3K) ==========")
 	for i := 0; i < 4 && i < len(sc.Turns); i++ {
 		turn := sc.Turns[i]
-		maxTok := turn.RecordedOutput
-		if maxTok > 256 {
-			maxTok = 256
-		}
+		maxTok := min(turn.RecordedOutput, 256)
 		if maxTok < 64 {
 			maxTok = 64
 		}
@@ -380,10 +377,7 @@ func TestPiSessionProfileBench(t *testing.T) {
 			eng.ProfileDecode = decProf
 			tFB := time.Now()
 			for off := 0; off < d; {
-				end := off + MaxBatchT
-				if end > d {
-					end = d
-				}
+				end := min(off+MaxBatchT, d)
 				isLast := end == d
 				if _, err := eng.ForwardBatch(st, chunk[off:end], isLast, false, true); err != nil {
 					t.Fatalf("ForwardBatch inc d=%d: %v", d, err)
@@ -435,10 +429,7 @@ func TestPiSessionProfileBench(t *testing.T) {
 	_ = eng.RestoreCheckpoint(st, base200CP)
 	for k := 1; k <= 3 && turn200Idx+k < len(sc.Turns); k++ {
 		tr := sc.Turns[turn200Idx+k]
-		maxTok := tr.RecordedOutput
-		if maxTok > 256 {
-			maxTok = 256
-		}
+		maxTok := min(tr.RecordedOutput, 256)
 		// Ensure exact prefix append to measure steady-state Pi flow
 		runGen(fmt.Sprintf("P4_200K_Consec_T%03d", tr.Turn), tr.PromptTokens, maxTok, piSampling)
 	}

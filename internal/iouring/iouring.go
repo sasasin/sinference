@@ -193,14 +193,11 @@ func (r *Ring) ReadBatch(reqs []ReadReq) error {
 	sqeSlice := unsafe.Slice((*ioUringSQE)(unsafe.Pointer(&r.sqes[0])), r.entries)
 	maxBatch := int(r.entries)
 	for base := 0; base < len(reqs); base += maxBatch {
-		end := base + maxBatch
-		if end > len(reqs) {
-			end = len(reqs)
-		}
+		end := min(base+maxBatch, len(reqs))
 		n := end - base
 
 		tail := atomic.LoadUint32(r.sqTail)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			idx := (tail + uint32(i)) & r.sqMask
 			sqe := &sqeSlice[idx]
 			*sqe = ioUringSQE{
@@ -429,14 +426,11 @@ func (p *PLEReader) ReadRows(rows []uint64, dst []byte) error {
 	uniqData := make([]byte, len(uniqRows)*rb)
 
 	for base := 0; base < len(uniqRows); base += p.maxBatch {
-		end := base + p.maxBatch
-		if end > len(uniqRows) {
-			end = len(uniqRows)
-		}
+		end := min(base+p.maxBatch, len(uniqRows))
 		cnt := end - base
 		reqs := make([]ReadReq, cnt)
 		subOffs := make([]int, cnt)
-		for i := 0; i < cnt; i++ {
+		for i := range cnt {
 			fileOff := p.baseOffset + uniqRows[base+i]*p.rowBytes
 			alignedOff := fileOff &^ 4095
 			subOff := int(fileOff - alignedOff)
@@ -451,7 +445,7 @@ func (p *PLEReader) ReadRows(rows []uint64, dst []byte) error {
 		if err := p.ring.ReadBatch(reqs); err != nil {
 			return err
 		}
-		for i := 0; i < cnt; i++ {
+		for i := range cnt {
 			src := p.bounce[i*8192+subOffs[i] : i*8192+subOffs[i]+rb]
 			copy(uniqData[(base+i)*rb:(base+i+1)*rb], src)
 		}

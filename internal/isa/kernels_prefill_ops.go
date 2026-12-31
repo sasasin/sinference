@@ -121,7 +121,7 @@ func PLEDecodeIQ4NLSpec() rdna4.KernelSpec {
 		rowByteOff := kb.IMul(uIdx, c90)
 		outHeadBase := kb.IAdd(kb.IMul(t, c2560), kb.IMul(head, c160))
 
-		for b := uint32(0); b < 5; b++ {
+		for b := range uint32(5) {
 			bOff := kb.IAdd(rowByteOff, kb.IMul(kb.U32(b), c18))
 			d := kb.UnpackFP16Low(kb.LoadUnalignedU16(rawAddr, bOff))
 			qb := kb.LoadU8(rawAddr, kb.IAdd(bOff, kb.IAdd(kb.C2, el16)))
@@ -162,7 +162,7 @@ func PLEDecodeQ8_0Spec() rdna4.KernelSpec {
 		rowByteOff := kb.IMul(uIdx, c170)
 		outHeadBase := kb.IAdd(kb.IMul(t, c2560), kb.IMul(head, c160))
 
-		for b := uint32(0); b < 5; b++ {
+		for b := range uint32(5) {
 			bOff := kb.IAdd(rowByteOff, kb.U32(b*34))
 			d := kb.UnpackFP16Low(kb.LoadUnalignedU16(rawAddr, bOff))
 			qLo := kb.LoadS8AsF32(rawAddr, kb.IAdd(bOff, kb.IAdd(kb.C2, el16)))
@@ -202,7 +202,7 @@ func PLEDecodeBF16Spec() rdna4.KernelSpec {
 		outHeadBase := kb.IAdd(kb.IMul(t, c2560), kb.IMul(head, c160))
 		el16x2 := kb.Shl(el16, kb.C1)
 
-		for b := uint32(0); b < 5; b++ {
+		for b := range uint32(5) {
 			w := kb.LoadU32(rawAddr, kb.IAdd(rowU32Off, kb.IAdd(kb.U32(b*16), el16)))
 			v0 := kb.UnpackBF16Low(w)
 			v1 := kb.UnpackBF16High(w)
@@ -304,7 +304,7 @@ func PrefillMTPEmbNormF16Spec() rdna4.KernelSpec {
 		var loVals [4]ir.Val
 		var hiVals [4]ir.Val
 		sq := kb.CF0
-		for bi := uint32(0); bi < 4; bi++ {
+		for bi := range uint32(4) {
 			qByte := kb.Shr(qWord, kb.U32(bi*8))
 			lv := kb.FMul(dl, kb.LoadShared(smemLut, kb.BitAnd(qByte, c0F)))
 			hv := kb.FMul(dl, kb.LoadShared(smemLut, kb.BitAnd(kb.Shr(qByte, kb.C4), c0F)))
@@ -334,7 +334,7 @@ func PrefillMTPEmbNormF16Spec() rdna4.KernelSpec {
 		outHiOff := kb.IAdd(outTokBase, kb.Shl(colHiV4, kb.C1))
 		var oLo [4]ir.Val
 		var oHi [4]ir.Val
-		for bi := uint32(0); bi < 4; bi++ {
+		for bi := range uint32(4) {
 			oLo[bi] = kb.FMul(kb.FMul(loVals[bi], kb.Extract(nwLo, bi)), rs)
 			oHi[bi] = kb.FMul(kb.FMul(hiVals[bi], kb.Extract(nwHi, bi)), rs)
 		}
@@ -365,8 +365,8 @@ func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 	smemRed := kb.DeclareSharedF32(20)
 	var regH [2][8]ir.LocalVar
 	var regP [2][8]ir.LocalVar
-	for it := 0; it < 2; it++ {
-		for j := 0; j < 8; j++ {
+	for it := range 2 {
+		for j := range 8 {
 			regH[it][j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 			regP[it][j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 		}
@@ -429,7 +429,7 @@ func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 		var dV4 [2]ir.Val
 		blk8[0] = lid
 		blk8[1] = kb.IAdd(lid, c160)
-		for it := 0; it < 2; it++ {
+		for it := range 2 {
 			grp[it] = kb.Shr(blk8[it], kb.C2)
 			dV4[it] = kb.Shl(blk8[it], kb.C1)
 		}
@@ -437,10 +437,10 @@ func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 		// Step 0: Load PrevOut ONCE
 		kb.If(hasPrev, func() {
 			kb.IfElse(prevIsQ16, func() {
-				for it := 0; it < 2; it++ {
+				for it := range 2 {
 					psc := kb.LoadF32(prevScAddr, kb.IAdd(t80, grp[it]))
 					uv := kb.LoadVec4U32NT(prevAddr, kb.IAdd(t320, blk8[it]))
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						w := kb.Extract(uv, wi)
 						v0 := kb.FMul(kb.S32ToF32(kb.BitFieldSExtract(w, kb.C0, kb.C16)), psc)
 						v1 := kb.FMul(kb.S32ToF32(kb.BitFieldSExtract(w, kb.C16, kb.C16)), psc)
@@ -449,10 +449,10 @@ func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 					}
 				}
 			}, func() {
-				for it := 0; it < 2; it++ {
+				for it := range 2 {
 					v0 := kb.LoadVec4F32(prevAddr, kb.IAdd(t640, dV4[it]))
 					v1 := kb.LoadVec4F32(prevAddr, kb.IAdd(t640, kb.IAdd(dV4[it], kb.C1)))
-					for j := uint32(0); j < 4; j++ {
+					for j := range uint32(4) {
 						kb.StoreLocal(regP[it][j], kb.Extract(v0, j))
 						kb.StoreLocal(regP[it][j+4], kb.Extract(v1, j))
 					}
@@ -472,10 +472,10 @@ func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 
 			// Step 1: Load R
 			kb.IfElse(useQ16In, func() {
-				for it := 0; it < 2; it++ {
+				for it := range 2 {
 					sc := kb.LoadF32(rQ16ScAddr, kb.IAdd(tcGrpBase, grp[it]))
 					uv := kb.LoadVec4U32NT(rQ16Addr, kb.IAdd(tcV8Base, blk8[it]))
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						w := kb.Extract(uv, wi)
 						v0 := kb.FMul(kb.S32ToF32(kb.BitFieldSExtract(w, kb.C0, kb.C16)), sc)
 						v1 := kb.FMul(kb.S32ToF32(kb.BitFieldSExtract(w, kb.C16, kb.C16)), sc)
@@ -484,18 +484,18 @@ func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 					}
 				}
 			}, func() {
-				for it := 0; it < 2; it++ {
+				for it := range 2 {
 					v0 := kb.LoadVec4F32(rFullAddr, kb.IAdd(tcV4Base, dV4[it]))
 					v1 := kb.LoadVec4F32(rFullAddr, kb.IAdd(tcV4Base, kb.IAdd(dV4[it], kb.C1)))
-					for j := uint32(0); j < 4; j++ {
+					for j := range uint32(4) {
 						kb.StoreLocal(regH[it][j], kb.Extract(v0, j))
 						kb.StoreLocal(regH[it][j+4], kb.Extract(v1, j))
 					}
 				}
 			})
 			kb.If(hasPrev, func() {
-				for it := 0; it < 2; it++ {
-					for j := 0; j < 8; j++ {
+				for it := range 2 {
+					for j := range 8 {
 						kb.StoreLocal(regH[it][j], kb.FMA(kb.LoadLocal(regP[it][j]), gain, kb.LoadLocal(regH[it][j])))
 					}
 				}
@@ -506,10 +506,10 @@ func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 				dotPart := kb.CF0
 				var ev0 [2]ir.Val
 				var ev1 [2]ir.Val
-				for it := 0; it < 2; it++ {
+				for it := range 2 {
 					ev0[it] = kb.LoadVec4F32(espAddr, dV4[it])
 					ev1[it] = kb.LoadVec4F32(espAddr, kb.IAdd(dV4[it], kb.C1))
-					for j := uint32(0); j < 4; j++ {
+					for j := range uint32(4) {
 						dotPart = kb.FMA(kb.LoadLocal(regH[it][j]), kb.Extract(ev0[it], j), dotPart)
 						dotPart = kb.FMA(kb.LoadLocal(regH[it][j+4]), kb.Extract(ev1[it], j), dotPart)
 					}
@@ -523,8 +523,8 @@ func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 				}
 				kb.WorkgroupBarrier()
 				coeff := kb.Select(espAdd, kb.FNeg(espScale), kb.FMul(espScale, proj))
-				for it := 0; it < 2; it++ {
-					for j := uint32(0); j < 4; j++ {
+				for it := range 2 {
+					for j := range uint32(4) {
 						kb.StoreLocal(regH[it][j], kb.FSub(kb.LoadLocal(regH[it][j]), kb.FMul(coeff, kb.Extract(ev0[it], j))))
 						kb.StoreLocal(regH[it][j+4], kb.FSub(kb.LoadLocal(regH[it][j+4]), kb.FMul(coeff, kb.Extract(ev1[it], j))))
 					}
@@ -535,9 +535,9 @@ func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 			q16FormatDiff := kb.INe(kb.BitAnd(flags, kb.C4), kb.Shr(kb.BitAnd(flags, kb.C8), kb.C1))
 			needWriteBack := kb.LogOr(hasPrev, kb.LogOr(espOn, q16FormatDiff))
 			sumSqPart := kb.CF0
-			for it := 0; it < 2; it++ {
+			for it := range 2 {
 				var hv [8]ir.Val
-				for j := 0; j < 8; j++ {
+				for j := range 8 {
 					hv[j] = kb.LoadLocal(regH[it][j])
 					sumSqPart = kb.FMA(hv[j], hv[j], sumSqPart)
 				}
@@ -554,7 +554,7 @@ func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 							kb.StoreF32(rQ16ScAddr, kb.IAdd(tcGrpBase, grp[it]), sc)
 						})
 						var pk [4]ir.Val
-						for wi := 0; wi < 4; wi++ {
+						for wi := range 4 {
 							q0 := kb.F32ToS32(kb.FClamp(kb.Rndne(kb.FMul(hv[wi*2+0], invSc)), cfMin15, cfMax15))
 							q1 := kb.F32ToS32(kb.FClamp(kb.Rndne(kb.FMul(hv[wi*2+1], invSc)), cfMin15, cfMax15))
 							pk[wi] = kb.BitOr(kb.BitAnd(kb.BitcastU32(q0), cFFFF), kb.Shl(kb.BitAnd(kb.BitcastU32(q1), cFFFF), kb.C16))
@@ -578,11 +578,11 @@ func prefillHCWriteNormQ16IRSpec() rdna4.KernelSpec {
 					totSq = kb.FAdd(totSq, kb.LoadShared(smemRed, kb.IAdd(redBase, kb.U32(s))))
 				}
 				invRMS := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FMul(totSq, cfInv2560), cfEps)))
-				for it := 0; it < 2; it++ {
+				for it := range 2 {
 					nw0 := kb.LoadVec4F32(normWAddr, kb.IAdd(c640Off, dV4[it]))
 					nw1 := kb.LoadVec4F32(normWAddr, kb.IAdd(c640Off, kb.IAdd(dV4[it], kb.C1)))
 					var xv [8]ir.Val
-					for j := uint32(0); j < 4; j++ {
+					for j := range uint32(4) {
 						xv[j] = kb.FMul(kb.FMul(kb.LoadLocal(regH[it][j]), invRMS), kb.Extract(nw0, j))
 						xv[j+4] = kb.FMul(kb.FMul(kb.LoadLocal(regH[it][j+4]), invRMS), kb.Extract(nw1, j))
 					}
@@ -613,7 +613,7 @@ func PrefillGDNConvHistUpdateSpec() rdna4.KernelSpec {
 		[]uint32{0, 8, 16, 24, 32, 36})
 
 	var ivVar [3]ir.LocalVar
-	for j := 0; j < 3; j++ {
+	for j := range 3 {
 		ivVar[j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -629,7 +629,7 @@ func PrefillGDNConvHistUpdateSpec() rdna4.KernelSpec {
 		inAddr := kb.ArgU64(0)
 		histAddr := kb.ArgU64(2)
 		var newH [3]ir.Val
-		for j := uint32(0); j < 3; j++ {
+		for j := range uint32(3) {
 			idx := kb.IAdd(T, kb.U32(j))
 			isHist := kb.ULt(idx, kb.C3)
 			hSlot := kb.Select(isHist, idx, kb.C0)
@@ -643,7 +643,7 @@ func PrefillGDNConvHistUpdateSpec() rdna4.KernelSpec {
 			})
 			newH[j] = kb.Select(isHist, hv, kb.LoadLocal(ivVar[j]))
 		}
-		for j := uint32(0); j < 3; j++ {
+		for j := range uint32(3) {
 			kb.StoreF32(histAddr, kb.IAdd(kb.IMul(kb.U32(j), c10240), ch), newH[j])
 		}
 	})
@@ -668,7 +668,7 @@ func PrefillBroadcastEmbSpec() rdna4.KernelSpec {
 		dstAddr := kb.ArgU64(1)
 		v := kb.LoadVec4F32(srcAddr, kb.IAdd(kb.IMul(t, dV4), d4))
 		dstBase := kb.IAdd(kb.IMul(t, kb.Shl(dV4, kb.C2)), d4)
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			kb.StoreVec4F32(dstAddr, kb.IAdd(dstBase, kb.IMul(kb.U32(c), dV4)), v)
 		}
 	})
@@ -720,7 +720,7 @@ func PrefillBroadcastEmbIQ4XSSpec() rdna4.KernelSpec {
 		qWord := kb.LoadU32(rawAddr, kb.IAdd(bU32Off, kb.IAdd(kb.C2, lane)))
 		var loVals [4]ir.Val
 		var hiVals [4]ir.Val
-		for bi := uint32(0); bi < 4; bi++ {
+		for bi := range uint32(4) {
 			qByte := kb.Shr(qWord, kb.U32(bi*8))
 			loVals[bi] = kb.FMul(dl, kb.LoadShared(smemLut, kb.BitAnd(qByte, c0F)))
 			hiVals[bi] = kb.FMul(dl, kb.LoadShared(smemLut, kb.BitAnd(kb.Shr(qByte, kb.C4), c0F)))
@@ -732,7 +732,7 @@ func PrefillBroadcastEmbIQ4XSSpec() rdna4.KernelSpec {
 		colV4Lo := kb.IAdd(kb.Shl(blkIdx, kb.C6), kb.IAdd(kb.Shl(ib, kb.C3), j4))
 		colV4Hi := kb.IAdd(colV4Lo, kb.C4)
 		tBaseV4 := kb.IMul(t, kb.Shl(dV4, kb.C2))
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			cBase := kb.IAdd(tBaseV4, kb.IMul(kb.U32(c), dV4))
 			kb.StoreVec4F32(dstAddr, kb.IAdd(cBase, colV4Lo), vLo)
 			kb.StoreVec4F32(dstAddr, kb.IAdd(cBase, colV4Hi), vHi)
@@ -771,12 +771,12 @@ func PrefillDotRowF16XSigmoidSpec() rdna4.KernelSpec {
 			w0 := kb.LoadVec4F32(wAddr, wIdx0)
 			w1 := kb.LoadVec4F32(wAddr, kb.IAdd(wIdx0, kb.C1))
 			s := cur
-			for wi := uint32(0); wi < 2; wi++ {
+			for wi := range uint32(2) {
 				p := kb.Extract(xv, wi)
 				s = kb.FMA(kb.UnpackFP16Low(p), kb.Extract(w0, wi*2), s)
 				s = kb.FMA(kb.UnpackFP16High(p), kb.Extract(w0, wi*2+1), s)
 			}
-			for wi := uint32(0); wi < 2; wi++ {
+			for wi := range uint32(2) {
 				p := kb.Extract(xv, wi+2)
 				s = kb.FMA(kb.UnpackFP16Low(p), kb.Extract(w1, wi*2), s)
 				s = kb.FMA(kb.UnpackFP16High(p), kb.Extract(w1, wi*2+1), s)
@@ -815,7 +815,7 @@ func PrefillSwiGLUF16Spec() rdna4.KernelSpec {
 		av := kb.LoadVec4F32(aAddr, i4)
 		bv := kb.LoadVec4F32(bAddr, i4)
 		var o [4]ir.Val
-		for j := uint32(0); j < 4; j++ {
+		for j := range uint32(4) {
 			o[j] = kb.FMul(kb.SiLU(kb.Extract(av, j)), kb.Extract(bv, j))
 		}
 		cBase := kb.Shl(i4, kb.C1)

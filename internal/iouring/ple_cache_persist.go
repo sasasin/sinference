@@ -67,7 +67,7 @@ func (p *pleSlabPool) collectHotEntriesLocked() []persistEntry {
 			k := s.slotKeys[i]
 			b := &p.buckets[pleBucketHash(k, p.idxMask)]
 			wantLoc := packPLELoc(s.gen, sid, uint32(i))
-			for j := 0; j < 4; j++ {
+			for j := range 4 {
 				if b.locs[j] == wantLoc && b.keys[j] == k {
 					ref := (b.meta.Load() >> uint32(j*8)) & 0xFF
 					out = append(out, persistEntry{
@@ -123,8 +123,8 @@ func (c *PLESlabCache) SaveFile(path string, maxMiB int, meta PLECacheMeta) (sav
 
 	// Build interleaved write plan: 9 x 2-gram, 11 x 3-gram (~45:55 ratio, empirically optimal for Ch0 hits!).
 	type planItem struct {
-		kind   uint8 // 0 = 2g, 1 = 3g
-		ent    persistEntry
+		kind uint8 // 0 = 2g, 1 = 3g
+		ent  persistEntry
 	}
 	plan := make([]planItem, 0, min(maxRecs, len(e2)+len(e3)))
 	i2, i3 := 0, 0

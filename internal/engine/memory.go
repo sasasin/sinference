@@ -66,7 +66,7 @@ func LoadExpertProfile(path string, numLayers, numExperts int) ([]ExpertProfileE
 		data, err := os.ReadFile(path)
 		if err == nil && len(data) >= 24+total*4 && string(data[0:4]) == "STRP" {
 			out := make([]ExpertProfileEntry, total)
-			for i := 0; i < total; i++ {
+			for i := range total {
 				off := 24 + i*4
 				out[i] = ExpertProfileEntry{
 					Layer:  binary.LittleEndian.Uint16(data[off : off+2]),
@@ -78,8 +78,8 @@ func LoadExpertProfile(path string, numLayers, numExperts int) ([]ExpertProfileE
 	}
 	// Fallback deterministic order
 	out := make([]ExpertProfileEntry, 0, total)
-	for l := 0; l < numLayers; l++ {
-		for e := 0; e < numExperts; e++ {
+	for l := range numLayers {
+		for e := range numExperts {
 			out = append(out, ExpertProfileEntry{Layer: uint16(l), Expert: uint16(e)})
 		}
 	}
@@ -286,10 +286,7 @@ func (u *StagingUploader) Close() {
 func (u *StagingUploader) Upload(dstBuf *hsa.Buffer, dstOff uint64, src []byte) error {
 	chunkMax := len(u.stageMem)
 	for off := 0; off < len(src); off += chunkMax {
-		end := off + chunkMax
-		if end > len(src) {
-			end = len(src)
-		}
+		end := min(off+chunkMax, len(src))
 		n := end - off
 		copy(u.stageMem[:n], src[off:end])
 		aligned := (n + 15) &^ 15
@@ -346,15 +343,12 @@ func AllocRAMSegment(touchWorkers int) (*RAMSegment, error) {
 		const page = 4096
 		chunk := ((SegmentBytes / touchWorkers) + page - 1) &^ (page - 1)
 		var wg sync.WaitGroup
-		for w := 0; w < touchWorkers; w++ {
+		for w := range touchWorkers {
 			s := w * chunk
 			if s >= SegmentBytes {
 				break
 			}
-			e := s + chunk
-			if e > SegmentBytes {
-				e = SegmentBytes
-			}
+			e := min(s+chunk, SegmentBytes)
 			wg.Add(1)
 			go func(start, end int) {
 				defer wg.Done()

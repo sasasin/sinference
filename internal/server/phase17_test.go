@@ -33,10 +33,7 @@ func TestPhase17StreamParserSplitTags(t *testing.T) {
 		}
 	}
 	for i := 0; i < len(raw); i += 2 {
-		end := i + 2
-		if end > len(raw) {
-			end = len(raw)
-		}
+		end := min(i+2, len(raw))
 		collect(p.Feed(raw[i:end]))
 	}
 	collect(p.Flush())
@@ -104,11 +101,11 @@ func TestPhase17HTTP3ProtocolStreamingCancelAndMetrics(t *testing.T) {
 		t.Skipf("model shards not present: %v", err)
 	}
 	eng, err := engine.Load(engine.Options{
-		Shard1Path:      testS1,
-		Shard2Path:      testS2,
-		PLEPath:      testPLE,
+		Shard1Path:       testS1,
+		Shard2Path:       testS2,
+		PLEPath:          testPLE,
 		MaxContextLength: 4096,
-		KVResidentCells: 4096,
+		KVResidentCells:  4096,
 	})
 	if err != nil {
 		t.Fatalf("engine.Load: %v", err)

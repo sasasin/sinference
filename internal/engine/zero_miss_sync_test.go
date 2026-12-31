@@ -152,7 +152,7 @@ func TestIssue24SyncModeProfile(t *testing.T) {
 		pToksCode := eng.Tokenizer.Encode(pCode, true)
 
 		// Warm AdaptiveCache so all 3 modes run at identical steady-state VRAM hit rate!
-		for w := 0; w < 2; w++ {
+		for range 2 {
 			eng.ResetSession(eng.activeSession, false)
 			_, _ = eng.Generate(GenerateRequest{PromptTokens: pToksProse, MaxTokens: 96, Sampling: greedy})
 			eng.ResetSession(eng.activeSession, false)

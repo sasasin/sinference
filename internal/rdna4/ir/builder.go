@@ -8,9 +8,9 @@ import (
 // Builder constructs a structured SSA IR kernel ready to be compiled directly
 // to RDNA4 (gfx1201) machine code (.hsaco).
 type Builder struct {
-	Name        string
-	LocalX      uint32
-	KernargSize uint32
+	Name                   string
+	LocalX                 uint32
+	KernargSize            uint32
 	EnableWGIdY            bool
 	EnableWGIdZ            bool
 	WGPModeZero            bool
@@ -213,15 +213,15 @@ func (b *Builder) StoreLocal(lv LocalVar, v Val) {
 // Integer & Bitwise Arithmetic
 // =========================================================================
 
-func (b *Builder) IAdd(x, y Val) Val  { return b.emitOp(OpIAdd, b.TypeOf(x), x, y) }
-func (b *Builder) ISub(x, y Val) Val  { return b.emitOp(OpISub, b.TypeOf(x), x, y) }
-func (b *Builder) IMul(x, y Val) Val  { return b.emitOp(OpIMul, b.TypeOf(x), x, y) }
-func (b *Builder) UDiv(x, y Val) Val  { return b.emitOp(OpUDiv, TU32, x, y) }
-func (b *Builder) UMod(x, y Val) Val  { return b.emitOp(OpUMod, TU32, x, y) }
-func (b *Builder) SDiv(x, y Val) Val  { return b.emitOp(OpSDiv, TS32, x, y) }
-func (b *Builder) Shl(x, s Val) Val   { return b.emitOp(OpShl, b.TypeOf(x), x, s) }
-func (b *Builder) Shr(x, s Val) Val   { return b.emitOp(OpShr, b.TypeOf(x), x, s) }
-func (b *Builder) AShr(x, s Val) Val  { return b.emitOp(OpAShr, TS32, x, s) }
+func (b *Builder) IAdd(x, y Val) Val   { return b.emitOp(OpIAdd, b.TypeOf(x), x, y) }
+func (b *Builder) ISub(x, y Val) Val   { return b.emitOp(OpISub, b.TypeOf(x), x, y) }
+func (b *Builder) IMul(x, y Val) Val   { return b.emitOp(OpIMul, b.TypeOf(x), x, y) }
+func (b *Builder) UDiv(x, y Val) Val   { return b.emitOp(OpUDiv, TU32, x, y) }
+func (b *Builder) UMod(x, y Val) Val   { return b.emitOp(OpUMod, TU32, x, y) }
+func (b *Builder) SDiv(x, y Val) Val   { return b.emitOp(OpSDiv, TS32, x, y) }
+func (b *Builder) Shl(x, s Val) Val    { return b.emitOp(OpShl, b.TypeOf(x), x, s) }
+func (b *Builder) Shr(x, s Val) Val    { return b.emitOp(OpShr, b.TypeOf(x), x, s) }
+func (b *Builder) AShr(x, s Val) Val   { return b.emitOp(OpAShr, TS32, x, s) }
 func (b *Builder) BitAnd(x, y Val) Val { return b.emitOp(OpBitAnd, b.TypeOf(x), x, y) }
 func (b *Builder) BitOr(x, y Val) Val  { return b.emitOp(OpBitOr, b.TypeOf(x), x, y) }
 func (b *Builder) BitXor(x, y Val) Val { return b.emitOp(OpBitXor, b.TypeOf(x), x, y) }
@@ -251,29 +251,29 @@ func (b *Builder) U64ToU32(x Val) Val     { return b.emitOp(OpU64ToU32, TU32, x)
 // FP32 & FP64 Math
 // =========================================================================
 
-func (b *Builder) FAdd(x, y Val) Val      { return b.emitOp(OpFAdd, TF32, x, y) }
-func (b *Builder) FSub(x, y Val) Val      { return b.emitOp(OpFSub, TF32, x, y) }
-func (b *Builder) FMul(x, y Val) Val      { return b.emitOp(OpFMul, TF32, x, y) }
-func (b *Builder) FDiv(x, y Val) Val      { return b.emitOp(OpFDiv, TF32, x, y) }
-func (b *Builder) FMA(x, y, z Val) Val    { return b.emitOp(OpFMA, TF32, x, y, z) }
-func (b *Builder) FNeg(x Val) Val         { return b.emitOp(OpFNeg, TF32, x) }
-func (b *Builder) FAbs(x Val) Val         { return b.emitOp(OpFAbs, TF32, x) }
-func (b *Builder) FMin(x, y Val) Val      { return b.emitOp(OpFMin, TF32, x, y) }
-func (b *Builder) FMax(x, y Val) Val      { return b.emitOp(OpFMax, TF32, x, y) }
+func (b *Builder) FAdd(x, y Val) Val        { return b.emitOp(OpFAdd, TF32, x, y) }
+func (b *Builder) FSub(x, y Val) Val        { return b.emitOp(OpFSub, TF32, x, y) }
+func (b *Builder) FMul(x, y Val) Val        { return b.emitOp(OpFMul, TF32, x, y) }
+func (b *Builder) FDiv(x, y Val) Val        { return b.emitOp(OpFDiv, TF32, x, y) }
+func (b *Builder) FMA(x, y, z Val) Val      { return b.emitOp(OpFMA, TF32, x, y, z) }
+func (b *Builder) FNeg(x Val) Val           { return b.emitOp(OpFNeg, TF32, x) }
+func (b *Builder) FAbs(x Val) Val           { return b.emitOp(OpFAbs, TF32, x) }
+func (b *Builder) FMin(x, y Val) Val        { return b.emitOp(OpFMin, TF32, x, y) }
+func (b *Builder) FMax(x, y Val) Val        { return b.emitOp(OpFMax, TF32, x, y) }
 func (b *Builder) FClamp(x, lo, hi Val) Val { return b.FMin(b.FMax(x, lo), hi) }
-func (b *Builder) Sqrt(x Val) Val         { return b.emitOp(OpSqrt, TF32, x) }
-func (b *Builder) Rsq(x Val) Val          { return b.emitOp(OpRsq, TF32, x) }
-func (b *Builder) Rcp(x Val) Val          { return b.emitOp(OpRcp, TF32, x) }
-func (b *Builder) Exp(x Val) Val          { return b.emitOp(OpExp, TF32, x) }
-func (b *Builder) Exp2(x Val) Val         { return b.emitOp(OpExp2, TF32, x) }
-func (b *Builder) Log(x Val) Val          { return b.emitOp(OpLog, TF32, x) }
-func (b *Builder) Sin(x Val) Val          { return b.emitOp(OpSin, TF32, x) }
-func (b *Builder) Cos(x Val) Val          { return b.emitOp(OpCos, TF32, x) }
-func (b *Builder) Floor(x Val) Val        { return b.emitOp(OpFloor, TF32, x) }
-func (b *Builder) Trunc(x Val) Val        { return b.emitOp(OpTrunc, TF32, x) }
-func (b *Builder) Rndne(x Val) Val        { return b.emitOp(OpRndne, TF32, x) }
-func (b *Builder) Sigmoid(x Val) Val      { return b.Rcp(b.FAdd(b.ConstF32(1.0), b.Exp(b.FNeg(x)))) }
-func (b *Builder) SiLU(x Val) Val         { return b.FMul(x, b.Sigmoid(x)) }
+func (b *Builder) Sqrt(x Val) Val           { return b.emitOp(OpSqrt, TF32, x) }
+func (b *Builder) Rsq(x Val) Val            { return b.emitOp(OpRsq, TF32, x) }
+func (b *Builder) Rcp(x Val) Val            { return b.emitOp(OpRcp, TF32, x) }
+func (b *Builder) Exp(x Val) Val            { return b.emitOp(OpExp, TF32, x) }
+func (b *Builder) Exp2(x Val) Val           { return b.emitOp(OpExp2, TF32, x) }
+func (b *Builder) Log(x Val) Val            { return b.emitOp(OpLog, TF32, x) }
+func (b *Builder) Sin(x Val) Val            { return b.emitOp(OpSin, TF32, x) }
+func (b *Builder) Cos(x Val) Val            { return b.emitOp(OpCos, TF32, x) }
+func (b *Builder) Floor(x Val) Val          { return b.emitOp(OpFloor, TF32, x) }
+func (b *Builder) Trunc(x Val) Val          { return b.emitOp(OpTrunc, TF32, x) }
+func (b *Builder) Rndne(x Val) Val          { return b.emitOp(OpRndne, TF32, x) }
+func (b *Builder) Sigmoid(x Val) Val        { return b.Rcp(b.FAdd(b.ConstF32(1.0), b.Exp(b.FNeg(x)))) }
+func (b *Builder) SiLU(x Val) Val           { return b.FMul(x, b.Sigmoid(x)) }
 
 func (b *Builder) FAdd64(x, y Val) Val    { return b.emitOp(OpFAdd64, TF64, x, y) }
 func (b *Builder) FSub64(x, y Val) Val    { return b.emitOp(OpFSub64, TF64, x, y) }
@@ -291,26 +291,30 @@ func (b *Builder) U64BitsToF64(x Val) Val { return b.emitOp(OpU64BitsToF64, TF64
 // Conversions, Packing & Vectors
 // =========================================================================
 
-func (b *Builder) S32ToF32(x Val) Val            { return b.emitOp(OpS32ToF32, TF32, x) }
-func (b *Builder) U32ToF32(x Val) Val            { return b.emitOp(OpU32ToF32, TF32, x) }
-func (b *Builder) F32ToS32(x Val) Val            { return b.emitOp(OpF32ToS32, TS32, x) }
-func (b *Builder) F32ToU32(x Val) Val            { return b.emitOp(OpF32ToU32, TU32, x) }
-func (b *Builder) U32BitsToF32(x Val) Val        { return b.emitOp(OpBitcast, TF32, x) }
-func (b *Builder) F32ToU32Bits(x Val) Val        { return b.emitOp(OpBitcast, TU32, x) }
-func (b *Builder) BitcastS32(x Val) Val          { return b.emitOp(OpBitcast, TS32, x) }
-func (b *Builder) BitcastU32(x Val) Val          { return b.emitOp(OpBitcast, TU32, x) }
-func (b *Builder) PackHalf2x16(lo, hi Val) Val   { return b.emitOp(OpPackHalf2x16, TU32, lo, hi) }
-func (b *Builder) F32ToFP16Bits(x Val) Val       { return b.emitOp(OpF32ToFP16Bits, TU32, x) }
-func (b *Builder) UnpackFP16Low(u Val) Val       { return b.emitOp(OpUnpackFP16Low, TF32, u) }
-func (b *Builder) UnpackFP16High(u Val) Val      { return b.emitOp(OpUnpackFP16High, TF32, u) }
-func (b *Builder) UnpackBF16Low(u Val) Val       { return b.emitOp(OpUnpackBF16Low, TF32, u) }
-func (b *Builder) UnpackBF16High(u Val) Val      { return b.emitOp(OpUnpackBF16High, TF32, u) }
+func (b *Builder) S32ToF32(x Val) Val              { return b.emitOp(OpS32ToF32, TF32, x) }
+func (b *Builder) U32ToF32(x Val) Val              { return b.emitOp(OpU32ToF32, TF32, x) }
+func (b *Builder) F32ToS32(x Val) Val              { return b.emitOp(OpF32ToS32, TS32, x) }
+func (b *Builder) F32ToU32(x Val) Val              { return b.emitOp(OpF32ToU32, TU32, x) }
+func (b *Builder) U32BitsToF32(x Val) Val          { return b.emitOp(OpBitcast, TF32, x) }
+func (b *Builder) F32ToU32Bits(x Val) Val          { return b.emitOp(OpBitcast, TU32, x) }
+func (b *Builder) BitcastS32(x Val) Val            { return b.emitOp(OpBitcast, TS32, x) }
+func (b *Builder) BitcastU32(x Val) Val            { return b.emitOp(OpBitcast, TU32, x) }
+func (b *Builder) PackHalf2x16(lo, hi Val) Val     { return b.emitOp(OpPackHalf2x16, TU32, lo, hi) }
+func (b *Builder) F32ToFP16Bits(x Val) Val         { return b.emitOp(OpF32ToFP16Bits, TU32, x) }
+func (b *Builder) UnpackFP16Low(u Val) Val         { return b.emitOp(OpUnpackFP16Low, TF32, u) }
+func (b *Builder) UnpackFP16High(u Val) Val        { return b.emitOp(OpUnpackFP16High, TF32, u) }
+func (b *Builder) UnpackBF16Low(u Val) Val         { return b.emitOp(OpUnpackBF16Low, TF32, u) }
+func (b *Builder) UnpackBF16High(u Val) Val        { return b.emitOp(OpUnpackBF16High, TF32, u) }
 func (b *Builder) SDotPacked4x8(a, c, acc Val) Val { return b.emitOp(OpSDotPacked4x8, TS32, a, c, acc) }
 
-func (b *Builder) ConstructVec2F32(x, y Val) Val       { return b.emitOp(OpVecConstruct, TVec2F32, x, y) }
-func (b *Builder) ConstructVec2U32(x, y Val) Val       { return b.emitOp(OpVecConstruct, TVec2U32, x, y) }
-func (b *Builder) ConstructVec4F32(x, y, z, w Val) Val { return b.emitOp(OpVecConstruct, TVec4F32, x, y, z, w) }
-func (b *Builder) ConstructVec4U32(x, y, z, w Val) Val { return b.emitOp(OpVecConstruct, TVec4U32, x, y, z, w) }
+func (b *Builder) ConstructVec2F32(x, y Val) Val { return b.emitOp(OpVecConstruct, TVec2F32, x, y) }
+func (b *Builder) ConstructVec2U32(x, y Val) Val { return b.emitOp(OpVecConstruct, TVec2U32, x, y) }
+func (b *Builder) ConstructVec4F32(x, y, z, w Val) Val {
+	return b.emitOp(OpVecConstruct, TVec4F32, x, y, z, w)
+}
+func (b *Builder) ConstructVec4U32(x, y, z, w Val) Val {
+	return b.emitOp(OpVecConstruct, TVec4U32, x, y, z, w)
+}
 
 func (b *Builder) Extract(vec Val, lane uint32) Val {
 	vt := b.TypeOf(vec)
@@ -520,10 +524,7 @@ func (b *Builder) AtomicCmpSwapGlobalU32(baseU64, idx, cmpVal, swapVal Val, flag
 
 func (b *Builder) DeclareShared(elemType Type, length uint32) SharedArray {
 	eb := elemType.ByteSize()
-	align := eb
-	if align < 16 {
-		align = 16
-	}
+	align := max(eb, 16)
 	base := (b.ldsBytes + align - 1) &^ (align - 1)
 	b.ldsBytes = base + length*eb
 	return SharedArray{BaseOff: base, ElemBytes: eb, ElemType: elemType, Len: length}
@@ -565,15 +566,23 @@ func (b *Builder) MemoryBarrier()    { b.emitOp(OpMemoryBarrier, TVoid) }
 // Wave32 Subgroup Ops
 // =========================================================================
 
-func (b *Builder) SubgroupFAdd(v Val) Val                { return b.emitOp(OpSubgroupFAdd, TF32, v) }
-func (b *Builder) SubgroupFMax(v Val) Val                { return b.emitOp(OpSubgroupFMax, TF32, v) }
-func (b *Builder) SubgroupUAdd(v Val) Val                { return b.emitOp(OpSubgroupUAdd, TU32, v) }
-func (b *Builder) SubgroupUMin(v Val) Val                { return b.emitOp(OpSubgroupUMin, TU32, v) }
-func (b *Builder) SubgroupShuffle(v, lane Val) Val       { return b.emitOp(OpSubgroupShuffle, b.TypeOf(v), v, lane) }
-func (b *Builder) SubgroupShuffleXor(v, mask Val) Val    { return b.emitOp(OpSubgroupShuffleXor, b.TypeOf(v), v, mask) }
-func (b *Builder) SubgroupExclusiveAddU32(v Val) Val     { return b.emitOp(OpSubgroupExclusiveAddU32, TU32, v) }
-func (b *Builder) SubgroupInclusiveAddF32(v Val) Val     { return b.emitOp(OpSubgroupInclusiveAddF32, TF32, v) }
-func (b *Builder) SubgroupBarrier()                      { b.emitOp(OpSubgroupBarrier, TVoid) }
+func (b *Builder) SubgroupFAdd(v Val) Val { return b.emitOp(OpSubgroupFAdd, TF32, v) }
+func (b *Builder) SubgroupFMax(v Val) Val { return b.emitOp(OpSubgroupFMax, TF32, v) }
+func (b *Builder) SubgroupUAdd(v Val) Val { return b.emitOp(OpSubgroupUAdd, TU32, v) }
+func (b *Builder) SubgroupUMin(v Val) Val { return b.emitOp(OpSubgroupUMin, TU32, v) }
+func (b *Builder) SubgroupShuffle(v, lane Val) Val {
+	return b.emitOp(OpSubgroupShuffle, b.TypeOf(v), v, lane)
+}
+func (b *Builder) SubgroupShuffleXor(v, mask Val) Val {
+	return b.emitOp(OpSubgroupShuffleXor, b.TypeOf(v), v, mask)
+}
+func (b *Builder) SubgroupExclusiveAddU32(v Val) Val {
+	return b.emitOp(OpSubgroupExclusiveAddU32, TU32, v)
+}
+func (b *Builder) SubgroupInclusiveAddF32(v Val) Val {
+	return b.emitOp(OpSubgroupInclusiveAddF32, TF32, v)
+}
+func (b *Builder) SubgroupBarrier() { b.emitOp(OpSubgroupBarrier, TVoid) }
 
 // =========================================================================
 // RDNA4 16x16x16 WMMA Ops

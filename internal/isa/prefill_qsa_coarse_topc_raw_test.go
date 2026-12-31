@@ -109,8 +109,8 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 		}
 		return uint16(sign | uint32(exp<<10) | mant)
 	}
-	for ti := 0; ti < nTiles; ti++ {
-		for s := 0; s < nSG; s++ {
+	for ti := range nTiles {
+		for s := range nSG {
 			maxV := float32(0)
 			if s == 0 || s >= nSG-5 {
 				maxV = 65504.0
@@ -119,12 +119,12 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 			}
 			fSg[ti*nSG+s] = maxV
 			if maxV > 0 {
-				for gOff := 0; gOff < 16; gOff++ {
+				for gOff := range 16 {
 					g := s*16 + gOff
 					if g >= nGroups {
 						break
 					}
-					for w := 0; w < 4; w++ {
+					for w := range 4 {
 						lo := float32(0)
 						hi := float32(0)
 						if maxV >= 65000.0 {
@@ -204,18 +204,12 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 
 	uRaw, uIR := hRaw.U32Slice(), hIR.U32Slice()
 	maxTieDiff := 0
-	for ti := 0; ti < nTiles; ti++ {
-		tokEnd := (ti + 1) * 64
-		if tokEnd > T {
-			tokEnd = T
-		}
-		nValid := uint32((basePos + tokEnd) >> 2)
-		if nValid > totalB {
-			nValid = totalB
-		}
+	for ti := range nTiles {
+		tokEnd := min((ti+1)*64, T)
+		nValid := min(uint32((basePos+tokEnd)>>2), totalB)
 		maxSc := float32(0)
 		nValidSG := int((nValid + 127) >> 7)
-		for s := 0; s < nValidSG; s++ {
+		for s := range nValidSG {
 			v := fSg[ti*nSG+s]
 			if v < 65000.0 && v > maxSc {
 				maxSc = v
@@ -230,7 +224,7 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 		rSet := make(map[uint32]struct{}, candCount)
 		irSet := make(map[uint32]struct{}, candCount)
 		minBktR, minBktIR := uint32(511), uint32(511)
-		for i := 0; i < candCount; i++ {
+		for i := range candCount {
 			id := rSlice[i]
 			if id >= nValid {
 				t.Fatalf("tile %d raw[%d]=%d >= nValid=%d", ti, i, id, nValid)
@@ -319,7 +313,7 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 		_, _ = rec.SubmitAndWait(q)
 		const iters = 10
 		var tot time.Duration
-		for i := 0; i < iters; i++ {
+		for range iters {
 			rec.Reset()
 			rec.DispatchDirectArgs(k, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
 			t0 := time.Now()

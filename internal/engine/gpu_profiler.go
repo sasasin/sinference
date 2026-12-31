@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -39,10 +40,8 @@ func (e *Engine) registerPipeline(k *hsa.Kernel, name string) {
 		return
 	}
 	k.Name = name
-	for _, existing := range e.namedPipes {
-		if existing == k {
-			return
-		}
+	if slices.Contains(e.namedPipes, k) {
+		return
 	}
 	e.namedPipes = append(e.namedPipes, k)
 }

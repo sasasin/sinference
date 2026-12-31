@@ -95,10 +95,10 @@ func TestIRCompilerExhaustiveOnR9700(t *testing.T) {
 		tid := b2.LocalIdx()
 
 		// Test Wave32 subgroup ops before any divergence
-		fVal := b2.U32ToF32(b2.IAdd(tid, b2.ConstU32(1))) // 1..32
-		wSum := b2.SubgroupFAdd(fVal)                     // 528.0
-		wMax := b2.SubgroupFMax(fVal)                     // 32.0
-		uExcl := b2.SubgroupExclusiveAddU32(b2.ConstU32(3)) // tid * 3
+		fVal := b2.U32ToF32(b2.IAdd(tid, b2.ConstU32(1)))     // 1..32
+		wSum := b2.SubgroupFAdd(fVal)                         // 528.0
+		wMax := b2.SubgroupFMax(fVal)                         // 32.0
+		uExcl := b2.SubgroupExclusiveAddU32(b2.ConstU32(3))   // tid * 3
 		fIncl := b2.SubgroupInclusiveAddF32(b2.ConstF32(2.0)) // (tid+1)*2
 		shuf := b2.SubgroupShuffleXor(tid, b2.ConstU32(1))    // tid ^ 1
 
@@ -217,7 +217,7 @@ func TestIRCompilerExhaustiveOnR9700(t *testing.T) {
 	defer func() { in1.Free(); out1.Free(); out1_64.Free(); ka.Free() }()
 
 	in1U := in1.U32Slice()
-	for i := uint32(0); i < 32; i++ {
+	for i := range uint32(32) {
 		in1U[i] = (i+1)*134217727 + i*17 // tests full 32-bit range!
 		in1U[32+i] = i*13 + 7
 		if i == 31 {
@@ -234,7 +234,7 @@ func TestIRCompilerExhaustiveOnR9700(t *testing.T) {
 	out1U := out1.U32Slice()
 	out1F := out1.F32Slice()
 	out1D := unsafe.Slice((*float64)(out1_64.Ptr), 32)
-	for i := uint32(0); i < 32; i++ {
+	for i := range uint32(32) {
 		wantQ := in1U[i] / in1U[32+i]
 		wantR := in1U[i] % in1U[32+i]
 		if out1U[i] != wantQ || out1U[32+i] != wantR {
@@ -270,7 +270,7 @@ func TestIRCompilerExhaustiveOnR9700(t *testing.T) {
 	if at2.U32Slice()[0] != 32 {
 		t.Fatalf("k_cf_sub global atomic: got %d want 32", at2.U32Slice()[0])
 	}
-	for tid := uint32(0); tid < 32; tid++ {
+	for tid := range uint32(32) {
 		want0 := tid*3 + (tid ^ 1) + 32
 		if out2U[tid] != want0 {
 			t.Fatalf("k_cf_sub subgroup/LDS lane %d: got %d want %d", tid, out2U[tid], want0)
@@ -317,16 +317,20 @@ func TestIRCompilerExhaustiveOnR9700(t *testing.T) {
 	bufBF16, _ := ctx.AllocHostFine(512)
 	bufCF32, _ := ctx.AllocHostFine(1024)
 	defer func() {
-		bufAS8.Free(); bufBS8.Free(); bufCS32.Free()
-		bufAF16.Free(); bufBF16.Free(); bufCF32.Free()
+		bufAS8.Free()
+		bufBS8.Free()
+		bufCS32.Free()
+		bufAF16.Free()
+		bufBF16.Free()
+		bufCF32.Free()
 	}()
 
 	a8 := unsafe.Slice((*int8)(bufAS8.Ptr), 256)
 	b8 := unsafe.Slice((*int8)(bufBS8.Ptr), 256)
 	a16 := unsafe.Slice((*uint16)(bufAF16.Ptr), 256)
 	b16 := unsafe.Slice((*uint16)(bufBF16.Ptr), 256)
-	for r := 0; r < 16; r++ {
-		for col := 0; col < 16; col++ {
+	for r := range 16 {
+		for col := range 16 {
 			a8[r*16+col] = int8(((r*5 + col*3) % 15) - 7)
 			b8[r*16+col] = int8(((r*7 + col*2) % 13) - 6)
 			a16[r*16+col] = f32ToF16(float32((r*3+col)%7-3) * 0.5)
@@ -344,11 +348,11 @@ func TestIRCompilerExhaustiveOnR9700(t *testing.T) {
 	}
 	gotS32 := unsafe.Slice((*int32)(bufCS32.Ptr), 256)
 	gotF32 := bufCF32.F32Slice()[:256]
-	for m := 0; m < 16; m++ {
-		for n := 0; n < 16; n++ {
+	for m := range 16 {
+		for n := range 16 {
 			var refS int32
 			var refF float32
-			for k := 0; k < 16; k++ {
+			for k := range 16 {
 				refS += int32(a8[m*16+k]) * int32(b8[n*16+k]) // B is ColMajor [N, K]
 				// B16 is RowMajor [K, N]
 				av := float32((m*3+k)%7-3) * 0.5

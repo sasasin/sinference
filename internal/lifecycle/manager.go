@@ -54,17 +54,17 @@ type Status struct {
 type Manager struct {
 	cfg Config
 
-	loadMu      sync.Mutex
-	opMu        sync.RWMutex
-	mu          sync.Mutex
+	loadMu         sync.Mutex
+	opMu           sync.RWMutex
+	mu             sync.Mutex
 	state          State
 	eng            *engine.Engine
 	vis            *vision.Encoder
 	lastActive     time.Time
 	lastPLEPersist time.Time
 	lastLoadSec    float64
-	unloadCount int64
-	inFlight    atomic.Int64
+	unloadCount    int64
+	inFlight       atomic.Int64
 
 	elasticCtrl *elastic.Controller
 
@@ -321,12 +321,10 @@ func (m *Manager) Load() error {
 	if m.cfg.MMProjPath != "" {
 		gate := make(chan struct{})
 		engOpts.VisionGate = gate
-		visWG.Add(1)
-		go func() {
-			defer visWG.Done()
+		visWG.Go(func() {
 			defer close(gate) // always close gate so Engine can never deadlock!
 			vis, visErr = loadVis(m.cfg.MMProjPath)
-		}()
+		})
 	}
 
 	eng, engErr := loadEng(engOpts)
@@ -478,13 +476,13 @@ func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := Status{
-		State:       m.state,
-		Loaded:      m.state == StateReady && m.eng != nil,
+		State:        m.state,
+		Loaded:       m.state == StateReady && m.eng != nil,
 		VisionLoaded: m.vis != nil,
-		InFlight:    m.inFlight.Load(),
-		IdleSec:     time.Since(m.lastActive).Seconds(),
-		LastLoadSec: m.lastLoadSec,
-		UnloadCount: m.unloadCount,
+		InFlight:     m.inFlight.Load(),
+		IdleSec:      time.Since(m.lastActive).Seconds(),
+		LastLoadSec:  m.lastLoadSec,
+		UnloadCount:  m.unloadCount,
 	}
 	if m.vis != nil {
 		st.VisionLoadSec = m.vis.LoadDurationS

@@ -34,10 +34,7 @@ func runStreamParserChunked(raw string, startedInThink bool, chunkSize int) (rea
 		collect(p.Feed(raw))
 	} else {
 		for i := 0; i < len(raw); i += chunkSize {
-			end := i + chunkSize
-			if end > len(raw) {
-				end = len(raw)
-			}
+			end := min(i+chunkSize, len(raw))
 			collect(p.Feed(raw[i:end]))
 		}
 	}
@@ -226,10 +223,7 @@ func TestServerToolCallInsideUnclosedThinkingAcrossEndpoints(t *testing.T) {
 		generate: func(_ *engine.Engine, req engine.GenerateRequest) (*engine.GenerateResult, error) {
 			if req.OnToken != nil {
 				for i := 0; i < len(rawOut); i += 3 {
-					end := i + 3
-					if end > len(rawOut) {
-						end = len(rawOut)
-					}
+					end := min(i+3, len(rawOut))
 					if !req.OnToken(int32(i+1), rawOut[i:end]) {
 						break
 					}

@@ -150,7 +150,7 @@ func TestHSARuntimeAndPM4Foundation(t *testing.T) {
 	inF := inBuf.F32Slice()[:32]
 	var wantSum, wantMax float32
 	wantMax = -1e30
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		v := float32(i+1)*0.5 - 4.25
 		if i == 19 {
 			v = 42.75
@@ -254,7 +254,7 @@ func TestHSARuntimeAndPM4Foundation(t *testing.T) {
 	defer scratch.Free()
 	scU32 := scratch.U32Slice()
 	scU64 := scratch.U64Slice()
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		scU32[i] = 0
 	}
 	// Layout in scratch:
@@ -302,7 +302,7 @@ func TestHSARuntimeAndPM4Foundation(t *testing.T) {
 		t.Fatalf("Arena.Write: %v", err)
 	}
 	const nNoop = 1000
-	for i := 0; i < nNoop; i++ {
+	for range nNoop {
 		rec.DispatchDirect(kNoop, 32, 1, 1, 1, 1, 1, dummyVA)
 		rec.BarrierCompute(false)
 	}
@@ -373,7 +373,7 @@ func TestRepeatedContextInitClose(t *testing.T) {
 	var baseVRAM uint64
 	host := make([]byte, 4096)
 
-	for i := 0; i < iters; i++ {
+	for i := range iters {
 		ctx, err := NewContext()
 		if err != nil {
 			if i == 0 {

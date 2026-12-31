@@ -334,8 +334,8 @@ func Convert(opts Options) (Stats, error) {
 func detectBlockPrefix(gf *gguf.File) (string, error) {
 	const suffix = "nextn.eh_proj.weight"
 	for _, ti := range gf.Tensors {
-		if strings.HasSuffix(ti.Name, suffix) {
-			return strings.TrimSuffix(ti.Name, suffix), nil
+		if before, ok := strings.CutSuffix(ti.Name, suffix); ok {
+			return before, nil
 		}
 	}
 	return "", fmt.Errorf("input GGUF does not contain *%s (not a Qwen3.8-Flash-Next BF16 MTP GGUF)", suffix)
@@ -472,7 +472,7 @@ func splitEHProjHalf(gf *gguf.File, ti *gguf.TensorInfo, secondHalf bool) ([]byt
 		colOff = halfBytes
 	}
 	out := make([]byte, rows*halfBytes)
-	for r := 0; r < rows; r++ {
+	for r := range rows {
 		copy(out[r*halfBytes:(r+1)*halfBytes], rawBF16[r*rowBytes+colOff:r*rowBytes+colOff+halfBytes])
 	}
 	return out, nil
@@ -497,19 +497,19 @@ func quantizeSlice(srcType, dstType gguf.TensorType, src []byte, dst []byte, nEl
 	switch dstType {
 	case gguf.TypeQ2_0:
 		nb := nElems / 64
-		for b := 0; b < nb; b++ {
+		for b := range nb {
 			quant.QuantizeQ2_0Block(vals[b*64:(b+1)*64], dst[b*18:b*18+18])
 		}
 		return nil
 	case gguf.TypeIQ4_NL:
 		nb := nElems / 32
-		for b := 0; b < nb; b++ {
+		for b := range nb {
 			quant.QuantizeIQ4_NLBlock(vals[b*32:(b+1)*32], dst[b*18:b*18+18])
 		}
 		return nil
 	case gguf.TypeQ8_0:
 		nb := nElems / 32
-		for b := 0; b < nb; b++ {
+		for b := range nb {
 			quant.QuantizeQ8_0Block(vals[b*32:(b+1)*32], dst[b*34:b*34+34])
 		}
 		return nil
@@ -549,10 +549,7 @@ func streamExpertsGateUpQuant(
 	srcGateStride := len(rawGate) / nExp
 	srcUpStride := len(rawUp) / nExp
 
-	batchExps := workers
-	if batchExps < 1 {
-		batchExps = 1
-	}
+	batchExps := max(workers, 1)
 	if batchExps > 16 {
 		batchExps = 16
 	}
@@ -622,10 +619,7 @@ func streamExpertsDownQuant(
 	qExpBytes := blocksPerExp * bb
 	srcStride := len(rawDown) / nExp
 
-	batchExps := workers
-	if batchExps < 1 {
-		batchExps = 1
-	}
+	batchExps := max(workers, 1)
 	if batchExps > 16 {
 		batchExps = 16
 	}
@@ -665,7 +659,7 @@ func streamExpertsDownQuant(
 
 func parallelFor(n int, workers int, fn func(i int) error) error {
 	if n <= 1 || workers <= 1 {
-		for i := 0; i < n; i++ {
+		for i := range n {
 			if err := fn(i); err != nil {
 				return err
 			}
@@ -682,9 +676,7 @@ func parallelFor(n int, workers int, fn func(i int) error) error {
 		nextIdx  int
 	)
 	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for {
 				mu.Lock()
 				if firstErr != nil || nextIdx >= n {
@@ -704,7 +696,7 @@ func parallelFor(n int, workers int, fn func(i int) error) error {
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	return firstErr

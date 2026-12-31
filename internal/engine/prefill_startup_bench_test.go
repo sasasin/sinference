@@ -54,14 +54,11 @@ func TestPrefillStartup0To128KBench(t *testing.T) {
 
 	// Build a high-entropy token stream (like llama-benchy's random vocabulary prompts) so BF16 PLE
 	// O_DIRECT reads exercise realistic ~1.0s / 16K unique n-gram rows instead of repeating a tiny vocab.
-	vocabLim := eng.Cfg.VocabSize
-	if vocabLim > 120000 {
-		vocabLim = 120000
-	}
+	vocabLim := min(eng.Cfg.VocabSize, 120000)
 	makeToks := func(n, salt int) []int32 {
 		out := make([]int32, n)
 		rng := uint64(0x9e3779b97f4a7c15) ^ uint64(salt+1)*0xbf58476d1ce4e5b9
-		for i := 0; i < n; i++ {
+		for i := range n {
 			rng ^= rng << 13
 			rng ^= rng >> 7
 			rng ^= rng << 17

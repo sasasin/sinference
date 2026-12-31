@@ -184,7 +184,7 @@ func MatVecSpec(typ gguf.TensorType) rdna4.KernelSpec {
 				d := kb.UnpackFP16Low(kb.LoadUnalignedU16(dBase, kb.C0))
 				xBlk := kb.Shl(b, kb.C8)
 				blkSum := kb.CF0
-				for half := uint32(0); half < 2; half++ {
+				for half := range uint32(2) {
 					qlOff := kb.IAdd(kb.U32(half*8), qlLane)
 					qhOff := kb.IAdd(kb.U32(half*4), qhLane)
 					scOff := kb.IAdd(kb.U32(half*8), kb.Shl(is, kb.C2))
@@ -237,7 +237,7 @@ func MatVecSpec(typ gguf.TensorType) rdna4.KernelSpec {
 				sgn := kb.LoadU8(lut2Addr, sgnIdx)
 				xBase := kb.IAdd(kb.Shl(b, kb.C8), xLaneOff)
 				s8 := kb.CF0
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					magU32 := kb.BitAnd(kb.U64ToU32(kb.ShrU64(grid64, kb.U64(uint64(j*8)))), cFF)
 					magF := kb.U32ToF32(magU32)
 					bit := kb.INe(kb.BitAnd(sgn, kb.U32(1<<j)), kb.C0)
@@ -276,7 +276,7 @@ func MatVecSpec(typ gguf.TensorType) rdna4.KernelSpec {
 				grid64 := kb.LoadU64(lutAddr, gIdx)
 				xBase := kb.IAdd(kb.Shl(b, kb.C8), xLaneOff)
 				s8 := kb.CF0
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					magU32 := kb.BitAnd(kb.U64ToU32(kb.ShrU64(grid64, kb.U64(uint64(j*8)))), cFF)
 					magF := kb.U32ToF32(magU32)
 					bit := kb.INe(kb.BitAnd(sgn, kb.U32(1<<j)), kb.C0)

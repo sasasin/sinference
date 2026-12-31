@@ -9,26 +9,26 @@ import (
 
 // MoEWaveReduceHCWriteNormPushConst is the kernarg block for MoEWaveReduceHCWriteNormSpec (128 bytes).
 type MoEWaveReduceHCWriteNormPushConst struct {
-	SrcAddr       uint64 // 0x00: MoE FP16 outputs [totRows, 2560]
-	DstAddr       uint64 // 0x08: ws.PrevOut (ShExp initial F32 or FP16 when Flags&512)
-	TokOffAddr    uint64 // 0x10: [UCount, 2] u32: (tok, (start<<5)|cnt)
-	RowAddr       uint64 // 0x18: [totTok] u32
-	WtAddr        uint64 // 0x20: [totTok] f32
-	RFullAddr     uint64 // 0x28: [T, 4, 2560] F32
-	RQ16Addr      uint64 // 0x30: [T, 4, 2560] Q16
-	RQ16ScaleAddr uint64 // 0x38: [T, 4, 80] F32
-	PrevInjAddr   uint64 // 0x40: [T, 4] F32
-	NormWAddr     uint64 // 0x48: [4, 2560] F32
-	XNOutAddr     uint64 // 0x50: [T, 4, 2560] FP16 or F32
-	ESPDirAddr    uint64 // 0x58: [2560] F32 (0 = off)
+	SrcAddr       uint64  // 0x00: MoE FP16 outputs [totRows, 2560]
+	DstAddr       uint64  // 0x08: ws.PrevOut (ShExp initial F32 or FP16 when Flags&512)
+	TokOffAddr    uint64  // 0x10: [UCount, 2] u32: (tok, (start<<5)|cnt)
+	RowAddr       uint64  // 0x18: [totTok] u32
+	WtAddr        uint64  // 0x20: [totTok] f32
+	RFullAddr     uint64  // 0x28: [T, 4, 2560] F32
+	RQ16Addr      uint64  // 0x30: [T, 4, 2560] Q16
+	RQ16ScaleAddr uint64  // 0x38: [T, 4, 80] F32
+	PrevInjAddr   uint64  // 0x40: [T, 4] F32
+	NormWAddr     uint64  // 0x48: [4, 2560] F32
+	XNOutAddr     uint64  // 0x50: [T, 4, 2560] FP16 or F32
+	ESPDirAddr    uint64  // 0x58: [2560] F32 (0 = off)
 	ESPScale      float32 // 0x60
-	UCount        uint32 // 0x64
-	Flags         uint32 // 0x68: bit1=DoNorm, bit2=UseQ16In, bit3=UseQ16Out, bit5=EspOn, bit6=XNOutF16, bit7=EspAdd, bit9=ShExpIsF16
-	Pad0          uint32 // 0x6C
-	Pad1          uint32 // 0x70
-	Pad2          uint32 // 0x74
-	Pad3          uint32 // 0x78
-	Pad4          uint32 // 0x7C
+	UCount        uint32  // 0x64
+	Flags         uint32  // 0x68: bit1=DoNorm, bit2=UseQ16In, bit3=UseQ16Out, bit5=EspOn, bit6=XNOutF16, bit7=EspAdd, bit9=ShExpIsF16
+	Pad0          uint32  // 0x6C
+	Pad1          uint32  // 0x70
+	Pad2          uint32  // 0x74
+	Pad3          uint32  // 0x78
+	Pad4          uint32  // 0x7C
 }
 
 // MoEWaveReduceHCWriteNormSpec returns the compiled KernelSpec for FusedMoEWaveReduceHCWriteNorm.
@@ -50,68 +50,68 @@ func BuildMoEWaveReduceHCWriteNormRawSpec() rdna4.KernelSpec {
 
 	// SGPR layout (80 SGPRs; all SLoadB128 4-aligned, all SLoadB64 & 64-bit pairs 2-aligned!)
 	const (
-		sWgX                  = 2
-		sSrcLo, sSrcHi        = 4, 5   // 0x00
-		sDstLo, sDstHi        = 6, 7   // 0x08
-		sTokLo, sTokHi        = 8, 9   // 0x10
-		sRowLo, sRowHi        = 10, 11 // 0x18
-		sWtLo, sWtHi          = 12, 13 // 0x20
-		sRFullLo, sRFullHi    = 14, 15 // 0x28
-		sRQ16Lo, sRQ16Hi      = 16, 17 // 0x30
-		sRQ16ScLo, sRQ16ScHi  = 18, 19 // 0x38
+		sWgX                   = 2
+		sSrcLo, sSrcHi         = 4, 5   // 0x00
+		sDstLo, sDstHi         = 6, 7   // 0x08
+		sTokLo, sTokHi         = 8, 9   // 0x10
+		sRowLo, sRowHi         = 10, 11 // 0x18
+		sWtLo, sWtHi           = 12, 13 // 0x20
+		sRFullLo, sRFullHi     = 14, 15 // 0x28
+		sRQ16Lo, sRQ16Hi       = 16, 17 // 0x30
+		sRQ16ScLo, sRQ16ScHi   = 18, 19 // 0x38
 		sPrevInjLo, sPrevInjHi = 20, 21 // 0x40
-		sNormWLo, sNormWHi    = 22, 23 // 0x48
-		sXNLo, sXNHi          = 24, 25 // 0x50
-		sESPLo, sESPHi        = 26, 27 // 0x58
-		sESPScale             = 28     // 0x60
-		sUCount               = 29     // 0x64
-		sFlags                = 30     // 0x68
-		sPad0                 = 31     // 0x6C
-		sRawInj0              = 32     // 4-aligned (SLoadB128 32..35!)
-		sRawInj1              = 33
-		sRawInj2              = 34
-		sRawInj3              = 35
-		sTok                  = 36 // 2-aligned (SLoadB64 36..37!)
-		sPacked               = 37
-		sStart                = 38
-		sCnt                  = 39
-		sRemCnt               = 40
-		sSubID                = 41
-		sDoNorm               = 42
-		sUseQ16In             = 43
-		sUseQ16Out            = 44
-		sEspOn                = 45
-		sXNOutF16             = 46
-		sEspAdd               = 47
-		sShExpF16             = 48
-		sGain                 = 49
-		sPtrLo, sPtrHi        = 50, 51
-		sRowPtrLo, sRowPtrHi  = 52, 53
-		sWtPtrLo, sWtPtrHi    = 54, 55
-		sCurRow               = 56
-		sCurWt                = 57
-		sNxtRow               = 58
-		sNxtWt                = 59
-		sTmp0                 = 60
-		sTmp1                 = 61
-		sSaveExec             = 62
-		sLeaderMask           = 63 // 0x11111111
-		sLane0Mask            = 64 // 0x00000001
-		sFMax15               = 65
-		sFMin15               = 66
-		sFInv15               = 67
-		sFTiny                = 68
-		sFInv2560             = 69
-		sFEps                 = 70
-		sFQuarter             = 71
-		sFNegLog2E            = 72
-		sF2                   = 73
-		sInvRMS               = 74 // reused as sColsF16B (5120) in Phase 1!
-		sProj                 = 75 // reused as sColsF32B (10240) in Phase 1!
-		sPermX4Lo             = 76
-		sPermX4Hi             = 77
-		sPermX8Lo             = 78
-		sPermX8Hi             = 79
+		sNormWLo, sNormWHi     = 22, 23 // 0x48
+		sXNLo, sXNHi           = 24, 25 // 0x50
+		sESPLo, sESPHi         = 26, 27 // 0x58
+		sESPScale              = 28     // 0x60
+		sUCount                = 29     // 0x64
+		sFlags                 = 30     // 0x68
+		sPad0                  = 31     // 0x6C
+		sRawInj0               = 32     // 4-aligned (SLoadB128 32..35!)
+		sRawInj1               = 33
+		sRawInj2               = 34
+		sRawInj3               = 35
+		sTok                   = 36 // 2-aligned (SLoadB64 36..37!)
+		sPacked                = 37
+		sStart                 = 38
+		sCnt                   = 39
+		sRemCnt                = 40
+		sSubID                 = 41
+		sDoNorm                = 42
+		sUseQ16In              = 43
+		sUseQ16Out             = 44
+		sEspOn                 = 45
+		sXNOutF16              = 46
+		sEspAdd                = 47
+		sShExpF16              = 48
+		sGain                  = 49
+		sPtrLo, sPtrHi         = 50, 51
+		sRowPtrLo, sRowPtrHi   = 52, 53
+		sWtPtrLo, sWtPtrHi     = 54, 55
+		sCurRow                = 56
+		sCurWt                 = 57
+		sNxtRow                = 58
+		sNxtWt                 = 59
+		sTmp0                  = 60
+		sTmp1                  = 61
+		sSaveExec              = 62
+		sLeaderMask            = 63 // 0x11111111
+		sLane0Mask             = 64 // 0x00000001
+		sFMax15                = 65
+		sFMin15                = 66
+		sFInv15                = 67
+		sFTiny                 = 68
+		sFInv2560              = 69
+		sFEps                  = 70
+		sFQuarter              = 71
+		sFNegLog2E             = 72
+		sF2                    = 73
+		sInvRMS                = 74 // reused as sColsF16B (5120) in Phase 1!
+		sProj                  = 75 // reused as sColsF32B (10240) in Phase 1!
+		sPermX4Lo              = 76
+		sPermX4Hi              = 77
+		sPermX8Lo              = 78
+		sPermX8Hi              = 79
 	)
 
 	// VGPR layout (64 VGPRs -> W/SM=16 MAX occupancy!)
@@ -240,7 +240,7 @@ func BuildMoEWaveReduceHCWriteNormRawSpec() rdna4.KernelSpec {
 	a.GlobalLoadB128Ex(vW+0, vOff16_0, sPtrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.GlobalLoadB128Ex(vW+4, vOff16_1, sPtrLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.SWaitLoadCnt(0)
-	for wi := uint32(0); wi < 4; wi++ {
+	for wi := range uint32(4) {
 		a.VCvtF32F16E64(vP+wi*2+0, rdna4.VReg(vW+wi), false)
 		a.VCvtF32F16E64(vP+wi*2+1, rdna4.VReg(vW+wi), true)
 		a.VCvtF32F16E64(vP+8+wi*2+0, rdna4.VReg(vW+4+wi), false)
@@ -294,7 +294,7 @@ func BuildMoEWaveReduceHCWriteNormRawSpec() rdna4.KernelSpec {
 	a.SSubCoU32(sRemCnt, sCnt, rdna4.SImm(1))
 
 	emitUnpackFMA16 := func(vBuf, sWt uint32) {
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			a.VCvtF32F16E64(vT0, rdna4.VReg(vBuf+wi), false)
 			a.VCvtF32F16E64(vT1, rdna4.VReg(vBuf+wi), true)
 			a.VFmacF32(vP+wi*2+0, sWt, vT0)
@@ -417,7 +417,7 @@ func BuildMoEWaveReduceHCWriteNormRawSpec() rdna4.KernelSpec {
 		a.VAddF32(vVal, rdna4.VReg(vVal), vT6)
 	}
 
-	for c := uint32(0); c < 4; c++ {
+	for c := range uint32(4) {
 		pfx := fmt.Sprintf("c%d_", c)
 
 		// Step 1: Load R[c] into vH[0..15]
@@ -429,7 +429,7 @@ func BuildMoEWaveReduceHCWriteNormRawSpec() rdna4.KernelSpec {
 		a.GlobalLoadB128Ex(vW+0, vOff16_0, sRQ16Lo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 		a.GlobalLoadB128Ex(vW+4, vOff16_1, sRQ16Lo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 		a.SWaitLoadCnt(0)
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			a.VBfeI32(vH+wi*2+0, rdna4.VReg(vW+wi), rdna4.SImm(0), rdna4.SImm(16))
 			a.VBfeI32(vH+wi*2+1, rdna4.VReg(vW+wi), rdna4.SImm(16), rdna4.SImm(16))
 			a.VCvtF32I32(vH+wi*2+0, rdna4.VReg(vH+wi*2+0))
@@ -467,7 +467,7 @@ func BuildMoEWaveReduceHCWriteNormRawSpec() rdna4.KernelSpec {
 		a.VFmaF32(vT1, rdna4.VReg(vT2), rdna4.VReg(vT1), rdna4.VReg(vT1))
 		a.VMulF32(vT1, sF2, vT1)
 		a.VReadLaneB32(sGain, vT1, rdna4.SImm(0))
-		for j := uint32(0); j < 16; j++ {
+		for j := range uint32(16) {
 			a.VFmacF32(vH+j, sGain, vP+j)
 		}
 
@@ -513,7 +513,7 @@ func BuildMoEWaveReduceHCWriteNormRawSpec() rdna4.KernelSpec {
 		a.VReadLaneB32(sProj, vT0, rdna4.SImm(0))
 		a.Label(pfx + "esp_apply")
 		a.SXorB32(sProj, sProj, sTmp0)
-		for j := uint32(0); j < 16; j++ {
+		for j := range uint32(16) {
 			a.VFmacF32(vH+j, sProj, vW+j)
 		}
 		a.Label(pfx + "no_esp")
@@ -527,7 +527,7 @@ func BuildMoEWaveReduceHCWriteNormRawSpec() rdna4.KernelSpec {
 		a.SCmpEqU32(sUseQ16Out, rdna4.SImm(0))
 		a.SCBranchSCC1(pfx + "wb_f32")
 
-		for it := uint32(0); it < 2; it++ {
+		for it := range uint32(2) {
 			hBase := vH + it*8
 			scOffV := vScOff0 + it
 			off16V := vOff16_0 + it
@@ -555,7 +555,7 @@ func BuildMoEWaveReduceHCWriteNormRawSpec() rdna4.KernelSpec {
 			a.VCmpLtF32(sFTiny, vT0)
 			a.VCndMaskB32E64(vT2, rdna4.SImm(0), rdna4.VReg(vT2), rdna4.RegVccLo)
 
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				a.VMulF32(vT3, rdna4.VReg(hBase+wi*2+0), vT2)
 				a.VRndneF32(vT3, rdna4.VReg(vT3))
 				a.VMaxNumF32(vT3, sFMin15, vT3)
@@ -621,7 +621,7 @@ func BuildMoEWaveReduceHCWriteNormRawSpec() rdna4.KernelSpec {
 		a.VReadLaneB32(sInvRMS, vT1, rdna4.SImm(0))
 
 		a.SWaitLoadCnt(0)
-		for j := uint32(0); j < 16; j++ {
+		for j := range uint32(16) {
 			a.VMulF32(vH+j, sInvRMS, vH+j)
 			a.VMulF32(vH+j, rdna4.VReg(vH+j), vW+j)
 		}
@@ -629,7 +629,7 @@ func BuildMoEWaveReduceHCWriteNormRawSpec() rdna4.KernelSpec {
 		a.SCmpEqU32(sXNOutF16, rdna4.SImm(0))
 		a.SCBranchSCC1(pfx + "xn_f32")
 
-		for wi := uint32(0); wi < 8; wi++ {
+		for wi := range uint32(8) {
 			a.VCvtF16F32E64(vT0, rdna4.VReg(vH+wi*2+0))
 			a.VCvtF16F32E64(vT1, rdna4.VReg(vH+wi*2+1))
 			a.VPackB32F16(vW+wi, rdna4.VReg(vT0), rdna4.VReg(vT1))

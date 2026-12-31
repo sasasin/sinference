@@ -191,7 +191,7 @@ func TestPhase6ElasticVRAMSpillCompactionAndRAMGrow(t *testing.T) {
 	}
 
 	// Grow remaining VRAM segments back to full (10/10) -> MUST re-arm ownRegionShed = false!
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if eng.ElasticSnapshot().VRAMSegs >= 10 {
 			break
 		}

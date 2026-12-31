@@ -78,7 +78,7 @@ func PlanChunks(totalTokens int, maxChunk int) []ChunkSpan {
 			remB := totalBlocks % nChunks
 			spans := make([]ChunkSpan, nChunks)
 			off := 0
-			for i := 0; i < nChunks; i++ {
+			for i := range nChunks {
 				b := baseB
 				if i < remB {
 					b++
@@ -102,7 +102,7 @@ func PlanChunks(totalTokens int, maxChunk int) []ChunkSpan {
 	rem := totalTokens % nChunks
 	spans := make([]ChunkSpan, nChunks)
 	off := 0
-	for i := 0; i < nChunks; i++ {
+	for i := range nChunks {
 		sz := base
 		if i < rem {
 			sz++
@@ -205,8 +205,8 @@ func NewReBARExpertRingSized(hsaCtx *hsa.Context, numSlots int, slotBytes uint64
 			r.sdmaEng1 = eng1
 			r.sdmaSigs = sigs
 		} else {
-			for h := 0; h < 2; h++ {
-				for e := 0; e < 2; e++ {
+			for h := range 2 {
+				for e := range 2 {
 					if sigs[h][e] != nil {
 						sigs[h][e].Destroy()
 					}
@@ -221,8 +221,8 @@ func (r *ReBARExpertRing) Close() {
 	if r == nil {
 		return
 	}
-	for h := 0; h < 2; h++ {
-		for e := 0; e < 2; e++ {
+	for h := range 2 {
+		for e := range 2 {
 			if r.sdmaSigs[h][e] != nil {
 				r.sdmaSigs[h][e].Destroy()
 				r.sdmaSigs[h][e] = nil

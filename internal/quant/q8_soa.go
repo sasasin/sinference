@@ -54,10 +54,7 @@ func QuantizeBF16ToQ8_0SoA(rawBF16 []byte, rows, cols int) ([]byte, error) {
 		if s >= rows {
 			break
 		}
-		e := s + chunk
-		if e > rows {
-			e = rows
-		}
+		e := min(s+chunk, rows)
 		wg.Add(1)
 		go func(start, end int) {
 			defer wg.Done()
@@ -67,10 +64,10 @@ func QuantizeBF16ToQ8_0SoA(rawBF16 []byte, rows, cols int) ([]byte, error) {
 				dstRow := out[r*rowBytes : (r+1)*rowBytes]
 				dstScales := dstRow[0:scaleBytes]
 				dstQs := dstRow[scaleBytes:]
-				for b := 0; b < nb; b++ {
+				for b := range nb {
 					var maxAbs float32
 					bOff := b * 64
-					for j := 0; j < 32; j++ {
+					for j := range 32 {
 						u := binary.LittleEndian.Uint16(srcRow[bOff+j*2 : bOff+j*2+2])
 						v := math.Float32frombits(uint32(u) << 16)
 						vals[j] = v
@@ -87,7 +84,7 @@ func QuantizeBF16ToQ8_0SoA(rawBF16 []byte, rows, cols int) ([]byte, error) {
 						invD = 1.0 / dReal
 					}
 					qOff := b * 32
-					for j := 0; j < 32; j++ {
+					for j := range 32 {
 						q := int(math.Round(float64(vals[j] * invD)))
 						if q > 127 {
 							q = 127
@@ -108,6 +105,7 @@ func QuantizeBF16ToQ8_0SoA(rawBF16 []byte, rows, cols int) ([]byte, error) {
 // For each row of nb = cols/32 blocks (nb*34 bytes):
 //   - [0 .. nb*2):     contiguous fp16 scales d[0..nb-1]
 //   - [nb*2 .. nb*34): contiguous int8 qs[0..cols-1] (16-byte aligned when nb%8 == 0, which holds for cols=2560, 6144, 10240, 320? Note: 320/32=10 -> 20B = 4-byte u32 aligned!)
+//
 // Note: Because cols is always a multiple of 32 (and nb >= 2 -> nb*2 is a multiple of 4 bytes), qs is ALWAYS 4-byte (uint32) aligned!
 func RepackQ8_0ToSoA(raw []byte, rows, cols int) ([]byte, error) {
 	if cols%32 != 0 {
@@ -120,12 +118,12 @@ func RepackQ8_0ToSoA(raw []byte, rows, cols int) ([]byte, error) {
 	}
 	out := make([]byte, rows*rowBytes)
 	scaleBytes := nb * 2
-	for r := 0; r < rows; r++ {
+	for r := range rows {
 		srcRow := raw[r*rowBytes : (r+1)*rowBytes]
 		dstRow := out[r*rowBytes : (r+1)*rowBytes]
 		dstScales := dstRow[0:scaleBytes]
 		dstQs := dstRow[scaleBytes:]
-		for b := 0; b < nb; b++ {
+		for b := range nb {
 			blk := srcRow[b*34 : b*34+34]
 			dstScales[b*2+0] = blk[0]
 			dstScales[b*2+1] = blk[1]
@@ -162,10 +160,7 @@ func QuantizeRowsToQ4_0SoA(srcType gguf.TensorType, raw []byte, srcRowBytes uint
 		if s >= nRows {
 			break
 		}
-		e := s + chunk
-		if e > nRows {
-			e = nRows
-		}
+		e := min(s+chunk, nRows)
 		wg.Add(1)
 		go func(start, end int) {
 			defer wg.Done()
@@ -183,10 +178,10 @@ func QuantizeRowsToQ4_0SoA(srcType gguf.TensorType, raw []byte, srcRowBytes uint
 				dstRow := out[i*rowBytes : (i+1)*rowBytes]
 				dstScales := dstRow[0:scaleBytes]
 				dstQs := dstRow[scaleBytes:]
-				for b := 0; b < nb; b++ {
+				for b := range nb {
 					bv := vals[b*32 : (b+1)*32]
 					var maxAbs float32
-					for j := 0; j < 32; j++ {
+					for j := range 32 {
 						v := bv[j]
 						if v < 0 {
 							v = -v
@@ -204,7 +199,7 @@ func QuantizeRowsToQ4_0SoA(srcType gguf.TensorType, raw []byte, srcRowBytes uint
 						invD = 1.0 / dReal
 					}
 					qOff := b * 16
-					for j := 0; j < 16; j++ {
+					for j := range 16 {
 						q0 := int(math.Round(float64(bv[j*2]*invD))) + 8
 						if q0 < 0 {
 							q0 = 0

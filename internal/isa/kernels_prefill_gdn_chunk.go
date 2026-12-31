@@ -132,7 +132,7 @@ func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
 			tiSafe := kb.Select(ok, ti, kb.C0)
 			kv := kb.Select(ok, kb.LoadVec4U32(qkvAddr, kb.IAdd(kb.IMul(tiSafe, c1280), kb.IAdd(kHeadF16Off, colV8))), cV4Zero)
 			smBase := kb.IAdd(kb.IMul(ri, c66), colU32_8)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemKV, kb.IAdd(smBase, kb.U32(wi)), kb.Extract(kv, wi))
 			}
 		}
@@ -160,7 +160,7 @@ func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
 	storeMatCToT := func(mat ir.Val, dstR, dstC uint32, neg bool) {
 		colPair := kb.IAdd(kb.U32(dstC*8), kb.Shr(rnLane, kb.C1))
 		rBase := kb.IAdd(kb.U32(dstR*16), rmBase)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			v := kb.WMMAExtract(mat, e)
 			if neg {
 				v = kb.FMul(v, cfNeg1)
@@ -182,7 +182,7 @@ func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
 		bcOff := kb.Shl(bc, kb.C4)
 		bcKVBase := kb.IMul(bcOff, c66)
 		acc := kb.WMMAZero(ir.TMatC_F32)
-		for ks := uint32(0); ks < 8; ks++ {
+		for ks := range uint32(8) {
 			ksOff := kb.U32(ks * 8)
 			mA := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemKV, kb.IAdd(brKVBase, ksOff), c66, ir.WMMARowMajor)
 			mB := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemKV, kb.IAdd(bcKVBase, ksOff), c66, ir.WMMAColMajor)
@@ -191,7 +191,7 @@ func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
 		j := kb.IAdd(bcOff, rnLane)
 		gj := kb.LoadShared(smemG, j)
 		jPair := kb.Shr(j, kb.C1)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			i := kb.IAdd(brOff, kb.IAdd(rmBase, kb.U32(e)))
 			dot := kb.WMMAExtract(acc, e)
 			gi := kb.LoadShared(smemG, i)
@@ -219,7 +219,7 @@ func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
 	subCBase := kb.IMul(kb.BitAnd(subID, kb.C3), c256)
 	kb.If(kb.ULt(subID, kb.C4), func() {
 		bOff := kb.Shl(subID, kb.C4)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			flat := kb.IAdd(lane, kb.U32(e*32))
 			rr := kb.Shr(flat, kb.C4)
 			cc := kb.BitAnd(flat, c15)
@@ -244,7 +244,7 @@ func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
 			})
 		})
 		bColPair := kb.Shr(bOff, kb.C1)
-		for e := uint32(0); e < 4; e++ {
+		for e := range uint32(4) {
 			flatPair := kb.IAdd(lane, kb.U32(e*32))
 			rr := kb.Shr(flatPair, kb.C3)
 			cp := kb.BitAnd(flatPair, kb.C7)
@@ -305,7 +305,7 @@ func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
 		blC := kb.BitAnd(subID, kb.C1)
 		blROff := kb.Shl(blR, kb.C4)
 		blCPair := kb.Shl(blC, kb.C3)
-		for e := uint32(0); e < 4; e++ {
+		for e := range uint32(4) {
 			flatPair := kb.IAdd(lane, kb.U32(e*32))
 			rr := kb.IAdd(blROff, kb.Shr(flatPair, kb.C3))
 			cp := kb.IAdd(blCPair, kb.BitAnd(flatPair, kb.C7))
@@ -342,7 +342,7 @@ func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
 		blC := kb.BitAnd(subID, kb.C1)
 		blROff := kb.Shl(blR, kb.C4)
 		blCPair := kb.Shl(blC, kb.C3)
-		for e := uint32(0); e < 4; e++ {
+		for e := range uint32(4) {
 			flatPair := kb.IAdd(lane, kb.U32(e*32))
 			rr := kb.IAdd(blROff, kb.Shr(flatPair, kb.C3))
 			cp := kb.IAdd(blCPair, kb.BitAnd(flatPair, kb.C7))
@@ -358,7 +358,7 @@ func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
 		ri := kb.IAdd(row8, kb.U32(rStep))
 		sc := kb.FMul(kb.LoadShared(smemBet, ri), kb.Exp(kb.LoadShared(smemG, ri)))
 		smBase := kb.IAdd(kb.IMul(ri, c66), colU32)
-		for wi := uint32(0); wi < 2; wi++ {
+		for wi := range uint32(2) {
 			idx := kb.IAdd(smBase, kb.U32(wi))
 			pk := kb.LoadShared(smemKV, idx)
 			k0 := kb.ClampF16(kb.FMul(kb.UnpackFP16Low(pk), sc))
@@ -375,19 +375,19 @@ func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
 	emitTMatMulStoreDirect := func(dstAddr ir.Val) {
 		tRowOff := kb.IMul(brOff, c34)
 		var mA [4]ir.Val
-		for kbBlk := uint32(0); kbBlk < 4; kbBlk++ {
+		for kbBlk := range uint32(4) {
 			mA[kbBlk] = kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemT, kb.IAdd(tRowOff, kb.U32(kbBlk*8)), c34, ir.WMMARowMajor)
 		}
-		for nLoc := uint32(0); nLoc < 4; nLoc++ {
+		for nLoc := range uint32(4) {
 			nb := kb.IAdd(nbStart, kb.U32(nLoc))
 			nb8 := kb.Shl(nb, kb.C3)
 			acc := kb.WMMAZero(ir.TMatC_F32)
-			for kbBlk := uint32(0); kbBlk < 4; kbBlk++ {
+			for kbBlk := range uint32(4) {
 				mB := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemKV, kb.IAdd(kb.U32(kbBlk*16*66), nb8), c66, ir.WMMARowMajor)
 				acc = kb.WMMAMulAdd(mA[kbBlk], mB, acc)
 			}
 			dstCol := kb.IAdd(nb8, colPair16)
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				v0 := kb.ClampF16(kb.WMMAExtract(acc, e))
 				v1 := kb.SubgroupShuffleXor(v0, kb.C1)
 				pk := kb.PackHalf2x16(v0, v1)
@@ -412,7 +412,7 @@ func gdnChunkPrepSpec(name string, qkvIsF16 bool) rdna4.KernelSpec {
 			vv := kb.LoadVec4U32NT(qkvAddr, kb.IAdd(kb.IMul(tiSafe, c1280), kb.IAdd(vHeadF16Off, colV8)))
 			bi := kb.Select(ok, kb.LoadShared(smemBet, ri), kb.CF0)
 			smBase := kb.IAdd(kb.IMul(ri, c66), colU32_8)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				pk := kb.Extract(vv, wi)
 				e0 := kb.ClampF16(kb.FMul(kb.UnpackFP16Low(pk), bi))
 				e1 := kb.ClampF16(kb.FMul(kb.UnpackFP16High(pk), bi))

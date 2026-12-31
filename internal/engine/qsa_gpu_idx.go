@@ -9,8 +9,8 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/isa"
 )
 
 // gpuDecodeIdxEnabled returns true when GPU-resident Decode QSA Block Indexer is active
@@ -143,10 +143,7 @@ func (e *Engine) ensureGPUDecodeIdxScoreBufs(needBlocks int) error {
 	if needBlocks <= e.decIdxCapBlocks && e.scDecIdxScores != nil && e.scDecIdxGroupMax != nil {
 		return nil
 	}
-	capB := 4096
-	if e.decIdxCapBlocks > capB {
-		capB = e.decIdxCapBlocks
-	}
+	capB := max(e.decIdxCapBlocks, 4096)
 	for capB < needBlocks {
 		capB *= 2
 	}
@@ -187,10 +184,7 @@ func (e *Engine) ensureSessionIdxPoolS8(st *SessionState, l int, needBlocks int)
 	if needBlocks <= st.idxPoolS8Cap[l] && st.idxPoolS8Buf[l] != nil {
 		return nil
 	}
-	capB := 4096
-	if st.idxPoolS8Cap[l] > capB {
-		capB = st.idxPoolS8Cap[l]
-	}
+	capB := max(st.idxPoolS8Cap[l], 4096)
 	for capB < needBlocks {
 		capB *= 2
 	}
@@ -239,10 +233,7 @@ func (e *Engine) ensureSessionIdxPoolS8(st *SessionState, l int, needBlocks int)
 
 	// Preserve already-synced blocks on 2x growth via fast GPU-to-GPU copy (0.03 ms on GDDR6 vs 30+ ms CPU WC repack!)
 	oldBuf := st.idxPoolS8Buf[l]
-	oldSynced := st.idxPoolS8Synced[l]
-	if oldSynced > capB {
-		oldSynced = capB
-	}
+	oldSynced := min(st.idxPoolS8Synced[l], capB)
 	copiedOnGPU := false
 	if oldBuf != nil && oldSynced > 0 && e.kvCB != nil && e.pipeCopyVec4 != nil {
 		if errW := e.waitKVPrefetch(); errW == nil {
@@ -328,15 +319,9 @@ func (e *Engine) promoteSessionIdxPoolS8ToVRAMLocked(st *SessionState, availEst 
 		keepReserve = 600 << 20
 	}
 	if st.Pos >= 131072 && *availEst < keepReserve+totalNeed {
-		minKeepSegs := int(ceilSegmentBytes(e.vramFloorBytes) / SegmentBytes)
-		if minKeepSegs < 8 {
-			minKeepSegs = 8
-		}
+		minKeepSegs := max(int(ceilSegmentBytes(e.vramFloorBytes)/SegmentBytes), 8)
 		deficit := keepReserve + totalNeed - *availEst
-		wantSegs := int((deficit + SegmentBytes - 1) / SegmentBytes)
-		if wantSegs > 3 {
-			wantSegs = 3
-		}
+		wantSegs := min(int((deficit+SegmentBytes-1)/SegmentBytes), 3)
 		sysKeepBytes := e.elasticSysRAMKeepMiB << 20
 		for i := 0; i < wantSegs; i++ {
 			if len(e.vramSegs) <= minKeepSegs || ReadMemAvailableBytes() <= sysKeepBytes+(1<<30) {
@@ -473,10 +458,7 @@ func (e *Engine) syncSessionIdxPoolS8PackOnly(st *SessionState, l int, maxWorker
 		var tmpSc [16]float32
 		var tmp [16 * 36]uint32
 		for b := lo; b < hi; {
-			n := hi - b
-			if n > 16 {
-				n = 16
-			}
+			n := min(hi-b, 16)
 			cpuexec.QuantizeBlocksS8(srcF32[b*128:(b+n)*128], tmpS8[:n*128], tmpSc[:n], n, 128)
 			for i := 0; i < n; i++ {
 				tBase := i * 36
@@ -497,15 +479,12 @@ func (e *Engine) syncSessionIdxPoolS8PackOnly(st *SessionState, l int, maxWorker
 		nW := maxWorkers
 		blk := (nNew + nW - 1) / nW
 		var wg sync.WaitGroup
-		for w := 0; w < nW; w++ {
+		for w := range nW {
 			lo := cur + w*blk
 			if lo >= totalB {
 				break
 			}
-			hi := lo + blk
-			if hi > totalB {
-				hi = totalB
-			}
+			hi := min(lo+blk, totalB)
 			wg.Add(1)
 			go func(lo, hi int) {
 				defer wg.Done()
@@ -616,7 +595,7 @@ func (e *Engine) prepareGPUDecodeIdxStep(st *SessionState, basePos, T int) error
 		if rem > 0 {
 			qIdx := e.qsaLayerIdx[l]
 			dstBase := qIdx * 3 * kd
-			for r := 0; r < rem; r++ {
+			for r := range rem {
 				row := st.idxKRaw[l].Get(tailStart + r)
 				if row != nil {
 					copy(e.hDecIdxTailK[dstBase+r*kd:dstBase+(r+1)*kd], row)
@@ -634,10 +613,11 @@ func (e *Engine) prepareGPUDecodeIdxStep(st *SessionState, basePos, T int) error
 }
 
 // cmdGPUDecodeIdx records the 4-dispatch GPU Block Indexer chain inside a QSA command buffer:
-//   1. QSADecodePoolTailS8 (append any newly completed 4-token blocks into idxPoolS8Buf[l])
-//   2. QSADecodeIdxNormQ   (in-place RMSNorm + Partial YaRN RoPE on scDecIdxQDev)
-//   3. QSADecodeScorerS8   (fixed 512-WG grid-stride S8 dot + ReLU -> FP16 Scores + GroupMax)
-//   4. QSATopKSelectV2     (exact Top-512 -> e.scSel + e.scWidths + e.scDecIdxChosen[qIdx])
+//  1. QSADecodePoolTailS8 (append any newly completed 4-token blocks into idxPoolS8Buf[l])
+//  2. QSADecodeIdxNormQ   (in-place RMSNorm + Partial YaRN RoPE on scDecIdxQDev)
+//  3. QSADecodeScorerS8   (fixed 512-WG grid-stride S8 dot + ReLU -> FP16 Scores + GroupMax)
+//  4. QSATopKSelectV2     (exact Top-512 -> e.scSel + e.scWidths + e.scDecIdxChosen[qIdx])
+//
 // When liveBasePosBDA != 0, all dispatches read basePos dynamically (100% compatible with preRecChain47Long!).
 func (e *Engine) cmdGPUDecodeIdx(cb *hsa.PM4Recorder, st *SessionState, l int, T int, idxKCurBDA, liveBasePosBDA uint64, basePos int, pos3DAddr uint64) {
 	cfg := &e.Cfg
@@ -792,10 +772,7 @@ func (e *Engine) scheduleAsyncKVPromote(st *SessionState, basePos, T int, prof *
 	// Ensure dedup stamp array covers max touched pages
 	maxP := (basePos+T)/4 + 4
 	if len(e.qsaNeedGen) <= maxP {
-		newSz := maxP + 1024
-		if newSz < len(e.qsaNeedGen)*2 {
-			newSz = len(e.qsaNeedGen) * 2
-		}
+		newSz := max(maxP+1024, len(e.qsaNeedGen)*2)
 		e.qsaNeedGen = make([]uint32, newSz)
 	}
 
@@ -851,10 +828,7 @@ func (e *Engine) scheduleAsyncKVPromote(st *SessionState, basePos, T int, prof *
 		spanOff := len(missLogAll)
 		layerMiss := 0
 		baseOff := qIdx * MaxBatchT * 512
-		scanT := 1
-		if scanT > T {
-			scanT = T
-		}
+		scanT := min(1, T)
 		for t := 0; t < scanT; t++ {
 			if basePos+t+1 <= cfg.IdxTopK+cfg.CompressRatio-1 {
 				continue

@@ -50,7 +50,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	eng, err := engine.Load(engine.Options{
 		Shard1Path:      s1,
 		Shard2Path:      s2,
-		PLEPath:      s3,
+		PLEPath:         s3,
 		ProfilePath:     prof,
 		KeepVRAMMiB:     2048,
 		MaxVRAMSegments: 8,

@@ -138,10 +138,7 @@ func Load(mmprojPath string) (*Encoder, error) {
 		dst := unsafe.Slice((*byte)(vramBuf.Ptr), payloadSize)
 		const chunk = 16 << 20
 		for off := uint64(0); off < payloadSize; off += chunk {
-			end := off + chunk
-			if end > payloadSize {
-				end = payloadSize
-			}
+			end := min(off+chunk, payloadSize)
 			if _, err := gf.ReadAt(dst[off:end], int64(gf.DataOffset+off)); err != nil {
 				enc.Close()
 				return nil, fmt.Errorf("vision copy to VRAM: %w", err)
@@ -157,10 +154,7 @@ func Load(mmprojPath string) (*Encoder, error) {
 		defer stg.Free()
 		sBuf := stg.Bytes()
 		for off := uint64(0); off < payloadSize; off += chunk {
-			sz := payloadSize - off
-			if sz > chunk {
-				sz = chunk
-			}
+			sz := min(payloadSize-off, chunk)
 			if _, err := gf.ReadAt(sBuf[:sz], int64(gf.DataOffset+off)); err != nil {
 				enc.Close()
 				return nil, fmt.Errorf("vision read chunk: %w", err)
@@ -362,10 +356,7 @@ func (e *Encoder) computePatchEmbedInto(rgbCHW []float32, w, h int, dst []float3
 	patchElems := 3 * p * p
 	numGrid := cfg.ImageSize / p // 48
 
-	workers := runtime.NumCPU()
-	if workers > 12 {
-		workers = 12
-	}
+	workers := min(runtime.NumCPU(), 12)
 	if workers > nPatches {
 		workers = nPatches
 	}
@@ -380,10 +371,7 @@ func (e *Encoder) computePatchEmbedInto(rgbCHW []float32, w, h int, dst []float3
 		if start >= nPatches {
 			break
 		}
-		end := start + chunk
-		if end > nPatches {
-			end = nPatches
-		}
+		end := min(start+chunk, nPatches)
 		wg.Add(1)
 		go func(s, en int) {
 			defer wg.Done()
@@ -395,20 +383,20 @@ func (e *Encoder) computePatchEmbedInto(rgbCHW []float32, w, h int, dst []float3
 				copy(localVec, e.patchB)
 
 				fi := 0
-				for ch := 0; ch < 3; ch++ {
+				for ch := range 3 {
 					cOff := ch * h * w
-					for dy := 0; dy < p; dy++ {
+					for dy := range p {
 						rowOff := cOff + (py*p+dy)*w + px*p
-						for dx := 0; dx < p; dx++ {
+						for dx := range p {
 							flat[fi] = rgbCHW[rowOff+dx]
 							fi++
 						}
 					}
 				}
-				for d := 0; d < D; d++ {
+				for d := range D {
 					wRow := e.patchWSum[d*patchElems : (d+1)*patchElems]
 					var acc float32
-					for k := 0; k < patchElems; k++ {
+					for k := range patchElems {
 						acc += wRow[k] * flat[k]
 					}
 					localVec[d] += acc
@@ -443,7 +431,7 @@ func (e *Encoder) computePatchEmbedInto(rgbCHW []float32, w, h int, dst []float3
 				p01 := e.posEmb[(h0*numGrid+w1)*D : (h0*numGrid+w1+1)*D]
 				p10 := e.posEmb[(h1*numGrid+w0)*D : (h1*numGrid+w0+1)*D]
 				p11 := e.posEmb[(h1*numGrid+w1)*D : (h1*numGrid+w1+1)*D]
-				for d := 0; d < D; d++ {
+				for d := range D {
 					localVec[d] += w00*p00[d] + w01*p01[d] + w10*p10[d] + w11*p11[d]
 				}
 				// Single write-only burst copy to ReBAR WC destination (0 uncached PCIe reads!).
@@ -508,7 +496,7 @@ func (e *Encoder) EncodeImageCPU(rgbCHW []float32, w, h int) ([][]float32, error
 	flatHS := make([]float32, nPatches*D)
 	e.computePatchEmbedInto(rgbCHW, w, h, flatHS)
 	hs := make([][]float32, nPatches)
-	for i := 0; i < nPatches; i++ {
+	for i := range nPatches {
 		hs[i] = flatHS[i*D : (i+1)*D]
 	}
 
@@ -516,11 +504,11 @@ func (e *Encoder) EncodeImageCPU(rgbCHW []float32, w, h int) ([][]float32, error
 	half := cfg.HeadDim / 2 // 36
 	qtr := half / 2         // 18
 	invFreq := make([]float64, qtr)
-	for k := 0; k < qtr; k++ {
+	for k := range qtr {
 		invFreq[k] = math.Pow(10000.0, -2.0*float64(k)/float64(half))
 	}
 	apply2DRoPE := func(vec []float32, py, px int) {
-		for d := 0; d < half; d++ {
+		for d := range half {
 			var angle float64
 			if d < qtr {
 				angle = float64(py) * invFreq[d]
@@ -547,7 +535,7 @@ func (e *Encoder) EncodeImageCPU(rgbCHW []float32, w, h int) ([][]float32, error
 
 	for l := 0; l < cfg.BlockCount; l++ {
 		blk := &e.blocks[l]
-		for i := 0; i < nPatches; i++ {
+		for i := range nPatches {
 			layerNorm(normBuf, hs[i], blk.ln1W, blk.ln1B, cfg.LayerNormEps)
 			quant.MatVecF32(gguf.TypeBF16, blk.qkvW, 3*D, D, normBuf, qkvAll[i])
 			for j := range qkvAll[i] {
@@ -562,12 +550,12 @@ func (e *Encoder) EncodeImageCPU(rgbCHW []float32, w, h int) ([][]float32, error
 		}
 		// Multi-head self-attention across patches
 		scores := make([]float64, nPatches)
-		for i := 0; i < nPatches; i++ {
+		for i := range nPatches {
 			for hd := 0; hd < cfg.NumHeads; hd++ {
 				hOff := hd * cfg.HeadDim
 				q := qkvAll[i][hOff : hOff+cfg.HeadDim]
 				maxS := math.Inf(-1)
-				for j := 0; j < nPatches; j++ {
+				for j := range nPatches {
 					k := qkvAll[j][D+hOff : D+hOff+cfg.HeadDim]
 					var dot float64
 					for d := 0; d < cfg.HeadDim; d++ {
@@ -580,21 +568,21 @@ func (e *Encoder) EncodeImageCPU(rgbCHW []float32, w, h int) ([][]float32, error
 					}
 				}
 				var sumE float64
-				for j := 0; j < nPatches; j++ {
+				for j := range nPatches {
 					scores[j] = math.Exp(scores[j] - maxS)
 					sumE += scores[j]
 				}
 				invS := 1.0 / sumE
 				for d := 0; d < cfg.HeadDim; d++ {
 					var acc float64
-					for j := 0; j < nPatches; j++ {
+					for j := range nPatches {
 						acc += (scores[j] * invS) * float64(qkvAll[j][2*D+hOff+d])
 					}
 					attnOut[hOff+d] = float32(acc)
 				}
 			}
 			quant.MatVecF32(gguf.TypeBF16, blk.outW, D, D, attnOut, projBuf)
-			for d := 0; d < D; d++ {
+			for d := range D {
 				hs[i][d] += projBuf[d] + blk.outB[d]
 			}
 			// FFN
@@ -604,14 +592,14 @@ func (e *Encoder) EncodeImageCPU(rgbCHW []float32, w, h int) ([][]float32, error
 				ffnMid[j] = gelu(ffnMid[j] + blk.ffnUpB[j])
 			}
 			quant.MatVecF32(gguf.TypeBF16, blk.ffnDownW, D, cfg.FFNDim, ffnMid, projBuf)
-			for d := 0; d < D; d++ {
+			for d := range D {
 				hs[i][d] += projBuf[d] + blk.ffnDownB[d]
 			}
 		}
 	}
 
 	// 3. Post LayerNorm + 2x2 Spatial Merger (4608 -> 4608 GELU -> 2560)
-	for i := 0; i < nPatches; i++ {
+	for i := range nPatches {
 		layerNorm(hs[i], hs[i], e.postLnW, e.postLnB, cfg.LayerNormEps)
 	}
 	mergedW := gridW / sm
@@ -619,11 +607,11 @@ func (e *Encoder) EncodeImageCPU(rgbCHW []float32, w, h int) ([][]float32, error
 	outTokens := make([][]float32, 0, mergedW*mergedH)
 	mergedIn := make([]float32, D*sm*sm)
 	mergedMid := make([]float32, D*sm*sm)
-	for my := 0; my < mergedH; my++ {
-		for mx := 0; mx < mergedW; mx++ {
+	for my := range mergedH {
+		for mx := range mergedW {
 			off := 0
-			for dy := 0; dy < sm; dy++ {
-				for dx := 0; dx < sm; dx++ {
+			for dy := range sm {
+				for dx := range sm {
 					pIdx := (my*sm+dy)*gridW + (mx*sm + dx)
 					copy(mergedIn[off:off+D], hs[pIdx])
 					off += D

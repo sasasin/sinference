@@ -13,13 +13,13 @@ func referenceSelectTopKBlocks(scores []float32, blockOffset, topK int) []int {
 	}
 	if topK >= n {
 		out := make([]int, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out[i] = blockOffset + i
 		}
 		return out
 	}
 	cands := make([]qsaBlockScore, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		cands[i] = qsaBlockScore{b: blockOffset + i, s: scores[i]}
 	}
 	sort.Slice(cands, func(i, j int) bool {
@@ -29,7 +29,7 @@ func referenceSelectTopKBlocks(scores []float32, blockOffset, topK int) []int {
 		return cands[i].b < cands[j].b
 	})
 	out := make([]int, topK)
-	for i := 0; i < topK; i++ {
+	for i := range topK {
 		out[i] = cands[i].b
 	}
 	sort.Ints(out)

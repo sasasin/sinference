@@ -4,7 +4,7 @@ import "testing"
 
 func TestIdxRawTailLifecycle(t *testing.T) {
 	var rt idxRawTail
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		rt.Append([]float32{float32(i)})
 	}
 	if rt.Len() != 10 {

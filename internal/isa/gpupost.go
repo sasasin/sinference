@@ -77,7 +77,7 @@ func makePOSTSynthQuant(typ gguf.TensorType, rows, cols int, seed uint64) []byte
 		return st
 	}
 	scales := [4]uint16{0x2000, 0x2400, 0x2800, 0x2C00}
-	for b := 0; b < nblk; b++ {
+	for b := range nblk {
 		off := b * bbytes
 		binary.LittleEndian.PutUint16(out[off:off+2], scales[next()%4])
 		for i := 2; i < bbytes; i++ {
@@ -264,7 +264,7 @@ func postCheckPM4DirectSGPR(ctx *hsa.Context, rec *hsa.PM4Recorder, kFill64 *hsa
 		wantSeed ^= 1
 	}
 	got := outBuf.U32Slice()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		want := uint32(i) ^ wantSeed
 		if got[i] != want {
 			return GPUPOSTCheck{
@@ -330,7 +330,7 @@ func postCheckAcquireMemCoherence(ctx *hsa.Context, rec *hsa.PM4Recorder, kFill2
 		wantSeed = seed1
 	}
 	got := bufB.U32Slice()
-	for i := 0; i < nU32; i++ {
+	for i := range nU32 {
 		want := uint32(i) ^ wantSeed
 		if got[i] != want {
 			return GPUPOSTCheck{
@@ -449,7 +449,7 @@ func postCheckQueueRingWrap(ctx *hsa.Context, kNoop, kFill64 *hsa.Kernel, inject
 	}
 
 	total := int(qSize)*2 + 32
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if (i+1)%32 == 0 || i == total-1 {
 			if _, err := recNoop.SubmitAndWait(q); err != nil {
 				return GPUPOSTCheck{Name: "queue_ring_wrap", Passed: false, Detail: fmt.Sprintf("submit %d/%d: %v", i+1, total, err), Duration: time.Since(t0)}
@@ -629,10 +629,10 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 	for i := range ws8 {
 		ws8[i] = int8(((i*23 + 5) % 17) - 8)
 	}
-	for m := 0; m < gM; m++ {
+	for m := range gM {
 		xsc[m] = 0.01 * float32(1+(m%5))
 	}
-	for n := 0; n < gN; n++ {
+	for n := range gN {
 		wsc[n] = 0.02 * float32(1+(n%4))
 	}
 	pcG := PrefillGemmPushConst{
@@ -648,10 +648,10 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 	}
 	gotYG := bYG.F32Slice()
 	var maxGemmDiff float64
-	for m := 0; m < gM; m++ {
-		for n := 0; n < gN; n++ {
+	for m := range gM {
+		for n := range gN {
 			var acc int32
-			for k := 0; k < gK; k++ {
+			for k := range gK {
 				acc += int32(xs8[m*gK+k]) * int32(ws8[n*gK+k])
 			}
 			ref := float32(acc) * (xsc[m] * wsc[n]) * 0.5
@@ -781,7 +781,7 @@ func postCheckComputeSDMAOverlap(ctx *hsa.Context, kCopy256 *hsa.Kernel, injectF
 
 	pc := CopyVec4PushConst{SrcAddr: compA.Addr, DstAddr: compB.Addr, Count: vec4Count, Stride: compWGs * 256}
 	ctx.BeginCmd(rec)
-	for i := 0; i < compReps; i++ {
+	for range compReps {
 		_ = ctx.RecordDispatch(rec, kCopy256, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), compWGs, 1, 1)
 		ctx.RecordBarrierCompute(rec)
 	}
@@ -867,7 +867,7 @@ func postCheckVRAMFreeReclaim(ctx *hsa.Context, rec *hsa.PM4Recorder, kFill256 *
 	peakUsed := b0.UsedBytes
 	seenAddrs := make(map[uint64]bool, iters)
 	var addrs [iters]uint64
-	for i := 0; i < iters; i++ {
+	for i := range iters {
 		buf, err := ctx.AllocVRAM(allocBytes)
 		if err != nil {
 			return GPUPOSTCheck{Name: "vram_free_reclaim", Passed: false, Detail: fmt.Sprintf("iter %d alloc: %v", i, err), Duration: time.Since(t0)}

@@ -65,14 +65,14 @@ func buildQ8_0_SoA(rows, cols int, rng *rand.Rand) ([]byte, []float32) {
 	rowBytes := nb * 34
 	raw := make([]byte, rows*rowBytes)
 	deq := make([]float32, rows*cols)
-	for r := 0; r < rows; r++ {
+	for r := range rows {
 		rb := raw[r*rowBytes:]
 		qsOff := nb * 2
-		for b := 0; b < nb; b++ {
+		for b := range nb {
 			dh := float32ToF16(float32(0.02 + rng.Float64()*0.05))
 			dExact := f16ToFloat32(dh)
 			binary.LittleEndian.PutUint16(rb[b*2:], dh)
-			for j := 0; j < 32; j++ {
+			for j := range 32 {
 				q := int8(rng.Intn(25) - 12)
 				rb[qsOff+b*32+j] = byte(q)
 				deq[r*cols+b*32+j] = dExact * float32(q)
@@ -87,14 +87,14 @@ func buildQ4_0_SoA(rows, cols int, rng *rand.Rand) ([]byte, []float32) {
 	rowBytes := nb * 18
 	raw := make([]byte, rows*rowBytes)
 	deq := make([]float32, rows*cols)
-	for r := 0; r < rows; r++ {
+	for r := range rows {
 		rb := raw[r*rowBytes:]
 		qsOff := nb * 2
-		for b := 0; b < nb; b++ {
+		for b := range nb {
 			dh := float32ToF16(float32(0.03 + rng.Float64()*0.05))
 			dExact := f16ToFloat32(dh)
 			binary.LittleEndian.PutUint16(rb[b*2:], dh)
-			for j := 0; j < 16; j++ {
+			for j := range 16 {
 				q0 := uint8(rng.Intn(16))
 				q1 := uint8(rng.Intn(16))
 				rb[qsOff+b*16+j] = q0 | (q1 << 4)
@@ -111,13 +111,13 @@ func buildQ2_0(rows, cols int, rng *rand.Rand) ([]byte, []float32) {
 	rowBytes := nb * 18
 	raw := make([]byte, rows*rowBytes)
 	deq := make([]float32, rows*cols)
-	for r := 0; r < rows; r++ {
-		for b := 0; b < nb; b++ {
+	for r := range rows {
+		for b := range nb {
 			off := r*rowBytes + b*18
 			dh := float32ToF16(float32(0.05 + rng.Float64()*0.1))
 			dExact := f16ToFloat32(dh)
 			binary.LittleEndian.PutUint16(raw[off:], dh)
-			for j := 0; j < 16; j++ {
+			for j := range 16 {
 				q0 := uint8(rng.Intn(4))
 				q1 := uint8(rng.Intn(4))
 				q2 := uint8(rng.Intn(4))
@@ -139,27 +139,27 @@ func buildQ6_K(rows, cols int, rng *rand.Rand) ([]byte, []float32) {
 	rowBytes := nb * 210
 	raw := make([]byte, rows*rowBytes)
 	deq := make([]float32, rows*cols)
-	for r := 0; r < rows; r++ {
-		for b := 0; b < nb; b++ {
+	for r := range rows {
+		for b := range nb {
 			off := r*rowBytes + b*210
 			dh := float32ToF16(float32(0.01 + rng.Float64()*0.03))
 			dExact := f16ToFloat32(dh)
 			binary.LittleEndian.PutUint16(raw[off+208:], dh)
-			for s := 0; s < 16; s++ {
+			for s := range 16 {
 				raw[off+192+s] = byte(int8(rng.Intn(17) - 8))
 			}
-			for i := 0; i < 128; i++ {
+			for i := range 128 {
 				raw[off+i] = byte(rng.Intn(256))
 			}
-			for i := 0; i < 64; i++ {
+			for i := range 64 {
 				raw[off+128+i] = byte(rng.Intn(256))
 			}
-			for half := 0; half < 2; half++ {
+			for half := range 2 {
 				qlOff := off + half*64
 				qhOff := off + 128 + half*32
 				scOff := off + 192 + half*8
 				xH := r*cols + b*256 + half*128
-				for l := 0; l < 32; l++ {
+				for l := range 32 {
 					is := l / 16
 					ql0 := raw[qlOff+l]
 					ql32 := raw[qlOff+l+32]
@@ -386,10 +386,10 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 
 	refMatVec := func(deq []float32, T int, scale float32) []float32 {
 		out := make([]float32, T*rows)
-		for tok := 0; tok < T; tok++ {
-			for r := 0; r < rows; r++ {
+		for tok := range T {
+			for r := range rows {
 				var sum float64
-				for c := 0; c < cols; c++ {
+				for c := range cols {
 					sum += float64(deq[r*cols+c]) * float64(x[tok*cols+c])
 				}
 				out[tok*rows+r] = float32(sum) * scale
@@ -496,10 +496,10 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 	copy(wQ6Odd.Bytes(), q6OddSoA)
 	refOdd := func(T int) []float32 {
 		out := make([]float32, T*oddRows)
-		for tok := 0; tok < T; tok++ {
-			for r := 0; r < oddRows; r++ {
+		for tok := range T {
+			for r := range oddRows {
 				var sum float64
-				for c := 0; c < cols; c++ {
+				for c := range cols {
 					sum += float64(q6OddDeq[r*cols+c]) * float64(x[tok*cols+c])
 				}
 				out[tok*oddRows+r] = float32(sum)
@@ -698,14 +698,14 @@ func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
 	for i := range rLog {
 		rLog[i] = -10.0
 	}
-	for tok := 0; tok < T; tok++ {
-		for k := 0; k < 10; k++ {
+	for tok := range T {
+		for k := range 10 {
 			rLog[tok*512+k] = float32(10 - k)
 		}
 		bShDot.F32Slice()[tok] = 0.5
 	}
 	expTab := unsafe.Slice((*isa.ExpertTableEntry)(bExpTab.Ptr), 512)
-	for e := 0; e < 8; e++ {
+	for e := range 8 {
 		expTab[e] = isa.ExpertTableEntry{BDAGate: 0x1000 + uint64(e)*0x100, BDAUp: 0x2000 + uint64(e)*0x100, BDADown: 0x3000 + uint64(e)*0x100}
 	}
 	bDoneSeq.U32Slice()[0] = 1
@@ -837,20 +837,20 @@ func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
 	}
 
 	var maxMoEDiff float32
-	for tok := 0; tok < 2; tok++ {
+	for tok := range 2 {
 		hid := make([]float32, I)
-		for r := 0; r < I; r++ {
+		for r := range I {
 			var sg, su float64
-			for c := 0; c < D; c++ {
+			for c := range D {
 				sg += float64(gDeq[r*D+c]) * float64(mxS[tok*D+c])
 				su += float64(uDeq[r*D+c]) * float64(mxS[tok*D+c])
 			}
 			hid[r] = siluF32(float32(sg)) * float32(su)
 		}
 		wt := hRed[tok].Weight
-		for r := 0; r < D; r++ {
+		for r := range D {
 			var sd float64
-			for c := 0; c < I; c++ {
+			for c := range I {
 				sd += float64(dDeq[r*I+c]) * float64(hid[c])
 			}
 			want := float32(0.5*0.25) + wt*float32(sd)
@@ -967,10 +967,10 @@ func TestFront4AQ6KRealisticAccuracy(t *testing.T) {
 
 	ref := func(T int, scale float32, accum uint32) []float32 {
 		out := make([]float32, T*rows)
-		for tok := 0; tok < T; tok++ {
-			for r := 0; r < rows; r++ {
+		for tok := range T {
+			for r := range rows {
 				var sum float64
-				for c := 0; c < cols; c++ {
+				for c := range cols {
 					sum += float64(q6Deq[r*cols+c]) * float64(x[tok*cols+c])
 				}
 				v := float32(sum) * scale

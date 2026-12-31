@@ -100,25 +100,25 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		idxQF := idxQ.F32Slice()
 		kNWF := kNormW.F32Slice()
 		qNWF := qNormW.F32Slice()
-		for d := 0; d < 128; d++ {
+		for d := range 128 {
 			kNWF[d] = 0.8 + 0.003*float32(d)
 			qNWF[d] = 0.9 + 0.002*float32(d)
 		}
-		for b := 0; b < nBlocks; b++ {
+		for b := range nBlocks {
 			// Give specific blocks strong aligned signal so Top-K is unambiguous
 			boost := float32(0.1)
 			if b%7 == 0 {
 				boost = 1.5 + float32(b%19)*0.1
 			}
-			for r := 0; r < 4; r++ {
-				for d := 0; d < 128; d++ {
+			for r := range 4 {
+				for d := range 128 {
 					rawKF[(b*4+r)*128+d] = boost*float32(math.Sin(float64(b*13+d*7+r)))*0.5 + float32(math.Cos(float64(d*3)))*0.25
 				}
 			}
 		}
-		for tok := 0; tok < T; tok++ {
-			for h := 0; h < 4; h++ {
-				for d := 0; d < 128; d++ {
+		for tok := range T {
+			for h := range 4 {
+				for d := range 128 {
 					idxQF[(tok*4+h)*128+d] = float32(math.Cos(float64(d*3+h*5+tok))) * 0.6
 				}
 			}
@@ -208,11 +208,11 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		sgF := sgV4.F32Slice()
 		var maxScDiff float32
 		cpuScores := make([]float32, nBlocks)
-		for b := 0; b < nBlocks; b++ {
+		for b := range nBlocks {
 			var sum float32
-			for h := 0; h < 4; h++ {
+			for h := range 4 {
 				var dot float32
-				for d := 0; d < 128; d++ {
+				for d := range 128 {
 					dot += qRefF[h*128+d] * pkF[b*128+d]
 				}
 				if dot > 0 {
@@ -243,7 +243,7 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		}
 		// Check SuperGroupMax[0]
 		var cpuSG0 float32
-		for b := 0; b < 128; b++ {
+		for b := range 128 {
 			if cpuScores[b] > cpuSG0 {
 				cpuSG0 = cpuScores[b]
 			}
@@ -310,7 +310,7 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		}
 		var maxCoop2Diff float32
 		c2U32 := scoresCoop2.U32Slice()
-		for b := 0; b < nBlocks; b++ {
+		for b := range nBlocks {
 			g, inG := b/8, b%8
 			w := c2U32[g*4+inG/2]
 			var gpuSc float32
@@ -421,10 +421,10 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		}
 		sort.Slice(allB, func(i, j int) bool { return allB[i].s > allB[j].s })
 		chosenSet := make(map[uint32]bool, 512)
-		for i := 0; i < 512; i++ {
+		for i := range 512 {
 			chosenSet[chV3[i]] = true
 		}
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			if !chosenSet[uint32(allB[i].b)] {
 				t.Fatalf("TopKV3 missed top-%d block %d (score=%.3f)", i, allB[i].b, allB[i].s)
 			}
@@ -462,21 +462,21 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		vF := vIn.F32Slice()
 		qNWF := qNormW.F32Slice()
 		kNWF := kNormW.F32Slice()
-		for d := 0; d < 256; d++ {
+		for d := range 256 {
 			qNWF[d] = 1.0 + 0.001*float32(d)
 			kNWF[d] = 0.9 + 0.0015*float32(d)
 		}
-		for tok := 0; tok < T; tok++ {
-			for h := 0; h < 24; h++ {
+		for tok := range T {
+			for h := range 24 {
 				base := tok*24*512 + h*512
-				for d := 0; d < 256; d++ {
+				for d := range 256 {
 					qF[base+d] = float32(math.Sin(float64(tok*17+h*11+d*3))) * 0.5
 					qF[base+256+d] = float32(math.Cos(float64(tok*5+h*7+d))) * 0.4 // gate
 				}
 			}
-			for kvh := 0; kvh < 2; kvh++ {
+			for kvh := range 2 {
 				base := tok*512 + kvh*256
-				for d := 0; d < 256; d++ {
+				for d := range 256 {
 					kF[base+d] = float32(math.Sin(float64(tok*13+kvh*19+d*3))) * 0.5
 					vF[base+d] = float32(math.Cos(float64(tok*7+kvh*23+d*5))) * 0.6
 				}
@@ -545,20 +545,20 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 
 		var maxDiffF32, maxDiffF16, maxDiffS8 float32
 		invSqrt256 := float32(1.0 / math.Sqrt(256.0))
-		for tok := 0; tok < T; tok++ {
+		for tok := range T {
 			w := tok + 1
-			for h := 0; h < 24; h++ {
+			for h := range 24 {
 				kvh := h / 12
 				qBase := tok*24*512 + h*512
 				logits := make([]float64, w)
 				maxL := -1e30
-				for j := 0; j < w; j++ {
+				for j := range w {
 					vPage := j / 4
 					subCell := j & 3
 					ch := ((vPage*2 + kvh) << 2) | subCell
 					ks := kScF[ch]
 					var dot float64
-					for d := 0; d < 256; d++ {
+					for d := range 256 {
 						dot += float64(qF[qBase+d]) * float64(kBytes[ch*256+d]) * float64(ks)
 					}
 					logits[j] = dot * float64(invSqrt256)
@@ -568,13 +568,13 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 				}
 				var sumP float64
 				probs := make([]float64, w)
-				for j := 0; j < w; j++ {
+				for j := range w {
 					probs[j] = math.Exp(logits[j] - maxL)
 					sumP += probs[j]
 				}
-				for d := 0; d < 256; d++ {
+				for d := range 256 {
 					var acc float64
-					for j := 0; j < w; j++ {
+					for j := range w {
 						vPage := j / 4
 						subCell := j & 3
 						ch := ((vPage*2 + kvh) << 2) | subCell

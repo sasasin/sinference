@@ -30,8 +30,8 @@ func parseLLVMMCOutput(inst, stdout, stderr string, runErr error) CheckISAResult
 	if runErr == nil {
 		var enc string
 		for _, line := range strings.Split(stdout, "\n") {
-			if idx := strings.Index(line, "encoding:"); idx >= 0 {
-				enc = strings.TrimSpace(line[idx+len("encoding:"):])
+			if _, after, ok := strings.Cut(line, "encoding:"); ok {
+				enc = strings.TrimSpace(after)
 				break
 			}
 		}
@@ -43,8 +43,8 @@ func parseLLVMMCOutput(inst, stdout, stderr string, runErr error) CheckISAResult
 	}
 	errMsg := strings.TrimSpace(stderr)
 	for _, line := range strings.Split(errMsg, "\n") {
-		if idx := strings.Index(line, "error:"); idx >= 0 {
-			errMsg = strings.TrimSpace(line[idx+len("error:"):])
+		if _, after, ok := strings.Cut(line, "error:"); ok {
+			errMsg = strings.TrimSpace(after)
 			break
 		}
 	}

@@ -18,8 +18,8 @@ var testMMProjPath = testutil.MMProj()
 func makeSolidPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			img.Set(x, y, c)
 		}
 	}
@@ -75,11 +75,11 @@ func TestPhase16VisionGPUMRoPEE2E(t *testing.T) {
 	defer vis.Close()
 
 	eng, err := Load(Options{
-		Shard1Path:      testShard1,
-		Shard2Path:      testShard2,
-		PLEPath:      testPLE,
+		Shard1Path:       testShard1,
+		Shard2Path:       testShard2,
+		PLEPath:          testPLE,
 		MaxContextLength: 4096,
-		KVResidentCells: 4096,
+		KVResidentCells:  4096,
 	})
 	if err != nil {
 		t.Fatalf("engine.Load: %v", err)

@@ -155,9 +155,9 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 	}
 	gotS8 := unsafe.Slice((*int8)(bS8.Ptr), qRows*qCols)
 	gotSc := bSc.F32Slice()
-	for r := uint32(0); r < qRows; r++ {
+	for r := range qRows {
 		var maxErr float64
-		for c := uint32(0); c < qCols; c++ {
+		for c := range qCols {
 			recon := float32(gotS8[r*qCols+c]) * gotSc[r]
 			orig := f16BitsToF32(gotF16[r*qCols+c])
 			if d := math.Abs(float64(recon - orig)); d > maxErr {
@@ -177,10 +177,10 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 		t.Fatalf("QuantBlk256S8: %v", err)
 	}
 	nBlk := qCols / 256
-	for r := uint32(0); r < qRows; r++ {
-		for blk := uint32(0); blk < nBlk; blk++ {
+	for r := range qRows {
+		for blk := range nBlk {
 			sc := gotSc[r*nBlk+blk]
-			for c := uint32(0); c < 256; c++ {
+			for c := range uint32(256) {
 				recon := float32(gotS8[r*qCols+blk*256+c]) * sc
 				if d := math.Abs(float64(recon - srcF[r*qCols+blk*256+c])); d > float64(sc)*0.55+1e-4 {
 					t.Fatalf("QuantBlk256S8 r=%d blk=%d c=%d err=%f sc=%f", r, blk, c, d, sc)
@@ -196,10 +196,10 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("QuantBlk256F16S8: %v", err)
 	}
-	for r := uint32(0); r < qRows; r++ {
-		for blk := uint32(0); blk < nBlk; blk++ {
+	for r := range qRows {
+		for blk := range nBlk {
 			sc := gotSc[r*nBlk+blk]
-			for c := uint32(0); c < 256; c++ {
+			for c := range uint32(256) {
 				recon := float32(gotS8[r*qCols+blk*256+c]) * sc
 				orig := f16BitsToF32(gotF16[r*qCols+blk*256+c])
 				if d := math.Abs(float64(recon - orig)); d > float64(sc)*0.55+1e-4 {
@@ -239,8 +239,15 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 	bWSc, _ := ctx.AllocHostFine(uint64(gN * gBlk * 4))
 	bY, _ := ctx.AllocHostFine(uint64(gM * gN * 4))
 	defer func() {
-		bXS8.Free(); bWS8.Free(); bXF32.Free(); bWF32.Free()
-		bXF16.Free(); bWF16.Free(); bXSc.Free(); bWSc.Free(); bY.Free()
+		bXS8.Free()
+		bWS8.Free()
+		bXF32.Free()
+		bWF32.Free()
+		bXF16.Free()
+		bWF16.Free()
+		bXSc.Free()
+		bWSc.Free()
+		bY.Free()
 	}()
 
 	xs8 := unsafe.Slice((*int8)(bXS8.Ptr), gM*gK)
@@ -287,12 +294,12 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 		t.Fatalf("GemmS8_128x128_256: %v", err)
 	}
 	var maxDiff256 float64
-	for m := uint32(0); m < gM; m++ {
-		for n := uint32(0); n < gN; n++ {
+	for m := range gM {
+		for n := range gN {
 			var sum float32
-			for blk := uint32(0); blk < gBlk; blk++ {
+			for blk := range gBlk {
 				var acc int32
-				for k := uint32(0); k < 256; k++ {
+				for k := range uint32(256) {
 					acc += int32(xs8[m*gK+blk*256+k]) * int32(ws8[n*gK+blk*256+k])
 				}
 				sum += float32(acc) * (xsc[m*gBlk+blk] * wsc[n*gBlk+blk])
@@ -319,10 +326,10 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 		t.Fatalf("GemmFP16_F16X_128x128: %v", err)
 	}
 	var maxDiffF16 float64
-	for m := uint32(0); m < gM; m++ {
-		for n := uint32(0); n < gN; n++ {
+	for m := range gM {
+		for n := range gN {
 			var acc float32
-			for k := uint32(0); k < gK; k++ {
+			for k := range gK {
 				acc += f16BitsToF32(xf16[m*gK+k]) * f16BitsToF32(wf16[n*gK+k])
 			}
 			ref := acc * 0.5
@@ -345,8 +352,8 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 		}
 		// Set valid FP16 block scales (d = 0.05) at offset 208 of each 210B block
 		dBits := f32ToF16Bits(0.05)
-		for r := uint32(0); r < dRows; r++ {
-			for blk := uint32(0); blk < dCols/256; blk++ {
+		for r := range dRows {
+			for blk := range dCols / 256 {
 				off := r*q6RowBytes + blk*210 + 208
 				rawQ6[off] = byte(dBits)
 				rawQ6[off+1] = byte(dBits >> 8)
@@ -373,13 +380,13 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 		hScs := hOutSc.F32Slice()
 		deqRow := make([]float32, dCols)
 		var maxReconErr float64
-		for r := uint32(0); r < dRows; r++ {
+		for r := range dRows {
 			if err := quant.DequantizeRow(gguf.TypeQ6_K, rawQ6[r*q6RowBytes:(r+1)*q6RowBytes], deqRow); err != nil {
 				t.Fatalf("DequantizeRow Q6_K row %d: %v", r, err)
 			}
-			for blk := uint32(0); blk < dCols/256; blk++ {
+			for blk := range dCols / 256 {
 				sc := hScs[r*(dCols/256)+blk]
-				for c := uint32(0); c < 256; c++ {
+				for c := range uint32(256) {
 					recon := float32(hS8[r*dCols+blk*256+c]) * sc
 					d := math.Abs(float64(recon - deqRow[blk*256+c]))
 					if d > maxReconErr {

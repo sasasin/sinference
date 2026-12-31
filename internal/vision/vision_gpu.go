@@ -211,15 +211,9 @@ func (gs *gpuState) ensureWorkspace(ctx *hsa.Context, cfg *Config, nPatches int)
 		return nil
 	}
 	gs.destroyWorkspace()
-	capN := nPatches
-	if capN < 256 {
-		capN = 256
-	}
+	capN := max(nPatches, 256)
 	sm2 := cfg.SpatialMergeSize * cfg.SpatialMergeSize
-	capMerged := (capN + sm2 - 1) / sm2
-	if capMerged < 64 {
-		capMerged = 64
-	}
+	capMerged := max((capN+sm2-1)/sm2, 64)
 	D := uint64(cfg.HiddenDim)
 	FFN := uint64(cfg.FFNDim)
 	MD := uint64(cfg.HiddenDim * sm2)
@@ -410,7 +404,7 @@ func (e *Encoder) encodeImageGPU(rgbCHW []float32, w, h int) ([][]float32, error
 	}
 
 	outTokens := make([][]float32, mergedN)
-	for i := 0; i < mergedN; i++ {
+	for i := range mergedN {
 		tok := make([]float32, cfg.ProjDim)
 		copy(tok, gs.hOut[i*cfg.ProjDim:(i+1)*cfg.ProjDim])
 		outTokens[i] = tok

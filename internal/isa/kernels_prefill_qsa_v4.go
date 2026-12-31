@@ -33,9 +33,9 @@ func qsaBlockScorerS8CoopV4IRSpec() rdna4.KernelSpec {
 	vNextQSc := kb.DeclareLocal(ir.TF32, kb.CF0)
 
 	var accSc [2][2][8]ir.LocalVar
-	for tm := 0; tm < 2; tm++ {
-		for tn := 0; tn < 2; tn++ {
-			for e := 0; e < 8; e++ {
+	for tm := range 2 {
+		for tn := range 2 {
+			for e := range 8 {
 				accSc[tm][tn][e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 			}
 		}
@@ -92,7 +92,7 @@ func qsaBlockScorerS8CoopV4IRSpec() rdna4.KernelSpec {
 			bSafe := kb.Select(bOk, bGlob, kb.C0)
 			kv := kb.Select(bOk, kb.LoadVec4U32(kAddr, kb.IAdd(kb.IMul(bSafe, c9), kColV4)), cV4UZero)
 			smBase := kb.IAdd(kb.IMul(rLoc, c34), kColU32)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemK, kb.IAdd(smBase, kb.U32(wi)), kb.Extract(kv, wi))
 			}
 		}
@@ -120,7 +120,7 @@ func qsaBlockScorerS8CoopV4IRSpec() rdna4.KernelSpec {
 		{
 			qv0 := kb.Select(tOkQ, kb.LoadVec4U32(qAddr, qRowBaseV4), cV4UZero)
 			qv1 := kb.Select(tOkQ, kb.LoadVec4U32(qAddr, kb.IAdd(qRowBaseV4, kb.C4)), cV4UZero)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemQ, kb.IAdd(smQBase0, kb.U32(wi)), kb.Extract(qv0, wi))
 				kb.StoreShared(smemQ, kb.IAdd(smQBase1, kb.U32(wi)), kb.Extract(qv1, wi))
 			}
@@ -136,11 +136,11 @@ func qsaBlockScorerS8CoopV4IRSpec() rdna4.KernelSpec {
 		rmBase := kb.Shl(kb.Shr(lane, kb.C4), kb.C3)
 
 		var qRowOff [2]ir.Val
-		for tm := uint32(0); tm < 2; tm++ {
+		for tm := range uint32(2) {
 			qRowOff[tm] = kb.IMul(kb.IAdd(subMInWG, kb.U32(tm*16)), c34)
 		}
 		var kRowOff [2]ir.Val
-		for tn := uint32(0); tn < 2; tn++ {
+		for tn := range uint32(2) {
 			kRowOff[tn] = kb.IMul(kb.IAdd(subNInWG, kb.U32(tn*16)), c34)
 		}
 
@@ -158,34 +158,34 @@ func qsaBlockScorerS8CoopV4IRSpec() rdna4.KernelSpec {
 			})
 
 			var curC [2][2]ir.Val
-			for tm := 0; tm < 2; tm++ {
-				for tn := 0; tn < 2; tn++ {
+			for tm := range 2 {
+				for tn := range 2 {
 					curC[tm][tn] = kb.WMMAZero(ir.TMatC_S32)
 				}
 			}
-			for ks := uint32(0); ks < 8; ks++ {
+			for ks := range uint32(8) {
 				ksOff := kb.U32(ks * 4)
 				var mA [2]ir.Val
-				for tm := 0; tm < 2; tm++ {
+				for tm := range 2 {
 					mA[tm] = kb.WMMALoadSharedU32AsS8(ir.TMatA_S8, smemQ, kb.IAdd(qRowOff[tm], ksOff), c34, ir.WMMARowMajor)
 				}
 				var mB [2]ir.Val
-				for tn := 0; tn < 2; tn++ {
+				for tn := range 2 {
 					mB[tn] = kb.WMMALoadSharedU32AsS8(ir.TMatB_S8, smemK, kb.IAdd(kRowOff[tn], ksOff), c34, ir.WMMAColMajor)
 				}
-				for tm := 0; tm < 2; tm++ {
-					for tn := 0; tn < 2; tn++ {
+				for tm := range 2 {
+					for tn := range 2 {
 						curC[tm][tn] = kb.WMMAMulAdd(mA[tm], mB[tn], curC[tm][tn])
 					}
 				}
 			}
 
-			for tm := uint32(0); tm < 2; tm++ {
+			for tm := range uint32(2) {
 				tLocBase := kb.IAdd(subMInWG, kb.U32(tm*16))
-				for e := uint32(0); e < 8; e++ {
+				for e := range uint32(8) {
 					tLoc := kb.IAdd(tLocBase, kb.IAdd(rmBase, kb.U32(e)))
 					qScE := kb.LoadShared(smemSc, kb.IAdd(c128, tLoc))
-					for tn := uint32(0); tn < 2; tn++ {
+					for tn := range uint32(2) {
 						posS32 := kb.SMax(kb.WMMAExtract(curC[tm][tn], e), cS0)
 						prev := kb.LoadLocal(accSc[tm][tn][e])
 						kb.StoreLocal(accSc[tm][tn][e], kb.FMA(kb.S32ToF32(posS32), qScE, prev))
@@ -197,7 +197,7 @@ func qsaBlockScorerS8CoopV4IRSpec() rdna4.KernelSpec {
 				kb.WorkgroupBarrier()
 				nq0 := kb.LoadLocal(vNextQ0)
 				nq1 := kb.LoadLocal(vNextQ1)
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					kb.StoreShared(smemQ, kb.IAdd(smQBase0, kb.U32(wi)), kb.Extract(nq0, wi))
 					kb.StoreShared(smemQ, kb.IAdd(smQBase1, kb.U32(wi)), kb.Extract(nq1, wi))
 				}
@@ -214,7 +214,7 @@ func qsaBlockScorerS8CoopV4IRSpec() rdna4.KernelSpec {
 		var bGlobArr [2]ir.Val
 		var bOkArr [2]ir.Val
 		var bPairArr [2]ir.Val
-		for tn := uint32(0); tn < 2; tn++ {
+		for tn := range uint32(2) {
 			bLoc := kb.IAdd(subNInWG, kb.IAdd(kb.U32(tn*16), rnLane))
 			kScReg[tn] = kb.LoadShared(smemSc, bLoc)
 			bGlobArr[tn] = kb.IAdd(b0, bLoc)
@@ -223,14 +223,14 @@ func qsaBlockScorerS8CoopV4IRSpec() rdna4.KernelSpec {
 		}
 		isEvenLane := kb.IEq(kb.BitAnd(lane, kb.C1), kb.C0)
 
-		for tm := uint32(0); tm < 2; tm++ {
+		for tm := range uint32(2) {
 			tLocBase := kb.IAdd(subMInWG, kb.U32(tm*16))
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				tLoc := kb.IAdd(tLocBase, kb.IAdd(rmBase, kb.U32(e)))
 				tGlob := kb.IAdd(t0, tLoc)
 				nValidB := kb.Shr(kb.IAdd(kb.IAdd(basePos, tGlob), kb.C1), kb.C2)
 				tRowK := kb.IMul(tLoc, c66)
-				for tn := uint32(0); tn < 2; tn++ {
+				for tn := range uint32(2) {
 					sc := kb.FMul(kb.LoadLocal(accSc[tm][tn][e]), kScReg[tn])
 					causalOk := kb.LogAnd(bOkArr[tn], kb.ULt(bGlobArr[tn], nValidB))
 					clampedSc := kb.Select(causalOk, kb.FClamp(sc, kb.CF0, cfClampHi), kb.CF0)
@@ -528,7 +528,7 @@ func qsaTopKSelectV3IRSpec() rdna4.KernelSpec {
 			findThreshParallel := func(floorCtrlSlot uint32) {
 				revBase := kb.Shl(lid, kb.C3)
 				cSum := kb.C0
-				for k := uint32(0); k < 8; k++ {
+				for k := range uint32(8) {
 					bkt := kb.ISub(c2047, kb.IAdd(revBase, kb.U32(k)))
 					cSum = kb.IAdd(cSum, kb.LoadShared(smemHist, bkt))
 				}
@@ -540,7 +540,7 @@ func qsaTopKSelectV3IRSpec() rdna4.KernelSpec {
 				kb.WorkgroupBarrier()
 				wavePref := kb.C0
 				totAll := kb.C0
-				for w := uint32(0); w < 8; w++ {
+				for w := range uint32(8) {
 					cw := kb.U32(w)
 					wv := kb.LoadShared(smemCtrl, kb.IAdd(kb.C8, cw))
 					wavePref = kb.IAdd(wavePref, kb.Select(kb.ULt(cw, subID), wv, kb.C0))
@@ -666,7 +666,7 @@ func qsaTopKSelectV3IRSpec() rdna4.KernelSpec {
 								wCur := kb.Select(kb.ULt(wi, kb.C2), wLo, wHi)
 								vals := [2]ir.Val{kb.UnpackFP16Low(wCur), kb.UnpackFP16High(wCur)}
 								bPair := kb.IAdd(bStart, kb.Shl(wi, kb.C1))
-								for bp := uint32(0); bp < 2; bp++ {
+								for bp := range uint32(2) {
 									b := kb.IAdd(bPair, kb.U32(bp))
 									kb.If(kb.ULt(b, nValid), func() {
 										bkt := scoreToBkt(vals[bp])
@@ -716,7 +716,7 @@ func qsaTopKSelectV3IRSpec() rdna4.KernelSpec {
 									wCur := kb.Select(kb.ULt(wi, kb.C2), wLo, wHi)
 									vals := [2]ir.Val{kb.UnpackFP16Low(wCur), kb.UnpackFP16High(wCur)}
 									bPair := kb.IAdd(bStart, kb.Shl(wi, kb.C1))
-									for bp := uint32(0); bp < 2; bp++ {
+									for bp := range uint32(2) {
 										b := kb.IAdd(bPair, kb.U32(bp))
 										kb.If(kb.ULt(b, nValid), func() {
 											bkt := scoreToBkt(vals[bp])
@@ -776,7 +776,7 @@ func qsaTopKSelectV3IRSpec() rdna4.KernelSpec {
 									wCur := kb.Select(kb.ULt(wi, kb.C2), wLo, wHi)
 									vals := [2]ir.Val{kb.UnpackFP16Low(wCur), kb.UnpackFP16High(wCur)}
 									bPair := kb.IAdd(bStart, kb.Shl(wi, kb.C1))
-									for bp := uint32(0); bp < 2; bp++ {
+									for bp := range uint32(2) {
 										b := kb.IAdd(bPair, kb.U32(bp))
 										kb.If(kb.ULt(b, nValid), func() {
 											bkt := scoreToBkt(vals[bp])
@@ -821,7 +821,7 @@ func qsaTopKSelectV3IRSpec() rdna4.KernelSpec {
 												wCur := kb.Select(kb.ULt(wi, kb.C2), wLo, wHi)
 												vals := [2]ir.Val{kb.UnpackFP16Low(wCur), kb.UnpackFP16High(wCur)}
 												bitBase := kb.Shl(wi, kb.C1)
-												for bp := uint32(0); bp < 2; bp++ {
+												for bp := range uint32(2) {
 													bitIdx := kb.IAdd(bitBase, kb.U32(bp))
 													b := kb.IAdd(bStart, bitIdx)
 													kb.If(kb.ULt(b, nValid), func() {
@@ -852,7 +852,7 @@ func qsaTopKSelectV3IRSpec() rdna4.KernelSpec {
 							kb.WorkgroupBarrier()
 							wavePref := kb.C0
 							chunkTot := kb.C0
-							for w := uint32(0); w < 8; w++ {
+							for w := range uint32(8) {
 								cw := kb.U32(w)
 								wv := kb.LoadShared(smemCtrl, kb.IAdd(kb.C8, cw))
 								wavePref = kb.IAdd(wavePref, kb.Select(kb.ULt(cw, subID), wv, kb.C0))
@@ -865,7 +865,7 @@ func qsaTopKSelectV3IRSpec() rdna4.KernelSpec {
 								eqMask := kb.LoadLocal(vEqMask)
 								kb.StoreLocal(vEqRank, kb.IAdd(curEq, kb.IAdd(wavePref, inWave)))
 								bStart := kb.Shl(g, kb.C3)
-								for bitIdx := uint32(0); bitIdx < 8; bitIdx++ {
+								for bitIdx := range uint32(8) {
 									kb.If(kb.INe(kb.BitAnd(eqMask, kb.U32(1<<bitIdx)), kb.C0), func() {
 										rk := kb.LoadLocal(vEqRank)
 										kb.If(kb.ULt(rk, eqLimit), func() {

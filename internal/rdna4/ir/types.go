@@ -6,18 +6,18 @@ import "fmt"
 type Type uint8
 
 const (
-	TVoid Type = iota
-	TBool      // 1 SGPR (32-bit Wave32 lane bitmask)
-	TU16       // 1 VGPR (low 16 bits, 2 bytes in shared/global memory)
-	TU32       // 1 VGPR
-	TS32       // 1 VGPR
-	TU64       // 2 VGPRs (lo, hi)
-	TF32       // 1 VGPR
-	TF64       // 2 VGPRs (lo, hi)
-	TVec2F32   // 2 VGPRs
-	TVec2U32   // 2 VGPRs
-	TVec4F32   // 4 VGPRs
-	TVec4U32   // 4 VGPRs
+	TVoid    Type = iota
+	TBool         // 1 SGPR (32-bit Wave32 lane bitmask)
+	TU16          // 1 VGPR (low 16 bits, 2 bytes in shared/global memory)
+	TU32          // 1 VGPR
+	TS32          // 1 VGPR
+	TU64          // 2 VGPRs (lo, hi)
+	TF32          // 1 VGPR
+	TF64          // 2 VGPRs (lo, hi)
+	TVec2F32      // 2 VGPRs
+	TVec2U32      // 2 VGPRs
+	TVec4F32      // 4 VGPRs
+	TVec4U32      // 4 VGPRs
 
 	// RDNA4 (gfx1201) Wave32 16x16x16 WMMA tile types:
 	TMatA_S8   // 2 VGPRs (8 int8/lane)
@@ -258,18 +258,18 @@ const (
 	OpSubgroupBarrier
 
 	// RDNA4 16x16x16 WMMA ops
-	OpWMMALoadShared // ImmU32 = baseOff | (layout<<24), Args = [elemOffset, strideElems]
-	OpWMMALoadGlobal // ImmU32 = layout, Args = [baseU64, elemOffset, strideElems]
-	OpWMMAMulAdd     // Args = [matA, matB, matC]
+	OpWMMALoadShared  // ImmU32 = baseOff | (layout<<24), Args = [elemOffset, strideElems]
+	OpWMMALoadGlobal  // ImmU32 = layout, Args = [baseU64, elemOffset, strideElems]
+	OpWMMAMulAdd      // Args = [matA, matB, matC]
 	OpWMMAStoreShared // ImmU32 = baseOff | (layout<<24), Args = [elemOffset, strideElems, matC]
 	OpWMMAStoreGlobal // ImmU32 = layout, Args = [baseU64, elemOffset, strideElems, matC]
-	OpWMMAExtract    // ImmU32 = elemIdx (0..7), Args = [matC]
-	OpWMMAInsert     // ImmU32 = elemIdx (0..7), Args = [matC, scalarVal]
-	OpWMMAZero       // zero-initialized accumulator
+	OpWMMAExtract     // ImmU32 = elemIdx (0..7), Args = [matC]
+	OpWMMAInsert      // ImmU32 = elemIdx (0..7), Args = [matC, scalarVal]
+	OpWMMAZero        // zero-initialized accumulator
 
 	// Structured Control Flow
-	OpIf       // Args[0] = cond(TBool), Then = []Inst, Else = []Inst
-	OpLoop     // Cond = []Inst (produces CondVal), Body = []Inst, Step = []Inst
+	OpIf   // Args[0] = cond(TBool), Then = []Inst, Else = []Inst
+	OpLoop // Cond = []Inst (produces CondVal), Body = []Inst, Step = []Inst
 	OpBreak
 	OpContinue
 	OpReturn

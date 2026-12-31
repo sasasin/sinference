@@ -133,8 +133,8 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 		gotQ := unsafe.Slice((*int16)(bQ16.Ptr), len(src))
 		gotSc := bSc.F32Slice()
 		maxErr := float32(0)
-		for r := 0; r < rows; r++ {
-			for c := 0; c < cols; c++ {
+		for r := range rows {
+			for c := range cols {
 				recV := float32(gotQ[r*cols+c]) * gotSc[r*(cols/32)+c/32]
 				diff := float32(math.Abs(float64(recV - src[r*cols+c])))
 				if diff > maxErr {
@@ -171,14 +171,14 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 
 		gotEID := unsafe.Slice((*uint32)(bEID.Ptr), T*10)
 		gotWt := bWt.F32Slice()
-		for tok := 0; tok < T; tok++ {
+		for tok := range T {
 			row := append([]float32(nil), logits[tok*512:(tok+1)*512]...)
 			var refID [10]uint32
 			var refV [10]float32
-			for k := 0; k < 10; k++ {
+			for k := range 10 {
 				bestI := 0
 				bestV := float32(-math.MaxFloat32)
-				for e := 0; e < 512; e++ {
+				for e := range 512 {
 					if row[e] > bestV {
 						bestV = row[e]
 						bestI = e
@@ -189,10 +189,10 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 				row[bestI] = -math.MaxFloat32
 			}
 			var sumE float64
-			for k := 0; k < 10; k++ {
+			for k := range 10 {
 				sumE += math.Exp(float64(refV[k] - refV[0]))
 			}
-			for k := 0; k < 10; k++ {
+			for k := range 10 {
 				if gotEID[tok*10+k] != refID[k] {
 					t.Fatalf("tok %d top%d: got EID=%d want %d", tok, k, gotEID[tok*10+k], refID[k])
 				}
@@ -249,9 +249,9 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 
 		gotDot := bDot.F32Slice()
 		maxDiff := 0.0
-		for tok := 0; tok < T; tok++ {
+		for tok := range T {
 			var acc float64
-			for d := 0; d < D; d++ {
+			for d := range D {
 				av := float64(a[tok*D+d])
 				bv := float64(b[tok*D+d])
 				swi := (av / (1.0 + math.Exp(-av))) * bv
@@ -311,10 +311,10 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 		gotY2 := unsafe.Slice((*uint16)(bY2.Ptr), M*320)
 		gotI2 := bI2.F32Slice()
 		maxDown1, maxDown2, maxInj1, maxInj2 := 0.0, 0.0, 0.0, 0.0
-		for m := 0; m < M; m++ {
-			for n := 0; n < 324; n++ {
+		for m := range M {
+			for n := range 324 {
 				var dot float64
-				for k := 0; k < K; k++ {
+				for k := range K {
 					dot += float64(xF32[m*K+k]) * float64(wF32[n*K+k])
 				}
 				if n < 320 {
@@ -385,14 +385,14 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 		gotOut := unsafe.Slice((*uint16)(bOut.Ptr), T*C)
 		gotHist := bHist.F32Slice()
 		maxConvErr := 0.0
-		for tok := 0; tok < T; tok++ {
-			for h := 0; h < 80; h++ {
+		for tok := range T {
+			for h := range 80 {
 				var vals [128]float64
 				var sq float64
-				for d := 0; d < 128; d++ {
+				for d := range 128 {
 					ch := h*128 + d
 					var acc float64
-					for tap := 0; tap < 4; tap++ {
+					for tap := range 4 {
 						pos := tok + tap
 						var tv float64
 						if pos < 3 {
@@ -410,7 +410,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 				if h < 32 {
 					inv = 1.0 / math.Sqrt(sq+1e-6)
 				}
-				for d := 0; d < 128; d++ {
+				for d := range 128 {
 					ch := h*128 + d
 					want := vals[d] * inv
 					got := float64(f16BitsToF32(gotOut[tok*C+ch]))
@@ -421,8 +421,8 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 			}
 		}
 		maxHistErr := 0.0
-		for j := 0; j < 3; j++ {
-			for ch := 0; ch < C; ch++ {
+		for j := range 3 {
+			for ch := range C {
 				want := inF32[(T-3+j)*C+ch]
 				if diff := math.Abs(float64(gotHist[j*C+ch] - want)); diff > maxHistErr {
 					maxHistErr = diff
@@ -442,23 +442,23 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 		const nHeads = 48
 		qkvF16 := make([]uint16, T*10240)
 		qkvF32 := make([]float32, T*10240)
-		for tok := 0; tok < T; tok++ {
-			for h := 0; h < 32; h++ {
+		for tok := range T {
+			for h := range 32 {
 				var sq float64
 				tmp := make([]float64, 128)
-				for d := 0; d < 128; d++ {
+				for d := range 128 {
 					tmp[d] = rng.NormFloat64()
 					sq += tmp[d] * tmp[d]
 				}
 				inv := 1.0 / math.Sqrt(sq+1e-6)
-				for d := 0; d < 128; d++ {
+				for d := range 128 {
 					idx := tok*10240 + h*128 + d
 					qkvF16[idx] = f32ToF16Bits(float32(tmp[d] * inv))
 					qkvF32[idx] = f16BitsToF32(qkvF16[idx])
 				}
 			}
 			for h := 32; h < 80; h++ {
-				for d := 0; d < 128; d++ {
+				for d := range 128 {
 					idx := tok*10240 + h*128 + d
 					qkvF16[idx] = f32ToF16Bits(float32(rng.NormFloat64() * 0.25))
 					qkvF32[idx] = f16BitsToF32(qkvF16[idx])
@@ -551,7 +551,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 		for _, h := range []int{0, 1, 17} {
 			gIdx := h & 15
 			S := make([]float64, 128*128)
-			for tok := 0; tok < T; tok++ {
+			for tok := range T {
 				aRaw := float64(alpha[tok*nHeads+h] + dtBias[h])
 				sp := aRaw
 				if aRaw <= 20 {
@@ -564,15 +564,15 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 				vOff := tok*10240 + 4096 + h*128
 				var o [128]float64
 				var sq float64
-				for vi := 0; vi < 128; vi++ {
+				for vi := range 128 {
 					var kv float64
-					for ki := 0; ki < 128; ki++ {
+					for ki := range 128 {
 						S[ki*128+vi] *= dec
 						kv += S[ki*128+vi] * float64(qkvF32[kOff+ki])
 					}
 					delta := (float64(qkvF32[vOff+vi]) - kv) * bet
 					var ov float64
-					for ki := 0; ki < 128; ki++ {
+					for ki := range 128 {
 						S[ki*128+vi] += float64(qkvF32[kOff+ki]) * delta
 						ov += S[ki*128+vi] * float64(qkvF32[qOff+ki])
 					}
@@ -580,7 +580,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 					sq += o[vi] * o[vi]
 				}
 				invRMS := 1.0 / math.Sqrt(sq/128.0+1e-6)
-				for vi := 0; vi < 128; vi++ {
+				for vi := range 128 {
 					idx := tok*6144 + h*128 + vi
 					want := o[vi] * invRMS * float64(normW[vi]) / (1.0 + math.Exp(-float64(zBuf[idx])))
 					gotF16 := float64(f16BitsToF32(gotOutF16[idx]))
@@ -597,7 +597,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 					}
 				}
 			}
-			for i := 0; i < 128*128; i++ {
+			for i := range 128 * 128 {
 				if d := math.Abs(float64(gotState[h*16384+i]) - S[i]); d > maxStErr {
 					maxStErr = d
 				}
@@ -641,12 +641,12 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 		xS8 := unsafe.Slice((*int8)(bXS8.Ptr), M*K)
 		xSc := bXSc.F32Slice()
 		bkt := bBucket.U32Slice()
-		for m := 0; m < M; m++ {
+		for m := range M {
 			bkt[m] = uint32(m)
-			for blk := 0; blk < K/256; blk++ {
+			for blk := range K / 256 {
 				sc := float32(0.01 + 0.02*rng.Float64())
 				xSc[m*(K/256)+blk] = sc
-				for d := 0; d < 256; d++ {
+				for d := range 256 {
 					q := int8(rng.Intn(255) - 127)
 					xS8[m*K+blk*256+d] = q
 					xF[m*K+blk*256+d] = float32(q) * sc
@@ -675,7 +675,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 			}
 			// Set safe non-NaN/small FP16 scales in every block header!
 			f16Scale := f32ToF16Bits(0.02)
-			for r := 0; r < rows; r++ {
+			for r := range rows {
 				rowB := raw[r*rb : (r+1)*rb]
 				var bs int
 				switch typ {
@@ -694,7 +694,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 				}
 			}
 			wf := make([]float32, rows*cols)
-			for r := 0; r < rows; r++ {
+			for r := range rows {
 				if err := quant.DequantizeRow(typ, raw[r*rb:(r+1)*rb], wf[r*cols:(r+1)*cols]); err != nil {
 					t.Fatalf("DequantizeRow(%s): %v", typ, err)
 				}
@@ -739,7 +739,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 			jobs[0] = MoEGroupJob{BDAGate: bG.Addr, BDAUp: bU.Addr, TokOff: 0, TokCnt: uint32(tc.mCnt), OutOff: 0}
 			nTiles := (tc.mCnt + tc.mTile - 1) / tc.mTile
 			tmap := bTile.U32Slice()
-			for ti := 0; ti < nTiles; ti++ {
+			for ti := range nTiles {
 				tmap[ti*2] = 0
 				tmap[ti*2+1] = uint32(ti * tc.mTile)
 			}
@@ -763,9 +763,9 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 			var dot, na, nb float64
 			nBlk := N / tc.quantBlk
 			for m := 0; m < tc.mCnt; m++ {
-				for n := 0; n < N; n++ {
+				for n := range N {
 					var g, u float64
-					for k := 0; k < K; k++ {
+					for k := range K {
 						xv := float64(xF[m*K+k])
 						g += xv * float64(wG[n*K+k])
 						u += xv * float64(wU[n*K+k])
@@ -816,7 +816,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 			dnXF := make([]float32, tc.mCnt*K)
 			nBlk := K / tc.quantBlk
 			for m := 0; m < tc.mCnt; m++ {
-				for blk := 0; blk < nBlk; blk++ {
+				for blk := range nBlk {
 					sc := float32(0.01 + 0.02*rng.Float64())
 					dnXSc[m*nBlk+blk] = sc
 					for d := 0; d < tc.quantBlk; d++ {
@@ -831,7 +831,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 			jobs[0] = MoEGroupJob{BDADown: bD.Addr, TokOff: 0, TokCnt: uint32(tc.mCnt), OutOff: 0}
 			nTiles := (tc.mCnt + tc.mTile - 1) / tc.mTile
 			tmap := bTile.U32Slice()
-			for ti := 0; ti < nTiles; ti++ {
+			for ti := range nTiles {
 				tmap[ti*2] = 0
 				tmap[ti*2+1] = uint32(ti * tc.mTile)
 			}
@@ -850,9 +850,9 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 			gotF16 := unsafe.Slice((*uint16)(bDnOut.Ptr), tc.mCnt*N)
 			var dot, na, nb float64
 			for m := 0; m < tc.mCnt; m++ {
-				for n := 0; n < N; n++ {
+				for n := range N {
 					var want float64
-					for k := 0; k < K; k++ {
+					for k := range K {
 						want += float64(dnXF[m*K+k]) * float64(wD[n*K+k])
 					}
 					got := float64(f16BitsToF32(gotF16[m*N+n]))

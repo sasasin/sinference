@@ -76,7 +76,7 @@ func BuildSealKVCodebookL10() (f32 [1024]float32, bf16Bytes [2048]byte) {
 	)
 	var h [nStates]int
 	var hSorted [nStates]int
-	for w := 0; w < nStates; w++ {
+	for w := range nStates {
 		hv := (((w * a0) & 0xFFFF) >> 10) + (((w * a1) & 0xFFFF) >> 10)
 		h[w] = hv
 		hSorted[w] = hv
@@ -84,13 +84,13 @@ func BuildSealKVCodebookL10() (f32 [1024]float32, bf16Bytes [2048]byte) {
 	sort.Ints(hSorted[:])
 
 	var cdfLo, cdfHi [size]float64
-	for idx := 0; idx < size; idx++ {
+	for idx := range size {
 		lo := sort.SearchInts(hSorted[:], idx)
 		hi := sort.SearchInts(hSorted[:], idx+1)
 		cdfLo[idx] = float64(lo) / float64(nStates)
 		cdfHi[idx] = float64(hi) / float64(nStates)
 	}
-	for i := 0; i < size/2; i++ {
+	for i := range size / 2 {
 		j := size - 1 - i
 		newLo := (cdfLo[i] + 1.0 - cdfHi[j]) * 0.5
 		newHi := (cdfHi[i] + 1.0 - cdfLo[j]) * 0.5
@@ -105,20 +105,20 @@ func BuildSealKVCodebookL10() (f32 [1024]float32, bf16Bytes [2048]byte) {
 		m := i & ((1 << M) - 1)
 		grid[i] = math.Ldexp(float64((1<<M)+m), e-M)
 	}
-	for i := 0; i < (1 << M); i++ {
+	for i := range 1 << M {
 		grid[i] = math.Ldexp(grid[1<<M]*float64(i), -M)
 	}
 	grid[127] = math.NaN()
-	for i := 0; i < 128; i++ {
+	for i := range 128 {
 		grid[128+i] = -grid[i]
 	}
 
 	var table [tableSize]int
-	for i := 0; i < tableSize; i++ {
+	for i := range tableSize {
 		v := sealConditionalMean(cdfLo[i], cdfHi[i]) * 2.0
 		bestIdx := 0
 		bestDist := math.Inf(1)
-		for g := 0; g < 256; g++ {
+		for g := range 256 {
 			if math.IsNaN(grid[g]) {
 				continue
 			}
@@ -131,7 +131,7 @@ func BuildSealKVCodebookL10() (f32 [1024]float32, bf16Bytes [2048]byte) {
 		table[i] = bestIdx
 	}
 
-	for w := 0; w < nStates; w++ {
+	for w := range nStates {
 		var val float64
 		if h[w] < tableSize {
 			val = grid[table[h[w]]]

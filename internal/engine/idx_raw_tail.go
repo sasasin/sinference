@@ -98,7 +98,7 @@ func (rt *idxRawTail) PrunePooled(committedNKV, compressRatio int, detach bool) 
 		return
 	}
 	rem := len(rt.rows) - drop
-	for i := 0; i < rem; i++ {
+	for i := range rem {
 		row := rt.rows[drop+i]
 		if detach && row != nil {
 			cp := make([]float32, len(row))

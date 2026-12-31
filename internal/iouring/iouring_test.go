@@ -131,7 +131,7 @@ func TestPLEReaderCompactLargeBatchAccuracyAndSpeed(t *testing.T) {
 	const nRows = 16384 * 16
 	rows := make([]uint64, nRows)
 	state := uint64(0x123456789abcdef0)
-	for i := 0; i < nRows; i++ {
+	for i := range nRows {
 		if i%5 == 0 {
 			// Inject frequent/repeated rows + adjacent rows sharing 4 KiB pages
 			rows[i] = uint64((i * 7) % 16384)
@@ -145,7 +145,7 @@ func TestPLEReaderCompactLargeBatchAccuracyAndSpeed(t *testing.T) {
 	var uRaw []byte
 	var mapIdx []uint32
 	var uCnt int
-	for run := 0; run < 2; run++ {
+	for run := range 2 {
 		t0 := time.Now()
 		uRaw, mapIdx, uCnt, err = pr.ReadRowsCompact(rows)
 		if err != nil {
@@ -156,7 +156,7 @@ func TestPLEReaderCompactLargeBatchAccuracyAndSpeed(t *testing.T) {
 
 	// Spot-check 64 rows across boundaries and coalesced pages against pread
 	ref := make([]byte, rb)
-	for k := 0; k < 64; k++ {
+	for k := range 64 {
 		idx := (k * 4093) % nRows
 		u := int(mapIdx[idx])
 		off := int64(ti.FileOffset + rows[idx]*rb)

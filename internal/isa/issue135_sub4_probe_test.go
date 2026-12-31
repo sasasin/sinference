@@ -24,7 +24,7 @@ func buildFmaMixProbeKernel(useMix bool, iters uint32) rdna4.KernelSpec {
 	a.VMovB32(6, rdna4.SImm(0))
 	a.VMovB32(7, rdna4.SImm(0))
 
-	for i := uint32(0); i < iters; i++ {
+	for range iters {
 		if useMix {
 			a.VFmaMixF32Lo16(6, rdna4.VReg(2), rdna4.VReg(3), rdna4.VReg(6))
 			a.VFmaMixF32Hi16(7, rdna4.VReg(2), rdna4.VReg(4), rdna4.VReg(7))
@@ -68,7 +68,7 @@ func buildVPkF16ProbeKernel(usePacked bool, iters uint32) rdna4.KernelSpec {
 
 	if usePacked {
 		a.VMovB32(4, rdna4.SImm(0))
-		for i := uint32(0); i < iters; i++ {
+		for range iters {
 			a.VPkFmaF16(4, rdna4.VReg(2), rdna4.VReg(3), rdna4.VReg(4))
 		}
 		a.VCvtF32F16E64(6, rdna4.VReg(4), false)
@@ -81,7 +81,7 @@ func buildVPkF16ProbeKernel(usePacked bool, iters uint32) rdna4.KernelSpec {
 		a.VCvtF32F16E64(7, rdna4.VReg(3), true)
 		a.VMovB32(8, rdna4.SImm(0))
 		a.VMovB32(9, rdna4.SImm(0))
-		for i := uint32(0); i < iters; i++ {
+		for range iters {
 			a.VFmacF32(8, rdna4.VReg(4), 6)
 			a.VFmacF32(9, rdna4.VReg(5), 7)
 		}
@@ -124,7 +124,7 @@ func buildSALUFloatProbeKernel(useSALU bool, iters uint32) rdna4.KernelSpec {
 		a.SCvtF32F16(10, 8)
 		a.SMulF32(10, 10, 9)
 		a.SMovB32(11, rdna4.SImm(0))
-		for i := uint32(0); i < iters; i++ {
+		for range iters {
 			a.SFmacF32(11, 10, 9)
 			a.VFmacF32(4, rdna4.VReg(2), 3)
 		}
@@ -134,7 +134,7 @@ func buildSALUFloatProbeKernel(useSALU bool, iters uint32) rdna4.KernelSpec {
 		a.VCvtF32F16E64(5, rdna4.VReg(5), false)
 		a.VMulF32(5, 9, 5)
 		a.VMovB32(6, rdna4.SImm(0))
-		for i := uint32(0); i < iters; i++ {
+		for range iters {
 			a.VFmacF32(6, 9, 5)
 			a.VFmacF32(4, rdna4.VReg(2), 3)
 		}
@@ -200,7 +200,7 @@ func TestProbeIssue135Sub4(t *testing.T) {
 
 	// 1. v_fma_mix_f32 probe (lo/hi packed FP16x2 weights x FP32 activations)
 	srcU32 := unsafe.Slice((*uint32)(src.Ptr), numWG*32*4)
-	for i := 0; i < numWG*32; i++ {
+	for i := range numWG * 32 {
 		wLo := uint32(f32ToF16Bits(0.25))
 		wHi := uint32(f32ToF16Bits(0.5))
 		srcU32[i*4+0] = wLo | (wHi << 16)
@@ -232,7 +232,7 @@ func TestProbeIssue135Sub4(t *testing.T) {
 			t.Fatal(err)
 		}
 		bS, oS := dstB.F32Slice(), dstO.F32Slice()
-		for i := 0; i < numWG*32; i++ {
+		for i := range numWG * 32 {
 			if bS[i*4] != oS[i*4] {
 				t.Fatalf("fmamix mismatch iters=%d i=%d: base=%v opt=%v", iters, i, bS[i*4], oS[i*4])
 			}
@@ -245,7 +245,7 @@ func TestProbeIssue135Sub4(t *testing.T) {
 	}
 
 	// 2. VPkFmaF16 probe
-	for i := 0; i < numWG*32; i++ {
+	for i := range numWG * 32 {
 		a0 := uint32(f32ToF16Bits(0.5))
 		a1 := uint32(f32ToF16Bits(0.25))
 		b0 := uint32(f32ToF16Bits(0.125))
@@ -275,7 +275,7 @@ func TestProbeIssue135Sub4(t *testing.T) {
 		}
 		bS, oS := dstB.F32Slice(), dstO.F32Slice()
 		var maxD float64
-		for i := 0; i < numWG*32; i++ {
+		for i := range numWG * 32 {
 			if d := math.Abs(float64(bS[i*2] - oS[i*2])); d > maxD {
 				maxD = d
 			}
@@ -311,7 +311,7 @@ func TestProbeIssue135Sub4(t *testing.T) {
 			t.Fatal(err)
 		}
 		bS, oS := dstB.F32Slice(), dstO.F32Slice()
-		for i := 0; i < numWG*32; i++ {
+		for i := range numWG * 32 {
 			if bS[i] != oS[i] {
 				t.Fatalf("saluf mismatch iters=%d i=%d: base=%v opt=%v", iters, i, bS[i], oS[i])
 			}

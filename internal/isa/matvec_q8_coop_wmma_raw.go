@@ -188,7 +188,7 @@ func BuildMatVecQ8SoACoopV4WMMARawSpec() rdna4.KernelSpec {
 	a.VAddNcU32(vT2, sTmp0, vT2)
 	a.VMadU32U24Lit(vRdOff, rdna4.VReg(vT3), rowStride, rdna4.VReg(vT2))
 
-	for r := uint32(0); r < 8; r++ {
+	for r := range uint32(8) {
 		a.VMovB32(r, rdna4.SImm(0))
 	}
 
@@ -203,8 +203,8 @@ func BuildMatVecQ8SoACoopV4WMMARawSpec() rdna4.KernelSpec {
 	emitDequant128 := func(vQ, vD uint32, ldsOff uint16) {
 		a.VCvtF32F16E64(vD, rdna4.VReg(vD), false)
 		a.VAndB32(vD, rdna4.VReg(vMask), vD)
-		for half := uint32(0); half < 2; half++ {
-			for dw := uint32(0); dw < 2; dw++ {
+		for half := range uint32(2) {
+			for dw := range uint32(2) {
 				w := half*2 + dw
 				a.VBfeI32(vT0, rdna4.VReg(vQ+w), rdna4.SImm(0), rdna4.SImm(8))
 				a.VBfeI32(vT1, rdna4.VReg(vQ+w), rdna4.SImm(8), rdna4.SImm(8))
@@ -274,11 +274,11 @@ func BuildMatVecQ8SoACoopV4WMMARawSpec() rdna4.KernelSpec {
 	a.Label("x0_wait0")
 	a.SWaitLoadCnt(0)
 	a.Label("x0_waitd")
-	for p := uint32(0); p < 4; p++ {
+	for p := range uint32(4) {
 		a.VCvtPkRtzF16F32(vPack4+p, rdna4.VReg(vPongA+p*2), vPongA+p*2+1)
 	}
 	a.DSStoreB128(vSmWrX, vPack4, 0)
-	for p := uint32(0); p < 4; p++ {
+	for p := range uint32(4) {
 		a.VCvtPkRtzF16F32(vPack4+p, rdna4.VReg(vPingA+p*2), vPingA+p*2+1)
 	}
 	a.DSStoreB128(vSmWrX, vPack4, 16)
@@ -290,11 +290,11 @@ func BuildMatVecQ8SoACoopV4WMMARawSpec() rdna4.KernelSpec {
 	a.GlobalLoadB128(vPingA+0, vXOff, sCurXLo, 544)
 	a.GlobalLoadB128(vPingA+4, vXOff, sCurXLo, 560)
 	a.SWaitLoadCnt(0)
-	for p := uint32(0); p < 4; p++ {
+	for p := range uint32(4) {
 		a.VCvtPkRtzF16F32(vPack4+p, rdna4.VReg(vPongA+p*2), vPongA+p*2+1)
 	}
 	a.DSStoreB128(vSmWrX, vPack4, 256)
-	for p := uint32(0); p < 4; p++ {
+	for p := range uint32(4) {
 		a.VCvtPkRtzF16F32(vPack4+p, rdna4.VReg(vPingA+p*2), vPingA+p*2+1)
 	}
 	a.DSStoreB128(vSmWrX, vPack4, 272)
@@ -333,7 +333,7 @@ func BuildMatVecQ8SoACoopV4WMMARawSpec() rdna4.KernelSpec {
 	a.SCmpEqU32(sHasNext, rdna4.SImm(0))
 	a.SCBranchSCC1("k_done")
 	a.SWaitLoadCnt(0)
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		a.VMovB32(vCurQ0+i, rdna4.VReg(vPrefQ0+i))
 		a.VMovB32(vCurQ1+i, rdna4.VReg(vPrefQ1+i))
 	}
@@ -368,7 +368,7 @@ func BuildMatVecQ8SoACoopV4WMMARawSpec() rdna4.KernelSpec {
 	a.DSLoadB128(vPrefQ0+0, vT1, 2048)
 	a.DSLoadB128(vPrefQ0+4, vT1, 2064)
 	a.SWaitDSCnt(0)
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		a.VAddF32(e, rdna4.VReg(e), vPingA+e)
 		a.VAddF32(vPongA+e, rdna4.VReg(vPongA+e), vPrefQ0+e)
 		a.VAddF32(e, rdna4.VReg(e), vPongA+e)
@@ -386,7 +386,7 @@ func BuildMatVecQ8SoACoopV4WMMARawSpec() rdna4.KernelSpec {
 
 	a.VMulLoU32(vT4, rdna4.VReg(vT2), sRowsBytes)
 
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		a.VAddNcU32(vT1, rdna4.SImm(e), vT3)
 		a.VCmpGtU32(sRows, vT1)
 		a.SAndSaveExecB32(sTOkMask, rdna4.RegVccLo)

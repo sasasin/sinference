@@ -133,7 +133,7 @@ func TestProbeIssue135Sub6_HSAFillAndBatchCopy(t *testing.T) {
 			dsts := make([]unsafe.Pointer, n)
 			srcs := make([]unsafe.Pointer, n)
 			sizes := make([]uint64, n)
-			for i := 0; i < n; i++ {
+			for i := range n {
 				off := uint64(i) * stride
 				srcs[i] = unsafe.Add(hostPat.Ptr, off)
 				dsts[i] = unsafe.Add(vram.Ptr, off)
@@ -149,7 +149,7 @@ func TestProbeIssue135Sub6_HSAFillAndBatchCopy(t *testing.T) {
 			if err := sig.WaitZero(2_000_000_000, true); err != nil {
 				t.Fatalf("BatchCopyLinear(n=%d sz=%d) WaitZero: %v", n, sz, err)
 			}
-			for i := 0; i < n; i++ {
+			for i := range n {
 				off := uint64(i) * stride
 				if err := ctx.SDMACopySync(unsafe.Add(hostChk.Ptr, off), false, unsafe.Add(vram.Ptr, off), true, sz, eng); err != nil {
 					t.Fatal(err)
@@ -175,7 +175,7 @@ func TestProbeIssue135Sub6_HSAFillAndBatchCopy(t *testing.T) {
 
 				sig.StoreRelease(int64(n))
 				t1 := time.Now()
-				for i := 0; i < n; i++ {
+				for i := range n {
 					if err := ctx.SDMACopyAsync(dsts[i], true, srcs[i], false, sizes[i], eng, nil, sig); err != nil {
 						t.Fatal(err)
 					}
@@ -310,7 +310,7 @@ func TestProbeIssue135Sub6_PM4CopyDataAndDmaData(t *testing.T) {
 		// Immediate fill -> vramDst
 		rec.Reset()
 		dmaFillCtrl := uint32(2<<29) | uint32(3<<20) | uint32(1<<31) // SRC_SEL=DATA(2), DST_SEL=L2(3), CP_SYNC=1
-		dmaCmd := uint32(1<<30) | uint32(sz)                        // RAW_WAIT | BYTE_COUNT
+		dmaCmd := uint32(1<<30) | uint32(sz)                         // RAW_WAIT | BYTE_COUNT
 		rec.emit(
 			pm4Pkt3(pkt3DmaData, 6),
 			dmaFillCtrl,

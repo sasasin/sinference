@@ -17,7 +17,7 @@ func TestPhase14YaRNFormulaUnit(t *testing.T) {
 	if math.Abs(float64(mscaleNative)-1.0) > 1e-6 {
 		t.Fatalf("native mscale=%v, want 1.0", mscaleNative)
 	}
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		want := float32(1.0 / math.Pow(1e7, float64(2*i)/64.0))
 		if math.Abs(float64(baseFreq[i]-want)) > float64(want)*1e-5 {
 			t.Fatalf("native invFreq[%d]=%g, want %g", i, baseFreq[i], want)
@@ -76,7 +76,7 @@ func TestPhase14YaRNFormulaUnit(t *testing.T) {
 	}
 	ks.Reset(nil)
 	ks.BeginPinGroup()
-	for p := int32(0); p < 8; p++ {
+	for p := range int32(8) {
 		s, miss := ks.PinOrAlloc(p)
 		if !miss || s != p {
 			t.Fatalf("direct alloc p=%d -> slot=%d miss=%v", p, s, miss)
@@ -86,7 +86,7 @@ func TestPhase14YaRNFormulaUnit(t *testing.T) {
 	for p := int32(8); p < 40; p++ {
 		if p%8 == 0 {
 			ks.BeginPinGroup()
-			for pin := int32(0); pin < 8; pin++ {
+			for pin := range int32(8) {
 				if s, miss := ks.PinOrAlloc(pin); miss || s != pin {
 					t.Fatalf("pinned page %d evicted! slot=%d miss=%v", pin, s, miss)
 				}
@@ -94,12 +94,12 @@ func TestPhase14YaRNFormulaUnit(t *testing.T) {
 		}
 		ks.PinOrAlloc(p)
 	}
-	for p := int32(0); p < 8; p++ {
+	for p := range int32(8) {
 		if ks.pageToSlot[p] != p || ks.hPageToSlot[p] != p {
 			t.Fatalf("pinned page %d lost mapping: shadow=%d hw=%d", p, ks.pageToSlot[p], ks.hPageToSlot[p])
 		}
 	}
-	for s := 0; s < resP; s++ {
+	for s := range resP {
 		lp := ks.slotToPage[s]
 		if lp >= 0 && (ks.pageToSlot[lp] != int32(s) || ks.hPageToSlot[lp] != int32(s)) {
 			t.Fatalf("slot %d -> page %d inconsistent with pageToSlot=%d/%d", s, lp, ks.pageToSlot[lp], ks.hPageToSlot[lp])
@@ -132,7 +132,7 @@ func buildNeedleHaystackPrompt(needleCode string, targetChars int) string {
 	sec := 1
 	for sb.Len() < targetChars {
 		sb.WriteString(fmt.Sprintf("Section %d (Log #%05d): ", sec, sec*17+3))
-		for j := 0; j < 4; j++ {
+		for j := range 4 {
 			sb.WriteString(topics[(sec+j)%len(topics)])
 			sb.WriteByte(' ')
 		}
@@ -158,13 +158,13 @@ func klDivAndTop1(ref, cand []float32) (kl float64, top1Ref, top1Cand int) {
 		}
 	}
 	var sumR, sumC float64
-	for i := 0; i < n; i++ {
+	for i := range n {
 		sumR += math.Exp(float64(ref[i]) - maxR)
 		sumC += math.Exp(float64(cand[i]) - maxC)
 	}
 	logSumR := maxR + math.Log(sumR)
 	logSumC := maxC + math.Log(sumC)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		logP := float64(ref[i]) - logSumR
 		logQ := float64(cand[i]) - logSumC
 		p := math.Exp(logP)
@@ -189,7 +189,7 @@ func TestPhase14NeedleInHaystack132K(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
-		PLEPath:         testPLE,
+		PLEPath:            testPLE,
 		ProfilePath:        testProfile,
 		ESPPath:            testESP,
 		KeepVRAMMiB:        5120,
@@ -245,7 +245,7 @@ func TestPhase14NeedleInHaystack132K(t *testing.T) {
 	}
 	var gen []int32
 	nextTok := argmax(logits)
-	for step := 0; step < 32; step++ {
+	for step := range 32 {
 		if nextTok == 248044 || nextTok == 248046 {
 			break
 		}
@@ -281,7 +281,7 @@ func TestPhase14FullVRAMvsStreamingKL(t *testing.T) {
 		eng, err := Load(Options{
 			Shard1Path:         testShard1,
 			Shard2Path:         testShard2,
-			PLEPath:         testPLE,
+			PLEPath:            testPLE,
 			ProfilePath:        testProfile,
 			ESPPath:            testESP,
 			MaxVRAMSegments:    16, // fixed identical expert residency for bit-fair comparison
@@ -322,7 +322,7 @@ func TestPhase14FullVRAMvsStreamingKL(t *testing.T) {
 			return int32(best)
 		}
 		nextTok := argmax(prefillLogits)
-		for step := 0; step < decodeSteps; step++ {
+		for step := range decodeSteps {
 			decToks = append(decToks, nextTok)
 			if nextTok == 248044 || nextTok == 248046 {
 				break
@@ -358,7 +358,7 @@ func TestPhase14FullVRAMvsStreamingKL(t *testing.T) {
 		t.Fatalf("decode length mismatch: ref=%d streaming=%d", len(refToks), len(strToks))
 	}
 	maxDecKL := 0.0
-	for i := 0; i < len(refDec); i++ {
+	for i := range refDec {
 		kl, tr, ts := klDivAndTop1(refDec[i], strDec[i])
 		if kl > maxDecKL {
 			maxDecKL = kl
@@ -395,7 +395,7 @@ func TestPhase14KVQuantModesAndYaRN1M(t *testing.T) {
 		eng, err := Load(Options{
 			Shard1Path:         testShard1,
 			Shard2Path:         testShard2,
-			PLEPath:         testPLE,
+			PLEPath:            testPLE,
 			ProfilePath:        testProfile,
 			ESPPath:            testESP,
 			MaxVRAMSegments:    16,
@@ -432,7 +432,7 @@ func TestPhase14KVQuantModesAndYaRN1M(t *testing.T) {
 		}
 		var gen []int32
 		nextTok := argmax(logits)
-		for step := 0; step < 24; step++ {
+		for step := range 24 {
 			if nextTok == 248044 || nextTok == 248046 {
 				break
 			}

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -305,6 +307,59 @@ func findUnregisteredProdEnvVars(root string, allowlist map[string]string) ([]st
 	return violations, nil
 }
 
+func findGofmtViolations(root string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "verifylogs", "models":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(d.Name()) == ".go" {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, nil
+	}
+	sort.Strings(files)
+
+	const chunkSize = 128
+	var violations []string
+	for start := 0; start < len(files); start += chunkSize {
+		end := min(start+chunkSize, len(files))
+		args := append([]string{"-s", "-l"}, files[start:end]...)
+		cmd := exec.Command("gofmt", args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("gofmt -s -l failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+		for line := range strings.SplitSeq(strings.TrimSpace(stdout.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			rel, err := filepath.Rel(root, line)
+			if err != nil {
+				rel = line
+			}
+			violations = append(violations, filepath.ToSlash(rel))
+		}
+	}
+	sort.Strings(violations)
+	return violations, nil
+}
+
 func TestHygieneScannersSynthetic(t *testing.T) {
 	tmp := t.TempDir()
 
@@ -383,6 +438,25 @@ func f() string { return os.Getenv("ALLOWED_KEY") + os.Getenv("STRAY_EXP_KNOB") 
 	if len(envs) != 1 || !strings.Contains(envs[0], "STRAY_EXP_KNOB") {
 		t.Fatalf("findUnregisteredProdEnvVars = %v, want STRAY_EXP_KNOB", envs)
 	}
+
+	// 5. gofmt -s detector
+	unfmtSrc := "package p\nfunc  bad( ){\nreturn\n}\n"
+	if err := os.WriteFile(filepath.Join(tmp, "unfmt.go"), []byte(unfmtSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fmtViolations, err := findGofmtViolations(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hasUnfmt bool
+	for _, v := range fmtViolations {
+		if v == "unfmt.go" {
+			hasUnfmt = true
+		}
+	}
+	if !hasUnfmt {
+		t.Fatalf("findGofmtViolations = %v, want unfmt.go", fmtViolations)
+	}
 }
 
 func TestHygieneNoLocalPaths(t *testing.T) {
@@ -426,5 +500,16 @@ func TestHygieneProdEnvVarsRegistered(t *testing.T) {
 	}
 	for _, v := range violations {
 		t.Errorf("%s", v)
+	}
+}
+
+func TestHygieneGofmt(t *testing.T) {
+	root := filepath.Join("..", "..")
+	violations, err := findGofmtViolations(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range violations {
+		t.Errorf("%s: not formatted with gofmt -s", v)
 	}
 }

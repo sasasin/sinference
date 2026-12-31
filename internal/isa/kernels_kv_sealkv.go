@@ -111,13 +111,13 @@ func qsaNormRoPEKVSealPrepIRSpec() rdna4.KernelSpec {
 			qBase := kb.IAdd(kb.IMul(tok, c12288), kb.IMul(h, c512))
 			var v [8]ir.Val
 			sq := kb.CF0
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				v[j] = kb.LoadF32(qFullBuf, kb.IAdd(qBase, d))
 				sq = kb.FMA(v[j], v[j], sq)
 			}
 			invRMS := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FMul(kb.SubgroupFAdd(sq), cfInv256), cfEps)))
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				v[j] = kb.FMul(kb.FMul(v[j], kb.LoadF32(qNormBuf, d)), invRMS)
 			}
@@ -126,12 +126,12 @@ func qsaNormRoPEKVSealPrepIRSpec() rdna4.KernelSpec {
 			v[0], v[1] = r0, r1
 			kb.IfElse(rotQInPlace, func() {
 				qRot := emitSealRHT256Fwd(kb, lane, v)
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					d := kb.IAdd(lane, kb.U32(j*32))
 					kb.StoreF32(qFullBuf, kb.IAdd(qBase, d), qRot[j])
 				}
 			}, func() {
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					d := kb.IAdd(lane, kb.U32(j*32))
 					kb.StoreF32(qFullBuf, kb.IAdd(qBase, d), v[j])
 				}
@@ -143,13 +143,13 @@ func qsaNormRoPEKVSealPrepIRSpec() rdna4.KernelSpec {
 			// K: RMSNorm + RoPE + RHT256
 			var kv [8]ir.Val
 			sq := kb.CF0
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				kv[j] = kb.LoadF32(kInBuf, kb.IAdd(kvBase, d))
 				sq = kb.FMA(kv[j], kv[j], sq)
 			}
 			invRMS := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FMul(kb.SubgroupFAdd(sq), cfInv256), cfEps)))
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				kv[j] = kb.FMul(kb.FMul(kv[j], kb.LoadF32(kNormBuf, d)), invRMS)
 			}
@@ -160,7 +160,7 @@ func qsaNormRoPEKVSealPrepIRSpec() rdna4.KernelSpec {
 
 			// V: RHT256
 			var vv [8]ir.Val
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				vv[j] = kb.LoadF32(vInBuf, kb.IAdd(kvBase, d))
 			}
@@ -178,7 +178,7 @@ func qsaNormRoPEKVSealPrepIRSpec() rdna4.KernelSpec {
 				sinkBase := kb.IMul(kb.IAdd(kb.Shl(kb.IAdd(kb.Shl(pos, kb.C1), kvh), kb.C1), cSide), c128)
 				winBase := kb.IMul(kb.IAdd(kb.Shl(kb.IAdd(kb.Shl(winSlot, kb.C1), kvh), kb.C1), cSide), c128)
 				stgBase := kb.IMul(kb.IAdd(kb.Shl(kb.IAdd(kb.Shl(tok, kb.C1), kvh), kb.C1), cSide), c128)
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					partner := kb.SubgroupShuffleXor(rot[j], kb.C1)
 					kb.If(isEven, func() {
 						pk := kb.PackHalf2x16(rot[j], partner)
@@ -236,7 +236,7 @@ func sealKVBlockMeanIRSpec() rdna4.KernelSpec {
 	smemSq := kb.DeclareSharedF32(8)
 
 	var vTok [16]ir.LocalVar
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		vTok[i] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 	vVal := kb.DeclareLocal(ir.TF32, kb.CF0)
@@ -283,7 +283,7 @@ func sealKVBlockMeanIRSpec() rdna4.KernelSpec {
 	isOddD := kb.INe(kb.BitAnd(d, kb.C1), kb.C0)
 
 	// 1. Load all 16 tokens for dim d
-	for i := uint32(0); i < 16; i++ {
+	for i := range uint32(16) {
 		tPos := kb.IAdd(tok0, kb.U32(i))
 		inStage := kb.LogAnd(hasStage, kb.LogAnd(kb.UGe(tPos, stageBase), kb.ULt(tPos, stageEnd)))
 		kb.IfElse(inStage, func() {
@@ -304,7 +304,7 @@ func sealKVBlockMeanIRSpec() rdna4.KernelSpec {
 
 	// 2. Pairwise tree sum for exact block mean
 	var tr [16]ir.Val
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		tr[i] = kb.LoadLocal(vTok[i])
 	}
 	for stride := 1; stride < 16; stride <<= 1 {
@@ -348,7 +348,7 @@ func sealKVBlockMeanIRSpec() rdna4.KernelSpec {
 
 	// 4. For each of the 16 tokens: subtract deqMu, compute per-128-dim-half std, write normRes & scale
 	isHiHalf := kb.UGe(d, c128)
-	for i := uint32(0); i < 16; i++ {
+	for i := range uint32(16) {
 		raw := kb.LoadLocal(vTok[i])
 		res := kb.FSub(raw, deqMu)
 		sW := kb.SubgroupFAdd(res)
@@ -452,7 +452,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 	vEffKSc := kb.DeclareLocal(ir.TU64, kb.U64(0))
 	vEffVSc := kb.DeclareLocal(ir.TU64, kb.U64(0))
 	var vAcc [8]ir.LocalVar
-	for j := 0; j < 8; j++ {
+	for j := range 8 {
 		vAcc[j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -481,7 +481,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 	padOutF16 := kb.ArgU32(16)
 
 	// Load 1,024-entry L=10 CPTC codebook into LDS once per workgroup (4 loads/thread)
-	for c := uint32(0); c < 4; c++ {
+	for c := range uint32(4) {
 		idx := kb.IAdd(lid, kb.U32(c*256))
 		kb.StoreShared(smemCB, idx, kb.LoadF32(cbF32, idx))
 	}
@@ -518,7 +518,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 	kvh := kb.UDiv(qh, c12)
 	qBase := kb.IAdd(kb.IMul(tok, c12288), kb.IMul(qh, c512))
 	var q8 [8]ir.Val
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		q8[j] = kb.LoadF32(qFullF32, kb.IAdd(qBase, kb.IAdd(lane, kb.U32(j*32))))
 	}
 	qRot := emitSealRHT256Fwd(kb, lane, q8)
@@ -562,7 +562,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 			kb.IfElse(isSink, func() {
 				kBase := kb.IMul(kb.Shl(kb.IAdd(kb.Shl(slot, kb.C1), kvh), kb.C1), c128)
 				dotPart := kb.CF0
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					pk := kb.LoadU32(sinkU32, kb.IAdd(kBase, kb.IAdd(kb.U32(j*16), halfLane)))
 					kv := kb.Select(isOddLane, kb.UnpackFP16High(pk), kb.UnpackFP16Low(pk))
 					dotPart = kb.FMA(qRot[j], kv, dotPart)
@@ -572,7 +572,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 				wSlot := kb.BitAnd(slot, c511)
 				kBase := kb.IMul(kb.Shl(kb.IAdd(kb.Shl(wSlot, kb.C1), kvh), kb.C1), c128)
 				dotW := kb.CF0
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					pk := kb.LoadU32(winU32, kb.IAdd(kBase, kb.IAdd(kb.U32(j*16), halfLane)))
 					kv := kb.Select(isOddLane, kb.UnpackFP16High(pk), kb.UnpackFP16Low(pk))
 					dotW = kb.FMA(qRot[j], kv, dotW)
@@ -591,7 +591,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 
 			kb.IfElse(isSink, func() {
 				vBase := kb.IMul(kb.IAdd(kb.Shl(kb.IAdd(kb.Shl(slot, kb.C1), kvh), kb.C1), kb.C1), c128)
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					pk := kb.LoadU32(sinkU32, kb.IAdd(vBase, kb.IAdd(kb.U32(j*16), halfLane)))
 					vv := kb.Select(isOddLane, kb.UnpackFP16High(pk), kb.UnpackFP16Low(pk))
 					curA := kb.LoadLocal(vAcc[j])
@@ -600,7 +600,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 			}, func() {
 				wSlot := kb.BitAnd(slot, c511)
 				vBase := kb.IMul(kb.IAdd(kb.Shl(kb.IAdd(kb.Shl(wSlot, kb.C1), kvh), kb.C1), kb.C1), c128)
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					pk := kb.LoadU32(winU32, kb.IAdd(vBase, kb.IAdd(kb.U32(j*16), halfLane)))
 					vv := kb.Select(isOddLane, kb.UnpackFP16High(pk), kb.UnpackFP16Low(pk))
 					curA := kb.LoadLocal(vAcc[j])
@@ -647,7 +647,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 			kBase1 := kb.IAdd(kBase0, kWordsHalf)
 
 			dotK := kb.CF0
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				hBase := kBase0
 				sc := kSc0
 				jLoc := j
@@ -680,7 +680,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 			vBase0 := kb.IMul(cellHead, vWordsCell)
 			vBase1 := kb.IAdd(vBase0, vWordsHalf)
 
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				hBase := vBase0
 				sc := vSc0
 				jLoc := j
@@ -706,7 +706,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 		kb.StoreShared(smemL, subID, kb.LoadLocal(vSum))
 	})
 	subAccBase := kb.IMul(subID, c256)
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		kb.StoreShared(smemAcc, kb.IAdd(subAccBase, kb.IAdd(lane, kb.U32(j*32))), kb.LoadLocal(vAcc[j]))
 	}
 	kb.WorkgroupBarrier()
@@ -716,7 +716,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 		var mArr [8]ir.Val
 		var lArr [8]ir.Val
 		mGlob := cNegHuge
-		for w := uint32(0); w < 8; w++ {
+		for w := range uint32(8) {
 			cw := kb.U32(w)
 			mArr[w] = kb.LoadShared(smemM, cw)
 			lArr[w] = kb.LoadShared(smemL, cw)
@@ -724,7 +724,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 		}
 		var scaleW [8]ir.Val
 		totL := kb.CF0
-		for w := uint32(0); w < 8; w++ {
+		for w := range uint32(8) {
 			sw := kb.Select(kb.FGt(lArr[w], kb.CF0), kb.Exp(kb.FSub(mArr[w], mGlob)), kb.CF0)
 			scaleW[w] = sw
 			totL = kb.FMA(lArr[w], sw, totL)
@@ -732,10 +732,10 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 		invL := kb.Select(kb.FGt(totL, kb.CF0), kb.FDiv(kb.CF1, totL), kb.CF0)
 
 		var merged [8]ir.Val
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			d := kb.IAdd(lane, kb.U32(j*32))
 			sumA := kb.CF0
-			for w := uint32(0); w < 8; w++ {
+			for w := range uint32(8) {
 				a := kb.LoadShared(smemAcc, kb.IAdd(kb.U32(w*256), d))
 				sumA = kb.FMA(a, scaleW[w], sumA)
 			}
@@ -746,7 +746,7 @@ func QSAAttentionSealKVSpec(kBits, vBits int) rdna4.KernelSpec {
 		outTokBase := kb.IAdd(kb.IMul(tok, c6144), kb.IMul(qh, c256))
 		gateBase := kb.IAdd(qBase, c256)
 		isEvenLane := kb.IEq(kb.BitAnd(lane, kb.C1), kb.C0)
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			d := kb.IAdd(lane, kb.U32(j*32))
 			gateVal := kb.LoadF32(qFullF32, kb.IAdd(gateBase, d))
 			outVal := kb.FMul(unrot[j], kb.Sigmoid(gateVal))

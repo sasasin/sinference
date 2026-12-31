@@ -83,7 +83,7 @@ func fallbackCPUTopology(numCPU int) CPUTopology {
 	}
 	phys := numCPU / 2
 	pCores := make([]int, phys)
-	for i := 0; i < phys; i++ {
+	for i := range phys {
 		pCores[i] = i
 	}
 	sCores := make([]int, numCPU-phys)
@@ -103,7 +103,7 @@ func detectCPUTopologyFromSysfs(sysfsCPURoot string, numCPU int) CPUTopology {
 	}
 	groups := make(map[int]map[int]struct{})
 	parsedAny := false
-	for cpu := 0; cpu < numCPU; cpu++ {
+	for cpu := range numCPU {
 		p := filepath.Join(sysfsCPURoot, fmt.Sprintf("cpu%d", cpu), "topology", "thread_siblings_list")
 		data, err := os.ReadFile(p)
 		if err != nil {
@@ -176,10 +176,7 @@ func selectWorkerCores(topo CPUTopology, numWorkers int, numCPU int) []int {
 	}
 
 	if numWorkers <= 0 {
-		numWorkers = len(candidates)
-		if numWorkers < 1 {
-			numWorkers = 1
-		}
+		numWorkers = max(len(candidates), 1)
 		if numWorkers > 11 {
 			numWorkers = 11
 		}

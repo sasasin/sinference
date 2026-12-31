@@ -56,7 +56,7 @@ func TestReBARExpertRingStreamR9700(t *testing.T) {
 		blob[i] = byte(i)
 	}
 	srcs := make([]ExpertSource, nExp)
-	for i := 0; i < nExp; i++ {
+	for i := range nExp {
 		srcs[i] = ExpertSource{
 			ExpertID: i,
 			GatePtr:  unsafe.Pointer(&blob[0]),
@@ -136,7 +136,7 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 	offs := checkOffsets()
 
 	srcs := make([]ExpertSource, nExp)
-	for i := 0; i < nExp; i++ {
+	for i := range nExp {
 		base := uint64(i) * expSpan
 		for _, o := range offs {
 			binary.LittleEndian.PutUint32(mmapBytes[base+o:base+o+4], pat(i, o))
@@ -161,7 +161,7 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 			}
 			defer hChk.Free()
 			hb := hChk.Bytes()
-			for i := 0; i < nExp; i++ {
+			for i := range nExp {
 				dstPtr := unsafe.Add(dstBase, uint64(i)*ring.SlotBytes())
 				if err := ctx.SDMACopySync(hChk.Ptr, false, dstPtr, true, expSpan, ctx.DefaultSDMAEngine()); err != nil {
 					t.Fatalf("%s verify D2H exp %d: %v", label, i, err)
@@ -176,7 +176,7 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 			}
 			return
 		}
-		for i := 0; i < nExp; i++ {
+		for i := range nExp {
 			slotPtr := unsafe.Add(dstBase, uint64(i)*ring.SlotBytes())
 			sb := unsafe.Slice((*byte)(slotPtr), expSpan)
 			for _, o := range offs {
@@ -191,7 +191,7 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 
 	clearRing := func(dstBase unsafe.Pointer) {
 		// Clear only check offsets via CPU for ReBAR WC buffer
-		for i := 0; i < nExp; i++ {
+		for i := range nExp {
 			slotPtr := unsafe.Add(dstBase, uint64(i)*ring.SlotBytes())
 			sb := unsafe.Slice((*byte)(slotPtr), expSpan)
 			for _, o := range offs {
@@ -226,7 +226,7 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 		}
 		var sumMS, bestMS float64
 		bestMS = 1e9
-		for rep := 0; rep < 3; rep++ {
+		for rep := range 3 {
 			t0 := time.Now()
 			if err := fn(); err != nil {
 				t.Fatalf("[%s] timed run %d failed: %v", label, rep, err)
@@ -259,7 +259,7 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 		if !dual {
 			totalOps := int64(nExp * cntPerCopy)
 			sig0.StoreRelease(totalOps)
-			for i := 0; i < nExp; i++ {
+			for i := range nExp {
 				dstPtr := unsafe.Add(dstBase, uint64(i)*ring.SlotBytes())
 				srcPtr := srcPtrFn(i)
 				if !split3 {
@@ -283,7 +283,7 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 		half := nExp / 2
 		sig0.StoreRelease(int64(half * cntPerCopy))
 		sig1.StoreRelease(int64((nExp - half) * cntPerCopy))
-		for i := 0; i < nExp; i++ {
+		for i := range nExp {
 			dstPtr := unsafe.Add(dstBase, uint64(i)*ring.SlotBytes())
 			srcPtr := srcPtrFn(i)
 			engMask := uint32(0x1)
@@ -326,7 +326,7 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 
 	bSig0 := [2]*hsa.Signal{}
 	bSig1 := [2]*hsa.Signal{}
-	for h := 0; h < 2; h++ {
+	for h := range 2 {
 		if bSig0[h], err = ctx.CreateSignal(0); err != nil {
 			t.Fatal(err)
 		}
@@ -341,10 +341,7 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 		halfBytes := uint64(halfSlots) * expSpan
 		inFlight := [2]bool{}
 		for start := 0; start < nExp; start += halfSlots {
-			cnt := nExp - start
-			if cnt > halfSlots {
-				cnt = halfSlots
-			}
+			cnt := min(nExp-start, halfSlots)
 			h := (start / halfSlots) & 1
 			if inFlight[h] {
 				if err := bSig0[h].WaitZero(waitTimeout, true); err != nil {
@@ -385,7 +382,7 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 			}
 			inFlight[h] = true
 		}
-		for h := 0; h < 2; h++ {
+		for h := range 2 {
 			if inFlight[h] {
 				if err := bSig0[h].WaitZero(waitTimeout, true); err != nil {
 					return err
@@ -516,7 +513,7 @@ func TestReBARExpertRingStreamBatchSDMAR9700(t *testing.T) {
 
 	allLocked := make([]ExpertSource, nExp)
 	mixed := make([]ExpertSource, nExp)
-	for i := 0; i < nExp; i++ {
+	for i := range nExp {
 		base := uint64(i) * expSpan
 		for _, o := range offs {
 			binary.LittleEndian.PutUint32(mmapBytes[base+o:base+o+4], pat(i, o))
@@ -544,7 +541,7 @@ func TestReBARExpertRingStreamBatchSDMAR9700(t *testing.T) {
 		if len(slots) != nExp {
 			t.Fatalf("%s: got %d slots want %d", label, len(slots), nExp)
 		}
-		for i := 0; i < nExp; i++ {
+		for i := range nExp {
 			sb := unsafe.Slice((*byte)(unsafe.Add(ring.basePtr, uint64(i)*ring.SlotBytes())), expSpan)
 			for _, o := range offs {
 				if got, want := binary.LittleEndian.Uint32(sb[o:o+4]), pat(i, o); got != want {
@@ -554,7 +551,7 @@ func TestReBARExpertRingStreamBatchSDMAR9700(t *testing.T) {
 		}
 	}
 	clear := func() {
-		for i := 0; i < nExp; i++ {
+		for i := range nExp {
 			sb := unsafe.Slice((*byte)(unsafe.Add(ring.basePtr, uint64(i)*ring.SlotBytes())), expSpan)
 			for _, o := range offs {
 				binary.LittleEndian.PutUint32(sb[o:o+4], 0xCAFEBABE)

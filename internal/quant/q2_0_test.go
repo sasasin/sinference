@@ -45,7 +45,7 @@ func TestQuantizeQ2_0ExactCodebookAndGaussian(t *testing.T) {
 	// 1. Exact positive asymmetric codebook {-d, 0, +d, +2d}
 	dPos := float32(0.25)
 	in := make([]float32, 64)
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		in[i] = dPos * float32((i%4)-1)
 	}
 	var blk [18]byte
@@ -54,7 +54,7 @@ func TestQuantizeQ2_0ExactCodebookAndGaussian(t *testing.T) {
 	if err := DequantizeRow(gguf.TypeQ2_0, blk[:], out); err != nil {
 		t.Fatalf("DequantizeRow: %v", err)
 	}
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		if math.Abs(float64(out[i]-in[i])) > 1e-5 {
 			t.Fatalf("pos exact[%d]: got %v, want %v", i, out[i], in[i])
 		}
@@ -62,14 +62,14 @@ func TestQuantizeQ2_0ExactCodebookAndGaussian(t *testing.T) {
 
 	// 2. Exact negative asymmetric codebook {-2|d|, -|d|, 0, +|d|}
 	dNeg := float32(-0.125)
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		in[i] = dNeg * float32((i%4)-1)
 	}
 	QuantizeQ2_0Block(in, blk[:])
 	if err := DequantizeRow(gguf.TypeQ2_0, blk[:], out); err != nil {
 		t.Fatalf("DequantizeRow neg: %v", err)
 	}
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		if math.Abs(float64(out[i]-in[i])) > 1e-5 {
 			t.Fatalf("neg exact[%d]: got %v, want %v", i, out[i], in[i])
 		}
@@ -81,7 +81,7 @@ func TestQuantizeQ2_0ExactCodebookAndGaussian(t *testing.T) {
 	if err := DequantizeRow(gguf.TypeQ2_0, blk[:], out); err != nil {
 		t.Fatalf("DequantizeRow zero: %v", err)
 	}
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		if out[i] != 0 {
 			t.Fatalf("zero[%d] = %v", i, out[i])
 		}
@@ -92,7 +92,7 @@ func TestQuantizeQ2_0ExactCodebookAndGaussian(t *testing.T) {
 	const n = 64 * 1024
 	rawBF16 := make([]byte, n*2)
 	ref := make([]float32, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		v := float32(rng.NormFloat64() * 0.05)
 		b := F32ToBF16(v)
 		binary.LittleEndian.PutUint16(rawBF16[i*2:], b)
@@ -107,7 +107,7 @@ func TestQuantizeQ2_0ExactCodebookAndGaussian(t *testing.T) {
 		t.Fatalf("DequantizeRow: %v", err)
 	}
 	var dot, nRef, nDec float64
-	for i := 0; i < n; i++ {
+	for i := range n {
 		dot += float64(ref[i]) * float64(dec[i])
 		nRef += float64(ref[i]) * float64(ref[i])
 		nDec += float64(dec[i]) * float64(dec[i])
@@ -124,7 +124,7 @@ func TestQuantizeQ8_0AndIQ4_NL(t *testing.T) {
 	const n = 64 * 1024
 	rawBF16 := make([]byte, n*2)
 	ref := make([]float32, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		v := float32(rng.NormFloat64() * 0.05)
 		b := F32ToBF16(v)
 		binary.LittleEndian.PutUint16(rawBF16[i*2:], b)

@@ -6,9 +6,9 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/prefill"
-	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/prefill"
 )
 
 // KVQuantMode selects KV cache storage quantization (Spec §3.3).
@@ -120,10 +120,7 @@ func (m KVQuantMode) pageLayout() kvPageLayout {
 // At maxCtx = 1048576 (1M), applies factor = 4.0 interpolation ramp and mscale = 0.1*ln(4)+1 ≈ 1.1386294.
 func ComputeYaRNInvFreq(ropeDim int, freqBase float64, origCtx, maxCtx int) ([32]float32, float32) {
 	var out [32]float32
-	half := ropeDim / 2
-	if half > 32 {
-		half = 32
-	}
+	half := min(ropeDim/2, 32)
 	if maxCtx <= origCtx || origCtx <= 0 {
 		for i := 0; i < half; i++ {
 			out[i] = float32(1.0 / math.Pow(freqBase, float64(2*i)/float64(ropeDim)))
@@ -167,7 +164,7 @@ func applyPartialRoPEYaRNCPU(x []float32, pos int, ropeDim int, invFreq []float3
 func applyPartialMRoPEYaRNCPU(x []float32, pos3 [3]uint32, ropeDim int, invFreq []float32, mscale float32) {
 	half := ropeDim / 2
 	ms := float64(mscale)
-	for i := 0; i < half; i++ {
+	for i := range half {
 		p := float64(pos3[i%3])
 		angle := p * float64(invFreq[i])
 		c := math.Cos(angle) * ms
@@ -184,10 +181,7 @@ func (st *SessionState) ropePos3D(logicalPos int) [3]uint32 {
 	if logicalPos >= 0 && (logicalPos+1)*3 <= len(st.activePos3D) {
 		return [3]uint32{st.activePos3D[logicalPos*3], st.activePos3D[logicalPos*3+1], st.activePos3D[logicalPos*3+2]}
 	}
-	p := int64(logicalPos) + int64(st.MRoPEDelta)
-	if p < 0 {
-		p = 0
-	}
+	p := max(int64(logicalPos)+int64(st.MRoPEDelta), 0)
 	u := uint32(p)
 	return [3]uint32{u, u, u}
 }
@@ -328,10 +322,7 @@ func (ks *kvLayerStore) EstimateSysGrowBytes(needPages int) uint64 {
 	if needPages <= ks.sysCapPages && ks.sysSegCount > 0 {
 		return 0
 	}
-	needSegs := (needPages + isa.KVSysSegPages - 1) / isa.KVSysSegPages
-	if needSegs < 1 {
-		needSegs = 1
-	}
+	needSegs := max((needPages+isa.KVSysSegPages-1)/isa.KVSysSegPages, 1)
 	if needSegs <= ks.sysSegCount {
 		return 0
 	}
@@ -348,10 +339,7 @@ func (ks *kvLayerStore) EnsureSysPages(hsaCtx *hsa.Context, needPages int) error
 	if needPages > ks.maxPages {
 		return fmt.Errorf("KV context overflow: need %d pages > maxPages %d", needPages, ks.maxPages)
 	}
-	needSegs := (needPages + isa.KVSysSegPages - 1) / isa.KVSysSegPages
-	if needSegs < 1 {
-		needSegs = 1
-	}
+	needSegs := max((needPages+isa.KVSysSegPages-1)/isa.KVSysSegPages, 1)
 	if needSegs > isa.KVSysMaxSegs {
 		return fmt.Errorf("KV context overflow: need %d segments > maxSegs %d", needSegs, isa.KVSysMaxSegs)
 	}
@@ -395,10 +383,7 @@ func (ks *kvLayerStore) CopySysPages(dstPage, srcPage, count int) {
 	for rem > 0 {
 		dSeg, dOff := dp>>isa.KVSysSegShift, dp&isa.KVSysSegMask
 		sSeg, sOff := sp>>isa.KVSysSegShift, sp&isa.KVSysSegMask
-		n := rem
-		if isa.KVSysSegPages-dOff < n {
-			n = isa.KVSysSegPages - dOff
-		}
+		n := min(isa.KVSysSegPages-dOff, rem)
 		if isa.KVSysSegPages-sOff < n {
 			n = isa.KVSysSegPages - sOff
 		}
@@ -575,7 +560,7 @@ func (e *Engine) initKVStreamingResources() error {
 	var err error
 	e.ropeInvFreqBuf, err = allocReBAR(e.hsaCtx, align64(32*4))
 	if err != nil {
-		e.ropeInvFreqBuf, err = e.hsaCtx.AllocHostFine(align64(32*4))
+		e.ropeInvFreqBuf, err = e.hsaCtx.AllocHostFine(align64(32 * 4))
 		if err != nil {
 			return err
 		}
@@ -596,30 +581,27 @@ func (e *Engine) initKVStreamingResources() error {
 		return fmt.Errorf("KVCompactEvictedPages: %w", err)
 	}
 	e.registerPipeline(e.pipeKVCompactEvicted, "KVCompactEvictedPages")
-	maxPages := (e.maxCtx + 3) / 4
-	if maxPages < 1024 {
-		maxPages = 1024
-	}
+	maxPages := max((e.maxCtx+3)/4, 1024)
 	usedWords := (maxPages + 31) / 32
-	if e.kvSelUsedBits, err = e.hsaCtx.AllocVRAM(align64(uint64(usedWords)*4)); err != nil {
+	if e.kvSelUsedBits, err = e.hsaCtx.AllocVRAM(align64(uint64(usedWords) * 4)); err != nil {
 		return fmt.Errorf("kvSelUsedBits: %w", err)
 	}
-	if e.kvSelLogPages, err = e.hsaCtx.AllocVRAM(align64(uint64(maxPages)*4)); err != nil {
+	if e.kvSelLogPages, err = e.hsaCtx.AllocVRAM(align64(uint64(maxPages) * 4)); err != nil {
 		return fmt.Errorf("kvSelLogPages: %w", err)
 	}
 	if e.kvSelIndirect, err = e.hsaCtx.AllocVRAM(64); err != nil {
 		return fmt.Errorf("kvSelIndirect: %w", err)
 	}
-	if e.kvSelUsedBits2, err = e.hsaCtx.AllocVRAM(align64(uint64(usedWords)*4)); err != nil {
+	if e.kvSelUsedBits2, err = e.hsaCtx.AllocVRAM(align64(uint64(usedWords) * 4)); err != nil {
 		return fmt.Errorf("kvSelUsedBits2: %w", err)
 	}
-	if e.kvSelLogPages2, err = e.hsaCtx.AllocVRAM(align64(uint64(maxPages)*4)); err != nil {
+	if e.kvSelLogPages2, err = e.hsaCtx.AllocVRAM(align64(uint64(maxPages) * 4)); err != nil {
 		return fmt.Errorf("kvSelLogPages2: %w", err)
 	}
 	if e.kvSelIndirect2, err = e.hsaCtx.AllocVRAM(64); err != nil {
 		return fmt.Errorf("kvSelIndirect2: %w", err)
 	}
-	if e.kvSelPageToStage, err = e.hsaCtx.AllocVRAM(align64(uint64(maxPages)*4)); err != nil {
+	if e.kvSelPageToStage, err = e.hsaCtx.AllocVRAM(align64(uint64(maxPages) * 4)); err != nil {
 		return fmt.Errorf("kvSelPageToStage: %w", err)
 	}
 	e.kvPfStageDesc, err = allocReBAR(e.hsaCtx, 128)
@@ -655,7 +637,7 @@ func (e *Engine) initKVStreamingResources() error {
 		return err
 	}
 	// Per-QSA-layer 64-byte slot map for Decode's direct GPU Write-Through KVPageGather
-	for qi := 0; qi < 12; qi++ {
+	for qi := range 12 {
 		b, err := e.hsaCtx.AllocHostFine(64)
 		if err != nil {
 			return err
@@ -761,10 +743,7 @@ func (e *Engine) ensureKVPrefillStage(needPages int) bool {
 	if needPages <= 0 {
 		return false
 	}
-	wantPages := needPages
-	if wantPages > maxStagePages {
-		wantPages = maxStagePages
-	}
+	wantPages := min(needPages, maxStagePages)
 	if wantPages <= e.kvPfStageCapP && e.kvPfStageK != nil {
 		return true
 	}
@@ -843,7 +822,7 @@ func (e *Engine) closeKVStreamingResources() {
 		e.kvLogMapBuf.Free()
 		e.kvLogMapBuf = nil
 	}
-	for qi := 0; qi < 12; qi++ {
+	for qi := range 12 {
 		if e.kvDecSlotBuf[qi] != nil {
 			e.kvDecSlotBuf[qi].Free()
 			e.kvDecSlotBuf[qi] = nil
@@ -994,10 +973,7 @@ func (e *Engine) prefetchNextQSALayerAsync(st *SessionState, qsaLayer int, baseP
 	for s := 0; s*isa.KVSysSegPages < pStart && s < ks.sysSegCount; s++ {
 		seg := &ks.sysSegs[s]
 		segOffP := uint64(s * isa.KVSysSegPages)
-		cntP := uint64(pStart) - segOffP
-		if cntP > isa.KVSysSegPages {
-			cntP = isa.KVSysSegPages
-		}
+		cntP := min(uint64(pStart)-segOffP, isa.KVSysSegPages)
 		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaK, e.kvPfStageK.Addr+segOffP*lay.kBytes, cntP*lay.kBytes, copyWGs)
 		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaV, e.kvPfStageV.Addr+segOffP*lay.vBytes, cntP*lay.vBytes, copyWGs)
 		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaKSc, e.kvPfStageKSc.Addr+segOffP*lay.kScBytes, cntP*lay.kScBytes, copyWGs)
@@ -1036,10 +1012,7 @@ func (e *Engine) cmdCompactEvictedKVPassRef(cb *hsa.PM4Recorder, st *SessionStat
 		stageCap = uint32(e.kvPfStageActiveCapP)
 	}
 	nWords := (pStart + 31) / 32
-	numWGs := uint32((nWords + 255) / 256)
-	if numWGs < 1 {
-		numWGs = 1
-	}
+	numWGs := max(uint32((nWords+255)/256), 1)
 	if numWGs > 32 {
 		numWGs = 32
 	}
@@ -1151,10 +1124,7 @@ func (e *Engine) cmdSelectiveStageEvictedKVRef(cb *hsa.PM4Recorder, st *SessionS
 		stageCap = uint32(e.kvPfStageActiveCapP)
 	}
 	nWords := (pStart + 31) / 32
-	numWGs := uint32((nWords + 255) / 256)
-	if numWGs < 1 {
-		numWGs = 1
-	}
+	numWGs := max(uint32((nWords+255)/256), 1)
 	if numWGs > 32 {
 		numWGs = 32
 	}
@@ -1206,10 +1176,7 @@ func (e *Engine) ensureKVWritePages(st *SessionState, l int, basePos, T int) (pS
 	// Keep early sink/anchor pages [0..min(63, pStart-1)] pinned in VRAM if already resident and budget permits!
 	writeCount := pEnd - pStart + 1
 	if ks.resPages-writeCount >= 64 {
-		lim := 64
-		if pStart < lim {
-			lim = pStart
-		}
+		lim := min(pStart, 64)
 		for p := 0; p < lim; p++ {
 			if s := ks.pageToSlot[p]; s >= 0 {
 				ks.slotPinGen[s] = ks.pinGen

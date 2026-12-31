@@ -206,10 +206,10 @@ func TestProbeGPUCtrl_PM4Primitives(t *testing.T) {
 
 	// Test WaitRegMem cached vs bypass + RecordWaitEventHost
 	var waitRegUS, waitRegCachedUS, waitEvUS float64
-	for rep := 0; rep < 5; rep++ {
+	for range 5 {
 		rec.Reset()
 		ctx.RecordWriteTimestamp(rec, tsPool, 0)
-		for i := 0; i < 48; i++ {
+		for range 48 {
 			rec.WaitRegMem(flagAddr, WaitRegMemFuncEq, 1, 0xFFFFFFFF, 10, true)
 		}
 		ctx.RecordWriteTimestamp(rec, tsPool, 1)
@@ -221,7 +221,7 @@ func TestProbeGPUCtrl_PM4Primitives(t *testing.T) {
 
 		rec.Reset()
 		ctx.RecordWriteTimestamp(rec, tsPool, 0)
-		for i := 0; i < 48; i++ {
+		for range 48 {
 			rec.WaitRegMem(flagAddr, WaitRegMemFuncEq, 1, 0xFFFFFFFF, 10, false)
 		}
 		ctx.RecordWriteTimestamp(rec, tsPool, 1)
@@ -233,7 +233,7 @@ func TestProbeGPUCtrl_PM4Primitives(t *testing.T) {
 
 		rec.Reset()
 		ctx.RecordWriteTimestamp(rec, tsPool, 2)
-		for i := 0; i < 48; i++ {
+		for range 48 {
 			if err := ctx.RecordWaitEventHost(rec, ev); err != nil {
 				t.Fatalf("RecordWaitEventHost: %v", err)
 			}
@@ -299,7 +299,7 @@ func TestProbeGPUCtrl_PM4Primitives(t *testing.T) {
 	defer indBuf.Free()
 	var condSkipUS, indSkipUS float64
 	var dummyArgs [16]byte
-	for rep := 0; rep < 5; rep++ {
+	for range 5 {
 		rec.Reset()
 		aZero := writeArgs{Dst: condVRAM.Addr, Val: 0}
 		_ = rec.DispatchDirectArgs(kWrite, 32, 1, 1, 1, 1, 1, unsafe.Pointer(&aZero), 16)
@@ -308,7 +308,7 @@ func TestProbeGPUCtrl_PM4Primitives(t *testing.T) {
 		rec.WriteData32(indBuf.Addr+8, 1)
 		rec.BarrierCompute(true)
 		ctx.RecordWriteTimestamp(rec, tsPool, 4)
-		for i := 0; i < 48; i++ {
+		for range 48 {
 			pIdx := rec.CondExecBegin(condVRAM.Addr)
 			_ = rec.DispatchDirectArgs(kNoop, 32, 1, 1, 1, 1, 1, unsafe.Pointer(&dummyArgs[0]), 16)
 			rec.CondExecEnd(pIdx)
@@ -322,7 +322,7 @@ func TestProbeGPUCtrl_PM4Primitives(t *testing.T) {
 
 		rec.Reset()
 		ctx.RecordWriteTimestamp(rec, tsPool, 6)
-		for i := 0; i < 48; i++ {
+		for range 48 {
 			_ = rec.DispatchIndirectArgs(kNoop, 32, 1, 1, indBuf.Addr, unsafe.Pointer(&dummyArgs[0]), 16)
 			rec.CSPartialFlush()
 		}
@@ -363,10 +363,10 @@ func buildSelfDispatchCtrlKernel(t *testing.T, ctx *Context) *Kernel {
 	a.SLoadB64(2, 0, 0) // s[2:3] = ctrlBufAddr
 	a.SWaitKMCnt(0)
 
-	a.SLoadB64(4, 2, 0)  // s[4:5] = ringBase
-	a.SLoadB32(6, 2, 8)  // s6 = ringMask
-	a.SLoadB32(7, 2, 12) // s7 = targetIters
-	a.SLoadB64(8, 2, 16) // s[8:9] = writeIdxAddr
+	a.SLoadB64(4, 2, 0)   // s[4:5] = ringBase
+	a.SLoadB32(6, 2, 8)   // s6 = ringMask
+	a.SLoadB32(7, 2, 12)  // s7 = targetIters
+	a.SLoadB64(8, 2, 16)  // s[8:9] = writeIdxAddr
 	a.SLoadB64(10, 2, 24) // s[10:11] = doorbellPtr
 	a.SLoadB64(12, 2, 32) // s[12:13] = targetIBAddr
 	a.SLoadB32(14, 2, 40) // s14 = targetIBDwords
@@ -414,7 +414,7 @@ func buildSelfDispatchCtrlKernel(t *testing.T, ctx *Context) *Kernel {
 	a.SCBranchVccNZ("loop_abort")
 
 	// Compute packet slot VA = ringBase + ((idx & ringMask) << 6)
-	a.SAndB32(26, 20, 6)    // s26 = slotIdx
+	a.SAndB32(26, 20, 6)              // s26 = slotIdx
 	a.SLshlB32(26, 26, rdna4.SImm(6)) // s26 = byteOffset
 	a.SAddCoU32(28, 4, 26)
 	a.SAddCoCiU32(29, 5, rdna4.SImm(0))
@@ -742,12 +742,12 @@ func TestProbeGPUCtrl_SelfDispatch(t *testing.T) {
 	bwAsm.SAddCoU32(2, 2, 6)
 	bwAsm.SAddCoCiU32(3, 3, rdna4.SImm(0))
 	bwAsm.VLshlrevB32(0, rdna4.SImm(4), rdna4.VReg(0)) // tid * 16 (0..4080)
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		bwAsm.GlobalLoadB128(uint32(4+i*4), 0, 2, int32(i*4096))
 	}
 	bwAsm.SWaitLoadCnt(0)
 	bwAsm.VMovB32(1, rdna4.SImm(0))
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		bwAsm.VAddNcU32(1, rdna4.VReg(1), uint32(4+i*4))
 	}
 	bwAsm.VMovB32Lit(2, 0xDEADBEEF)
@@ -797,7 +797,7 @@ func TestProbeGPUCtrl_SelfDispatch(t *testing.T) {
 		// Warmup
 		_, _ = bwRec.SubmitAndWait(qWork)
 		bestUS := 1e9
-		for rep := 0; rep < 15; rep++ {
+		for range 15 {
 			if _, err := bwRec.SubmitAndWait(qWork); err != nil {
 				t.Fatalf("%s bwRec: %v", label, err)
 			}

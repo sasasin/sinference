@@ -22,7 +22,7 @@ var (
 	testMMProj = testutil.MMProj()
 	testS1     = testutil.Shard1()
 	testS2     = testutil.Shard2()
-	testPLE     = testutil.PLE()
+	testPLE    = testutil.PLE()
 )
 
 func TestMultimodalContentParsingErrorsWithoutVision(t *testing.T) {
@@ -76,11 +76,11 @@ func TestHTTPMultimodalOpenAIAndAnthropicE2E(t *testing.T) {
 	defer vis.Close()
 
 	eng, err := engine.Load(engine.Options{
-		Shard1Path:      testS1,
-		Shard2Path:      testS2,
-		PLEPath:      testPLE,
+		Shard1Path:       testS1,
+		Shard2Path:       testS2,
+		PLEPath:          testPLE,
 		MaxContextLength: 4096,
-		KVResidentCells: 4096,
+		KVResidentCells:  4096,
 	})
 	if err != nil {
 		t.Fatalf("engine.Load: %v", err)
@@ -92,8 +92,8 @@ func TestHTTPMultimodalOpenAIAndAnthropicE2E(t *testing.T) {
 
 	// Build a 128x128 solid bright yellow PNG
 	img := image.NewRGBA(image.Rect(0, 0, 128, 128))
-	for y := 0; y < 128; y++ {
-		for x := 0; x < 128; x++ {
+	for y := range 128 {
+		for x := range 128 {
 			img.Set(x, y, color.RGBA{R: 250, G: 235, B: 20, A: 255})
 		}
 	}

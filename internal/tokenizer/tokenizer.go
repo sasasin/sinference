@@ -110,7 +110,7 @@ func LoadFromGGUF(f *gguf.File) (*Tokenizer, error) {
 	})
 
 	fastOK := true
-	for b := 0; b < 256; b++ {
+	for b := range 256 {
 		if id, ok := tok.vocab[string(tok.byteToRune[b])]; ok {
 			tok.byteTokenID[b] = id
 		} else {
@@ -175,7 +175,7 @@ func (t *Tokenizer) initByteTables() {
 		present[b] = true
 	}
 	n := 0
-	for b := 0; b < 256; b++ {
+	for b := range 256 {
 		if !present[b] {
 			bs = append(bs, b)
 			cs = append(cs, 256+n)
@@ -259,7 +259,7 @@ func (t *Tokenizer) bpeEncodePiece(piece string, out *[]int32) {
 		} else {
 			ids = make([]int32, n)
 		}
-		for i := 0; i < n; i++ {
+		for i := range n {
 			ids[i] = t.byteTokenID[piece[i]]
 		}
 		for len(ids) > 1 {

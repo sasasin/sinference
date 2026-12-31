@@ -11,14 +11,14 @@ import (
 //
 // Inside each row (rowBase = row * nb * 210, nb = cols / 256):
 //   - [0        .. nb*128) (QL, 128 B/blk): for b=0..nb-1, g4=0..7 (16 B/g4):
-//       [half=0 ql0(4B), half=0 ql32(4B), half=1 ql0(4B), half=1 ql32(4B)]
+//     [half=0 ql0(4B), half=0 ql32(4B), half=1 ql0(4B), half=1 ql32(4B)]
 //   - [nb*128   .. nb*192) (QH,  64 B/blk): for b=0..nb-1, g4=0..7 (8 B/g4):
-//       [half=0 qh(4B), half=1 qh(4B)]
+//     [half=0 qh(4B), half=1 qh(4B)]
 //   - [nb*192   .. nb*208) (Sc,  16 B/blk): for b=0..nb-1, pre-swizzled by (half, is):
-//       [0..3]   = [sc[0],  sc[2],  sc[4],  sc[6]]   (half=0, is=0)
-//       [4..7]   = [sc[1],  sc[3],  sc[5],  sc[7]]   (half=0, is=1)
-//       [8..11]  = [sc[8],  sc[10], sc[12], sc[14]]  (half=1, is=0)
-//       [12..15] = [sc[9],  sc[11], sc[13], sc[15]]  (half=1, is=1)
+//     [0..3]   = [sc[0],  sc[2],  sc[4],  sc[6]]   (half=0, is=0)
+//     [4..7]   = [sc[1],  sc[3],  sc[5],  sc[7]]   (half=0, is=1)
+//     [8..11]  = [sc[8],  sc[10], sc[12], sc[14]]  (half=1, is=0)
+//     [12..15] = [sc[9],  sc[11], sc[13], sc[15]]  (half=1, is=1)
 //   - [nb*208   .. nb*210) (D,    2 B/blk): for b=0..nb-1, raw fp16 d[0..1] verbatim.
 func RepackQ6_KToSoA(raw []byte, rows, cols int) ([]byte, error) {
 	if cols%256 != 0 {
@@ -54,10 +54,7 @@ func RepackQ6_KToSoA(raw []byte, rows, cols int) ([]byte, error) {
 		if r0 >= rows {
 			break
 		}
-		r1 := r0 + chunk
-		if r1 > rows {
-			r1 = rows
-		}
+		r1 := min(r0+chunk, rows)
 		wg.Add(1)
 		go func(startR, endR int) {
 			defer wg.Done()
@@ -67,11 +64,11 @@ func RepackQ6_KToSoA(raw []byte, rows, cols int) ([]byte, error) {
 				qhDst := out[rowOff+qhPlaneOff : rowOff+scPlaneOff]
 				scDst := out[rowOff+scPlaneOff : rowOff+dPlaneOff]
 				dDst := out[rowOff+dPlaneOff : rowOff+rowBytes]
-				for b := 0; b < nb; b++ {
+				for b := range nb {
 					src := raw[rowOff+b*210 : rowOff+(b+1)*210]
 					dq := qlDst[b*128:]
 					dhBase := qhDst[b*64:]
-					for g4 := 0; g4 < 8; g4++ {
+					for g4 := range 8 {
 						d := dq[g4*16:]
 						s00 := src[0+g4*4:]
 						s01 := src[32+g4*4:]

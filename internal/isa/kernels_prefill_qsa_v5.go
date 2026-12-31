@@ -52,7 +52,7 @@ func QSAIdxPoolCoarseQSpec() rdna4.KernelSpec {
 	kb := NewKB("qsa_idx_pool_coarse_q", 128, pcTypes, pcOffs)
 
 	var vAcc [4]ir.LocalVar
-	for k := 0; k < 4; k++ {
+	for k := range 4 {
 		vAcc[k] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -88,7 +88,7 @@ func QSAIdxPoolCoarseQSpec() rdna4.KernelSpec {
 				qSc := kb.LoadF32(srcAddr, kb.IAdd(rowBase, hScOff))
 				w := kb.LoadU32(srcAddr, kb.IAdd(rowBase, hWordOff))
 				offs := [4]ir.Val{kb.C0, kb.C8, kb.C16, c24}
-				for k := 0; k < 4; k++ {
+				for k := range 4 {
 					s := kb.BitFieldSExtract(w, offs[k], kb.C8)
 					prev := kb.LoadLocal(vAcc[k])
 					kb.StoreLocal(vAcc[k], kb.FMA(kb.S32ToF32(s), qSc, prev))
@@ -97,7 +97,7 @@ func QSAIdxPoolCoarseQSpec() rdna4.KernelSpec {
 		})
 
 		var a [4]ir.Val
-		for k := 0; k < 4; k++ {
+		for k := range 4 {
 			a[k] = kb.LoadLocal(vAcc[k])
 		}
 		maxLoc := kb.FMax(kb.FMax(kb.FAbs(a[0]), kb.FAbs(a[1])), kb.FMax(kb.FAbs(a[2]), kb.FAbs(a[3])))
@@ -151,13 +151,13 @@ func qsaCoarseScorerS8IRSpec() rdna4.KernelSpec {
 	vNextQSc := kb.DeclareLocal(ir.TF32, kb.CF0)
 	vGM := kb.DeclareLocal(ir.TF32, kb.CF0)
 	var vOutW [4]ir.LocalVar
-	for k := 0; k < 4; k++ {
+	for k := range 4 {
 		vOutW[k] = kb.DeclareLocal(ir.TU32, kb.C0)
 	}
 	var accSc [2][2][8]ir.LocalVar
-	for tm := 0; tm < 2; tm++ {
-		for tn := 0; tn < 2; tn++ {
-			for e := 0; e < 8; e++ {
+	for tm := range 2 {
+		for tn := range 2 {
+			for e := range 8 {
 				accSc[tm][tn][e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 			}
 		}
@@ -224,7 +224,7 @@ func qsaCoarseScorerS8IRSpec() rdna4.KernelSpec {
 			bSafe := kb.Select(bOk, bGlob, kb.C0)
 			kv := kb.Select(bOk, kb.LoadVec4U32(kAddr, kb.IAdd(kb.IMul(bSafe, c9), kColV4)), cV4UZero)
 			smBase := kb.IAdd(kb.IMul(rLoc, c34), kColU32)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemK, kb.IAdd(smBase, kb.U32(wi)), kb.Extract(kv, wi))
 			}
 		}
@@ -252,7 +252,7 @@ func qsaCoarseScorerS8IRSpec() rdna4.KernelSpec {
 		{
 			qv0 := kb.Select(qOkQ, kb.LoadVec4U32(qAddr, qRowBaseV4), cV4UZero)
 			qv1 := kb.Select(qOkQ, kb.LoadVec4U32(qAddr, kb.IAdd(qRowBaseV4, kb.C4)), cV4UZero)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemQ, kb.IAdd(smQBase0, kb.U32(wi)), kb.Extract(qv0, wi))
 				kb.StoreShared(smemQ, kb.IAdd(smQBase1, kb.U32(wi)), kb.Extract(qv1, wi))
 			}
@@ -268,11 +268,11 @@ func qsaCoarseScorerS8IRSpec() rdna4.KernelSpec {
 		rmBase := kb.Shl(kb.Shr(lane, kb.C4), kb.C3)
 
 		var qRowOff [2]ir.Val
-		for tm := uint32(0); tm < 2; tm++ {
+		for tm := range uint32(2) {
 			qRowOff[tm] = kb.IMul(kb.IAdd(subMInWG, kb.U32(tm*16)), c34)
 		}
 		var kRowOff [2]ir.Val
-		for tn := uint32(0); tn < 2; tn++ {
+		for tn := range uint32(2) {
 			kRowOff[tn] = kb.IMul(kb.IAdd(subNInWG, kb.U32(tn*16)), c34)
 		}
 
@@ -290,34 +290,34 @@ func qsaCoarseScorerS8IRSpec() rdna4.KernelSpec {
 			})
 
 			var curC [2][2]ir.Val
-			for tm := 0; tm < 2; tm++ {
-				for tn := 0; tn < 2; tn++ {
+			for tm := range 2 {
+				for tn := range 2 {
 					curC[tm][tn] = kb.WMMAZero(ir.TMatC_S32)
 				}
 			}
-			for ks := uint32(0); ks < 8; ks++ {
+			for ks := range uint32(8) {
 				ksOff := kb.U32(ks * 4)
 				var mA [2]ir.Val
-				for tm := 0; tm < 2; tm++ {
+				for tm := range 2 {
 					mA[tm] = kb.WMMALoadSharedU32AsS8(ir.TMatA_S8, smemQ, kb.IAdd(qRowOff[tm], ksOff), c34, ir.WMMARowMajor)
 				}
 				var mB [2]ir.Val
-				for tn := 0; tn < 2; tn++ {
+				for tn := range 2 {
 					mB[tn] = kb.WMMALoadSharedU32AsS8(ir.TMatB_S8, smemK, kb.IAdd(kRowOff[tn], ksOff), c34, ir.WMMAColMajor)
 				}
-				for tm := 0; tm < 2; tm++ {
-					for tn := 0; tn < 2; tn++ {
+				for tm := range 2 {
+					for tn := range 2 {
 						curC[tm][tn] = kb.WMMAMulAdd(mA[tm], mB[tn], curC[tm][tn])
 					}
 				}
 			}
 
-			for tm := uint32(0); tm < 2; tm++ {
+			for tm := range uint32(2) {
 				tLocBase := kb.IAdd(subMInWG, kb.U32(tm*16))
-				for e := uint32(0); e < 8; e++ {
+				for e := range uint32(8) {
 					tLoc := kb.IAdd(tLocBase, kb.IAdd(rmBase, kb.U32(e)))
 					qScE := kb.LoadShared(smemSc, kb.IAdd(c128, tLoc))
-					for tn := uint32(0); tn < 2; tn++ {
+					for tn := range uint32(2) {
 						posS32 := kb.SMax(kb.WMMAExtract(curC[tm][tn], e), cS0)
 						prev := kb.LoadLocal(accSc[tm][tn][e])
 						kb.StoreLocal(accSc[tm][tn][e], kb.FMA(kb.S32ToF32(posS32), qScE, prev))
@@ -329,7 +329,7 @@ func qsaCoarseScorerS8IRSpec() rdna4.KernelSpec {
 				kb.WorkgroupBarrier()
 				nq0 := kb.LoadLocal(vNextQ0)
 				nq1 := kb.LoadLocal(vNextQ1)
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					kb.StoreShared(smemQ, kb.IAdd(smQBase0, kb.U32(wi)), kb.Extract(nq0, wi))
 					kb.StoreShared(smemQ, kb.IAdd(smQBase1, kb.U32(wi)), kb.Extract(nq1, wi))
 				}
@@ -344,19 +344,19 @@ func qsaCoarseScorerS8IRSpec() rdna4.KernelSpec {
 		kb.WorkgroupBarrier()
 		var kScReg [2]ir.Val
 		var bPairArr [2]ir.Val
-		for tn := uint32(0); tn < 2; tn++ {
+		for tn := range uint32(2) {
 			bLoc := kb.IAdd(subNInWG, kb.IAdd(kb.U32(tn*16), rnLane))
 			kScReg[tn] = kb.LoadShared(smemSc, bLoc)
 			bPairArr[tn] = kb.Shr(bLoc, kb.C1)
 		}
 		isEvenLane := kb.IEq(kb.BitAnd(lane, kb.C1), kb.C0)
 
-		for tm := uint32(0); tm < 2; tm++ {
+		for tm := range uint32(2) {
 			tLocBase := kb.IAdd(subMInWG, kb.U32(tm*16))
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				mLoc := kb.IAdd(tLocBase, kb.IAdd(rmBase, kb.U32(e)))
 				mRowK := kb.IMul(mLoc, c66)
-				for tn := uint32(0); tn < 2; tn++ {
+				for tn := range uint32(2) {
 					sc := kb.FClamp(kb.FMul(kb.LoadLocal(accSc[tm][tn][e]), kScReg[tn]), kb.CF0, cfClampHi)
 					partner := kb.SubgroupShuffleXor(sc, kb.C1)
 					kb.If(isEvenLane, func() {
@@ -395,7 +395,7 @@ func qsaCoarseScorerS8IRSpec() rdna4.KernelSpec {
 			row3Base := kb.Select(isSubQ32, row1Base, kb.IAdd(row2Base, c66))
 
 			kb.StoreLocal(vGM, kb.CF0)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				cwi := kb.U32(wi)
 				p0 := kb.LoadShared(smemK, kb.IAdd(row0Base, cwi))
 				p1 := kb.LoadShared(smemK, kb.IAdd(row1Base, cwi))
@@ -566,10 +566,10 @@ func qsaCoarseTopCIRSpec() rdna4.KernelSpec {
 					kb.If(kb.LogAnd(kb.FGt(sgVal, kb.CF0), kb.ULt(g, nValidGroups)), func() {
 						sv4 := kb.LoadVec4U32NT(scV4Buf, kb.IAdd(scBase, g))
 						bStart := kb.Shl(g, kb.C3)
-						for wi := uint32(0); wi < 4; wi++ {
+						for wi := range uint32(4) {
 							wCur := kb.Extract(sv4, wi)
 							vals := [2]ir.Val{kb.UnpackFP16Low(wCur), kb.UnpackFP16High(wCur)}
-							for bp := uint32(0); bp < 2; bp++ {
+							for bp := range uint32(2) {
 								b := kb.IAdd(bStart, kb.U32(wi*2+bp))
 								kb.If(kb.ULt(b, nValid), func() {
 									bkt := scoreToBkt(vals[bp])
@@ -612,7 +612,7 @@ func qsaCoarseTopCIRSpec() rdna4.KernelSpec {
 			// 3. Find threshold bucket for CandCount
 			revOff := kb.Shl(subID, kb.C6)
 			wSum := kb.C0
-			for j := uint32(0); j < 2; j++ {
+			for j := range uint32(2) {
 				idx := kb.IAdd(revOff, kb.IAdd(kb.U32(j*32), lane))
 				bkt := kb.ISub(c511, idx)
 				wSum = kb.IAdd(wSum, kb.Select(kb.UGt(bkt, kb.C0), kb.LoadShared(smemHist, bkt), kb.C0))
@@ -625,7 +625,7 @@ func qsaCoarseTopCIRSpec() rdna4.KernelSpec {
 
 			prefBefore := kb.C0
 			totAll := kb.C0
-			for w := uint32(0); w < 8; w++ {
+			for w := range uint32(8) {
 				cw := kb.U32(w)
 				wv := kb.LoadShared(smemCtrl, kb.IAdd(kb.C8, cw))
 				prefBefore = kb.IAdd(prefBefore, kb.Select(kb.ULt(cw, subID), wv, kb.C0))
@@ -696,10 +696,10 @@ func qsaCoarseTopCIRSpec() rdna4.KernelSpec {
 					sgVal := kb.LoadF32(sgBuf, kb.IAdd(sgBase, sg))
 					kb.IfElse(kb.FGt(sgVal, kb.CF0), func() {
 						sv4 := kb.LoadVec4U32NT(scV4Buf, kb.IAdd(scBase, g))
-						for wi := uint32(0); wi < 4; wi++ {
+						for wi := range uint32(4) {
 							wCur := kb.Extract(sv4, wi)
 							vals := [2]ir.Val{kb.UnpackFP16Low(wCur), kb.UnpackFP16High(wCur)}
-							for bp := uint32(0); bp < 2; bp++ {
+							for bp := range uint32(2) {
 								bitIdx := kb.U32(wi*2 + bp)
 								b := kb.IAdd(bStart, bitIdx)
 								kb.If(kb.ULt(b, nValid), func() {
@@ -751,7 +751,7 @@ func qsaCoarseTopCIRSpec() rdna4.KernelSpec {
 					kb.StoreLocal(vSlotPos, kb.IAdd(outBase, totInW))
 					gtMask := kb.LoadLocal(vGtMask)
 					kb.If(kb.UGt(gtCnt, kb.C0), func() {
-						for bitIdx := uint32(0); bitIdx < 8; bitIdx++ {
+						for bitIdx := range uint32(8) {
 							kb.If(kb.INe(kb.BitAnd(gtMask, kb.U32(1<<bitIdx)), kb.C0), func() {
 								sp := kb.LoadLocal(vSlotPos)
 								kb.If(kb.ULt(sp, candCount), func() {
@@ -764,7 +764,7 @@ func qsaCoarseTopCIRSpec() rdna4.KernelSpec {
 					kb.If(kb.UGt(eqTake, kb.C0), func() {
 						eqMask := kb.LoadLocal(vEqMask)
 						kb.StoreLocal(vEqBase, kb.C0)
-						for bitIdx := uint32(0); bitIdx < 8; bitIdx++ {
+						for bitIdx := range uint32(8) {
 							kb.If(kb.INe(kb.BitAnd(eqMask, kb.U32(1<<bitIdx)), kb.C0), func() {
 								tk := kb.LoadLocal(vEqBase)
 								kb.If(kb.ULt(tk, eqTake), func() {
@@ -813,9 +813,9 @@ func qsaBlockScorerS8IndirectV4IRSpec() rdna4.KernelSpec {
 	vNextQSc := kb.DeclareLocal(ir.TF32, kb.CF0)
 
 	var accSc [2][2][8]ir.LocalVar
-	for tm := 0; tm < 2; tm++ {
-		for tn := 0; tn < 2; tn++ {
-			for e := 0; e < 8; e++ {
+	for tm := range 2 {
+		for tn := range 2 {
+			for e := range 8 {
 				accSc[tm][tn][e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 			}
 		}
@@ -885,7 +885,7 @@ func qsaBlockScorerS8IndirectV4IRSpec() rdna4.KernelSpec {
 			bSafe := kb.Select(bOk, bGlob, kb.C0)
 			kv := kb.Select(bOk, kb.LoadVec4U32(kAddr, kb.IAdd(kb.IMul(bSafe, c9), kColV4)), cV4UZero)
 			smBase := kb.IAdd(kb.IMul(rLoc, c34), kColU32)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemK, kb.IAdd(smBase, kb.U32(wi)), kb.Extract(kv, wi))
 			}
 		}
@@ -913,7 +913,7 @@ func qsaBlockScorerS8IndirectV4IRSpec() rdna4.KernelSpec {
 		{
 			qv0 := kb.Select(tOkQ, kb.LoadVec4U32(qAddr, qRowBaseV4), cV4UZero)
 			qv1 := kb.Select(tOkQ, kb.LoadVec4U32(qAddr, kb.IAdd(qRowBaseV4, kb.C4)), cV4UZero)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemQ, kb.IAdd(smQBase0, kb.U32(wi)), kb.Extract(qv0, wi))
 				kb.StoreShared(smemQ, kb.IAdd(smQBase1, kb.U32(wi)), kb.Extract(qv1, wi))
 			}
@@ -929,11 +929,11 @@ func qsaBlockScorerS8IndirectV4IRSpec() rdna4.KernelSpec {
 		rmBase := kb.Shl(kb.Shr(lane, kb.C4), kb.C3)
 
 		var qRowOff [2]ir.Val
-		for tm := uint32(0); tm < 2; tm++ {
+		for tm := range uint32(2) {
 			qRowOff[tm] = kb.IMul(kb.IAdd(subMInWG, kb.U32(tm*16)), c34)
 		}
 		var kRowOff [2]ir.Val
-		for tn := uint32(0); tn < 2; tn++ {
+		for tn := range uint32(2) {
 			kRowOff[tn] = kb.IMul(kb.IAdd(subNInWG, kb.U32(tn*16)), c34)
 		}
 
@@ -951,34 +951,34 @@ func qsaBlockScorerS8IndirectV4IRSpec() rdna4.KernelSpec {
 			})
 
 			var curC [2][2]ir.Val
-			for tm := 0; tm < 2; tm++ {
-				for tn := 0; tn < 2; tn++ {
+			for tm := range 2 {
+				for tn := range 2 {
 					curC[tm][tn] = kb.WMMAZero(ir.TMatC_S32)
 				}
 			}
-			for ks := uint32(0); ks < 8; ks++ {
+			for ks := range uint32(8) {
 				ksOff := kb.U32(ks * 4)
 				var mA [2]ir.Val
-				for tm := 0; tm < 2; tm++ {
+				for tm := range 2 {
 					mA[tm] = kb.WMMALoadSharedU32AsS8(ir.TMatA_S8, smemQ, kb.IAdd(qRowOff[tm], ksOff), c34, ir.WMMARowMajor)
 				}
 				var mB [2]ir.Val
-				for tn := 0; tn < 2; tn++ {
+				for tn := range 2 {
 					mB[tn] = kb.WMMALoadSharedU32AsS8(ir.TMatB_S8, smemK, kb.IAdd(kRowOff[tn], ksOff), c34, ir.WMMAColMajor)
 				}
-				for tm := 0; tm < 2; tm++ {
-					for tn := 0; tn < 2; tn++ {
+				for tm := range 2 {
+					for tn := range 2 {
 						curC[tm][tn] = kb.WMMAMulAdd(mA[tm], mB[tn], curC[tm][tn])
 					}
 				}
 			}
 
-			for tm := uint32(0); tm < 2; tm++ {
+			for tm := range uint32(2) {
 				tLocBase := kb.IAdd(subMInWG, kb.U32(tm*16))
-				for e := uint32(0); e < 8; e++ {
+				for e := range uint32(8) {
 					tLoc := kb.IAdd(tLocBase, kb.IAdd(rmBase, kb.U32(e)))
 					qScE := kb.LoadShared(smemSc, kb.IAdd(c128, tLoc))
-					for tn := uint32(0); tn < 2; tn++ {
+					for tn := range uint32(2) {
 						posS32 := kb.SMax(kb.WMMAExtract(curC[tm][tn], e), cS0)
 						prev := kb.LoadLocal(accSc[tm][tn][e])
 						kb.StoreLocal(accSc[tm][tn][e], kb.FMA(kb.S32ToF32(posS32), qScE, prev))
@@ -990,7 +990,7 @@ func qsaBlockScorerS8IndirectV4IRSpec() rdna4.KernelSpec {
 				kb.WorkgroupBarrier()
 				nq0 := kb.LoadLocal(vNextQ0)
 				nq1 := kb.LoadLocal(vNextQ1)
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					kb.StoreShared(smemQ, kb.IAdd(smQBase0, kb.U32(wi)), kb.Extract(nq0, wi))
 					kb.StoreShared(smemQ, kb.IAdd(smQBase1, kb.U32(wi)), kb.Extract(nq1, wi))
 				}
@@ -1007,7 +1007,7 @@ func qsaBlockScorerS8IndirectV4IRSpec() rdna4.KernelSpec {
 		var bGlobArr [2]ir.Val
 		var bOkArr [2]ir.Val
 		var bPairArr [2]ir.Val
-		for tn := uint32(0); tn < 2; tn++ {
+		for tn := range uint32(2) {
 			bLoc := kb.IAdd(subNInWG, kb.IAdd(kb.U32(tn*16), rnLane))
 			kScReg[tn] = kb.LoadShared(smemSc, bLoc)
 			bGlobArr[tn] = kb.LoadShared(smemCand, bLoc)
@@ -1016,14 +1016,14 @@ func qsaBlockScorerS8IndirectV4IRSpec() rdna4.KernelSpec {
 		}
 		isEvenLane := kb.IEq(kb.BitAnd(lane, kb.C1), kb.C0)
 
-		for tm := uint32(0); tm < 2; tm++ {
+		for tm := range uint32(2) {
 			tLocBase := kb.IAdd(subMInWG, kb.U32(tm*16))
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				tLoc := kb.IAdd(tLocBase, kb.IAdd(rmBase, kb.U32(e)))
 				tGlob := kb.IAdd(t0, tLoc)
 				nValidB := kb.Shr(kb.IAdd(kb.IAdd(basePos, tGlob), kb.C1), kb.C2)
 				tRowK := kb.IMul(tLoc, c66)
-				for tn := uint32(0); tn < 2; tn++ {
+				for tn := range uint32(2) {
 					sc := kb.FMul(kb.LoadLocal(accSc[tm][tn][e]), kScReg[tn])
 					causalOk := kb.LogAnd(bOkArr[tn], kb.ULt(bGlobArr[tn], nValidB))
 					clampedSc := kb.Select(causalOk, kb.FClamp(sc, kb.CF0, cfClampHi), kb.CF0)

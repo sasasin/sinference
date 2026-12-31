@@ -19,7 +19,7 @@ func buildDeallocProbeKernelReal(vgprs uint32, useDealloc bool, iters uint32) rd
 	a.VAndB32(1, rdna4.SImm(31), 0)
 	a.VMovB32(2, 2)
 	a.VLshlrevB32(2, rdna4.SImm(5), 2)
-	a.VAddNcU32(1, rdna4.VReg(2), 1) // gid = wg*32 + lane
+	a.VAddNcU32(1, rdna4.VReg(2), 1)   // gid = wg*32 + lane
 	a.VLshlrevB32(1, rdna4.SImm(6), 1) // byteOff = gid * 64 (disjoint 4x B128 per lane!)
 
 	// Load 1x B128
@@ -27,7 +27,7 @@ func buildDeallocProbeKernelReal(vgprs uint32, useDealloc bool, iters uint32) rd
 	a.SWaitLoadCnt(0)
 
 	// Light ALU work filling register dependency
-	for i := uint32(0); i < iters; i++ {
+	for range iters {
 		a.VFmaF32(4, rdna4.VReg(4), rdna4.VReg(5), rdna4.VReg(6))
 		a.VFmaF32(7, rdna4.VReg(7), rdna4.VReg(4), rdna4.VReg(5))
 	}
@@ -74,7 +74,7 @@ func buildDelayAluTransProbeKernel(useDelay bool, chainLen uint32) rdna4.KernelS
 	a.SMovB32Lit(9, 0xBFB8AA3B) // -log2(e)
 	a.VMovB32(3, rdna4.SFltPos1)
 
-	for i := uint32(0); i < chainLen; i++ {
+	for range chainLen {
 		a.VMulF32(4, 9, 2)
 		if useDelay {
 			a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayVALUDep1, rdna4.DelaySkipSame, rdna4.DelayNone))
@@ -125,7 +125,7 @@ func buildDelayAluValuProbeKernel(useDelay bool, chainLen uint32) rdna4.KernelSp
 	a.SWaitLoadCnt(0)
 	a.VMovB32(3, rdna4.SFltPos1)
 	a.VMovB32Lit(4, 0x3F000000)
-	for i := uint32(0); i < chainLen; i++ {
+	for range chainLen {
 		if useDelay {
 			a.SDelayAlu(rdna4.MakeDelayAlu(rdna4.DelayVALUDep1, rdna4.DelaySkipNext, rdna4.DelayVALUDep1))
 		}

@@ -24,14 +24,14 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 		sTI = 2 // wgIdX (tile index)
 
 		// Kernarg QSACoarseTopCPushConst (48 B, loaded into s4..s15)
-		sScLo, sScHi     = 4, 5   // 0x00: CoarseScoresAddr
-		sSgLo, sSgHi     = 6, 7   // 0x08: CoarseSGMaxAddr
-		sCandLo, sCandHi = 8, 9   // 0x10: CandBlocksAddr
-		sBasePos         = 10     // 0x18
-		sT               = 11     // 0x1C
-		sNTiles          = 12     // 0x20
-		sNBlocks         = 13     // 0x24
-		sCandCount       = 14     // 0x28
+		sScLo, sScHi     = 4, 5 // 0x00: CoarseScoresAddr
+		sSgLo, sSgHi     = 6, 7 // 0x08: CoarseSGMaxAddr
+		sCandLo, sCandHi = 8, 9 // 0x10: CandBlocksAddr
+		sBasePos         = 10   // 0x18
+		sT               = 11   // 0x1C
+		sNTiles          = 12   // 0x20
+		sNBlocks         = 13   // 0x24
+		sCandCount       = 14   // 0x28
 		// 0x2C pad (s15)
 
 		// Computed scalars (all 64-bit pairs strictly EVEN!)
@@ -165,7 +165,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	//   u = uint32(cl)
 	//   bkt = (vF32 >= 65000.0) ? 511 : u
 	emitUnpackAndScoreToBkt8 := func() {
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			a.VCvtF32F16E64(vF0+wi*2, rdna4.VReg(vW0+wi), false)
 			a.VCvtF32F16E64(vF0+wi*2+1, rdna4.VReg(vW0+wi), true)
 		}
@@ -179,12 +179,12 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 		for k := uint32(0); k < 8; k += 2 {
 			a.VDualMinNumF32(vBkt0+k, sF510, vBkt0+k, vBkt0+k+1, sF510, vBkt0+k+1)
 		}
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			a.VCvtU32F32(vBkt0+k, rdna4.VReg(vBkt0+k))
 		}
 		// Pin check: (vF[k] >= 65000.0) ? 511 : vBkt[k]
 		a.SMovB32Lit(sTmp0, 511)
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			a.VCmpLeF32(sFPinThresh, vF0+k) // vcc = (65000.0 <= vF[k])
 			a.VCndMaskB32E64(vBkt0+k, rdna4.VReg(vBkt0+k), sTmp0, rdna4.RegVccLo)
 		}
@@ -285,7 +285,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 
 	// Zero 4-bank smemHist[0..2047] (8192 B = 2x DSStoreB128/thread) + smemCtrl[0..31]
 	// OVERLAPPED with maxScore global loads!
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		a.VMovB32(vW0+i, rdna4.SImm(0))
 	}
 	a.VLshlrevB32(vTmp0, rdna4.SImm(4), vLid)
@@ -333,7 +333,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.SBarrier()
 
 	a.SClause(7)
-	for w := uint32(0); w < 8; w++ {
+	for w := range uint32(8) {
 		a.DSLoadB32(vF0+w, vZero, ldsMaxRed+uint16(w*4))
 	}
 	a.SWaitDSCnt(0)
@@ -384,7 +384,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 
 	// Accumulate 8 buckets (fast: bkt==511 -> vPinCnt++, 0 < bkt < 511 -> DSAddU32!)
 	a.SMovB32Lit(sTmp1, 511)
-	for k := uint32(0); k < 8; k++ {
+	for k := range uint32(8) {
 		lblBEnd := uniq("p1_be")
 		lblBPin := uniq("p1_bp")
 		a.VAddNcU32(vTmp0, rdna4.SImm(k), vBStart)
@@ -457,9 +457,9 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.SLshlB32(sTmp0, sSubID, rdna4.SImm(6)) // subID * 64
 	a.VAddNcU32(vTmp0, sTmp0, vLane)
 	a.SMovB32Lit(sTmp0, 511)
-	a.VSubNcU32(vTmp1, sTmp0, vTmp0)           // bkt0 = 511 - (subID*64 + lane)
+	a.VSubNcU32(vTmp1, sTmp0, vTmp0)             // bkt0 = 511 - (subID*64 + lane)
 	a.VSubRevNcU32(vTmp2, rdna4.SImm(32), vTmp1) // bkt1 = bkt0 - 32
-	a.VMaxU32(vTmp3, rdna4.SImm(0), vTmp1)     // safe load addr (>=0)
+	a.VMaxU32(vTmp3, rdna4.SImm(0), vTmp1)       // safe load addr (>=0)
 	a.VLshlrevB32(vTmp3, rdna4.SImm(2), vTmp3)
 	a.DSLoadB32(vF0, vTmp3, ldsHist)
 	a.SMovB32Lit(sTmp0, 479)
@@ -485,14 +485,14 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 
 	// Load all 8 wave totals & find winning wave (uniform scalar loop!)
 	a.SClause(7)
-	for w := uint32(0); w < 8; w++ {
+	for w := range uint32(8) {
 		a.DSLoadB32(vF0+w, vZero, ldsCtrl+uint16((8+w)*4))
 	}
 	a.SWaitDSCnt(0)
 	a.VMovB32(vTmp0, rdna4.SImm(0)) // prefBefore
 	a.VMovB32(vTmp1, rdna4.SImm(0)) // totAll
 	a.VMovB32(vTmp2, rdna4.SImm(0)) // wTot
-	for w := uint32(0); w < 8; w++ {
+	for w := range uint32(8) {
 		a.VAddNcU32(vTmp1, rdna4.VReg(vTmp1), vF0+w)
 		a.SCmpGtU32(sSubID, rdna4.SImm(w))
 		a.SCBranchSCC0("skip_pref_" + fmt.Sprint(w))
@@ -503,8 +503,8 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 		a.VMovB32(vTmp2, rdna4.VReg(vF0+w))
 		a.Label("skip_wtot_" + fmt.Sprint(w))
 	}
-	a.VReadFirstLaneB32(sTmp0, vTmp0) // prefBefore
-	a.VReadFirstLaneB32(sTmp1, vTmp2) // wTot
+	a.VReadFirstLaneB32(sTmp0, vTmp0)   // prefBefore
+	a.VReadFirstLaneB32(sTmp1, vTmp2)   // wTot
 	a.VReadFirstLaneB32(sTotAll, vTmp1) // totAll
 
 	a.SCmpLtU32(sTmp0, sCandCount)
@@ -539,7 +539,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.VMovB32(vTmp1, sTmp1)
 	a.DSStoreB32(vZero, vTmp1, ldsCtrl+0*4) // threshBkt
 	a.DSStoreB32(vZero, vTmp0, ldsCtrl+1*4)
-	a.VSubNcU32(vTmp2, sCandCount, vTmp0) // candCount - cur
+	a.VSubNcU32(vTmp2, sCandCount, vTmp0)   // candCount - cur
 	a.DSStoreB32(vZero, vTmp2, ldsCtrl+3*4) // eqLimit
 	a.SBranch("ft_found")
 	a.Label("ft_next")
@@ -677,7 +677,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.SWaitLoadCnt(0)
 	emitUnpackAndScoreToBkt8()
 
-	for k := uint32(0); k < 8; k++ {
+	for k := range uint32(8) {
 		a.VAddNcU32(vTmp0, rdna4.SImm(k), vBStart)
 		a.VCmpGtU32(sNValid, vTmp0)
 		a.SAndSaveExecB32(sSaveExec4, rdna4.RegVccLo)
@@ -725,8 +725,8 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	a.Label("p2_no_eq_res")
 	a.VReadFirstLaneB32(sTmp0, vEqBase)
-	a.VAddNcU32(vTmp0, sTmp0, vExcl)            // eqStart
-	a.VSubNcU32(vTmp1, sEqLimit, vTmp0)      // eqLimit - eqStart
+	a.VAddNcU32(vTmp0, sTmp0, vExcl)    // eqStart
+	a.VSubNcU32(vTmp1, sEqLimit, vTmp0) // eqLimit - eqStart
 	a.VCmpGtU32(sEqLimit, vTmp0)
 	a.VCndMaskB32E64(vTmp1, rdna4.SImm(0), rdna4.VReg(vTmp1), rdna4.RegVccLo) // eqAvail
 	a.VMinU32(vEqTake, rdna4.VReg(vEqCnt), vTmp1)
@@ -757,7 +757,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.VCmpLtU32(rdna4.SImm(0), vGtCnt)
 	a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
 	a.SCBranchExecZ("p2_gt_done")
-	for k := uint32(0); k < 8; k++ {
+	for k := range uint32(8) {
 		lblGSkip := uniq("p2_gs")
 		a.VAndB32Lit(vTmp0, uint32(1<<k), vGtMask)
 		a.VCmpNeU32(rdna4.SImm(0), vTmp0)
@@ -783,7 +783,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
 	a.SCBranchExecZ("p2_store_done")
 	a.VMovB32(vEqBase, rdna4.SImm(0)) // tk counter
-	for k := uint32(0); k < 8; k++ {
+	for k := range uint32(8) {
 		lblESkip := uniq("p2_es")
 		a.VAndB32Lit(vTmp0, uint32(1<<k), vEqMask)
 		a.VCmpNeU32(rdna4.SImm(0), vTmp0)

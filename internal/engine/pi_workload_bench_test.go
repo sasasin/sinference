@@ -14,10 +14,10 @@ import (
 // TestPiAgentWorkloadProfile benchmarks and profiles the realistic pi-agent workflow under
 // production elastic settings (-elastic-vram-keep-mib 1280, -elastic-sysram-keep-mib 4096,
 // mtp-iq4_nl, draft-vocab, expert-profile, AdaptiveCache, 32K KV resident window):
-//   1. Decode Prose MTP+Suffix (p1 -> p2 warm)  [target: > 125 tok/s on p2]
-//   2. Standalone Prefill 16K / 18K / 32K       [target: > 6,150 tok/s]
-//   3. Multi-turn pi-agent session 0 -> 190K context (thinking + tool-call JSON + delta tool outputs)
-//      with per-turn Prefill/Decode/QSA/MTP telemetry (+ 10ns GPUProf when SINFERENCE_GPUPROF=1).
+//  1. Decode Prose MTP+Suffix (p1 -> p2 warm)  [target: > 125 tok/s on p2]
+//  2. Standalone Prefill 16K / 18K / 32K       [target: > 6,150 tok/s]
+//  3. Multi-turn pi-agent session 0 -> 190K context (thinking + tool-call JSON + delta tool outputs)
+//     with per-turn Prefill/Decode/QSA/MTP telemetry (+ 10ns GPUProf when SINFERENCE_GPUPROF=1).
 func TestPiAgentWorkloadProfile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping R9700 pi-agent workload benchmark in -short")

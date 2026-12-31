@@ -78,12 +78,12 @@ func TestPrefillStage4FRawVsIR(t *testing.T) {
 			flags   uint32
 		}
 		cases := []gemmCase{
-			{"F32_NT_LargeSwiz", 1157, 293, 128, 0.5, 0},   // gridM=10 (full 8-group + 2-row tail!), non-aligned M,N
-			{"F32_Accum", 141, 137, 64, 1.0, 1},            // Y += out
-			{"F32_SiLU", 133, 145, 64, 0.75, 2},            // SiLU(0.25 * out)
-			{"OutF16_SiLU", 133, 145, 64, 0.8, 6},          // SiLU + FP16 out
-			{"RowSc", 141, 137, 96, 1.25, 16},              // out * Y2[gRow]
-			{"Split48", 135, 96, 64, 1.0, 32},              // split col 0..47 -> Y, 48..95 -> Y2
+			{"F32_NT_LargeSwiz", 1157, 293, 128, 0.5, 0}, // gridM=10 (full 8-group + 2-row tail!), non-aligned M,N
+			{"F32_Accum", 141, 137, 64, 1.0, 1},          // Y += out
+			{"F32_SiLU", 133, 145, 64, 0.75, 2},          // SiLU(0.25 * out)
+			{"OutF16_SiLU", 133, 145, 64, 0.8, 6},        // SiLU + FP16 out
+			{"RowSc", 141, 137, 96, 1.25, 16},            // out * Y2[gRow]
+			{"Split48", 135, 96, 64, 1.0, 32},            // split col 0..47 -> Y, 48..95 -> Y2
 		}
 		for _, tc := range cases {
 			bX := alloc(uint64(tc.M) * uint64(tc.K) * 2)
@@ -205,7 +205,7 @@ func TestPrefillStage4FRawVsIR(t *testing.T) {
 		rows := bRows.U32Slice()
 		wts := bWts.F32Slice()
 		cur := uint32(0)
-		for u := uint32(0); u < UCount; u++ {
+		for u := range uint32(UCount) {
 			tokOff[u*2+0] = toks[u]
 			tokOff[u*2+1] = (cur << 5) | cnts[u]
 			for k := uint32(0); k < cnts[u]; k++ {

@@ -70,13 +70,13 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 	}
 
 	var accF32 [8][8]ir.LocalVar
-	for ti := 0; ti < 8; ti++ {
-		for e := 0; e < 8; e++ {
+	for ti := range 8 {
+		for e := range 8 {
 			accF32[ti][e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 		}
 	}
 	var vCS32 [8]ir.LocalVar
-	for ti := 0; ti < 8; ti++ {
+	for ti := range 8 {
 		vCS32[ti] = kb.DeclareLocal(ir.TMatC_S32, kb.WMMAZero(ir.TMatC_S32))
 	}
 
@@ -103,7 +103,7 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 
 	switch gType {
 	case gguf.TypeIQ2_S:
-		for i := uint32(0); i < 2; i++ {
+		for i := range uint32(2) {
 			v4Idx := kb.IAdd(lid, kb.U32(i*256))
 			gv := kb.LoadVec4U32(lutAddr, v4Idx)
 			v20 := kb.ConstructVec2U32(kb.Extract(gv, 0), kb.Extract(gv, 1))
@@ -123,7 +123,7 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 	case gguf.TypeQ2_0:
 		cS1 := kb.S32(1)
 		var bs [4]ir.Val
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			q := kb.BitFieldUExtract(lid, kb.U32(k*2), kb.C2)
 			qS := kb.ISub(kb.BitcastS32(q), cS1)
 			bs[k] = kb.BitAnd(kb.BitcastU32(qS), cFF)
@@ -260,7 +260,7 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 				kb.StoreShared(smemD, wRowMerged, kb.Select(wRowOk, dVal, kb.CF0))
 			}
 
-			for i := 0; i < 8; i++ {
+			for i := range 8 {
 				kb.StoreLocal(vCS32[i], kb.WMMAZero(ir.TMatC_S32))
 			}
 
@@ -289,7 +289,7 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 					sg1 := kb.Select(isOdd, s2, kb.BitOr(kb.Shr(s1, c16), kb.Shl(s2, c16)))
 					qss := [2]ir.Val{qs0, qs1}
 					sgs := [2]ir.Val{sg0, sg1}
-					for h := uint32(0); h < 2; h++ {
+					for h := range uint32(2) {
 						qhB := kb.BitFieldUExtract(qh16, kb.U32(h*8), kb.C8)
 						scB := kb.BitFieldUExtract(sc16, kb.U32(h*8), kb.C8)
 						scLo := kb.BitAnd(scB, c0F)
@@ -299,12 +299,12 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 						sc3Lo := kb.IAdd(scLo2p1, kb.Shl(scLo2p1, kb.C1))
 						sc3Hi := kb.IAdd(scHi2p1, kb.Shl(scHi2p1, kb.C1))
 						var gv2s [4]ir.Val
-						for grp := uint32(0); grp < 4; grp++ {
+						for grp := range uint32(4) {
 							qsB := kb.BitFieldUExtract(qss[h], kb.U32(grp*8), kb.C8)
 							gIdx := kb.BitOr(qsB, kb.BitAnd(kb.Shl(qhB, kb.U32(8-grp*2)), kb.U32(0x300)))
 							gv2s[grp] = kb.LoadShared(smemGrid, gIdx)
 						}
-						for grp := uint32(0); grp < 4; grp++ {
+						for grp := range uint32(4) {
 							sc3 := sc3Lo
 							if grp >= 2 {
 								sc3 = sc3Hi
@@ -320,10 +320,10 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 				case gguf.TypeIQ2_XXS:
 					uOff := kb.Shr(subOff, kb.C4)
 					var u [5]ir.Val
-					for j := uint32(0); j < 5; j++ {
+					for j := range uint32(5) {
 						u[j] = kb.LoadU32(blkAddr, kb.IAdd(uOff, kb.U32(j)))
 					}
-					for h := uint32(0); h < 2; h++ {
+					for h := range uint32(2) {
 						aux0 := kb.Select(isOdd, u[h*2+1], kb.BitOr(kb.Shr(u[h*2], c16), kb.Shl(u[h*2+1], c16)))
 						aux1 := kb.Select(isOdd, u[h*2+2], kb.BitOr(kb.Shr(u[h*2+1], c16), kb.Shl(u[h*2+2], c16)))
 						scNib := kb.Shr(aux1, kb.U32(28))
@@ -331,14 +331,14 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 						sc3 := kb.IAdd(sc2p1, kb.Shl(sc2p1, kb.C1))
 						var gv2s [4]ir.Val
 						var sgns [4]ir.Val
-						for grp := uint32(0); grp < 4; grp++ {
+						for grp := range uint32(4) {
 							gIdx := kb.BitFieldUExtract(aux0, kb.U32(grp*8), kb.C8)
 							sgnIdx := kb.BitAnd(kb.Shr(aux1, kb.U32(grp*7)), c127)
 							sgnW := kb.LoadShared(smemSigns, kb.Shr(sgnIdx, kb.C2))
 							sgns[grp] = kb.BitFieldUExtract(sgnW, kb.Shl(kb.BitAnd(sgnIdx, kb.C3), kb.C3), kb.C8)
 							gv2s[grp] = kb.LoadShared(smemGrid, gIdx)
 						}
-						for grp := uint32(0); grp < 4; grp++ {
+						for grp := range uint32(4) {
 							gw0 := kb.Extract(gv2s[grp], 0)
 							gw1 := kb.Extract(gv2s[grp], 1)
 							sLo := kb.BitAnd(sgns[grp], c0F)
@@ -350,26 +350,26 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 				case gguf.TypeQ2_0:
 					b := kb.Shr(kBase, kb.C6)
 					base16 := kb.IAdd(kb.IMul(b, c9), kb.C1)
-					for wIdx := uint32(0); wIdx < 4; wIdx++ {
+					for wIdx := range uint32(4) {
 						qw := kb.BitOr(
 							kb.LoadU16(wRowBase, kb.IAdd(base16, kb.U32(wIdx*2))),
 							kb.Shl(kb.LoadU16(wRowBase, kb.IAdd(base16, kb.U32(wIdx*2+1))), c16),
 						)
-						for bi := uint32(0); bi < 4; bi++ {
+						for bi := range uint32(4) {
 							b8 := kb.BitFieldUExtract(qw, kb.U32(bi*8), kb.C8)
 							kb.StoreShared(smemB, kb.IAdd(wSmOff, kb.U32(wIdx*4+bi)), kb.Select(wRowOk, kb.LoadShared(smemGrid, b8), kb.C0))
 						}
 					}
 				}
 
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					kb.StoreShared(smemA, kb.IAdd(smBaseX, kb.U32(wi)), kb.Extract(pX, wi))
 				}
 				kb.WorkgroupBarrier()
-				for ks := uint32(0); ks < 4; ks++ {
+				for ks := range uint32(4) {
 					b0 := kb.WMMALoadSharedU32AsS8(ir.TMatB_S8, smemB, kb.IAdd(subBOff, kb.U32(ks*4)), c18, ir.WMMAColMajor)
 					b1 := kb.WMMALoadSharedU32AsS8(ir.TMatB_S8, smemB, kb.IAdd(subBOff, kb.U32(16*18+ks*4)), c18, ir.WMMAColMajor)
-					for hm := uint32(0); hm < 4; hm++ {
+					for hm := range uint32(4) {
 						a := kb.WMMALoadSharedU32AsS8(ir.TMatA_S8, smemA, kb.U32(hm*16*18+ks*4), c18, ir.WMMARowMajor)
 						kb.StoreLocal(vCS32[hm*2], kb.WMMAMulAdd(a, b0, kb.LoadLocal(vCS32[hm*2])))
 						kb.StoreLocal(vCS32[hm*2+1], kb.WMMAMulAdd(a, b1, kb.LoadLocal(vCS32[hm*2+1])))
@@ -382,21 +382,21 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 
 			wSc0 := kb.LoadShared(smemD, kb.IAdd(subBBase, rnLane))
 			wSc1 := kb.LoadShared(smemD, kb.IAdd(subBBase, kb.IAdd(c16, rnLane)))
-			for hm := uint32(0); hm < 4; hm++ {
+			for hm := range uint32(4) {
 				var xScs [8]ir.Val
-				for eIdx := uint32(0); eIdx < 8; eIdx++ {
+				for eIdx := range uint32(8) {
 					rm := kb.IAdd(rmBase, kb.U32(eIdx))
 					mInWG := kb.IAdd(kb.U32(hm*16), rm)
 					xScs[eIdx] = kb.LoadShared(smemXSc, mInWG)
 				}
-				for hn := uint32(0); hn < 2; hn++ {
+				for hn := range uint32(2) {
 					ci := hm*2 + hn
 					wSc := wSc0
 					if hn == 1 {
 						wSc = wSc1
 					}
 					mat := kb.LoadLocal(vCS32[ci])
-					for eIdx := uint32(0); eIdx < 8; eIdx++ {
+					for eIdx := range uint32(8) {
 						s32Val := kb.WMMAExtract(mat, eIdx)
 						kb.StoreLocal(accF32[ci][eIdx], kb.FMA(kb.S32ToF32(s32Val), kb.FMul(xScs[eIdx], wSc), kb.LoadLocal(accF32[ci][eIdx])))
 					}
@@ -419,11 +419,11 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 		packU32Col := kb.Shr(lane, kb.C2)
 		upSmOff := kb.Select(kb.IEq(subIsUp, kb.C0), kb.C0, c2048)
 
-		for hm := uint32(0); hm < 4; hm++ {
-			for hn := uint32(0); hn < 2; hn++ {
+		for hm := range uint32(4) {
+			for hn := range uint32(2) {
 				ci := hm*2 + hn
 				cLoc := kb.IAdd(kb.Shl(subN, kb.C5), kb.IAdd(kb.U32(hn*16), rnLane))
-				for eIdx := uint32(0); eIdx < 8; eIdx++ {
+				for eIdx := range uint32(8) {
 					rm := kb.IAdd(rmBase, kb.U32(eIdx))
 					smIdx := kb.IAdd(upSmOff, kb.IAdd(kb.Shl(rm, kb.C7), cLoc))
 					kb.StoreShared(smemB, smIdx, kb.F32ToU32Bits(kb.LoadLocal(accF32[ci][eIdx])))
@@ -431,7 +431,7 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 			}
 			kb.WorkgroupBarrier()
 
-			for rr := uint32(0); rr < 2; rr++ {
+			for rr := range uint32(2) {
 				r16 := kb.IAdd(kb.Shl(subID, kb.C1), kb.U32(rr))
 				mInWG := kb.IAdd(kb.U32(hm*16), r16)
 				mLoc := kb.IAdd(mLocalBase, mInWG)
@@ -440,7 +440,7 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 					outRow := kb.IAdd(outOff, mLoc)
 					outRowV4 := kb.IMul(outRow, nDiv4)
 					outRowSc := kb.IMul(outRow, nBlkQ)
-					for pair := uint32(0); pair < 2; pair++ {
+					for pair := range uint32(2) {
 						colBase := kb.U32(pair * 64)
 						idx0 := kb.IAdd(rowBase, kb.IAdd(colBase, lane))
 						idx1 := kb.IAdd(idx0, kb.C32)
@@ -459,7 +459,7 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 							kb.If(kb.LogAnd(kb.IEq(lane, kb.C0), kb.ULt(blkGlob, nBlkQ)), func() {
 								kb.StoreF32(outScAddr, kb.IAdd(outRowSc, blkGlob), sc)
 							})
-							for h := uint32(0); h < 2; h++ {
+							for h := range uint32(2) {
 								sv := s0
 								if h == 1 {
 									sv = s1
@@ -475,7 +475,7 @@ func GroupedFusedMoEGateUpS8V2TailSpec(gType gguf.TensorType, quantBlk int) rdna
 								})
 							}
 						} else {
-							for h := uint32(0); h < 2; h++ {
+							for h := range uint32(2) {
 								sv := s0
 								if h == 1 {
 									sv = s1
@@ -547,8 +547,8 @@ func groupedFusedMoEDownS8V2TailIQ4M64N128Spec() rdna4.KernelSpec {
 	smemLut := kb.DeclareSharedU32(256)
 
 	var accF32 [4][8]ir.LocalVar
-	for ti := 0; ti < 4; ti++ {
-		for e := 0; e < 8; e++ {
+	for ti := range 4 {
+		for e := range 8 {
 			accF32[ti][e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 		}
 	}
@@ -624,29 +624,29 @@ func groupedFusedMoEDownS8V2TailIQ4M64N128Spec() rdna4.KernelSpec {
 		rmBase := kb.Shl(kb.Shr(lane, kb.C4), kb.C3)
 
 		emitWMMA := func() {
-			for sb := uint32(0); sb < 2; sb++ {
+			for sb := range uint32(2) {
 				scOffW := kb.U32(sb * 128)
 				scOffX := kb.U32(sb * mTile)
 				wSc0 := kb.LoadShared(smemD, kb.IAdd(scOffW, kb.IAdd(subNBase, rnLane)))
 				wSc1 := kb.LoadShared(smemD, kb.IAdd(scOffW, kb.IAdd(subNBase, kb.IAdd(c16, rnLane))))
 				var b0Arr [2]ir.Val
 				var b1Arr [2]ir.Val
-				for kLoc := uint32(0); kLoc < 2; kLoc++ {
+				for kLoc := range uint32(2) {
 					ks := sb*2 + kLoc
 					b0Arr[kLoc] = kb.WMMALoadSharedU32AsS8(ir.TMatB_S8, smemB, kb.IAdd(subNOff, kb.U32(ks*4)), cStride, ir.WMMAColMajor)
 					b1Arr[kLoc] = kb.WMMALoadSharedU32AsS8(ir.TMatB_S8, smemB, kb.IAdd(subNOff, kb.U32(16*smStride+ks*4)), cStride, ir.WMMAColMajor)
 				}
-				for hm := uint32(0); hm < 2; hm++ {
+				for hm := range uint32(2) {
 					mOff := kb.IAdd(subMOff, kb.U32(hm*16*smStride))
 					c0 := kb.WMMAZero(ir.TMatC_S32)
 					c1 := kb.WMMAZero(ir.TMatC_S32)
-					for kLoc := uint32(0); kLoc < 2; kLoc++ {
+					for kLoc := range uint32(2) {
 						ks := sb*2 + kLoc
 						a0 := kb.WMMALoadSharedU32AsS8(ir.TMatA_S8, smemA, kb.IAdd(mOff, kb.U32(ks*4)), cStride, ir.WMMARowMajor)
 						c0 = kb.WMMAMulAdd(a0, b0Arr[kLoc], c0)
 						c1 = kb.WMMAMulAdd(a0, b1Arr[kLoc], c1)
 					}
-					for eIdx := uint32(0); eIdx < 8; eIdx++ {
+					for eIdx := range uint32(8) {
 						rm := kb.IAdd(rmBase, kb.U32(eIdx))
 						mInWG := kb.IAdd(subMBase, kb.IAdd(kb.U32(hm*16), rm))
 						xSc := kb.LoadShared(smemXSc, kb.IAdd(scOffX, mInWG))
@@ -686,14 +686,14 @@ func groupedFusedMoEDownS8V2TailIQ4M64N128Spec() rdna4.KernelSpec {
 			kb.If(isScLid, func() {
 				kb.StoreShared(smemXSc, lid, p.xSc)
 			})
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemA, kb.IAdd(smBaseX, kb.U32(wi)), kb.Extract(p.x0, wi))
 			}
 			kb.StoreShared(smemD, dIdx, kb.Select(wRowOk, kb.UnpackFP16Low(p.wD), kb.CF0))
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				qw := p.wQ[wi]
 				var v [4]ir.Val
-				for j := uint32(0); j < 4; j++ {
+				for j := range uint32(4) {
 					b8 := kb.BitFieldUExtract(qw, kb.U32(j*8), kb.C8)
 					v[j] = kb.LoadShared(smemLut, b8)
 				}
@@ -724,13 +724,13 @@ func groupedFusedMoEDownS8V2TailIQ4M64N128Spec() rdna4.KernelSpec {
 
 		nDiv2 := kb.Shr(N, kb.C1)
 		isEvenCol := kb.IEq(kb.BitAnd(lane, kb.C1), kb.C0)
-		for hm := uint32(0); hm < 2; hm++ {
-			for hn := uint32(0); hn < 2; hn++ {
+		for hm := range uint32(2) {
+			for hn := range uint32(2) {
 				ci := hm*2 + hn
 				nGlob := kb.IAdd(tileNBase, kb.IAdd(subNBase, kb.IAdd(kb.U32(hn*16), rnLane)))
 				nOk := kb.ULt(nGlob, N)
 				nPair := kb.Shr(nGlob, kb.C1)
-				for eIdx := uint32(0); eIdx < 8; eIdx++ {
+				for eIdx := range uint32(8) {
 					rm := kb.IAdd(rmBase, kb.U32(eIdx))
 					mLoc := kb.IAdd(mLocalBase, kb.IAdd(subMBase, kb.IAdd(kb.U32(hm*16), rm)))
 					v := kb.LoadLocal(accF32[ci][eIdx])
@@ -798,8 +798,8 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 	}
 
 	var accF32 [8][8]ir.LocalVar
-	for ti := 0; ti < 8; ti++ {
-		for e := 0; e < 8; e++ {
+	for ti := range 8 {
+		for e := range 8 {
 			accF32[ti][e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 		}
 	}
@@ -828,7 +828,7 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 	} else if isQ2 {
 		cS1 := kb.S32(1)
 		var bs [4]ir.Val
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			q := kb.BitFieldUExtract(lid, kb.U32(k*2), kb.C2)
 			qS := kb.ISub(kb.BitcastS32(q), cS1)
 			bs[k] = kb.BitAnd(kb.BitcastU32(qS), cFF)
@@ -897,7 +897,7 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 					b0Arr[kLoc] = kb.WMMALoadSharedU32AsS8(ir.TMatB_S8, smemB, kb.IAdd(subNOff, kb.U32(ks*4)), cStride, ir.WMMAColMajor)
 					b1Arr[kLoc] = kb.WMMALoadSharedU32AsS8(ir.TMatB_S8, smemB, kb.IAdd(subNOff, kb.U32(16*smStride+ks*4)), cStride, ir.WMMAColMajor)
 				}
-				for hm := uint32(0); hm < 4; hm++ {
+				for hm := range uint32(4) {
 					c0 := kb.WMMAZero(ir.TMatC_S32)
 					c1 := kb.WMMAZero(ir.TMatC_S32)
 					for kLoc := uint32(0); kLoc < ksPerBlk; kLoc++ {
@@ -906,7 +906,7 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 						c0 = kb.WMMAMulAdd(a0, b0Arr[kLoc], c0)
 						c1 = kb.WMMAMulAdd(a0, b1Arr[kLoc], c1)
 					}
-					for eIdx := uint32(0); eIdx < 8; eIdx++ {
+					for eIdx := range uint32(8) {
 						rm := kb.IAdd(rmBase, kb.U32(eIdx))
 						mInWG := kb.IAdd(kb.U32(hm*16), rm)
 						xSc := kb.LoadShared(smemXSc, kb.IAdd(scOffX, mInWG))
@@ -953,7 +953,7 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 					blkIdx := kb.IAdd(kb.Shr(kBase, kb.C5), scBlkHalf)
 					p.xSc = kb.Select(scOk, kb.LoadF32(xScAddr, kb.IAdd(scRowBase, blkIdx)), kb.CF0)
 					pairU32 := kb.IMul(kb.Shr(kBase, kb.C6), c9)
-					for j := uint32(0); j < 9; j++ {
+					for j := range uint32(9) {
 						p.u[j] = kb.LoadU32(wRowBase, kb.IAdd(pairU32, kb.U32(j)))
 					}
 				} else {
@@ -962,7 +962,7 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 					pairU32 := kb.IMul(kb.Shr(blkIdx, kb.C1), c9)
 					p.odd = kb.INe(kb.BitAnd(blkIdx, kb.C1), kb.C0)
 					uBase := kb.IAdd(pairU32, kb.Select(p.odd, kb.C4, kb.C0))
-					for j := uint32(0); j < 5; j++ {
+					for j := range uint32(5) {
 						p.u[j] = kb.LoadU32(wRowBase, kb.IAdd(uBase, kb.U32(j)))
 					}
 				}
@@ -972,14 +972,14 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 				kb.If(isScLid, func() {
 					kb.StoreShared(smemXSc, lid, p.xSc)
 				})
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					kb.StoreShared(smemA, kb.IAdd(smBaseX, kb.U32(wi)), kb.Extract(p.x0, wi))
 				}
 				if isIQ4 {
 					kb.StoreShared(smemD, wRowLoc, kb.Select(wRowOk, kb.UnpackFP16Low(p.u[0]), kb.CF0))
 					kb.StoreShared(smemD, kb.IAdd(c256, wRowLoc), kb.Select(wRowOk, kb.UnpackFP16Low(kb.Shr(p.u[4], c16)), kb.CF0))
-					for h := uint32(0); h < 2; h++ {
-						for wi := uint32(0); wi < 4; wi++ {
+					for h := range uint32(2) {
+						for wi := range uint32(4) {
 							var qw ir.Val
 							if h == 0 {
 								qw = kb.BitOr(kb.Shr(p.u[wi], c16), kb.Shl(p.u[wi+1], c16))
@@ -987,7 +987,7 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 								qw = p.u[5+wi]
 							}
 							var v [4]ir.Val
-							for j := uint32(0); j < 4; j++ {
+							for j := range uint32(4) {
 								b8 := kb.BitFieldUExtract(qw, kb.U32(j*8), kb.C8)
 								v[j] = kb.LoadShared(smemLut, b8)
 							}
@@ -1006,9 +1006,9 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 				} else {
 					dRaw := kb.Select(p.odd, kb.Shr(p.u[0], c16), p.u[0])
 					kb.StoreShared(smemD, wRowLoc, kb.Select(wRowOk, kb.UnpackFP16Low(dRaw), kb.CF0))
-					for wIdx := uint32(0); wIdx < 4; wIdx++ {
+					for wIdx := range uint32(4) {
 						qw := kb.Select(p.odd, p.u[wIdx+1], kb.BitOr(kb.Shr(p.u[wIdx], c16), kb.Shl(p.u[wIdx+1], c16)))
-						for bi := uint32(0); bi < 4; bi++ {
+						for bi := range uint32(4) {
 							b8 := kb.BitFieldUExtract(qw, kb.U32(bi*8), kb.C8)
 							kb.StoreShared(smemB, kb.IAdd(wSmOff, kb.U32(wIdx*4+bi)), kb.LoadShared(smemLut, b8))
 						}
@@ -1050,7 +1050,7 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 				})
 				kb.If(isXLd32, func() {
 					xv := kb.LoadVec4U32(xS8Addr, kb.IAdd(kb.IMul(rowSafe32, kDiv16), kb.IAdd(kb.Shr(kBase, kb.C4), xHalf32)))
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						kb.StoreShared(smemA, kb.IAdd(smBaseX32, kb.U32(wi)), kb.Extract(xv, wi))
 					}
 				})
@@ -1058,14 +1058,14 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 				dVal := kb.Select(wRowOk, kb.UnpackFP16Low(kb.LoadU16(wRowBase, b16)), kb.CF0)
 				kb.StoreShared(smemD, wRowLoc, dVal)
 				qh := kb.BitOr(kb.LoadU16(wRowBase, kb.IAdd(b16, kb.C1)), kb.Shl(kb.LoadU16(wRowBase, kb.IAdd(b16, kb.C2)), c16))
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					qs32 := kb.BitOr(
 						kb.LoadU16(wRowBase, kb.IAdd(b16, kb.U32(3+wi*2))),
 						kb.Shl(kb.LoadU16(wRowBase, kb.IAdd(b16, kb.U32(4+wi*2))), c16),
 					)
 					var loB [4]ir.Val
 					var hiB [4]ir.Val
-					for j := uint32(0); j < 4; j++ {
+					for j := range uint32(4) {
 						b8 := kb.BitFieldUExtract(qs32, kb.U32(j*8), kb.C8)
 						lo4 := kb.BitAnd(b8, c15)
 						hi4 := kb.Shr(b8, kb.C4)
@@ -1089,13 +1089,13 @@ func groupedFusedMoEDownS8V2TailM64N256Spec(dType gguf.TensorType) rdna4.KernelS
 
 		nDiv2 := kb.Shr(N, kb.C1)
 		isEvenCol := kb.IEq(kb.BitAnd(lane, kb.C1), kb.C0)
-		for hm := uint32(0); hm < 4; hm++ {
-			for hn := uint32(0); hn < 2; hn++ {
+		for hm := range uint32(4) {
+			for hn := range uint32(2) {
 				ci := hm*2 + hn
 				nGlob := kb.IAdd(tileNBase, kb.IAdd(subNBase, kb.IAdd(kb.U32(hn*16), rnLane)))
 				nOk := kb.ULt(nGlob, N)
 				nPair := kb.Shr(nGlob, kb.C1)
-				for eIdx := uint32(0); eIdx < 8; eIdx++ {
+				for eIdx := range uint32(8) {
 					rm := kb.IAdd(rmBase, kb.U32(eIdx))
 					mLoc := kb.IAdd(mLocalBase, kb.IAdd(kb.U32(hm*16), rm))
 					v := kb.LoadLocal(accF32[ci][eIdx])

@@ -39,7 +39,7 @@ func (p *PLEReader) ensureCompactPool() error {
 		return nil
 	}
 	workers := make([]compactWorker, 0, pleCompactWorkers)
-	for i := 0; i < pleCompactWorkers; i++ {
+	for range pleCompactWorkers {
 		ring, err := NewRing(pleCompactBatchSz)
 		if err != nil {
 			for j := range workers {
@@ -153,14 +153,11 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 	if missCount <= 512 {
 		fd := int(p.file.Fd())
 		for base := 0; base < missCount; base += p.maxBatch {
-			end := base + p.maxBatch
-			if end > missCount {
-				end = missCount
-			}
+			end := min(base+p.maxBatch, missCount)
 			cnt := end - base
 			reqs := make([]ReadReq, cnt)
 			subOffs := make([]int, cnt)
-			for i := 0; i < cnt; i++ {
+			for i := range cnt {
 				fileOff := jobs[base+i].fileOff
 				alignedOff := fileOff &^ 4095
 				subOff := int(fileOff - alignedOff)
@@ -175,7 +172,7 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 			if err := p.ring.ReadBatch(reqs); err != nil {
 				return nil, nil, 0, err
 			}
-			for i := 0; i < cnt; i++ {
+			for i := range cnt {
 				jb := jobs[base+i]
 				u := int(jb.uniqIdx)
 				src := p.bounce[i*8192+subOffs[i] : i*8192+subOffs[i]+rb]
@@ -248,10 +245,7 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 	}
 
 	nReads := len(reads)
-	nWorkers := pleCompactWorkers
-	if nReads < nWorkers {
-		nWorkers = nReads
-	}
+	nWorkers := min(nReads, pleCompactWorkers)
 	fd := int(p.file.Fd())
 
 	var wg sync.WaitGroup
@@ -263,22 +257,16 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 		if start >= nReads {
 			continue
 		}
-		endAll := start + chunkPerWorker
-		if endAll > nReads {
-			endAll = nReads
-		}
+		endAll := min(start+chunkPerWorker, nReads)
 		wg.Add(1)
 		go func(wid, s, e int) {
 			defer wg.Done()
 			cw := &p.compactWorkers[wid]
 			reqs := make([]ReadReq, pleCompactBatchSz)
 			for base := s; base < e; base += pleCompactBatchSz {
-				end := base + pleCompactBatchSz
-				if end > e {
-					end = e
-				}
+				end := min(base+pleCompactBatchSz, e)
 				cnt := end - base
-				for i := 0; i < cnt; i++ {
+				for i := range cnt {
 					pr := reads[base+i]
 					slot := cw.bounce[i*8192 : i*8192+int(pr.readLen)]
 					reqs[i] = ReadReq{FD: fd, Offset: pr.alignedOff, Buf: slot}
@@ -287,7 +275,7 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 					errs[wid] = bErr
 					return
 				}
-				for i := 0; i < cnt; i++ {
+				for i := range cnt {
 					pr := reads[base+i]
 					slotBase := i * 8192
 					for ji := pr.jobStart; ji < pr.jobEnd; ji++ {

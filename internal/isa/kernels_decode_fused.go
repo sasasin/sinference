@@ -59,24 +59,24 @@ type DecodeRouterShDotDynPushConst struct {
 // DecodeHCWriteNormDownDynPushConst is the 128-byte kernarg for single-dispatch T=1..16
 // (optionally fused) HCWriteNorm + HCDownSiLU + optional HCInject.
 type DecodeHCWriteNormDownDynPushConst struct {
-	RAddr       uint64 // 0x00: [T, 10240] F32
-	XNAddr      uint64 // 0x08: [T, 10240] F32
-	NormWAddr   uint64 // 0x10: [10240] F32
-	PrevOutAddr uint64 // 0x18: [T, 2560] F32
-	PrevInjAddr uint64 // 0x20: [T, 4] F32
-	ESPDirAddr  uint64 // 0x28: [2560] F32
-	ESPFlagAddr uint64 // 0x30: [1] u32
-	CPUMissAddr uint64 // 0x38: [T, 2560] F32
-	MoEHdrAddr  uint64 // 0x40: MegaMoEHeader
-	WDownAddr   uint64 // 0x48: [320, 10240] Q8_0 SoA
-	YDownAddr   uint64 // 0x50: [T, 320] F32
-	WInjAddr    uint64 // 0x58: [4, 10240] BF16 (0 = skip)
-	YInjAddr    uint64 // 0x60: [T, 4] F32
-	BarAddr     uint64 // 0x68: 64 B VRAM GlobalBarrier
-	BatchT      uint32 // 0x70: 1..16
-	HasPrev     uint32 // 0x74: bit0=hasPrev, bit1=addMiss, bit2=checkMoEHdr
+	RAddr       uint64  // 0x00: [T, 10240] F32
+	XNAddr      uint64  // 0x08: [T, 10240] F32
+	NormWAddr   uint64  // 0x10: [10240] F32
+	PrevOutAddr uint64  // 0x18: [T, 2560] F32
+	PrevInjAddr uint64  // 0x20: [T, 4] F32
+	ESPDirAddr  uint64  // 0x28: [2560] F32
+	ESPFlagAddr uint64  // 0x30: [1] u32
+	CPUMissAddr uint64  // 0x38: [T, 2560] F32
+	MoEHdrAddr  uint64  // 0x40: MegaMoEHeader
+	WDownAddr   uint64  // 0x48: [320, 10240] Q8_0 SoA
+	YDownAddr   uint64  // 0x50: [T, 320] F32
+	WInjAddr    uint64  // 0x58: [4, 10240] BF16 (0 = skip)
+	YInjAddr    uint64  // 0x60: [T, 4] F32
+	BarAddr     uint64  // 0x68: 64 B VRAM GlobalBarrier
+	BatchT      uint32  // 0x70: 1..16
+	HasPrev     uint32  // 0x74: bit0=hasPrev, bit1=addMiss, bit2=checkMoEHdr
 	ESPScale    float32 // 0x78
-	Pad         uint32 // 0x7C
+	Pad         uint32  // 0x7C
 }
 
 // DecodeSharedGateUpDynPushConst is the 40-byte kernarg for dynamic-T SharedGate+Up+SwiGLU.
@@ -198,7 +198,7 @@ func DecodeSharedGateUpSwiGLUSpec(batchT int) rdna4.KernelSpec {
 
 		cur := make([]ir.Val, 2*batchT)
 		copy(cur, accs)
-		for bStep := uint32(0); bStep < 2; bStep++ {
+		for bStep := range uint32(2) {
 			locB := bLane
 			if bStep == 1 {
 				locB = kb.IAdd(bLane, kb.C4)

@@ -88,7 +88,7 @@ func BuildQSADecodeScorerSDotRawSpec() rdna4.KernelSpec {
 		vLid       = 74
 		vQChunkOff = 75 // cChunk * 32 (for T>=2 LDS reads)
 	)
-	const vQScOff = vZero // cChunk * 4 (vZero unused)
+	const vQScOff = vZero     // cChunk * 4 (vZero unused)
 	const ldsQBase uint16 = 0 // 16 * 4 * 36 * 4 = 9,216 B <= 10,240 B
 
 	a := rdna4.NewAsm()
@@ -237,7 +237,7 @@ func BuildQSADecodeScorerSDotRawSpec() rdna4.KernelSpec {
 		a.VMaxNumF32(vGm, rdna4.VReg(vSum), vT0)
 		a.VCvtPkRtzF16F32(vOut+0, rdna4.VReg(vSum), vT0)
 
-		a.DSSwizzleB32(vT0, vGm, 0x201F)     // xor 8
+		a.DSSwizzleB32(vT0, vGm, 0x201F)       // xor 8
 		a.DSSwizzleB32(vOut+1, vOut+0, 0x201F) // xor 8
 		a.SWaitDSCnt(0)
 		a.VMaxNumF32(vGm, rdna4.VReg(vGm), vT0)
@@ -272,7 +272,7 @@ func BuildQSADecodeScorerSDotRawSpec() rdna4.KernelSpec {
 	a.SCBranchSCC0("path_t_gt1")
 
 	// Preload Q[0..3] ONCE
-	for h := uint32(0); h < 4; h++ {
+	for h := range uint32(4) {
 		off := int32(h * 144)
 		a.SClause(2)
 		a.GlobalLoadB128(vQ+h*8+0, vQChunkOff, sQLo, off+0)
@@ -289,7 +289,7 @@ func BuildQSADecodeScorerSDotRawSpec() rdna4.KernelSpec {
 
 	a.Label("t1_loop")
 	// Commit K & mask KSc by valid
-	for i := uint32(0); i < 8; i++ {
+	for i := range uint32(8) {
 		a.VMovB32(vCurK+i, rdna4.VReg(vPrefK+i))
 	}
 	a.VAndB32(vCurKSc, rdna4.VReg(vNextValid), vPrefKSc)
@@ -353,7 +353,7 @@ func BuildQSADecodeScorerSDotRawSpec() rdna4.KernelSpec {
 	a.SWaitLoadCnt(0)
 
 	a.Label("tn_loop")
-	for i := uint32(0); i < 8; i++ {
+	for i := range uint32(8) {
 		a.VMovB32(vCurK+i, rdna4.VReg(vPrefK+i))
 	}
 	a.VAndB32(vCurKSc, rdna4.VReg(vNextValid), vPrefKSc)
@@ -376,7 +376,7 @@ func BuildQSADecodeScorerSDotRawSpec() rdna4.KernelSpec {
 	a.SMulI32Lit(sTmp0, sTI, 4*144)
 	a.VAddNcU32(vT0, sTmp0, vQChunkOff)
 	a.VAddNcU32(vT1, sTmp0, vQScOff)
-	for h := uint32(0); h < 4; h++ {
+	for h := range uint32(4) {
 		off := ldsQBase + uint16(h*144)
 		a.SClause(2)
 		a.DSLoadB128(vQ+h*8+0, vT0, off+0)

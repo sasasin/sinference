@@ -188,7 +188,7 @@ func TestConvertSyntheticEndToEnd(t *testing.T) {
 	enormRaw, _ := outGF.RawBytes(enormTi)
 	enormVals := make([]float32, dim)
 	_ = quant.DequantizeRow(enormTi.Type, enormRaw, enormVals)
-	for i := 0; i < dim; i++ {
+	for i := range dim {
 		want := float32(i) * 0.01
 		if math.Abs(float64(enormVals[i]-want)) > 1e-6 {
 			t.Fatalf("enorm[%d]=%v, want %v", i, enormVals[i], want)
@@ -204,8 +204,8 @@ func TestConvertSyntheticEndToEnd(t *testing.T) {
 	fcHidVals := make([]float32, dim*dim)
 	_ = quant.DequantizeRow(fcEmbTi.Type, fcEmbRaw, fcEmbVals)
 	_ = quant.DequantizeRow(fcHidTi.Type, fcHidRaw, fcHidVals)
-	for r := 0; r < dim; r++ {
-		for c := 0; c < dim; c++ {
+	for r := range dim {
+		for c := range dim {
 			if fcEmbVals[r*dim+c] <= 0 {
 				t.Fatalf("fc_embedding[%d,%d]=%v expected > 0", r, c, fcEmbVals[r*dim+c])
 			}
@@ -241,13 +241,13 @@ func TestConvertSyntheticEndToEnd(t *testing.T) {
 	expStride := int(guTi.SizeBytes) / nExp
 	halfBytes := expStride / 2
 	dec := make([]float32, dim*ffDim)
-	for e := 0; e < nExp; e++ {
+	for e := range nExp {
 		// Gate half (d > 0)
 		if err := quant.DequantizeRow(gguf.TypeQ2_0, guRaw[e*expStride:e*expStride+halfBytes], dec); err != nil {
 			t.Fatalf("dequant gate e=%d: %v", e, err)
 		}
 		dGate := float32(e+1) * 0.125
-		for i := 0; i < 64; i++ {
+		for i := range 64 {
 			want := dGate * float32((i%4)-1)
 			if math.Abs(float64(dec[i]-want)) > 1e-4 {
 				t.Fatalf("gate e=%d [%d]: got %v, want %v", e, i, dec[i], want)
@@ -258,7 +258,7 @@ func TestConvertSyntheticEndToEnd(t *testing.T) {
 			t.Fatalf("dequant up e=%d: %v", e, err)
 		}
 		dUp := -float32(e+1) * 0.125
-		for i := 0; i < 64; i++ {
+		for i := range 64 {
 			want := dUp * float32((i%4)-1)
 			if math.Abs(float64(dec[i]-want)) > 1e-4 {
 				t.Fatalf("up e=%d [%d]: got %v, want %v", e, i, dec[i], want)

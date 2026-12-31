@@ -168,7 +168,7 @@ func NewAdaptiveCache(hsaCtx *hsa.Context, totalExperts int, cfg AdaptConfig) (*
 		cfg:        cfg,
 		scores:     make([]float32, totalExperts),
 		scoresSnap: make([]float32, totalExperts),
-		hsaCtx:      hsaCtx,
+		hsaCtx:     hsaCtx,
 		queueIdx:   0,
 	}
 	if hsaCtx.Info.MaxQueues > 3 {
@@ -188,7 +188,7 @@ func NewAdaptiveCache(hsaCtx *hsa.Context, totalExperts int, cfg AdaptConfig) (*
 	}
 	var err error
 	if ac.useSDMA {
-		for i := 0; i < 2; i++ {
+		for i := range 2 {
 			if ac.d2hSig[i], err = hsaCtx.CreateSignal(0); err != nil {
 				ac.Close()
 				return nil, err
@@ -205,14 +205,14 @@ func NewAdaptiveCache(hsaCtx *hsa.Context, totalExperts int, cfg AdaptConfig) (*
 			return nil, err
 		}
 		ac.sem = hsaCtx.NewTimeline()
-		for i := 0; i < 2; i++ {
+		for i := range 2 {
 			if ac.cbs[i], err = ac.pool.Alloc(); err != nil {
 				ac.Close()
 				return nil, err
 			}
 		}
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		b, err := hsaCtx.AllocHostFine(adaptStageBytes)
 		if err != nil {
 			ac.Close()
@@ -242,7 +242,7 @@ func (ac *AdaptiveCache) Close() {
 	if ac.cfg.ProfileSavePath != "" {
 		_ = ac.SaveProfile(ac.cfg.ProfileSavePath, 48, len(ac.scores)/48)
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if ac.stageBuf[i] != nil {
 			ac.stageBuf[i].Free()
 			ac.stageBuf[i] = nil
@@ -318,10 +318,10 @@ func (ac *AdaptiveCache) FlushPending(e *Engine) {
 		<-ac.schedDone
 		ac.schedDone = nil
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		ac.waitD2HCopyLocked(i)
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if ac.pending[i].stage == adaptStageD2H {
 			ac.waitBatchLocked(&ac.pending[i])
 			if e != nil && !ac.pending[i].subErr {
@@ -342,7 +342,7 @@ func (ac *AdaptiveCache) FlushPending(e *Engine) {
 			ac.clearBatchLocked(&ac.pending[i])
 		}
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		ac.waitD2HCopyLocked(i)
 	}
 	if e != nil {
@@ -505,7 +505,7 @@ func (ac *AdaptiveCache) advanceD2HToH2DLocked(e *Engine, sl int, b *pendingAdap
 					if issued > 0 {
 						// Drain already-launched copies so sdmaSig never hangs.
 						rem := int64(len(batchItems) - issued)
-						for k := int64(0); k < rem; k++ {
+						for range rem {
 							// Can't decrement externally; just record subErr and wait finite ticks in waitBatchLocked.
 						}
 					}
@@ -746,7 +746,7 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 
 	// 1. Advance matured pending batches NON-BLOCKING (Phase 2 H2D -> commit, Phase 1 D2H -> Phase 2 H2D).
 	// If Queue 3 DMA hasn't finished yet, never stall the decode hot path — simply advance on the next window!
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if ac.pending[i].stage == adaptStageH2D && ac.windows >= ac.pending[i].waitWin {
 			if !ac.batchReadyLocked(&ac.pending[i]) {
 				continue
@@ -762,10 +762,7 @@ func (ac *AdaptiveCache) StepWindow(e *Engine) {
 				continue
 			}
 			if !ac.pending[i].subErr {
-				lagH2D := ac.cfg.LagWindows - 1
-				if lagH2D < 1 {
-					lagH2D = 1
-				}
+				lagH2D := max(ac.cfg.LagWindows-1, 1)
 				ac.advanceD2HToH2DLocked(e, i, &ac.pending[i], lagH2D)
 			} else {
 				ac.clearBatchLocked(&ac.pending[i])
@@ -953,7 +950,7 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 			return a.rank > b.rank
 		}
 		isInFlight := func(flat int) bool {
-			for i := 0; i < nIF; i++ {
+			for i := range nIF {
 				if ifArr[i] == flat {
 					return true
 				}
@@ -1260,7 +1257,7 @@ func (ac *AdaptiveCache) SaveProfile(path string, numLayers, numExperts int) err
 	ac.mu.Lock()
 	list := make([]ranked, total)
 	hasNonZero := false
-	for i := 0; i < total; i++ {
+	for i := range total {
 		sc := ac.scores[i]
 		if sc > 0 {
 			hasNonZero = true

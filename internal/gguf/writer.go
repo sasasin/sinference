@@ -246,10 +246,7 @@ var zeroPad [4096]byte
 
 func writeZeros(w io.Writer, n uint64) error {
 	for n > 0 {
-		chunk := n
-		if chunk > uint64(len(zeroPad)) {
-			chunk = uint64(len(zeroPad))
-		}
+		chunk := min(n, uint64(len(zeroPad)))
 		if _, err := w.Write(zeroPad[:chunk]); err != nil {
 			return err
 		}

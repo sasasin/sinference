@@ -133,10 +133,7 @@ func (sd *SuffixDrafter) DraftAfter(pending []int32, minOrder int, maxExtra int)
 	if minOrder < 2 {
 		minOrder = 2
 	}
-	tailLen := SuffixMaxOrder
-	if len(sd.tokens)+len(pending) < tailLen {
-		tailLen = len(sd.tokens) + len(pending)
-	}
+	tailLen := min(len(sd.tokens)+len(pending), SuffixMaxOrder)
 	var tail [SuffixMaxOrder]int32
 	if len(pending) >= tailLen {
 		copy(tail[:tailLen], pending[len(pending)-tailLen:])
@@ -215,10 +212,7 @@ func (sd *SuffixDrafter) DraftWithMinOrder(baseTok int32, minOrder int, maxDraft
 	}
 
 	// Build temporary tail ending with baseTok (without mutating index yet)
-	tailLen := SuffixMaxOrder
-	if len(sd.tokens)+1 < tailLen {
-		tailLen = len(sd.tokens) + 1
-	}
+	tailLen := min(len(sd.tokens)+1, SuffixMaxOrder)
 	var tail [SuffixMaxOrder]int32
 	prevCount := tailLen - 1
 	copy(tail[:prevCount], sd.tokens[len(sd.tokens)-prevCount:])

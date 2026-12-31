@@ -3,6 +3,7 @@ package cpuexec
 import (
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -35,14 +36,14 @@ func TestScoreQSABlocksAVX2(t *testing.T) {
 
 		// Verify exact numerical parity against scalar reference
 		var maxDiff float64
-		for tok := 0; tok < batchT; tok++ {
-			for b := 0; b < nBlocks; b++ {
+		for tok := range batchT {
+			for b := range nBlocks {
 				var want float32
 				kOff := b * keyDim
-				for h := 0; h < nHeads; h++ {
+				for h := range nHeads {
 					qOff := (tok*nHeads + h) * keyDim
 					var dot float32
-					for d := 0; d < keyDim; d++ {
+					for d := range keyDim {
 						dot += q[qOff+d] * k[kOff+d]
 					}
 					if dot > 0 {
@@ -62,8 +63,8 @@ func TestScoreQSABlocksAVX2(t *testing.T) {
 		// Benchmark 12 QSA layers (one full 48-layer forward step at 32K context)
 		const iters = 20
 		t0 := time.Now()
-		for it := 0; it < iters; it++ {
-			for l := 0; l < 12; l++ {
+		for range iters {
+			for range 12 {
 				pool.ScoreQSABlocks(q, k, got, batchT, nHeads, keyDim, nBlocks)
 			}
 		}
@@ -82,13 +83,13 @@ func TestScoreQSABlocksAVX2(t *testing.T) {
 			b int32
 			s float32
 		}
-		for tok := 0; tok < batchT; tok++ {
+		for tok := range batchT {
 			nb := int(nBlocksTok[tok])
 			if int(counts[tok]) != topK {
 				t.Fatalf("nh=%d tok=%d count=%d want=%d", nHeads, tok, counts[tok], topK)
 			}
 			cands := make([]pair, nb)
-			for b := 0; b < nb; b++ {
+			for b := range nb {
 				cands[b] = pair{b: int32(b), s: got[tok*nBlocks+b]}
 			}
 			sort.Slice(cands, func(i, j int) bool {
@@ -98,11 +99,11 @@ func TestScoreQSABlocksAVX2(t *testing.T) {
 				return cands[i].b < cands[j].b
 			})
 			want := make([]int32, topK)
-			for i := 0; i < topK; i++ {
+			for i := range topK {
 				want[i] = cands[i].b
 			}
-			sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
-			for i := 0; i < topK; i++ {
+			slices.Sort(want)
+			for i := range topK {
 				if chosen[tok*topK+i] != want[i] {
 					t.Fatalf("nh=%d tok=%d idx=%d got=%d want=%d", nHeads, tok, i, chosen[tok*topK+i], want[i])
 				}
@@ -110,8 +111,8 @@ func TestScoreQSABlocksAVX2(t *testing.T) {
 		}
 
 		t1 := time.Now()
-		for it := 0; it < iters; it++ {
-			for l := 0; l < 12; l++ {
+		for range iters {
+			for range 12 {
 				pool.SelectTopKBatch(got, nBlocks, nBlocksTok, 0, topK, batchT, chosen, counts)
 			}
 		}
@@ -145,7 +146,7 @@ func TestScoreQSABlocksS8AndParallelTopK192K(t *testing.T) {
 	kF32 := make([][]float32, nLayers)
 	kS8 := make([][]int8, nLayers)
 	kSc := make([][]float32, nLayers)
-	for l := 0; l < nLayers; l++ {
+	for l := range nLayers {
 		kF32[l] = make([]float32, nBlocks*keyDim)
 		kS8[l] = make([]int8, nBlocks*keyDim)
 		kSc[l] = make([]float32, nBlocks)
@@ -183,13 +184,13 @@ func TestScoreQSABlocksS8AndParallelTopK192K(t *testing.T) {
 		b int32
 		s float32
 	}
-	for tok := 0; tok < batchT; tok++ {
+	for tok := range batchT {
 		nb := int(nBlocksTok[tok])
 		if int(countsF32[tok]) != topK {
 			t.Fatalf("tok=%d count=%d want=%d", tok, countsF32[tok], topK)
 		}
 		cands := make([]pair, nb)
-		for b := 0; b < nb; b++ {
+		for b := range nb {
 			cands[b] = pair{b: int32(7 + b), s: scF32[tok*nBlocks+b]}
 		}
 		sort.Slice(cands, func(i, j int) bool {
@@ -199,11 +200,11 @@ func TestScoreQSABlocksS8AndParallelTopK192K(t *testing.T) {
 			return cands[i].b < cands[j].b
 		})
 		want := make([]int32, topK)
-		for i := 0; i < topK; i++ {
+		for i := range topK {
 			want[i] = cands[i].b
 		}
-		sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
-		for i := 0; i < topK; i++ {
+		slices.Sort(want)
+		for i := range topK {
 			if chosenF32[tok*topK+i] != want[i] {
 				t.Fatalf("multi-slice TopK mismatch tok=%d idx=%d got=%d want=%d", tok, i, chosenF32[tok*topK+i], want[i])
 			}
@@ -215,12 +216,12 @@ func TestScoreQSABlocksS8AndParallelTopK192K(t *testing.T) {
 	countsS8 := make([]int32, batchT)
 	pool.SelectTopKBatch(scS8, nBlocks, nBlocksTok, 7, topK, batchT, chosenS8, countsS8)
 	overlap := 0
-	for tok := 0; tok < batchT; tok++ {
+	for tok := range batchT {
 		set := make(map[int32]struct{}, topK)
-		for i := 0; i < topK; i++ {
+		for i := range topK {
 			set[chosenF32[tok*topK+i]] = struct{}{}
 		}
-		for i := 0; i < topK; i++ {
+		for i := range topK {
 			if _, ok := set[chosenS8[tok*topK+i]]; ok {
 				overlap++
 			}
@@ -234,24 +235,24 @@ func TestScoreQSABlocksS8AndParallelTopK192K(t *testing.T) {
 	// True 192K 12-layer DDR4 benchmark!
 	const iters = 8
 	t0 := time.Now()
-	for it := 0; it < iters; it++ {
-		for l := 0; l < nLayers; l++ {
+	for range iters {
+		for l := range nLayers {
 			pool.ScoreQSABlocks(q, kF32[l], scF32, batchT, nHeads, keyDim, nBlocks)
 		}
 	}
 	f32MS := float64(time.Since(t0).Microseconds()) / (1000.0 * iters)
 
 	t1 := time.Now()
-	for it := 0; it < iters; it++ {
-		for l := 0; l < nLayers; l++ {
+	for range iters {
+		for l := range nLayers {
 			pool.ScoreQSABlocksS8(q, kS8[l], kSc[l], scS8, batchT, nHeads, keyDim, nBlocks)
 		}
 	}
 	s8MS := float64(time.Since(t1).Microseconds()) / (1000.0 * iters)
 
 	t2 := time.Now()
-	for it := 0; it < iters; it++ {
-		for l := 0; l < nLayers; l++ {
+	for range iters {
+		for range nLayers {
 			pool.SelectTopKBatch(scS8, nBlocks, nBlocksTok, 0, topK, batchT, chosenS8, countsS8)
 		}
 	}

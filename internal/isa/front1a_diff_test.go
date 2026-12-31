@@ -102,7 +102,7 @@ func TestFront1ADiffAndBenchOnR9700(t *testing.T) {
 	bench := func(k *hsa.Kernel, lx, gx, gy uint32, args unsafe.Pointer, argSz uint64, iters int) float64 {
 		run(k, lx, gx, gy, args, argSz)
 		t0 := time.Now()
-		for i := 0; i < iters; i++ {
+		for range iters {
 			rec.Reset()
 			_ = rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, 1, args, argSz)
 			_, _ = rec.SubmitAndWait(q)
@@ -143,18 +143,18 @@ func TestFront1ADiffAndBenchOnR9700(t *testing.T) {
 		qF := qBuf.F32Slice()
 		kU := kBuf.U32Slice()
 		kF := kBuf.F32Slice()
-		for i := 0; i < nQ; i++ {
+		for i := range nQ {
 			base := i * 132
-			for j := 0; j < 128; j++ {
+			for j := range 128 {
 				qU[base+j] = nextU32() & 0x7F7F7F7F
 			}
-			for h := 0; h < 4; h++ {
+			for h := range 4 {
 				qF[base+128+h] = 0.01 + float32((i*7+h)%13)*0.004
 			}
 		}
-		for i := 0; i < nB; i++ {
+		for i := range nB {
 			base := i * 36
-			for j := 0; j < 32; j++ {
+			for j := range 32 {
 				kU[base+j] = nextU32() & 0x7F7F7F7F
 			}
 			kF[base+32] = 0.02 + float32((i*5)%11)*0.005
@@ -308,12 +308,12 @@ func TestFront1ADiffAndBenchOnR9700(t *testing.T) {
 	// 4. KVPageScatter & KVPageGather (fast 128/128 path + general + flags)
 	t.Run("KVPageTransfer", func(t *testing.T) {
 		const (
-			nPages   = 32
-			kV4      = 128
-			vV4      = 128
-			kScV4    = 8
-			vScV4    = 8
-			genKV4   = 320 // > 256 to exercise multi-iter loop
+			nPages = 32
+			kV4    = 128
+			vV4    = 128
+			kScV4  = 8
+			vScV4  = 8
+			genKV4 = 320 // > 256 to exercise multi-iter loop
 		)
 		for _, tc := range []struct {
 			name     string
@@ -361,7 +361,7 @@ func TestFront1ADiffAndBenchOnR9700(t *testing.T) {
 					stKS.U32Slice()[i] = nextU32()
 					stVS.U32Slice()[i] = nextU32()
 				}
-				for i := 0; i < nPages; i++ {
+				for i := range nPages {
 					slotMap.U32Slice()[i] = uint32((i*7 + 3) % nPages)
 				}
 
@@ -428,9 +428,9 @@ func TestFront1ADiffAndBenchOnR9700(t *testing.T) {
 		rowBytes := nb32 * 34
 		src := allocHost(uint64(rows * rowBytes))
 		sBytes := src.Bytes()
-		for r := 0; r < rows; r++ {
+		for r := range rows {
 			rb := r * rowBytes
-			for b := 0; b < nb32; b++ {
+			for b := range nb32 {
 				// Valid positive small FP16 scale (~0.01..0.25)
 				h := uint16(0x2800 + ((r*3 + b*7) % 0x0C00))
 				sBytes[rb+b*2] = byte(h)
@@ -463,9 +463,9 @@ func TestFront1ADiffAndBenchOnR9700(t *testing.T) {
 		rowBytes := nb32 * 34
 		src := allocHost(uint64(rows * rowBytes))
 		sBytes := src.Bytes()
-		for r := 0; r < rows; r++ {
+		for r := range rows {
 			rb := r * rowBytes
-			for b := 0; b < nb32; b++ {
+			for b := range nb32 {
 				h := uint16(0x2800 + ((r*5 + b*11) % 0x0C00))
 				sBytes[rb+b*2] = byte(h)
 				sBytes[rb+b*2+1] = byte(h >> 8)
@@ -498,10 +498,10 @@ func TestFront1ADiffAndBenchOnR9700(t *testing.T) {
 		nb256 := cols / 256
 		rowBytes := nb256 * 210
 		raw := make([]byte, rows*rowBytes)
-		for r := 0; r < rows; r++ {
-			for b := 0; b < nb256; b++ {
+		for r := range rows {
+			for b := range nb256 {
 				off := r*rowBytes + b*210
-				for j := 0; j < 208; j++ {
+				for j := range 208 {
 					raw[off+j] = byte(nextU32())
 				}
 				h := uint16(0x2800 + ((r*7 + b*13) % 0x0C00))
@@ -532,7 +532,7 @@ func TestFront1ADiffAndBenchOnR9700(t *testing.T) {
 			}
 		}
 		if maxScDiff > 0 {
-			for i := 0; i < 8; i++ {
+			for i := range 8 {
 				t.Logf("  sc[%d]: got=%g want=%g", i, scRaw.F32Slice()[i], scIR.F32Slice()[i])
 			}
 			t.Fatalf("DequantQ6S8256.Sc maxDiff=%g", maxScDiff)

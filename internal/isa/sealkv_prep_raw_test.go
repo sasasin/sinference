@@ -69,18 +69,18 @@ func TestSealKVPrepRawDiffAndBenchR9700(t *testing.T) {
 		defer bQNorm.Free()
 		bKNorm, _ := ctx.AllocVRAM(256 * 4)
 		defer bKNorm.Free()
-		for i := 0; i < 256; i++ {
+		for i := range 256 {
 			bQNorm.F32Slice()[i] = 0.8 + rng.Float32()*0.4
 			bKNorm.F32Slice()[i] = 0.8 + rng.Float32()*0.4
 		}
 		bInv, _ := ctx.AllocVRAM(32 * 4)
 		defer bInv.Free()
-		for i := 0; i < 32; i++ {
+		for i := range 32 {
 			bInv.F32Slice()[i] = float32(math.Pow(1e7, -2.0*float64(i)/64.0))
 		}
 		bPos3D, _ := ctx.AllocVRAM(uint64(T) * 3 * 4)
 		defer bPos3D.Free()
-		for i := uint32(0); i < T; i++ {
+		for i := range T {
 			bPos3D.U32Slice()[i*3+0] = basePos + i
 			bPos3D.U32Slice()[i*3+1] = basePos + i + 7
 			bPos3D.U32Slice()[i*3+2] = basePos + i + 13
@@ -147,9 +147,13 @@ func TestSealKVPrepRawDiffAndBenchR9700(t *testing.T) {
 			name, bQRaw.Addr, bKIn.Addr, bVIn.Addr, bSinkRaw.Addr, bWinRaw.Addr, bStgRaw.Addr, bPos3D.Addr, bBasePtr.Addr)
 		rec.Reset()
 		ctx.RecordBarrierHostToCompute(rec)
-		if err := ctx.RecordDispatch(rec, kIR, unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)), 4, T, 1); err != nil { t.Fatal(err) }
+		if err := ctx.RecordDispatch(rec, kIR, unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)), 4, T, 1); err != nil {
+			t.Fatal(err)
+		}
 		ctx.RecordBarrierCompute(rec)
-		if _, err := rec.SubmitAndWait(q); err != nil { t.Fatal(err) }
+		if _, err := rec.SubmitAndWait(q); err != nil {
+			t.Fatal(err)
+		}
 		t.Logf("[%s] kIR OK", name)
 		rec.Reset()
 		ctx.RecordBarrierHostToCompute(rec)
@@ -254,7 +258,7 @@ func TestSealKVPrepRawDiffAndBenchR9700(t *testing.T) {
 	defer bStg.Free()
 	bInv, _ := ctx.AllocVRAM(32 * 4)
 	defer bInv.Free()
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		bInv.F32Slice()[i] = float32(math.Pow(1e7, -2.0*float64(i)/64.0))
 	}
 	pc := SealKVPrepPushConst{
@@ -270,7 +274,7 @@ func TestSealKVPrepRawDiffAndBenchR9700(t *testing.T) {
 		_, _ = rec.SubmitAndWait(q)
 		const reps = 10
 		var sum time.Duration
-		for r := 0; r < reps; r++ {
+		for range reps {
 			t0 := time.Now()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)

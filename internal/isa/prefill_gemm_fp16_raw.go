@@ -29,41 +29,41 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 
 	// SGPR layout (all SLoadB128 4-aligned, all 64-bit pointers even-aligned!):
 	const (
-		sWgX            = 2
-		sWgY            = 3
-		sXLo, sXHi      = 4, 5   // 0x00 (SLoadB128 4..7)
-		sWLo, sWHi      = 6, 7   // 0x08
-		sYLo, sYHi      = 8, 9   // 0x10 (SLoadB128 8..11)
-		sY2Lo, sY2Hi    = 10, 11 // 0x18
-		sM              = 12     // 0x20 (SLoadB128 12..15)
-		sN              = 13     // 0x24
-		sK              = 14     // 0x28
-		sGScale         = 15     // 0x2C
-		sFlags          = 16     // 0x30 (SLoadB32)
-		sGridN          = 17
-		sGridM          = 18
-		sTileM          = 19 // tileMBase = wgM << 7
-		sTileN          = 20 // tileNBase = wgN << 7
-		sKBytes         = 21 // K * 2
-		sKNextB         = 22 // kNext * 2 (step 64)
-		sSubID          = 23 // uniform 0..7
-		sSubMBase       = 24 // 0 or 64
-		sSubNBase       = 25 // 0, 32, 64, 96
-		sTmp0           = 26
-		sTmp1           = 27
-		sTmp2           = 28
-		sSaveExec       = 29
-		sSaveExec2      = 30
-		sFQuarter       = 31
-		sFNegLog2E      = 32
-		sYRowBytes      = 33
-		sXPtrLo, sXPtrHi = 34, 35 // even-aligned
-		sWPtrLo, sWPtrHi = 36, 37 // even-aligned
-		sYPtrLo, sYPtrHi = 38, 39 // even-aligned
+		sWgX               = 2
+		sWgY               = 3
+		sXLo, sXHi         = 4, 5   // 0x00 (SLoadB128 4..7)
+		sWLo, sWHi         = 6, 7   // 0x08
+		sYLo, sYHi         = 8, 9   // 0x10 (SLoadB128 8..11)
+		sY2Lo, sY2Hi       = 10, 11 // 0x18
+		sM                 = 12     // 0x20 (SLoadB128 12..15)
+		sN                 = 13     // 0x24
+		sK                 = 14     // 0x28
+		sGScale            = 15     // 0x2C
+		sFlags             = 16     // 0x30 (SLoadB32)
+		sGridN             = 17
+		sGridM             = 18
+		sTileM             = 19 // tileMBase = wgM << 7
+		sTileN             = 20 // tileNBase = wgN << 7
+		sKBytes            = 21 // K * 2
+		sKNextB            = 22 // kNext * 2 (step 64)
+		sSubID             = 23 // uniform 0..7
+		sSubMBase          = 24 // 0 or 64
+		sSubNBase          = 25 // 0, 32, 64, 96
+		sTmp0              = 26
+		sTmp1              = 27
+		sTmp2              = 28
+		sSaveExec          = 29
+		sSaveExec2         = 30
+		sFQuarter          = 31
+		sFNegLog2E         = 32
+		sYRowBytes         = 33
+		sXPtrLo, sXPtrHi   = 34, 35 // even-aligned
+		sWPtrLo, sWPtrHi   = 36, 37 // even-aligned
+		sYPtrLo, sYPtrHi   = 38, 39 // even-aligned
 		sY2PtrLo, sY2PtrHi = 40, 41 // even-aligned
-		sIsSiLU         = 42
-		sRowScTileOff   = 43
-		sEvenMask       = 44
+		sIsSiLU            = 42
+		sRowScTileOff      = 43
+		sEvenMask          = 44
 	)
 
 	// VGPR layout (120 VGPRs -> W/SM=12 = 3 WGs/CU!):
@@ -74,33 +74,33 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	//   v[104:111]: invariants: vLid, vSmWr, vSmRdA, vSmRdB, vXOff0, vXOff1, vWOff0, vWOff1
 	//   v[112:119]: masks & temps: vM0Mask, vM1Mask, vN0Mask, vN1Mask, vT0..vT3
 	const (
-		vC       = 0
-		vPrefA0  = 64
-		vPrefA1  = 68
-		vPrefB0  = 72
-		vPrefB1  = 76
-		vB0      = 80
-		vB1      = 84
-		vA0      = 88
-		vA1      = 92
-		vB0Nxt   = 96
-		vB1Nxt   = 100
-		vLid     = 104
-		vSmWr    = 105
-		vSmRdA   = 106
-		vSmRdB   = 107
-		vXOff0   = 108
-		vXOff1   = 109
-		vWOff0   = 110
-		vWOff1   = 111
-		vM0Mask  = 112
-		vM1Mask  = 113
-		vN0Mask  = 114
-		vN1Mask  = 115
-		vT0      = 116
-		vT1      = 117
-		vT2      = 118
-		vT3      = 119
+		vC      = 0
+		vPrefA0 = 64
+		vPrefA1 = 68
+		vPrefB0 = 72
+		vPrefB1 = 76
+		vB0     = 80
+		vB1     = 84
+		vA0     = 88
+		vA1     = 92
+		vB0Nxt  = 96
+		vB1Nxt  = 100
+		vLid    = 104
+		vSmWr   = 105
+		vSmRdA  = 106
+		vSmRdB  = 107
+		vXOff0  = 108
+		vXOff1  = 109
+		vWOff0  = 110
+		vWOff1  = 111
+		vM0Mask = 112
+		vM1Mask = 113
+		vN0Mask = 114
+		vN1Mask = 115
+		vT0     = 116
+		vT1     = 117
+		vT2     = 118
+		vT3     = 119
 	)
 
 	a := rdna4.NewAsm()
@@ -244,12 +244,12 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	a.VAddNcU32Lit(vSmRdB, uint32(ldsB), vSmRdB)
 
 	// Zero all 64 accumulator VGPRs while prologue loads arrive!
-	for r := uint32(0); r < 64; r++ {
+	for r := range uint32(64) {
 		a.VMovB32(vC+r, rdna4.SImm(0))
 	}
 
 	emitCommit := func() {
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a.VAndB32(vPrefA0+i, rdna4.VReg(vM0Mask), vPrefA0+i)
 			a.VAndB32(vPrefA1+i, rdna4.VReg(vM1Mask), vPrefA1+i)
 			a.VAndB32(vPrefB0+i, rdna4.VReg(vN0Mask), vPrefB0+i)
@@ -376,7 +376,7 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	// Step E1: scale all 64 accumulators by gScale (and optional SiLU(0.25*v))
 	a.SCmpEqU32(sIsSiLU, rdna4.SImm(0))
 	a.SCBranchSCC1("epi_scale_only")
-	for r := uint32(0); r < 64; r++ {
+	for r := range uint32(64) {
 		a.VMulF32(vC+r, sGScale, vC+r)
 		// SiLU(0.25 * val): x = 0.25 * val; y = x * FDiv(1, 1 + exp2(-log2e * x))
 		a.VMulF32(vT0, sFQuarter, vC+r)
@@ -391,7 +391,7 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	}
 	a.SBranch("epi_scale_done")
 	a.Label("epi_scale_only")
-	for r := uint32(0); r < 64; r++ {
+	for r := range uint32(64) {
 		a.VMulF32(vC+r, sGScale, vC+r)
 	}
 	a.Label("epi_scale_done")
@@ -409,10 +409,10 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	a.VLshlrevB32(vB0+1, rdna4.SImm(3), vB0+1) // rmBase (0 or 8)
 
 	a.SAddCoU32(sTmp0, sTileN, sSubNBase)
-	a.VAddNcU32(vB0+2, sTmp0, vB0+0)       // gCol0
+	a.VAddNcU32(vB0+2, sTmp0, vB0+0)          // gCol0
 	a.VAddNcU32(vB0+3, rdna4.SImm(16), vB0+2) // gCol1
 
-	a.VAddNcU32(vB1+0, sSubMBase, vB0+1) // rowLocalBase
+	a.VAddNcU32(vB1+0, sSubMBase, vB0+1)   // rowLocalBase
 	a.SSubCoU32(sRowScTileOff, sM, sTileM) // mTileLim (>0 since tileM < M)
 
 	// Helper: advance sYPtr = YAddr + uint64(tileMBase) * uint64(sYRowBytes)
@@ -449,15 +449,15 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	emitSetYBase(sYRowBytes)
 	a.VLshlrevB32(vA0+0, rdna4.SImm(2), vB0+2) // gCol0 * 4 B
 	a.VLshlrevB32(vA0+1, rdna4.SImm(2), vB0+3) // gCol1 * 4 B
-	for hn := uint32(0); hn < 2; hn++ {
+	for hn := range uint32(2) {
 		colV := vB0 + 2 + hn
 		colOffV := vA0 + hn
 		a.VCmpGtU32(sN, colV)
 		a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
 		a.SCBranchExecZ(fmt.Sprintf("m0_skip_hn%d", hn))
-		for hm := uint32(0); hm < 4; hm++ {
+		for hm := range uint32(4) {
 			cBase := vC + hm*16 + hn*8
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.VAddNcU32(vT0, rdna4.SImm(hm*16+e), vB1+0) // rowLocal
 				a.VCmpGtU32(sRowScTileOff, vT0)
 				a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
@@ -480,15 +480,15 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	emitSetYBase(sYRowBytes)
 	a.VLshlrevB32(vA0+0, rdna4.SImm(2), vB0+2)
 	a.VLshlrevB32(vA0+1, rdna4.SImm(2), vB0+3)
-	for hn := uint32(0); hn < 2; hn++ {
+	for hn := range uint32(2) {
 		colV := vB0 + 2 + hn
 		colOffV := vA0 + hn
 		a.VCmpGtU32(sN, colV)
 		a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
 		a.SCBranchExecZ(fmt.Sprintf("m1_skip_hn%d", hn))
-		for hm := uint32(0); hm < 4; hm++ {
+		for hm := range uint32(4) {
 			cBase := vC + hm*16 + hn*8
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.VAddNcU32(vT0, rdna4.SImm(hm*16+e), vB1+0)
 				a.VCmpGtU32(sRowScTileOff, vT0)
 				a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
@@ -526,9 +526,9 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	a.VCmpGtU32(sN, vB0+3)
 	a.SMovB32(sTmp1, rdna4.RegVccLo) // col1Ok
 
-	for hm := uint32(0); hm < 4; hm++ {
+	for hm := range uint32(4) {
 		// Burst-load all 8 row scales for this hm (rows hm*16 + 0..7)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.VAddNcU32(vT0, rdna4.SImm(hm*16+e), vB1+0)
 			a.VCmpGtU32(sRowScTileOff, vT0)
 			a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
@@ -539,7 +539,7 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 		}
 		a.SWaitLoadCnt(0)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.VAddNcU32(vT0, rdna4.SImm(hm*16+e), vB1+0)
 			a.VCmpGtU32(sRowScTileOff, vT0)
 			a.SMovB32(sTmp2, rdna4.RegVccLo) // rowOk
@@ -585,8 +585,8 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	a.VCmpGtU32(sN, vB0+3)
 	a.SAndB32(sTmp1, rdna4.RegVccLo, sEvenMask) // evenCol1Ok
 
-	for hm := uint32(0); hm < 4; hm++ {
-		for e := uint32(0); e < 8; e++ {
+	for hm := range uint32(4) {
+		for e := range uint32(8) {
 			a.VAddNcU32(vT0, rdna4.SImm(hm*16+e), vB1+0)
 			a.VCmpGtU32(sRowScTileOff, vT0)
 			a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
@@ -597,7 +597,7 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 		}
 		a.SWaitLoadCnt(0)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.VAddNcU32(vT0, rdna4.SImm(hm*16+e), vB1+0)
 			a.VCmpGtU32(sRowScTileOff, vT0)
 			a.SMovB32(sTmp2, rdna4.RegVccLo) // rowOk
@@ -640,15 +640,15 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	emitSetYBase(sYRowBytes)
 	a.VLshlrevB32(vA0+0, rdna4.SImm(1), vB0+2) // gCol0 * 2 B
 	a.VLshlrevB32(vA0+1, rdna4.SImm(1), vB0+3) // gCol1 * 2 B
-	for hn := uint32(0); hn < 2; hn++ {
+	for hn := range uint32(2) {
 		colV := vB0 + 2 + hn
 		colOffV := vA0 + hn
 		a.VCmpGtU32(sN, colV)
 		a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
 		a.SCBranchExecZ(fmt.Sprintf("m3_skip_hn%d", hn))
-		for hm := uint32(0); hm < 4; hm++ {
+		for hm := range uint32(4) {
 			cBase := vC + hm*16 + hn*8
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.VAddNcU32(vT0, rdna4.SImm(hm*16+e), vB1+0)
 				a.VCmpGtU32(sRowScTileOff, vT0)
 				a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
@@ -675,7 +675,7 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sY2PtrLo, sY2Lo, sTmp0)
 	a.SAddCoCiU32(sY2PtrHi, sY2Hi, sTmp1)
 
-	for hn := uint32(0); hn < 2; hn++ {
+	for hn := range uint32(2) {
 		colV := vB0 + 2 + hn
 		a.VCmpGtU32(sN, colV)
 		a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
@@ -690,9 +690,9 @@ func BuildGemmFP16F16X128x128RawSpec() rdna4.KernelSpec {
 		a.VSubRevNcU32(vA0+1, rdna4.SImm(48), colV)
 		a.VLshlrevB32(vA0+1, rdna4.SImm(2), vA0+1)
 
-		for hm := uint32(0); hm < 4; hm++ {
+		for hm := range uint32(4) {
 			cBase := vC + hm*16 + hn*8
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.VAddNcU32(vT0, rdna4.SImm(hm*16+e), vB1+0)
 				a.VCmpGtU32(sRowScTileOff, vT0)
 				a.SMovB32(sTmp2, rdna4.RegVccLo)

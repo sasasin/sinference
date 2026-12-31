@@ -38,14 +38,14 @@ func NewState(cfg Config) *State {
 		idxPooled:   make([][][]float32, cfg.BlockCount),
 		idxDead:     make([][]float32, cfg.BlockCount),
 	}
-	for i := 0; i < 9; i++ {
+	for i := range 9 {
 		st.pleConvHist[i] = make([]float32, cfg.HCD)
 	}
 	for l := 0; l < cfg.BlockCount; l++ {
 		if l%cfg.FullAttnIntv == cfg.FullAttnIntv-1 {
 			st.idxDead[l] = make([]float32, cfg.IdxKeyDim)
 		} else {
-			for k := 0; k < 3; k++ {
+			for k := range 3 {
 				st.gdnConvHist[l][k] = make([]float32, cfg.HCD)
 			}
 			st.gdnS[l] = make([]float32, cfg.SSMTimeRank*cfg.SSMStateSize*cfg.SSMStateSize)
@@ -82,7 +82,7 @@ func rmsNorm(dst, src, weight []float32, eps float64) {
 }
 
 func groupedRMSNorm(dst, src, weight []float32, groups, groupDim int, eps float64) {
-	for g := 0; g < groups; g++ {
+	for g := range groups {
 		off := g * groupDim
 		rmsNorm(dst[off:off+groupDim], src[off:off+groupDim], weight[off:off+groupDim], eps)
 	}
@@ -92,7 +92,7 @@ func groupedRMSNorm(dst, src, weight []float32, groups, groupDim int, eps float6
 func applyPartialNEOXRoPE(vec []float32, pos int, ropeDim int, freqBase float64) {
 	half := ropeDim / 2
 	p := float64(pos)
-	for i := 0; i < half; i++ {
+	for i := range half {
 		freq := math.Pow(freqBase, -2.0*float64(i)/float64(ropeDim))
 		theta := p * freq
 		c := float32(math.Cos(theta))
@@ -138,7 +138,7 @@ func (m *Model) PLEHashRows(tokens []int32, pos int) [16]uint64 {
 	mixed3 := mixed2 ^ (ctx2 * m2)
 
 	var rows [16]uint64
-	for h := 0; h < 8; h++ {
+	for h := range 8 {
 		rows[h] = m.Cfg.PLEHeadOffsets[h] + (mixed2 % m.Cfg.PLEHeadSizes[h])
 	}
 	for h := 8; h < 16; h++ {
@@ -153,7 +153,7 @@ func (m *Model) loadPLEEmbedding(tokens []int32, pos int, out []float32) error {
 	var rawBuf [320]byte
 	raw := rawBuf[:rowBytes]
 	baseOff := m.pleTableInfo.FileOffset
-	for h := 0; h < 16; h++ {
+	for h := range 16 {
 		off := int64(baseOff + rows[h]*rowBytes)
 		if _, err := m.pleFile.ReadAt(raw, off); err != nil {
 			return fmt.Errorf("read PLE head %d row %d: %w", h, rows[h], err)
@@ -328,7 +328,7 @@ func (m *Model) ForwardToken(st *State, tokenID int32, computeLogits bool, espOn
 			}
 			// Shift PLE conv history left by 1 and push normed at [8] (t-1 for next step)
 			old0 := st.pleConvHist[0]
-			for i := 0; i < 8; i++ {
+			for i := range 8 {
 				st.pleConvHist[i] = st.pleConvHist[i+1]
 			}
 			copy(old0, normed)
@@ -396,36 +396,36 @@ func (m *Model) ForwardToken(st *State, tokenID int32, computeLogits bool, espOn
 				bt := sigmoidF32(betaBuf[vh])
 				Sh := stateAll[vh*S*S : (vh+1)*S*S]
 
-				for vi := 0; vi < S; vi++ {
+				for vi := range S {
 					kvTmp[vi] = 0
 				}
-				for ki := 0; ki < S; ki++ {
+				for ki := range S {
 					kv := kVec[ki]
 					row := Sh[ki*S : (ki+1)*S]
-					for vi := 0; vi < S; vi++ {
+					for vi := range S {
 						kvTmp[vi] += row[vi] * kv
 					}
 				}
-				for vi := 0; vi < S; vi++ {
+				for vi := range S {
 					deltaTmp[vi] = (vVec[vi] - gt*kvTmp[vi]) * bt
 					oTmp[vi] = 0
 				}
-				for ki := 0; ki < S; ki++ {
+				for ki := range S {
 					kv := kVec[ki]
 					qv := qVec[ki]
 					row := Sh[ki*S : (ki+1)*S]
-					for vi := 0; vi < S; vi++ {
+					for vi := range S {
 						nv := gt*row[vi] + kv*deltaTmp[vi]
 						row[vi] = nv
 						oTmp[vi] += nv * qv
 					}
 				}
-				for vi := 0; vi < S; vi++ {
+				for vi := range S {
 					oTmp[vi] *= invSqrtS
 				}
 				rmsNorm(oNorm[:], oTmp[:], lw.ssmNorm, cfg.RMSNormEps)
 				zOff := vh * S
-				for vi := 0; vi < S; vi++ {
+				for vi := range S {
 					gdnOut[zOff+vi] = oNorm[vi] * sigmoidF32(zBuf[zOff+vi])
 				}
 			}
@@ -493,7 +493,7 @@ func (m *Model) ForwardToken(st *State, tokenID int32, computeLogits bool, espOn
 			var selected []int
 			if nKV <= cfg.IdxTopK+cfg.CompressRatio-1 {
 				selected = make([]int, nKV)
-				for t := 0; t < nKV; t++ {
+				for t := range nKV {
 					selected[t] = t
 				}
 			} else {
@@ -503,7 +503,7 @@ func (m *Model) ForwardToken(st *State, tokenID int32, computeLogits bool, espOn
 					s float32
 				}
 				scores := make([]blkScore, nBlocks)
-				for b := 0; b < nBlocks; b++ {
+				for b := range nBlocks {
 					pb := st.idxPooled[l][b]
 					var sc float32
 					for ih := 0; ih < cfg.IdxHeads; ih++ {
@@ -524,10 +524,7 @@ func (m *Model) ForwardToken(st *State, tokenID int32, computeLogits bool, espOn
 					}
 					return scores[i].b < scores[j].b
 				})
-				topBlocks := cfg.IdxTopK / cfg.CompressRatio
-				if topBlocks > nBlocks {
-					topBlocks = nBlocks
-				}
+				topBlocks := min(cfg.IdxTopK/cfg.CompressRatio, nBlocks)
 				chosenBlocks := make([]int, topBlocks)
 				for i := 0; i < topBlocks; i++ {
 					chosenBlocks[i] = scores[i].b

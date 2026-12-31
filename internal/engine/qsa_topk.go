@@ -17,7 +17,7 @@ func selectTopKBlocks(scores []float32, blockOffset, topK int, out []int) []int 
 	}
 	if topK >= n {
 		out = out[:0]
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out = append(out, blockOffset+i)
 		}
 		return out
@@ -32,7 +32,7 @@ func selectTopKBlocks(scores []float32, blockOffset, topK int, out []int) []int 
 	} else {
 		h = make([]qsaBlockScore, topK)
 	}
-	for i := 0; i < topK; i++ {
+	for i := range topK {
 		h[i] = qsaBlockScore{b: blockOffset + i, s: scores[i]}
 	}
 	isWorse := func(a, b qsaBlockScore) bool {
@@ -81,7 +81,7 @@ func selectTopKBlocks(scores []float32, blockOffset, topK int, out []int) []int 
 	}
 
 	out = out[:0]
-	for i := 0; i < topK; i++ {
+	for i := range topK {
 		out = append(out, h[i].b)
 	}
 	sort.Ints(out)

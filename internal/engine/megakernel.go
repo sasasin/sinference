@@ -10,8 +10,8 @@ import (
 
 	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/gguf"
-	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/isa"
 )
 
 const (
@@ -53,23 +53,23 @@ func (e *Engine) hasAnyGTTEnabled(T int) bool {
 }
 
 type megaState struct {
-	pipeQSAHC       [4]*hsa.Kernel // T = 1..4 (legacy resident MegaHCRead)
-	pipeQSAFFN      [4]*hsa.Kernel // T = 1..4 (legacy resident MegaFFNPrep)
-	pipeHCDownSiLU     [6]*hsa.Kernel // T = 1..6 full-grid 320-WG (5 WGs/CU) pure-FP32 hc_down + SiLU!
-	pipeHCUpMix        [8]*hsa.Kernel // T = 1..8 full-grid 640-WG (10 WGs/CU) LDS hc_up + HCMixUp!
-	pipeHCUpMixHost    [8]*hsa.Kernel // T = 1..8 full-grid 640-WG LDS hc_up + HCMixUp + scXHost!
-	pipeHCUpMixDyn     *hsa.Kernel    // T = 2..16 single-dispatch WMMA hc_up + HCMixUp!
-	pipeHCUpMixHostDyn *hsa.Kernel    // T = 2..16 single-dispatch WMMA hc_up + HCMixUp + scXHost!
-	pipeRouterShDot    [8]*hsa.Kernel // T = 1..8 full-grid 512-WG Router + ShDot!
-	pipeRouterShDotDyn *hsa.Kernel    // T = 1..16 single-dispatch Router + ShDot!
+	pipeQSAHC           [4]*hsa.Kernel // T = 1..4 (legacy resident MegaHCRead)
+	pipeQSAFFN          [4]*hsa.Kernel // T = 1..4 (legacy resident MegaFFNPrep)
+	pipeHCDownSiLU      [6]*hsa.Kernel // T = 1..6 full-grid 320-WG (5 WGs/CU) pure-FP32 hc_down + SiLU!
+	pipeHCUpMix         [8]*hsa.Kernel // T = 1..8 full-grid 640-WG (10 WGs/CU) LDS hc_up + HCMixUp!
+	pipeHCUpMixHost     [8]*hsa.Kernel // T = 1..8 full-grid 640-WG LDS hc_up + HCMixUp + scXHost!
+	pipeHCUpMixDyn      *hsa.Kernel    // T = 2..16 single-dispatch WMMA hc_up + HCMixUp!
+	pipeHCUpMixHostDyn  *hsa.Kernel    // T = 2..16 single-dispatch WMMA hc_up + HCMixUp + scXHost!
+	pipeRouterShDot     [8]*hsa.Kernel // T = 1..8 full-grid 512-WG Router + ShDot!
+	pipeRouterShDotDyn  *hsa.Kernel    // T = 1..16 single-dispatch Router + ShDot!
 	pipeShGateUp        [6]*hsa.Kernel // T = 1..6 full-grid 160-WG pure-FP32 LDS-tiled SharedGate+Up+SwiGLU!
 	pipeShGateUpDyn     *hsa.Kernel    // T = 1..16 single-dispatch raw RDNA4 VOPD SharedGate+Up+SwiGLU!
 	pipeHCWriteNormDown *hsa.Kernel    // T = 1..16 single-dispatch 64-WG fused HCWriteNorm+HCDownSiLU+HCInject!
 	pipeConvL2          *hsa.Kernel    // zero-global-barrier fused GDNConv + GDNL2Norm!
 	pipeGDNConvRec      *hsa.Kernel    // T = 1..16 fused GDNConvL2 + GDNRecurrenceBatch (3 barriers/tok)!
-	pipeGPURoute    [8]*hsa.Kernel // T = 1..8 GPU Top-10 Router + VRAM Hit/Uniq Plan + Doorbell!
-	pipeGPURouteDyn *hsa.Kernel    // Dynamic T = 9..16 GPU Top-10 Router + Doorbell (WideSuffix!)
-	pipeWaitCPUMiss *hsa.Kernel    // Conditional indirect WaitCPUMiss (0-WG skip on 0-miss, CAS+Ack on >0-miss!)
+	pipeGPURoute        [8]*hsa.Kernel // T = 1..8 GPU Top-10 Router + VRAM Hit/Uniq Plan + Doorbell!
+	pipeGPURouteDyn     *hsa.Kernel    // Dynamic T = 9..16 GPU Top-10 Router + Doorbell (WideSuffix!)
+	pipeWaitCPUMiss     *hsa.Kernel    // Conditional indirect WaitCPUMiss (0-WG skip on 0-miss, CAS+Ack on >0-miss!)
 
 	barBuf        *hsa.Buffer // 64 B pure DEVICE_LOCAL zero-initialized once
 	gdnHCDescBuf  *hsa.Buffer // 36 GDN layers HC_attn descriptors
@@ -78,18 +78,18 @@ type megaState struct {
 	qsaFFNDescBuf *hsa.Buffer // 12 QSA layers FFNPrep descriptors
 
 	// GPU-driven Router + Per-Layer Doorbell buffers (48 disjoint slots -> zero inter-layer overwrite in 1-CB chain!)
-	expTableBuf      *hsa.Buffer               // 24,576 x 32 B ReBAR write-only mirror of expertLocs
+	expTableBuf      *hsa.Buffer            // 24,576 x 32 B ReBAR write-only mirror of expertLocs
 	hExpTable        []isa.ExpertTableEntry // mapped ReBAR slice
-	moeHdrBuf        *hsa.Buffer               // 64 B pure DEVICE_LOCAL MegaMoEHeader + VkDispatchIndirectCommands
-	routeOutBuf      *hsa.Buffer               // 48 x 3072 B HOST_CACHED SysRAM MegaRouteOut (GPU->CPU Doorbell!)
+	moeHdrBuf        *hsa.Buffer            // 64 B pure DEVICE_LOCAL MegaMoEHeader + VkDispatchIndirectCommands
+	routeOutBuf      *hsa.Buffer            // 48 x 3072 B HOST_CACHED SysRAM MegaRouteOut (GPU->CPU Doorbell!)
 	hRouteOut        [48]*isa.MegaRouteOut
 	layerDoorbellSeq [48]uint32
 	layerEv          [48]*hsa.Event // Per-layer host-to-GPU Event (layerEv[0] = PLE+L0 sync; layerEv[1..47] = fast/legacy miss sync)
 	winSeqBuf        *hsa.Buffer    // 128 B HOST_CACHED: u32[0]=winSeq, u32[16]=sparseNotify, u32[17]=sparseMissCnt
 	hWinSeq          []uint32
-	cpuDoneSeqBuf    *hsa.Buffer    // 48 x 128 B HOST_CACHED: [l*32]=CPU->GPU doneSeq, [l*32+16]=GPU->CPU ackSeq
+	cpuDoneSeqBuf    *hsa.Buffer // 48 x 128 B HOST_CACHED: [l*32]=CPU->GPU doneSeq, [l*32+16]=GPU->CPU ackSeq
 	hCPUDoneSeq      []uint32
-	winSeq           uint32        // Monotonic window sequence for WaitCPUMiss & sparse notify
+	winSeq           uint32 // Monotonic window sequence for WaitCPUMiss & sparse notify
 
 	qsaLayerIdx []int // layer -> 0..11 for QSA (-1 for GDN)
 
@@ -98,14 +98,14 @@ type megaState struct {
 	//   - preRecPLE[T-1][wm]: Layer 1 PLE (lazily recorded with QSA/LMHead)
 	//   - preRecFullQSA[T-1][wm][qIdx]: 12 shortCtx QSA layers (uses live scLiveBasePos + scSelIdent + scIdxKRaw[qIdx]!)
 	//   - preRecLMHead[T-1][wm][mode]: output_hc + CopyRHost + LMHead [+ ArgmaxS1/S2 | GPUSampleVerify] (mode 0=greedy, 1=full logits, 2=gpu sample/verify)
-	preRecFullGDN    [MaxBatchT][2][36]*hsa.PM4Recorder
-	preRecRecorded   [MaxBatchT]bool
-	preRecPLE        [MaxBatchT][2]*hsa.PM4Recorder
-	preRecFullQSA    [MaxBatchT][2][12]*hsa.PM4Recorder
-	preRecLMHead     [MaxBatchT][2][3]*hsa.PM4Recorder
-	preRecQSARec     [MaxBatchT]bool
-	preRecQSASysID     [MaxBatchT]uint64
-	preRecLMHeadRec       [MaxBatchT][3]bool
+	preRecFullGDN             [MaxBatchT][2][36]*hsa.PM4Recorder
+	preRecRecorded            [MaxBatchT]bool
+	preRecPLE                 [MaxBatchT][2]*hsa.PM4Recorder
+	preRecFullQSA             [MaxBatchT][2][12]*hsa.PM4Recorder
+	preRecLMHead              [MaxBatchT][2][3]*hsa.PM4Recorder
+	preRecQSARec              [MaxBatchT]bool
+	preRecQSASysID            [MaxBatchT]uint64
+	preRecLMHeadRec           [MaxBatchT][3]bool
 	preRecChain47             [MaxBatchT][2][3]*hsa.PM4Recorder
 	preRecChain47Rec          [MaxBatchT][3]bool
 	preRecChain47SysID        [MaxBatchT][3]uint64
@@ -579,7 +579,7 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 			RAddr: e.scR.Addr, XNAddr: e.scXN.Addr, NormWAddr: pl.hcAttnNorm,
 			PrevOutAddr: e.scPrevOut.Addr, PrevInjAddr: e.scPrevInj.Addr,
 			ESPFlagAddr: e.scESPFlag.Addr,
-			D: uint32(cfg.D), HasPrev: 5, DoNorm: 0,
+			D:           uint32(cfg.D), HasPrev: 5, DoNorm: 0,
 			CPUMissAddr: e.scCPUMiss.Addr,
 			MoEHdrAddr:  ms.moeHdrBuf.Addr,
 		}
@@ -716,7 +716,7 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 				}
 
 				pcAttn := isa.QSAAttentionBatchPushConst{
-					QFullAddr: e.scQFull.Addr,
+					QFullAddr:  e.scQFull.Addr,
 					KCacheAddr: sess.qsaKCache[l].Addr, VCacheAddr: sess.qsaVCache[l].Addr,
 					KScaleAddr: sess.qsaKScale[l].Addr, VScaleAddr: sess.qsaVScale[l].Addr,
 					SelAddr: selBDA, WidthsAddr: e.scWidths.Addr, OutAddr: e.scQSAOut.Addr,
@@ -746,7 +746,7 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 		e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogitsDev.Addr, bt, 1.0, 0)
 		e.hsaCtx.RecordBarrierCompute(cb)
 		vBytes := uint64(cfg.VocabSize) * 4
-		for t := 0; t < bt; t++ {
+		for t := range bt {
 			pcArg1 := isa.ArgmaxTop1ProbPushConst{
 				LogitsAddr: e.scLogitsDev.Addr + uint64(t)*vBytes,
 				OutAddr:    e.scArgmaxPart.Addr + uint64(t)*64*16,
@@ -755,7 +755,7 @@ func (e *Engine) ensurePreRecChain47Impl(sess *SessionState, bt int, mode int, l
 			_ = e.hsaCtx.RecordDispatch(cb, e.pipeArgmaxTop1S1, unsafe.Pointer(&pcArg1), uint64(uint32(unsafe.Sizeof(pcArg1))), 64, 1, 1)
 		}
 		e.hsaCtx.RecordBarrierCompute(cb)
-		for t := 0; t < bt; t++ {
+		for t := range bt {
 			pcArg2 := isa.ArgmaxTop1ProbPushConst{
 				LogitsAddr: e.scArgmaxPart.Addr + uint64(t)*64*16,
 				OutAddr:    e.scTop1Out.Addr + uint64(t)*16,
@@ -825,7 +825,7 @@ func (e *Engine) recordPreRecPLEAndQSA(sess *SessionState, bt int, sysSig uint64
 	// 1. Pre-record PLE CBs (wm=0..1)
 	if cfg.PLELayer < cfg.BlockCount && e.layers[cfg.PLELayer].hasPLE {
 		pl := &e.layers[cfg.PLELayer]
-		for wm := 0; wm < 2; wm++ {
+		for wm := range 2 {
 			cb := ms.preRecPLE[bt-1][wm]
 			if cb == nil {
 				var err error
@@ -844,7 +844,7 @@ func (e *Engine) recordPreRecPLEAndQSA(sess *SessionState, bt int, sysSig uint64
 				RAddr: e.scR.Addr, XNAddr: e.scXN.Addr, NormWAddr: pl.hcAttnNorm,
 				PrevOutAddr: e.scPrevOut.Addr, PrevInjAddr: e.scPrevInj.Addr,
 				ESPFlagAddr: e.scESPFlag.Addr,
-				D: uint32(cfg.D), HasPrev: hp, DoNorm: 0,
+				D:           uint32(cfg.D), HasPrev: hp, DoNorm: 0,
 				CPUMissAddr: e.scCPUMiss.Addr,
 			}
 			_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcFlush), uint64(uint32(unsafe.Sizeof(pcFlush))), 4, uint32(bt), 1)
@@ -871,7 +871,7 @@ func (e *Engine) recordPreRecPLEAndQSA(sess *SessionState, bt int, sysSig uint64
 	}
 
 	// 2. Pre-record ALL 12 QSA Full-Layer CBs (wm=0..1, qIdx=0..11) for zero-sync shortCtx execution!
-	for wm := 0; wm < 2; wm++ {
+	for wm := range 2 {
 		for l := 0; l < cfg.BlockCount; l++ {
 			if !e.layers[l].isQSA {
 				continue
@@ -919,7 +919,7 @@ func (e *Engine) recordPreRecPLEAndQSA(sess *SessionState, bt int, sysSig uint64
 			_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint64(uint32(unsafe.Sizeof(pcGath))), 5, 1, 1)
 
 			pcAttn := isa.QSAAttentionBatchPushConst{
-				QFullAddr: e.scQFull.Addr,
+				QFullAddr:  e.scQFull.Addr,
 				KCacheAddr: sess.qsaKCache[l].Addr, VCacheAddr: sess.qsaVCache[l].Addr,
 				KScaleAddr: sess.qsaKScale[l].Addr, VScaleAddr: sess.qsaVScale[l].Addr,
 				SelAddr: e.scSelIdent.Addr, WidthsAddr: e.scWidths.Addr, OutAddr: e.scQSAOut.Addr,
@@ -951,7 +951,7 @@ func (e *Engine) recordPreRecPLEAndQSA(sess *SessionState, bt int, sysSig uint64
 func (e *Engine) recordPreRecLMHead(bt int, mode int) error {
 	ms := e.mega
 	cfg := &e.Cfg
-	for wm := 0; wm < 2; wm++ {
+	for wm := range 2 {
 		cb := ms.preRecLMHead[bt-1][wm][mode]
 		if cb == nil {
 			var err error
@@ -970,7 +970,7 @@ func (e *Engine) recordPreRecLMHead(bt int, mode int) error {
 			e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogitsDev.Addr, bt, 1.0, 0)
 			e.hsaCtx.RecordBarrierCompute(cb)
 			vBytes := uint64(cfg.VocabSize) * 4
-			for t := 0; t < bt; t++ {
+			for t := range bt {
 				pcArg1 := isa.ArgmaxTop1ProbPushConst{
 					LogitsAddr: e.scLogitsDev.Addr + uint64(t)*vBytes,
 					OutAddr:    e.scArgmaxPart.Addr + uint64(t)*64*16,
@@ -979,7 +979,7 @@ func (e *Engine) recordPreRecLMHead(bt int, mode int) error {
 				_ = e.hsaCtx.RecordDispatch(cb, e.pipeArgmaxTop1S1, unsafe.Pointer(&pcArg1), uint64(uint32(unsafe.Sizeof(pcArg1))), 64, 1, 1)
 			}
 			e.hsaCtx.RecordBarrierCompute(cb)
-			for t := 0; t < bt; t++ {
+			for t := range bt {
 				pcArg2 := isa.ArgmaxTop1ProbPushConst{
 					LogitsAddr: e.scArgmaxPart.Addr + uint64(t)*64*16,
 					OutAddr:    e.scTop1Out.Addr + uint64(t)*16,
@@ -1015,7 +1015,7 @@ func (e *Engine) ensurePreRecGDN(sess *SessionState, bt int) error {
 func (e *Engine) recordPreRecGDNForT(sess *SessionState, bt int) error {
 	ms := e.mega
 	commit := (bt == 1)
-	for wm := 0; wm < 2; wm++ {
+	for wm := range 2 {
 		for l := 0; l < e.Cfg.BlockCount; l++ {
 			if e.layers[l].isQSA {
 				continue
@@ -1065,7 +1065,7 @@ func (e *Engine) closeMegakernel() {
 			p.Destroy()
 		}
 	}
-	for bt := 0; bt < 8; bt++ {
+	for bt := range 8 {
 		for _, p := range []*hsa.Kernel{
 			ms.pipeHCUpMix[bt], ms.pipeHCUpMixHost[bt], ms.pipeRouterShDot[bt], ms.pipeGPURoute[bt],
 		} {
@@ -1074,7 +1074,7 @@ func (e *Engine) closeMegakernel() {
 			}
 		}
 	}
-	for bt := 0; bt < 6; bt++ {
+	for bt := range 6 {
 		for _, p := range []*hsa.Kernel{
 			ms.pipeHCDownSiLU[bt], ms.pipeShGateUp[bt],
 		} {
@@ -1083,7 +1083,7 @@ func (e *Engine) closeMegakernel() {
 			}
 		}
 	}
-	for bt := 0; bt < 4; bt++ {
+	for bt := range 4 {
 		for _, p := range []*hsa.Kernel{
 			ms.pipeQSAHC[bt], ms.pipeQSAFFN[bt],
 		} {
@@ -1168,8 +1168,9 @@ func (e *Engine) flushExpTableDirty() {
 }
 
 // cmdFusedHCRead runs full-grid zero-global-barrier HC Read for ANY T in 1..16:
-//   [opt CopyR] -> [opt CPUMiss+=PrevOut] -> HCWriteNormBatch -> (DecodeHCDownSiLU [320 WGs] || hcInj [4 WGs])
-//   -> DecodeHCUpMix [640 WGs, LDS lo, lane0-only xnBuf/Sigmoid, opt XHost write]!
+//
+//	[opt CopyR] -> [opt CPUMiss+=PrevOut] -> HCWriteNormBatch -> (DecodeHCDownSiLU [320 WGs] || hcInj [4 WGs])
+//	-> DecodeHCUpMix [640 WGs, LDS lo, lane0-only xnBuf/Sigmoid, opt XHost write]!
 func (e *Engine) cmdFusedHCRead(cb *hsa.PM4Recorder, T int, normBDA uint64, down, up, inj gpuTensor, withInj bool, hasPrev uint32, addCPUMiss, copyRHost, writeHostX bool, espLayer int) {
 	ms := e.mega
 	cfg := &e.Cfg
@@ -1242,10 +1243,7 @@ func (e *Engine) cmdFusedHCRead(cb *hsa.PM4Recorder, T int, normBDA uint64, down
 
 		// Parallel: DecodeHCDownSiLU (pure FP32, 320 WGs = 5 WGs/CU) || hcInject (4 WGs)
 		for t0 := 0; t0 < T; t0 += 6 {
-			bt := T - t0
-			if bt > 6 {
-				bt = 6
-			}
+			bt := min(T-t0, 6)
 			pcDn := isa.DecodeHCDownSiLUPushConst{
 				WAddr: down.bda,
 				XAddr: e.scXN.Addr + uint64(t0)*uint64(cfg.HCD)*4,
@@ -1264,10 +1262,7 @@ func (e *Engine) cmdFusedHCRead(cb *hsa.PM4Recorder, T int, normBDA uint64, down
 	// Full-grid 160-WG: T=1 uses fast 8.5us LDS kernel; T=2..16 uses single-dispatch flat ~14.6us WMMA kernel!
 	if T == 1 || ms.pipeHCUpMixDyn == nil {
 		for t0 := 0; t0 < T; t0 += 8 {
-			bt := T - t0
-			if bt > 8 {
-				bt = 8
-			}
+			bt := min(T-t0, 8)
 			pcUp := isa.DecodeHCUpMixPushConst{
 				WUpAddr:   up.bda,
 				LoAddr:    e.scLo.Addr + uint64(t0)*uint64(cfg.HCLR)*4,
@@ -1323,10 +1318,7 @@ func (e *Engine) cmdFusedFFNPrep(cb *hsa.PM4Recorder, l int, T int) {
 		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeRouterShDotDyn, unsafe.Pointer(&pcRtr), uint64(uint32(unsafe.Sizeof(pcRtr))), uint32(cfg.ExpertCount/4), 1, 1)
 	} else {
 		for t0 := 0; t0 < T; t0 += 8 {
-			bt := T - t0
-			if bt > 8 {
-				bt = 8
-			}
+			bt := min(T-t0, 8)
 			xOff := e.scX.Addr + uint64(t0)*uint64(cfg.D)*4
 			pcRtr := isa.DecodeRouterShDotPushConst{
 				XAddr:         xOff,
@@ -1349,10 +1341,7 @@ func (e *Engine) cmdFusedFFNPrep(cb *hsa.PM4Recorder, l int, T int) {
 		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeShGateUpDyn, unsafe.Pointer(&pcSh), uint64(uint32(unsafe.Sizeof(pcSh))), uint32(cfg.SharedFFNDim/4), 1, 1)
 	} else {
 		for t0 := 0; t0 < T; t0 += 6 {
-			bt := T - t0
-			if bt > 6 {
-				bt = 6
-			}
+			bt := min(T-t0, 6)
 			xOff := e.scX.Addr + uint64(t0)*uint64(cfg.D)*4
 			pcSh := isa.DecodeSharedGateUpPushConst{
 				XAddr:        xOff,
@@ -1366,12 +1355,12 @@ func (e *Engine) cmdFusedFFNPrep(cb *hsa.PM4Recorder, l int, T int) {
 }
 
 // cmdMegaGDNPartA records the full-grid zero-global-barrier GDN Part-A pipeline for ANY T in 1..16:
-//   1. Fused HC_attn Read (HCWriteNorm + 320-WG HCDownSiLU||Inj + 640-WG LDS HCUpMix)
-//   2. Parallel full-grid attnQKV || attnGate || ssmAlpha || ssmBeta (Q8_V2/CoopV3 + Q6K/CoopV2!)
-//   3. GDNConvL2 (zero global barriers!)
-//   4. GDNRecurrenceBatch
-//   5. ssmOut
-//   6. Fused FFNPrep (HC_FFN Read + concurrent 128-WG RouterShDot || 160-WG SharedGateUpSwiGLU!)
+//  1. Fused HC_attn Read (HCWriteNorm + 320-WG HCDownSiLU||Inj + 640-WG LDS HCUpMix)
+//  2. Parallel full-grid attnQKV || attnGate || ssmAlpha || ssmBeta (Q8_V2/CoopV3 + Q6K/CoopV2!)
+//  3. GDNConvL2 (zero global barriers!)
+//  4. GDNRecurrenceBatch
+//  5. ssmOut
+//  6. Fused FFNPrep (HC_FFN Read + concurrent 128-WG RouterShDot || 160-WG SharedGateUpSwiGLU!)
 func (e *Engine) cmdMegaGDNPartA(cb *hsa.PM4Recorder, st *SessionState, l int, T int, commit bool, addCPUMiss bool) {
 	e.cmdMegaGDNPartAEx(cb, st, l, T, commit, addCPUMiss, false)
 }
@@ -1500,7 +1489,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoEEx(cb *hsa.PM4Recorder, l int, T int,
 		RouteOutAddr:  ms.routeOutBuf.Addr + uint64(l)*routeOutStride,
 		BatchT:        uint32(T),
 		Flags:         routerFlags,
-		XAddr:         0,             // XHost already written 2 barriers earlier by Decode_HCUpMixHost (StoreF32MakeAvail)!
+		XAddr:         0,              // XHost already written 2 barriers earlier by Decode_HCUpMixHost (StoreF32MakeAvail)!
 		XHostAddr:     e.scXHost.Addr, // Keep non-posted PCIe fence atomics on XHost across all 16 EA channels before Doorbell!
 		WinSeqAddr:    winSeqBDA,
 	}
@@ -1614,13 +1603,13 @@ func (e *Engine) runCPUMissesCore(l int, T int, missCnt int, wantPadSeq uint32, 
 	}
 	var missBuf [MaxBatchT * 10]cpuexec.MissExpert
 	misses := missBuf[:missCnt]
-	for i := 0; i < missCnt; i++ {
+	for i := range missCnt {
 		for atomic.LoadUint32(&ro.Misses[i].Pad) < wantPadSeq {
 		}
 	}
 	baseFlat := l * e.Cfg.ExpertCount
 	e.locMu.RLock()
-	for i := 0; i < missCnt; i++ {
+	for i := range missCnt {
 		m := ro.Misses[i]
 		flat := baseFlat + int(m.ExpertID)
 		loc := &e.expertLocs[flat]
@@ -1765,7 +1754,7 @@ func (e *Engine) countChosenTierStats(l, T int) (vramHits, nonVRAM int64) {
 	baseFlat := l * e.Cfg.ExpertCount
 	nCh := T * 10
 	e.locMu.RLock()
-	for i := 0; i < nCh; i++ {
+	for i := range nCh {
 		if e.expertLocs[baseFlat+int(ro.ChosenEID[i])].Tier == TierVRAM {
 			vramHits++
 		} else {
@@ -1787,7 +1776,7 @@ func (e *Engine) recordDeferredAdaptAndMetrics(T int, recordMetricsLayers1to47 b
 			for l := 1; l < cfg.BlockCount; l++ {
 				ro := ms.hRouteOut[l]
 				baseFlat := l * cfg.ExpertCount
-				for i := 0; i < nCh; i++ {
+				for i := range nCh {
 					if e.expertLocs[baseFlat+int(ro.ChosenEID[i])].Tier == TierVRAM {
 						hits++
 					} else {
@@ -1810,7 +1799,7 @@ func (e *Engine) recordDeferredAdaptAndMetrics(T int, recordMetricsLayers1to47 b
 		for l := 0; l < cfg.BlockCount; l++ {
 			ro := ms.hRouteOut[l]
 			baseFlat := l * cfg.ExpertCount
-			for i := 0; i < nCh; i++ {
+			for i := range nCh {
 				e.adapt.RecordAccess(baseFlat + int(ro.ChosenEID[i]))
 			}
 		}
@@ -1860,7 +1849,7 @@ func (e *Engine) waitDoorbellAndRunCPUMissesFull(l int, T int, prof *DecodeProfi
 	if !deferAdapt && e.adapt != nil {
 		baseFlat := l * e.Cfg.ExpertCount
 		nCh := T * 10
-		for i := 0; i < nCh; i++ {
+		for i := range nCh {
 			e.adapt.RecordAccess(baseFlat + int(ro.ChosenEID[i]))
 		}
 	}

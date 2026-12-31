@@ -14,6 +14,7 @@ import (
 //   - Tier 1 (<=32K):     0, 14K
 //   - Tier 2 (32K..256K): 36K, 128K, 240K
 //   - Tier 3 (256K..1M):  260K (just past 256K cliff!), 512K, 960K
+//
 // Measures BOTH bulk (+18K = 18,432 tok) and incremental (+2K = 2,048 tok) continuations,
 // plus 10ns GPUProfiler breakdowns at 0, 128K, 260K, and 960K.
 func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
@@ -58,7 +59,7 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 		"Asynchronous transfer queues prefetch upcoming layer prefixes into a shared GDDR6 staging buffer while compute queues execute preceding state-space layers concurrently.\n",
 	}
 	var sb strings.Builder
-	for i := 0; i < 600; i++ {
+	for i := range 600 {
 		sb.WriteString(fmt.Sprintf("[Doc %04d] ", i))
 		sb.WriteString(paragraphs[i%len(paragraphs)])
 	}
@@ -68,10 +69,7 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 		off := (salt * 137) % len(baseToks)
 		for len(out) < n {
 			rem := n - len(out)
-			avail := len(baseToks) - off
-			if avail > rem {
-				avail = rem
-			}
+			avail := min(len(baseToks)-off, rem)
 			out = append(out, baseToks[off:off+avail]...)
 			off = 0
 		}

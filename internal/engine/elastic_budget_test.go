@@ -10,9 +10,9 @@ func TestDropOldestCheckpointPriorityOrder(t *testing.T) {
 	eng := &Engine{}
 	st := &SessionState{
 		checkpoints: []*PrefixCheckpoint{
-			{Pos: DefaultCheckpointInterval, gpuSlab: nil},     // 16K-aligned
+			{Pos: DefaultCheckpointInterval, gpuSlab: nil},       // 16K-aligned
 			{Pos: DefaultCheckpointInterval + 500, gpuSlab: nil}, // non-aligned turn checkpoint (should evict first!)
-			{Pos: 2 * DefaultCheckpointInterval, gpuSlab: nil}, // 32K-aligned
+			{Pos: 2 * DefaultCheckpointInterval, gpuSlab: nil},   // 32K-aligned
 		},
 	}
 	// Fake non-empty slices via heap bytes just to measure order (Close checks len>0 -> syscall.Munmap,

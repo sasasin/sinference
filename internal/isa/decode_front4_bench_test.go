@@ -42,7 +42,7 @@ func TestFront4AQ6KMicrobench(t *testing.T) {
 		BuildMatVecQ6KCoopV2RawSpec(4, 16), // MatVecQ6K_CoopV2_4W_16R (64 rows/WG)
 		BuildMatVecQ6KCoopWMMARawSpec("MatVecQ6K_CoopWMMA_16R", 16),
 		BuildMatVecQ6KCoopWMMARawSpec("MatVecQ6K_CoopWMMA_64R", 64),
-		MatVecQ8_0_SoA_BatchV2Spec(1),  // Live roofline reference
+		MatVecQ8_0_SoA_BatchV2Spec(1),   // Live roofline reference
 		MatVecQ8_0_SoA_CoopFP16V3Spec(), // Live roofline reference
 	}
 	for _, sp := range specs {
@@ -130,7 +130,7 @@ func TestFront4AQ6KMicrobench(t *testing.T) {
 			Rows: 248320, Cols: 2560, Scale: 1.0, Accum: 0,
 		}
 		rec.Reset()
-		for i := 0; i < 50; i++ {
+		for range 50 {
 			if err := rec.DispatchDirectArgs(kWarm, 128, 1, 1, (248320+31)/32, 1, 1, unsafe.Pointer(&pcWarm), uint64(unsafe.Sizeof(pcWarm))); err != nil {
 				t.Fatalf("warmup dispatch: %v", err)
 			}

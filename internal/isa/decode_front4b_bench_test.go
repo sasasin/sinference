@@ -210,7 +210,7 @@ func TestFront4BDecodeMicrobench(t *testing.T) {
 	}
 	setupPlans := func(numUniq uint32, cnt uint32) {
 		plans := unsafe.Slice((*uniqPlan)(hPlan.Ptr), nExperts)
-		for u := uint32(0); u < numUniq; u++ {
+		for u := range numUniq {
 			base := bW.Addr + uint64(u)*2*expStride
 			plans[u] = uniqPlan{
 				G: base, U: base + expStride, D: base,
@@ -241,7 +241,7 @@ func TestFront4BDecodeMicrobench(t *testing.T) {
 		kWarm := kMap["MatVecQ8SoAV2_B1"]
 		pcWarm := MatVecPushConst{WAddr: bW.Addr, XAddr: bX.Addr, YAddr: bY.Addr, Rows: hcD, Cols: modelD, Scale: 1.0}
 		rec.Reset()
-		for i := 0; i < 400; i++ {
+		for range 400 {
 			_ = rec.DispatchDirectArgs(kWarm, 128, 1, 1, hcD/8, 1, 1, unsafe.Pointer(&pcWarm), uint64(unsafe.Sizeof(pcWarm)))
 			rec.BarrierCompute(true)
 		}
@@ -254,7 +254,7 @@ func TestFront4BDecodeMicrobench(t *testing.T) {
 		k := kMap[kName]
 		lx := wgMap[kName]
 		rec.Reset()
-		for i := 0; i < 10; i++ {
+		for range 10 {
 			if err := rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, 1, pc, pcSz); err != nil {
 				t.Fatalf("warmup dispatch(%s): %v", label, err)
 			}
@@ -264,7 +264,7 @@ func TestFront4BDecodeMicrobench(t *testing.T) {
 			t.Fatalf("warmup(%s): %v", label, err)
 		}
 		rec.Reset()
-		for i := 0; i < iters; i++ {
+		for range iters {
 			if err := rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, 1, pc, pcSz); err != nil {
 				t.Fatalf("dispatch(%s): %v", label, err)
 			}
@@ -508,7 +508,7 @@ func TestFront4BMoEAB(t *testing.T) {
 	}
 	setupPlans := func(numUniq, cnt uint32) {
 		plans := unsafe.Slice((*uniqPlan)(hPlan.Ptr), nExperts)
-		for u := uint32(0); u < numUniq; u++ {
+		for u := range numUniq {
 			base := bW.Addr + uint64(u)*2*expStride
 			plans[u] = uniqPlan{G: base, U: base + expStride, D: base, Count: cnt, Tok: [4]uint32{0, 1, 2, 3}, Hid: [4]uint32{u * 4, u*4 + 1, u*4 + 2, u*4 + 3}}
 		}
@@ -520,7 +520,7 @@ func TestFront4BMoEAB(t *testing.T) {
 		kW := kMap["MatVecQ8SoAV2_B1"]
 		pcW := MatVecPushConst{WAddr: bW.Addr, XAddr: bX.Addr, YAddr: bY.Addr, Rows: 10240, Cols: modelD, Scale: 1.0}
 		rec.Reset()
-		for i := 0; i < 400; i++ {
+		for range 400 {
 			_ = rec.DispatchDirectArgs(kW, 128, 1, 1, 10240/8, 1, 1, unsafe.Pointer(&pcW), uint64(unsafe.Sizeof(pcW)))
 			rec.BarrierCompute(true)
 		}
@@ -530,7 +530,7 @@ func TestFront4BMoEAB(t *testing.T) {
 	bench := func(label, kName string, gx, gy uint32, pc unsafe.Pointer, pcSz, wb uint64) {
 		k := kMap[kName]
 		rec.Reset()
-		for i := 0; i < 10; i++ {
+		for range 10 {
 			_ = rec.DispatchDirectArgs(k, 128, 1, 1, gx, gy, 1, pc, pcSz)
 			rec.BarrierCompute(true)
 		}
@@ -539,7 +539,7 @@ func TestFront4BMoEAB(t *testing.T) {
 		}
 		const iters = 40
 		rec.Reset()
-		for i := 0; i < iters; i++ {
+		for range iters {
 			_ = rec.DispatchDirectArgs(k, 128, 1, 1, gx, gy, 1, pc, pcSz)
 			rec.BarrierCompute(true)
 		}

@@ -22,7 +22,7 @@ type ProbeResult struct {
 }
 
 const (
-	sysFadvise64     = 221
+	sysFadvise64      = 221
 	posixFadvDontNeed = 4
 )
 

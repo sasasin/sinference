@@ -22,10 +22,10 @@ func gdnEmitLoadTransposedF16Issues(a *rdna4.Asm, vDst, vAddr uint32, tileBase, 
 // VMovB32DPP and all 4 VPermB32 issue back-to-back with zero RAW stalls.
 // vPermMask must hold 0x05040100 on even lanes (rn&1==0) and 0x03020706 on odd lanes (rn&1==1).
 func gdnEmitTransposeF16InReg(a *rdna4.Asm, vDst, vTmpBase, vPermMask uint32) {
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		a.VMovB32DPP(vTmpBase+k, vDst+k, rdna4.DPPQuadPerm(1, 0, 3, 2))
 	}
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		a.VPermB32(vDst+k, rdna4.VReg(vTmpBase+k), rdna4.VReg(vDst+k), rdna4.VReg(vPermMask))
 	}
 }
@@ -78,50 +78,50 @@ func gdnChunkKernargFields() []rdna4.KernargField {
 //   - Overlaps StateHist & U_c NT writes with next-phase W/K GlobalLoadB128 prefetches; split-barriers.
 func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	const (
-		localX    uint32 = 128
-		strideB   uint16 = 80 // 20 u32 = 40 FP16, 16-B aligned!
-		ldsS      uint16 = 0
-		ldsWK     uint16 = 128 * strideB       // 10,240
-		ldsU      uint16 = ldsWK + 64*strideB  // 15,360
-		ldsG      uint16 = ldsU + 64*strideB   // 20,480 (64 f32 G + 64 f32 kDec = 512 B)
-		ldsBytes  uint32 = uint32(ldsG) + 512  // 20,992 B <= 32,768 B
+		localX   uint32 = 128
+		strideB  uint16 = 80 // 20 u32 = 40 FP16, 16-B aligned!
+		ldsS     uint16 = 0
+		ldsWK    uint16 = 128 * strideB      // 10,240
+		ldsU     uint16 = ldsWK + 64*strideB // 15,360
+		ldsG     uint16 = ldsU + 64*strideB  // 20,480 (64 f32 G + 64 f32 kDec = 512 B)
+		ldsBytes uint32 = uint32(ldsG) + 512 // 20,992 B <= 32,768 B
 	)
 
 	// SGPR layout (SLoadB128 4-SGPR aligned!)
 	const (
-		sVBlk             = 2
-		sH                = 3
-		sQKVLo, sQKVHi    = 4, 5   // 0x00
-		sGLo, sGHi        = 6, 7   // 0x08
-		sWLo, sWHi        = 8, 9   // 0x28
-		sULo, sUHi        = 10, 11 // 0x30
-		sStLo, sStHi      = 12, 13 // 0x38
-		sSHLo, sSHHi      = 14, 15 // 0x40
-		sT                = 16     // 0x58
-		sNChunks          = 17     // 0x5C
-		sSubID            = 18     // 0..3
-		sSubK             = 19     // 0..1
-		sSubN             = 20     // 0..1
-		sGIdx             = 21     // h & 15
-		sChunkC           = 22     // 0..NChunks-1
-		sT0               = 23     // c * 64
-		sTM1              = 24     // T - 1
-		sFLog2E           = 25
-		sFPosMaxF16       = 26
-		sFNegMaxF16       = 27
-		sEvenMask         = 28 // 0x55555555
-		sOddMask          = 29 // 0xAAAAAAAA
-		sQKVHeadLo, sQKVHeadHi = 30, 31
-		sPtrLo, sPtrHi    = 32, 33
-		sPtr2Lo, sPtr2Hi  = 34, 35
+		sVBlk                        = 2
+		sH                           = 3
+		sQKVLo, sQKVHi               = 4, 5   // 0x00
+		sGLo, sGHi                   = 6, 7   // 0x08
+		sWLo, sWHi                   = 8, 9   // 0x28
+		sULo, sUHi                   = 10, 11 // 0x30
+		sStLo, sStHi                 = 12, 13 // 0x38
+		sSHLo, sSHHi                 = 14, 15 // 0x40
+		sT                           = 16     // 0x58
+		sNChunks                     = 17     // 0x5C
+		sSubID                       = 18     // 0..3
+		sSubK                        = 19     // 0..1
+		sSubN                        = 20     // 0..1
+		sGIdx                        = 21     // h & 15
+		sChunkC                      = 22     // 0..NChunks-1
+		sT0                          = 23     // c * 64
+		sTM1                         = 24     // T - 1
+		sFLog2E                      = 25
+		sFPosMaxF16                  = 26
+		sFNegMaxF16                  = 27
+		sEvenMask                    = 28 // 0x55555555
+		sOddMask                     = 29 // 0xAAAAAAAA
+		sQKVHeadLo, sQKVHeadHi       = 30, 31
+		sPtrLo, sPtrHi               = 32, 33
+		sPtr2Lo, sPtr2Hi             = 34, 35
 		sChunkUAddrLo, sChunkUAddrHi = 36, 37
 		sChunkWAddrLo, sChunkWAddrHi = 38, 39
 		sChunkSHLo, sChunkSHHi       = 40, 41
-		sTmp0             = 42
-		sTmp1             = 43
-		sSaveExec         = 44
-		sGEnd             = 45
-		sDecEnd           = 46
+		sTmp0                        = 42
+		sTmp1                        = 43
+		sSaveExec                    = 44
+		sGEnd                        = 45
+		sDecEnd                      = 46
 	)
 
 	// VGPR layout (96 VGPRs -> 16 waves/SIMD MAX OCCUPANCY!):
@@ -132,38 +132,38 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	//   v[68:87]  : invariants (20 VGPRs)
 	//   v[88:95]  : scratch temps vT0..vT7 (also used for SClause(7) U_c loads!)
 	const (
-		vRegS       = 0  // 0..31
-		vWS0        = 32 // 32..39 (also vDS in Phase 3)
-		vWS1        = 40 // 40..47 (also vA1=40..43, vB1p=44..47 in Phase 3)
-		vDS         = 32 // 32..39
-		vA1p        = 40 // 40..43
-		vB1p        = 44 // 44..47
-		vA0         = 48 // 48..51
-		vB0         = 52 // 52..55
-		vB1         = 56 // 56..59
-		vPref0      = 60 // 60..63
-		vPref1      = 64 // 64..67
-		vLid        = 68
-		vPermMask   = 69
-		vSmWrRow    = 70 // uRow0*80 + uColB
-		vSmTrans    = 71 // (halfK*8 + (rn&1))*80 + (rn&14)*2
-		vSmTransA   = 72 // vSmTrans + subK*32
-		vSmTransB   = 73 // vSmTrans + subN*32
-		vSmRdA      = 74 // (subID*16 + rn)*80 + halfK*16
-		vSmSWrBase  = 75 // (subK*16 + rmBase)*80 + sColPair*4
-		vSmURdBase  = 76 // (subID*16 + rmBase)*80 + (rn>>1)*4
-		vUOff0      = 77 // uRow0*256 + vBlk*64 + uColB
-		vUOff1      = 78 // vUOff0 + 8192
-		vWOff0      = 79 // uRow0*256 + uColB
-		vWOff1      = 80 // vWOff0 + 8192
-		vKOff0      = 81 // per-chunk tiSafe(uRow0)*20480 + uColB
-		vKOff1      = 82 // per-chunk tiSafe(uRow0+32)*20480 + uColB
-		vURow0      = 83 // uRow0 (0..31)
-		vStateOff   = 84 // (subK*16 + rmBase)*512 + sColLoc*4
-		vRiBase     = 85 // subID*16 + rmBase
-		vKDec0      = 86 // loaded per-strip kDec(uRow0)
-		vKDec1      = 87 // loaded per-strip kDec(uRow0+32)
-		vT0         = 88 // 88..95 (8 scratch VGPRs for batched U loads!)
+		vRegS      = 0  // 0..31
+		vWS0       = 32 // 32..39 (also vDS in Phase 3)
+		vWS1       = 40 // 40..47 (also vA1=40..43, vB1p=44..47 in Phase 3)
+		vDS        = 32 // 32..39
+		vA1p       = 40 // 40..43
+		vB1p       = 44 // 44..47
+		vA0        = 48 // 48..51
+		vB0        = 52 // 52..55
+		vB1        = 56 // 56..59
+		vPref0     = 60 // 60..63
+		vPref1     = 64 // 64..67
+		vLid       = 68
+		vPermMask  = 69
+		vSmWrRow   = 70 // uRow0*80 + uColB
+		vSmTrans   = 71 // (halfK*8 + (rn&1))*80 + (rn&14)*2
+		vSmTransA  = 72 // vSmTrans + subK*32
+		vSmTransB  = 73 // vSmTrans + subN*32
+		vSmRdA     = 74 // (subID*16 + rn)*80 + halfK*16
+		vSmSWrBase = 75 // (subK*16 + rmBase)*80 + sColPair*4
+		vSmURdBase = 76 // (subID*16 + rmBase)*80 + (rn>>1)*4
+		vUOff0     = 77 // uRow0*256 + vBlk*64 + uColB
+		vUOff1     = 78 // vUOff0 + 8192
+		vWOff0     = 79 // uRow0*256 + uColB
+		vWOff1     = 80 // vWOff0 + 8192
+		vKOff0     = 81 // per-chunk tiSafe(uRow0)*20480 + uColB
+		vKOff1     = 82 // per-chunk tiSafe(uRow0+32)*20480 + uColB
+		vURow0     = 83 // uRow0 (0..31)
+		vStateOff  = 84 // (subK*16 + rmBase)*512 + sColLoc*4
+		vRiBase    = 85 // subID*16 + rmBase
+		vKDec0     = 86 // loaded per-strip kDec(uRow0)
+		vKDec1     = 87 // loaded per-strip kDec(uRow0+32)
+		vT0        = 88 // 88..95 (8 scratch VGPRs for batched U loads!)
 	)
 
 	a := rdna4.NewAsm()
@@ -210,7 +210,7 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	// Precompute lane coordinates & invariants
 	a.VAndB32(vT0+0, rdna4.SImm(15), vLid) // rnLane (0..15)
 	a.VLshrrevB32(vT0+1, rdna4.SImm(4), vLid)
-	a.VAndB32(vT0+1, rdna4.SImm(1), vT0+1) // halfK (0 or 1)
+	a.VAndB32(vT0+1, rdna4.SImm(1), vT0+1)     // halfK (0 or 1)
 	a.VLshlrevB32(vT0+2, rdna4.SImm(3), vT0+1) // rmBase (0 or 8)
 
 	// vPermMask: even -> 0x05040100, odd -> 0x03020706
@@ -231,9 +231,9 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	a.VAddNcU32(vSmTransB, sTmp0, vSmTrans)
 
 	// vSmRdA = (subID*16 + rn)*80 + halfK*16
-	a.SLshlB32(sTmp0, sSubID, rdna4.SImm(4)) // subID * 16 = mRowBase
-	a.VAddNcU32(vRiBase, sTmp0, vT0+2)       // subID*16 + rmBase
-	a.VAddNcU32(vT0+3, sTmp0, vT0+0)         // mRowBase + rn
+	a.SLshlB32(sTmp0, sSubID, rdna4.SImm(4))   // subID * 16 = mRowBase
+	a.VAddNcU32(vRiBase, sTmp0, vT0+2)         // subID*16 + rmBase
+	a.VAddNcU32(vT0+3, sTmp0, vT0+0)           // mRowBase + rn
 	a.VLshlrevB32(vT0+4, rdna4.SImm(4), vT0+1) // halfK * 16
 	a.VMadU32U24Lit(vSmRdA, rdna4.VReg(vT0+3), uint32(strideB), rdna4.VReg(vT0+4))
 
@@ -274,13 +274,13 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	// =========================================================================
 	a.SMovB32(sPtrLo, sStLo)
 	a.SMovB32(sPtrHi, sStHi)
-	for ks := uint32(0); ks < 4; ks++ {
+	for ks := range uint32(4) {
 		if ks > 0 {
 			a.SAddCoU32Lit(sPtrLo, sPtrLo, 16384)
 			a.SAddCoCiU32(sPtrHi, sPtrHi, rdna4.SImm(0))
 		}
 		a.SClause(7)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.GlobalLoadB32(vRegS+ks*8+e, vStateOff, sPtrLo, int32(e*512))
 		}
 	}
@@ -327,8 +327,8 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	a.Label("skip_load_g")
 
 	// Stage vRegS[0..31] -> smemS with hoisted SAndSaveExecB32 + SClause(7) (4 toggles vs 32!)
-	for ks := uint32(0); ks < 4; ks++ {
-		for e := uint32(0); e < 8; e++ {
+	for ks := range uint32(4) {
+		for e := range uint32(8) {
 			a.VMovB32(vT0+0, rdna4.VReg(vRegS+ks*8+e))
 			gdnEmitClampF16(a, vT0+0, sFNegMaxF16, sFPosMaxF16)
 			a.VMovB32DPP(vT0+1, vT0+0, rdna4.DPPQuadPerm(1, 0, 3, 2))
@@ -338,7 +338,7 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 		}
 		a.SAndSaveExecB32(sSaveExec, sEvenMask)
 		a.SClause(7)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.DSStoreB32(vSmSWrBase, vWS0+e, ldsS+uint16(ks*32+e)*strideB)
 		}
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
@@ -381,7 +381,7 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	// =========================================================================
 	// 2. WS = W_c @ S_c (4 ks strips, pipelined W prefetch + zero-stall transposed S_c!)
 	// =========================================================================
-	for r := uint32(0); r < 16; r++ {
+	for r := range uint32(16) {
 		a.VMovB32(vWS0+r, rdna4.SImm(0))
 	}
 	a.SWaitLoadCnt(0)
@@ -391,13 +391,13 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
-	for ks := uint32(0); ks < 4; ks++ {
+	for ks := range uint32(4) {
 		if ks+1 < 4 {
 			a.SClause(1)
 			a.GlobalLoadB128(vPref0, vWOff0, sChunkWAddrLo, int32((ks+1)*64))
 			a.GlobalLoadB128(vPref1, vWOff1, sChunkWAddrLo, int32((ks+1)*64))
 		}
-		for kk := uint32(0); kk < 2; kk++ {
+		for kk := range uint32(2) {
 			sTile := ldsS + uint16(ks*32+kk*16)*strideB
 			// 9 LDS loads in ONE SClause(8) + ONE SWaitDSCnt(0)!
 			a.SClause(8)
@@ -457,14 +457,14 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	a.GlobalLoadB128(vPref1, vKOff1, sQKVHeadLo, 0)
 
 	// Update U_c in smemU (nt = 0, 1) with hoisted SAndSaveExecB32(sEvenMask) + SClause(7) (2 toggles vs 16!)
-	for nt := uint32(0); nt < 2; nt++ {
+	for nt := range uint32(2) {
 		ntOff := ldsU + uint16(nt*32)
 		a.SClause(7)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.DSLoadB32(vT0+e, vSmURdBase, ntOff+uint16(e)*strideB)
 		}
 		a.SWaitDSCnt(0)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.VLshrrevB32(vA0+0, rdna4.SImm(16), vT0+e)
 			a.VCndMaskB32E64(vA0+0, rdna4.VReg(vT0+e), rdna4.VReg(vA0+0), sOddMask)
 			a.VCvtF32F16E64(vA0+0, rdna4.VReg(vA0+0), false) // uOld
@@ -484,7 +484,7 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 		}
 		a.SAndSaveExecB32(sSaveExec, sEvenMask)
 		a.SClause(7)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.DSStoreB32(vSmURdBase, vWS0+nt*8+e, ntOff+uint16(e)*strideB)
 		}
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
@@ -531,23 +531,23 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 			{vPref0, vKDec0},
 			{vPref1, vKDec1},
 		} {
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				a.VCvtF32F16E64(vT0+wi*2+0, rdna4.VReg(pair.vSrc+wi), false)
 				a.VCvtF32F16E64(vT0+wi*2+1, rdna4.VReg(pair.vSrc+wi), true)
 			}
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				a.VMulF32(vT0+wi*2+0, rdna4.VReg(vT0+wi*2+0), pair.vDec)
 				a.VMulF32(vT0+wi*2+1, rdna4.VReg(vT0+wi*2+1), pair.vDec)
 			}
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				gdnEmitClampF16(a, vT0+wi*2+0, sFNegMaxF16, sFPosMaxF16)
 				gdnEmitClampF16(a, vT0+wi*2+1, sFNegMaxF16, sFPosMaxF16)
 			}
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				a.VCvtF16F32E64(vT0+wi*2+0, rdna4.VReg(vT0+wi*2+0))
 				a.VCvtF16F32E64(vT0+wi*2+1, rdna4.VReg(vT0+wi*2+1))
 			}
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				a.VPackB32F16(pair.vSrc+wi, rdna4.VReg(vT0+wi*2+0), rdna4.VReg(vT0+wi*2+1))
 			}
 		}
@@ -561,13 +561,13 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
-	for ks := uint32(0); ks < 4; ks++ {
+	for ks := range uint32(4) {
 		if ks+1 < 4 {
 			a.SClause(1)
 			a.GlobalLoadB128(vPref0, vKOff0, sQKVHeadLo, int32((ks+1)*64))
 			a.GlobalLoadB128(vPref1, vKOff1, sQKVHeadLo, int32((ks+1)*64))
 		}
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.VMovB32(vDS+e, rdna4.SImm(0))
 		}
 		// Preload ts=0 into (vA0, vB0), then ping-pong with (vA1p, vB1p) across ts=0..3!
@@ -575,14 +575,14 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 		gdnEmitLoadTransposedF16Issues(a, vA0, vSmTransA, ldsWK, strideB)
 		gdnEmitLoadTransposedF16Issues(a, vB0, vSmTransB, ldsU, strideB)
 		a.SWaitDSCnt(0)
-		for ts := uint32(0); ts < 4; ts++ {
+		for ts := range uint32(4) {
 			curA, curB := uint32(vA0), uint32(vB0)
 			nxtA, nxtB := uint32(vA1p), uint32(vB1p)
 			if ts&1 == 1 {
 				curA, curB, nxtA, nxtB = vA1p, vB1p, vA0, vB0
 			}
 			if ts < 3 {
-				nxtOff := uint16((ts + 1) * 16) * strideB
+				nxtOff := uint16((ts+1)*16) * strideB
 				a.SClause(7)
 				gdnEmitLoadTransposedF16Issues(a, nxtA, vSmTransA, ldsWK+nxtOff, strideB)
 				gdnEmitLoadTransposedF16Issues(a, nxtB, vSmTransB, ldsU+nxtOff, strideB)
@@ -597,7 +597,7 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 			}
 		}
 		// regS[ks][e] = fma(regS[ks][e], decEnd, dS[e])
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.VFmaF32(vRegS+ks*8+e, rdna4.VReg(vRegS+ks*8+e), sDecEnd, rdna4.VReg(vDS+e))
 		}
 		a.SBarrierWait()
@@ -619,13 +619,13 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 	a.Label("done_chunks")
 	a.SMovB32(sPtrLo, sStLo)
 	a.SMovB32(sPtrHi, sStHi)
-	for ks := uint32(0); ks < 4; ks++ {
+	for ks := range uint32(4) {
 		if ks > 0 {
 			a.SAddCoU32Lit(sPtrLo, sPtrLo, 16384)
 			a.SAddCoCiU32(sPtrHi, sPtrHi, rdna4.SImm(0))
 		}
 		a.SClause(7)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.GlobalStoreB32(vStateOff, vRegS+ks*8+e, sPtrLo, int32(e*512))
 		}
 	}
@@ -644,7 +644,7 @@ func BuildGDNChunkStateF16RawSpec() rdna4.KernelSpec {
 		KernargSize:   104,
 		MaxWGSize:     localX,
 		EnableWGIdY:   true,
-		WGPModeZero: false,
+		WGPModeZero:   false,
 		Code:          words,
 		KernargFields: gdnChunkKernargFields(),
 	}

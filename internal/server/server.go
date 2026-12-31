@@ -737,10 +737,7 @@ type openAIChatRequest struct {
 }
 
 func openAIChatUsage(res *engine.GenerateResult) map[string]any {
-	cached := res.CachedPrefix
-	if cached < 0 {
-		cached = 0
-	}
+	cached := max(res.CachedPrefix, 0)
 	return map[string]any{
 		"prompt_tokens":     res.PromptTokens,
 		"completion_tokens": len(res.Tokens),
@@ -752,10 +749,7 @@ func openAIChatUsage(res *engine.GenerateResult) map[string]any {
 }
 
 func openAIResponsesUsage(res *engine.GenerateResult) map[string]any {
-	cached := res.CachedPrefix
-	if cached < 0 {
-		cached = 0
-	}
+	cached := max(res.CachedPrefix, 0)
 	return map[string]any{
 		"input_tokens":  res.PromptTokens,
 		"output_tokens": len(res.Tokens),

@@ -175,7 +175,7 @@ func filteredDistribution(logits []float32, temp float64, topK int, topP float64
 					i = best
 				}
 			}
-			for i := 0; i < topK; i++ {
+			for i := range topK {
 				cands[i] = sampleCand{id: int32(i), v: logits[i]}
 			}
 			for i := topK/2 - 1; i >= 0; i-- {
@@ -208,7 +208,7 @@ func filteredDistribution(logits []float32, temp float64, topK int, topP float64
 		invT := 1.0 / temp
 		maxV := float64(maxV32)
 		var sumAll float64
-		for i := 0; i < n; i++ {
+		for i := range n {
 			sumAll += math.Exp((float64(logits[i]) - maxV) * invT)
 		}
 		// Keep all entries whose probability >= 1e-12 (or all if small vocab)
@@ -408,10 +408,7 @@ func VerifyDraftTokenStochasticFullDist(logits []float32, draftTok int32, qDist 
 		return true, draftTok
 	}
 
-	qCnt := int(qDist.Count)
-	if qCnt > isa.GPUSampleMaxTopK {
-		qCnt = isa.GPUSampleMaxTopK
-	}
+	qCnt := min(int(qDist.Count), isa.GPUSampleMaxTopK)
 	remSum := 0.0
 	lastPos := cands[0].id
 	for i, c := range cands {

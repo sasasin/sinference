@@ -423,7 +423,7 @@ func QSAAttentionBatchV2Spec() rdna4.KernelSpec {
 	vEffKSc := kb.DeclareLocal(ir.TU64, kb.U64(0))
 	vEffVSc := kb.DeclareLocal(ir.TU64, kb.U64(0))
 	var vAcc [8]ir.LocalVar
-	for j := 0; j < 8; j++ {
+	for j := range 8 {
 		vAcc[j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -477,7 +477,7 @@ func QSAAttentionBatchV2Spec() rdna4.KernelSpec {
 	qv0 := kb.LoadVec4F32(qAddr, kb.IAdd(qBaseV4, lane))
 	qv1 := kb.LoadVec4F32(qAddr, kb.IAdd(qBaseV4, kb.IAdd(lane, kb.C32)))
 	var q8 [8]ir.Val
-	for j := uint32(0); j < 4; j++ {
+	for j := range uint32(4) {
 		q8[j] = kb.Extract(qv0, j)
 		q8[j+4] = kb.Extract(qv1, j)
 	}
@@ -544,8 +544,8 @@ func QSAAttentionBatchV2Spec() rdna4.KernelSpec {
 		pv := kb.FMul(p, vSc)
 		vWords := [2]ir.Val{vW0, vW1}
 		shifts := [4]ir.Val{kb.C0, kb.C8, kb.C16, c24}
-		for h := 0; h < 2; h++ {
-			for j := 0; j < 4; j++ {
+		for h := range 2 {
+			for j := range 4 {
 				vv := kb.S32ToF32(kb.BitFieldSExtract(vWords[h], shifts[j], kb.C8))
 				kb.StoreLocal(vAcc[h*4+j], kb.FMA(pv, vv, kb.FMul(kb.LoadLocal(vAcc[h*4+j]), alpha)))
 			}
@@ -559,7 +559,7 @@ func QSAAttentionBatchV2Spec() rdna4.KernelSpec {
 	subAccBase := kb.Shl(subID, kb.C8)
 	d0Base := kb.Shl(lane, kb.C2)
 	d1Base := kb.IAdd(d0Base, c128)
-	for j := uint32(0); j < 4; j++ {
+	for j := range uint32(4) {
 		kb.StoreShared(smemAcc, kb.IAdd(subAccBase, kb.IAdd(d0Base, kb.U32(j))), kb.LoadLocal(vAcc[j]))
 		kb.StoreShared(smemAcc, kb.IAdd(subAccBase, kb.IAdd(d1Base, kb.U32(j))), kb.LoadLocal(vAcc[j+4]))
 	}
@@ -571,7 +571,7 @@ func QSAAttentionBatchV2Spec() rdna4.KernelSpec {
 	}
 	totL := kb.CF0
 	totA := kb.CF0
-	for w := uint32(0); w < 8; w++ {
+	for w := range uint32(8) {
 		cW := kb.U32(w)
 		lw := kb.LoadShared(smemL, cW)
 		mw := kb.LoadShared(smemM, cW)
@@ -625,7 +625,7 @@ func QSAAttentionGQASplitKVStage1Spec() rdna4.KernelSpec {
 	vEffKSc := kb.DeclareLocal(ir.TU64, kb.U64(0))
 	vEffVSc := kb.DeclareLocal(ir.TU64, kb.U64(0))
 	var vAcc [8]ir.LocalVar
-	for j := 0; j < 8; j++ {
+	for j := range 8 {
 		vAcc[j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -692,7 +692,7 @@ func QSAAttentionGQASplitKVStage1Spec() rdna4.KernelSpec {
 		qv0 := kb.LoadVec4F32(qAddr, kb.IAdd(qBaseV4, lane))
 		qv1 := kb.LoadVec4F32(qAddr, kb.IAdd(qBaseV4, kb.IAdd(lane, kb.C32)))
 		var q8 [8]ir.Val
-		for j := uint32(0); j < 4; j++ {
+		for j := range uint32(4) {
 			q8[j] = kb.Extract(qv0, j)
 			q8[j+4] = kb.Extract(qv1, j)
 		}
@@ -783,8 +783,8 @@ func QSAAttentionGQASplitKVStage1Spec() rdna4.KernelSpec {
 				pv := kb.FMul(p, vSc)
 				vWords := [2]ir.Val{vW0, vW1}
 				shifts := [4]ir.Val{kb.C0, kb.C8, kb.C16, c24}
-				for h := 0; h < 2; h++ {
-					for k := 0; k < 4; k++ {
+				for h := range 2 {
+					for k := range 4 {
 						vv := kb.S32ToF32(kb.BitFieldSExtract(vWords[h], shifts[k], kb.C8))
 						kb.StoreLocal(vAcc[h*4+k], kb.FMA(pv, vv, kb.FMul(kb.LoadLocal(vAcc[h*4+k]), alpha)))
 					}

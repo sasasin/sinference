@@ -5,6 +5,7 @@ import (
 
 	"github.com/sasasin/sinference/internal/rdna4"
 )
+
 // BuildDecodeHCUpMixWMMADynRawSpec emits a single-dispatch dynamic-T (T=1..16)
 // pure-Go RDNA4 (gfx1201) Wave32 WMMA kernel fusing hc_*_up [10240 x 320 Q8_0 SoA] + HCMixUp.
 //   - Grid = (160, 1, 1), localX = 128 (4 waves/WG = 1 HC channel c = subID per wave).
@@ -15,13 +16,13 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	const (
 		D          = 2560
 		K          = 320
-		rowBytes   = (K / 32) * 34 // 340 B
-		scaleBytes = (K / 32) * 2  // 20 B
-		cRowStride = D * rowBytes  // 870,400 B
-		loStride   = 648           // 320 FP16 (640 B) + 8 B pad
-		wStride    = 136           // 64 FP16 (128 B) + 8 B pad
-		ldsWBase   = 10368         // 16 * 648 = 10,368 B (reused as smemMix after K-loop!)
-		waveWBytes = 16 * wStride  // 2,176 B/wave
+		rowBytes   = (K / 32) * 34           // 340 B
+		scaleBytes = (K / 32) * 2            // 20 B
+		cRowStride = D * rowBytes            // 870,400 B
+		loStride   = 648                     // 320 FP16 (640 B) + 8 B pad
+		wStride    = 136                     // 64 FP16 (128 B) + 8 B pad
+		ldsWBase   = 10368                   // 16 * 648 = 10,368 B (reused as smemMix after K-loop!)
+		waveWBytes = 16 * wStride            // 2,176 B/wave
 		ldsTotal   = ldsWBase + 4*waveWBytes // 19,072 B
 	)
 	suf := ""
@@ -31,26 +32,26 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	name := "decode_hc_up_mix_wmma_dyn" + suf
 
 	const (
-		sWUpLo, sWUpHi     = 0, 1
-		sLoLo, sLoHi       = 2, 3
-		sXNLo, sXNHi       = 4, 5
-		sXLo, sXHi         = 6, 7
-		sXHostLo, sXHostHi = 8, 9
-		sBatchT            = 10
-		sWg                = 31
-		sSubID             = 15
-		sWScLo, sWScHi     = 16, 17
-		sWQsLo, sWQsHi     = 18, 19
-		sDBase             = 20
-		sNegLog2E          = 21
-		sQuarter           = 22
-		sSaveExec          = 23
-		sTOkMask           = 24
-		sTmp0              = 25
-		sTmp1              = 26
-		sKTile             = 27
+		sWUpLo, sWUpHi       = 0, 1
+		sLoLo, sLoHi         = 2, 3
+		sXNLo, sXNHi         = 4, 5
+		sXLo, sXHi           = 6, 7
+		sXHostLo, sXHostHi   = 8, 9
+		sBatchT              = 10
+		sWg                  = 31
+		sSubID               = 15
+		sWScLo, sWScHi       = 16, 17
+		sWQsLo, sWQsHi       = 18, 19
+		sDBase               = 20
+		sNegLog2E            = 21
+		sQuarter             = 22
+		sSaveExec            = 23
+		sTOkMask             = 24
+		sTmp0                = 25
+		sTmp1                = 26
+		sKTile               = 27
 		sXNBaseLo, sXNBaseHi = 28, 29
-		sHostOff           = 30
+		sHostOff             = 30
 	)
 
 	// VGPR map (64 VGPRs -> W/SM=16!):
@@ -156,7 +157,7 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	a.SCBranchExecZ("skip_lo_zero")
 	a.VMovB32(vMatA+0, rdna4.SImm(0))
 	a.VMovB32(vMatA+1, rdna4.SImm(0))
-	for g := uint32(0); g < 10; g++ {
+	for g := range uint32(10) {
 		a.DSStoreB64(vSmLoWr, vMatA, uint16(g*64))
 	}
 	a.Label("skip_lo_zero")
@@ -210,7 +211,7 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	a.VAddNcU32(vRdWOff, sTmp0, vRdWOff)
 	a.VAddNcU32Lit(vRdWOff, ldsWBase, vRdWOff)
 
-	for r := uint32(0); r < 8; r++ {
+	for r := range uint32(8) {
 		a.VMovB32(vAccC+r, rdna4.SImm(0))
 	}
 
@@ -224,8 +225,8 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 		a.VCvtF32F16E64(vD, rdna4.VReg(vD), false)
 		a.VMovB32(vT4, rdna4.VReg(vD))
 		a.VMovB32(vT5, rdna4.VReg(vD))
-		for half := uint32(0); half < 2; half++ {
-			for dw := uint32(0); dw < 2; dw++ {
+		for half := range uint32(2) {
+			for dw := range uint32(2) {
 				w := half*2 + dw
 				a.VBfeI32(vT0, rdna4.VReg(vQ+w), rdna4.SImm(0), rdna4.SImm(8))
 				a.VBfeI32(vT1, rdna4.VReg(vQ+w), rdna4.SImm(8), rdna4.SImm(8))
@@ -250,9 +251,9 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	}
 
 	// 5 unrolled K-tiles x 64 cols = 320 cols (ZERO SBarrier inside K-loop!)
-	for kt := uint32(0); kt < 5; kt++ {
+	for kt := range uint32(5) {
 		a.SWaitLoadCnt(0)
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a.VMovB32(vCurQ0+i, rdna4.VReg(vPrefQ0+i))
 			a.VMovB32(vCurQ1+i, rdna4.VReg(vPrefQ1+i))
 		}
@@ -297,9 +298,9 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	a.SBarrier()
 
 	// Epilogue: each lane owns (t = lane & 15, dBase = ((lane>>4)&1)*8, e = 0..7)
-	a.VAndB32(vT0, rdna4.SImm(15), vLane)     // t
-	a.VLshrrevB32(vT1, rdna4.SImm(4), vLane)  // 0 or 1
-	a.VLshlrevB32(vT1, rdna4.SImm(3), vT1)    // dBase (0 or 8)
+	a.VAndB32(vT0, rdna4.SImm(15), vLane)    // t
+	a.VLshrrevB32(vT1, rdna4.SImm(4), vLane) // 0 or 1
+	a.VLshlrevB32(vT1, rdna4.SImm(3), vT1)   // dBase (0 or 8)
 	a.VCmpGtU32(sBatchT, vT0)
 	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
 	a.SCBranchExecZ("mix_store_skip")
@@ -323,11 +324,11 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 
 	// Store sigmoid(vAccC[e]) * xn[e] into smemMix[subID*1024 + t*64 + (dBase+e)*4]
 	a.SMovB32Lit(sNegLog2E, 0xBFB8AA3B)
-	a.VLshlrevB32(vT3, rdna4.SImm(6), vT0) // t * 64
-	a.VAddNcU32(vT3, rdna4.VReg(vT3), vT2) // t*64 + dBase*4
+	a.VLshlrevB32(vT3, rdna4.SImm(6), vT0)    // t * 64
+	a.VAddNcU32(vT3, rdna4.VReg(vT3), vT2)    // t*64 + dBase*4
 	a.SLshlB32(sTmp0, sSubID, rdna4.SImm(10)) // subID * 1024
 	a.VAddNcU32(vT3, sTmp0, vT3)
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		vXn := vMatA + e
 		if e >= 4 {
 			vXn = vMatB + (e - 4)
@@ -350,10 +351,10 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 	a.SMovB32Lit(sQuarter, 0x3E800000)
 	a.SLshlB32(sHostOff, sWg, rdna4.SImm(6)) // wg * 64 B
 	a.SLshlB32(sTmp0, sDBase, rdna4.SImm(2))
-	a.VAndB32(vT0, rdna4.SImm(15), vLane) // dLocal (0..15)
+	a.VAndB32(vT0, rdna4.SImm(15), vLane)  // dLocal (0..15)
 	a.VLshlrevB32(vT1, rdna4.SImm(2), vT0) // dLocal * 4 B
 
-	for dt := uint32(0); dt < 4; dt++ {
+	for dt := range uint32(4) {
 		a.SLshlB32(sTmp1, sSubID, rdna4.SImm(2))
 		a.SAddCoU32(sTmp1, sTmp1, rdna4.SImm(dt)) // t = subID*4 + dt
 		a.SCmpLtU32(sTmp1, sBatchT)
@@ -451,27 +452,27 @@ func BuildDecodeHCUpMixWMMADynRawSpec(writeHostX bool) rdna4.KernelSpec {
 func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	const D = 2560
 	const (
-		sXLo, sXHi         = 0, 1
-		sWRtrLo, sWRtrHi   = 2, 3
-		sRtrOutLo, sRtrHi  = 4, 5
-		sWShLo, sWShHi     = 6, 7
-		sShOutLo, sShOutHi = 8, 9
-		sBatchT            = 10
-		sWg                = 33
-		sSubID             = 15 // 0..7
-		sRLocal            = 16 // 0..3
-		sKHalf             = 17 // 0..1
-		sRow               = 18
-		sIsShWave          = 19
-		sWRowLo, sWRowHi   = 20, 21
+		sXLo, sXHi           = 0, 1
+		sWRtrLo, sWRtrHi     = 2, 3
+		sRtrOutLo, sRtrHi    = 4, 5
+		sWShLo, sWShHi       = 6, 7
+		sShOutLo, sShOutHi   = 8, 9
+		sBatchT              = 10
+		sWg                  = 33
+		sSubID               = 15 // 0..7
+		sRLocal              = 16 // 0..3
+		sKHalf               = 17 // 0..1
+		sRow                 = 18
+		sIsShWave            = 19
+		sWRowLo, sWRowHi     = 20, 21
 		sWShPtrLo, sWShPtrHi = 22, 23
-		sIter              = 24
-		sTmp0              = 25
-		sTmp1              = 26
-		sLim               = 27
-		sHasNext           = 28
-		sTokXLo, sTokXHi   = 30, 31
-		sHalfOff           = 32 // kHalf * 8192 B (smemX slice)
+		sIter                = 24
+		sTmp0                = 25
+		sTmp1                = 26
+		sLim                 = 27
+		sHasNext             = 28
+		sTokXLo, sTokXHi     = 30, 31
+		sHalfOff             = 32 // kHalf * 8192 B (smemX slice)
 	)
 
 	// LDS map (16,704 B -> 2 WGs/CU = 16 waves/CU!):
@@ -527,7 +528,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sWShPtrLo, sWShLo, sTmp1)
 	a.SAddCoCiU32(sWShPtrHi, sWShHi, rdna4.SImm(0))
 
-	for t := uint32(0); t < 32; t++ {
+	for t := range uint32(32) {
 		a.VMovB32(t, rdna4.SImm(0))
 	}
 
@@ -540,7 +541,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	// Cooperative load of up to 8 tokens (tStart..tStart+7) x 256 floats per K-half into smemX[kHalf*8192]!
 	// 4 waves (rLocal = 0..3) each load tokens rLocal and rLocal+4 (2x B128 per token).
 	emitLoadSmemX8 := func(tStart uint32, tag string) {
-		for p := uint32(0); p < 2; p++ {
+		for p := range uint32(2) {
 			a.SAddCoU32(sTmp0, sRLocal, rdna4.SImm(tStart+p*4))
 			a.SCmpLtU32(sTmp0, sBatchT)
 			a.SCBranchSCC0(fmt.Sprintf("%s_sk%d", tag, p))
@@ -588,23 +589,23 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 			a.SCBranchSCC1(fmt.Sprintf("%s_odd_%d", tag, dt))
 			// Pair token dt (even) & dt+1 (odd) with VDualFmacF32!
 			a.SWaitDSCnt(0) // wait for token dt+1 (vX1)
-			for k := uint32(0); k < 8; k++ {
+			for k := range uint32(8) {
 				a.VDualFmacF32(vAcc+t, rdna4.VReg(vCurW+k), vX0+k, vAcc+t+1, rdna4.VReg(vCurW+k), vX1+k)
 			}
 			a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
 			a.SCBranchSCC1(fmt.Sprintf("%s_noshp_%d", tag, dt))
-			for k := uint32(0); k < 8; k++ {
+			for k := range uint32(8) {
 				a.VDualFmacF32(vShAcc+t, rdna4.VReg(vShW+k), vX0+k, vShAcc+t+1, rdna4.VReg(vShW+k), vX1+k)
 			}
 			a.Label(fmt.Sprintf("%s_noshp_%d", tag, dt))
 			a.SBranch(fmt.Sprintf("%s_pd_%d", tag, dt))
 			a.Label(fmt.Sprintf("%s_odd_%d", tag, dt))
-			for k := uint32(0); k < 8; k++ {
+			for k := range uint32(8) {
 				a.VFmacF32(vAcc+t, rdna4.VReg(vCurW+k), vX0+k)
 			}
 			a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
 			a.SCBranchSCC1(fmt.Sprintf("%s_nosh_%d", tag, dt))
-			for k := uint32(0); k < 8; k++ {
+			for k := range uint32(8) {
 				a.VFmacF32(vShAcc+t, rdna4.VReg(vShW+k), vX0+k)
 			}
 			a.Label(fmt.Sprintf("%s_nosh_%d", tag, dt))
@@ -621,7 +622,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	a.Label("rtr_iter_loop")
 	emitLoadSmemX8(0, "rx0")
 	a.SWaitLoadCnt(0)
-	for i := uint32(0); i < 8; i++ {
+	for i := range uint32(8) {
 		a.VMovB32(vCurW+i, rdna4.VReg(vPrefW+i))
 	}
 	a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
@@ -671,7 +672,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	a.SCBranchSCC1("rtr_iter_loop")
 
 	// Epilogue: Wave32Reduce -> kHalf==1 writes smemRed -> SBarrier -> kHalf==0 adds & stores!
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("rred_done")
@@ -681,7 +682,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	a.Label("rred_done")
 	a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
 	a.SCBranchSCC1("skip_sh_red")
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("shred_done")
@@ -696,7 +697,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	a.SMovB32(rdna4.RegExecLo, rdna4.SImm(1))
 	a.SLshlB32(sTmp0, sRLocal, rdna4.SImm(6))
 	a.VMovB32(vTmp0, sTmp0)
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("rred_wr_done")
@@ -707,7 +708,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
 	a.SCBranchSCC1("skip_sh_wr")
 	a.VMovB32(vTmp0, rdna4.SImm(0))
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("sh_wr_done")
@@ -729,7 +730,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	a.VMovB32(vTmp0, sTmp0)
 	a.SLshlB32(sTmp1, sRow, rdna4.SImm(2))
 	a.VMovB32(vOff1, sTmp1)
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("rst_done")
@@ -743,7 +744,7 @@ func BuildDecodeRouterShDotDynRawSpec() rdna4.KernelSpec {
 	a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
 	a.SCBranchSCC1("skip_sh_st")
 	a.VMovB32(vTmp0, rdna4.SImm(0))
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("shst_done")

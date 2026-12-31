@@ -7,11 +7,11 @@ import (
 
 // QSADecodeIdxNormQPushConst is the 80-byte kernarg block for QSADecodeIdxNormQSpec.
 type QSADecodeIdxNormQPushConst struct {
-	QAddr           uint64  // [T, 4, 128] f32
-	NormWAddr       uint64  // [128] f32
-	RoPEInvFreqAddr uint64  // [32] f32 YaRN inv_freq
-	LiveBasePosAddr uint64  // optional [1] u32 live basePos
-	Pos3DAddr       uint64  // optional [T*3] u32 3D M-RoPE
+	QAddr           uint64 // [T, 4, 128] f32
+	NormWAddr       uint64 // [128] f32
+	RoPEInvFreqAddr uint64 // [32] f32 YaRN inv_freq
+	LiveBasePosAddr uint64 // optional [1] u32 live basePos
+	Pos3DAddr       uint64 // optional [T*3] u32 3D M-RoPE
 	BasePos         uint32
 	T               uint32
 	Eps             float32
@@ -156,12 +156,12 @@ func QSADecodeIdxNormQSpec() rdna4.KernelSpec {
 
 // QSADecodePoolTailPushConst is the 72-byte kernarg block for QSADecodePoolTailS8Spec.
 type QSADecodePoolTailPushConst struct {
-	TailKAddr       uint64  // [3, 128] f32
-	CurKAddr        uint64  // [T, 128] f32
-	NormWAddr       uint64  // [128] f32
-	DstS8Addr       uint64  // [capBlocks, 36] u32
-	RoPEInvFreqAddr uint64  // [32] f32
-	LiveBasePosAddr uint64  // optional [1] u32
+	TailKAddr       uint64 // [3, 128] f32
+	CurKAddr        uint64 // [T, 128] f32
+	NormWAddr       uint64 // [128] f32
+	DstS8Addr       uint64 // [capBlocks, 36] u32
+	RoPEInvFreqAddr uint64 // [32] f32
+	LiveBasePosAddr uint64 // optional [1] u32
 	BasePos         uint32
 	T               uint32
 	Eps             float32
@@ -184,7 +184,7 @@ func QSADecodePoolTailS8Spec() rdna4.KernelSpec {
 
 	vBasePos := kb.DeclareLocal(ir.TU32, kb.C0)
 	var vSum [4]ir.LocalVar
-	for j := 0; j < 4; j++ {
+	for j := range 4 {
 		vSum[j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -229,23 +229,23 @@ func QSADecodePoolTailS8Spec() rdna4.KernelSpec {
 
 		ds := [4]ir.Val{lane, kb.IAdd(lane, kb.C32), kb.IAdd(lane, c64), kb.IAdd(lane, c96)}
 		blkStartPos := kb.Shl(b, kb.C2)
-		for j := uint32(0); j < 4; j++ {
+		for j := range uint32(4) {
 			p := kb.IAdd(blkStartPos, kb.U32(j))
 			kb.IfElse(kb.ULt(p, basePos), func() {
 				rowOff := kb.IMul(kb.BitAnd(p, kb.C3), c128)
-				for k := 0; k < 4; k++ {
+				for k := range 4 {
 					kb.StoreLocal(vSum[k], kb.FAdd(kb.LoadLocal(vSum[k]), kb.LoadF32(tailAddr, kb.IAdd(rowOff, ds[k]))))
 				}
 			}, func() {
 				rowOff := kb.IMul(kb.ISub(p, basePos), c128)
-				for k := 0; k < 4; k++ {
+				for k := range 4 {
 					kb.StoreLocal(vSum[k], kb.FAdd(kb.LoadLocal(vSum[k]), kb.LoadF32(curAddr, kb.IAdd(rowOff, ds[k]))))
 				}
 			})
 		}
 
 		var m [4]ir.Val
-		for k := 0; k < 4; k++ {
+		for k := range 4 {
 			m[k] = kb.FMul(kb.LoadLocal(vSum[k]), kb.CFQuarter)
 		}
 		sq := kb.FMA(m[0], m[0], kb.FMA(m[1], m[1], kb.FMA(m[2], m[2], kb.FMul(m[3], m[3]))))
@@ -334,7 +334,7 @@ func QSADecodeScorerS8Spec() rdna4.KernelSpec {
 	vBasePos := kb.DeclareLocal(ir.TU32, kb.C0)
 	vNBlocks := kb.DeclareLocal(ir.TU32, kb.C0)
 	var vAcc [16]ir.LocalVar
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		vAcc[i] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -398,7 +398,7 @@ func QSADecodeScorerS8Spec() rdna4.KernelSpec {
 
 			kb.ForU32(kb.C0, kb.C16, kb.C4, func(j ir.Val) {
 				var vals [4]ir.Val
-				for u := uint32(0); u < 4; u++ {
+				for u := range uint32(4) {
 					jj := kb.IAdd(j, kb.U32(u))
 					locB := kb.IAdd(waveBlk0, jj)
 					valid := kb.ULt(locB, winBlocks)
@@ -407,7 +407,7 @@ func QSADecodeScorerS8Spec() rdna4.KernelSpec {
 					safeB := kb.Select(valid, effB, kb.C0)
 					vals[u] = kb.Select(valid, kb.LoadU32(poolAddr, kb.IAdd(kb.IMul(safeB, c36), lane)), kb.C0)
 				}
-				for u := uint32(0); u < 4; u++ {
+				for u := range uint32(4) {
 					jj := kb.IAdd(j, kb.U32(u))
 					kb.StoreShared(smemK, kb.IAdd(waveLdsBase, kb.IAdd(kb.Shl(jj, kb.C5), kb.BitXor(lane, jj))), vals[u])
 				}
@@ -441,7 +441,7 @@ func QSADecodeScorerS8Spec() rdna4.KernelSpec {
 			}
 
 			kb.IfElse(kb.IEq(T, kb.C1), func() {
-				for h := 0; h < 4; h++ {
+				for h := range 4 {
 					kb.StoreLocal(vAcc[h], kb.CF0)
 				}
 				kb.ForU32(kb.C0, kb.C16, kb.C1, func(step ir.Val) {
@@ -451,7 +451,7 @@ func QSADecodeScorerS8Spec() rdna4.KernelSpec {
 					k1 := kb.S32ToF32(kb.BitFieldSExtract(kw, kb.C8, kb.C8))
 					k2 := kb.S32ToF32(kb.BitFieldSExtract(kw, kb.C16, kb.C8))
 					k3 := kb.S32ToF32(kb.BitFieldSExtract(kw, c24, kb.C8))
-					for h := uint32(0); h < 4; h++ {
+					for h := range uint32(4) {
 						q4 := kb.LoadVec4F32(qAddr, kb.IAdd(kb.U32(h*32), w))
 						a := kb.FMA(kb.Extract(q4, 0), k0, kb.LoadLocal(vAcc[h]))
 						a = kb.FMA(kb.Extract(q4, 1), k1, a)
@@ -460,7 +460,7 @@ func QSADecodeScorerS8Spec() rdna4.KernelSpec {
 					}
 				})
 				sum := kb.CF0
-				for h := 0; h < 4; h++ {
+				for h := range 4 {
 					a := kb.LoadLocal(vAcc[h])
 					full := kb.FAdd(a, kb.SubgroupShuffleXor(a, kb.C16))
 					sum = kb.FAdd(sum, kb.FMax(full, kb.CF0))
@@ -469,11 +469,11 @@ func QSADecodeScorerS8Spec() rdna4.KernelSpec {
 			}, func() {
 				kb.ForU32(kb.C0, T, kb.C4, func(t0 ir.Val) {
 					var tIdx [4]ir.Val
-					for u := uint32(0); u < 4; u++ {
+					for u := range uint32(4) {
 						tu := kb.IAdd(t0, kb.U32(u))
 						tIdx[u] = kb.Select(kb.ULt(tu, T), tu, tLast)
 					}
-					for i := 0; i < 16; i++ {
+					for i := range 16 {
 						kb.StoreLocal(vAcc[i], kb.CF0)
 					}
 					kb.ForU32(kb.C0, kb.C16, kb.C1, func(step ir.Val) {
@@ -483,9 +483,9 @@ func QSADecodeScorerS8Spec() rdna4.KernelSpec {
 						k1 := kb.S32ToF32(kb.BitFieldSExtract(kw, kb.C8, kb.C8))
 						k2 := kb.S32ToF32(kb.BitFieldSExtract(kw, kb.C16, kb.C8))
 						k3 := kb.S32ToF32(kb.BitFieldSExtract(kw, c24, kb.C8))
-						for u := 0; u < 4; u++ {
+						for u := range 4 {
 							thBase := kb.Shl(tIdx[u], kb.C2)
-							for h := uint32(0); h < 4; h++ {
+							for h := range uint32(4) {
 								q4 := kb.LoadVec4F32(qAddr, kb.IAdd(kb.Shl(kb.IAdd(thBase, kb.U32(h)), kb.C5), w))
 								idx := u*4 + int(h)
 								a := kb.FMA(kb.Extract(q4, 0), k0, kb.LoadLocal(vAcc[idx]))
@@ -495,11 +495,11 @@ func QSADecodeScorerS8Spec() rdna4.KernelSpec {
 							}
 						}
 					})
-					for u := uint32(0); u < 4; u++ {
+					for u := range uint32(4) {
 						tu := kb.IAdd(t0, kb.U32(u))
 						kb.If(kb.ULt(tu, T), func() {
 							sum := kb.CF0
-							for h := 0; h < 4; h++ {
+							for h := range 4 {
 								a := kb.LoadLocal(vAcc[int(u)*4+h])
 								full := kb.FAdd(a, kb.SubgroupShuffleXor(a, kb.C16))
 								sum = kb.FAdd(sum, kb.FMax(full, kb.CF0))
@@ -598,7 +598,7 @@ func qsaDecodeScorerSDotIRSpec() rdna4.KernelSpec {
 			scoreToken := func(ti ir.Val) ir.Val {
 				thBase := kb.Shl(ti, kb.C2)
 				sum := kb.CF0
-				for h := uint32(0); h < 4; h++ {
+				for h := range uint32(4) {
 					th := kb.IAdd(thBase, kb.U32(h))
 					qV4Base := kb.IAdd(kb.IMul(th, c9), cChunkV4)
 					qv0 := kb.LoadVec4U32(qAddr, qV4Base)
@@ -643,7 +643,7 @@ func qsaDecodeScorerSDotIRSpec() rdna4.KernelSpec {
 				emitOut(kb.C0, scoreToken(kb.C0))
 			}, func() {
 				kb.ForU32(kb.C0, T, kb.C4, func(t0 ir.Val) {
-					for u := uint32(0); u < 4; u++ {
+					for u := range uint32(4) {
 						tu := kb.IAdd(t0, kb.U32(u))
 						ti := kb.Select(kb.ULt(tu, T), tu, tLast)
 						s := scoreToken(ti)
@@ -724,7 +724,7 @@ func emitFindThresh2048(kb *KB, vAcc, vFound ir.LocalVar, smemHist, smemRed, sme
 	c2047 := kb.U32(2047)
 	revBase := kb.Shl(lid, kb.C3)
 	cSum := kb.C0
-	for k := uint32(0); k < 8; k++ {
+	for k := range uint32(8) {
 		bkt := kb.ISub(c2047, kb.IAdd(revBase, kb.U32(k)))
 		cSum = kb.IAdd(cSum, kb.LoadShared(smemHist, bkt))
 	}
@@ -906,14 +906,14 @@ func QSADecodeTopKFilterSpec() rdna4.KernelSpec {
 					var f16Arr [8]ir.Val
 					var passArr [8]ir.Val
 					passCnt := kb.C0
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						w := kb.Extract(sv4, wi)
 						f0 := kb.Select(kb.INe(kb.BitAnd(w, kb.U32(0x8000)), kb.C0), kb.C0, kb.BitAnd(w, c7FFF))
 						f1 := kb.Select(kb.INe(kb.BitAnd(w, kb.U32(0x80000000)), kb.C0), kb.C0, kb.BitAnd(kb.Shr(w, kb.C16), c7FFF))
 						f16Arr[wi*2+0] = f0
 						f16Arr[wi*2+1] = f1
 					}
-					for j := uint32(0); j < 8; j++ {
+					for j := range uint32(8) {
 						locB := kb.IAdd(bStart, kb.U32(j))
 						ok := kb.LogAnd(kb.ULt(locB, tokWinBlocks), kb.UGe(kb.Shr(f16Arr[j], kb.C4), gmFloorBkt))
 						passArr[j] = ok
@@ -921,7 +921,7 @@ func QSADecodeTopKFilterSpec() rdna4.KernelSpec {
 					}
 					kb.If(kb.UGt(passCnt, kb.C0), func() {
 						curSlot := kb.AtomicAddGlobalU32(histAddr, cntIdx, passCnt, ir.MemDeviceScope)
-						for j := uint32(0); j < 8; j++ {
+						for j := range uint32(8) {
 							locB := kb.IAdd(bStart, kb.U32(j))
 							kb.If(passArr[j], func() {
 								kb.IfElse(kb.ULt(curSlot, candCap), func() {
@@ -1036,7 +1036,7 @@ func QSADecodeTopKFinishSpec() rdna4.KernelSpec {
 				kb.ForU32(lid, nValidGroups, c256, func(g ir.Val) {
 					sv4 := kb.LoadVec4U32NT(scAddr, kb.IAdd(gmBase, g))
 					bStart := kb.Shl(g, kb.C3)
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						w := kb.Extract(sv4, wi)
 						f0 := kb.Select(kb.INe(kb.BitAnd(w, kb.U32(0x8000)), kb.C0), kb.C0, kb.BitAnd(w, c7FFF))
 						f1 := kb.Select(kb.INe(kb.BitAnd(w, kb.U32(0x80000000)), kb.C0), kb.C0, kb.BitAnd(kb.Shr(w, kb.C16), c7FFF))
@@ -1067,7 +1067,7 @@ func QSADecodeTopKFinishSpec() rdna4.KernelSpec {
 				kb.ForU32(lid, nValidGroups, c256, func(g ir.Val) {
 					sv4 := kb.LoadVec4U32NT(scAddr, kb.IAdd(gmBase, g))
 					bStart := kb.Shl(g, kb.C3)
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						w := kb.Extract(sv4, wi)
 						f0 := kb.Select(kb.INe(kb.BitAnd(w, kb.U32(0x8000)), kb.C0), kb.C0, kb.BitAnd(w, c7FFF))
 						f1 := kb.Select(kb.INe(kb.BitAnd(w, kb.U32(0x80000000)), kb.C0), kb.C0, kb.BitAnd(kb.Shr(w, kb.C16), c7FFF))
@@ -1139,7 +1139,7 @@ func QSADecodeTopKFinishSpec() rdna4.KernelSpec {
 				kb.ForU32(lid, nValidGroups, c256, func(g ir.Val) {
 					sv4 := kb.LoadVec4U32NT(scAddr, kb.IAdd(gmBase, g))
 					bStart := kb.Shl(g, kb.C3)
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						w := kb.Extract(sv4, wi)
 						f0 := kb.Select(kb.INe(kb.BitAnd(w, kb.U32(0x8000)), kb.C0), kb.C0, kb.BitAnd(w, c7FFF))
 						f1 := kb.Select(kb.INe(kb.BitAnd(w, kb.U32(0x80000000)), kb.C0), kb.C0, kb.BitAnd(kb.Shr(w, kb.C16), c7FFF))
@@ -1177,7 +1177,7 @@ func QSADecodeTopKFinishSpec() rdna4.KernelSpec {
 				bGlob := kb.IAdd(minBlk, kb.LoadShared(smemChosen, i))
 				cell0 := kb.Shl(bGlob, kb.C2)
 				out0 := kb.IAdd(selBase, kb.Shl(i, kb.C2))
-				for j := uint32(0); j < 4; j++ {
+				for j := range uint32(4) {
 					cell := kb.IAdd(cell0, kb.U32(j))
 					phys := kb.Select(useRes, kb.UMod(cell, resSafe), cell)
 					kb.StoreU32(selAddr, kb.IAdd(out0, kb.U32(j)), phys)

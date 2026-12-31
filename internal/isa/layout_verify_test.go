@@ -144,16 +144,16 @@ type gdnStateCommitPC struct {
 }
 
 type reduceExpertDownPC struct {
-	PrevOutAddr   uint64
-	DownTmpAddr   uint64
-	HitMapAddr    uint64
-	HitCountAddr  uint64
-	RouterWAddr   uint64
-	ScaleAddr     uint64
-	D             uint32
-	BatchT        uint32
-	TopK          uint32
-	Flags         uint32
+	PrevOutAddr  uint64
+	DownTmpAddr  uint64
+	HitMapAddr   uint64
+	HitCountAddr uint64
+	RouterWAddr  uint64
+	ScaleAddr    uint64
+	D            uint32
+	BatchT       uint32
+	TopK         uint32
+	Flags        uint32
 }
 
 func TestPushConstLayoutAllKernels(t *testing.T) {

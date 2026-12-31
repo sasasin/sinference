@@ -80,7 +80,7 @@ type prefillState struct {
 	pWaveReduce   *hsa.Kernel
 	pWaveReduceHC *hsa.Kernel
 	pRouterTop10  *hsa.Kernel
-	pDotRowF32   *hsa.Kernel
+	pDotRowF32    *hsa.Kernel
 
 	pPLEDecodeIQ4NL    *hsa.Kernel
 	pPLEDecodeQ8_0     *hsa.Kernel
@@ -210,17 +210,11 @@ func (e *Engine) closePrefill() {
 
 // ensurePrefillReady lazily compiles Phase 5 pipelines and allocates/grows a VRAM-safe Workspace & ReBARExpertRing.
 func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
-	desiredT := needTokens
-	if desiredT < 2048 {
-		desiredT = 2048
-	}
+	desiredT := max(needTokens, 2048)
 	if desiredT > prefill.DefaultChunkTokens {
 		desiredT = prefill.DefaultChunkTokens
 	}
-	desiredT = ((desiredT + 255) / 256) * 256
-	if desiredT > prefill.DefaultChunkTokens {
-		desiredT = prefill.DefaultChunkTokens
-	}
+	desiredT = min(((desiredT+255)/256)*256, prefill.DefaultChunkTokens)
 
 	totalExps := e.Cfg.BlockCount * e.Cfg.ExpertCount
 	needRing := e.Metrics.VRAMExpertCount < totalExps
@@ -260,7 +254,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		if ps.cbMoE, err = e.cmdPool.Alloc(); err != nil {
 			return nil, err
 		}
-		for i := 0; i < 2; i++ {
+		for i := range 2 {
 			if ps.cbShExp[i], err = e.cmdPool.Alloc(); err != nil {
 				return nil, err
 			}
@@ -716,10 +710,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		extraBuf10K = 108 << 20
 	}
 	estWS := func(t int) uint64 { return prefill.EstimateWorkspaceBytesExtra(t, extraBuf10K) }
-	spillTargetT := desiredT
-	if spillTargetT > 18432 {
-		spillTargetT = 18432
-	}
+	spillTargetT := min(desiredT, 18432)
 	if (desiredT >= 4096 || (e.kvQuant.IsSealKV() && e.maxCtx >= 512*1024)) && !e.ownRegionShed {
 		wantRingBytes := uint64(0)
 		if ps.ring == nil && needRing {
@@ -747,10 +738,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 				wantSegs = maxSpill
 			}
 			e.elasticMu.Lock()
-			minKeepSegs := int(ceilSegmentBytes(e.vramFloorBytes) / SegmentBytes)
-			if minKeepSegs < 8 {
-				minKeepSegs = 8
-			}
+			minKeepSegs := max(int(ceilSegmentBytes(e.vramFloorBytes)/SegmentBytes), 8)
 			canSpillSegs := len(e.vramSegs) - minKeepSegs
 			if wantSegs > canSpillSegs {
 				wantSegs = canSpillSegs
@@ -791,11 +779,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 			if spilledSegs > 0 {
 				availAfter := queryAvailVRAM()
 				availEst := availVRAM + uint64(spilledSegs)*SegmentBytes
-				if availAfter > availEst {
-					availVRAM = availAfter
-				} else {
-					availVRAM = availEst
-				}
+				availVRAM = max(availAfter, availEst)
 			}
 		}
 	}
@@ -955,10 +939,7 @@ func (e *Engine) cmdDequantBF16F16Safe(cb *hsa.PM4Recorder, ps *prefillState, sr
 	total := rows * cols
 	const maxElems = 8 << 20
 	for off := 0; off < total; off += maxElems {
-		n := total - off
-		if n > maxElems {
-			n = maxElems
-		}
+		n := min(total-off, maxElems)
 		pc := isa.QuantPushConst{
 			SrcAddr: srcBF16BDA + uint64(off)*2,
 			DstAddr: dstF16BDA + uint64(off)*2,
@@ -1272,10 +1253,7 @@ func (e *Engine) cmdCopyBytesMaxWGs(cb *hsa.PM4Recorder, srcBDA, dstBDA uint64, 
 	if nVec4 == 0 {
 		return
 	}
-	wgs := (nVec4 + 255) / 256
-	if wgs > maxWGs {
-		wgs = maxWGs
-	}
+	wgs := min((nVec4+255)/256, maxWGs)
 	pc := isa.CopyVec4PushConst{SrcAddr: srcBDA, DstAddr: dstBDA, Count: nVec4, Stride: wgs * 256}
 	_ = e.hsaCtx.RecordDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), wgs, 1, 1)
 }
@@ -1284,10 +1262,7 @@ func (e *Engine) cmdSwiGLUSafe(cb *hsa.PM4Recorder, gateBDA, upBDA, outBDA uint6
 	// Dispatch in chunks of <= 1M elems (16K WGs) so workgroupCountX always stays strictly <= 65535.
 	const maxChunkElems = 1 << 20
 	for off := 0; off < totalElems; off += maxChunkElems {
-		n := totalElems - off
-		if n > maxChunkElems {
-			n = maxChunkElems
-		}
+		n := min(totalElems-off, maxChunkElems)
 		byteOff := uint64(off) * 4
 		pc := isa.ElemPushConst{
 			AAddr: gateBDA + byteOff,
@@ -1325,15 +1300,9 @@ func (e *Engine) shouldAllowPLEHeadStart(pleToks []int32, baseOff, totalTokens, 
 		return false
 	}
 	if sc := e.pleReader.SlabCache(); sc != nil {
-		probeLen := totalTokens
-		if probeLen > predMax {
-			probeLen = predMax
-		}
+		probeLen := min(totalTokens, predMax)
 		if probeLen > 0 && baseOff+probeLen <= len(pleToks) {
-			step := probeLen / 512
-			if step < 1 {
-				step = 1
-			}
+			step := max(probeLen/512, 1)
 			var k2Buf, k3Buf [512]uint64
 			n := 0
 			for i := 0; i < probeLen && n < len(k2Buf); i += step {
@@ -1357,7 +1326,7 @@ func (e *Engine) startPLECompactRead(pleToks []int32, baseOff, T int) chan pleCo
 	go func() {
 		keys2 := make([]uint64, T)
 		keys3 := make([]uint64, T)
-		for t := 0; t < T; t++ {
+		for t := range T {
 			keys2[t], keys3[t] = e.pleHashKeys(pleToks, baseOff+t)
 		}
 		staged, err := e.pleReader.ReadSetsCompactStaged(keys2, keys3, e.Cfg.PLEHeadSizes, e.Cfg.PLEHeadOffsets)
@@ -1471,16 +1440,10 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 		predMax = e.pf.ws.MaxTokens()
 	}
 	if st.residentCells >= 512 && predMax > st.residentCells-4 {
-		predMax = ((st.residentCells - 4) / 4) * 4
-		if predMax < 256 {
-			predMax = 256
-		}
+		predMax = max(((st.residentCells-4)/4)*4, 256)
 	}
 	if hasPLE {
-		plePrefixLen = len(st.Tokens)
-		if plePrefixLen > 2 {
-			plePrefixLen = 2
-		}
+		plePrefixLen = min(len(st.Tokens), 2)
 		pleToks = make([]int32, plePrefixLen+len(tokens))
 		if plePrefixLen > 0 {
 			copy(pleToks[:plePrefixLen], st.Tokens[len(st.Tokens)-plePrefixLen:])
@@ -1509,10 +1472,7 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 	// Stage-1 (Buf10K) + Stage-2 (Buf12K free tail) covers all 245K-262K pages on V5Rot + INT8Rot
 	// instead of collapsing to 10x 2K chunks on V5_4_2 + FP16Rot!
 	if e.kvQuant.IsSealKV() && e.optInFast && e.sealUseINT8Rot() && len(tokens) >= 2048 && (st.Pos+len(tokens)+3)/4 > 150000 {
-		floorT := 16384
-		if predMax < floorT {
-			floorT = predMax
-		}
+		floorT := min(predMax, 16384)
 		if needWSTokens < floorT {
 			needWSTokens = floorT
 		}
@@ -1550,10 +1510,7 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 	}
 	maxChunk := ps.ws.MaxTokens()
 	if st.residentCells >= 512 && maxChunk > st.residentCells-4 {
-		maxChunk = ((st.residentCells - 4) / 4) * 4
-		if maxChunk < 256 {
-			maxChunk = 256
-		}
+		maxChunk = max(((st.residentCells-4)/4)*4, 256)
 	}
 	spans := planPrefillSpans(len(tokens), maxChunk, allowHeadStart)
 	if e.kvQuant.IsSealKV() && e.optInFast && e.sealUseINT8Rot() && ps.ws.Buf10K != nil && ps.ws.Buf12K != nil {
@@ -1613,7 +1570,7 @@ func (e *Engine) PrefillChunk(st *SessionState, tokens []int32, computeLastLogit
 				}
 				nSub := (spLen + maxSub - 1) / maxSub
 				base := sp.Start
-				for k := 0; k < nSub; k++ {
+				for k := range nSub {
 					rem := sp.End - base
 					sub := (rem + (nSub - k) - 1) / (nSub - k)
 					if k < nSub-1 {
@@ -1764,7 +1721,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	embRB, _ := e.tokenEmbdInfo.RowBytes()
 	hasChunkImages := false
 	if len(st.activeImgEmbeds) > 0 {
-		for t := 0; t < T; t++ {
+		for t := range T {
 			if st.activeImgEmbeds[basePos+t] != nil {
 				hasChunkImages = true
 				break
@@ -1776,7 +1733,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	// Populate 3D Interleaved M-RoPE coordinates in ws.Pos3D when multimodal prompt or MRoPEDelta != 0 (0 overhead for pure text!)
 	var chunkPos3DAddr uint64
 	if len(st.activePos3D) > 0 || st.MRoPEDelta != 0 {
-		for t := 0; t < T; t++ {
+		for t := range T {
 			p3 := st.ropePos3D(basePos + t)
 			ws.HPos3D[t*3+0] = p3[0]
 			ws.HPos3D[t*3+1] = p3[1]
@@ -1789,15 +1746,12 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	embChunk := (T + embWorkers - 1) / embWorkers
 	var embErr error
 	var embErrOnce sync.Once
-	for w := 0; w < embWorkers; w++ {
+	for w := range embWorkers {
 		s := w * embChunk
 		if s >= T {
 			break
 		}
-		en := s + embChunk
-		if en > T {
-			en = T
-		}
+		en := min(s+embChunk, T)
 		embWG.Add(1)
 		go func(start, end int) {
 			defer embWG.Done()
@@ -1911,10 +1865,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		maxPre := halfRing
 		useHotOrder := false
 		if T < 4096 {
-			maxPre = T / 16
-			if maxPre < 16 {
-				maxPre = 16
-			}
+			maxPre = max(T/16, 16)
 			if maxPre > halfRing {
 				maxPre = halfRing
 			}
@@ -1982,10 +1933,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					return ents[i].src.ExpertID < ents[j].src.ExpertID
 				})
 			}
-			cnt := len(ents)
-			if cnt > maxPre {
-				cnt = maxPre
-			}
+			cnt := min(len(ents), maxPre)
 			if cnt > 0 {
 				srcs := make([]prefill.ExpertSource, cnt)
 				for i := 0; i < cnt; i++ {
@@ -2750,10 +2698,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					var refCntBDA uint64
 					if useSelectiveStage {
 						usedBitsBDA = e.kvSelUsedBits.Addr
-						nUsedW := uint32((totalB + 32) / 32)
-						if nUsedW < 1 {
-							nUsedW = 1
-						}
+						nUsedW := max(uint32((totalB+32)/32), 1)
 						pcZ := isa.ElemPushConst{AAddr: usedBitsBDA, Count: nUsedW}
 						_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZ), uint64(uint32(unsafe.Sizeof(pcZ))), (nUsedW+255)/256, 1, 1)
 						pcZI := isa.ElemPushConst{AAddr: e.kvSelIndirect.Addr, Count: 8}
@@ -2830,10 +2775,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							if oneShotCoarse {
 								// Stage-2 Fine ONLY (candBlocks[0..totalTiles-1] already computed in one shot!)
 								for tOff := tStart; tOff < tEnd; tOff += qsaCoarseFineBatchT {
-									bt := tEnd - tOff
-									if bt > qsaCoarseFineBatchT {
-										bt = qsaCoarseFineBatchT
-									}
+									bt := min(tEnd-tOff, qsaCoarseFineBatchT)
 									gmFP16Bytes := align64(uint64(bt) * uint64(candSG*8) * 4)
 									sgAddr := ws.QSAGroupMax.Addr + gmFP16Bytes
 									topFlags := uint32(2 | 4)
@@ -2869,10 +2811,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 								return
 							}
 							// Fallback segmented Coarse-to-Fine when T > 18,432
-							maxTiles := int(ws.QSAScores.Size / (uint64(nGroupsFull) * 16))
-							if maxTiles > qsaCoarseMaxTiles {
-								maxTiles = qsaCoarseMaxTiles
-							}
+							maxTiles := min(int(ws.QSAScores.Size/(uint64(nGroupsFull)*16)), qsaCoarseMaxTiles)
 							if maxTiles < 1 {
 								maxTiles = 1
 							}
@@ -2880,10 +2819,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							tilesPerCoarseWG := 64 / coarsePerTile
 							segStep := maxTiles * 64
 							for segStart := tStart; segStart < tEnd; segStart += segStep {
-								segEnd := segStart + segStep
-								if segEnd > tEnd {
-									segEnd = tEnd
-								}
+								segEnd := min(segStart+segStep, tEnd)
 								segT := segEnd - segStart
 								segTiles := (segT + 63) / 64
 								segCoarseQ := segTiles * coarsePerTile
@@ -2928,10 +2864,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 								e.hsaCtx.RecordBarrierCompute(cb)
 
 								for tOff := segStart; tOff < segEnd; tOff += qsaCoarseFineBatchT {
-									bt := segEnd - tOff
-									if bt > qsaCoarseFineBatchT {
-										bt = qsaCoarseFineBatchT
-									}
+									bt := min(segEnd-tOff, qsaCoarseFineBatchT)
 									gmFP16Bytes := align64(uint64(bt) * uint64(candSG*8) * 4)
 									sgAddr := ws.QSAGroupMax.Addr + gmFP16Bytes
 									topFlags := uint32(2 | 4)
@@ -2968,10 +2901,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							return
 						}
 						for tOff := tStart; tOff < tEnd; tOff += batchT {
-							bt := tEnd - tOff
-							if bt > batchT {
-								bt = batchT
-							}
+							bt := min(tEnd-tOff, batchT)
 							// Sub-slice SuperGroupMax F32 from the unused second half of ws.QSAGroupMax (0 extra VRAM!)
 							gmFP16Bytes := align64(uint64(bt) * uint64(nSG*8) * 4)
 							sgAddr := ws.QSAGroupMax.Addr + gmFP16Bytes
@@ -3285,10 +3215,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					var usedBitsBDA uint64
 					if useSelectiveStage {
 						usedBitsBDA = e.kvSelUsedBits.Addr
-						nUsedW := uint32((nBlocks + 32) / 32)
-						if nUsedW < 1 {
-							nUsedW = 1
-						}
+						nUsedW := max(uint32((nBlocks+32)/32), 1)
 						pcZ := isa.ElemPushConst{AAddr: usedBitsBDA, Count: nUsedW}
 						_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZ), uint64(uint32(unsafe.Sizeof(pcZ))), (nUsedW+255)/256, 1, 1)
 						pcZI := isa.ElemPushConst{AAddr: e.kvSelIndirect.Addr, Count: 8}
@@ -3297,10 +3224,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					}
 					batchT := ws.QSAScoreBatchTokens()
 					for tOff := 0; tOff < T; tOff += batchT {
-						bt := T - tOff
-						if bt > batchT {
-							bt = batchT
-						}
+						bt := min(T-tOff, batchT)
 						pcSc := isa.QSAScorerPushConst{
 							IdxQAddr:      ws.HostIdxQ.Addr + uint64(tOff)*uint64(cfg.IdxHeads*cfg.IdxKeyDim)*4,
 							PooledKAddr:   pooledF32BDA,
@@ -3381,10 +3305,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			go func() {
 				defer close(mtpEmbStageDone)
 				nSub := len(subToks)
-				nW := 12
-				if nSub < nW {
-					nW = nSub
-				}
+				nW := min(nSub, 12)
 				var wg sync.WaitGroup
 				ch := (nSub + nW - 1) / nW
 				for w := 0; w < nW; w++ {
@@ -3392,10 +3313,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					if s >= nSub {
 						break
 					}
-					en := s + ch
-					if en > nSub {
-						en = nSub
-					}
+					en := min(s+ch, nSub)
 					wg.Add(1)
 					go func(start, end int) {
 						defer wg.Done()
@@ -3610,17 +3528,11 @@ func (e *Engine) populateMTPKVPrefill(ps *prefillState, nextTokens []int32, star
 		maxSub = ws.MaxTokens()
 	}
 	for off := 0; off < N; off += maxSub {
-		subN := N - off
-		if subN > maxSub {
-			subN = maxSub
-		}
+		subN := min(N-off, maxSub)
 		subToks := nextTokens[off : off+subN]
 
 		// 1. Parallel CPU staging into ws.HostR: compact raw IQ4_XS (~1 ms) or fallback F32 dequant+RMSNorm
-		nW := 16
-		if subN < nW {
-			nW = subN
-		}
+		nW := min(subN, 16)
 		var wg sync.WaitGroup
 		var firstErr error
 		var errMu sync.Mutex
@@ -3630,10 +3542,7 @@ func (e *Engine) populateMTPKVPrefill(ps *prefillState, nextTokens []int32, star
 			if s >= subN {
 				break
 			}
-			en := s + chunk
-			if en > subN {
-				en = subN
-			}
+			en := min(s+chunk, subN)
 			wg.Add(1)
 			go func(start, end int) {
 				defer wg.Done()
@@ -3913,10 +3822,7 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 		if useExactShortSeal {
 			// Short query turns (T <= 64): run exact FP32 SplitKV attention (identical kernel & precision to Decode!)
 			for off := 0; off < subT; off += MaxBatchT {
-				bt := subT - off
-				if bt > MaxBatchT {
-					bt = MaxBatchT
-				}
+				bt := min(subT-off, MaxBatchT)
 				qA := ws.Buf12K.Addr + uint64(tOff+off)*uint64(cfg.NHead*2*cfg.HeadDim)*4
 				sA := selBDA + uint64(tOff+off)*prefill.QSASelStride*4
 				wA := widthsBDA + uint64(tOff+off)*4
@@ -4094,10 +4000,7 @@ func (e *Engine) recordPrefillFFNPrepShExp(cb *hsa.PM4Recorder, ps *prefillState
 	totSh := T * cfg.SharedFFNDim
 	const maxSwiElems = 1 << 22 // 4M elems -> 1M vec4 -> 8192 WGs <= 65535
 	for off := 0; off < totSh; off += maxSwiElems {
-		n := totSh - off
-		if n > maxSwiElems {
-			n = maxSwiElems
-		}
+		n := min(totSh-off, maxSwiElems)
 		pcSw := isa.ElemPushConst{
 			AAddr: shGateBDA + uint64(off)*4,
 			BAddr: shUpBDA + uint64(off)*4,
@@ -4124,7 +4027,7 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 	// Flat-allocate raw K slab for this chunk (reclaimed immediately by PrunePooled detach below!)
 	rawSlab := make([]float32, T*kd)
 	copy(rawSlab, ws.HHostIdxK[:T*kd])
-	for t := 0; t < T; t++ {
+	for t := range T {
 		st.idxKRaw[l].Append(rawSlab[t*kd : (t+1)*kd])
 	}
 	if basePos == 0 && T > 0 {
@@ -4141,10 +4044,7 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 	if newB > 0 {
 		needLen := totalB * kd
 		if cap(st.idxPooled[l]) < needLen {
-			newCap := cap(st.idxPooled[l]) * 2
-			if newCap < needLen {
-				newCap = needLen
-			}
+			newCap := max(cap(st.idxPooled[l])*2, needLen)
 			grown := make([]float32, needLen, newCap)
 			copy(grown, st.idxPooled[l])
 			st.idxPooled[l] = grown
@@ -4156,31 +4056,28 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 		bChunk := (newB + nW - 1) / nW
 		var bwg sync.WaitGroup
 		invR := float32(1.0 / float64(cfg.CompressRatio))
-		for w := 0; w < nW; w++ {
+		for w := range nW {
 			s := w * bChunk
 			if s >= newB {
 				break
 			}
-			en := s + bChunk
-			if en > newB {
-				en = newB
-			}
+			en := min(s+bChunk, newB)
 			bwg.Add(1)
 			go func(start, end int) {
 				defer bwg.Done()
 				var meanK [128]float32
 				for bi := start; bi < end; bi++ {
 					b := firstB + bi
-					for d := 0; d < kd; d++ {
+					for d := range kd {
 						meanK[d] = 0
 					}
 					for j := 0; j < cfg.CompressRatio; j++ {
 						src := st.idxKRaw[l].Get(b*cfg.CompressRatio + j)
-						for d := 0; d < kd; d++ {
+						for d := range kd {
 							meanK[d] += src[d]
 						}
 					}
-					for d := 0; d < kd; d++ {
+					for d := range kd {
 						meanK[d] *= invR
 					}
 					dst := st.idxPooled[l][b*kd : (b+1)*kd]
@@ -4203,15 +4100,12 @@ func (e *Engine) updateQSAIndexerChunk(st *SessionState, l int, gl *gpuLayer, ws
 	const nW = 12
 	chunk := (T + nW - 1) / nW
 	var wg sync.WaitGroup
-	for w := 0; w < nW; w++ {
+	for w := range nW {
 		s := w * chunk
 		if s >= T {
 			break
 		}
-		en := s + chunk
-		if en > T {
-			en = T
-		}
+		en := min(s+chunk, T)
 		wg.Add(1)
 		go func(start, end int) {
 			defer wg.Done()
@@ -4258,15 +4152,12 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 		ps.rtrLocCnt = [nW][512]int{}
 		chunk := (T + nW - 1) / nW
 		var bwg sync.WaitGroup
-		for w := 0; w < nW; w++ {
+		for w := range nW {
 			s := w * chunk
 			if s >= T {
 				break
 			}
-			en := s + chunk
-			if en > T {
-				en = T
-			}
+			en := min(s+chunk, T)
 			bwg.Add(1)
 			go func(wid, start, end int) {
 				defer bwg.Done()
@@ -4279,32 +4170,29 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 		}
 		bwg.Wait()
 		acc := 0
-		for eid := 0; eid < 512; eid++ {
+		for eid := range 512 {
 			bOff[eid] = acc
 			cSum := 0
-			for w := 0; w < nW; w++ {
+			for w := range nW {
 				ps.rtrLocCur[w][eid] = acc + cSum
 				cSum += ps.rtrLocCnt[w][eid]
 			}
 			bCnt[eid] = cSum
 			acc += cSum
 		}
-		for w := 0; w < nW; w++ {
+		for w := range nW {
 			s := w * chunk
 			if s >= T {
 				break
 			}
-			en := s + chunk
-			if en > T {
-				en = T
-			}
+			en := min(s+chunk, T)
 			bwg.Add(1)
 			go func(wid, start, end int) {
 				defer bwg.Done()
 				cur := &ps.rtrLocCur[wid]
 				for t := start; t < end; t++ {
 					base := t * 10
-					for k := 0; k < 10; k++ {
+					for k := range 10 {
 						eid := topEID32[base+k]
 						pos := cur[eid]
 						cur[eid] = pos + 1
@@ -4321,14 +4209,14 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 		}
 		var bCur [512]int
 		acc := 0
-		for eid := 0; eid < 512; eid++ {
+		for eid := range 512 {
 			bOff[eid] = acc
 			bCur[eid] = acc
 			acc += bCnt[eid]
 		}
-		for t := 0; t < T; t++ {
+		for t := range T {
 			base := t * 10
-			for k := 0; k < 10; k++ {
+			for k := range 10 {
 				eid := topEID32[base+k]
 				pos := bCur[eid]
 				bCur[eid] = pos + 1
@@ -4342,12 +4230,9 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 		const cW = 4
 		cChunk := (tot + cW - 1) / cW
 		var cwg sync.WaitGroup
-		for w := 0; w < cW; w++ {
+		for w := range cW {
 			s := w * cChunk
-			en := s + cChunk
-			if en > tot {
-				en = tot
-			}
+			en := min(s+cChunk, tot)
 			cwg.Add(1)
 			go func(start, end int) {
 				defer cwg.Done()
@@ -4560,15 +4445,12 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			lCnt := ps.redLCnt[:nW*T]
 			clear(lCnt)
 			lCur := ps.redLCur[:nW*T]
-			for w := 0; w < nW; w++ {
+			for w := range nW {
 				s := w * sjChunk
 				if s >= len(sjs) {
 					break
 				}
-				en := s + sjChunk
-				if en > len(sjs) {
-					en = len(sjs)
-				}
+				en := min(s+sjChunk, len(sjs))
 				wg.Add(1)
 				go func(wid, start, end int) {
 					defer wg.Done()
@@ -4593,9 +4475,9 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			acc := int32(0)
 			if writeQ16 {
 				uCount = T
-				for t := 0; t < T; t++ {
+				for t := range T {
 					cSum := int32(0)
-					for w := 0; w < nW; w++ {
+					for w := range nW {
 						lCur[w*T+t] = acc + cSum
 						cSum += int32(lCnt[w*T+t])
 					}
@@ -4604,9 +4486,9 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 					acc += cSum
 				}
 			} else {
-				for t := 0; t < T; t++ {
+				for t := range T {
 					cSum := int32(0)
-					for w := 0; w < nW; w++ {
+					for w := range nW {
 						lCur[w*T+t] = acc + cSum
 						cSum += int32(lCnt[w*T+t])
 					}
@@ -4619,15 +4501,12 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 				}
 				tokOff = tokOff[:uCount*2]
 			}
-			for w := 0; w < nW; w++ {
+			for w := range nW {
 				s := w * sjChunk
 				if s >= len(sjs) {
 					break
 				}
-				en := s + sjChunk
-				if en > len(sjs) {
-					en = len(sjs)
-				}
+				en := min(s+sjChunk, len(sjs))
 				wg.Add(1)
 				go func(wid, start, end int) {
 					defer wg.Done()
@@ -4663,7 +4542,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 				tokOff = make([]uint32, T*2)
 			}
 			acc := int32(0)
-			for t := 0; t < T; t++ {
+			for t := range T {
 				cnt := ps.redUCnt[t]
 				ps.redUCur[t] = acc
 				tokOff[t*2] = uint32(t)
@@ -4801,10 +4680,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			curD := items[0].dType
 			for _, it := range items {
 				for sub := 0; sub < it.cnt; sub += subBatchMaxTok {
-					sc := it.cnt - sub
-					if sc > subBatchMaxTok {
-						sc = subBatchMaxTok
-					}
+					sc := min(it.cnt-sub, subBatchMaxTok)
 					if *outOffBase+sc > subBatchMaxTok {
 						if len(grpSJs) > 0 {
 							ops = append(ops, makeComputeOp(curG, curD, grpSJs))
@@ -5094,10 +4970,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 	var cb1Sig uint64 = shExpWaitSem
 	halfRing := 0
 	if ps.ring != nil {
-		halfRing = ps.ring.NumSlots() / 2
-		if halfRing < 1 {
-			halfRing = 1
-		}
+		halfRing = max(ps.ring.NumSlots()/2, 1)
 	}
 	// Stream remaining OffVRAM into the opposite half from preHalf (or half 0 if no pre-stream)!
 	remStartHalf := 0
@@ -5145,10 +5018,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			if err := e.hsaCtx.SubmitTimeline(0, e.cbB, waitS, shExpWaitSem, e.semGPU, sigVal); err != nil {
 				return 0, 0, lastRingHalf, false, err
 			}
-			firstCnt := len(offSrcs)
-			if firstCnt > halfRing {
-				firstCnt = halfRing
-			}
+			firstCnt := min(len(offSrcs), halfRing)
 			// Overlap 16-thread PCIe ReBAR streaming concurrently with WaveRedTableCPU + OffVRAM CB recording!
 			firstRingSlots = ps.ring.PredictBatchSlots(offSrcs[:firstCnt], remStartHalf*halfRing)
 			firstStreamDone = make(chan struct{})
@@ -5224,10 +5094,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 		curOps := firstOffOps
 		curHalf := remStartHalf
 		if len(curSlots) == 0 {
-			firstCnt := len(offSrcs)
-			if firstCnt > halfRing {
-				firstCnt = halfRing
-			}
+			firstCnt := min(len(offSrcs), halfRing)
 			if usePrefillSDMA(T) {
 				curSlots, _ = ps.ring.StreamBatchSDMA(offSrcs[:firstCnt], curHalf*halfRing, 16)
 			} else {
@@ -5286,10 +5153,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 					}
 				}
 				nextHalf := 1 - curHalf
-				nextCnt := len(offSrcs) - nextStart
-				if nextCnt > halfRing {
-					nextCnt = halfRing
-				}
+				nextCnt := min(len(offSrcs)-nextStart, halfRing)
 				var tStr time.Time
 				if e.GPUProf != nil {
 					tStr = time.Now()

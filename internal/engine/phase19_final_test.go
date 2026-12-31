@@ -7,10 +7,10 @@ import (
 )
 
 // TestPhase19RouteV4MissOnlyLazyWideSuffixAndTailCoalesce verifies all Phase 19 deliverables on R9700:
-//   1. --aux-cpus auto + --mtp-spec / --mtp-cum wiring (physical core 0 pinning + SMT sibling isolation).
-//   2. Startup records ONLY T=1..5 megakernel GDN CBs; T=6..16 Wide Suffix CBs are lazily recorded on first hit!
-//   3. ROUTE_V4=2 miss-only X->XHost copy + lazy T=8 Wide Suffix megakernel matches reference with KL=0.00000000 (0-ULP)!
-//   4. Prefill Tail Coalescing (Spec §5.3 #5): prompt of (maxChunk + 3) tokens runs aligned PrefillChunk + ONE 3-token ForwardBatch window with exact top-1 parity!
+//  1. --aux-cpus auto + --mtp-spec / --mtp-cum wiring (physical core 0 pinning + SMT sibling isolation).
+//  2. Startup records ONLY T=1..5 megakernel GDN CBs; T=6..16 Wide Suffix CBs are lazily recorded on first hit!
+//  3. ROUTE_V4=2 miss-only X->XHost copy + lazy T=8 Wide Suffix megakernel matches reference with KL=0.00000000 (0-ULP)!
+//  4. Prefill Tail Coalescing (Spec §5.3 #5): prompt of (maxChunk + 3) tokens runs aligned PrefillChunk + ONE 3-token ForwardBatch window with exact top-1 parity!
 func TestPhase19RouteV4MissOnlyLazyWideSuffixAndTailCoalesce(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping model-loading test in -short")
@@ -20,20 +20,20 @@ func TestPhase19RouteV4MissOnlyLazyWideSuffixAndTailCoalesce(t *testing.T) {
 	}
 
 	eng, err := Load(Options{
-		Shard1Path:       testShard1,
-		Shard2Path:       testShard2,
-		PLEPath:       testPLE,
-		ProfilePath:      testProfile,
-		MTPPath:          testMTP,
-		DraftVocabPath:   testDraftVocab,
-		KeepVRAMMiB:      2048,
-		MaxVRAMSegments:  8,
-		KVResidentCells:  4096, // caps maxChunk to 4092 (> IdxTopK 2048 + window) so tail-coalesce runs fast (~0.7s)!
-		CopyRAMExperts:   false,
-		AuxCPUs:          "auto",
-		MTPSpec:          2,
-		MTPCum:           0.25,
-		Adapt:            AdaptConfig{Enabled: false},
+		Shard1Path:      testShard1,
+		Shard2Path:      testShard2,
+		PLEPath:         testPLE,
+		ProfilePath:     testProfile,
+		MTPPath:         testMTP,
+		DraftVocabPath:  testDraftVocab,
+		KeepVRAMMiB:     2048,
+		MaxVRAMSegments: 8,
+		KVResidentCells: 4096, // caps maxChunk to 4092 (> IdxTopK 2048 + window) so tail-coalesce runs fast (~0.7s)!
+		CopyRAMExperts:  false,
+		AuxCPUs:         "auto",
+		MTPSpec:         2,
+		MTPCum:          0.25,
+		Adapt:           AdaptConfig{Enabled: false},
 	})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)

@@ -154,7 +154,7 @@ func TestRealModelAll10QuantTypes(t *testing.T) {
 		x := make([]float32, cols)
 		var refDot float64
 		var sumSq float64
-		for i := 0; i < cols; i++ {
+		for i := range cols {
 			if math.IsNaN(float64(dst[i])) || math.IsInf(float64(dst[i]), 0) {
 				t.Fatalf("NaN/Inf in %s (%s) at %d", name, tt, i)
 			}

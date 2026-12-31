@@ -89,19 +89,19 @@ func (c *Context) DefaultSDMAEngine() uint32 {
 
 // Info describes the discovered AMD HSA GPU environment.
 type Info struct {
-	HSASoPath            string
-	GPUName              string
-	CUCount              uint32
-	WaveSize             uint32
-	MaxQueues            uint32
-	PCIDomain            uint32
-	PCIBDFID             uint32
-	VRAMBytes            uint64
-	TimestampFreq        uint64
-	HasFineVRAM          bool
-	SDMAEngineMask       uint32
-	VRAMAccessFromCPU    uint64
-	DRMCardSysfsDir      string // e.g. /sys/class/drm/card1/device
+	HSASoPath         string
+	GPUName           string
+	CUCount           uint32
+	WaveSize          uint32
+	MaxQueues         uint32
+	PCIDomain         uint32
+	PCIBDFID          uint32
+	VRAMBytes         uint64
+	TimestampFreq     uint64
+	HasFineVRAM       bool
+	SDMAEngineMask    uint32
+	VRAMAccessFromCPU uint64
+	DRMCardSysfsDir   string // e.g. /sys/class/drm/card1/device
 }
 
 // VRAMBudget reports live VRAM usage from Linux AMDGPU DRM sysfs.
@@ -264,13 +264,13 @@ type Executable struct {
 
 // Kernel is a resolved GPU compute kernel runnable via both AQL and PM4_IB.
 type Kernel struct {
-	Name         string
-	KernelObject uint64 // 64-byte Kernel Descriptor VA (for AQL)
-	EntryVA      uint64 // .text entry VA (for PM4_IB SET_SH_REG)
-	Rsrc1        uint32 // COMPUTE_PGM_RSRC1
-	Rsrc2        uint32 // COMPUTE_PGM_RSRC2 (without LDS_SIZE)
-	Rsrc2WithLDS uint32 // COMPUTE_PGM_RSRC2 with static LDS_SIZE bits [23:15] populated for PM4_IB
-	Rsrc3        uint32 // COMPUTE_PGM_RSRC3
+	Name           string
+	KernelObject   uint64 // 64-byte Kernel Descriptor VA (for AQL)
+	EntryVA        uint64 // .text entry VA (for PM4_IB SET_SH_REG)
+	Rsrc1          uint32 // COMPUTE_PGM_RSRC1
+	Rsrc2          uint32 // COMPUTE_PGM_RSRC2 (without LDS_SIZE)
+	Rsrc2WithLDS   uint32 // COMPUTE_PGM_RSRC2 with static LDS_SIZE bits [23:15] populated for PM4_IB
+	Rsrc3          uint32 // COMPUTE_PGM_RSRC3
 	LDSBytes       uint32
 	KernargSize    uint32
 	MinKernargSize uint32 // max(Offset+Size) across KernelSpec.KernargFields (0 if unknown)
@@ -361,13 +361,13 @@ func (e *Executable) ResolveKernel(name string) (*Kernel, error) {
 	}
 	ldsBlocks := (kd.LDSBytes + 511) / 512
 	return &Kernel{
-		Name:         strings.TrimSuffix(symName, ".kd"),
-		KernelObject: uint64(sym.kernel_object),
-		EntryVA:      uint64(int64(sym.kernel_object) + kd.EntryOffset),
-		Rsrc1:        kd.Rsrc1,
-		Rsrc2:        kd.Rsrc2,
-		Rsrc2WithLDS: kd.Rsrc2 | ((ldsBlocks & 0x1FF) << 15),
-		Rsrc3:        kd.Rsrc3,
+		Name:           strings.TrimSuffix(symName, ".kd"),
+		KernelObject:   uint64(sym.kernel_object),
+		EntryVA:        uint64(int64(sym.kernel_object) + kd.EntryOffset),
+		Rsrc1:          kd.Rsrc1,
+		Rsrc2:          kd.Rsrc2,
+		Rsrc2WithLDS:   kd.Rsrc2 | ((ldsBlocks & 0x1FF) << 15),
+		Rsrc3:          kd.Rsrc3,
 		LDSBytes:       uint32(sym.group_size),
 		KernargSize:    uint32(sym.kernarg_size),
 		PrivateSize:    uint32(sym.private_size),

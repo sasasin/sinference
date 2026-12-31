@@ -77,11 +77,11 @@ func TestAVX2MissPoolMatchesQuantReference(t *testing.T) {
 			dv := make([]float32, D)
 			quant.MatVecF32(gTi.Type, gSlice, FFN, D, x, gv)
 			quant.MatVecF32(uTi.Type, uSlice, FFN, D, x, uv)
-			for i := 0; i < FFN; i++ {
+			for i := range FFN {
 				gv[i] = float32(float64(gv[i])/(1.0+math.Exp(-float64(gv[i])))) * uv[i]
 			}
 			quant.MatVecF32(dTi.Type, dSlice, D, FFN, gv, dv)
-			for i := 0; i < D; i++ {
+			for i := range D {
 				refOut[i] += weights[k] * dv[i]
 			}
 		}
@@ -91,14 +91,14 @@ func TestAVX2MissPoolMatchesQuantReference(t *testing.T) {
 		pool.RunExperts(exps, x, gotOut, D, FFN)
 		t0 := time.Now()
 		const reps = 10
-		for r := 0; r < reps; r++ {
+		for range reps {
 			pool.RunExperts(exps, x, gotOut, D, FFN)
 		}
 		avgUS := float64(time.Since(t0).Microseconds()) / float64(reps)
 
 		maxDiff := 0.0
 		var dot, na, nb float64
-		for i := 0; i < D; i++ {
+		for i := range D {
 			a, b := float64(gotOut[i]), float64(refOut[i])
 			dot += a * b
 			na += a * a
@@ -134,8 +134,8 @@ func TestAVX2MissPoolMatchesQuantReference(t *testing.T) {
 			xBatch[i] = float32(((i*17)%23)-11) * 0.05
 		}
 		var exps []MissExpert
-		for tok := uint32(0); tok < T; tok++ {
-			for k := 0; k < 3; k++ {
+		for tok := range uint32(T) {
+			for k := range 3 {
 				eid := uint64((int(tok)*3 + k) % 26)
 				exps = append(exps, MissExpert{
 					GatePtr:  unsafe.Pointer(&gRaw[eid*gSz]),
@@ -154,7 +154,7 @@ func TestAVX2MissPoolMatchesQuantReference(t *testing.T) {
 		pool.RunExpertsBatch(exps, xBatch, out, T, D, FFN)
 		t0 := time.Now()
 		const reps = 20
-		for r := 0; r < reps; r++ {
+		for range reps {
 			pool.RunExpertsBatch(exps, xBatch, out, T, D, FFN)
 		}
 		avgUS := float64(time.Since(t0).Microseconds()) / float64(reps)

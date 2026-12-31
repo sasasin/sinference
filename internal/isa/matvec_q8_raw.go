@@ -116,13 +116,13 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 		vLane = b + 52
 		vQsOff = b + 53
 		vScOff = b + 54
-		vXOff = b + 55      // global byte offset lane*64 (for tail_blocks)
-		vXGlobOff = b + 56  // lid*16 (coop global load)
-		vXStoreOff = b + 57 // lid*8 (coop smemX store)
-		vDot0a = b + 58     // 90 (even, bank 2)
-		vDot0b = b + 59     // 91 (odd,  bank 3)
-		vDot1b = b + 60     // 92 (even, bank 0)
-		vDot1a = b + 61     // 93 (odd,  bank 1)
+		vXOff = b + 55                     // global byte offset lane*64 (for tail_blocks)
+		vXGlobOff = b + 56                 // lid*16 (coop global load)
+		vXStoreOff = b + 57                // lid*8 (coop smemX store)
+		vDot0a = b + 58                    // 90 (even, bank 2)
+		vDot0b = b + 59                    // 91 (odd,  bank 3)
+		vDot1b = b + 60                    // 92 (even, bank 0)
+		vDot1a = b + 61                    // 93 (odd,  bank 1)
 		vgprCount = ((b + 62 + 7) / 8) * 8 // 94 -> 96 VGPRs = W/SM=16!
 		ldsBytes = 8 * 1024                // 8 KB smemX -> 8 WGs/CU = MAX occupancy!
 	} else if maxT == 1 {
@@ -130,10 +130,10 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 		vQsOff = b + 45
 		vScOff = b + 46
 		vXOff = b + 47
-		vDot0a = b + 48     // 50 (even, bank 2)
-		vDot0b = b + 49     // 51 (odd,  bank 3)
-		vDot1b = b + 50     // 52 (even, bank 0)
-		vDot1a = b + 51     // 53 (odd,  bank 1)
+		vDot0a = b + 48                    // 50 (even, bank 2)
+		vDot0b = b + 49                    // 51 (odd,  bank 3)
+		vDot1b = b + 50                    // 52 (even, bank 0)
+		vDot1a = b + 51                    // 53 (odd,  bank 1)
 		vgprCount = ((b + 52 + 7) / 8) * 8 // 54 -> 56 VGPRs
 	} else {
 		vX1 = b + 44
@@ -248,11 +248,11 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 	}
 
 	emitDecodeWord := func(w uint32) {
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			a.VBfeI32(vR0+k, rdna4.VReg(vCurQ0+w), rdna4.SImm(k*8), rdna4.SImm(8))
 			a.VBfeI32(vR1+k, rdna4.VReg(vCurQ1+w), rdna4.SImm(k*8), rdna4.SImm(8))
 		}
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			a.VCvtF32I32(vR0+k, rdna4.VReg(vR0+k))
 			a.VCvtF32I32(vR1+k, rdna4.VReg(vR1+k))
 		}
@@ -266,7 +266,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 				a.VCvtPkRtzF16F32(vR1+1, rdna4.VReg(vR1+2), vR1+3)
 			}
 		} else {
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VMulF32(vR0+k, rdna4.VReg(vCurD0), vR0+k)
 				a.VMulF32(vR1+k, rdna4.VReg(vCurD1), vR1+k)
 			}
@@ -274,7 +274,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 	}
 
 	emitFMA4Toks := func(vSrc uint32, tBase uint32, tag string) {
-		for dt := uint32(0); dt < 4; dt++ {
+		for dt := range uint32(4) {
 			t := tBase + dt
 			if int(t) >= maxT {
 				break
@@ -299,7 +299,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 					a.VFmacF32(uint32(maxT)+t, rdna4.VReg(vCurD1), vR1+3)
 				}
 			} else {
-				for k := uint32(0); k < 4; k++ {
+				for k := range uint32(4) {
 					a.VFmacF32(t, rdna4.VReg(vR0+k), vSrc+dt*4+k)
 					a.VFmacF32(uint32(maxT)+t, rdna4.VReg(vR1+k), vSrc+dt*4+k)
 				}
@@ -383,7 +383,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 					return vW1 + 4
 				}
 			}
-			for dt := uint32(0); dt < 8; dt++ {
+			for dt := range uint32(8) {
 				t := tStart + dt
 				if dt > 0 {
 					a.SCmpLeU32(sBatchT, rdna4.SImm(t))
@@ -395,7 +395,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 			}
 			a.Label(tag + "_ld_done")
 			a.SWaitLoadCnt(0)
-			for dt := uint32(0); dt < 8; dt++ {
+			for dt := range uint32(8) {
 				t := tStart + dt
 				if dt > 0 {
 					a.SCmpLeU32(sBatchT, rdna4.SImm(t))
@@ -416,12 +416,12 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 		emitDecodeAll16 := func() {
 			a.VCvtF32F16E64(vCurD0, rdna4.VReg(vCurD0), false)
 			a.VCvtF32F16E64(vCurD1, rdna4.VReg(vCurD1), false)
-			for w := uint32(0); w < 4; w++ {
-				for k := uint32(0); k < 4; k++ {
+			for w := range uint32(4) {
+				for k := range uint32(4) {
 					a.VBfeI32(vXBufA+k, rdna4.VReg(vCurQ0+w), rdna4.SImm(k*8), rdna4.SImm(8))
 					a.VBfeI32(vXBufB+k, rdna4.VReg(vCurQ1+w), rdna4.SImm(k*8), rdna4.SImm(8))
 				}
-				for k := uint32(0); k < 4; k++ {
+				for k := range uint32(4) {
 					a.VCvtF32I32(vXBufA+k, rdna4.VReg(vXBufA+k))
 					a.VCvtF32I32(vXBufB+k, rdna4.VReg(vXBufB+k))
 				}
@@ -439,7 +439,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 			a.SClause(1)
 			a.DSLoadB128(vXBufA+0, vXOff, 0)
 			a.DSLoadB128(vXBufA+4, vXOff, 16)
-			for dt := uint32(0); dt < 8; dt++ {
+			for dt := range uint32(8) {
 				t := tStart + dt
 				curBuf, nxtBuf := vXBufA, vXBufB
 				if dt&1 == 1 {
@@ -457,7 +457,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 				}
 				a.VDualMovB32(vDot0a, rdna4.SImm(0), vDot0b, rdna4.SImm(0))
 				a.VDualMovB32(vDot1a, rdna4.SImm(0), vDot1b, rdna4.SImm(0))
-				for j := uint32(0); j < 4; j++ {
+				for j := range uint32(4) {
 					a.VDualDot2AccF32F16(vDot0a, rdna4.VReg(vW0+j*2+0), curBuf+j*2+0, vDot0b, rdna4.VReg(vW0+j*2+1), curBuf+j*2+1)
 					a.VDualDot2AccF32F16(vDot1a, rdna4.VReg(vW1+j*2+0), curBuf+j*2+0, vDot1b, rdna4.VReg(vW1+j*2+1), curBuf+j*2+1)
 				}
@@ -475,7 +475,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 		a.VLshlrevB32(vXOff, rdna4.SImm(5), vLane)
 
 		a.Label("blk16_loop")
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a.VMovB32(vCurQ0+i, rdna4.VReg(vPrefQ0+i))
 			a.VMovB32(vCurQ1+i, rdna4.VReg(vPrefQ1+i))
 		}
@@ -535,13 +535,13 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 		a.SMulHiU32(sTmp1, sColsBytes, rdna4.SImm(8))
 		a.SAddCoU32(sTokXLo, sCurXLo, sTmp0)
 		a.SAddCoCiU32(sTokXHi, sCurXHi, sTmp1)
-		for chunk := uint32(0); chunk < 2; chunk++ {
+		for chunk := range uint32(2) {
 			tBase := 8 + chunk*4
 			if chunk > 0 {
 				a.SCmpLeU32(sBatchT, rdna4.SImm(tBase))
 				a.SCBranchSCC1("q8_hi_ld_all_done")
 			}
-			for dt := uint32(0); dt < 4; dt++ {
+			for dt := range uint32(4) {
 				t := tBase + dt
 				if !(chunk == 0 && dt == 0) {
 					a.SCmpLeU32(sBatchT, rdna4.SImm(t))
@@ -554,7 +554,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 			}
 			a.Label(fmt.Sprintf("q8_hi_ld_%d", chunk))
 			a.SWaitLoadCnt(0)
-			for dt := uint32(0); dt < 4; dt++ {
+			for dt := range uint32(4) {
 				t := tBase + dt
 				if dt > 0 {
 					a.SCmpLeU32(sBatchT, rdna4.SImm(t))
@@ -626,7 +626,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 		// 3. Software-Pipelined 16-Block (512-Col) Main Loop
 		// =========================================================================
 		a.Label("blk16_loop")
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a.VMovB32(vCurQ0+i, rdna4.VReg(vPrefQ0+i))
 			a.VMovB32(vCurQ1+i, rdna4.VReg(vPrefQ1+i))
 		}
@@ -669,7 +669,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 			a.SWaitLoadCnt(0)
 			a.Label("t1_wait_done")
 
-			for w := uint32(0); w < 4; w++ {
+			for w := range uint32(4) {
 				emitDecodeWord(w)
 				if w == 0 {
 					a.VDualMulF32(vDot0a, rdna4.VReg(vR0+0), vX0+w*4+0, vDot0b, rdna4.VReg(vR0+1), vX0+w*4+1)
@@ -718,7 +718,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 			emitFMA4Toks(vX1, 0, "m_w3_g0")
 
 			if maxT > 4 {
-				for w := uint32(0); w < 4; w++ {
+				for w := range uint32(4) {
 					emitDecodeWord(w)
 					for tBase := uint32(4); tBase < uint32(maxT); tBase += 4 {
 						emitLoad4Toks(vX0, tBase, w, fmt.Sprintf("f_w%d_g%d", w, tBase))
@@ -760,7 +760,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 	a.VCvtF32F16E64(vCurD0, rdna4.VReg(vCurD0), false)
 	a.VCvtF32F16E64(vCurD1, rdna4.VReg(vCurD1), false)
 	if maxT == 1 {
-		for w := uint32(0); w < 4; w++ {
+		for w := range uint32(4) {
 			emitDecodeWord(w)
 			if w == 0 {
 				a.VDualMulF32(vDot0a, rdna4.VReg(vR0+0), vX0+w*4+0, vDot0b, rdna4.VReg(vR0+1), vX0+w*4+1)
@@ -775,7 +775,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 		a.VDualAddF32(vDot0a, rdna4.VReg(vDot0a), vDot0b, vDot1a, rdna4.VReg(vDot1a), vDot1b)
 		a.VDualFmacF32(0, rdna4.VReg(vCurD0), vDot0a, 1, rdna4.VReg(vCurD1), vDot1a)
 	} else {
-		for w := uint32(0); w < 4; w++ {
+		for w := range uint32(4) {
 			emitDecodeWord(w)
 			for tBase := uint32(0); tBase < uint32(maxT); tBase += 4 {
 				if dynamicT && tBase > 0 {

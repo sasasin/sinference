@@ -544,10 +544,7 @@ func (f *fakePLEBackend) Snapshot() Snapshot {
 
 func (f *fakePLEBackend) ShrinkPLE(deficitMiB uint64) (int, uint64) {
 	f.shrinkPLECalls++
-	want := int((deficitMiB + 127) / 128)
-	if want < 1 {
-		want = 1
-	}
+	want := max(int((deficitMiB+127)/128), 1)
 	if want > f.pleSlabs {
 		want = f.pleSlabs
 	}
@@ -641,7 +638,7 @@ func TestControllerPLEElasticArbitration(t *testing.T) {
 	}
 
 	// 5. Severe SysRAM pressure (deficit exceeds remaining PLE): shrinks PLE then falls through to MoE in same tick!
-	fb.pleSlabs = 2 // 256 MiB
+	fb.pleSlabs = 2       // 256 MiB
 	fb.ramAvailMiB = 3000 // deficit = 1096 MiB -> 256 MiB PLE + 2x512 MiB MoE
 	ctrl.Step(t0.Add(26 * time.Second))
 	if act := ctrl.Step(t0.Add(29 * time.Second)); act != ActionShrinkRAM {

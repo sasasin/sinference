@@ -23,7 +23,7 @@ func u8ToFP16(v uint8) uint16 {
 
 func packGridEntryF16(g uint64) [4]uint32 {
 	var out [4]uint32
-	for w := 0; w < 4; w++ {
+	for w := range 4 {
 		lo := u8ToFP16(uint8((g >> uint(w*16)) & 0xFF))
 		hi := u8ToFP16(uint8((g >> uint(w*16+8)) & 0xFF))
 		out[w] = uint32(lo) | (uint32(hi) << 16)
@@ -33,7 +33,7 @@ func packGridEntryF16(g uint64) [4]uint32 {
 
 func packSignMaskF16(sgn uint8) [4]uint32 {
 	var out [4]uint32
-	for w := 0; w < 4; w++ {
+	for w := range 4 {
 		var m uint32
 		if (sgn>>uint(w*2))&1 != 0 {
 			m |= 0x00008000
@@ -67,7 +67,7 @@ func IQ2XXSGridF16() [256][4]uint32 {
 // SignMaskF16 returns 256 x uvec4 (4 KB) packed FP16 sign bitmasks for 1-load GPU IQ2_S sign flipping.
 func SignMaskF16() [256][4]uint32 {
 	var t [256][4]uint32
-	for s := 0; s < 256; s++ {
+	for s := range 256 {
 		t[s] = packSignMaskF16(uint8(s))
 	}
 	return t

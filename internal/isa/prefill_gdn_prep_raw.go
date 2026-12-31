@@ -18,60 +18,60 @@ import (
 //   - Shrinks code ~5x (~9 KB vs 47.2 KB) and keeps VGPRs at 88 (16 waves/SIMD MAX OCCUPANCY!).
 func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	const (
-		localX    uint32 = 256
-		strideKV  uint16 = 272 // 68 u32 = 136 FP16, 16-B aligned (64 * 272 = 17,408 B)
-		strideT   uint16 = 144 // 36 u32 =  72 FP16, 16-B aligned (64 * 144 =  9,216 B)
-		ldsKV     uint16 = 0
-		ldsT      uint16 = 64 * strideKV       // 17,408
-		ldsC      uint16 = ldsT + 64*strideT   // 26,624 (4 * 256 * 4 = 4,096 B)
-		ldsG      uint16 = ldsC + 4096         // 30,720 (64 * 4 = 256 B)
-		ldsBet    uint16 = ldsG + 256          // 30,976 (64 * 4 = 256 B)
-		ldsBytes  uint32 = uint32(ldsBet) + 256 // 31,232 B <= 32,768 B
+		localX   uint32 = 256
+		strideKV uint16 = 272 // 68 u32 = 136 FP16, 16-B aligned (64 * 272 = 17,408 B)
+		strideT  uint16 = 144 // 36 u32 =  72 FP16, 16-B aligned (64 * 144 =  9,216 B)
+		ldsKV    uint16 = 0
+		ldsT     uint16 = 64 * strideKV        // 17,408
+		ldsC     uint16 = ldsT + 64*strideT    // 26,624 (4 * 256 * 4 = 4,096 B)
+		ldsG     uint16 = ldsC + 4096          // 30,720 (64 * 4 = 256 B)
+		ldsBet   uint16 = ldsG + 256           // 30,976 (64 * 4 = 256 B)
+		ldsBytes uint32 = uint32(ldsBet) + 256 // 31,232 B <= 32,768 B
 	)
 
 	// SGPR layout (SLoadB128 4-SGPR aligned)
 	const (
-		sH                 = 2
-		sChunkC            = 3
-		sQKVLo, sQKVHi     = 4, 5   // 0x00
-		sAlphaLo, sAlphaHi = 6, 7   // 0x08
-		sBetaLo, sBetaHi   = 8, 9   // 0x10
-		sDtLo, sDtHi       = 10, 11 // 0x18
-		sSsmLo, sSsmHi     = 12, 13 // 0x20
-		sWLo, sWHi         = 14, 15 // 0x28
-		sULo, sUHi         = 16, 17 // 0x30
-		sT                 = 18     // 0x58
-		sSubID             = 19     // 0..7
-		sWaveR             = 20     // 0..3
-		sWaveC             = 21     // 0..1
-		sT0                = 22     // c * 64
-		sGIdx              = 23     // h & 15
-		sDtBias            = 24
-		sSsmA              = 25
-		sQKVHeadLo, sQKVHeadHi = 26, 27
-		sDstLo, sDstHi     = 28, 29 // W or U chunk base!
+		sH                       = 2
+		sChunkC                  = 3
+		sQKVLo, sQKVHi           = 4, 5   // 0x00
+		sAlphaLo, sAlphaHi       = 6, 7   // 0x08
+		sBetaLo, sBetaHi         = 8, 9   // 0x10
+		sDtLo, sDtHi             = 10, 11 // 0x18
+		sSsmLo, sSsmHi           = 12, 13 // 0x20
+		sWLo, sWHi               = 14, 15 // 0x28
+		sULo, sUHi               = 16, 17 // 0x30
+		sT                       = 18     // 0x58
+		sSubID                   = 19     // 0..7
+		sWaveR                   = 20     // 0..3
+		sWaveC                   = 21     // 0..1
+		sT0                      = 22     // c * 64
+		sGIdx                    = 23     // h & 15
+		sDtBias                  = 24
+		sSsmA                    = 25
+		sQKVHeadLo, sQKVHeadHi   = 26, 27
+		sDstLo, sDstHi           = 28, 29 // W or U chunk base!
 		sChunkOffLo, sChunkOffHi = 30, 31
-		sTmp0              = 32
-		sTmp1              = 33
-		sSaveExec          = 34
-		sSaveExec2         = 35
-		sLoopBc            = 36
-		sLoopCi            = 37
-		sLoopM             = 38
-		sSubCBaseB         = 39 // (subID & 3) * 1024
-		sFLog2E            = 40
-		sFNegLog2E         = 41
-		sFLn2              = 42
-		sF20               = 43
-		sFNeg1000          = 44
-		sFPosMaxF16        = 45
-		sFNegMaxF16        = 46
-		sEvenMask          = 47 // 0x55555555
-		sOddMask           = 48 // 0xAAAAAAAA
-		sSignBit           = 49 // 0x80000000
-		sFusedConvV        = 50 // Pad0 & 4
-		sPad0              = 51 // 0x60
-		sVInLo, sVInHi     = 52, 53
+		sTmp0                    = 32
+		sTmp1                    = 33
+		sSaveExec                = 34
+		sSaveExec2               = 35
+		sLoopBc                  = 36
+		sLoopCi                  = 37
+		sLoopM                   = 38
+		sSubCBaseB               = 39 // (subID & 3) * 1024
+		sFLog2E                  = 40
+		sFNegLog2E               = 41
+		sFLn2                    = 42
+		sF20                     = 43
+		sFNeg1000                = 44
+		sFPosMaxF16              = 45
+		sFNegMaxF16              = 46
+		sEvenMask                = 47 // 0x55555555
+		sOddMask                 = 48 // 0xAAAAAAAA
+		sSignBit                 = 49 // 0x80000000
+		sFusedConvV              = 50 // Pad0 & 4
+		sPad0                    = 51 // 0x60
+		sVInLo, sVInHi           = 52, 53
 	)
 
 	// VGPR layout (88 VGPRs -> 16 waves/SIMD MAX OCCUPANCY!):
@@ -112,12 +112,12 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.SMovB32(sChunkC, rdna4.RegTTmp7)
 
 	// Load needed kernargs
-	a.SLoadB128(sQKVLo, 0, 0x00)   // QKV, Alpha
-	a.SLoadB128(sBetaLo, 0, 0x10)  // Beta, DtBias
-	a.SLoadB128(sSsmLo, 0, 0x20)   // SSMA, W
-	a.SLoadB64(sULo, 0, 0x30)      // U
-	a.SLoadB32(sT, 0, 0x58)        // T
-	a.SLoadB32(sPad0, 0, 0x60)     // Pad0 (bit 2 = fused Conv1D+SiLU on V!)
+	a.SLoadB128(sQKVLo, 0, 0x00)  // QKV, Alpha
+	a.SLoadB128(sBetaLo, 0, 0x10) // Beta, DtBias
+	a.SLoadB128(sSsmLo, 0, 0x20)  // SSMA, W
+	a.SLoadB64(sULo, 0, 0x30)     // U
+	a.SLoadB32(sT, 0, 0x58)       // T
+	a.SLoadB32(sPad0, 0, 0x60)    // Pad0 (bit 2 = fused Conv1D+SiLU on V!)
 	a.SWaitKMCnt(0)
 	a.SAndB32(sFusedConvV, sPad0, rdna4.SImm(4))
 
@@ -212,7 +212,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.SAddCoCiU32(sQKVHeadHi, sQKVHi, rdna4.SImm(0))
 
 	// Precompute 4 token offsets & masks for rStep = 0, 16, 32, 48 in vT0+4..vT0+11
-	for rs := uint32(0); rs < 4; rs++ {
+	for rs := range uint32(4) {
 		a.VAddNcU32(vT0+0, rdna4.SImm(rs*16), vRow16)
 		a.VAddNcU32(vT0+0, sT0, vT0+0)
 		a.VCmpGtU32(sT, vT0+0)
@@ -222,7 +222,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 		a.VAddNcU32(vT0+4+rs, rdna4.VReg(vT0+0), vColB16)
 	}
 	a.SClause(3)
-	for rs := uint32(0); rs < 4; rs++ {
+	for rs := range uint32(4) {
 		a.GlobalLoadB128(vPref+rs*4, vT0+4+rs, sQKVHeadLo, 0)
 	}
 
@@ -281,13 +281,13 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 
 	// Commit K -> ldsKV (4x DSStoreB128!)
 	a.SWaitLoadCnt(0)
-	for rs := uint32(0); rs < 4; rs++ {
-		for wi := uint32(0); wi < 4; wi++ {
+	for rs := range uint32(4) {
+		for wi := range uint32(4) {
 			a.VAndB32(vPref+rs*4+wi, rdna4.VReg(vT0+8+rs), vPref+rs*4+wi)
 		}
 	}
 	a.SClause(3)
-	for rs := uint32(0); rs < 4; rs++ {
+	for rs := range uint32(4) {
 		a.DSStoreB128(vSmWrKV, vPref+rs*4, ldsKV+uint16(rs*16)*strideKV)
 	}
 	a.SWaitDSCnt(0)
@@ -327,7 +327,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 		a.VLshlrevB32(vT0+1, rdna4.SImm(2), vT0+1)
 		a.VAddNcU32(vT0+0, rdna4.VReg(vT0+0), vT0+1)
 		baseOff := ldsT + dstR*16*strideT + dstC*32
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.VMovB32(vT0+2, rdna4.VReg(vAcc+e))
 			if neg {
 				a.VXorB32(vT0+2, sSignBit, vT0+2)
@@ -340,7 +340,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 		}
 		a.SAndSaveExecB32(sSaveExec, sEvenMask)
 		a.SClause(7)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.DSStoreB32(vT0+0, vT0+8+e, baseOff+uint16(e)*strideT)
 		}
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
@@ -352,7 +352,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	// Preload G[i] & beta[i] for e=0..7 into vPref[0..7], vPref[8..15] (dead now!)
 	a.VLshlrevB32(vT0+0, rdna4.SImm(2), vRiBase)
 	a.SClause(15)
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		a.DSLoadB32(vPref+e, vT0+0, ldsG+uint16(e*4))
 		a.DSLoadB32(vPref+8+e, vT0+0, ldsBet+uint16(e*4))
 	}
@@ -363,7 +363,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.SCBranchSCC0("done_tril")
 	a.Label("tril_loop")
 
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		a.VMovB32(vAcc+e, rdna4.SImm(0))
 	}
 	// vT0+0 = vSmRdKV_B + sLoopBc * 16 * 272
@@ -375,7 +375,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.DSLoadB128(vMA+0, vSmRdKV_A, ldsKV)
 	a.DSLoadB128(vB0, vT0+0, ldsKV)
 	a.SWaitDSCnt(0)
-	for ks := uint32(0); ks < 8; ks++ {
+	for ks := range uint32(8) {
 		curA, curB := uint32(vMA+0), uint32(vB0)
 		nxtA, nxtB := uint32(vMA+4), uint32(vB1)
 		if ks&1 == 1 {
@@ -397,12 +397,12 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.SLshlB32(sTmp0, sLoopBc, rdna4.SImm(4)) // bc * 16
 	a.VAddNcU32(vT0+1, sTmp0, vRnLane)        // j
 	a.VLshlrevB32(vT0+2, rdna4.SImm(2), vT0+1)
-	a.DSLoadB32(vT0+3, vT0+2, ldsG) // G[j]
+	a.DSLoadB32(vT0+3, vT0+2, ldsG)           // G[j]
 	a.SLshlB32(sTmp1, sLoopBc, rdna4.SImm(5)) // bc * 32 B col offset in ldsT
 	a.VAddNcU32(vT0+4, sTmp1, vTWrBase)
 	a.SWaitDSCnt(0)
 
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		a.VAddNcU32(vT0+5, rdna4.SImm(e), vRiBase) // i
 		a.VCmpLtU32(rdna4.VReg(vT0+1), vT0+5)      // j < i (keep = i > j)
 		a.SMovB32(sSaveExec2, rdna4.RegVccLo)
@@ -421,7 +421,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	}
 	a.SAndSaveExecB32(sSaveExec, sEvenMask)
 	a.SClause(7)
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		a.DSStoreB32(vT0+4, vAcc+e, ldsT+uint16(e)*strideT)
 	}
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
@@ -461,7 +461,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 
 	// Lanes 0..15 hold T[0..15, j] in vMA[0..15], initialized to I_16
 	a.VMovB32Lit(vT0+12, 0x3F800000) // 1.0f
-	for m := uint32(0); m < 16; m++ {
+	for m := range uint32(16) {
 		a.VCmpEqU32(rdna4.SImm(m), vLane)
 		a.VCndMaskB32E64(vMA+m, rdna4.SImm(0), rdna4.VReg(vT0+12), rdna4.RegVccLo)
 	}
@@ -497,7 +497,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.SMovB32(rdna4.RegExecLo, sSaveExec2)
 
 	// Pack all 16 rows vMA[0..15] -> 16 DSStoreB32s in ONE SClause(15) directly into ldsT!
-	for m := uint32(0); m < 16; m++ {
+	for m := range uint32(16) {
 		gdnEmitClampF16(a, vMA+m, sFNegMaxF16, sFPosMaxF16)
 		a.VMovB32DPP(vT0+1, vMA+m, rdna4.DPPQuadPerm(1, 0, 3, 2))
 		a.VCvtF16F32E64(vT0+2, rdna4.VReg(vMA+m))
@@ -510,7 +510,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.SMovB32Lit(sTmp0, 0x00005555) // even lanes 0,2,4,6,8,10,12,14
 	a.SAndSaveExecB32(sSaveExec, sTmp0)
 	a.SClause(15)
-	for m := uint32(0); m < 16; m++ {
+	for m := range uint32(16) {
 		a.DSStoreB32(vT0+0, vMA+m, ldsT+uint16(m)*strideT)
 	}
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
@@ -524,20 +524,20 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.VLshlrevB32(vT0+14, rdna4.SImm(4), vT0+14) // colB16 (0..240)
 	a.VMadU32U24Lit(vT0+14, rdna4.VReg(vT0+15), uint32(strideKV), rdna4.VReg(vT0+14))
 	a.VLshlrevB32(vT0+0, rdna4.SImm(2), vT0+15) // row8 * 4
-	for pass := uint32(0); pass < 2; pass++ {
+	for pass := range uint32(2) {
 		pRow := uint16(pass * 8)
 		a.SClause(11)
-		for rs := uint32(0); rs < 4; rs++ {
+		for rs := range uint32(4) {
 			a.DSLoadB128(vPref+rs*4, vT0+14, ldsKV+(pRow+uint16(rs*16))*strideKV)
 			a.DSLoadB32(vT0+4+rs, vT0+0, ldsG+(pRow+uint16(rs*16))*4)
 			a.DSLoadB32(vT0+8+rs, vT0+0, ldsBet+(pRow+uint16(rs*16))*4)
 		}
 		a.SWaitDSCnt(0)
-		for rs := uint32(0); rs < 4; rs++ {
+		for rs := range uint32(4) {
 			a.VMulF32(vT0+4+rs, sFLog2E, vT0+4+rs)
 			a.VExpF32(vT0+4+rs, rdna4.VReg(vT0+4+rs))
 			a.VMulF32(vT0+4+rs, rdna4.VReg(vT0+8+rs), vT0+4+rs)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				r := vPref + rs*4 + wi
 				a.VCvtF32F16E64(vT0+12, rdna4.VReg(r), false)
 				a.VCvtF32F16E64(vT0+13, rdna4.VReg(r), true)
@@ -551,7 +551,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 			}
 		}
 		a.SClause(3)
-		for rs := uint32(0); rs < 4; rs++ {
+		for rs := range uint32(4) {
 			a.DSStoreB128(vT0+14, vPref+rs*4, ldsKV+(pRow+uint16(rs*16))*strideKV)
 		}
 		a.SWaitDSCnt(0)
@@ -563,7 +563,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	// Helper: WMMA on ldsT blocks (rA,cA) @ (rB,cB) -> vAcc (zero-stall transposed B!)
 	emitTWmma := func(rA, cA, rB, cB uint16, zeroAcc bool) {
 		if zeroAcc {
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.VMovB32(vAcc+e, rdna4.SImm(0))
 			}
 		}
@@ -581,7 +581,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 		a.VLshlAddU32(vT0+0, rdna4.VReg(vRmBase), rdna4.SImm(4), rdna4.VReg(vRnLane))
 		a.VLshlAddU32(vT0+0, rdna4.VReg(vT0+0), rdna4.SImm(2), sSubCBaseB)
 		a.SClause(7)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.DSStoreB32(vT0+0, vAcc+e, ldsC+uint16(e*64))
 		}
 	}
@@ -597,7 +597,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 		a.SAndB32(sTmp0, sSubID, rdna4.SImm(1)) // blC (0 or 1)
 		a.SLshlB32(sTmp0, sTmp0, rdna4.SImm(5)) // blC * 32 B
 		a.SAddCoU32(sTmp1, sTmp1, sTmp0)
-		for e := uint32(0); e < 4; e++ {
+		for e := range uint32(4) {
 			a.VAddNcU32Lit(vT0+0, e*32, vLane)
 			a.VLshlAddU32(vT0+1, rdna4.VReg(vT0+0), rdna4.SImm(3), sSubCBaseB)
 			a.DSLoadB64(vT0+2, vT0+1, ldsC)
@@ -717,7 +717,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	// =========================================================================
 	// Load all 4 mA[0..3] from ldsT ONCE (reused for BOTH W and U_tilde!!)
 	a.SClause(3)
-	for kb := uint32(0); kb < 4; kb++ {
+	for kb := range uint32(4) {
 		a.DSLoadB128(vMA+kb*4, vSmRdT_W, ldsT+uint16(kb*32))
 	}
 	a.SWaitDSCnt(0)
@@ -726,8 +726,8 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 		a.SAddCoU32(sDstLo, sBaseLo, sChunkOffLo)
 		a.SAddCoCiU32(sDstHi, sBaseHi, sChunkOffHi)
 
-		for nLoc := uint32(0); nLoc < 4; nLoc++ {
-			for e := uint32(0); e < 8; e++ {
+		for nLoc := range uint32(4) {
+			for e := range uint32(8) {
 				a.VMovB32(vAcc+e, rdna4.SImm(0))
 			}
 			nOff := uint16(nLoc * 32)
@@ -735,7 +735,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 			a.SClause(3)
 			gdnEmitLoadTransposedF16Issues(a, vB0, vSmTransKV, ldsKV+nOff, strideKV)
 			a.SWaitDSCnt(0)
-			for kb := uint32(0); kb < 4; kb++ {
+			for kb := range uint32(4) {
 				curB, nxtB := uint32(vB0), uint32(vB1)
 				if kb&1 == 1 {
 					curB, nxtB = vB1, vB0
@@ -753,7 +753,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 				}
 			}
 			// Pack & store 8 rows -> GlobalStoreB32NT on even lanes (1 EXEC toggle vs 8!)
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.VMovB32(vT0+0, rdna4.VReg(vAcc+e))
 				gdnEmitClampF16(a, vT0+0, sFNegMaxF16, sFPosMaxF16)
 				a.VMovB32DPP(vT0+1, vT0+0, rdna4.DPPQuadPerm(1, 0, 3, 2))
@@ -763,7 +763,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 			}
 			a.SAndSaveExecB32(sSaveExec, sEvenMask)
 			a.SClause(7)
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.GlobalStoreB32Ex(vDstOff0, vT0+8+e, sDstLo, int32(e*256+nLoc*32), rdna4.THStoreNT, rdna4.ScopeCU)
 			}
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
@@ -792,7 +792,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sQKVHeadLo, sQKVLo, sTmp0)
 	a.SAddCoCiU32(sQKVHeadHi, sQKVHi, rdna4.SImm(0))
 	a.Label("v_src_done")
-	for rs := uint32(0); rs < 4; rs++ {
+	for rs := range uint32(4) {
 		a.VAddNcU32(vT0+0, rdna4.SImm(rs*16), vRow16)
 		a.VAddNcU32(vT0+0, sT0, vT0+0)
 		a.VCmpGtU32(sT, vT0+0)
@@ -802,7 +802,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 		a.VAddNcU32(vT0+4+rs, rdna4.VReg(vT0+0), vColB16)
 	}
 	a.SClause(3)
-	for rs := uint32(0); rs < 4; rs++ {
+	for rs := range uint32(4) {
 		a.GlobalLoadB128Ex(vPref+rs*4, vT0+4+rs, sQKVHeadLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	}
 
@@ -817,7 +817,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	// Wait for raw V loads, store raw V into ldsKV, and stage 3 F32 halo rows (t0-3..t0-1) into dead ldsC!
 	a.SWaitLoadCnt(0)
 	a.SClause(3)
-	for rs := uint32(0); rs < 4; rs++ {
+	for rs := range uint32(4) {
 		a.DSStoreB128(vSmWrKV, vPref+rs*4, ldsKV+uint16(rs*16)*strideKV)
 	}
 	// Load ConvHistAddr -> (sQKVHeadLo:Hi), ConvWAddr -> (sDstLo:Hi)
@@ -861,7 +861,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.VMadU32U24Lit(vT0+2, rdna4.VReg(vRow16), 20480, rdna4.VReg(vColB16))
 	a.GlobalLoadB128(vB0+0, vT0+2, sTmp0, 0)
 	a.SWaitLoadCnt(0)
-	for wi := uint32(0); wi < 4; wi++ {
+	for wi := range uint32(4) {
 		a.VCvtF32F16E64(vAcc+wi*2+0, rdna4.VReg(vB0+wi), false)
 		a.VCvtF32F16E64(vAcc+wi*2+1, rdna4.VReg(vB0+wi), true)
 	}
@@ -876,7 +876,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	// Load beta[0..63] into vT0+8..vT0+11 while waiting for raw V & halo LDS stores!
 	a.VLshlrevB32(vT0+0, rdna4.SImm(2), vRow16)
 	a.SClause(3)
-	for rs := uint32(0); rs < 4; rs++ {
+	for rs := range uint32(4) {
 		a.DSLoadB32(vT0+8+rs, vT0+0, ldsBet+uint16(rs*64))
 	}
 	a.SWaitDSCnt(0)
@@ -890,10 +890,10 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	a.VLshlrevB32(vT0+12, rdna4.SImm(3), vColB16) // col * 16 B (vColB16 = col*2)
 	a.VLshlrevB32(vT0+13, rdna4.SImm(1), vColB16) // col * 4 B (for ldsC)
 	a.SClause(3)
-	for c := uint32(0); c < 4; c++ {
+	for c := range uint32(4) {
 		a.GlobalLoadB128(vAcc+c*4, vT0+12, sDstLo, int32(c*16))
 	}
-	for rs := uint32(0); rs < 4; rs++ {
+	for rs := range uint32(4) {
 		a.VAddNcU32(vT0+1, rdna4.SImm(rs*16), vRow16)
 		a.VAddNcU32(vT0+1, sT0, vT0+1)
 		a.VCmpGtU32(sT, vT0+1)
@@ -907,18 +907,18 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	//            hRegs in dead vPref slots (6,7,10,11,14,15) during rs==0;
 	//            scratch vT0+0..7, vT0+14..15; beta live in vT0+8..11.
 	hRegs := [6]uint32{vPref + 6, vPref + 7, vPref + 10, vPref + 11, vPref + 14, vPref + 15}
-	for cg := uint32(0); cg < 2; cg++ {
+	for cg := range uint32(2) {
 		if cg > 0 {
 			wOff := int32(cg * 64)
 			a.SClause(3)
-			for c := uint32(0); c < 4; c++ {
+			for c := range uint32(4) {
 				a.GlobalLoadB128(vAcc+c*4, vT0+12, sDstLo, wOff+int32(c*16))
 			}
 		}
 
-		for rs := uint32(0); rs < 4; rs++ {
+		for rs := range uint32(4) {
 			// Load 4 taps of 4 FP16 channels (8 B = DSLoadB64) into vT0+0..7
-			for tap := uint32(0); tap < 4; tap++ {
+			for tap := range uint32(4) {
 				if rs == 0 && tap < 3 {
 					dly := 3 - tap
 					a.VCmpLeU32(rdna4.SImm(dly), vRow16)
@@ -939,15 +939,15 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 			// Load pair=0,1 halo cleanly: 6 hRegs hold one pair (3 taps x 2 subC) at a time!
 			yRegs := [4]uint32{vT0 + 14, vT0 + 0, vT0 + 2, vT0 + 4}
 			tmpRegs := [4]uint32{vT0 + 1, vT0 + 3, vT0 + 5, vT0 + 7}
-			for pair := uint32(0); pair < 2; pair++ {
+			for pair := range uint32(2) {
 				if rs == 0 {
 					a.VMadU32U24Lit(vT0+15, rdna4.VReg(vRow16), 512, rdna4.VReg(vT0+13))
-					for tap := uint32(0); tap < 3; tap++ {
+					for tap := range uint32(3) {
 						dly := 3 - tap
 						a.VCmpGtU32(rdna4.SImm(dly), vRow16)
 						a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
 						a.SCBranchExecZ(fmt.Sprintf("vh_p_%d_%d_%d", cg, pair, tap))
-						for subC := uint32(0); subC < 2; subC++ {
+						for subC := range uint32(2) {
 							ch := pair*2 + subC
 							a.DSLoadB32(hRegs[tap*2+subC], vT0+15, ldsC+uint16(tap*512+(cg*4+ch)*4))
 						}
@@ -956,10 +956,10 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 					}
 					a.SWaitDSCnt(0)
 				}
-				for subC := uint32(0); subC < 2; subC++ {
+				for subC := range uint32(2) {
 					ch := pair*2 + subC
 					yR := yRegs[ch]
-					for tap := uint32(0); tap < 4; tap++ {
+					for tap := range uint32(4) {
 						a.VCvtF32F16E64(vT0+15, rdna4.VReg(vT0+tap*2+pair), subC == 1)
 						if rs == 0 && tap < 3 {
 							dly := 3 - tap
@@ -976,27 +976,27 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 			}
 
 			// Horizontally interleaved 4-channel SiLU * beta -> clamp -> RNE f16 -> pack into vPref!
-			for ch := uint32(0); ch < 4; ch++ {
+			for ch := range uint32(4) {
 				a.VMulF32(tmpRegs[ch], sFNegLog2E, yRegs[ch])
 			}
-			for ch := uint32(0); ch < 4; ch++ {
+			for ch := range uint32(4) {
 				a.VExpF32(tmpRegs[ch], rdna4.VReg(tmpRegs[ch]))
 			}
-			for ch := uint32(0); ch < 4; ch++ {
+			for ch := range uint32(4) {
 				a.VAddF32(tmpRegs[ch], rdna4.SFltPos1, tmpRegs[ch])
 			}
-			for ch := uint32(0); ch < 4; ch++ {
+			for ch := range uint32(4) {
 				a.VRcpF32(tmpRegs[ch], rdna4.VReg(tmpRegs[ch]))
 			}
-			for ch := uint32(0); ch < 4; ch++ {
+			for ch := range uint32(4) {
 				a.VMulF32(yRegs[ch], rdna4.VReg(yRegs[ch]), tmpRegs[ch])
 			}
-			for ch := uint32(0); ch < 4; ch++ {
+			for ch := range uint32(4) {
 				a.VMulF32(yRegs[ch], rdna4.VReg(yRegs[ch]), vT0+8+rs)
 				gdnEmitClampF16(a, yRegs[ch], sFNegMaxF16, sFPosMaxF16)
 				a.VCvtF16F32E64(yRegs[ch], rdna4.VReg(yRegs[ch]))
 			}
-			for pair := uint32(0); pair < 2; pair++ {
+			for pair := range uint32(2) {
 				a.VPackB32F16(vPref+rs*4+cg*2+pair, rdna4.VReg(yRegs[pair*2+0]), rdna4.VReg(yRegs[pair*2+1]))
 			}
 		}
@@ -1009,16 +1009,16 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	// Scale V by beta[i] (zero if ti >= T) -> 4x DSStoreB128 into ldsKV!
 	a.VLshlrevB32(vT0+0, rdna4.SImm(2), vRow16)
 	a.SClause(3)
-	for rs := uint32(0); rs < 4; rs++ {
+	for rs := range uint32(4) {
 		a.DSLoadB32(vT0+4+rs, vT0+0, ldsBet+uint16(rs*64))
 	}
 	a.SWaitLoadCntDSCnt(0, 0)
-	for rs := uint32(0); rs < 4; rs++ {
+	for rs := range uint32(4) {
 		a.VAddNcU32(vT0+1, rdna4.SImm(rs*16), vRow16)
 		a.VAddNcU32(vT0+1, sT0, vT0+1)
 		a.VCmpGtU32(sT, vT0+1)
 		a.VCndMaskB32E64(vT0+4+rs, rdna4.SImm(0), rdna4.VReg(vT0+4+rs), rdna4.RegVccLo)
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			r := vPref + rs*4 + wi
 			a.VCvtF32F16E64(vT0+12, rdna4.VReg(r), false)
 			a.VCvtF32F16E64(vT0+13, rdna4.VReg(r), true)
@@ -1033,7 +1033,7 @@ func BuildGDNChunkPrepF16RawSpec() rdna4.KernelSpec {
 	}
 	a.Label("v_store_lds")
 	a.SClause(3)
-	for rs := uint32(0); rs < 4; rs++ {
+	for rs := range uint32(4) {
 		a.DSStoreB128(vSmWrKV, vPref+rs*4, ldsKV+uint16(rs*16)*strideKV)
 	}
 	a.SWaitDSCnt(0)
@@ -1195,7 +1195,7 @@ func BuildPrefillGDNConvL2F16RawSpec() rdna4.KernelSpec {
 	a.SAddCoCiU32(sTmp1, sTmp1, rdna4.SImm(0))
 	a.GlobalLoadB64Ex(vRaw+4, vChF16B, sTmp0, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.SWaitLoadCnt(0)
-	for w := uint32(0); w < 2; w++ {
+	for w := range uint32(2) {
 		a.VCvtF32F16E64(vWin0+w*2+0, rdna4.VReg(vRaw+0+w), false)
 		a.VCvtF32F16E64(vWin0+w*2+1, rdna4.VReg(vRaw+0+w), true)
 		a.VCvtF32F16E64(vWin1+w*2+0, rdna4.VReg(vRaw+2+w), false)
@@ -1207,41 +1207,41 @@ func BuildPrefillGDNConvL2F16RawSpec() rdna4.KernelSpec {
 
 	// Helper: horizontally interleaved Conv1D + SiLU across 4 channels from vRawBase[0..1]
 	emitStep4 := func(vRawBase uint32) {
-		for w := uint32(0); w < 2; w++ {
+		for w := range uint32(2) {
 			a.VCvtF32F16E64(vT3+w*2+0, rdna4.VReg(vRawBase+w), false)
 			a.VCvtF32F16E64(vT3+w*2+1, rdna4.VReg(vRawBase+w), true)
 		}
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			a.VMulF32(vY+c, rdna4.VReg(vW+c*4+0), vWin0+c)
 		}
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			a.VFmacF32(vY+c, rdna4.VReg(vW+c*4+1), vWin1+c)
 		}
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			a.VFmacF32(vY+c, rdna4.VReg(vW+c*4+2), vWin2+c)
 		}
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			a.VFmacF32(vY+c, rdna4.VReg(vW+c*4+3), vT3+c)
 		}
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			a.VMovB32(vWin0+c, rdna4.VReg(vWin1+c))
 			a.VMovB32(vWin1+c, rdna4.VReg(vWin2+c))
 			a.VMovB32(vWin2+c, rdna4.VReg(vT3+c))
 		}
 		// Interleaved SiLU across 4 channels
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			a.VMulF32(vS+c, sFNegLog2E, vY+c)
 		}
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			a.VExpF32(vS+c, rdna4.VReg(vS+c))
 		}
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			a.VAddF32(vS+c, rdna4.SFltPos1, vS+c)
 		}
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			a.VRcpF32(vS+c, rdna4.VReg(vS+c))
 		}
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			a.VMulF32(vY+c, rdna4.VReg(vY+c), vS+c)
 		}
 	}
@@ -1263,14 +1263,14 @@ func BuildPrefillGDNConvL2F16RawSpec() rdna4.KernelSpec {
 		a.VAddF32(vSq, sFEps, vSq)
 		a.VSqrtF32(vSq, rdna4.VReg(vSq))
 		gdnEmitExactDiv(a, vSq, rdna4.SFltPos1, vSq, vTmp0, vTmp1, vTmp2)
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			a.VMulF32(vY+c, rdna4.VReg(vY+c), vSq)
 		}
 	}
 
 	// Helper: pack vY[0..3] -> 2 u32 & store NT B64 to sCurOut (+20480 step)
 	emitPackStore4 := func(vDstBase uint32) {
-		for w := uint32(0); w < 2; w++ {
+		for w := range uint32(2) {
 			a.VCvtF16F32E64(vTmp0, rdna4.VReg(vY+w*2+0))
 			a.VCvtF16F32E64(vTmp1, rdna4.VReg(vY+w*2+1))
 			a.VPackB32F16(vDstBase+w, rdna4.VReg(vTmp0), rdna4.VReg(vTmp1))
@@ -1284,7 +1284,7 @@ func BuildPrefillGDNConvL2F16RawSpec() rdna4.KernelSpec {
 	emitLoad4Tokens := func() {
 		a.SMovB32(sTmp0, sCurInLo)
 		a.SMovB32(sTmp1, sCurInHi)
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			if k > 0 {
 				a.SAddCoU32Lit(sTmp0, sTmp0, 20480)
 				a.SAddCoCiU32(sTmp1, sTmp1, rdna4.SImm(0))
@@ -1309,7 +1309,7 @@ func BuildPrefillGDNConvL2F16RawSpec() rdna4.KernelSpec {
 	a.SCBranchSCC0("qk_tail")
 	emitLoad4Tokens()
 	a.SWaitLoadCnt(0)
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		emitStep4(vRaw + k*2)
 		emitL2Norm4()
 		emitPackStore4(vRaw + k*2)
@@ -1339,7 +1339,7 @@ func BuildPrefillGDNConvL2F16RawSpec() rdna4.KernelSpec {
 	a.SCBranchSCC0("v_tail")
 	emitLoad4Tokens()
 	a.SWaitLoadCnt(0)
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		emitStep4(vRaw + k*2)
 		emitPackStore4(vRaw + k*2)
 	}

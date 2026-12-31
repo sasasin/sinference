@@ -8,8 +8,8 @@ import (
 
 	"github.com/sasasin/sinference/internal/elastic"
 	"github.com/sasasin/sinference/internal/engine"
-	"github.com/sasasin/sinference/internal/tokenizer"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
 func TestPhase6ElasticPressureUnloadAndTransparentReload(t *testing.T) {
@@ -25,7 +25,7 @@ func TestPhase6ElasticPressureUnloadAndTransparentReload(t *testing.T) {
 		EngineOpts: engine.Options{
 			Shard1Path:          testShard1,
 			Shard2Path:          testShard2,
-			PLEPath:          testPLE,
+			PLEPath:             testPLE,
 			ProfilePath:         testProfile,
 			KeepVRAMMiB:         2048,
 			MaxVRAMSegments:     4,
@@ -123,7 +123,7 @@ func TestPhase6ExternalVulkanPressureAutoShrinkAndGrow(t *testing.T) {
 		EngineOpts: engine.Options{
 			Shard1Path:          testShard1,
 			Shard2Path:          testShard2,
-			PLEPath:          testPLE,
+			PLEPath:             testPLE,
 			ProfilePath:         testProfile,
 			KeepVRAMMiB:         2048,
 			MaxVRAMSegments:     8,
@@ -181,7 +181,7 @@ func TestPhase6ExternalVulkanPressureAutoShrinkAndGrow(t *testing.T) {
 	defer extCtx.Close()
 
 	var extBufs []*hsa.Buffer
-	for i := 0; i < 8; i++ { // 8 x 512 MiB = 4 GiB real GDDR6 VRAM pressure!
+	for i := range 8 { // 8 x 512 MiB = 4 GiB real GDDR6 VRAM pressure!
 		b, err := extCtx.AllocVRAM(512 << 20)
 		if err != nil {
 			for _, eb := range extBufs {

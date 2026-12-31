@@ -18,31 +18,31 @@ import (
 //   - Parallel 10-lane softmax (emitWave32SumF32 + emitExactFDiv32) + parallel 10-lane Plan scatter.
 func BuildMTPRouterTop10RawSpec() rdna4.KernelSpec {
 	const (
-		sRouterLo, sRouterHi       = 4, 5   // 0x00
-		sXLo, sXHi                 = 6, 7   // 0x08
-		sShWLo, sShWHi             = 8, 9   // 0x10
-		sPlanLo, sPlanHi           = 10, 11 // 0x18
-		sRangesLo, sRangesHi       = 12, 13 // 0x20
-		sExpGULo, sExpGUHi         = 14, 15 // 0x28
-		sExpDnLo, sExpDnHi         = 16, 17 // 0x30
-		sExpGUStrLo, sExpGUStrHi   = 18, 19 // 0x38
-		sExpUpOffLo, sExpUpOffHi   = 20, 21 // 0x40
-		sExpDnStrLo, sExpDnStrHi   = 22, 23 // 0x48
-		sD                         = 24     // 0x50
-		sPad                       = 25     // 0x54
-		sSubID                     = 28
-		sK                         = 29
-		sMaxR                      = 30
-		sSaveExec                  = 31
-		sLog2E                     = 32
-		sNegInf                    = 33
-		sPermX4Lo                  = 34
-		sPermX4Hi                  = 35
-		sPermX8Lo                  = 36
-		sPermX8Hi                  = 37
-		sI                         = 38
-		sWinID                     = 39
-		sCarry                     = 40
+		sRouterLo, sRouterHi     = 4, 5   // 0x00
+		sXLo, sXHi               = 6, 7   // 0x08
+		sShWLo, sShWHi           = 8, 9   // 0x10
+		sPlanLo, sPlanHi         = 10, 11 // 0x18
+		sRangesLo, sRangesHi     = 12, 13 // 0x20
+		sExpGULo, sExpGUHi       = 14, 15 // 0x28
+		sExpDnLo, sExpDnHi       = 16, 17 // 0x30
+		sExpGUStrLo, sExpGUStrHi = 18, 19 // 0x38
+		sExpUpOffLo, sExpUpOffHi = 20, 21 // 0x40
+		sExpDnStrLo, sExpDnStrHi = 22, 23 // 0x48
+		sD                       = 24     // 0x50
+		sPad                     = 25     // 0x54
+		sSubID                   = 28
+		sK                       = 29
+		sMaxR                    = 30
+		sSaveExec                = 31
+		sLog2E                   = 32
+		sNegInf                  = 33
+		sPermX4Lo                = 34
+		sPermX4Hi                = 35
+		sPermX8Lo                = 36
+		sPermX8Hi                = 37
+		sI                       = 38
+		sWinID                   = 39
+		sCarry                   = 40
 	)
 	const (
 		vLid    = 0
@@ -125,7 +125,7 @@ func BuildMTPRouterTop10RawSpec() rdna4.KernelSpec {
 	// Step 2: Load 512 logits into vLog[0..15] via 4x GlobalLoadB128 (SClause(3)).
 	a.VLshlrevB32(vOff, rdna4.SImm(4), vLane)
 	a.SClause(3)
-	for g := uint32(0); g < 4; g++ {
+	for g := range uint32(4) {
 		a.GlobalLoadB128(vLog0+g*4, vOff, sRouterLo, int32(g*32*16))
 	}
 	a.SWaitLoadCnt(0)
@@ -167,7 +167,7 @@ func BuildMTPRouterTop10RawSpec() rdna4.KernelSpec {
 	a.VCndMaskB32E64(vMyTopI, rdna4.VReg(vMyTopI), rdna4.VReg(vT0), rdna4.RegVccLo)
 
 	// Mask out winID across all 16 logits.
-	for e := uint32(0); e < 16; e++ {
+	for e := range uint32(16) {
 		g := e / 4
 		c := e % 4
 		a.VLshlrevB32(vT1, rdna4.SImm(2), vLane)
@@ -231,7 +231,7 @@ func BuildMTPRouterTop10RawSpec() rdna4.KernelSpec {
 	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
 	a.VMovB32(vOff, rdna4.SImm(0))
 	a.SClause(7)
-	for s := uint32(0); s < 8; s++ {
+	for s := range uint32(8) {
 		a.DSLoadB32(vDot0+s, vOff, uint16(s*4))
 	}
 	a.SWaitDSCnt(0)
@@ -354,99 +354,96 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 		ldsSubIdx = allocLDS(maxSlots * 4)
 		ldsHitEid = allocLDS(((maxSlots + 3) &^ 3) * 4)
 	}
-	totalLDS := align16(ldsOff)
-	if totalLDS < 256 {
-		totalLDS = 256
-	}
+	totalLDS := max(align16(ldsOff), 256)
 
 	const (
-		sRouterLo, sRouterHi   = 4, 5   // 0x00
-		sShDotLo, sShDotHi     = 6, 7   // 0x08
-		sExpTabLo, sExpTabHi   = 8, 9   // 0x10
-		sPlanLo, sPlanHi       = 10, 11 // 0x18
-		sRedLo, sRedHi         = 12, 13 // 0x20
-		sRangeLo, sRangeHi     = 14, 15 // 0x28
-		sHdrLo, sHdrHi         = 16, 17 // 0x30
-		sOutLo, sOutHi         = 18, 19 // 0x38
-		sBatchT                = 20     // 0x40
-		sFlags                 = 21     // 0x44
-		sXLo, sXHi             = 22, 23 // 0x48
-		sXHostLo, sXHostHi     = 24, 25 // 0x50
-		sWinSeqLo, sWinSeqHi   = 26, 27 // 0x58
-		sSubID                 = 28
-		sDynT                  = 29
-		sTotalSlots            = 30
-		sNumPairs              = 31
-		sNextSeq               = 32
-		sMissCnt               = 33
-		sSaveExec              = 34
-		sSaveExec2             = 35
-		sPermX4Lo              = 36
-		sPermX4Hi              = 37
-		sPermX8Lo              = 38
-		sPermX8Hi              = 39
-		sHi16Mask              = 40
-		sLog2E                 = 41
-		sNegInf                = 42
-		sTmp0                  = 43
-		sTmp1                  = 44
-		sTmp2                  = 45
-		sTmp3                  = 46
-		sLoop0                 = 47
-		sLoop1                 = 48
-		sK                     = 49
-		sIsSparse              = 50
-		sIsIndirect            = 51
-		sIsFastPacked          = 52
-		sIsLastLayer           = 53
-		sLayerTag              = 54
-		sUseWinSeq             = 55
-		sMaxGTT                = 56
-		sHasWinSeqPtr          = 57
-		sHasXPtr               = 58
-		sHasXHostPtr           = 59
-		sLo16Sum               = 60
-		sWaveTot               = 61
-		sWinID                 = 62
-		sMaxR                  = 63
-		sTotHits               = 64
-		sNumUniq               = 65
-		sPromoted              = 66
-		sAlready               = 67
-		sMissCntF              = 68
-		sZeroDyn               = 69
-		sHasMissF              = 70
-		sEndWords              = 71
-		sNLines                = 72
-		sRowBase               = 73
-		sPacked                = 74
-		sFastIdx               = 75
-		sHOff                  = 76
-		sMOff                  = 77
-		sUOff                  = 78
+		sRouterLo, sRouterHi = 4, 5   // 0x00
+		sShDotLo, sShDotHi   = 6, 7   // 0x08
+		sExpTabLo, sExpTabHi = 8, 9   // 0x10
+		sPlanLo, sPlanHi     = 10, 11 // 0x18
+		sRedLo, sRedHi       = 12, 13 // 0x20
+		sRangeLo, sRangeHi   = 14, 15 // 0x28
+		sHdrLo, sHdrHi       = 16, 17 // 0x30
+		sOutLo, sOutHi       = 18, 19 // 0x38
+		sBatchT              = 20     // 0x40
+		sFlags               = 21     // 0x44
+		sXLo, sXHi           = 22, 23 // 0x48
+		sXHostLo, sXHostHi   = 24, 25 // 0x50
+		sWinSeqLo, sWinSeqHi = 26, 27 // 0x58
+		sSubID               = 28
+		sDynT                = 29
+		sTotalSlots          = 30
+		sNumPairs            = 31
+		sNextSeq             = 32
+		sMissCnt             = 33
+		sSaveExec            = 34
+		sSaveExec2           = 35
+		sPermX4Lo            = 36
+		sPermX4Hi            = 37
+		sPermX8Lo            = 38
+		sPermX8Hi            = 39
+		sHi16Mask            = 40
+		sLog2E               = 41
+		sNegInf              = 42
+		sTmp0                = 43
+		sTmp1                = 44
+		sTmp2                = 45
+		sTmp3                = 46
+		sLoop0               = 47
+		sLoop1               = 48
+		sK                   = 49
+		sIsSparse            = 50
+		sIsIndirect          = 51
+		sIsFastPacked        = 52
+		sIsLastLayer         = 53
+		sLayerTag            = 54
+		sUseWinSeq           = 55
+		sMaxGTT              = 56
+		sHasWinSeqPtr        = 57
+		sHasXPtr             = 58
+		sHasXHostPtr         = 59
+		sLo16Sum             = 60
+		sWaveTot             = 61
+		sWinID               = 62
+		sMaxR                = 63
+		sTotHits             = 64
+		sNumUniq             = 65
+		sPromoted            = 66
+		sAlready             = 67
+		sMissCntF            = 68
+		sZeroDyn             = 69
+		sHasMissF            = 70
+		sEndWords            = 71
+		sNLines              = 72
+		sRowBase             = 73
+		sPacked              = 74
+		sFastIdx             = 75
+		sHOff                = 76
+		sMOff                = 77
+		sUOff                = 78
 	)
 
 	const (
-		vLid       = 0
-		vLane      = 1
-		vFenceAcc  = 2
-		vT0        = 3
-		vT1        = 4
-		vT2        = 5
-		vT3        = 6
-		vT4        = 7
-		vT5        = 8
-		vT6        = 9
-		vT7        = 10
-		vBestV     = 11
-		vBestID    = 12
-		vMyTopV    = 13
-		vMyTopI    = 14
-		vOff       = 15
+		vLid      = 0
+		vLane     = 1
+		vFenceAcc = 2
+		vT0       = 3
+		vT1       = 4
+		vT2       = 5
+		vT3       = 6
+		vT4       = 7
+		vT5       = 8
+		vT6       = 9
+		vT7       = 10
+		vBestV    = 11
+		vBestID   = 12
+		vMyTopV   = 13
+		vMyTopI   = 14
+		vOff      = 15
 		// vLog0..vLog0+15 = 16..31 (reused in Step 2..3 for dedup/scatter/vec4 copy!)
-		vLog0      = 16
-		vB0        = 32 // 32..35 (4-aligned B128 temp)
-		vB1        = 36 // 36..39 (4-aligned B128/B64 temp)
+		vLog0 = 16
+		vB0   = 32 // 32..35 (4-aligned B128 temp)
+		vB1   = 36 // 36..39 (4-aligned B128/B64 temp)
 		// Step 2 dedup state (disjoint from Step 1 vLog0..vLog0+15)
 		vLeader    = 16
 		vSub       = 17
@@ -583,7 +580,7 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 	a.VLshlrevB32(vOff, rdna4.SImm(4), vLane)
 	a.VAddNcU32(vOff, sTmp0, vOff)
 	a.SClause(3)
-	for g := uint32(0); g < 4; g++ {
+	for g := range uint32(4) {
 		a.GlobalLoadB128(vLog0+g*4, vOff, sRouterLo, int32(g*512))
 	}
 	a.SWaitLoadCnt(0)
@@ -626,7 +623,7 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
 	// Mask out winID
-	for e := uint32(0); e < 16; e++ {
+	for e := range uint32(16) {
 		g := e / 4
 		c := e % 4
 		a.VLshlrevB32(vT1, rdna4.SImm(2), vLane)
@@ -958,7 +955,7 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 		a.VMovB32(vOff, sTmp3)
 		a.DSLoadB128(vB0, vOff, ldsHitEid)
 		a.SWaitDSCnt(0)
-		for u := uint32(0); u < 4; u++ {
+		for u := range uint32(4) {
 			a.VMovB32(vT3, sLoop0)
 			if u > 0 {
 				a.VAddNcU32(vT3, rdna4.SImm(u), vT3)
@@ -1003,7 +1000,7 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 		a.VMovB32(vOff, sTmp3)
 		a.DSLoadB128(vB0, vOff, ldsHitEid)
 		a.SWaitDSCnt(0)
-		for u := uint32(0); u < 4; u++ {
+		for u := range uint32(4) {
 			a.VMovB32(vT3, sLoop0)
 			if u > 0 {
 				a.VAddNcU32(vT3, rdna4.SImm(u), vT3)
@@ -1161,7 +1158,7 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 		a.SMovB32(sTotHits, rdna4.SImm(0))
 		a.SMovB32(sMissCnt, rdna4.SImm(0))
 		a.SMovB32(sNumUniq, rdna4.SImm(0))
-		for w := uint32(0); w < dedupWaves; w++ {
+		for w := range dedupWaves {
 			a.VMovB32(vOff, rdna4.SImm(0))
 			a.SClause(2)
 			a.DSLoadB32(vT0, vOff, ldsWaveTot+uint16(w*4))

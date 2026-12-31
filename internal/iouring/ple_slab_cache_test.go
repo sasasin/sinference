@@ -52,12 +52,12 @@ func TestPLESlabCacheBasicShrinkGrowAndRace(t *testing.T) {
 
 	// Concurrent RLock readers (-race check!)
 	var wg sync.WaitGroup
-	for w := 0; w < 8; w++ {
+	for w := range 8 {
 		wg.Add(1)
 		go func(wid int) {
 			defer wg.Done()
 			dst := make([]byte, sb)
-			for r := 0; r < 5; r++ {
+			for range 5 {
 				for i := uint64(1); i <= 500; i++ {
 					sc.mu.RLock()
 					ok2 := sc.pool2.lookupRLocked(i*13, dst)
@@ -276,7 +276,7 @@ func TestPLEReaderReadSetsAndReadSetsCompactBitExact(t *testing.T) {
 			headSizes := make([]uint64, 16)
 			headOffsets := make([]uint64, 16)
 			perHead := numRows / 16
-			for h := 0; h < 16; h++ {
+			for h := range 16 {
 				headSizes[h] = perHead - uint64(h*7)
 				headOffsets[h] = uint64(h) * perHead
 			}
@@ -297,10 +297,10 @@ func TestPLEReaderReadSetsAndReadSetsCompactBitExact(t *testing.T) {
 			keys2 := make([]uint64, T)
 			keys3 := make([]uint64, T)
 			allRows := make([]uint64, T*16)
-			for i := 0; i < T; i++ {
+			for i := range T {
 				keys2[i] = uint64((i%60)*999983 + 12345)
 				keys3[i] = uint64((i%80)*777767 + 54321)
-				for h := 0; h < 8; h++ {
+				for h := range 8 {
 					allRows[i*16+h] = headOffsets[h] + (keys2[i] % headSizes[h])
 				}
 				for h := 8; h < 16; h++ {
@@ -322,7 +322,7 @@ func TestPLEReaderReadSetsAndReadSetsCompactBitExact(t *testing.T) {
 			if uCnt1 != (60+80)*8 || len(mapIdx1) != T*16 {
 				t.Fatalf("unexpected cold ReadSetsCompact counts: uCnt=%d len(mapIdx)=%d", uCnt1, len(mapIdx1))
 			}
-			for i := 0; i < T*16; i++ {
+			for i := range T * 16 {
 				u := int(mapIdx1[i])
 				if !bytes.Equal(uRaw1[u*int(rb):(u+1)*int(rb)], ref[i*int(rb):(i+1)*int(rb)]) {
 					t.Fatalf("cold ReadSetsCompact row %d mismatch", i)
@@ -334,7 +334,7 @@ func TestPLEReaderReadSetsAndReadSetsCompactBitExact(t *testing.T) {
 			if err != nil {
 				t.Fatalf("warm ReadSetsCompact: %v", err)
 			}
-			for i := 0; i < T*16; i++ {
+			for i := range T * 16 {
 				u := int(mapIdx2[i])
 				if !bytes.Equal(uRaw2[u*int(rb):(u+1)*int(rb)], ref[i*int(rb):(i+1)*int(rb)]) {
 					t.Fatalf("warm ReadSetsCompact row %d mismatch", i)
@@ -363,10 +363,10 @@ func TestPLEReaderReadSetsAndReadSetsCompactBitExact(t *testing.T) {
 				staged.Release()
 				t.Fatalf("SetMap len=%d, want %d", len(staged.SetMap), T*2)
 			}
-			for tok := 0; tok < T; tok++ {
+			for tok := range T {
 				s2 := int(staged.SetMap[tok*2+0])
 				s3 := int(staged.SetMap[tok*2+1])
-				for h := 0; h < 8; h++ {
+				for h := range 8 {
 					u := s2*8 + h
 					if !bytes.Equal(staged.UniqRaw[u*int(rb):(u+1)*int(rb)], ref[(tok*16+h)*int(rb):(tok*16+h+1)*int(rb)]) {
 						staged.Release()
@@ -412,7 +412,7 @@ func TestPLEReaderReadSetsAndReadSetsCompactBitExact(t *testing.T) {
 			mixK2 := make([]uint64, decT)
 			mixK3 := make([]uint64, decT)
 			mixRows := make([]uint64, decT*16)
-			for i := 0; i < decT; i++ {
+			for i := range decT {
 				if i%2 == 0 {
 					mixK2[i] = keys2[i]
 					mixK3[i] = keys3[i]
@@ -420,7 +420,7 @@ func TestPLEReaderReadSetsAndReadSetsCompactBitExact(t *testing.T) {
 					mixK2[i] = uint64(0x123456789 + i*997)
 					mixK3[i] = uint64(0x987654321 + i*991)
 				}
-				for h := 0; h < 8; h++ {
+				for h := range 8 {
 					mixRows[i*16+h] = headOffsets[h] + (mixK2[i] % headSizes[h])
 				}
 				for h := 8; h < 16; h++ {

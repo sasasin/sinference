@@ -43,13 +43,13 @@ func benchPM4(t *testing.T, ctx *hsa.Context, q *hsa.Queue, rec *hsa.PM4Recorder
 	ctx.RecordWriteTimestamp(rec, tsPool, 0)
 	setup()
 	ctx.RecordWriteTimestamp(rec, tsPool, 1)
-	for i := 0; i < warmup; i++ {
+	for range warmup {
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("warmup SubmitAndWait: %v", err)
 		}
 	}
 	samples := make([]float64, reps)
-	for i := 0; i < reps; i++ {
+	for i := range reps {
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("rep %d SubmitAndWait: %v", i, err)
 		}
@@ -402,9 +402,9 @@ func TestProbeIssue135Sub1_ResourceLimits(t *testing.T) {
 		Rows: mvN, Cols: mvK, Scale: 1.0,
 	}
 	for _, mk := range []struct {
-		name string
-		kern *hsa.Kernel
-		gx   uint32
+		name  string
+		kern  *hsa.Kernel
+		gx    uint32
 		bytes float64
 	}{
 		{"Q6K_T1_16R", kQ6K, (mvN + 15) / 16, float64(mvN) * float64(mvK/256) * 210},
@@ -747,7 +747,7 @@ func TestProbeIssue135Sub1_Verify(t *testing.T) {
 			M: s.M, N: s.N, K: s.K, Scale: 1.0,
 		}
 		samples := make([][]float64, len(gemmCfgs))
-		for round := 0; round < 5; round++ {
+		for round := range 5 {
 			for idx, c := range gemmCfgs {
 				// Forward on even rounds, reverse on odd rounds to cancel thermal drift
 				ci := idx
@@ -792,12 +792,12 @@ func TestProbeIssue135Sub1_Verify(t *testing.T) {
 	const mvN, mvK = uint32(10240), uint32(2560)
 	runColdRing := func(label string, kern *hsa.Kernel, gx uint32, bytes float64, lim uint32, isCoop bool) (minUS, medUS float64) {
 		var perSlot []float64
-		for round := 0; round < 3; round++ {
+		for range 3 {
 			rec.Reset()
 			if lim != 0 {
 				rec.SetResourceLimits(lim)
 			}
-			for sl := 0; sl < nSlots; sl++ {
+			for sl := range nSlots {
 				ctx.RecordWriteTimestamp(rec, tsPool, uint32(sl*2))
 				wAddr := wRing.Addr + uint64(sl)*slotBytes
 				if isCoop {
@@ -817,7 +817,7 @@ func TestProbeIssue135Sub1_Verify(t *testing.T) {
 				t.Fatalf("cold %s: %v", label, err)
 			}
 			ts := tsPool.Read(0, nSlots*2)
-			for sl := 0; sl < nSlots; sl++ {
+			for sl := range nSlots {
 				perSlot = append(perSlot, hsa.PM4TicksToUS(ts[sl*2+1]-ts[sl*2]))
 			}
 		}
@@ -972,7 +972,7 @@ func TestProbeIssue135Sub1_DeepDive(t *testing.T) {
 
 	wVals := []uint32{0, 128, 160, 192, 208, 224, 232, 240, 256, 288, 320, 512, 1023}
 	gSamples := make([][]float64, len(wVals))
-	for r := 0; r < 7; r++ {
+	for r := range 7 {
 		for idx := range wVals {
 			ci := idx
 			if r%2 == 1 {
@@ -1008,12 +1008,12 @@ func TestProbeIssue135Sub1_DeepDive(t *testing.T) {
 	mvN, mvK := uint32(10240), uint32(2560)
 	runStrictCold := func(kern *hsa.Kernel, gx uint32, lim uint32) (minUS, medUS float64) {
 		var vals []float64
-		for r := 0; r < 5; r++ {
+		for r := range 5 {
 			rec.Reset()
 			if lim != 0 {
 				rec.SetResourceLimits(lim)
 			}
-			for sl := 0; sl < nSlots; sl++ {
+			for sl := range nSlots {
 				ctx.RecordWriteTimestamp(rec, tsPool, uint32(sl*2))
 				pc := MatVecPushConst{WAddr: wRing.Addr + uint64(sl)*slotBytes, XAddr: mvX.Addr, YAddr: mvY.Addr, Rows: mvN, Cols: mvK, Scale: 1.0}
 				_ = ctx.RecordDispatch(rec, kern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), gx, 1, 1)
@@ -1030,7 +1030,7 @@ func TestProbeIssue135Sub1_DeepDive(t *testing.T) {
 				continue // discard warmup round
 			}
 			ts := tsPool.Read(0, nSlots*2)
-			for sl := 0; sl < nSlots; sl++ {
+			for sl := range nSlots {
 				vals = append(vals, hsa.PM4TicksToUS(ts[sl*2+1]-ts[sl*2]))
 			}
 		}
