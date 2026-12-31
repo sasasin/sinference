@@ -61,7 +61,7 @@ func makeRandGGUFMatrix(t *testing.T, typ gguf.TensorType, rows, cols int, rng *
 			raw[i] = byte(rng.Intn(256))
 		}
 		// Write safe finite non-zero FP16 block scales at the exact header offset of each type.
-		for r := 0; r < rows; r++ {
+		for r := range rows {
 			rowB := raw[r*rb : (r+1)*rb]
 			for off := 0; off < rb; off += bs {
 				d := f32ToF16Bits(float32(0.015 + 0.02*rng.Float64()))
@@ -77,7 +77,7 @@ func makeRandGGUFMatrix(t *testing.T, typ gguf.TensorType, rows, cols int, rng *
 		}
 	}
 	deq := make([]float32, rows*cols)
-	for r := 0; r < rows; r++ {
+	for r := range rows {
 		if err := quant.DequantizeRow(typ, raw[r*rb:(r+1)*rb], deq[r*cols:(r+1)*cols]); err != nil {
 			t.Fatalf("DequantizeRow(%v, row=%d): %v", typ, r, err)
 		}
@@ -90,15 +90,15 @@ func makeRandQ8SoAMatrix(rows, cols int, rng *rand.Rand) ([]byte, []float32) {
 	rowBytes := nb * 34
 	raw := make([]byte, rows*rowBytes)
 	deq := make([]float32, rows*cols)
-	for r := 0; r < rows; r++ {
+	for r := range rows {
 		rowB := raw[r*rowBytes : (r+1)*rowBytes]
 		scBase := rowB[:nb*2]
 		qsBase := rowB[nb*2:]
-		for b := 0; b < nb; b++ {
+		for b := range nb {
 			sc := f32ToF16Bits(float32(0.015 + 0.02*rng.Float64()))
 			scF := f16BitsToF32(sc)
 			binary.LittleEndian.PutUint16(scBase[b*2:b*2+2], sc)
-			for j := 0; j < 32; j++ {
+			for j := range 32 {
 				q := int8(rng.Intn(255) - 127)
 				qsBase[b*32+j] = byte(q)
 				deq[r*cols+b*32+j] = float32(q) * scF
@@ -244,7 +244,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			for _, accum := range []uint32{0, 1} {
 				yS := bY.F32Slice()[:rows]
 				initY := make([]float32, rows)
-				for r := 0; r < rows; r++ {
+				for r := range rows {
 					initY[r] = float32(0.25 * float64(r%5-2))
 					yS[r] = initY[r]
 				}
@@ -262,9 +262,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 					t.Fatal(err)
 				}
 				want := make([]float32, rows)
-				for r := 0; r < rows; r++ {
+				for r := range rows {
 					var s float64
-					for c := 0; c < cols; c++ {
+					for c := range cols {
 						s += float64(deq[r*cols+c]) * float64(xS[c])
 					}
 					v := float32(s) * scale
@@ -330,10 +330,10 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 					t.Fatal(err)
 				}
 				want := make([]float32, bt*rows)
-				for tok := 0; tok < bt; tok++ {
-					for r := 0; r < rows; r++ {
+				for tok := range bt {
+					for r := range rows {
 						var s float64
-						for c := 0; c < cols; c++ {
+						for c := range cols {
 							s += float64(bc.deq[r*cols+c]) * float64(xS[tok*cols+c])
 						}
 						want[tok*rows+r] = float32(s) * 0.5
@@ -406,10 +406,10 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			if qt == gguf.TypeIQ2_S {
 				wantF16X = make([]float32, 2*I)
 			}
-			for tok := 0; tok < 2; tok++ {
-				for r := 0; r < I; r++ {
+			for tok := range 2 {
+				for r := range I {
 					var sg, su, sg16, su16 float64
-					for c := 0; c < D; c++ {
+					for c := range D {
 						xv := float64(xS[tok*D+c])
 						sg += float64(gDeq[r*D+c]) * xv
 						su += float64(uDeq[r*D+c]) * xv
@@ -531,10 +531,10 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			}
 
 			wantUniq := make([]float32, 2*D)
-			for tok := 0; tok < 2; tok++ {
-				for r := 0; r < D; r++ {
+			for tok := range 2 {
+				for r := range D {
 					var s float64
-					for c := 0; c < I; c++ {
+					for c := range I {
 						s += float64(dDeq[r*I+c]) * float64(hidS[tok*I+c])
 					}
 					wantUniq[tok*D+r] = float32(s)
@@ -594,7 +594,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantAcc := make([]float32, 2*D)
-			for r := 0; r < D; r++ {
+			for r := range D {
 				wantAcc[0*D+r] = 0.5*0.2 + 0.6*wantUniq[0*D+r]
 				wantAcc[1*D+r] = 0.25*0.2 + 0.4*wantUniq[1*D+r]
 			}
@@ -647,11 +647,11 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		wF16 := unsafe.Slice((*uint16)(bWF16.Ptr), N*K)
 		wF32 := bWF32.F32Slice()
 
-		for m := 0; m < M; m++ {
+		for m := range M {
 			sc := float32(0.01 + 0.015*rng.Float64())
 			xScR[m] = sc
 			xScB[m] = sc
-			for k := 0; k < K; k++ {
+			for k := range K {
 				q := int8(rng.Intn(255) - 127)
 				xS8[m*K+k] = q
 				v := float32(q) * sc
@@ -659,11 +659,11 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 				xF16[m*K+k] = f32ToF16Bits(v)
 			}
 		}
-		for n := 0; n < N; n++ {
+		for n := range N {
 			sc := float32(0.01 + 0.015*rng.Float64())
 			wScR[n] = sc
 			wScB[n] = sc
-			for k := 0; k < K; k++ {
+			for k := range K {
 				q := int8(rng.Intn(255) - 127)
 				wS8[n*K+k] = q
 				v := float32(q) * sc
@@ -675,10 +675,10 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		// Reference exact S8 matmul (same for Row and Per256 since K=256)
 		baseOut := make([]float32, M*N)
 		const gScale = float32(0.8)
-		for m := 0; m < M; m++ {
-			for n := 0; n < N; n++ {
+		for m := range M {
+			for n := range N {
 				var acc int64
-				for k := 0; k < K; k++ {
+				for k := range K {
 					acc += int64(xS8[m*K+k]) * int64(wS8[n*K+k])
 				}
 				baseOut[m*N+n] = float32(acc) * xScR[m] * wScR[n] * gScale
@@ -716,10 +716,10 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		baseOutF16 := make([]float32, M*N)
 		baseOutF16RNE_F16W := make([]float32, M*N)
 		baseOutF16RNE_F32W := make([]float32, M*N)
-		for m := 0; m < M; m++ {
-			for n := 0; n < N; n++ {
+		for m := range M {
+			for n := range N {
 				var acc, accRNE, accRNEW float64
-				for k := 0; k < K; k++ {
+				for k := range K {
 					xT := float64(f16BitsToF32(xF16[m*K+k]))
 					wT := float64(f16BitsToF32(wF16[n*K+k]))
 					xE := float64(f32ToF16RNE(xF32[m*K+k]))
@@ -979,14 +979,14 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 
 			// Verify XN output against exact FP64 CPU reference
 			var maxD float32
-			for tok := 0; tok < T; tok++ {
-				for s := 0; s < 4; s++ {
+			for tok := range T {
+				for s := range 4 {
 					row := make([]float64, D)
 					inj := 0.0
 					if fs.flags&1 != 0 {
 						inj = 2.0 / (1.0 + math.Exp(-float64(injS[tok*4+s])*0.25))
 					}
-					for d := 0; d < D; d++ {
+					for d := range D {
 						v := float64(rOrig[(tok*4+s)*D+d])
 						if fs.flags&1 != 0 {
 							v += inj * float64(prevOrig[tok*D+d])
@@ -995,25 +995,25 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 					}
 					if fs.flags&32 != 0 && fs.esp != 0 {
 						if fs.flags&128 != 0 {
-							for d := 0; d < D; d++ {
+							for d := range D {
 								row[d] += float64(espScale) * float64(espS[d])
 							}
 						} else {
 							var proj float64
-							for d := 0; d < D; d++ {
+							for d := range D {
 								proj += row[d] * float64(espS[d])
 							}
-							for d := 0; d < D; d++ {
+							for d := range D {
 								row[d] -= float64(espScale) * proj * float64(espS[d])
 							}
 						}
 					}
 					var sqSum float64
-					for d := 0; d < D; d++ {
+					for d := range D {
 						sqSum += row[d] * row[d]
 					}
 					inv := 1.0 / math.Sqrt(sqSum/float64(D)+1e-6)
-					for d := 0; d < D; d++ {
+					for d := range D {
 						want := row[d] * inv * float64(nwS[s*D+d])
 						idx := (tok*4+s)*D + d
 						var got float32
@@ -1051,11 +1051,11 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		for i := range mrSrcU16 {
 			mrSrcU16[i] = f32ToF16Bits(float32(rng.Float64()*0.4 - 0.2))
 		}
-		for u := 0; u < uCnt; u++ {
+		for u := range uCnt {
 			bTokOff.U32Slice()[u*2+0] = uint32(u)
 			bTokOff.U32Slice()[u*2+1] = uint32((u*numHits)<<5) | uint32(numHits)
 		}
-		for h := 0; h < uCnt*numHits; h++ {
+		for h := range uCnt * numHits {
 			bRow.U32Slice()[h] = uint32(h)
 			bWt.F32Slice()[h] = float32(0.1 + 0.3*rng.Float64())
 		}
@@ -1077,10 +1077,10 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 				t.Fatal(err)
 			}
 			var maxD float32
-			for u := 0; u < uCnt; u++ {
-				for d := 0; d < D; d++ {
+			for u := range uCnt {
+				for d := range D {
 					want := 0.3
-					for h := 0; h < numHits; h++ {
+					for h := range numHits {
 						hi := u*numHits + h
 						want += float64(bWt.F32Slice()[hi]) * float64(f16BitsToF32(mrSrcU16[hi*D+d]))
 					}
@@ -1122,13 +1122,13 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			xnfU16[i] = f32ToF16Bits(float32(rng.Float64()*0.4 - 0.2))
 		}
 		wantUpX := make([]float32, T*D)
-		for tok := 0; tok < T; tok++ {
-			for d := 0; d < D; d++ {
+		for tok := range T {
+			for d := range D {
 				var sum float64
-				for s := 0; s < 4; s++ {
+				for s := range 4 {
 					var dot float64
 					row := s*D + d
-					for k := 0; k < 320; k++ {
+					for k := range 320 {
 						dot += float64(f16BitsToF32(loU16[tok*320+k])) * float64(f16BitsToF32(wupU16[row*320+k]))
 					}
 					sig := 1.0 / (1.0 + math.Exp(-dot))
@@ -1158,8 +1158,8 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			var maxD, maxS8D float32
 			xS8 := unsafe.Slice((*int8)(bXS8.Ptr), T*D)
 			xSc := bXSc.F32Slice()
-			for tok := 0; tok < T; tok++ {
-				for d := 0; d < D; d++ {
+			for tok := range T {
+				for d := range D {
 					idx := tok*D + d
 					var got float32
 					if tc.isF16 {
@@ -1200,11 +1200,11 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			for _, fl := range []uint32{0, 1} {
 				mp := bPLEMap.U32Slice()
 				if fl == 0 {
-					for i := 0; i < T*16; i++ {
+					for i := range T * 16 {
 						mp[i] = uint32((i * 7) % pleRows)
 					}
 				} else {
-					for i := 0; i < T*2; i++ {
+					for i := range T * 2 {
 						mp[i] = uint32(i % (pleRows / 8))
 					}
 				}
@@ -1220,8 +1220,8 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 					t.Fatal(err)
 				}
 				want := make([]float32, T*D)
-				for tok := 0; tok < T; tok++ {
-					for h := 0; h < 16; h++ {
+				for tok := range T {
+					for h := range 16 {
 						var rIdx uint32
 						if fl == 0 {
 							rIdx = mp[tok*16+h]
@@ -1251,8 +1251,8 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
-		for tok := 0; tok < T; tok++ {
-			for s := 0; s < 4; s++ {
+		for tok := range T {
+			for s := range 4 {
 				if d := maxAbsDiff(bRFull.F32Slice()[(tok*4+s)*D:(tok*4+s+1)*D], bEmbSrc.F32Slice()[tok*D:(tok+1)*D]); d > 0 {
 					t.Errorf("PrefillBroadcastEmb: tok=%d s=%d maxDiff=%g", tok, s, d)
 				}
@@ -1271,8 +1271,8 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
-		for tok := 0; tok < T; tok++ {
-			for s := 0; s < 4; s++ {
+		for tok := range T {
+			for s := range 4 {
 				if d := maxAbsDiff(bRFull.F32Slice()[(tok*4+s)*D:(tok*4+s+1)*D], iq4Deq[tok*D:(tok+1)*D]); d > 1e-4 {
 					t.Errorf("PrefillBroadcastEmbIQ4XS: tok=%d s=%d maxDiff=%g", tok, s, d)
 				}
@@ -1293,14 +1293,14 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		}
 		mtpU16 := unsafe.Slice((*uint16)(bMTPOut.Ptr), T*D)
 		var maxMTPD float32
-		for tok := 0; tok < T; tok++ {
+		for tok := range T {
 			var sq float64
-			for d := 0; d < D; d++ {
+			for d := range D {
 				v := float64(iq4Deq[tok*D+d])
 				sq += v * v
 			}
 			inv := 1.0 / math.Sqrt(sq/float64(D)+1e-6)
-			for d := 0; d < D; d++ {
+			for d := range D {
 				want := float64(iq4Deq[tok*D+d]) * inv * float64(nwS[d])
 				got := f16BitsToF32(mtpU16[tok*D+d])
 				if diff := float32(math.Abs(float64(got) - want)); diff > maxMTPD {
@@ -1353,7 +1353,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 1024; i++ {
+		for i := range 1024 {
 			want := uint32(i) ^ 0xDEADBEEF
 			if bB.U32Slice()[i] != want || bA.U32Slice()[i] != 0 {
 				t.Fatalf("Fill/Copy/Zero mismatch at %d: A=%x B=%x want=%x", i, bA.U32Slice()[i], bB.U32Slice()[i], want)
@@ -1381,7 +1381,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 1024; i++ {
+		for i := range 1024 {
 			want := float32(silu64(float64(aInit[i])) * float64(bInit[i]))
 			if math.Abs(float64(bC.F32Slice()[i]-want)) > 1e-4 {
 				t.Fatalf("SwiGLU mismatch at %d: got=%v want=%v", i, bC.F32Slice()[i], want)
@@ -1395,7 +1395,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 1024; i++ {
+		for i := range 1024 {
 			want := float32(silu64(float64(aInit[i]) * 0.25))
 			if math.Abs(float64(bA.F32Slice()[i]-want)) > 1e-4 {
 				t.Fatalf("SiLUDiv4 mismatch at %d: got=%v want=%v", i, bA.F32Slice()[i], want)
@@ -1411,7 +1411,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 1024; i++ {
+		for i := range 1024 {
 			want := bInit[i] + 0.35*aInit[i]
 			if math.Abs(float64(bB.F32Slice()[i]-want)) > 1e-4 {
 				t.Fatalf("VecAddScaled mismatch at %d: got=%v want=%v", i, bB.F32Slice()[i], want)
@@ -1428,7 +1428,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 4*fD; i++ {
+		for i := range 4 * fD {
 			want := aInit[i%fD] + bInit[i]
 			if math.Abs(float64(bC.F32Slice()[i]-want)) > 1e-4 {
 				t.Fatalf("MTPFuseR mismatch at %d: got=%v want=%v", i, bC.F32Slice()[i], want)
@@ -1460,10 +1460,10 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			t.Fatal(err)
 		}
 		var maxDnD float32
-		for tok := 0; tok < 2; tok++ {
-			for r := 0; r < 320; r++ {
+		for tok := range 2 {
+			for r := range 320 {
 				var s float64
-				for c := 0; c < 4*D; c++ {
+				for c := range 4 * D {
 					s += float64(wDnDeq[r*4*D+c]) * float64(bFXN.F32Slice()[tok*4*D+c])
 				}
 				want := float32(silu64(0.25 * s))
@@ -1488,13 +1488,13 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			t.Fatal(err)
 		}
 		var maxUpD float32
-		for tok := 0; tok < 2; tok++ {
-			for d := 0; d < D; d++ {
+		for tok := range 2 {
+			for d := range D {
 				var sum float64
-				for s := 0; s < 4; s++ {
+				for s := range 4 {
 					var dot float64
 					row := s*D + d
-					for c := 0; c < 320; c++ {
+					for c := range 320 {
 						dot += float64(wUpDeq[row*320+c]) * float64(bFLo.F32Slice()[tok*320+c])
 					}
 					sig := 1.0 / (1.0 + math.Exp(-dot))
@@ -1535,10 +1535,10 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			t.Fatal(err)
 		}
 		var maxRotD float32
-		for tok := 0; tok < 4; tok++ {
-			for r := 0; r < 512; r++ {
+		for tok := range 4 {
+			for r := range 512 {
 				var s float64
-				for c := 0; c < D; c++ {
+				for c := range D {
 					s += float64(bWRot.F32Slice()[r*D+c]) * float64(bFX.F32Slice()[tok*D+c])
 				}
 				if diff := float32(math.Abs(float64(bRotOut.F32Slice()[tok*512+r]) - s)); diff > maxRotD {
@@ -1546,7 +1546,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 				}
 			}
 			var sh float64
-			for c := 0; c < D; c++ {
+			for c := range D {
 				sh += float64(bWSh.F32Slice()[c]) * float64(bFX.F32Slice()[tok*D+c])
 			}
 			if diff := float32(math.Abs(float64(bShOut.F32Slice()[tok]) - sh)); diff > maxRotD {
@@ -1573,10 +1573,10 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			t.Fatal(err)
 		}
 		var maxSGUD float32
-		for tok := 0; tok < 4; tok++ {
-			for r := 0; r < 640; r++ {
+		for tok := range 4 {
+			for r := range 640 {
 				var sg, su float64
-				for c := 0; c < D; c++ {
+				for c := range D {
 					xv := float64(bFX.F32Slice()[tok*D+c])
 					sg += float64(wSGDeq[r*D+c]) * xv
 					su += float64(wSUDeq[r*D+c]) * xv
@@ -1650,7 +1650,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		bResNorm := allocHost(t, (sealedEnd-sealedBeg)*2*2*256*4)
 		bResSc := allocHost(t, (sealedEnd-sealedBeg)*2*2*4)
 		bP2S := allocHost(t, maxPages*4)
-		for p := 0; p < maxPages; p++ {
+		for p := range maxPages {
 			bP2S.U32Slice()[p] = uint32(p)
 		}
 		for i := range bQFull.F32Slice() {
@@ -1662,7 +1662,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			bKIn.F32Slice()[i] = float32(rng.Float64()*0.5 - 0.25)
 			bVIn.F32Slice()[i] = float32(rng.Float64()*0.5 - 0.25)
 		}
-		for i := 0; i < 256; i++ {
+		for i := range 256 {
 			bQNorm.F32Slice()[i] = 1.0
 			bKNorm.F32Slice()[i] = 1.0
 		}
@@ -1729,7 +1729,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			// Verify V3Fast produced valid non-zero packed scale words for sealed tokens
 			for tok := sealedBeg; tok < sealedEnd; tok++ {
 				pg, off := tok/4, tok%4
-				for h := 0; h < 2; h++ {
+				for h := range 2 {
 					idx := (pg*2+h)*4 + off
 					if ks.U32Slice()[idx] == 0 {
 						t.Fatalf("SealKV Viterbi %db zero scale at tok=%d h=%d", bits, tok, h)
@@ -1755,7 +1755,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 
 		bSel := allocHost(t, T*T*4)
 		bWid := allocHost(t, T*4)
-		for tok := 0; tok < T; tok++ {
+		for tok := range T {
 			bWid.U32Slice()[tok] = uint32(tok + 1)
 			for s := 0; s <= tok; s++ {
 				bSel.U32Slice()[tok*T+s] = uint32(s)
@@ -1854,7 +1854,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 						t.Errorf("SealKV(k%dv%d, %s): v5=%g f16=%g split=%g", kb, vb, bt.name, dV5, dF16, dSpl)
 					}
 				}
-				for p := 0; p < maxPages*2*4; p++ {
+				for p := range maxPages * 2 * 4 {
 					if math.IsNaN(float64(bStgI8KSc.F32Slice()[p])) || bStgI8KSc.F32Slice()[p] <= 0 {
 						t.Fatalf("SealStageToINT8Rot(k%dv%d) invalid KScale at %d: %v", kb, vb, p, bStgI8KSc.F32Slice()[p])
 					}
@@ -1913,7 +1913,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			bStVSc.U32Slice()[i] = rng.Uint32()
 		}
 		// Non-trivial permutation of cache slots
-		for p := 0; p < nPages; p++ {
+		for p := range nPages {
 			bSlotMap.U32Slice()[p] = uint32((p*3 + 5) % (nPages * 2))
 		}
 		kScat, _ := exe.ResolveKernel("kv_page_scatter")
@@ -1968,13 +1968,13 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		for i := range bNormW.F32Slice() {
 			bNormW.F32Slice()[i] = float32(0.8 + 0.4*rng.Float64())
 		}
-		for i := 0; i < 32; i++ {
+		for i := range 32 {
 			bInvFreq.F32Slice()[i] = float32(math.Pow(1000000.0, -float64(2*i)/64.0))
 		}
 		// Fill random valid S8 PooledK blocks (32 u32 = 128 s8 + 1 f32 scale at word 32)
 		pkU32 := bPoolKS8.U32Slice()
-		for b := 0; b < nBlks; b++ {
-			for w := 0; w < 32; w++ {
+		for b := range nBlks {
+			for w := range 32 {
 				pkU32[b*36+w] = rng.Uint32()
 			}
 			pkU32[b*36+32] = math.Float32bits(float32(0.01 + 0.02*rng.Float64()))
@@ -2028,7 +2028,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		s2U16 := unsafe.Slice((*uint16)(bScSDot.Ptr), nBlks)
 		var dot, n1, n2 float64
 		var maxScDiff float32
-		for b := 0; b < nBlks; b++ {
+		for b := range nBlks {
 			v1, v2 := float64(f16BitsToF32(s1U16[b])), float64(f16BitsToF32(s2U16[b]))
 			if math.IsNaN(v1) || math.IsNaN(v2) {
 				t.Fatalf("DecodeQSAScorer NaN at block %d: s8=%v sdot=%v", b, v1, v2)

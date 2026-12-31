@@ -345,10 +345,7 @@ func TestPiSessionFrontendBench(t *testing.T) {
 		}
 
 		common := 0
-		lim := len(prevIDs)
-		if len(ids) < lim {
-			lim = len(ids)
-		}
+		lim := min(len(ids), len(prevIDs))
 		for common < lim && prevIDs[common] == ids[common] {
 			common++
 		}

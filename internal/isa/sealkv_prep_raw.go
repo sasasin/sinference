@@ -20,20 +20,20 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 		sTok = 3
 
 		// Kernarg SealKVPrepPushConst (104 B = 26 SGPRs, s4..s29)
-		sQFullLo, sQFullHi         = 4, 5   // 0x00
-		sKInLo, sKInHi             = 6, 7   // 0x08
-		sVInLo, sVInHi             = 8, 9   // 0x10
-		sQNormLo, sQNormHi         = 10, 11 // 0x18
-		sKNormLo, sKNormHi         = 12, 13 // 0x20
-		sSinkLo, sSinkHi           = 14, 15 // 0x28
-		sWinLo, sWinHi             = 16, 17 // 0x30
-		sStageLo, sStageHi         = 18, 19 // 0x38
-		sInvFreqLo, sInvFreqHi     = 20, 21 // 0x40
-		sPos3DLo, sPos3DHi         = 22, 23 // 0x48
-		sBasePosPC                 = 24     // 0x50
-		sT                         = 25     // 0x54
-		sMScalePC                  = 26     // 0x58
-		sFlags                     = 27     // 0x5C
+		sQFullLo, sQFullHi           = 4, 5   // 0x00
+		sKInLo, sKInHi               = 6, 7   // 0x08
+		sVInLo, sVInHi               = 8, 9   // 0x10
+		sQNormLo, sQNormHi           = 10, 11 // 0x18
+		sKNormLo, sKNormHi           = 12, 13 // 0x20
+		sSinkLo, sSinkHi             = 14, 15 // 0x28
+		sWinLo, sWinHi               = 16, 17 // 0x30
+		sStageLo, sStageHi           = 18, 19 // 0x38
+		sInvFreqLo, sInvFreqHi       = 20, 21 // 0x40
+		sPos3DLo, sPos3DHi           = 22, 23 // 0x48
+		sBasePosPC                   = 24     // 0x50
+		sT                           = 25     // 0x54
+		sMScalePC                    = 26     // 0x58
+		sFlags                       = 27     // 0x5C
 		sBasePosPtrLo, sBasePosPtrHi = 28, 29 // 0x60
 
 		sSubID     = 30
@@ -182,14 +182,14 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 
 	// High-precision 3-term Cody-Waite 2*pi range reduction -> turns for RDNA4 v_cos_f32 / v_sin_f32
 	a.VCvtF32U32(vT0, rdna4.VReg(vT0))
-	a.VMulF32(vT1, rdna4.VReg(vT0), vFreq)   // theta
-	a.VMulF32(vT2, sInv2Pi, vT1)             // theta / (2*pi)
-	a.VRndneF32(vT2, rdna4.VReg(vT2))        // k
+	a.VMulF32(vT1, rdna4.VReg(vT0), vFreq) // theta
+	a.VMulF32(vT2, sInv2Pi, vT1)           // theta / (2*pi)
+	a.VRndneF32(vT2, rdna4.VReg(vT2))      // k
 	a.SMovB32Lit(sTmp0, math.Float32bits(float32(-6.25)))
 	a.VFmaF32(vT1, rdna4.VReg(vT2), sTmp0, rdna4.VReg(vT1))
 	a.SMovB32Lit(sTmp0, math.Float32bits(float32(-0.033203125)))
 	a.VFmaF32(vT1, rdna4.VReg(vT2), sTmp0, rdna4.VReg(vT1))
-	a.SMovB32Lit(sTmp0, math.Float32bits(float32(-(2.0*math.Pi-6.25-0.033203125))))
+	a.SMovB32Lit(sTmp0, math.Float32bits(float32(-(2.0*math.Pi - 6.25 - 0.033203125))))
 	a.VFmaF32(vT1, rdna4.VReg(vT2), sTmp0, rdna4.VReg(vT1))
 	a.VMulF32(vT1, sInv2Pi, vT1) // turns
 	a.VCosF32(vCos, rdna4.VReg(vT1))
@@ -209,12 +209,12 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 			a.VDualSubF32(vVBase+base+2, rdna4.VReg(vWBase+base+0), vWBase+base+2, vVBase+base+3, rdna4.VReg(vWBase+base+1), vWBase+base+3)
 		}
 		// 3. Inter-lane butterflies (bits 0..4: XOR 1, 2, 4, 8, 16)
-		for b := uint32(0); b < 5; b++ {
+		for b := range uint32(5) {
 			mask := uint32(1) << b
 			a.VAndB32(vT0, rdna4.SImm(mask), vLane)
 			a.VCmpNeU32(rdna4.SImm(0), vT0)
 			a.SMovB32(sSaveExec2, rdna4.RegVccLo)
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				switch b {
 				case 0:
 					a.VMovB32DPP(vWBase+j, vVBase+j, rdna4.DPPQuadPerm(1, 0, 3, 2))
@@ -244,7 +244,7 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 		for j := uint32(0); j < 8; j += 2 {
 			a.VDualMulF32(vVBase+j, sFInv16, vWBase+j, vVBase+j+1, sFInv16, vWBase+j+1)
 		}
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			a.SMovB32Lit(sTmp0, sealSignMask[j])
 			a.VMovB32(vT0, sTmp0)
 			a.VLshrrevB32(vT0, rdna4.VReg(vLane), vT0)
@@ -298,10 +298,10 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 	a.SAddCoCiU32(sRowHi, sQFullHi, sTmp1)
 
 	a.SClause(15)
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.GlobalLoadB32(vVBase+j, vLane4, sRowLo, int32(j*128))
 	}
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.GlobalLoadB32(vWBase+j, vLane4, sQNormLo, int32(j*128))
 	}
 	a.SWaitLoadCnt(0)
@@ -313,7 +313,7 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 	emitRHTFwd()
 	a.Label("prep_q_store")
 	a.SClause(7)
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.GlobalStoreB32(vLane4, vVBase+j, sRowLo, int32(j*128))
 	}
 	a.SBranch("prep_done")
@@ -332,10 +332,10 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 
 	// Helper: pack vVBase[0..7] -> FP16x2 in vWBase[0..7] and store to Sink / Win / Stage
 	storeSide := func(side uint32) {
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			a.VMovB32DPP(vWBase+j, vVBase+j, rdna4.DPPQuadPerm(1, 0, 3, 2))
 		}
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			a.VCvtF16F32E64(vT0, rdna4.VReg(vVBase+j))
 			a.VCvtF16F32E64(vT1, rdna4.VReg(vWBase+j))
 			a.VPackB32F16(vWBase+j, rdna4.VReg(vT0), rdna4.VReg(vT1))
@@ -358,7 +358,7 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 		a.SLshlB32(sTmp0, sTmp0, rdna4.SImm(9)) // * 512 B (128 u32)
 		a.SAddCoU32(sDstLo, sSinkLo, sTmp0)
 		a.SAddCoCiU32(sDstHi, sSinkHi, rdna4.SImm(0))
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			a.GlobalStoreB32(vHalfLane4, vWBase+j, sDstLo, int32(j*64))
 		}
 		a.Label(lblNoSink)
@@ -376,7 +376,7 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 		a.SLshlB32(sTmp0, sTmp0, rdna4.SImm(9))
 		a.SAddCoU32(sDstLo, sWinLo, sTmp0)
 		a.SAddCoCiU32(sDstHi, sWinHi, rdna4.SImm(0))
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			a.GlobalStoreB32(vHalfLane4, vWBase+j, sDstLo, int32(j*64))
 		}
 		a.Label(lblNoWin)
@@ -395,7 +395,7 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 		a.SLshlB32(sTmp0, sTmp0, rdna4.SImm(9))
 		a.SAddCoU32(sDstLo, sStageLo, sTmp0)
 		a.SAddCoCiU32(sDstHi, sStageHi, sTmp1)
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			a.GlobalStoreB32(vHalfLane4, vWBase+j, sDstLo, int32(j*64))
 		}
 		a.Label(lblNoStg)
@@ -414,10 +414,10 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sPtrLo, sKInLo, sTmp0)
 	a.SAddCoCiU32(sPtrHi, sKInHi, sTmp1)
 	a.SClause(15)
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.GlobalLoadB32(vVBase+j, vLane4, sPtrLo, int32(j*128))
 	}
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.GlobalLoadB32(vWBase+j, vLane4, sKNormLo, int32(j*128))
 	}
 	a.SWaitLoadCnt(0)
@@ -434,7 +434,7 @@ func BuildQSANormRoPEKVSealPrepRawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sPtrLo, sVInLo, sTmp0)
 	a.SAddCoCiU32(sPtrHi, sVInHi, sTmp1)
 	a.SClause(7)
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		a.GlobalLoadB32(vVBase+j, vLane4, sPtrLo, int32(j*128))
 	}
 	a.SWaitLoadCnt(0)

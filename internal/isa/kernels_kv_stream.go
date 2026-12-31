@@ -355,7 +355,7 @@ func KVCompactEvictedPagesSpec() rdna4.KernelSpec {
 
 		wavePref := kb.C0
 		chunkTot := kb.C0
-		for wi := uint32(0); wi < 8; wi++ {
+		for wi := range uint32(8) {
 			cwi := kb.U32(wi)
 			wv := kb.LoadShared(smemWave, cwi)
 			wavePref = kb.IAdd(wavePref, kb.Select(kb.ULt(cwi, subID), wv, kb.C0))
@@ -507,7 +507,7 @@ func QSANormRoPEKVQuantSpec() rdna4.KernelSpec {
 			dataBase := kb.IMul(cellHead, kb.C32)
 			scBase := kb.Shl(cellHead, kb.C2)
 			var sc [8]ir.Val
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				mx := kb.SubgroupFMax(kb.FAbs(rot[j]))
 				s := kb.FMax(kb.FDiv(mx, cf7), cfMinSc)
 				sc[j] = s
@@ -522,14 +522,14 @@ func QSANormRoPEKVQuantSpec() rdna4.KernelSpec {
 				})
 			}
 			kb.If(kb.IEq(lane, kb.C0), func() {
-				for p := uint32(0); p < 4; p++ {
+				for p := range uint32(4) {
 					kb.StoreU32(dstScAddr, kb.IAdd(scBase, kb.U32(p)), kb.PackHalf2x16(sc[p*2], sc[p*2+1]))
 				}
 			})
 		}
 
 		quantS8Store := func(dstAddr, baseU32, invSc ir.Val, vals [8]ir.Val) {
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				scaled := kb.FMul(vals[j], invSc)
 				adj := kb.Select(kb.FLt(scaled, kb.CF0), kb.FSub(scaled, kb.CFHalf), kb.FAdd(scaled, kb.CFHalf))
 				s32 := kb.F32ToS32(kb.FClamp(adj, cfNeg127, cf127))
@@ -548,20 +548,20 @@ func QSANormRoPEKVQuantSpec() rdna4.KernelSpec {
 			qBase := kb.IAdd(kb.IMul(tok, c12288), kb.IMul(h, c512))
 			var v [8]ir.Val
 			sq := kb.CF0
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				v[j] = kb.LoadF32(qFullAddr, kb.IAdd(qBase, d))
 				sq = kb.FMA(v[j], v[j], sq)
 			}
 			invRMS := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FMul(kb.SubgroupFAdd(sq), cfInv256), cfEps)))
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				v[j] = kb.FMul(kb.FMul(v[j], kb.LoadF32(qNormAddr, d)), invRMS)
 			}
 			r0 := kb.FSub(kb.FMul(v[0], cv), kb.FMul(v[1], sv))
 			r1 := kb.FAdd(kb.FMul(v[0], sv), kb.FMul(v[1], cv))
 			v[0], v[1] = r0, r1
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				kb.StoreF32(qFullAddr, kb.IAdd(qBase, d), v[j])
 			}
@@ -572,13 +572,13 @@ func QSANormRoPEKVQuantSpec() rdna4.KernelSpec {
 
 			var kv [8]ir.Val
 			sq := kb.CF0
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				kv[j] = kb.LoadF32(kInAddr, kb.IAdd(kvBase, d))
 				sq = kb.FMA(kv[j], kv[j], sq)
 			}
 			invRMS := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FMul(kb.SubgroupFAdd(sq), cfInv256), cfEps)))
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				kv[j] = kb.FMul(kb.FMul(kv[j], kb.LoadF32(kNormAddr, d)), invRMS)
 			}
@@ -591,7 +591,7 @@ func QSANormRoPEKVQuantSpec() rdna4.KernelSpec {
 				quantQ4Store(kCacheAddr, kScAddr, cellHead, kv)
 			}, func() {
 				kMax := kb.CF0
-				for j := 0; j < 8; j++ {
+				for j := range 8 {
 					kMax = kb.FMax(kMax, kb.FAbs(kv[j]))
 				}
 				kScale := kb.FMax(kb.FDiv(kb.SubgroupFMax(kMax), cf127), cfMinSc)
@@ -600,7 +600,7 @@ func QSANormRoPEKVQuantSpec() rdna4.KernelSpec {
 			})
 
 			var vv [8]ir.Val
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				vv[j] = kb.LoadF32(vInAddr, kb.IAdd(kvBase, d))
 			}
@@ -637,7 +637,7 @@ func QSAAttentionQuantSpec() rdna4.KernelSpec {
 	vEffKSc := kb.DeclareLocal(ir.TU64, kb.U64(0))
 	vEffVSc := kb.DeclareLocal(ir.TU64, kb.U64(0))
 	var vAcc [8]ir.LocalVar
-	for j := 0; j < 8; j++ {
+	for j := range 8 {
 		vAcc[j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -690,11 +690,11 @@ func QSAAttentionQuantSpec() rdna4.KernelSpec {
 	kvh := kb.UDiv(qh, c12)
 	qBase := kb.IAdd(kb.IMul(tok, c12288), kb.IMul(qh, c512))
 	var q8 [8]ir.Val
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		q8[j] = kb.LoadF32(qAddr, kb.IAdd(qBase, kb.IAdd(lane, kb.U32(j*32))))
 	}
 	qRot := emitFWHT256Strided(kb, lane, q8)
-	for j := 0; j < 8; j++ {
+	for j := range 8 {
 		q8[j] = kb.Select(isKQ4, qRot[j], q8[j])
 	}
 
@@ -705,7 +705,7 @@ func QSAAttentionQuantSpec() rdna4.KernelSpec {
 
 	unpackQ4SubBlockSc := func(scAddr, scBase ir.Val) [8]ir.Val {
 		var sc [8]ir.Val
-		for p := uint32(0); p < 4; p++ {
+		for p := range uint32(4) {
 			w := kb.LoadU32(scAddr, kb.IAdd(scBase, kb.U32(p)))
 			sc[p*2] = kb.UnpackFP16Low(w)
 			sc[p*2+1] = kb.UnpackFP16High(w)
@@ -746,7 +746,7 @@ func QSAAttentionQuantSpec() rdna4.KernelSpec {
 			kDataBase := kb.IMul(cellHead, kb.C32)
 			kSc := unpackQ4SubBlockSc(effKSc, kb.Shl(cellHead, kb.C2))
 			dotPart := kb.CF0
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				w := kb.LoadU32(effK, kb.IAdd(kDataBase, kb.IAdd(kb.U32(j*4), q4WordInBlk)))
 				qVal := kb.FSub(kb.U32ToF32(kb.BitAnd(kb.Shr(w, q4Shift), cF)), cf8)
 				dotPart = kb.FMA(q8[j], kb.FMul(qVal, kSc[j]), dotPart)
@@ -756,7 +756,7 @@ func QSAAttentionQuantSpec() rdna4.KernelSpec {
 			kDataBase := kb.IMul(cellHead, c64)
 			kSc := kb.LoadF32(effKSc, cellHead)
 			dotPart := kb.CF0
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				w := kb.LoadU32(effK, kb.IAdd(kDataBase, kb.IAdd(kb.U32(j*8), s8WordInBlk)))
 				qVal := kb.S32ToF32(kb.BitFieldSExtract(w, s8Shift, kb.C8))
 				dotPart = kb.FMA(q8[j], qVal, dotPart)
@@ -775,7 +775,7 @@ func QSAAttentionQuantSpec() rdna4.KernelSpec {
 
 		vDataBase := kb.IMul(cellHead, kb.C32)
 		vSc := unpackQ4SubBlockSc(effVSc, kb.Shl(cellHead, kb.C2))
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			w := kb.LoadU32(effV, kb.IAdd(vDataBase, kb.IAdd(kb.U32(j*4), q4WordInBlk)))
 			vVal := kb.FMul(kb.FSub(kb.U32ToF32(kb.BitAnd(kb.Shr(w, q4Shift), cF)), cf8), vSc[j])
 			kb.StoreLocal(vAcc[j], kb.FMA(p, vVal, kb.FMul(kb.LoadLocal(vAcc[j]), alpha)))
@@ -787,7 +787,7 @@ func QSAAttentionQuantSpec() rdna4.KernelSpec {
 		kb.StoreShared(smemL, subID, kb.LoadLocal(vSum))
 	})
 	subAccBase := kb.IMul(subID, c256)
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		kb.StoreShared(smemAcc, kb.IAdd(subAccBase, kb.IAdd(lane, kb.U32(j*32))), kb.LoadLocal(vAcc[j]))
 	}
 	kb.WorkgroupBarrier()
@@ -795,7 +795,7 @@ func QSAAttentionQuantSpec() rdna4.KernelSpec {
 	kb.If(kb.IEq(subID, kb.C0), func() {
 		var mArr, lArr [8]ir.Val
 		mGlob := cNegHuge
-		for w := uint32(0); w < 8; w++ {
+		for w := range uint32(8) {
 			cw := kb.U32(w)
 			mArr[w] = kb.LoadShared(smemM, cw)
 			lArr[w] = kb.LoadShared(smemL, cw)
@@ -803,7 +803,7 @@ func QSAAttentionQuantSpec() rdna4.KernelSpec {
 		}
 		var scaleW [8]ir.Val
 		totL := kb.CF0
-		for w := uint32(0); w < 8; w++ {
+		for w := range uint32(8) {
 			sw := kb.Select(kb.FGt(lArr[w], kb.CF0), kb.Exp(kb.FSub(mArr[w], mGlob)), kb.CF0)
 			scaleW[w] = sw
 			totL = kb.FMA(lArr[w], sw, totL)
@@ -811,10 +811,10 @@ func QSAAttentionQuantSpec() rdna4.KernelSpec {
 		invL := kb.Select(kb.FGt(totL, kb.CF0), kb.FDiv(kb.CF1, totL), kb.CF0)
 
 		var merged [8]ir.Val
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			d := kb.IAdd(lane, kb.U32(j*32))
 			sumA := kb.CF0
-			for w := uint32(0); w < 8; w++ {
+			for w := range uint32(8) {
 				sumA = kb.FMA(kb.LoadShared(smemAcc, kb.IAdd(kb.U32(w*256), d)), scaleW[w], sumA)
 			}
 			merged[j] = kb.FMul(sumA, invL)
@@ -824,7 +824,7 @@ func QSAAttentionQuantSpec() rdna4.KernelSpec {
 		outTokBase := kb.IAdd(kb.IMul(tok, c6144), kb.IMul(qh, c256))
 		gateBase := kb.IAdd(qBase, c256)
 		isEvenLane := kb.IEq(kb.BitAnd(lane, kb.C1), kb.C0)
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			d := kb.IAdd(lane, kb.U32(j*32))
 			outVal := kb.FMul(unrot[j], kb.Sigmoid(kb.LoadF32(qAddr, kb.IAdd(gateBase, d))))
 			outIdx := kb.IAdd(outTokBase, d)

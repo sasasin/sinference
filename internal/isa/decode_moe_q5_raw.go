@@ -138,7 +138,7 @@ func BuildMoEUniqDownV2Q50RawSpec() rdna4.KernelSpec {
 	a.SCSelectB32(sRemV4, sRemV4, rdna4.SImm(0))
 
 	a.SLshlB32(sTmp1, sCols, rdna4.SImm(2))
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		a.SMulI32(sTmp0, sHid0+k, sTmp1)
 		a.SMulHiU32(sSaveExec, sHid0+k, sTmp1)
 		a.SAddCoU32(sXTok0+k*2, sHidBaseLo, sTmp0)
@@ -186,7 +186,7 @@ func BuildMoEUniqDownV2Q50RawSpec() rdna4.KernelSpec {
 	emitCommitPair("p0_st_skip")
 
 	emitEvalPair := func(pairIdx uint32, prefetchNext bool) {
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			a.VMovB32(vAcc+k, rdna4.SImm(0))
 		}
 		a.VMovB32(vC, rdna4.VReg(vLane16))
@@ -228,7 +228,7 @@ func BuildMoEUniqDownV2Q50RawSpec() rdna4.KernelSpec {
 		a.VLshrrevB32(vQhLo, rdna4.VReg(vJBase), vQhLo)
 		a.VLshrrevB32(vQhHi, rdna4.VReg(vJBase), vQhHi)
 
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			// lo: (qb & 15) | (((qhLo >> k) & 1) << 4) - 16
 			a.VAndB32(vT0, rdna4.SImm(15), vB0+k)
 			if k == 0 {
@@ -293,7 +293,7 @@ func BuildMoEUniqDownV2Q50RawSpec() rdna4.KernelSpec {
 
 		a.SAddCoU32(sRow0, sRowWaveBase, rdna4.SImm(pairIdx*2))
 		a.SAddCoU32(sRow1, sRow0, rdna4.SImm(1))
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			if k > 0 {
 				a.SCmpLeU32(sCount, rdna4.SImm(k))
 				a.SCBranchSCC1(fmt.Sprintf("p%d_edone", pairIdx))
@@ -361,7 +361,7 @@ func BuildMoEUniqDownV2Q50RawSpec() rdna4.KernelSpec {
 		KernargSize:   64,
 		MaxWGSize:     128,
 		EnableWGIdY:   true,
-		WGPModeZero: true,
+		WGPModeZero:   true,
 		Code:          words,
 		KernargFields: moeV2KernargFields(),
 	}

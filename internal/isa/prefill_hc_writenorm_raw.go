@@ -30,57 +30,57 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 
 	// SGPR layout (SLoadB128 4-aligned, SLoadB64 2-aligned, 64-bit pointers even-aligned!):
 	const (
-		sTIdx                 = 2      // wgIdX = t
-		sRFullLo, sRFullHi    = 4, 5   // 0x00 (SLoadB128 4..7)
-		sRQ16Lo, sRQ16Hi      = 6, 7   // 0x08
-		sRQ16ScLo, sRQ16ScHi  = 8, 9   // 0x10 (SLoadB128 8..11)
-		sPrevLo, sPrevHi      = 10, 11 // 0x18
-		sPrevScLo, sPrevScHi  = 12, 13 // 0x20 (SLoadB128 12..15)
+		sTIdx                  = 2      // wgIdX = t
+		sRFullLo, sRFullHi     = 4, 5   // 0x00 (SLoadB128 4..7)
+		sRQ16Lo, sRQ16Hi       = 6, 7   // 0x08
+		sRQ16ScLo, sRQ16ScHi   = 8, 9   // 0x10 (SLoadB128 8..11)
+		sPrevLo, sPrevHi       = 10, 11 // 0x18
+		sPrevScLo, sPrevScHi   = 12, 13 // 0x20 (SLoadB128 12..15)
 		sPrevInjLo, sPrevInjHi = 14, 15 // 0x28
-		sNormWLo, sNormWHi    = 16, 17 // 0x30 (SLoadB128 16..19)
-		sXNLo, sXNHi          = 18, 19 // 0x38
-		sESPLo, sESPHi        = 20, 21 // 0x40 (SLoadB64 20..21)
-		sESPScale             = 22     // 0x48 (SLoadB64 22..23)
-		sT                    = 23     // 0x4C
-		sFlags                = 24     // 0x50 (SLoadB32)
-		sSubID                = 25
-		sHasPrev              = 26
-		sDoNorm               = 27
-		sUseQ16In             = 28
-		sUseQ16Out            = 29
-		sPrevIsQ16            = 30
-		sEspOn                = 31
-		sRawInj0              = 32 // 4-aligned (SLoadB128 32..35!)
-		sRawInj1              = 33
-		sRawInj2              = 34
-		sRawInj3              = 35
-		sXNOutF16             = 36
-		sEspAdd               = 37
-		sNeedWB               = 38
-		sGain                 = 39 // current stream gain (f32)
-		sPtrLo, sPtrHi        = 40, 41 // even-aligned scratch pointer
-		sTmp0                 = 42
-		sTmp1                 = 43
-		sSaveExec             = 44
-		sLeaderMask           = 45 // 0x11111111
-		sLane0Mask            = 46 // 0x00000001
-		sEvenMask             = 47 // 0x55555555
-		sFMax15               = 48
-		sFMin15               = 49
-		sFInv15               = 50
-		sFTiny                = 51
-		sFInv2560             = 52
-		sFEps                 = 53
-		sFQuarter             = 54
-		sFNegLog2E            = 55
-		sF2                   = 56
-		sInvRMS               = 57 // scalar invRMS (uniform across WG!)
-		sProj                 = 58 // scalar ESP proj (uniform across WG!)
-		sPrevIsF16            = 59 // flags & 256
-		sPermX4Lo             = 60
-		sPermX4Hi             = 61
-		sPermX8Lo             = 62
-		sPermX8Hi             = 63
+		sNormWLo, sNormWHi     = 16, 17 // 0x30 (SLoadB128 16..19)
+		sXNLo, sXNHi           = 18, 19 // 0x38
+		sESPLo, sESPHi         = 20, 21 // 0x40 (SLoadB64 20..21)
+		sESPScale              = 22     // 0x48 (SLoadB64 22..23)
+		sT                     = 23     // 0x4C
+		sFlags                 = 24     // 0x50 (SLoadB32)
+		sSubID                 = 25
+		sHasPrev               = 26
+		sDoNorm                = 27
+		sUseQ16In              = 28
+		sUseQ16Out             = 29
+		sPrevIsQ16             = 30
+		sEspOn                 = 31
+		sRawInj0               = 32 // 4-aligned (SLoadB128 32..35!)
+		sRawInj1               = 33
+		sRawInj2               = 34
+		sRawInj3               = 35
+		sXNOutF16              = 36
+		sEspAdd                = 37
+		sNeedWB                = 38
+		sGain                  = 39     // current stream gain (f32)
+		sPtrLo, sPtrHi         = 40, 41 // even-aligned scratch pointer
+		sTmp0                  = 42
+		sTmp1                  = 43
+		sSaveExec              = 44
+		sLeaderMask            = 45 // 0x11111111
+		sLane0Mask             = 46 // 0x00000001
+		sEvenMask              = 47 // 0x55555555
+		sFMax15                = 48
+		sFMin15                = 49
+		sFInv15                = 50
+		sFTiny                 = 51
+		sFInv2560              = 52
+		sFEps                  = 53
+		sFQuarter              = 54
+		sFNegLog2E             = 55
+		sF2                    = 56
+		sInvRMS                = 57 // scalar invRMS (uniform across WG!)
+		sProj                  = 58 // scalar ESP proj (uniform across WG!)
+		sPrevIsF16             = 59 // flags & 256
+		sPermX4Lo              = 60
+		sPermX4Hi              = 61
+		sPermX8Lo              = 62
+		sPermX8Hi              = 63
 	)
 
 	// VGPR layout (64 VGPRs -> W/SM=16 max occupancy!):
@@ -149,8 +149,8 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 	a.SMovB32Lit(sLeaderMask, 0x11111111)
 	a.SMovB32(sLane0Mask, rdna4.SImm(1))
 	a.SMovB32Lit(sEvenMask, 0x55555555)
-	a.SMovB32Lit(sFMax15, 0x46FFFE00)  // 32767.0f
-	a.SMovB32Lit(sFMin15, 0xC6FFFE00)  // -32767.0f
+	a.SMovB32Lit(sFMax15, 0x46FFFE00) // 32767.0f
+	a.SMovB32Lit(sFMin15, 0xC6FFFE00) // -32767.0f
 	a.SMovB32Lit(sFInv15, bitsFInv15)
 	a.SMovB32Lit(sFTiny, bitsFTiny)
 	a.SMovB32Lit(sFInv2560, bitsFInv2560)
@@ -212,10 +212,10 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 		a.SAddCoU32(lo, lo, sTmp0)
 		a.SAddCoCiU32(hi, hi, sTmp1)
 	}
-	advPtrLit(sRFullLo, sRFullHi, 4*2560*4)  // 40,960 B/tok
-	advPtrLit(sRQ16Lo, sRQ16Hi, 4*2560*2)    // 20,480 B/tok
-	advPtrLit(sRQ16ScLo, sRQ16ScHi, 4*80*4)  // 1,280 B/tok
-	advPtrLit(sPrevScLo, sPrevScHi, 80*4)    // 320 B/tok
+	advPtrLit(sRFullLo, sRFullHi, 4*2560*4) // 40,960 B/tok
+	advPtrLit(sRQ16Lo, sRQ16Hi, 4*2560*2)   // 20,480 B/tok
+	advPtrLit(sRQ16ScLo, sRQ16ScHi, 4*80*4) // 1,280 B/tok
+	advPtrLit(sPrevScLo, sPrevScHi, 80*4)   // 320 B/tok
 
 	// Advance XNOutAddr by 20480 (F16) or 40960 (F32)
 	a.SCmpEqU32(sXNOutF16, rdna4.SImm(0))
@@ -247,7 +247,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 	a.GlobalLoadB128Ex(vW+0, vOff16_0, sPrevLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.GlobalLoadB128Ex(vW+4, vOff16_1, sPrevLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.SWaitLoadCnt(0)
-	for wi := uint32(0); wi < 4; wi++ {
+	for wi := range uint32(4) {
 		a.VBfeI32(vP+wi*2+0, rdna4.VReg(vW+wi), rdna4.SImm(0), rdna4.SImm(16))
 		a.VBfeI32(vP+wi*2+1, rdna4.VReg(vW+wi), rdna4.SImm(16), rdna4.SImm(16))
 		a.VCvtF32I32(vP+wi*2+0, rdna4.VReg(vP+wi*2+0))
@@ -274,7 +274,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 	a.GlobalLoadB128Ex(vW+0, vOff16_0, sPrevLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.GlobalLoadB128Ex(vW+4, vOff16_1, sPrevLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.SWaitLoadCnt(0)
-	for wi := uint32(0); wi < 4; wi++ {
+	for wi := range uint32(4) {
 		a.VCvtF32F16E64(vP+wi*2+0, rdna4.VReg(vW+wi), false)
 		a.VCvtF32F16E64(vP+wi*2+1, rdna4.VReg(vW+wi), true)
 		a.VCvtF32F16E64(vP+8+wi*2+0, rdna4.VReg(vW+4+wi), false)
@@ -310,7 +310,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 	// =========================================================================
 	// Unrolled 4-Stream Loop (c = 0..3): eliminates per-stream branches & LDS hazards!
 	// =========================================================================
-	for c := uint32(0); c < 4; c++ {
+	for c := range uint32(4) {
 		pfx := fmt.Sprintf("c%d_", c)
 
 		// Step 1: Load R[c] into vH[0..15]
@@ -324,7 +324,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 		a.GlobalLoadB128Ex(vW+0, vOff16_0, sRQ16Lo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 		a.GlobalLoadB128Ex(vW+4, vOff16_1, sRQ16Lo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 		a.SWaitLoadCnt(0)
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			a.VBfeI32(vH+wi*2+0, rdna4.VReg(vW+wi), rdna4.SImm(0), rdna4.SImm(16))
 			a.VBfeI32(vH+wi*2+1, rdna4.VReg(vW+wi), rdna4.SImm(16), rdna4.SImm(16))
 			a.VCvtF32I32(vH+wi*2+0, rdna4.VReg(vH+wi*2+0))
@@ -365,7 +365,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 		a.VFmaF32(vT1, rdna4.VReg(vT2), rdna4.VReg(vT1), rdna4.VReg(vT1))
 		a.VMulF32(vT1, sF2, vT1)
 		a.VReadLaneB32(sGain, vT1, rdna4.SImm(0))
-		for j := uint32(0); j < 16; j++ {
+		for j := range uint32(16) {
 			a.VFmacF32(vH+j, sGain, vP+j)
 		}
 		a.Label(pfx + "no_prev")
@@ -415,7 +415,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 		a.Label(pfx + "esp_apply")
 		// vH[j] -= coeff * vW[j]  ->  fma(-coeff, vW[j], vH[j])!
 		a.SXorB32(sProj, sProj, sTmp0) // -coeff
-		for j := uint32(0); j < 16; j++ {
+		for j := range uint32(16) {
 			a.VFmacF32(vH+j, sProj, vW+j)
 		}
 		a.Label(pfx + "no_esp")
@@ -433,7 +433,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 		a.SCBranchSCC1(pfx + "wb_f32")
 
 		// Write back R as Q16 (it = 0 -> vH[0..7], it = 1 -> vH[8..15])
-		for it := uint32(0); it < 2; it++ {
+		for it := range uint32(2) {
 			hBase := vH + it*8
 			scOffV := vScOff0 + it
 			off16V := vOff16_0 + it
@@ -462,7 +462,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 			a.VCmpLtF32(sFTiny, vT0) // maxAbs > 1e-30
 			a.VCndMaskB32E64(vT2, rdna4.SImm(0), rdna4.VReg(vT2), rdna4.RegVccLo)
 
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				a.VMulF32(vT3, rdna4.VReg(hBase+wi*2+0), vT2)
 				a.VRndneF32(vT3, rdna4.VReg(vT3))
 				a.VMaxNumF32(vT3, sFMin15, vT3)
@@ -531,7 +531,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 
 		// NormW loads should already have arrived during SBarrier!
 		a.SWaitLoadCnt(0)
-		for j := uint32(0); j < 16; j++ {
+		for j := range uint32(16) {
 			a.VMulF32(vH+j, sInvRMS, vH+j)
 			a.VMulF32(vH+j, rdna4.VReg(vH+j), vW+j)
 		}
@@ -540,7 +540,7 @@ func BuildPrefillHCWriteNormQ16RawSpec() rdna4.KernelSpec {
 		a.SCBranchSCC1(pfx + "xn_f32")
 
 		// Pack 16 F32 -> 8 u32 (FP16x2 RNE) -> 2x GlobalStoreB128Ex(THStoreNT)!
-		for wi := uint32(0); wi < 8; wi++ {
+		for wi := range uint32(8) {
 			a.VCvtF16F32E64(vT0, rdna4.VReg(vH+wi*2+0))
 			a.VCvtF16F32E64(vT1, rdna4.VReg(vH+wi*2+1))
 			a.VPackB32F16(vW+wi, rdna4.VReg(vT0), rdna4.VReg(vT1))

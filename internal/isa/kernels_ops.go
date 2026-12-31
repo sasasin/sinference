@@ -186,7 +186,7 @@ func HCMixUpSpec() rdna4.KernelSpec {
 		upBuf := kb.ArgU64(1)
 		xBuf := kb.ArgU64(2)
 		acc := kb.CF0
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			idx := kb.IAdd(kb.IMul(kb.U32(c), D), d)
 			acc = kb.FAdd(acc, kb.FMul(kb.LoadF32(xnBuf, idx), kb.Sigmoid(kb.LoadF32(upBuf, idx))))
 		}
@@ -527,13 +527,13 @@ func MTPRouterTop10IRSpec() rdna4.KernelSpec {
 		maxR := kb.LoadShared(smemTopV, kb.C0)
 		var exps [10]ir.Val
 		sumExp := kb.CF0
-		for k := uint32(0); k < 10; k++ {
+		for k := range uint32(10) {
 			ev := kb.Exp(kb.FSub(kb.LoadShared(smemTopV, kb.U32(k)), maxR))
 			exps[k] = ev
 			sumExp = kb.FAdd(sumExp, ev)
 		}
 		invSum := kb.FDiv(kb.CF1, sumExp)
-		for k := uint32(0); k < 10; k++ {
+		for k := range uint32(10) {
 			eid := kb.U32ToU64(kb.LoadShared(smemTopI, kb.U32(k)))
 			gBase := kb.IAddU64(expGUBDA, kb.IMulU64(eid, expGUStride))
 			uBase := kb.IAddU64(gBase, expUpOff)

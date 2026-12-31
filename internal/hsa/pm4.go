@@ -39,13 +39,13 @@ const (
 
 	// Compute SH register offsets relative to PACKET3_SET_SH_REG_START (0x2C00), GC_BASE = 0x1260:
 	//   shOff(reg) = (reg + 0x1260) - 0x2C00 = reg - 0x19A0
-	shComputeStartX          uint32 = 0x1ba4 - 0x19a0 // 0x204
-	shComputeNumThreadX      uint32 = 0x1ba7 - 0x19a0 // 0x207
-	shComputePgmLo           uint32 = 0x1bac - 0x19a0 // 0x20C
-	shComputePgmRsrc1        uint32 = 0x1bb2 - 0x19a0 // 0x212
-	shComputeResourceLimits  uint32 = 0x1bb5 - 0x19a0 // 0x215
-	shComputeStaticThreadSE0 uint32 = 0x1bb6 - 0x19a0 // 0x216
-	shComputeStaticThreadSE2 uint32 = 0x1bb9 - 0x19a0 // 0x219
+	shComputeStartX             uint32 = 0x1ba4 - 0x19a0 // 0x204
+	shComputeNumThreadX         uint32 = 0x1ba7 - 0x19a0 // 0x207
+	shComputePgmLo              uint32 = 0x1bac - 0x19a0 // 0x20C
+	shComputePgmRsrc1           uint32 = 0x1bb2 - 0x19a0 // 0x212
+	shComputeResourceLimits     uint32 = 0x1bb5 - 0x19a0 // 0x215
+	shComputeStaticThreadSE0    uint32 = 0x1bb6 - 0x19a0 // 0x216
+	shComputeStaticThreadSE2    uint32 = 0x1bb9 - 0x19a0 // 0x219
 	shComputePgmRsrc3           uint32 = 0x1bc8 - 0x19a0 // 0x228
 	shComputeStaticThreadSE4    uint32 = 0x1bcb - 0x19a0 // 0x22B
 	shComputeDispatchInterleave uint32 = 0x1bcf - 0x19a0 // 0x22F
@@ -103,13 +103,13 @@ type PM4Recorder struct {
 	hasDispatchInterleave bool
 	dispatchInitiator     uint32
 	lastEntryVA           uint64
-	lastRsrc1    uint32
-	lastRsrc2    uint32
-	lastRsrc3    uint32
-	lastWGX      uint32
-	lastWGY      uint32
-	lastWGZ      uint32
-	uploaded     bool
+	lastRsrc1             uint32
+	lastRsrc2             uint32
+	lastRsrc3             uint32
+	lastWGX               uint32
+	lastWGY               uint32
+	lastWGZ               uint32
+	uploaded              bool
 }
 
 // NewPM4Recorder allocates an executable PM4 IB buffer and an associated KernargArena.
@@ -279,10 +279,7 @@ func (r *PM4Recorder) bindKernelDirect(k *Kernel, wgX, wgY, wgZ uint32, argsPtr 
 	n := int(k.DirectUserSGPR)
 	var dwords [16]uint32
 	if argsSize > 0 && argsPtr != nil {
-		copyBytes := int(argsSize)
-		if copyBytes > n*4 {
-			copyBytes = n * 4
-		}
+		copyBytes := min(int(argsSize), n*4)
 		dst := unsafe.Slice((*byte)(unsafe.Pointer(&dwords[0])), copyBytes)
 		src := unsafe.Slice((*byte)(argsPtr), copyBytes)
 		copy(dst, src)

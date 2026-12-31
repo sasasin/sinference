@@ -73,7 +73,7 @@ func TestGDNChunkPrepF16FusedConvVDiffAndBenchR9700(t *testing.T) {
 	defer bDt.Free()
 	bA, _ := ctx.AllocVRAM(48 * 4)
 	defer bA.Free()
-	for i := 0; i < 48; i++ {
+	for i := range 48 {
 		bDt.F32Slice()[i] = float32(rng.NormFloat64() * 0.2)
 		bA.F32Slice()[i] = -0.15 - rng.Float32()*0.2
 	}
@@ -168,7 +168,7 @@ func TestGDNChunkPrepF16FusedConvVDiffAndBenchR9700(t *testing.T) {
 			s2 := unsafe.Slice((*uint16)(p2), n)
 			var maxD float64
 			maxI := -1
-			for i := 0; i < n; i++ {
+			for i := range n {
 				d := math.Abs(float64(fp16Bits(s1[i]) - fp16Bits(s2[i])))
 				if d > maxD {
 					maxD = d
@@ -225,7 +225,7 @@ func TestGDNChunkPrepF16FusedConvVDiffAndBenchR9700(t *testing.T) {
 		_, _ = rec.SubmitAndWait(q)
 		const reps = 8
 		var sum time.Duration
-		for r := 0; r < reps; r++ {
+		for range reps {
 			t0 := time.Now()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)

@@ -7,9 +7,9 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/tokenizer"
-	"github.com/sasasin/sinference/internal/hsa"
 )
 
 // TestProfileLayer0GPU measures exact GPU microseconds for EVERY dispatch inside a single GDN layer at T=1 and T=4.
@@ -129,7 +129,7 @@ func TestProfileLayer0GPU(t *testing.T) {
 
 		_ = ctx.EndCmd(cb)
 		// Warmup clocks
-		for w := 0; w < 80; w++ {
+		for range 80 {
 			_ = ctx.SubmitAndWait(0, cb)
 		}
 		ts := qp.Read(0, qIdx)
@@ -158,7 +158,7 @@ func TestPhase4FullVRAMDecodeBenchmark(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:      testShard1,
 		Shard2Path:      testShard2,
-		PLEPath:      testPLE,
+		PLEPath:         testPLE,
 		ProfilePath:     testProfile,
 		ESPPath:         testESP,
 		MTPPath:         testMTP,

@@ -31,8 +31,8 @@ type PrefixCheckpoint struct {
 	// QSA Indexer state across 12 QSA layers (st.idxPooled[l] is strictly append-only
 	// within a session, so checkpoints only record block counts + 0..3 trailing raw K rows —
 	// zero 300+ MiB Go heap copies!)
-	idxDead      [12][]float32
-	idxPoolCount [12]int
+	idxDead       [12][]float32
+	idxPoolCount  [12]int
 	idxKTail      [12][][]float32 // trailing (Pos % 4) unpooled raw K rows
 	idxKRawLen    int
 	mtpIdxKTail   [][]float32 // trailing unpooled raw K rows for MTP Drafter
@@ -78,15 +78,12 @@ func parallelCopyBytes(dst, src []byte) {
 	const nW = 8
 	blk := (n + nW - 1) / nW
 	var wg sync.WaitGroup
-	for w := 0; w < nW; w++ {
+	for w := range nW {
 		lo := w * blk
 		if lo >= n {
 			break
 		}
-		hi := lo + blk
-		if hi > n {
-			hi = n
-		}
+		hi := min(lo+blk, n)
 		wg.Add(1)
 		go func(lo, hi int) {
 			defer wg.Done()
@@ -221,7 +218,7 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 		lastR:      append([]float32(nil), st.LastR[:e.Cfg.HCD]...),
 		idxKRawLen: st.Pos,
 	}
-	for i := 0; i < 9; i++ {
+	for i := range 9 {
 		cp.pleConvHist[i] = append([]float32(nil), st.pleConvHist[i]...)
 	}
 
@@ -241,7 +238,7 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 		if remStart < st.idxKRaw[l].Len() {
 			tailN := st.idxKRaw[l].Len() - remStart
 			cp.idxKTail[qi] = make([][]float32, tailN)
-			for j := 0; j < tailN; j++ {
+			for j := range tailN {
 				if row := st.idxKRaw[l].Get(remStart + j); row != nil {
 					cp.idxKTail[qi][j] = append([]float32(nil), row...)
 				}
@@ -255,7 +252,7 @@ func (e *Engine) SaveCheckpoint(st *SessionState) error {
 			mTailN := mtpLen - mRemStart
 			if mTailN > 0 {
 				cp.mtpIdxKTail = make([][]float32, mTailN)
-				for j := 0; j < mTailN; j++ {
+				for j := range mTailN {
 					if row := e.mtp.idxKRaw.Get(mRemStart + j); row != nil {
 						cp.mtpIdxKTail[j] = append([]float32(nil), row...)
 					}
@@ -354,7 +351,7 @@ func (e *Engine) RestoreCheckpoint(st *SessionState, cp *PrefixCheckpoint) error
 	st.ESPOn = cp.ESPOn
 	st.ESPKey = cp.ESPKey
 	copy(st.LastR[:e.Cfg.HCD], cp.lastR)
-	for i := 0; i < 9; i++ {
+	for i := range 9 {
 		copy(st.pleConvHist[i], cp.pleConvHist[i])
 	}
 

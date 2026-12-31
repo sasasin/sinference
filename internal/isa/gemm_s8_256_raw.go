@@ -172,11 +172,11 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 	a.SAddCoU32(sTmp1, sTmp0, rdna4.SImm(8))
 	a.SCmpLeU32(sTmp1, sGridM)
 	a.SCBranchSCC0("swiz_tail")
-	a.SAndB32(sTmp1, 3, rdna4.SImm(7))     // wgIdY & 7
-	a.SMulI32(sTmp1, sTmp1, sGridN)        // (wgIdY & 7) * gridN
-	a.SAddCoU32(sTmp1, sTmp1, 2)           // inGrp
-	a.SAndB32(sTmp2, sTmp1, rdna4.SImm(7)) // inGrp & 7
-	a.SAddCoU32(sTileM, sTmp0, sTmp2)      // wgM
+	a.SAndB32(sTmp1, 3, rdna4.SImm(7))       // wgIdY & 7
+	a.SMulI32(sTmp1, sTmp1, sGridN)          // (wgIdY & 7) * gridN
+	a.SAddCoU32(sTmp1, sTmp1, 2)             // inGrp
+	a.SAndB32(sTmp2, sTmp1, rdna4.SImm(7))   // inGrp & 7
+	a.SAddCoU32(sTileM, sTmp0, sTmp2)        // wgM
 	a.SLshrB32(sTileN, sTmp1, rdna4.SImm(3)) // wgN
 	a.SBranch("swiz_done")
 	a.Label("swiz_tail")
@@ -280,10 +280,10 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 		a.VCmpGtU32(sTmp0, vLid) // vcc = (lid < 128)
 		// Compute both clamped indices & select via v_cndmask
 		a.VMinU32(vT0, sMMax, vLid)
-		a.VAddNcU32(vT0, sTileM, vT0) // mg
+		a.VAddNcU32(vT0, sTileM, vT0)         // mg
 		a.VAddNcU32Lit(vT1, 0xFFFFFF80, vLid) // lid - 128
 		a.VMinU32(vT1, sNMax, vT1)
-		a.VAddNcU32(vT1, sTileN, vT1) // ng
+		a.VAddNcU32(vT1, sTileN, vT1)               // ng
 		a.VCndMaskB32(vScOff, rdna4.VReg(vT1), vT0) // vcc=1 (lid<128) -> mg, else ng
 		a.VMulLoU32(vScOff, rdna4.VReg(vScOff), sNBlk)
 		a.VLshlrevB32(vScOff, rdna4.SImm(2), vScOff)
@@ -294,7 +294,7 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 	}
 
 	// Zero S32 accumulators vC v[0:63]
-	for r := uint32(0); r < 64; r++ {
+	for r := range uint32(64) {
 		a.VMovB32(r, rdna4.SImm(0))
 	}
 
@@ -318,7 +318,7 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 		a.DSLoadB64(vPing+4, vSmRdA, 0)
 		a.DSLoadB64(vPing+6, vSmRdA, 1280)
 
-		for ks := uint16(0); ks < 4; ks++ {
+		for ks := range uint16(4) {
 			curB0, nxtB0 := vPing, vPong
 			if ks&1 == 1 {
 				curB0, nxtB0 = vPong, vPing
@@ -471,18 +471,18 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 		a.VLshlrevB32(vT0, rdna4.SImm(2), vT0) // xSc byte offset
 		a.SWaitDSCnt(0)
 
-		for hm := uint32(0); hm < 4; hm++ {
-			for e := uint32(0); e < 8; e++ {
+		for hm := range uint32(4) {
+			for e := range uint32(8) {
 				a.DSLoadB32(vPrefA0+e, vT0, ldsXSc+uint16((hm*16+e)*4))
 			}
 			a.SWaitDSCnt(0)
-			for hn := uint32(0); hn < 2; hn++ {
+			for hn := range uint32(2) {
 				ci := hm*2 + hn
 				wScReg := vWSc0
 				if hn == 1 {
 					wScReg = vWSc1
 				}
-				for e := uint32(0); e < 8; e++ {
+				for e := range uint32(8) {
 					a.VCvtF32I32(ci*8+e, rdna4.VReg(ci*8+e))
 					a.VMulF32(vPrefB0, rdna4.VReg(vPrefA0+e), wScReg)
 					a.VMulF32(ci*8+e, rdna4.VReg(ci*8+e), vPrefB0)
@@ -496,7 +496,7 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 
 		a.Label("blk_loop")
 		// Inner steps ki = 0, 1, 2: prefetch ki+1 -> 32 WMMA (incl. split barrier) -> commit ki+1 -> barrier
-		for ki := 0; ki < 3; ki++ {
+		for range 3 {
 			emitAdvanceAndPrefetch()
 			emit32WMMA()
 			a.SWaitLoadCnt(0)
@@ -559,7 +559,7 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 		a.DSLoadB32(vWSc0, vWScOff, ldsWSc)
 		a.DSLoadB32(vWSc1, vWScOff, ldsWSc+64)
 
-		for hm := uint32(0); hm < 4; hm++ {
+		for hm := range uint32(4) {
 			// Load 8 contiguous xSc values (32B aligned!) into v[150:157] via 2x DSLoadB128
 			a.SClause(1)
 			a.DSLoadB128(150, vXScOff, ldsXSc+uint16(hm*64))
@@ -568,21 +568,21 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 
 			// 4-way pipelined cvt(v144..147) / mul(v148,149,158,159) / fmac(accF)
 			mulRegs := [4]uint32{148, 149, 158, 159}
-			for hn := uint32(0); hn < 2; hn++ {
+			for hn := range uint32(2) {
 				ci := hm*2 + hn
 				wScReg := vWSc0
 				if hn == 1 {
 					wScReg = vWSc1
 				}
-				for grp := uint32(0); grp < 2; grp++ {
+				for grp := range uint32(2) {
 					eBase := grp * 4
-					for k := uint32(0); k < 4; k++ {
+					for k := range uint32(4) {
 						a.VCvtF32I32(144+k, rdna4.VReg(ci*8+eBase+k))
 					}
-					for k := uint32(0); k < 4; k++ {
+					for k := range uint32(4) {
 						a.VMulF32(mulRegs[k], rdna4.VReg(150+eBase+k), wScReg)
 					}
-					for k := uint32(0); k < 4; k++ {
+					for k := range uint32(4) {
 						a.VFmacF32(64+ci*8+eBase+k, rdna4.VReg(144+k), mulRegs[k])
 					}
 				}
@@ -592,14 +592,14 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 		// Loop back if more 256-K blocks remain (re-zero vC[0:63] only when looping!)
 		a.SCmpLtU32(sKNext, sK)
 		a.SCBranchSCC0("blk_done")
-		for r := uint32(0); r < 64; r++ {
+		for r := range uint32(64) {
 			a.VMovB32(r, rdna4.SImm(0))
 		}
 		a.SBranch("blk_loop")
 
 		a.Label("blk_done")
 		// Apply global gScale and copy accF[64:127] -> v[0:63] so epilogue is 100% unified!
-		for r := uint32(0); r < 64; r++ {
+		for r := range uint32(64) {
 			a.VMulF32(r, sScale, 64+r)
 		}
 	}
@@ -613,10 +613,10 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 	a.SAndB32(sTmp0, sFlags, rdna4.SImm(2))
 	a.SCBranchSCC0("epilog_skip_silu")
 	const (
-		bitsQuarter   uint32 = 0x3E800000 // 0.25f
-		bitsNegLog2E  uint32 = 0xBFB8AA3B // -log2(e)
+		bitsQuarter  uint32 = 0x3E800000 // 0.25f
+		bitsNegLog2E uint32 = 0xBFB8AA3B // -log2(e)
 	)
-	for r := uint32(0); r < 64; r++ {
+	for r := range uint32(64) {
 		// v64 = x = val * 0.25
 		a.VMulF32Lit(64, bitsQuarter, r)
 		// v65 = exp(-x) = 2^(-x * log2(e))
@@ -689,19 +689,19 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 	a.SLshlB32(sTmp0, sTileN, rdna4.SImm(2))
 	a.VAddNcU32(76, sTmp0, 75) // v76 = globColB = tileNBase*4 + stC32*16
 
-	for hm := uint32(0); hm < 4; hm++ {
-		for hn := uint32(0); hn < 2; hn++ {
+	for hm := range uint32(4) {
+		for hn := range uint32(2) {
 			ci := hm*2 + hn
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.DSStoreB32(71, ci*8+e, uint16(e*512+hn*64))
 			}
 		}
 		a.SWaitDSCnt(0)
 		a.SBarrier()
 
-		for half := uint32(0); half < 2; half++ {
+		for half := range uint32(2) {
 			ldsOff := uint16(half * 8192)
-			for rBlk := uint32(0); rBlk < 2; rBlk++ {
+			for rBlk := range uint32(2) {
 				rowBase := half*64 + hm*16 + rBlk*8
 				a.VAddNcU32Lit(77, rowBase, 72) // localRow
 				a.VAddNcU32(78, sTileM, 77)     // globRow
@@ -743,14 +743,14 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 	// Scalar F32 edge path (only when tileNBase + 128 > N)
 	a.Label("f32_edge_path")
 	a.VAddNcU32(69, rdna4.VReg(66), 67)
-	a.VAddNcU32(69, sTileN, 69)         // col0
-	a.VAddNcU32(70, rdna4.SImm(16), 69) // col1
+	a.VAddNcU32(69, sTileN, 69)          // col0
+	a.VAddNcU32(70, rdna4.SImm(16), 69)  // col1
 	a.VLshlrevB32(71, rdna4.SImm(2), 69) // col0 * 4
 	a.VLshlrevB32(72, rdna4.SImm(2), 70) // col1 * 4
 	a.VAddNcU32(73, rdna4.VReg(65), 68)  // localRowBase = subMInWG + rmBase
 
-	for hm := uint32(0); hm < 4; hm++ {
-		for hn := uint32(0); hn < 2; hn++ {
+	for hm := range uint32(4) {
+		for hn := range uint32(2) {
 			ci := hm*2 + hn
 			colReg, colBReg := uint32(69), uint32(71)
 			if hn == 1 {
@@ -760,7 +760,7 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 			a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
 			a.SCBranchExecZ(fmt.Sprintf("edge_f32_col_%d_%d", hm, hn))
 
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.VAddNcU32(74, rdna4.SImm(hm*16+e), 73) // localRow
 				a.VAddNcU32(75, sTileM, 74)              // globRow
 				a.VCmpGtU32(sM, 75)
@@ -826,17 +826,17 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 	a.SLshlB32(sTmp0, sTileN, rdna4.SImm(1))
 	a.VAddNcU32(76, sTmp0, 75) // globColB = tileNBase*2 + stC16*16
 
-	for hm := uint32(0); hm < 4; hm++ {
-		for hn := uint32(0); hn < 2; hn++ {
+	for hm := range uint32(4) {
+		for hn := range uint32(2) {
 			ci := hm*2 + hn
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.DSStoreB32(71, ci*8+e, uint16(e*512+hn*64))
 			}
 		}
 		a.SWaitDSCnt(0)
 		a.SBarrier()
 
-		for half := uint32(0); half < 2; half++ {
+		for half := range uint32(2) {
 			ldsOff := uint16(half * 8192)
 			a.VAddNcU32Lit(77, half*64+hm*16, 72) // localRow
 			a.VAddNcU32(78, sTileM, 77)           // globRow
@@ -848,7 +848,7 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 			a.DSLoadB128(84, 74, ldsOff+16)
 			a.SWaitDSCnt(0)
 			// RNE F32->F16 pack into v[88:91] (8 FP16s = 16 bytes)
-			for p := uint32(0); p < 4; p++ {
+			for p := range uint32(4) {
 				a.VCvtF16F32E64(92, rdna4.VReg(80+p*2))
 				a.VCvtF16F32E64(93, rdna4.VReg(80+p*2+1))
 				a.VPackB32F16(88+p, rdna4.VReg(92), rdna4.VReg(93))
@@ -869,14 +869,14 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 	// Scalar FP16 edge path (only when tileNBase + 128 > N)
 	a.Label("f16_edge_path")
 	a.VAddNcU32(69, rdna4.VReg(66), 67)
-	a.VAddNcU32(69, sTileN, 69)         // col0
-	a.VAddNcU32(70, rdna4.SImm(16), 69) // col1
+	a.VAddNcU32(69, sTileN, 69)          // col0
+	a.VAddNcU32(70, rdna4.SImm(16), 69)  // col1
 	a.VLshlrevB32(71, rdna4.SImm(1), 69) // col0 * 2
 	a.VLshlrevB32(72, rdna4.SImm(1), 70) // col1 * 2
 	a.VAddNcU32(73, rdna4.VReg(65), 68)  // localRowBase
 
-	for hm := uint32(0); hm < 4; hm++ {
-		for hn := uint32(0); hn < 2; hn++ {
+	for hm := range uint32(4) {
+		for hn := range uint32(2) {
 			ci := hm*2 + hn
 			colReg, colBReg := uint32(69), uint32(71)
 			if hn == 1 {
@@ -886,7 +886,7 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 			a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
 			a.SCBranchExecZ(fmt.Sprintf("edge_f16_col_%d_%d", hm, hn))
 
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.VAddNcU32(74, rdna4.SImm(hm*16+e), 73)
 				a.VAddNcU32(75, sTileM, 74)
 				a.VCmpGtU32(sM, 75)

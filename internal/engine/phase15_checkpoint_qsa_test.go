@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/speculative"
 	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/speculative"
 )
 
 // TestPhase15SamplerTopKZeroAndStochasticRejection verifies:
@@ -18,13 +18,13 @@ func TestPhase15SamplerTopKZeroAndStochasticRejection(t *testing.T) {
 	// 1. TopK <= 0 must sample across full vocab (indices >= 256 must NOT be truncated!)
 	const V = 600
 	logits := make([]float32, V)
-	for i := 0; i < V; i++ {
+	for i := range V {
 		logits[i] = 0.0 // uniform across all 600 tokens
 	}
 	params := SamplingParams{Temperature: 1.0, ThinkingTemperature: -1.0, TopK: 0, TopP: 1.0, Seed: 12345}
 	above256 := 0
 	const N = 4000
-	for p := uint64(0); p < N; p++ {
+	for p := range uint64(N) {
 		tok := Sample(logits, params, false, p)
 		if tok >= 256 {
 			above256++
@@ -50,7 +50,7 @@ func TestPhase15SamplerTopKZeroAndStochasticRejection(t *testing.T) {
 	for _, draftTok := range []int32{0, 2, 5, 11} {
 		counts := make(map[int32]int)
 		acceptedCnt := 0
-		for p := uint64(0); p < trials; p++ {
+		for p := range uint64(trials) {
 			acc, tok := VerifyDraftTokenStochastic(testLogits, draftTok, sParams, false, p)
 			if acc {
 				acceptedCnt++
@@ -117,7 +117,7 @@ func TestPhase15SamplerTopKZeroAndStochasticRejection(t *testing.T) {
 	}
 	fullCounts := make(map[int32]int)
 	fullAcc := 0
-	for p := uint64(0); p < trials; p++ {
+	for p := range uint64(trials) {
 		uDraft := deterministicRand(sParams.Seed^isa.GPUSampleDraftSalt, p)
 		var cum float64
 		dRank := len(qCands) - 1

@@ -22,8 +22,8 @@ func BuildFusedHCDownInjectSingleReadRawSpec() rdna4.KernelSpec {
 		localX    uint32 = 512
 		smStrideB uint32 = 128 // 32 u32 = 64 FP16, XOR-swizzled conflict-free!
 		ldsA      uint16 = 0
-		ldsB      uint16 = 64 * uint16(smStrideB)  // 8,192
-		ldsBytes  uint32 = (64 + 336) * smStrideB  // 51,200 B <= 65,536 B (2 WGs/WGP!)
+		ldsB      uint16 = 64 * uint16(smStrideB) // 8,192
+		ldsBytes  uint32 = (64 + 336) * smStrideB // 51,200 B <= 65,536 B (2 WGs/WGP!)
 	)
 
 	// SGPR layout (SLoadB128 4-SGPR aligned!):
@@ -132,7 +132,7 @@ func BuildFusedHCDownInjectSingleReadRawSpec() rdna4.KernelSpec {
 	a.SMovB32Lit(sXor96, 96)
 
 	// Zero accumulators vC[0..47]
-	for r := uint32(0); r < 48; r++ {
+	for r := range uint32(48) {
 		a.VMovB32(vC+r, rdna4.SImm(0))
 	}
 
@@ -214,17 +214,17 @@ func BuildFusedHCDownInjectSingleReadRawSpec() rdna4.KernelSpec {
 	}
 
 	emitCommit := func(tag string) {
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a.VAndB32(vPrefX+i, rdna4.VReg(vMOkMask), vPrefX+i)
 		}
 		a.SClause(5)
 		a.DSStoreB128(vSmWr, vPrefX, ldsA)
-		for p := uint32(0); p < 5; p++ {
+		for p := range uint32(5) {
 			a.DSStoreB128(vSmWr, vPrefW+p*4, ldsB+uint16(p*64*smStrideB))
 		}
 		a.SCmpLtU32(sSubID, rdna4.SImm(4))
 		a.SCBranchSCC0(tag + "_no_w5c")
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a.VAndB32(vPrefW5+i, rdna4.VReg(vW5OkMask), vPrefW5+i)
 		}
 		a.DSStoreB128(vSmWr, vPrefW5, ldsB+uint16(320*smStrideB))
@@ -235,7 +235,7 @@ func BuildFusedHCDownInjectSingleReadRawSpec() rdna4.KernelSpec {
 	smRdBs := [4]uint32{vSmRdB0, vSmRdB1, vSmRdB2, vSmRdB3}
 
 	emitWMMA := func(doSplitBarrier bool, tag string) {
-		for kg := uint32(0); kg < 2; kg++ {
+		for kg := range uint32(2) {
 			ra0, ra1 := smRdAs[kg*2], smRdAs[kg*2+1]
 			rb0, rb1 := smRdBs[kg*2], smRdBs[kg*2+1]
 			kTag := fmt.Sprintf("%s_kg%d", tag, kg)
@@ -246,7 +246,7 @@ func BuildFusedHCDownInjectSingleReadRawSpec() rdna4.KernelSpec {
 			a.DSLoadB128(vB1, rb1, 0)
 			a.SWaitDSCnt(0)
 
-			for hn := uint32(0); hn < 5; hn++ {
+			for hn := range uint32(5) {
 				curB0, curB1 := uint32(vB0), uint32(vB1)
 				nxtB0, nxtB1 := uint32(vB2), uint32(vB3)
 				if hn&1 == 1 {
@@ -337,14 +337,14 @@ func BuildFusedHCDownInjectSingleReadRawSpec() rdna4.KernelSpec {
 	a.VAddNcU32(vB0+3, sTmp0, vB0+0)
 	a.VLshlrevB32(vB0+3, rdna4.SImm(1), vB0+3) // colGlob * 2 B
 
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		a.VAddNcU32(vA0+3, rdna4.SImm(e), vB0+2) // mGlob
 		a.VCmpGtU32(sM, vA0+3)
 		a.SMovB32(sSaveExec2, rdna4.RegVccLo)
 		a.VMulLoU32(vA1+2, rdna4.VReg(vA0+3), sYRowBytes)
 		a.VAddNcU32(vA1+2, rdna4.VReg(vA1+2), vB0+3) // yByteOff for hn=0
 
-		for hn := uint32(0); hn < 5; hn++ {
+		for hn := range uint32(5) {
 			vSrc := vC + hn*8 + e
 			a.VMulF32(vA0+0, sFQuarter, vSrc)
 			a.VMulF32(vA0+1, sFNegLog2E, vA0+0)
@@ -361,7 +361,7 @@ func BuildFusedHCDownInjectSingleReadRawSpec() rdna4.KernelSpec {
 		a.SAndSaveExecB32(sSaveExec, sTmp1)
 		a.SCBranchExecZ(fmt.Sprintf("skip_y_%d", e))
 		a.SClause(4)
-		for hn := uint32(0); hn < 5; hn++ {
+		for hn := range uint32(5) {
 			a.GlobalStoreB32(vA1+2, vB2+hn, sYLo, int32(hn*32))
 		}
 		a.Label(fmt.Sprintf("skip_y_%d", e))
@@ -374,7 +374,7 @@ func BuildFusedHCDownInjectSingleReadRawSpec() rdna4.KernelSpec {
 	a.VCmpGtU32(rdna4.SImm(4), vB0+0)
 	a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
 	a.SCBranchExecZ("done_inj")
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		a.VAddNcU32(vA0+3, rdna4.SImm(e), vB0+2)
 		a.VCmpGtU32(sM, vA0+3)
 		a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
@@ -539,8 +539,8 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 	// Uniform wave IDs & constants
 	a.VLshrrevB32(vT0, rdna4.SImm(5), vLid)
 	a.VReadLaneB32(sSubID, vT0, rdna4.SImm(0))
-	a.SLshrB32(sSubM, sSubID, rdna4.SImm(2)) // 0..3
-	a.SAndB32(sSubN, sSubID, rdna4.SImm(3))  // 0..3
+	a.SLshrB32(sSubM, sSubID, rdna4.SImm(2))    // 0..3
+	a.SAndB32(sSubN, sSubID, rdna4.SImm(3))     // 0..3
 	a.SLshlB32(sTileMBase, sWgM, rdna4.SImm(7)) // wgM * 128
 	a.SLshlB32(sDBase, sBlk256, rdna4.SImm(8))
 
@@ -563,7 +563,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 	a.SMovB32Lit(sPermX8Hi, 0x76543210)
 
 	// Zero accX0[0..31] & accX1[0..31]
-	for r := uint32(0); r < 64; r++ {
+	for r := range uint32(64) {
 		a.VMovB32(vAccX0+r, rdna4.SImm(0))
 	}
 
@@ -660,7 +660,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 	}
 
 	emitCommit := func() {
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a.VAndB32(vPrefLo0+i, rdna4.VReg(vMOk0), vPrefLo0+i)
 			a.VAndB32(vPrefLo1+i, rdna4.VReg(vMOk1), vPrefLo1+i)
 		}
@@ -676,13 +676,13 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 	emitWMMA := func(doSplitBarrier bool) {
 		// Cycle vSmRdA0 / vSmRdB0 through ks = 0, 1, 2, 3 via XOR (32, 96, 32, 96 -> back to ks=0!).
 		// Each B DSLoadB128 feeds BOTH m=0 and m=1 WMMAs (halves B LDS traffic!).
-		for ks := uint32(0); ks < 4; ks++ {
+		for ks := range uint32(4) {
 			a.SClause(2)
 			a.DSLoadB128(vA0, vSmRdA0, 0)
 			a.DSLoadB128(vA1, vSmRdA0, uint16(16*smStrideB))
 			a.DSLoadB128(vB0, vSmRdB0, 0)
 			a.SWaitDSCnt(0)
-			for hn := uint32(0); hn < 4; hn++ {
+			for hn := range uint32(4) {
 				curB, nxtB := uint32(vB0), uint32(vB1)
 				if hn&1 == 1 {
 					curB, nxtB = vB1, vB0
@@ -719,7 +719,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 		a.VLshlrevB32(vT1, rdna4.SImm(4), vT1) // xnLdColB
 		a.SLshlB32(sTmp0, sDBase, rdna4.SImm(1))
 		a.VAddNcU32(vT1, sTmp0, vT1) // dBase*2 + xnLdColB
-		for rs := uint32(0); rs < 4; rs++ {
+		for rs := range uint32(4) {
 			a.VAddNcU32Lit(vT2, mTileOff+rs*16, vT0)
 			a.VAddNcU32(vT2, sTileMBase, vT2)
 			a.VCmpGtU32(sT, vT2)
@@ -731,31 +731,31 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 
 	// Helper: horizontally interleaved 4-way sigmoid + FMA from ldsB into vAccBase (vAccX0 or vAccX1)
 	emitMixFromLDS := func(vAccBase, vCBase uint32, rdImmBase uint16, tag string) {
-		for hn := uint32(0); hn < 4; hn++ {
+		for hn := range uint32(4) {
 			hnOff := rdImmBase + uint16(hn*32)
 			a.SClause(7)
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.DSLoadB32(vXN+e, vSmRdXN, hnOff+uint16(e*xnStrideB))
 			}
 			a.SWaitDSCnt(0)
-			for q := uint32(0); q < 2; q++ {
+			for q := range uint32(2) {
 				eBase := q * 4
-				for i := uint32(0); i < 4; i++ {
+				for i := range uint32(4) {
 					a.VLshrrevB32(vA0+i, rdna4.SImm(16), vXN+eBase+i)
 					a.VCndMaskB32E64(vA0+i, rdna4.VReg(vXN+eBase+i), rdna4.VReg(vA0+i), sOddMask)
 					a.VMulF32(vA1+i, sFNegLog2E, vCBase+hn*8+eBase+i)
 				}
-				for i := uint32(0); i < 4; i++ {
+				for i := range uint32(4) {
 					a.VCvtF32F16E64(vA0+i, rdna4.VReg(vA0+i), false)
 					a.VExpF32(vA1+i, rdna4.VReg(vA1+i))
 				}
-				for i := uint32(0); i < 4; i++ {
+				for i := range uint32(4) {
 					a.VAddF32(vA1+i, rdna4.SFltPos1, vA1+i)
 				}
-				for i := uint32(0); i < 4; i++ {
+				for i := range uint32(4) {
 					a.VRcpF32(vA1+i, rdna4.VReg(vA1+i))
 				}
-				for i := uint32(0); i < 4; i++ {
+				for i := range uint32(4) {
 					a.VFmacF32(vAccBase+hn*8+eBase+i, rdna4.VReg(vA0+i), vA1+i)
 				}
 			}
@@ -769,7 +769,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 	a.SMovB32(sStreamC, rdna4.SImm(0))
 	a.Label("stream_loop")
 
-	for r := uint32(0); r < 64; r++ {
+	for r := range uint32(64) {
 		a.VMovB32(vC0+r, rdna4.SImm(0))
 	}
 	a.SMulI32Lit(sTmp0, sStreamC, 2560)
@@ -865,7 +865,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 	// Epilogue: process m=0 (64 rows) then m=1 (64 rows)
 	//   Scale accX by 0.25, coalesced XOut (THStoreNT), zero-LDS VPermLane16 maxAbs -> coalesced XS8 + XScale!
 	// =========================================================================
-	a.VAndB32(vB0+0, rdna4.SImm(31), vLid) // lane (0..31)
+	a.VAndB32(vB0+0, rdna4.SImm(31), vLid)  // lane (0..31)
 	a.VAndB32(vB0+1, rdna4.SImm(15), vB0+0) // rnLane (0..15)
 	a.VLshrrevB32(vB0+2, rdna4.SImm(4), vB0+0)
 	a.VLshlrevB32(vB0+2, rdna4.SImm(3), vB0+2) // rmBase (0 or 8)
@@ -879,7 +879,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 		a.VLshlrevB32(vB1+3, rdna4.SImm(2), vB1+2)
 	}
 
-	for ms := uint32(0); ms < 2; ms++ {
+	for ms := range uint32(2) {
 		vAccBase := vAccX0 + ms*32
 		// rIn128Base = subM*32 + ms*16 + rmBase (0..120)
 		a.SLshlB32(sTmp0, sSubM, rdna4.SImm(5))
@@ -903,14 +903,14 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 		a.VLshlAddU32(vB1+0, rdna4.VReg(vB0+1), rdna4.SImm(1), sTmp0)
 		a.VLshlAddU32(vB1+0, rdna4.VReg(vXN+7), rdna4.SImm(9), rdna4.VReg(vB1+0))
 
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.VAddNcU32(vT2, rdna4.SImm(e), vB0+3) // rIn128
 			a.VAddNcU32(vT3, sTileMBase, vT2)      // mGlob
 			a.VCmpGtU32(sT, vT3)
 			a.SMovB32(sSaveExec2, rdna4.RegVccLo)
 
 			a.VMovB32(vT0, rdna4.SImm(0))
-			for hn := uint32(0); hn < 4; hn++ {
+			for hn := range uint32(4) {
 				vR := vAccBase + hn*8 + e
 				a.VMulF32(vR, sFQuarter, vR)
 				a.VAndB32Lit(vT1, 0x7FFFFFFF, vR)
@@ -926,7 +926,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 			if outXAsF16 {
 				a.SAndSaveExecB32(sSaveExec, sEvenMask)
 				a.SClause(3)
-				for hn := uint32(0); hn < 4; hn++ {
+				for hn := range uint32(4) {
 					a.DSStoreB32(vB1+0, vPrefW+hn, uint16(e*512+hn*32))
 				}
 				a.SMovB32(rdna4.RegExecLo, sSaveExec)
@@ -936,7 +936,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 				a.VMulLoU32Lit(vA0+1, rdna4.VReg(vT3), 10240)
 				a.VAddNcU32(vA0+1, rdna4.VReg(vA0+1), vB1+3)
 				a.SClause(3)
-				for hn := uint32(0); hn < 4; hn++ {
+				for hn := range uint32(4) {
 					a.GlobalStoreB32NT(vA0+1, vAccBase+hn*8+e, sXOutLo, int32(hn*64))
 				}
 				a.Label(fmt.Sprintf("skip_xf32_%d_%d", ms, e))
@@ -973,7 +973,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 			a.SWaitDSCnt(0)
 			a.SLshlB32(sTmp0, sDBase, rdna4.SImm(1))
 			a.VAddNcU32(vA0+3, sTmp0, vA0+1)
-			for rs := uint32(0); rs < 4; rs++ {
+			for rs := range uint32(4) {
 				// mGlob = sTileMBase + rs*32 + ms*16 + row0 (since rs==subM and row0==rowInSubM!)
 				a.VAddNcU32Lit(vT0, rs*32+ms*16, vA0+0)
 				a.VAddNcU32(vT0, sTileMBase, vT0)
@@ -994,7 +994,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 		a.VAddNcU32(vB1+0, sTmp0, vB0+1)
 		a.VLshlAddU32(vB1+0, rdna4.VReg(vXN+7), rdna4.SImm(8), rdna4.VReg(vB1+0))
 
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.VAddNcU32(vT2, rdna4.SImm(e), vB0+3) // rIn128
 			a.VLshlrevB32(vT1, rdna4.SImm(4), vT2)
 			a.DSLoadB128(vA1, vT1, ldsMax)
@@ -1023,7 +1023,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
 			a.Label(fmt.Sprintf("skip_xsc_%d_%d", ms, e))
 
-			for hn := uint32(0); hn < 4; hn++ {
+			for hn := range uint32(4) {
 				vR := vAccBase + hn*8 + e
 				a.VMulF32(vA0+0, rdna4.VReg(vR), vA1+0)
 				a.VRndneF32(vA0+0, rdna4.VReg(vA0+0))
@@ -1038,7 +1038,7 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 			}
 			a.SAndSaveExecB32(sSaveExec, sLeaderMask)
 			a.SClause(3)
-			for hn := uint32(0); hn < 4; hn++ {
+			for hn := range uint32(4) {
 				a.DSStoreB32(vB1+0, vPrefW+hn, uint16(e*256+hn*16))
 			}
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
@@ -1057,10 +1057,10 @@ func BuildFusedHCUpMixQuant256RawSpec(name string, outXAsF16 bool) rdna4.KernelS
 		a.DSLoadB128(vPrefW+4, vA0+2, 32*256)
 		a.SWaitDSCnt(0)
 		a.VAddNcU32(vA0+3, sDBase, vA0+1)
-		for rs := uint32(0); rs < 2; rs++ {
-			a.VAddNcU32Lit(vT2, rs*32, vA0+0)           // rIn64 (0..63)
-			a.VLshrrevB32(vT0, rdna4.SImm(4), vT2)     // subM = rIn64 >> 4
-			a.VAndB32(vT1, rdna4.SImm(15), vT2)        // rowInSubM = rIn64 & 15
+		for rs := range uint32(2) {
+			a.VAddNcU32Lit(vT2, rs*32, vA0+0)      // rIn64 (0..63)
+			a.VLshrrevB32(vT0, rdna4.SImm(4), vT2) // subM = rIn64 >> 4
+			a.VAndB32(vT1, rdna4.SImm(15), vT2)    // rowInSubM = rIn64 & 15
 			a.VLshlAddU32(vT0, rdna4.VReg(vT0), rdna4.SImm(5), rdna4.VReg(vT1))
 			a.VAddNcU32Lit(vT0, ms*16, vT0)
 			a.VAddNcU32(vT0, sTileMBase, vT0)

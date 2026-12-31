@@ -19,6 +19,7 @@ func SealKVViterbiEncodeV2WavesPerWG(bits int) uint32 {
 // using VOPD dual-issue + packed v_min_u32 argmin on cooperative multi-wave workgroups:
 //   - 4-bit (S=64, P=16): 2 cooperative Wave32s/job (64 threads, 1 state/lane)
 //   - 2-bit (S=256, P=4): 4 cooperative Wave32s/job (128 threads, 2 states/lane)
+//
 // Grid = (numTokens*4, 1, 1), local_size_x = 64 (4-bit) or 128 (2-bit).
 func SealKVViterbiEncodeV3FastSpec(bits int) rdna4.KernelSpec {
 	return BuildSealKVViterbiEncodeV3FastMWRawSpec(bits)
@@ -62,7 +63,7 @@ func sealKVViterbiEncodeV2(bits int, fastMode bool) rdna4.KernelSpec {
 	}
 
 	vHAcc := make([]ir.LocalVar, statesPerLane)
-	for k := 0; k < statesPerLane; k++ {
+	for k := range statesPerLane {
 		vHAcc[k] = kb.DeclareLocal(ir.TU32, kb.C0)
 	}
 	vMinC := kb.DeclareLocal(ir.TF32, kb.CF0)
@@ -127,7 +128,7 @@ func sealKVViterbiEncodeV2(bits int, fastMode bool) rdna4.KernelSpec {
 
 	myState := make([]ir.Val, statesPerLane)
 	prevBase := make([]ir.Val, statesPerLane)
-	for k := 0; k < statesPerLane; k++ {
+	for k := range statesPerLane {
 		if k == 0 {
 			myState[k] = lid
 		} else {
@@ -136,9 +137,9 @@ func sealKVViterbiEncodeV2(bits int, fastMode bool) rdna4.KernelSpec {
 		prevBase[k] = kb.Shr(myState[k], cBits)
 	}
 	cbReg := make([][]ir.Val, P)
-	for p := 0; p < P; p++ {
+	for p := range P {
 		cbReg[p] = make([]ir.Val, statesPerLane)
-		for k := 0; k < statesPerLane; k++ {
+		for k := range statesPerLane {
 			cbReg[p][k] = kb.LoadF32(cbF32, kb.IAdd(kb.U32(uint32(p*S)), myState[k]))
 		}
 	}
@@ -155,16 +156,16 @@ func sealKVViterbiEncodeV2(bits int, fastMode bool) rdna4.KernelSpec {
 		rowIdx := kb.IAdd(kb.Shl(kb.IAdd(kb.Shl(tokLocal, kb.C1), kvh), kb.C1), side)
 		srcV4Base := kb.IAdd(kb.Shl(rowIdx, kb.C6), kb.Shl(half, kb.C5))
 
-		for pass := 0; pass < 2; pass++ {
+		for pass := range 2 {
 			if pass == 0 {
-				for k := 0; k < statesPerLane; k++ {
+				for k := range statesPerLane {
 					kb.StoreShared(smemCost, myState[k], kb.CF0)
 					kb.StoreLocal(vHAcc[k], kb.C0)
 				}
 			} else {
 				selSt := kb.F32ToU32Bits(kb.LoadShared(smemCost, cS))
 				kb.StoreLocal(vSelSt, selSt)
-				for k := 0; k < statesPerLane; k++ {
+				for k := range statesPerLane {
 					initC := kb.Select(kb.IEq(myState[k], selSt), kb.CF0, cfInf)
 					kb.StoreShared(smemCost, myState[k], initC)
 					kb.StoreLocal(vHAcc[k], kb.C0)
@@ -186,10 +187,10 @@ func sealKVViterbiEncodeV2(bits int, fastMode bool) rdna4.KernelSpec {
 				xV4 := kb.LoadVec4F32(resNormV4, kb.IAdd(srcV4Base, v4Off))
 
 				w4 := make([]ir.Val, statesPerLane)
-				for sub := uint32(0); sub < 4; sub++ {
+				for sub := range uint32(4) {
 					x := kb.Extract(xV4, 3-sub)
 					rdIsHi := (sub & 1) == 1
-					for k := 0; k < statesPerLane; k++ {
+					for k := range statesPerLane {
 						rd0 := prevBase[k]
 						if rdIsHi {
 							rd0 = kb.IAdd(cS, prevBase[k])
@@ -223,7 +224,7 @@ func sealKVViterbiEncodeV2(bits int, fastMode bool) rdna4.KernelSpec {
 							}
 							for step := P; step > 1; step >>= 1 {
 								halfS := step >> 1
-								for i := 0; i < halfS; i++ {
+								for i := range halfS {
 									lt := kb.FLt(cands[2*i+1], cands[2*i])
 									cands[i] = kb.Select(lt, cands[2*i+1], cands[2*i])
 									ps[i] = kb.Select(lt, ps[2*i+1], ps[2*i])
@@ -254,13 +255,13 @@ func sealKVViterbiEncodeV2(bits int, fastMode bool) rdna4.KernelSpec {
 						doFlush = kb.LogAnd(doFlush, kb.UGe(q, cHalfQ))
 					}
 					kb.IfElse(isLo, func() {
-						for k := 0; k < statesPerLane; k++ {
+						for k := range statesPerLane {
 							kb.StoreLocal(vHAcc[k], w4[k])
 						}
 					}, func() {
 						kb.If(doFlush, func() {
 							tWordBase := kb.Shl(kb.Shr(q, kb.C1), cSShift)
-							for k := 0; k < statesPerLane; k++ {
+							for k := range statesPerLane {
 								lo := kb.LoadLocal(vHAcc[k])
 								full := kb.BitOr(lo, kb.Shl(w4[k], kb.C16))
 								kb.StoreShared(smemHist, kb.IAdd(tWordBase, myState[k]), full)
@@ -276,7 +277,7 @@ func sealKVViterbiEncodeV2(bits int, fastMode bool) rdna4.KernelSpec {
 						doFlush = kb.LogAnd(doFlush, kb.UGe(q, cHalfQ))
 					}
 					newHs := make([]ir.Val, statesPerLane)
-					for k := 0; k < statesPerLane; k++ {
+					for k := range statesPerLane {
 						prevH := kb.LoadLocal(vHAcc[k])
 						baseH := kb.Select(isReset, kb.C0, prevH)
 						newHs[k] = kb.BitOr(baseH, kb.Shl(w4[k], qShift))
@@ -284,7 +285,7 @@ func sealKVViterbiEncodeV2(bits int, fastMode bool) rdna4.KernelSpec {
 					}
 					kb.If(doFlush, func() {
 						tWordBase := kb.Shl(kb.Shr(q, kb.C2), cSShift)
-						for k := 0; k < statesPerLane; k++ {
+						for k := range statesPerLane {
 							kb.StoreShared(smemHist, kb.IAdd(tWordBase, myState[k]), newHs[k])
 						}
 					})
@@ -471,12 +472,12 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 	vSysDir := kb.DeclareLocal(ir.TU64, kb.U64(0))
 
 	var vQTmp [8]ir.LocalVar
-	for j := 0; j < 8; j++ {
+	for j := range 8 {
 		vQTmp[j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 	var vAcc [2][8]ir.LocalVar
-	for tn := 0; tn < 2; tn++ {
-		for e := 0; e < 8; e++ {
+	for tn := range 2 {
+		for e := range 8 {
 			vAcc[tn][e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 		}
 	}
@@ -556,7 +557,7 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 	cfNegInf := kb.F32(-3.4028234e38)
 
 	// 1. Load 1,024-entry L=10 CPTC codebook into LDS + init softmax state & zero-pad Q/P rows 12..15
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		idx := kb.IAdd(lid, kb.U32(i*256))
 		kb.StoreShared(smemCB, idx, kb.LoadF32(cbF32, idx))
 	}
@@ -585,18 +586,18 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 			qh := kb.IAdd(kvhQStart, hLocal)
 			qHeadBase := kb.IAdd(qTokBase, kb.IMul(qh, c512))
 			var qv [8]ir.Val
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				qv[j] = kb.LoadF32(qFullF32, kb.IAdd(qHeadBase, kb.IAdd(lane, kb.U32(j*32))))
 				kb.StoreLocal(vQTmp[j], qv[j])
 			}
 			kb.If(kb.LogNot(qPreRot), func() {
 				qRot := emitSealRHT256Fwd(kb, lane, qv)
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					kb.StoreLocal(vQTmp[j], qRot[j])
 				}
 			})
 			rowBase := kb.IMul(hLocal, c132)
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				val := kb.LoadLocal(vQTmp[j])
 				partner := kb.SubgroupShuffleXor(val, kb.C1)
 				kb.If(isEvenLane, func() {
@@ -612,7 +613,7 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 	subK := kb.BitAnd(subID, kb.C3)
 	subKU32Off := kb.Shl(subK, kb.C5)
 	var mQ [4]ir.Val
-	for ks := uint32(0); ks < 4; ks++ {
+	for ks := range uint32(4) {
 		mQ[ks] = kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemKV, kb.IAdd(subKU32Off, kb.U32(ks*8)), c132, ir.WMMARowMajor)
 	}
 	kb.WorkgroupBarrier()
@@ -680,9 +681,9 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 				stageVecBase := kb.IAdd(kb.Shl(cellHead, kb.C5), kb.Shl(c, kb.C2))
 				srcAddr := kb.Select(isStageHit, stAddr, kb.Select(isSink, sinkAddr, winAddr))
 				vecBase := kb.Select(isStageHit, stageVecBase, unsealedVecBase)
-				for vi := uint32(0); vi < 4; vi++ {
+				for vi := range uint32(4) {
 					v4 := kb.LoadVec4U32(srcAddr, kb.IAdd(vecBase, kb.U32(vi)))
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						kb.StoreShared(smemKV, kb.IAdd(smDstBase, kb.U32(vi*4+wi)), kb.Extract(v4, wi))
 					}
 				}
@@ -717,7 +718,7 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 				muSc := kb.LoadF32(meanAddr, kb.IAdd(recBase, kb.U32(uint32(64+side))))
 				muV4 := kb.LoadVec4U32(meanAddr, kb.IAdd(kb.IAdd(kb.IMul(recIdx, c17), kb.U32(uint32(side*8))), c))
 				var muW [4]ir.Val
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					muW[wi] = kb.Extract(muV4, wi)
 				}
 
@@ -728,17 +729,17 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 					wBaseV4 := kb.IAdd(kb.Shr(halfBase, kb.C2), cInHalf)
 					cw4 := kb.LoadVec4U32(aCode, wBaseV4)
 					var cw [5]ir.Val
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						cw[wi] = kb.Extract(cw4, wi)
 					}
 					w4Idx := kb.BitAnd(kb.IAdd(kb.Shl(cInHalf, kb.C2), kb.C4), c15)
 					cw[4] = kb.LoadU32(aCode, kb.IAdd(halfBase, w4Idx))
 
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						wCur := cw[wi]
 						wNxt := cw[wi+1]
 						mw := muW[wi]
-						for pair := uint32(0); pair < 4; pair++ {
+						for pair := range uint32(4) {
 							decodeOne4 := func(k uint32) ir.Val {
 								bitOff := k * 4
 								var win ir.Val
@@ -775,12 +776,12 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 					cw[1] = kb.LoadU32(aCode, kb.IAdd(halfBase, w1Idx))
 					cw[2] = kb.LoadU32(aCode, kb.IAdd(halfBase, w2Idx))
 
-					for wi := uint32(0); wi < 2; wi++ {
+					for wi := range uint32(2) {
 						wCur := cw[wi]
 						wNxt := cw[wi+1]
-						for halfW := uint32(0); halfW < 2; halfW++ {
+						for halfW := range uint32(2) {
 							mw := muW[wi*2+halfW]
-							for pair := uint32(0); pair < 4; pair++ {
+							for pair := range uint32(4) {
 								decodeOne2 := func(kInByte uint32) ir.Val {
 									k := halfW*8 + kInByte
 									bitOff := k * 2
@@ -837,11 +838,11 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 		kb.WorkgroupBarrier()
 
 		accQK := kb.WMMAZero(ir.TMatC_F32)
-		for ks := uint32(0); ks < 4; ks++ {
+		for ks := range uint32(4) {
 			mB := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemKV, kb.IAdd(subNRowOff, kb.IAdd(subKU32Off, kb.U32(ks*8))), c132, ir.WMMAColMajor)
 			accQK = kb.WMMAMulAdd(mQ[ks], mB, accQK)
 		}
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			h := kb.IAdd(rmBase, kb.U32(e))
 			kb.If(kb.ULt(h, c12), func() {
 				kb.StoreShared(smemPart, kb.IAdd(subPartBase, kb.IAdd(kb.Shl(h, kb.C5), j32Wave)), kb.WMMAExtract(accQK, e))
@@ -853,7 +854,7 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 
 		kb.If(kb.ULt(subID, kb.C6), func() {
 			okJ := kb.ULt(kb.IAdd(b0, lane), width)
-			for hi := uint32(0); hi < 2; hi++ {
+			for hi := range uint32(2) {
 				h := kb.IAdd(kb.Shl(subID, kb.C1), kb.U32(hi))
 				hOff := kb.IAdd(kb.Shl(h, kb.C5), lane)
 				s0 := kb.LoadShared(smemPart, hOff)
@@ -887,18 +888,18 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 		accPV[0] = kb.WMMAZero(ir.TMatC_F32)
 		accPV[1] = kb.WMMAZero(ir.TMatC_F32)
 		subDU32 := kb.Shl(subID, kb.C4)
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			mP := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemP, kb.U32(ks*8), c18, ir.WMMARowMajor)
 			vRowOff := kb.IMul(kb.U32(ks*16), c132)
-			for tn := uint32(0); tn < 2; tn++ {
+			for tn := range uint32(2) {
 				mV := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemKV, kb.IAdd(vRowOff, kb.IAdd(subDU32, kb.U32(tn*8))), c132, ir.WMMARowMajor)
 				accPV[tn] = kb.WMMAMulAdd(mP, mV, accPV[tn])
 			}
 		}
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			h := kb.IAdd(rmBase, kb.U32(e))
 			al := kb.LoadShared(smemSc, kb.IAdd(c32, h))
-			for tn := uint32(0); tn < 2; tn++ {
+			for tn := range uint32(2) {
 				prev := kb.LoadLocal(vAcc[tn][e])
 				kb.StoreLocal(vAcc[tn][e], kb.FMA(prev, al, kb.WMMAExtract(accPV[tn], e)))
 			}
@@ -907,13 +908,13 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 	})
 
 	// 5. Epilogue: exact inverse RHT256 + Sigmoid gate + Pad=0(F32)/1(FP16)/2(S8) store
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		h := kb.IAdd(rmBase, kb.U32(e))
 		kb.If(kb.ULt(h, c12), func() {
 			totL := kb.LoadShared(smemSc, kb.IAdd(c16, h))
 			invL := kb.Select(kb.FGt(totL, kb.CF0), kb.FDiv(kb.CF1, totL), kb.CF0)
 			hBase := kb.Shl(h, kb.C8)
-			for tn := uint32(0); tn < 2; tn++ {
+			for tn := range uint32(2) {
 				a := kb.LoadLocal(vAcc[tn][e])
 				d := kb.IAdd(kb.IAdd(kb.Shl(subID, kb.C5), kb.U32(tn*16)), rnLane)
 				kb.StoreShared(smemKV, kb.IAdd(hBase, d), kb.F32ToU32Bits(kb.FMul(a, invL)))
@@ -932,7 +933,7 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 			qh := kb.IAdd(kvhQStart, hLocal)
 			hBase := kb.Shl(hLocal, kb.C8)
 			var merged [8]ir.Val
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				merged[j] = kb.U32BitsToF32(kb.LoadShared(smemKV, kb.IAdd(hBase, d)))
 			}
@@ -941,7 +942,7 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 			gateBase := kb.IAdd(kb.IAdd(qTokBase, kb.IMul(qh, c512)), c256)
 			var outV [8]ir.Val
 			maxPart := kb.CF0
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				gVal := kb.LoadF32(qFullF32, kb.IAdd(gateBase, d))
 				ov := kb.FMul(unrot[j], kb.Sigmoid(gVal))
@@ -958,7 +959,7 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 					kb.StoreF32(outScBuf, kb.IAdd(outScTokBase, qh), scOut)
 				})
 				outHeadU32 := kb.Shr(outHeadBase, kb.C2)
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					s := kb.F32ToClampedS8(kb.FMul(outV[j], invSc), cfNeg127, cf127)
 					b0 := kb.BitAnd(kb.BitcastU32(s), cFF)
 					b1 := kb.SubgroupShuffleXor(b0, kb.C1)
@@ -972,14 +973,14 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 			}, func() {
 				kb.IfElse(outIsF16, func() {
 					outHeadU32 := kb.Shr(outHeadBase, kb.C1)
-					for j := uint32(0); j < 8; j++ {
+					for j := range uint32(8) {
 						partner := kb.SubgroupShuffleXor(outV[j], kb.C1)
 						kb.If(isEvenLane, func() {
 							kb.StoreU32(outAddr, kb.IAdd(outHeadU32, kb.IAdd(kb.U32(j*16), halfLane)), kb.PackHalf2x16(outV[j], partner))
 						})
 					}
 				}, func() {
-					for j := uint32(0); j < 8; j++ {
+					for j := range uint32(8) {
 						d := kb.IAdd(lane, kb.U32(j*32))
 						kb.StoreF32(outAddr, kb.IAdd(outHeadBase, d), outV[j])
 					}
@@ -1068,7 +1069,7 @@ func SealStageToFP16RotSpec(kBits, vBits int) rdna4.KernelSpec {
 	totalCnt := kb.LoadLocal(vCount)
 
 	kb.If(kb.ULt(wg, totalCnt), func() {
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			idx := kb.IAdd(lid, kb.U32(i*256))
 			kb.StoreShared(smemCB, idx, kb.LoadF32(cbF32, idx))
 		}
@@ -1171,7 +1172,7 @@ func SealStageToFP16RotSpec(kBits, vBits int) rdna4.KernelSpec {
 				if bits == 4 {
 					wCur := kb.LoadU32(codeAddr, kb.IAdd(hBase, lInHalf))
 					wNxt := kb.LoadU32(codeAddr, kb.IAdd(hBase, kb.BitAnd(kb.IAdd(lInHalf, kb.C1), c15)))
-					for pair := uint32(0); pair < 4; pair++ {
+					for pair := range uint32(4) {
 						dec4 := func(k uint32) ir.Val {
 							bitOff := k * 4
 							var win ir.Val
@@ -1201,7 +1202,7 @@ func SealStageToFP16RotSpec(kBits, vBits int) rdna4.KernelSpec {
 					w0 := kb.LoadU32(codeAddr, kb.IAdd(hBase, wIdx))
 					w1 := kb.LoadU32(codeAddr, kb.IAdd(hBase, kb.BitAnd(kb.IAdd(wIdx, kb.C1), kb.C7)))
 					cur32 := kb.Select(isHi16, kb.BitOr(kb.Shr(w0, kb.C16), kb.Shl(w1, kb.C16)), w0)
-					for pair := uint32(0); pair < 4; pair++ {
+					for pair := range uint32(4) {
 						dec2 := func(k uint32) ir.Val {
 							bitOff := k * 2
 							var win ir.Val
@@ -1272,8 +1273,8 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 	vEffPage := kb.DeclareLocal(ir.TU32, kb.C0)
 
 	var vAcc [2][8]ir.LocalVar
-	for tn := 0; tn < 2; tn++ {
-		for e := 0; e < 8; e++ {
+	for tn := range 2 {
+		for e := range 8 {
 			vAcc[tn][e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 		}
 	}
@@ -1343,12 +1344,12 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 			qh := kb.IAdd(kvhQStart, hLocal)
 			qHeadBase := kb.IAdd(qTokBase, kb.IMul(qh, c512))
 			var qv [8]ir.Val
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				qv[j] = kb.LoadF32(qFullF32, kb.IAdd(qHeadBase, kb.IAdd(lane, kb.U32(j*32))))
 			}
 			qRot := emitSealRHT256Fwd(kb, lane, qv)
 			rowBase := kb.IMul(hLocal, c132)
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				partner := kb.SubgroupShuffleXor(qRot[j], kb.C1)
 				kb.If(isEvenLane, func() {
 					kb.StoreShared(smemKV, kb.IAdd(rowBase, kb.IAdd(kb.U32(j*16), halfLane)), kb.PackHalf2x16(qRot[j], partner))
@@ -1363,7 +1364,7 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 	subK := kb.BitAnd(subID, kb.C3)
 	subKU32Off := kb.Shl(subK, kb.C5)
 	var mQ [4]ir.Val
-	for ks := uint32(0); ks < 4; ks++ {
+	for ks := range uint32(4) {
 		mQ[ks] = kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemKV, kb.IAdd(subKU32Off, kb.U32(ks*8)), c132, ir.WMMARowMajor)
 	}
 	kb.WorkgroupBarrier()
@@ -1380,9 +1381,9 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 	loadSideToLDS := func(jValid, cellHead, srcV4 ir.Val) {
 		kb.IfElse(jValid, func() {
 			vecBase := kb.IAdd(kb.Shl(cellHead, kb.C5), kb.Shl(c, kb.C2))
-			for vi := uint32(0); vi < 4; vi++ {
+			for vi := range uint32(4) {
 				v4 := kb.LoadVec4U32(srcV4, kb.IAdd(vecBase, kb.U32(vi)))
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					kb.StoreShared(smemKV, kb.IAdd(smDstBase, kb.U32(vi*4+wi)), kb.Extract(v4, wi))
 				}
 			}
@@ -1420,11 +1421,11 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 		kb.WorkgroupBarrier()
 
 		accQK := kb.WMMAZero(ir.TMatC_F32)
-		for ks := uint32(0); ks < 4; ks++ {
+		for ks := range uint32(4) {
 			mB := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemKV, kb.IAdd(subNRowOff, kb.IAdd(subKU32Off, kb.U32(ks*8))), c132, ir.WMMAColMajor)
 			accQK = kb.WMMAMulAdd(mQ[ks], mB, accQK)
 		}
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			h := kb.IAdd(rmBase, kb.U32(e))
 			kb.If(kb.ULt(h, c12), func() {
 				kb.StoreShared(smemPart, kb.IAdd(subPartBase, kb.IAdd(kb.Shl(h, kb.C5), j32Wave)), kb.WMMAExtract(accQK, e))
@@ -1436,7 +1437,7 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 
 		kb.If(kb.ULt(subID, kb.C6), func() {
 			okJ := kb.ULt(kb.IAdd(b0, lane), width)
-			for hi := uint32(0); hi < 2; hi++ {
+			for hi := range uint32(2) {
 				h := kb.IAdd(kb.Shl(subID, kb.C1), kb.U32(hi))
 				hOff := kb.IAdd(kb.Shl(h, kb.C5), lane)
 				s0 := kb.LoadShared(smemPart, hOff)
@@ -1470,18 +1471,18 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 		accPV[0] = kb.WMMAZero(ir.TMatC_F32)
 		accPV[1] = kb.WMMAZero(ir.TMatC_F32)
 		subDU32 := kb.Shl(subID, kb.C4)
-		for ks := uint32(0); ks < 2; ks++ {
+		for ks := range uint32(2) {
 			mP := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemP, kb.U32(ks*8), c18, ir.WMMARowMajor)
 			vRowOff := kb.IMul(kb.U32(ks*16), c132)
-			for tn := uint32(0); tn < 2; tn++ {
+			for tn := range uint32(2) {
 				mV := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemKV, kb.IAdd(vRowOff, kb.IAdd(subDU32, kb.U32(tn*8))), c132, ir.WMMARowMajor)
 				accPV[tn] = kb.WMMAMulAdd(mP, mV, accPV[tn])
 			}
 		}
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			h := kb.IAdd(rmBase, kb.U32(e))
 			al := kb.LoadShared(smemSc, kb.IAdd(c32, h))
-			for tn := uint32(0); tn < 2; tn++ {
+			for tn := range uint32(2) {
 				prev := kb.LoadLocal(vAcc[tn][e])
 				kb.StoreLocal(vAcc[tn][e], kb.FMA(prev, al, kb.WMMAExtract(accPV[tn], e)))
 			}
@@ -1490,13 +1491,13 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 	})
 
 	// 5. Epilogue: exact inverse RHT256 + Sigmoid gate + Pad=0(F32)/1(FP16)/2(S8) store
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		h := kb.IAdd(rmBase, kb.U32(e))
 		kb.If(kb.ULt(h, c12), func() {
 			totL := kb.LoadShared(smemSc, kb.IAdd(c16, h))
 			invL := kb.Select(kb.FGt(totL, kb.CF0), kb.FDiv(kb.CF1, totL), kb.CF0)
 			hBase := kb.Shl(h, kb.C8)
-			for tn := uint32(0); tn < 2; tn++ {
+			for tn := range uint32(2) {
 				a := kb.LoadLocal(vAcc[tn][e])
 				d := kb.IAdd(kb.IAdd(kb.Shl(subID, kb.C5), kb.U32(tn*16)), rnLane)
 				kb.StoreShared(smemKV, kb.IAdd(hBase, d), kb.F32ToU32Bits(kb.FMul(a, invL)))
@@ -1515,7 +1516,7 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 			qh := kb.IAdd(kvhQStart, hLocal)
 			hBase := kb.Shl(hLocal, kb.C8)
 			var merged [8]ir.Val
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				merged[j] = kb.U32BitsToF32(kb.LoadShared(smemKV, kb.IAdd(hBase, d)))
 			}
@@ -1524,7 +1525,7 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 			gateBase := kb.IAdd(kb.IAdd(qTokBase, kb.IMul(qh, c512)), c256)
 			var outV [8]ir.Val
 			maxPart := kb.CF0
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				d := kb.IAdd(lane, kb.U32(j*32))
 				ov := kb.FMul(unrot[j], kb.Sigmoid(kb.LoadF32(qFullF32, kb.IAdd(gateBase, d))))
 				outV[j] = ov
@@ -1540,7 +1541,7 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 					kb.StoreF32(outScBuf, kb.IAdd(outScTokBase, qh), scOut)
 				})
 				outHeadU32 := kb.Shr(outHeadBase, kb.C2)
-				for j := uint32(0); j < 8; j++ {
+				for j := range uint32(8) {
 					s := kb.F32ToClampedS8(kb.FMul(outV[j], invSc), cfNeg127, cf127)
 					b0 := kb.BitAnd(kb.BitcastU32(s), cFF)
 					b1 := kb.SubgroupShuffleXor(b0, kb.C1)
@@ -1554,14 +1555,14 @@ func QSAPrefillAttnF16RotSpec() rdna4.KernelSpec {
 			}, func() {
 				kb.IfElse(outIsF16, func() {
 					outHeadU32 := kb.Shr(outHeadBase, kb.C1)
-					for j := uint32(0); j < 8; j++ {
+					for j := range uint32(8) {
 						partner := kb.SubgroupShuffleXor(outV[j], kb.C1)
 						kb.If(isEvenLane, func() {
 							kb.StoreU32(outAddr, kb.IAdd(outHeadU32, kb.IAdd(kb.U32(j*16), halfLane)), kb.PackHalf2x16(outV[j], partner))
 						})
 					}
 				}, func() {
-					for j := uint32(0); j < 8; j++ {
+					for j := range uint32(8) {
 						d := kb.IAdd(lane, kb.U32(j*32))
 						kb.StoreF32(outAddr, kb.IAdd(outHeadBase, d), outV[j])
 					}
@@ -1632,7 +1633,7 @@ func sealStageToINT8RotIRSpec(kBits, vBits int) rdna4.KernelSpec {
 	totalCnt := kb.LoadLocal(vCount)
 
 	kb.If(kb.ULt(wg, totalCnt), func() {
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			idx := kb.IAdd(lid, kb.U32(i*256))
 			kb.StoreShared(smemCB, idx, kb.LoadF32(cbF32, idx))
 		}
@@ -1717,7 +1718,7 @@ func sealStageToINT8RotIRSpec(kBits, vBits int) rdna4.KernelSpec {
 
 		unpackV4 := func(v4 ir.Val) [8]ir.Val {
 			var vals [8]ir.Val
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				w := kb.Extract(v4, wi)
 				vals[wi*2+0] = kb.UnpackFP16Low(w)
 				vals[wi*2+1] = kb.UnpackFP16High(w)
@@ -1795,7 +1796,7 @@ func sealStageToINT8RotIRSpec(kBits, vBits int) rdna4.KernelSpec {
 				if bits == 4 {
 					wCur := kb.LoadU32(codeAddr, kb.IAdd(hBase, lInHalf))
 					wNxt := kb.LoadU32(codeAddr, kb.IAdd(hBase, kb.BitAnd(kb.IAdd(lInHalf, kb.C1), c15)))
-					for k := uint32(0); k < 8; k++ {
+					for k := range uint32(8) {
 						bitOff := k * 4
 						var win ir.Val
 						if bitOff == 0 {
@@ -1822,7 +1823,7 @@ func sealStageToINT8RotIRSpec(kBits, vBits int) rdna4.KernelSpec {
 					w0 := kb.LoadU32(codeAddr, kb.IAdd(hBase, wIdx))
 					w1 := kb.LoadU32(codeAddr, kb.IAdd(hBase, kb.BitAnd(kb.IAdd(wIdx, kb.C1), kb.C7)))
 					cur32 := kb.Select(isHi16, kb.BitOr(kb.Shr(w0, kb.C16), kb.Shl(w1, kb.C16)), w0)
-					for k := uint32(0); k < 8; k++ {
+					for k := range uint32(8) {
 						bitOff := k * 2
 						var win ir.Val
 						if bitOff == 0 {
@@ -1909,7 +1910,7 @@ func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec
 	vEffKSc := kb.DeclareLocal(ir.TU64, kb.U64(0))
 	vEffVSc := kb.DeclareLocal(ir.TU64, kb.U64(0))
 	var vAcc [8]ir.LocalVar
-	for j := 0; j < 8; j++ {
+	for j := range 8 {
 		vAcc[j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -1986,7 +1987,7 @@ func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec
 		candEnd := kb.IAdd(splitStart, chunk)
 		splitEnd := kb.Select(kb.ULt(candEnd, width), candEnd, width)
 
-		for i := uint32(0); i < 3; i++ {
+		for i := range uint32(3) {
 			idx := kb.IAdd(lid, kb.IMul(kb.U32(i), c384))
 			kb.If(kb.ULt(idx, c1024), func() {
 				kb.StoreShared(smemCB, idx, kb.LoadF32(cbF32, idx))
@@ -1999,7 +2000,7 @@ func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec
 		qv0 := kb.LoadVec4F32(qFullAddr, kb.IAdd(qBaseV4, lane2))
 		qv1 := kb.LoadVec4F32(qFullAddr, kb.IAdd(qBaseV4, kb.IAdd(lane2, kb.C1)))
 		var q8 [8]ir.Val
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			q8[k] = kb.Extract(qv0, k)
 			q8[k+4] = kb.Extract(qv1, k)
 		}
@@ -2027,7 +2028,7 @@ func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec
 						kVec := kb.IAdd(kb.Shl(kb.Shl(kb.IAdd(kb.Shl(slot, kb.C1), kvh), kb.C1), kb.C5), lane)
 						kv4 := kb.LoadVec4U32(sinkV4, kVec)
 						vv4 := kb.LoadVec4U32(sinkV4, kb.IAdd(kVec, kb.C32))
-						for wi := uint32(0); wi < 4; wi++ {
+						for wi := range uint32(4) {
 							kb.StoreShared(smemK, kb.IAdd(smDstBase, kb.U32(wi)), kb.Extract(kv4, wi))
 							kb.StoreShared(smemV, kb.IAdd(smDstBase, kb.U32(wi)), kb.Extract(vv4, wi))
 						}
@@ -2036,7 +2037,7 @@ func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec
 						kVec := kb.IAdd(kb.Shl(kb.Shl(kb.IAdd(kb.Shl(wSlot, kb.C1), kvh), kb.C1), kb.C5), lane)
 						kv4 := kb.LoadVec4U32(winV4, kVec)
 						vv4 := kb.LoadVec4U32(winV4, kb.IAdd(kVec, kb.C32))
-						for wi := uint32(0); wi < 4; wi++ {
+						for wi := range uint32(4) {
 							kb.StoreShared(smemK, kb.IAdd(smDstBase, kb.U32(wi)), kb.Extract(kv4, wi))
 							kb.StoreShared(smemV, kb.IAdd(smDstBase, kb.U32(wi)), kb.Extract(vv4, wi))
 						}
@@ -2085,7 +2086,7 @@ func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec
 						if bits == 4 {
 							wCur := kb.LoadU32(codeAddr, kb.IAdd(hBase, lInHalf))
 							wNxt := kb.LoadU32(codeAddr, kb.IAdd(hBase, kb.BitAnd(kb.IAdd(lInHalf, kb.C1), c15)))
-							for pair := uint32(0); pair < 4; pair++ {
+							for pair := range uint32(4) {
 								dec4 := func(k uint32) ir.Val {
 									bitOff := k * 4
 									var win ir.Val
@@ -2115,7 +2116,7 @@ func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec
 							w0 := kb.LoadU32(codeAddr, kb.IAdd(hBase, wIdx))
 							w1 := kb.LoadU32(codeAddr, kb.IAdd(hBase, kb.BitAnd(kb.IAdd(wIdx, kb.C1), kb.C7)))
 							cur32 := kb.Select(isHi16, kb.BitOr(kb.Shr(w0, kb.C16), kb.Shl(w1, kb.C16)), w0)
-							for pair := uint32(0); pair < 4; pair++ {
+							for pair := range uint32(4) {
 								dec2 := func(k uint32) ir.Val {
 									bitOff := k * 2
 									var win ir.Val
@@ -2149,7 +2150,7 @@ func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec
 			kb.ForU32(kb.C0, tileCnt, kb.C1, func(j ir.Val) {
 				smBase := kb.IAdd(kb.Shl(j, kb.C7), kb.Shl(lane, kb.C2))
 				dotPart := kb.CF0
-				for pair := uint32(0); pair < 4; pair++ {
+				for pair := range uint32(4) {
 					pkK := kb.LoadShared(smemK, kb.IAdd(smBase, kb.U32(pair)))
 					kLo := kb.UnpackFP16Low(pkK)
 					kHi := kb.UnpackFP16High(pkK)
@@ -2171,7 +2172,7 @@ func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec
 				kb.StoreLocal(vMax, newM)
 				kb.StoreLocal(vSum, kb.FMA(curL, alpha, p))
 
-				for pair := uint32(0); pair < 4; pair++ {
+				for pair := range uint32(4) {
 					pkV := kb.LoadShared(smemV, kb.IAdd(smBase, kb.U32(pair)))
 					vLo := kb.UnpackFP16Low(pkV)
 					vHi := kb.UnpackFP16High(pkV)
@@ -2186,7 +2187,7 @@ func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec
 
 		slotBaseV4 := kb.IMul(slotIdx, c65)
 		var aVals [8]ir.Val
-		for k := 0; k < 8; k++ {
+		for k := range 8 {
 			aVals[k] = kb.LoadLocal(vAcc[k])
 		}
 		outV0 := kb.ConstructVec4F32(aVals[0], aVals[1], aVals[2], aVals[3])
@@ -2219,7 +2220,7 @@ func QSAAttentionSealKVSplitKVReduceIRSpec() rdna4.KernelSpec {
 
 	smemW := kb.DeclareSharedF32(32)
 	var vAcc [8]ir.LocalVar
-	for j := 0; j < 8; j++ {
+	for j := range 8 {
 		vAcc[j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -2260,7 +2261,7 @@ func QSAAttentionSealKVSplitKVReduceIRSpec() rdna4.KernelSpec {
 		ws := kb.LoadShared(smemW, s)
 		kb.If(kb.FGt(ws, kb.CF0), func() {
 			sBase := kb.IMul(kb.IAdd(headBase, s), c260)
-			for j := uint32(0); j < 8; j++ {
+			for j := range uint32(8) {
 				a := kb.LoadF32(partF32, kb.IAdd(sBase, kb.IAdd(lane, kb.U32(j*32))))
 				cur := kb.LoadLocal(vAcc[j])
 				kb.StoreLocal(vAcc[j], kb.FMA(a, ws, cur))
@@ -2269,14 +2270,14 @@ func QSAAttentionSealKVSplitKVReduceIRSpec() rdna4.KernelSpec {
 	})
 
 	var merged [8]ir.Val
-	for j := 0; j < 8; j++ {
+	for j := range 8 {
 		merged[j] = kb.LoadLocal(vAcc[j])
 	}
 	unrot := emitSealRHT256Inv(kb, lane, merged)
 
 	gateBase := kb.IAdd(kb.IAdd(kb.IMul(tok, c12288), kb.IMul(qh, c512)), c256)
 	outBase := kb.IAdd(kb.IMul(tok, c6144), kb.IMul(qh, c256))
-	for j := uint32(0); j < 8; j++ {
+	for j := range uint32(8) {
 		d := kb.IAdd(lane, kb.U32(j*32))
 		g := kb.LoadF32(qFullF32, kb.IAdd(gateBase, d))
 		kb.StoreF32(outF32, kb.IAdd(outBase, d), kb.FMul(unrot[j], kb.Sigmoid(g)))

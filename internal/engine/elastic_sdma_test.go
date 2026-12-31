@@ -17,17 +17,14 @@ func parallelTouchPages4K(buf []byte, workers int) {
 	if workers < 1 {
 		workers = 1
 	}
-	chunk := ((len(buf) + workers - 1) / workers + 4095) &^ 4095
+	chunk := ((len(buf)+workers-1)/workers + 4095) &^ 4095
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		off := w * chunk
 		if off >= len(buf) {
 			break
 		}
-		end := off + chunk
-		if end > len(buf) {
-			end = len(buf)
-		}
+		end := min(off+chunk, len(buf))
 		wg.Add(1)
 		go func(s []byte) {
 			defer wg.Done()
@@ -116,37 +113,25 @@ func TestElasticSDMASpillRestoreRoundtrip(t *testing.T) {
 		}
 		t0 := time.Now()
 		if d2h {
-			n0 := len(buf)
-			if n0 > elasticBounceBytes {
-				n0 = elasticBounceBytes
-			}
+			n0 := min(len(buf), elasticBounceBytes)
 			submit(0, n0)
-			for ci := 0; ci < nChunks; ci++ {
+			for ci := range nChunks {
 				slot := ci & 1
 				off := ci * elasticBounceBytes
-				end := off + elasticBounceBytes
-				if end > len(buf) {
-					end = len(buf)
-				}
+				end := min(off+elasticBounceBytes, len(buf))
 				if ci+1 < nChunks {
-					n1 := len(buf) - end
-					if n1 > elasticBounceBytes {
-						n1 = elasticBounceBytes
-					}
+					n1 := min(len(buf)-end, elasticBounceBytes)
 					submit(ci+1, n1)
 				}
 				waitSlot(slot)
 				parallelCopyBytes(buf[off:end], e.elasticBounceMem[slot][:end-off])
 			}
 		} else {
-			for ci := 0; ci < nChunks; ci++ {
+			for ci := range nChunks {
 				slot := ci & 1
 				waitSlot(slot)
 				off := ci * elasticBounceBytes
-				end := off + elasticBounceBytes
-				if end > len(buf) {
-					end = len(buf)
-				}
+				end := min(off+elasticBounceBytes, len(buf))
 				parallelCopyBytes(e.elasticBounceMem[slot][:end-off], buf[off:end])
 				submit(ci, end-off)
 			}

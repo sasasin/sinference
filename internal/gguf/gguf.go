@@ -262,7 +262,7 @@ func Open(path string, opts OpenOptions) (*File, error) {
 		f:         f,
 	}
 
-	for i := uint64(0); i < kvCount; i++ {
+	for i := range kvCount {
 		key, err := r.str()
 		if err != nil {
 			f.Close()
@@ -285,7 +285,7 @@ func Open(path string, opts OpenOptions) (*File, error) {
 		gf.Alignment = a
 	}
 
-	for i := uint64(0); i < tensorCount; i++ {
+	for i := range tensorCount {
 		name, err := r.str()
 		if err != nil {
 			f.Close()
@@ -297,7 +297,7 @@ func Open(path string, opts OpenOptions) (*File, error) {
 			return nil, err
 		}
 		dims := make([]uint64, ndims)
-		for d := uint32(0); d < ndims; d++ {
+		for d := range ndims {
 			dims[d], err = r.u64()
 			if err != nil {
 				f.Close()
@@ -620,7 +620,7 @@ func (r *countingReader) val(vt ValueType, skipLarge bool) (any, error) {
 			case ValUint64, ValInt64, ValFloat64:
 				return fmt.Sprintf("<skipped array[%d] of %d>", cnt, elemType), r.skip(cnt * 8)
 			case ValString:
-				for i := uint64(0); i < cnt; i++ {
+				for range cnt {
 					if err := r.skipStr(); err != nil {
 						return nil, err
 					}
@@ -631,7 +631,7 @@ func (r *countingReader) val(vt ValueType, skipLarge bool) (any, error) {
 		switch elemType {
 		case ValUint32:
 			out := make([]uint32, cnt)
-			for i := uint64(0); i < cnt; i++ {
+			for i := range cnt {
 				if out[i], err = r.u32(); err != nil {
 					return nil, err
 				}
@@ -639,7 +639,7 @@ func (r *countingReader) val(vt ValueType, skipLarge bool) (any, error) {
 			return out, nil
 		case ValInt32:
 			out := make([]int32, cnt)
-			for i := uint64(0); i < cnt; i++ {
+			for i := range cnt {
 				v, err := r.u32()
 				if err != nil {
 					return nil, err
@@ -649,7 +649,7 @@ func (r *countingReader) val(vt ValueType, skipLarge bool) (any, error) {
 			return out, nil
 		case ValUint64:
 			out := make([]uint64, cnt)
-			for i := uint64(0); i < cnt; i++ {
+			for i := range cnt {
 				if out[i], err = r.u64(); err != nil {
 					return nil, err
 				}
@@ -657,7 +657,7 @@ func (r *countingReader) val(vt ValueType, skipLarge bool) (any, error) {
 			return out, nil
 		case ValInt64:
 			out := make([]int64, cnt)
-			for i := uint64(0); i < cnt; i++ {
+			for i := range cnt {
 				v, err := r.u64()
 				if err != nil {
 					return nil, err
@@ -667,7 +667,7 @@ func (r *countingReader) val(vt ValueType, skipLarge bool) (any, error) {
 			return out, nil
 		case ValFloat32:
 			out := make([]float32, cnt)
-			for i := uint64(0); i < cnt; i++ {
+			for i := range cnt {
 				v, err := r.u32()
 				if err != nil {
 					return nil, err
@@ -677,7 +677,7 @@ func (r *countingReader) val(vt ValueType, skipLarge bool) (any, error) {
 			return out, nil
 		case ValString:
 			out := make([]string, cnt)
-			for i := uint64(0); i < cnt; i++ {
+			for i := range cnt {
 				if out[i], err = r.str(); err != nil {
 					return nil, err
 				}
@@ -685,7 +685,7 @@ func (r *countingReader) val(vt ValueType, skipLarge bool) (any, error) {
 			return out, nil
 		default:
 			out := make([]any, cnt)
-			for i := uint64(0); i < cnt; i++ {
+			for i := range cnt {
 				if out[i], err = r.val(elemType, skipLarge); err != nil {
 					return nil, err
 				}

@@ -16,9 +16,9 @@ import (
 //   - Fits in 40 VGPRs (W/SM=16 max occupancy!).
 func BuildHCWriteNormBatchRawSpec() rdna4.KernelSpec {
 	const (
-		sRLo, sRHi           = 4, 5   // 4-aligned for SLoadB128 (4..7)
+		sRLo, sRHi           = 4, 5 // 4-aligned for SLoadB128 (4..7)
 		sXNLo, sXNHi         = 6, 7
-		sNWLo, sNWHi         = 8, 9   // 4-aligned for SLoadB128 (8..11)
+		sNWLo, sNWHi         = 8, 9 // 4-aligned for SLoadB128 (8..11)
 		sPrevLo, sPrevHi     = 10, 11
 		sInjLo, sInjHi       = 12, 13 // 4-aligned for SLoadB128 (12..15)
 		sEspDirLo, sEspDirHi = 14, 15
@@ -84,12 +84,12 @@ func BuildHCWriteNormBatchRawSpec() rdna4.KernelSpec {
 	a.SMovB32(3, rdna4.RegTTmp7) // tok = wgIdY (0..T-1)
 
 	// Load all 88 B of HCWriteNormBatchPushConst
-	a.SLoadB128(sRLo, 0, 0x00)      // RAddr, XNAddr
-	a.SLoadB128(sNWLo, 0, 0x10)     // NormWAddr, PrevOutAddr
-	a.SLoadB128(sInjLo, 0, 0x20)    // PrevInjAddr, ESPDirAddr
-	a.SLoadB64(sEspFlgLo, 0, 0x30)  // ESPFlagAddr
-	a.SLoadB128(sD, 0, 0x38)        // D, HasPrev, DoNorm, ESPScale
-	a.SLoadB128(sMissLo, 0, 0x48)   // CPUMissAddr, MoEHdrAddr
+	a.SLoadB128(sRLo, 0, 0x00)     // RAddr, XNAddr
+	a.SLoadB128(sNWLo, 0, 0x10)    // NormWAddr, PrevOutAddr
+	a.SLoadB128(sInjLo, 0, 0x20)   // PrevInjAddr, ESPDirAddr
+	a.SLoadB64(sEspFlgLo, 0, 0x30) // ESPFlagAddr
+	a.SLoadB128(sD, 0, 0x38)       // D, HasPrev, DoNorm, ESPScale
+	a.SLoadB128(sMissLo, 0, 0x48)  // CPUMissAddr, MoEHdrAddr
 	a.SWaitKMCnt(0)
 
 	// Wave subID = lid >> 5
@@ -257,11 +257,11 @@ func BuildHCWriteNormBatchRawSpec() rdna4.KernelSpec {
 	a.SWaitLoadCnt(0)
 	a.SCmpEqU32(sAddMiss, rdna4.SImm(0))
 	a.SCBranchSCC1("prev_no_miss")
-	for i := uint32(0); i < 12; i++ {
+	for i := range uint32(12) {
 		a.VAddF32(vP0+i, rdna4.VReg(vP0+i), vM0+i)
 	}
 	a.Label("prev_no_miss")
-	for i := uint32(0); i < 12; i++ {
+	for i := range uint32(12) {
 		a.VFmacF32(vR0+i, sSc, vP0+i)
 	}
 
@@ -294,10 +294,10 @@ func BuildHCWriteNormBatchRawSpec() rdna4.KernelSpec {
 	a.SWaitLoadCnt(0)
 	a.VMovB32(vT0, rdna4.SImm(0))
 	masks := [3]uint32{sM0, sM1, sM2}
-	for ch := uint32(0); ch < 3; ch++ {
+	for ch := range uint32(3) {
 		a.SAndSaveExecB32(sSaveExec, masks[ch])
 		a.SCBranchExecZ(fmt.Sprintf("esp_dot_sk%d", ch))
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			a.VFmacF32(vT0, rdna4.VReg(vR0+ch*4+k), vP0+ch*4+k)
 		}
 		a.Label(fmt.Sprintf("esp_dot_sk%d", ch))
@@ -316,7 +316,7 @@ func BuildHCWriteNormBatchRawSpec() rdna4.KernelSpec {
 	// vR -= coeff * vP  <=>  vR = FMA(-coeff, vP, vR)
 	a.SMovB32Lit(sTmp1, 0x80000000)
 	a.SXorB32(sTmp0, sTmp0, sTmp1)
-	for i := uint32(0); i < 12; i++ {
+	for i := range uint32(12) {
 		a.VFmacF32(vR0+i, sTmp0, vP0+i)
 	}
 	emitStore3(vR0, sRPtrLo, "st_r_esp")
@@ -330,10 +330,10 @@ func BuildHCWriteNormBatchRawSpec() rdna4.KernelSpec {
 	emitLoad3(vP0, sNWPtrLo, rdna4.ScopeCU, "ld_nw")
 
 	a.VMovB32(vT0, rdna4.SImm(0))
-	for ch := uint32(0); ch < 3; ch++ {
+	for ch := range uint32(3) {
 		a.SAndSaveExecB32(sSaveExec, masks[ch])
 		a.SCBranchExecZ(fmt.Sprintf("sq_sk%d", ch))
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			a.VFmacF32(vT0, rdna4.VReg(vR0+ch*4+k), vR0+ch*4+k)
 		}
 		a.Label(fmt.Sprintf("sq_sk%d", ch))
@@ -355,7 +355,7 @@ func BuildHCWriteNormBatchRawSpec() rdna4.KernelSpec {
 	a.VReadFirstLaneB32(sTmp0, vT1) // sTmp0 = invRMS
 
 	a.SWaitLoadCnt(0) // wait for NormW
-	for i := uint32(0); i < 12; i++ {
+	for i := range uint32(12) {
 		a.VMulF32(vP0+i, rdna4.VReg(vR0+i), vP0+i)
 		a.VMulF32(vP0+i, sTmp0, vP0+i)
 	}
@@ -411,46 +411,46 @@ func BuildHCWriteNormBatchRawSpec() rdna4.KernelSpec {
 //   - Fits in 88 VGPRs (<= 96 -> W/SM=16 max occupancy!).
 func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	const (
-		sQKVLo, sQKVHi   = 4, 5
-		sZLo, sZHi       = 6, 7
-		sAlpLo, sAlpHi   = 8, 9
-		sBetLo, sBetHi   = 10, 11
-		sDtLo, sDtHi     = 12, 13
-		sALo, sAHi       = 14, 15
-		sNWLo, sNWHi     = 16, 17
-		sStLo, sStHi     = 18, 19
-		sLogLo, sLogHi   = 20, 21
-		sOutLo, sOutHi   = 22, 23
-		sBatchT          = 24
-		sCommitMode      = 25
-		sKStrip          = 26 // uniform across Wave32 (0..3)
-		sSubInStrip      = 27 // uniform across Wave32 (0..3)
-		sDtBias          = 28 // uniform f32
-		sSsmA            = 29 // uniform f32
-		sCurQKVLo        = 30
-		sCurQKVHi        = 31
-		sCurZLo          = 32
-		sCurZHi          = 33
-		sCurOutLo        = 34
-		sCurOutHi        = 35
-		sCurLogLo        = 36
-		sCurLogHi        = 37
-		sStPtrLo         = 38
-		sStPtrHi         = 39
-		sT               = 40
-		sGt              = 41
-		sBt              = 42
-		sSlotOff         = 43 // 0 or 512 (double-buffer slot for smemQ/smemK)
-		sTmp0            = 44 // EVEN-aligned 64-bit scratch pair (44:45)!
-		sTmp1            = 45
-		sNxtSlotOff      = 46
-		sAlphaRaw        = 47
-		sBetaRaw         = 48
-		sQBaseOff        = 49 // qh * 128 * 4
-		sVBaseOff        = 50 // (4096 + vh * 128) * 4
-		sZBaseOff        = 51 // (vh * 128) * 4
-		sSaveExec        = 52
-		sKStripOff       = 53 // kStrip * 128 bytes
+		sQKVLo, sQKVHi = 4, 5
+		sZLo, sZHi     = 6, 7
+		sAlpLo, sAlpHi = 8, 9
+		sBetLo, sBetHi = 10, 11
+		sDtLo, sDtHi   = 12, 13
+		sALo, sAHi     = 14, 15
+		sNWLo, sNWHi   = 16, 17
+		sStLo, sStHi   = 18, 19
+		sLogLo, sLogHi = 20, 21
+		sOutLo, sOutHi = 22, 23
+		sBatchT        = 24
+		sCommitMode    = 25
+		sKStrip        = 26 // uniform across Wave32 (0..3)
+		sSubInStrip    = 27 // uniform across Wave32 (0..3)
+		sDtBias        = 28 // uniform f32
+		sSsmA          = 29 // uniform f32
+		sCurQKVLo      = 30
+		sCurQKVHi      = 31
+		sCurZLo        = 32
+		sCurZHi        = 33
+		sCurOutLo      = 34
+		sCurOutHi      = 35
+		sCurLogLo      = 36
+		sCurLogHi      = 37
+		sStPtrLo       = 38
+		sStPtrHi       = 39
+		sT             = 40
+		sGt            = 41
+		sBt            = 42
+		sSlotOff       = 43 // 0 or 512 (double-buffer slot for smemQ/smemK)
+		sTmp0          = 44 // EVEN-aligned 64-bit scratch pair (44:45)!
+		sTmp1          = 45
+		sNxtSlotOff    = 46
+		sAlphaRaw      = 47
+		sBetaRaw       = 48
+		sQBaseOff      = 49 // qh * 128 * 4
+		sVBaseOff      = 50 // (4096 + vh * 128) * 4
+		sZBaseOff      = 51 // (vh * 128) * 4
+		sSaveExec      = 52
+		sKStripOff     = 53 // kStrip * 128 bytes
 	)
 
 	// LDS map (6,160 B total):
@@ -559,8 +559,8 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	a.SAddCoU32Lit(sVBaseOff, sZBaseOff, 4096*4) // (4096 + vh*128) * 4
 
 	// Compute sStPtr = StateAddr + (vh * 16384 + kStrip * 4096) * 4
-	a.SLshlB32(sTmp0, 2, rdna4.SImm(16))         // vh * 65536 B
-	a.SLshlB32(sTmp1, sKStrip, rdna4.SImm(14))   // kStrip * 16384 B
+	a.SLshlB32(sTmp0, 2, rdna4.SImm(16))       // vh * 65536 B
+	a.SLshlB32(sTmp1, sKStrip, rdna4.SImm(14)) // kStrip * 16384 B
 	a.SAddCoU32(sTmp0, sTmp0, sTmp1)
 	a.SAddCoU32(sStPtrLo, sStLo, sTmp0)
 	a.SAddCoCiU32(sStPtrHi, sStHi, rdna4.SImm(0))
@@ -569,9 +569,9 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	a.GlobalLoadB32(vNormW, vViOff, sNWLo, 0)
 	a.SMovB32(sTmp0, sStPtrLo)
 	a.SMovB32(sTmp1, sStPtrHi)
-	for grp := uint32(0); grp < 4; grp++ {
+	for grp := range uint32(4) {
 		a.SClause(7)
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			a.GlobalLoadB32(vS+grp*8+j, vViOff, sTmp0, int32(j*512))
 		}
 		if grp < 3 {
@@ -634,7 +634,7 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sTmp0, sKStripOff, sSlotOff)
 	a.VMovB32(vKSlotOff, sTmp0)
 	a.SClause(7)
-	for g := uint32(0); g < 8; g++ {
+	for g := range uint32(8) {
 		a.DSLoadB128(vK+g*4, vKSlotOff, ldsKBase+uint16(g*16))
 	}
 	a.SWaitDSCnt(0)
@@ -685,10 +685,10 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	a.SWaitDSCnt(0)
 	a.VAddF32(vT0, rdna4.VReg(vT0), vT1)
 	a.VAddF32(vT2, rdna4.VReg(vT2), vT3)
-	a.VAddF32(vT0, rdna4.VReg(vT0), vT2) // kv
-	a.SWaitLoadCnt(0)                     // vVVal (& vZVal) ready!
+	a.VAddF32(vT0, rdna4.VReg(vT0), vT2)                                      // kv
+	a.SWaitLoadCnt(0)                                                         // vVVal (& vZVal) ready!
 	a.VFmaF32Mod(vT0, sGt, rdna4.VReg(vT0), rdna4.VReg(vVVal), rdna4.NegSrc0) // vVal - gt*kv
-	a.VMulF32(vAcc, sBt, vT0) // vAcc = delta!
+	a.VMulF32(vAcc, sBt, vT0)                                                 // vAcc = delta!
 
 	// Optional CommitMode == 0 log write (strip 0 only!)
 	a.SCmpEqU32(sCommitMode, rdna4.SImm(0))
@@ -714,7 +714,7 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	//    Ping-pong DSLoadB128 of smemQ[slot] (8 chunks of 4 floats = 32 floats)
 	a.DSLoadB128(vQ0, vKSlotOff, ldsQBase+0)
 	a.VMovB32(vT0, rdna4.SImm(0)) // oPart
-	for g := uint32(0); g < 8; g++ {
+	for g := range uint32(8) {
 		curQ, nxtQ := uint32(vQ0), uint32(vQ1)
 		if g&1 == 1 {
 			curQ, nxtQ = uint32(vQ1), uint32(vQ0)
@@ -734,7 +734,7 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 		} else {
 			a.SWaitDSCnt(0)
 		}
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			a.VFmacF32(vT0, rdna4.VReg(base+k), curQ+k)
 		}
 	}
@@ -854,9 +854,9 @@ func BuildGDNRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	a.SCBranchSCC1("epilogue")
 	a.SMovB32(sTmp0, sStPtrLo)
 	a.SMovB32(sTmp1, sStPtrHi)
-	for grp := uint32(0); grp < 4; grp++ {
+	for grp := range uint32(4) {
 		a.SClause(7)
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			a.GlobalStoreB32(vViOff, vS+grp*8+j, sTmp0, int32(j*512))
 		}
 		if grp < 3 {
@@ -1013,13 +1013,13 @@ func BuildGDNConvRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	a.SMovB32(2, rdna4.RegTTmp9) // vh = wgIdX (0..47)
 
 	// Load all 112 B kernargs
-	a.SLoadB128(sQKVLo, 0, 0x00)   // QKVIn, Z
-	a.SLoadB128(sAlpLo, 0, 0x10)   // Alpha, Beta
-	a.SLoadB128(sDtLo, 0, 0x20)    // DtBias, SSMA
-	a.SLoadB128(sNWLo, 0, 0x30)    // NormW, State
-	a.SLoadB128(sHistLo, 0, 0x40)  // Hist, ConvW
-	a.SLoadB128(sLogLo, 0, 0x50)   // Log, Out
-	a.SLoadB64(sBatchT, 0, 0x60)   // BatchT, CommitMode
+	a.SLoadB128(sQKVLo, 0, 0x00)  // QKVIn, Z
+	a.SLoadB128(sAlpLo, 0, 0x10)  // Alpha, Beta
+	a.SLoadB128(sDtLo, 0, 0x20)   // DtBias, SSMA
+	a.SLoadB128(sNWLo, 0, 0x30)   // NormW, State
+	a.SLoadB128(sHistLo, 0, 0x40) // Hist, ConvW
+	a.SLoadB128(sLogLo, 0, 0x50)  // Log, Out
+	a.SLoadB64(sBatchT, 0, 0x60)  // BatchT, CommitMode
 	a.SWaitKMCnt(0)
 
 	a.SCmpEqU32(sBatchT, rdna4.SImm(0))
@@ -1050,8 +1050,8 @@ func BuildGDNConvRecurrenceBatchRawSpec() rdna4.KernelSpec {
 
 	// Channel base per strip:
 	//   kStrip==0: qh*128; kStrip==1: 2048 + qh*128; kStrip==2: 4096 + vh*128
-	a.SAndB32(sTmp0, 2, rdna4.SImm(15))        // qh = vh & 15
-	a.SLshlB32(sChBase, sTmp0, rdna4.SImm(7))  // qh * 128
+	a.SAndB32(sTmp0, 2, rdna4.SImm(15))       // qh = vh & 15
+	a.SLshlB32(sChBase, sTmp0, rdna4.SImm(7)) // qh * 128
 	a.SCmpEqU32(sKStrip, rdna4.SImm(1))
 	a.SCBranchSCC0("ch_not_1")
 	a.SAddCoU32Lit(sChBase, sChBase, 2048)
@@ -1078,9 +1078,9 @@ func BuildGDNConvRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	a.GlobalLoadB32(vNormW, vViOff, sNWLo, 0)
 	a.SMovB32(sTmp0, sStPtrLo)
 	a.SMovB32(sTmp1, sStPtrHi)
-	for grp := uint32(0); grp < 4; grp++ {
+	for grp := range uint32(4) {
 		a.SClause(7)
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			a.GlobalLoadB32(vS+grp*8+j, vViOff, sTmp0, int32(j*512))
 		}
 		if grp < 3 {
@@ -1242,7 +1242,7 @@ func BuildGDNConvRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sTmp0, sKStripOff, sSlotOff)
 	a.VMovB32(vKSlotOff, sTmp0)
 	a.SClause(7)
-	for g := uint32(0); g < 8; g++ {
+	for g := range uint32(8) {
 		a.DSLoadB128(vK+g*4, vKSlotOff, ldsKBase+uint16(g*16))
 	}
 	a.SWaitDSCnt(0)
@@ -1335,7 +1335,7 @@ func BuildGDNConvRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	// 3. State update vS[j] = gt*vS[j] + vK[j]*delta (VOPD bit-exact!) AND oPart = sum vS[j]*Q[j]
 	a.DSLoadB128(vQ0, vKSlotOff, ldsQBase+0)
 	a.VMovB32(vT0, rdna4.SImm(0)) // oPart
-	for g := uint32(0); g < 8; g++ {
+	for g := range uint32(8) {
 		curQ, nxtQ := uint32(vQ0), uint32(vQ1)
 		if g&1 == 1 {
 			curQ, nxtQ = uint32(vQ1), uint32(vQ0)
@@ -1354,7 +1354,7 @@ func BuildGDNConvRecurrenceBatchRawSpec() rdna4.KernelSpec {
 		} else {
 			a.SWaitDSCnt(0)
 		}
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			a.VFmacF32(vT0, rdna4.VReg(base+k), curQ+k)
 		}
 	}
@@ -1444,9 +1444,9 @@ func BuildGDNConvRecurrenceBatchRawSpec() rdna4.KernelSpec {
 	a.SCBranchSCC1("epilogue")
 	a.SMovB32(sTmp0, sStPtrLo)
 	a.SMovB32(sTmp1, sStPtrHi)
-	for grp := uint32(0); grp < 4; grp++ {
+	for grp := range uint32(4) {
 		a.SClause(7)
-		for j := uint32(0); j < 8; j++ {
+		for j := range uint32(8) {
 			a.GlobalStoreB32(vViOff, vS+grp*8+j, sTmp0, int32(j*512))
 		}
 		if grp < 3 {

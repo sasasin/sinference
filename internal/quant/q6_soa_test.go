@@ -11,21 +11,21 @@ import (
 func decodeQ6KSoAReference(soa []byte, rows, cols int) []float32 {
 	nb := cols / 256
 	out := make([]float32, rows*cols)
-	for r := 0; r < rows; r++ {
+	for r := range rows {
 		rowOff := r * nb * 210
 		qlPlane := soa[rowOff : rowOff+nb*128]
 		qhPlane := soa[rowOff+nb*128 : rowOff+nb*192]
 		scPlane := soa[rowOff+nb*192 : rowOff+nb*208]
 		dPlane := soa[rowOff+nb*208 : rowOff+nb*210]
-		for b := 0; b < nb; b++ {
+		for b := range nb {
 			ql := qlPlane[b*128 : (b+1)*128]
 			qh := qhPlane[b*64 : (b+1)*64]
 			sc := scPlane[b*16 : (b+1)*16]
 			d := FP16ToF32(uint16(dPlane[b*2]) | uint16(dPlane[b*2+1])<<8)
 
 			dst := out[r*cols+b*256:]
-			for half := 0; half < 2; half++ {
-				for l := 0; l < 32; l++ {
+			for half := range 2 {
+				for l := range 32 {
 					is := l >> 4
 					g4 := l >> 2
 					rem := l & 3
@@ -64,7 +64,7 @@ func TestRepackQ6KToSoA(t *testing.T) {
 		raw := make([]byte, tc.rows*nb*210)
 		for blk := 0; blk < tc.rows*nb; blk++ {
 			off := blk * 210
-			for i := 0; i < 208; i++ {
+			for i := range 208 {
 				raw[off+i] = byte(rng.Intn(256))
 			}
 			d16 := F32ToFP16(float32(rng.Float64()*0.05 + 0.001))

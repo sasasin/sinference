@@ -19,7 +19,7 @@ func buildUserSGPRCheckKernel(n uint32) rdna4.KernelSpec {
 	a.SMovB32(20, rdna4.RegTTmp9)
 	a.VMovB32(0, 20)
 	a.VMulLoU32Lit(0, rdna4.VReg(0), (n+1)*4)
-	for i := uint32(0); i < n; i++ {
+	for i := range n {
 		a.VMovB32(1, i)
 		a.GlobalStoreB32Ex(0, 1, 0, int32(i*4), rdna4.THStoreNT, rdna4.ScopeSYS)
 	}
@@ -162,9 +162,9 @@ func TestProbeIssue135Sub2_Correctness(t *testing.T) {
 			k.Destroy()
 			t.Fatalf("SubmitAndWait direct USER_SGPR=%d: %v", n, err)
 		}
-		for wg := uint32(0); wg < numWG; wg++ {
+		for wg := range numWG {
 			base := wg * (n + 1)
-			for i := uint32(0); i < n; i++ {
+			for i := range n {
 				if got := outU32[base+i]; got != args[i] {
 					k.Destroy()
 					t.Fatalf("direct USER_SGPR=%d wg=%d s%d: got 0x%08x want 0x%08x", n, wg, i, got, args[i])
@@ -191,9 +191,9 @@ func TestProbeIssue135Sub2_Correctness(t *testing.T) {
 			k.Destroy()
 			t.Fatalf("SubmitAndWait indirect USER_SGPR=%d: %v", n, err)
 		}
-		for wg := uint32(0); wg < numWG; wg++ {
+		for wg := range numWG {
 			base := wg * (n + 1)
-			for i := uint32(0); i < n; i++ {
+			for i := range n {
 				if got := outU32[base+i]; got != args[i] {
 					k.Destroy()
 					t.Fatalf("indirect USER_SGPR=%d wg=%d s%d: got 0x%08x want 0x%08x", n, wg, i, got, args[i])
@@ -253,7 +253,7 @@ func TestProbeIssue135Sub2_Latency(t *testing.T) {
 		for _, gx := range []uint32{1, 30, 160} {
 			// 5 interleaved rounds of 256-dispatch chains (with CSPartialFlush matching Decode layer chains)
 			var kaVals, dirVals []float64
-			for r := 0; r < 6; r++ {
+			for r := range 6 {
 				order := [2]bool{false, true}
 				if r%2 == 1 {
 					order = [2]bool{true, false}
@@ -265,7 +265,7 @@ func TestProbeIssue135Sub2_Latency(t *testing.T) {
 					}
 					rec.Reset()
 					ctx.RecordWriteTimestamp(rec, tsPool, 0)
-					for i := 0; i < chainN; i++ {
+					for range chainN {
 						_ = ctx.RecordDispatch(rec, k, unsafe.Pointer(&args[0]), uint64(n)*4, gx, 1, 1)
 						rec.CSPartialFlush()
 					}
@@ -386,7 +386,7 @@ func TestProbeIssue135Sub2_IRDirectMultiHSACO(t *testing.T) {
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("SubmitAndWait: %v", err)
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		want := srcS[i] + biasVal
 		if dstS[i] != want {
 			t.Fatalf("mismatch at %d: got 0x%x want 0x%x", i, dstS[i], want)

@@ -11,17 +11,17 @@ import (
 
 // Config holds qwen4exp model geometry loaded from Shard 1 GGUF metadata.
 type Config struct {
-	BlockCount     int
-	ContextLength  int // 262144 (native)
-	D              int // 2560
-	HC             int // 4
-	HCD            int // 10240
-	HCLR           int // 320
-	VocabSize      int // 248320
-	RMSNormEps     float64
-	RoPEFreqBase   float64
-	RoPEDim        int // 64
-	FullAttnIntv   int // 4
+	BlockCount    int
+	ContextLength int // 262144 (native)
+	D             int // 2560
+	HC            int // 4
+	HCD           int // 10240
+	HCLR          int // 320
+	VocabSize     int // 248320
+	RMSNormEps    float64
+	RoPEFreqBase  float64
+	RoPEDim       int // 64
+	FullAttnIntv  int // 4
 
 	// GDN
 	SSMGroupCount int // 16 (HK)
@@ -31,13 +31,13 @@ type Config struct {
 	SSMInnerSize  int // 6144
 
 	// QSA
-	NHead          int // 24
-	NHeadKV        int // 2
-	HeadDim        int // 256
-	CompressRatio  int // 4
-	IdxHeads       int // 4
-	IdxKeyDim      int // 128
-	IdxTopK        int // 2048
+	NHead         int // 24
+	NHeadKV       int // 2
+	HeadDim       int // 256
+	CompressRatio int // 4
+	IdxHeads      int // 4
+	IdxKeyDim     int // 128
+	IdxTopK       int // 2048
 
 	// MoE
 	ExpertCount     int // 512
@@ -98,16 +98,16 @@ type layerWeights struct {
 	ssmNorm   []float32 // [128]
 
 	// QSA (l % 4 == 3)
-	attnQ        tensorView
-	attnK        tensorView
-	attnV        tensorView
-	attnOutput   tensorView
-	attnQNorm    []float32 // [256]
-	attnKNorm    []float32 // [256]
-	idxQProj     tensorView
-	idxKProj     tensorView
-	idxQNorm     []float32 // [128]
-	idxKNorm     []float32 // [128]
+	attnQ      tensorView
+	attnK      tensorView
+	attnV      tensorView
+	attnOutput tensorView
+	attnQNorm  []float32 // [256]
+	attnKNorm  []float32 // [256]
+	idxQProj   tensorView
+	idxKProj   tensorView
+	idxQNorm   []float32 // [128]
+	idxKNorm   []float32 // [128]
 
 	// MoE
 	ffnGateInp      tensorView // [2560, 512] F32

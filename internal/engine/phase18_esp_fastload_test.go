@@ -65,7 +65,7 @@ func TestPhase18AdaptProfileSaveReloadAndIOUringBatch(t *testing.T) {
 
 	// 64 unaligned sub-ranges spanning the file
 	jobs := make([]ioUringBlobJob, 64)
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		off := uint64(i*3911 + 137)
 		sz := 1733
 		jobs[i] = ioUringBlobJob{fileOff: off, dst: make([]byte, sz)}
@@ -99,13 +99,13 @@ func TestPhase18ESPAddModeSingleLayerAndMultiVector(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path: testShard1,
 		Shard2Path: testShard2,
-		PLEPath: testPLE,
+		PLEPath:    testPLE,
 		ControlVectors: []ControlVectorSpec{
 			{Path: testESPPath, Scale: 0.01},
 			{Path: testESPPath, Scale: 0.01},
 		},
-		CVecLayerFirst:  10,
-		CVecLayerLast:   20,
+		CVecLayerFirst:   10,
+		CVecLayerLast:    20,
 		CVecDir:          "single:15",
 		CVecMode:         "add",
 		MaxVRAMSegments:  8,
@@ -142,10 +142,7 @@ func TestPhase18ESPAddModeSingleLayerAndMultiVector(t *testing.T) {
 	eng.ResetSession(st1, true)
 	var lgDec []float32
 	for off := 0; off < len(toks); off += 4 {
-		end := off + 4
-		if end > len(toks) {
-			end = len(toks)
-		}
+		end := min(off+4, len(toks))
 		isLast := end == len(toks)
 		out, err := eng.ForwardBatch(st1, toks[off:end], isLast, true, true)
 		if err != nil {

@@ -70,7 +70,7 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 	ctx.BeginCmd(rec)
 	ctx.RecordWriteTimestamp(rec, ts, 0)
 	var dummy uint64
-	for i := 0; i < nDisps; i++ {
+	for i := range nDisps {
 		if err := ctx.RecordDispatch(rec, noopK, unsafe.Pointer(&dummy), 8, 1, 1, 1); err != nil {
 			fmt.Fprintf(errOut, "dispatch %d: %v\n", i, err)
 			return 1
@@ -112,7 +112,7 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 
 	_ = ctx.SDMACopySync(devBuf.Ptr, true, hostBuf.Ptr, false, copyBytes, 0)
 	t0 := time.Now()
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		if err := ctx.SDMACopySync(devBuf.Ptr, true, hostBuf.Ptr, false, copyBytes, 0); err != nil {
 			fmt.Fprintf(errOut, "SDMA H2D: %v\n", err)
 			return 1
@@ -120,7 +120,7 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 	}
 	dtH2D := time.Since(t0).Seconds()
 	t0 = time.Now()
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		if err := ctx.SDMACopySync(hostBuf.Ptr, false, devBuf.Ptr, true, copyBytes, 0); err != nil {
 			fmt.Fprintf(errOut, "SDMA D2H: %v\n", err)
 			return 1

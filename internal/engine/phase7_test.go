@@ -6,14 +6,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/tokenizer"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
 func logitsKL(ref, cand []float32) (kl float64, maxDiff float64, refTop1, candTop1 int) {
 	n := len(ref)
 	maxR, maxC := float64(ref[0]), float64(cand[0])
-	for i := 0; i < n; i++ {
+	for i := range n {
 		r, c := float64(ref[i]), float64(cand[i])
 		if d := math.Abs(r - c); d > maxDiff {
 			maxDiff = d
@@ -28,13 +28,13 @@ func logitsKL(ref, cand []float32) (kl float64, maxDiff float64, refTop1, candTo
 		}
 	}
 	var sumR, sumC float64
-	for i := 0; i < n; i++ {
+	for i := range n {
 		sumR += math.Exp(float64(ref[i]) - maxR)
 		sumC += math.Exp(float64(cand[i]) - maxC)
 	}
 	logSumR := math.Log(sumR)
 	logSumC := math.Log(sumC)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		logP := (float64(ref[i]) - maxR) - logSumR
 		logQ := (float64(cand[i]) - maxC) - logSumC
 		p := math.Exp(logP)
@@ -56,7 +56,7 @@ func TestPhase7MegakernelGateAAndLayerSpeed(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:      testShard1,
 		Shard2Path:      testShard2,
-		PLEPath:      testPLE,
+		PLEPath:         testPLE,
 		ProfilePath:     testProfile,
 		ESPPath:         testESP,
 		MTPPath:         testMTP,
@@ -83,12 +83,12 @@ func TestPhase7MegakernelGateAAndLayerSpeed(t *testing.T) {
 	cb := eng.cbA
 	measureCB := func(target *hsa.PM4Recorder) float64 {
 		// Warmup clocks
-		for w := 0; w < 60; w++ {
+		for range 60 {
 			_ = ctx.SubmitAndWait(0, target)
 		}
 		const reps = 40
 		var sumUs float64
-		for r := 0; r < reps; r++ {
+		for range reps {
 			ctx.BeginCmd(cb)
 			ctx.RecordWriteTimestamp(cb, qp, 0)
 			_ = ctx.EndCmd(cb)
@@ -117,12 +117,12 @@ func TestPhase7MegakernelGateAAndLayerSpeed(t *testing.T) {
 		}
 		ctx.RecordWriteTimestamp(cb, qp, 1)
 		_ = ctx.EndCmd(cb)
-		for w := 0; w < 80; w++ {
+		for range 80 {
 			_ = ctx.SubmitAndWait(0, cb)
 		}
 		const reps = 40
 		var sum float64
-		for r := 0; r < reps; r++ {
+		for range reps {
 			_ = ctx.SubmitAndWait(0, cb)
 			ts := qp.Read(0, 2)
 			sum += hsa.PM4TicksToUS(ts[1] - ts[0])

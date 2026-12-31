@@ -197,10 +197,10 @@ func extractGateDetail(text string) string {
 }
 
 func stripTestPrefix(line string) string {
-	if idx := strings.Index(line, ".go:"); idx >= 0 {
-		rest := line[idx+4:]
-		if sp := strings.Index(rest, ": "); sp >= 0 {
-			return strings.TrimSpace(rest[sp+2:])
+	if _, after, ok := strings.Cut(line, ".go:"); ok {
+		rest := after
+		if _, after, ok := strings.Cut(rest, ": "); ok {
+			return strings.TrimSpace(after)
 		}
 	}
 	return line

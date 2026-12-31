@@ -63,10 +63,7 @@ func (p *StreamParser) HasToolCalls() bool {
 func partialTagSuffixLen(s string, tags ...string) int {
 	maxHold := 0
 	for _, tag := range tags {
-		lim := len(tag) - 1
-		if lim > len(s) {
-			lim = len(s)
-		}
+		lim := min(len(tag)-1, len(s))
 		for n := lim; n >= 1; n-- {
 			if n <= maxHold {
 				break

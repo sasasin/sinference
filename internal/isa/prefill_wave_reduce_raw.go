@@ -24,50 +24,50 @@ func BuildMoEWaveReduceF16Q16RawSpec() rdna4.KernelSpec {
 
 	// SGPR layout (all SLoadB128 4-aligned, SLoadB64 2-aligned, 64-bit bases even-aligned!):
 	const (
-		sWgX             = 2
-		sWgY             = 3      // u
-		sSrcLo, sSrcHi   = 4, 5   // 0x00 (SLoadB128 4..7)
-		sDstLo, sDstHi   = 6, 7   // 0x08
-		sTokLo, sTokHi   = 8, 9   // 0x10 (SLoadB128 8..11)
-		sRowLo, sRowHi   = 10, 11 // 0x18
-		sWtLo, sWtHi     = 12, 13 // 0x20 (SLoadB128 12..15)
-		sQ16Lo, sQ16Hi   = 14, 15 // 0x28
-		sScLo, sScHi     = 16, 17 // 0x30 (SLoadB64 16..17)
-		sUCount          = 18     // 0x38 (SLoadB64 18..19)
-		sCols            = 19     // 0x3C
-		sFlags           = 20     // 0x40 (SLoadB64 20..21)
-		sPad0            = 21     // 0x44
-		sTok             = 22     // 2-aligned (SLoadB64 22..23)
-		sPacked          = 23
-		sStart           = 24
-		sCnt             = 25
-		sColsV8          = 26 // Cols >> 3
-		sColsBytesF16    = 27 // Cols * 2
-		sDstRowLo        = 28 // even-aligned
-		sDstRowHi        = 29
-		sSrcPtrLo        = 30 // even-aligned
-		sSrcPtrHi        = 31
-		sRowPtrLo        = 32 // even-aligned
-		sRowPtrHi        = 33
-		sWtPtrLo         = 34 // even-aligned
-		sWtPtrHi         = 35
-		sCurRow          = 36
-		sCurWt           = 37
-		sNxtRow          = 38
-		sNxtWt           = 39
-		sRemCnt          = 40
-		sTmp0            = 41
-		sTmp1            = 42
-		sSaveExec        = 43
-		sQ16RowLo        = 44 // even-aligned
-		sQ16RowHi        = 45
-		sScRowLo         = 46 // even-aligned
-		sScRowHi         = 47
-		sFMax15          = 48
-		sFMin15          = 49
-		sFInv15          = 50
-		sFTiny           = 51
-		sLeaderMask      = 52 // 0x11111111
+		sWgX           = 2
+		sWgY           = 3      // u
+		sSrcLo, sSrcHi = 4, 5   // 0x00 (SLoadB128 4..7)
+		sDstLo, sDstHi = 6, 7   // 0x08
+		sTokLo, sTokHi = 8, 9   // 0x10 (SLoadB128 8..11)
+		sRowLo, sRowHi = 10, 11 // 0x18
+		sWtLo, sWtHi   = 12, 13 // 0x20 (SLoadB128 12..15)
+		sQ16Lo, sQ16Hi = 14, 15 // 0x28
+		sScLo, sScHi   = 16, 17 // 0x30 (SLoadB64 16..17)
+		sUCount        = 18     // 0x38 (SLoadB64 18..19)
+		sCols          = 19     // 0x3C
+		sFlags         = 20     // 0x40 (SLoadB64 20..21)
+		sPad0          = 21     // 0x44
+		sTok           = 22     // 2-aligned (SLoadB64 22..23)
+		sPacked        = 23
+		sStart         = 24
+		sCnt           = 25
+		sColsV8        = 26 // Cols >> 3
+		sColsBytesF16  = 27 // Cols * 2
+		sDstRowLo      = 28 // even-aligned
+		sDstRowHi      = 29
+		sSrcPtrLo      = 30 // even-aligned
+		sSrcPtrHi      = 31
+		sRowPtrLo      = 32 // even-aligned
+		sRowPtrHi      = 33
+		sWtPtrLo       = 34 // even-aligned
+		sWtPtrHi       = 35
+		sCurRow        = 36
+		sCurWt         = 37
+		sNxtRow        = 38
+		sNxtWt         = 39
+		sRemCnt        = 40
+		sTmp0          = 41
+		sTmp1          = 42
+		sSaveExec      = 43
+		sQ16RowLo      = 44 // even-aligned
+		sQ16RowHi      = 45
+		sScRowLo       = 46 // even-aligned
+		sScRowHi       = 47
+		sFMax15        = 48
+		sFMin15        = 49
+		sFInv15        = 50
+		sFTiny         = 51
+		sLeaderMask    = 52 // 0x11111111
 	)
 
 	// VGPR layout (32 VGPRs -> W/SM=16 max occupancy!):
@@ -133,10 +133,10 @@ func BuildMoEWaveReduceF16Q16RawSpec() rdna4.KernelSpec {
 	a.SLoadB64(sTok, sSrcPtrLo, 0)
 
 	// Precompute per-thread byte offsets while scalar load arrives
-	a.VLshlrevB32(vOff16, rdna4.SImm(4), vD8) // d8 * 16 B
-	a.VLshlrevB32(vOff32, rdna4.SImm(5), vD8) // d8 * 32 B
-	a.VLshrrevB32(vScOff, rdna4.SImm(2), vD8) // d8 >> 2
-	a.VLshlrevB32(vScOff, rdna4.SImm(2), vScOff) // (d8 >> 2) * 4 B
+	a.VLshlrevB32(vOff16, rdna4.SImm(4), vD8)       // d8 * 16 B
+	a.VLshlrevB32(vOff32, rdna4.SImm(5), vD8)       // d8 * 32 B
+	a.VLshrrevB32(vScOff, rdna4.SImm(2), vD8)       // d8 >> 2
+	a.VLshlrevB32(vScOff, rdna4.SImm(2), vScOff)    // (d8 >> 2) * 4 B
 	a.SLshlB32(sColsBytesF16, sCols, rdna4.SImm(1)) // Cols * 2 B
 
 	a.SWaitKMCnt(0)
@@ -155,7 +155,7 @@ func BuildMoEWaveReduceF16Q16RawSpec() rdna4.KernelSpec {
 	a.SAddCoCiU32(sDstRowHi, sDstHi, sRemCnt)
 	a.GlobalLoadB128Ex(vPk, vOff16, sDstRowLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.SWaitLoadCnt(0)
-	for wi := uint32(0); wi < 4; wi++ {
+	for wi := range uint32(4) {
 		a.VCvtF32F16E64(vAcc+wi*2+0, rdna4.VReg(vPk+wi), false)
 		a.VCvtF32F16E64(vAcc+wi*2+1, rdna4.VReg(vPk+wi), true)
 	}
@@ -207,7 +207,7 @@ func BuildMoEWaveReduceF16Q16RawSpec() rdna4.KernelSpec {
 
 	// Helper: unpack 4 u32s (8 FP16s) from vSrc[0..3] & FMA with sWt into vAcc[0..7]
 	emitUnpackFMA := func(vSrc, sWt uint32) {
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			a.VCvtF32F16E64(vT0, rdna4.VReg(vSrc+wi), false)
 			a.VCvtF32F16E64(vT1, rdna4.VReg(vSrc+wi), true)
 			a.VFmacF32(vAcc+wi*2+0, sWt, vT0)
@@ -243,7 +243,7 @@ func BuildMoEWaveReduceF16Q16RawSpec() rdna4.KernelSpec {
 	a.SCmpEqU32(sRemCnt, rdna4.SImm(0))
 	a.SCBranchSCC1("phaseA_nopref")
 	a.SLoadB32(sCurRow, sRowPtrLo, 0) // prefetch k+2 into sCurRow
-	a.SLoadB32(sTmp0, sWtPtrLo, 0)   // prefetch k+2 wt into sTmp0 (sCurWt still needed!)
+	a.SLoadB32(sTmp0, sWtPtrLo, 0)    // prefetch k+2 wt into sTmp0 (sCurWt still needed!)
 	a.SAddCoU32(sRowPtrLo, sRowPtrLo, rdna4.SImm(4))
 	a.SAddCoCiU32(sRowPtrHi, sRowPtrHi, rdna4.SImm(0))
 	a.SAddCoU32(sWtPtrLo, sWtPtrLo, rdna4.SImm(4))
@@ -350,12 +350,12 @@ func BuildMoEWaveReduceF16Q16RawSpec() rdna4.KernelSpec {
 	a.VFmaF32(vT2, rdna4.VReg(vT3), rdna4.VReg(vT2), rdna4.VReg(vT2))
 	a.VMulF32(vT4, sFMax15, vT2)
 	a.VFmaF32Mod(vT3, rdna4.VReg(vT0), rdna4.VReg(vT4), sFMax15, rdna4.NegSrc0)
-	a.VFmaF32(vT2, rdna4.VReg(vT3), rdna4.VReg(vT2), rdna4.VReg(vT4)) // vT2 = FDiv(32767.0, maxAbs)
-	a.VCmpLtF32(sFTiny, vT0) // maxAbs > 1e-30
+	a.VFmaF32(vT2, rdna4.VReg(vT3), rdna4.VReg(vT2), rdna4.VReg(vT4))     // vT2 = FDiv(32767.0, maxAbs)
+	a.VCmpLtF32(sFTiny, vT0)                                              // maxAbs > 1e-30
 	a.VCndMaskB32E64(vT2, rdna4.SImm(0), rdna4.VReg(vT2), rdna4.RegVccLo) // vT2 = invSc
 
 	// Quantize 8 floats -> 4 packed u32s -> GlobalStoreB128Ex(THStoreNT)!
-	for wi := uint32(0); wi < 4; wi++ {
+	for wi := range uint32(4) {
 		// Low 16-bit signed int
 		a.VMulF32(vT3, rdna4.VReg(vAcc+wi*2+0), vT2)
 		a.VRndneF32(vT3, rdna4.VReg(vT3))

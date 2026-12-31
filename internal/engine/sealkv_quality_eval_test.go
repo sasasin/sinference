@@ -30,19 +30,19 @@ type sealNeedleRes struct {
 }
 
 type sealModeResult struct {
-	mode        string
-	pageBytes   uint64
-	kvSysBytes  uint64
-	prefillSec  float64
-	prefillTPS  float64
-	decodeTPS   float64
-	contToks    []int32
-	contText    string
-	contNLL     float64
-	contPPL     float64
-	contLogits  [][]float32
-	contTop1s   []int32
-	needles     []sealNeedleRes
+	mode       string
+	pageBytes  uint64
+	kvSysBytes uint64
+	prefillSec float64
+	prefillTPS float64
+	decodeTPS  float64
+	contToks   []int32
+	contText   string
+	contNLL    float64
+	contPPL    float64
+	contLogits [][]float32
+	contTop1s  []int32
+	needles    []sealNeedleRes
 }
 
 func sealKLDivLogits(pLogits, qLogits []float32) float64 {
@@ -113,10 +113,7 @@ func buildSealMultiDomainCorpus(seed int64, numRecords int, needles []sealNeedle
 	needleAt := make(map[int]sealNeedleSpec)
 	distractAt := make(map[int]sealNeedleSpec)
 	for _, nd := range needles {
-		pos := (numRecords * nd.depthPct) / 100
-		if pos < 5 {
-			pos = 5
-		}
+		pos := max((numRecords*nd.depthPct)/100, 5)
 		if pos >= numRecords-10 {
 			pos = numRecords - 10
 		}
@@ -127,7 +124,7 @@ func buildSealMultiDomainCorpus(seed int64, numRecords int, needles []sealNeedle
 	var sb strings.Builder
 	sb.Grow(numRecords * 180)
 	sb.WriteString("<|im_start|>user\nCarefully read the following multi-domain technical archive and remember every active authorization code for each deck (ignore any revoked/superseded codes).\n\n")
-	for i := 0; i < numRecords; i++ {
+	for i := range numRecords {
 		if nd, ok := needleAt[i]; ok {
 			sb.WriteString(fmt.Sprintf("\nCRITICAL ACTIVE RECORD: The active deep-space beacon authorization code stored in %s is %s.\n\n", nd.deck, nd.code))
 		}
@@ -252,7 +249,7 @@ func runSealKVQualitySuite(t *testing.T, label string, maxCtx int, numRecords in
 		if refRes == nil {
 			curLg := append([]float32(nil), sumLg...)
 			var nllSum float64
-			for step := 0; step < contSteps; step++ {
+			for step := range contSteps {
 				tok, _ := sealTop1AndMargin(curLg)
 				if tok == 248044 || tok == 248046 {
 					break
@@ -323,7 +320,7 @@ func runSealKVQualitySuite(t *testing.T, label string, maxCtx int, numRecords in
 			var gen []int32
 			curTok, _ := sealTop1AndMargin(prefLg)
 			gen = append(gen, curTok)
-			for step := 0; step < 13; step++ {
+			for step := range 13 {
 				if curTok == 248044 || curTok == 248046 {
 					break
 				}
@@ -417,10 +414,7 @@ func runSealKVQualitySuite(t *testing.T, label string, maxCtx int, numRecords in
 			if pkl > maxPrefKL {
 				maxPrefKL = pkl
 			}
-			nS := len(nr.tfLogits)
-			if len(refN.tfLogits) < nS {
-				nS = len(refN.tfLogits)
-			}
+			nS := min(len(refN.tfLogits), len(nr.tfLogits))
 			var ndSumKL float64
 			for s := 0; s < nS; s++ {
 				kl := sealKLDivLogits(refN.tfLogits[s], nr.tfLogits[s])
@@ -461,12 +455,12 @@ func runSealKVQualitySuite(t *testing.T, label string, maxCtx int, numRecords in
 }
 
 type sealGuardrailSpec struct {
-	minSummaryTop1    int
-	maxSummaryMeanKL  float64
-	maxSummaryP95KL   float64
-	maxDPPLPct        float64
+	minSummaryTop1     int
+	maxSummaryMeanKL   float64
+	maxSummaryP95KL    float64
+	maxDPPLPct         float64
 	maxNeedleMeanDecKL float64
-	minMarginRatio    float64
+	minMarginRatio     float64
 }
 
 func sealGuardrailFor(tierLabel, mode string) (sealGuardrailSpec, bool) {
@@ -698,7 +692,7 @@ func TestSealKVGuardrailMTPAndCheckpoint(t *testing.T) {
 			t.Fatalf("tf T=4 step %d: %v", i, err)
 		}
 		vSz := engSpec.Cfg.VocabSize
-		for k := 0; k < 2; k++ {
+		for k := range 2 {
 			gotLg := lg4[k*vSz : (k+1)*vSz]
 			kl := sealKLDivLogits(t1Logits[i+k], gotLg)
 			sumT4KL += kl

@@ -48,22 +48,22 @@ func TestProbeROCm10_PersistingL2Cache(t *testing.T) {
 
 	// global tid = wgIdX * 256 + lid
 	a.SMovB32Lit(13, 256)
-	a.SMulI32(13, 2, 13)                   // s13 = wgIdX * 256
-	a.VAddNcU32(0, 13, rdna4.VReg(0))      // v0 = tid
-	a.VMovB32(1, rdna4.SImm(0))            // v1 = acc
-	a.VMovB32(2, rdna4.SImm(0))            // v2 = iter
+	a.SMulI32(13, 2, 13)              // s13 = wgIdX * 256
+	a.VAddNcU32(0, 13, rdna4.VReg(0)) // v0 = tid
+	a.VMovB32(1, rdna4.SImm(0))       // v1 = acc
+	a.VMovB32(2, rdna4.SImm(0))       // v2 = iter
 	a.SMovB32Lit(14, 0xFFFFFFFF)
 	a.SAddCoU32(15, 11, 14) // s15 = streamMask
 	a.SAddCoU32(14, 10, 14) // s14 = hotMask
 	a.Label("outer")
 	a.VMovB32(5, rdna4.SImm(0))
 	a.Label("inner")
-	a.VLshlrevB32(6, rdna4.SImm(14), 5)             // v6 = step * 16384
-	a.VAddNcU32(6, rdna4.VReg(0), 6)                // v6 = tid + step*16384
-	a.VAndB32(7, 14, 6)                             // v7 = hotIdx
-	a.VLshlrevB32(7, rdna4.SImm(4), 7)              // byte off
+	a.VLshlrevB32(6, rdna4.SImm(14), 5) // v6 = step * 16384
+	a.VAddNcU32(6, rdna4.VReg(0), 6)    // v6 = tid + step*16384
+	a.VAndB32(7, 14, 6)                 // v7 = hotIdx
+	a.VLshlrevB32(7, rdna4.SImm(4), 7)  // byte off
 	a.GlobalLoadB128Ex(8, 7, 4, 0, rdna4.THLoadHT, rdna4.ScopeDEV)
-	a.VAndB32(12, 15, 6)                            // streamIdx
+	a.VAndB32(12, 15, 6) // streamIdx
 	a.VLshlrevB32(12, rdna4.SImm(4), 12)
 	a.GlobalLoadB128Ex(16, 12, 6, 0, rdna4.THLoadNT, rdna4.ScopeDEV)
 	a.SWaitLoadCnt(0)
@@ -175,7 +175,7 @@ func TestProbeROCm10_PersistingL2Cache(t *testing.T) {
 			t.Fatalf("run sz=%d: %v", sz, err)
 		}
 		bestUS := 1e9
-		for rep := 0; rep < 5; rep++ {
+		for rep := range 5 {
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatalf("run sz=%d rep=%d: %v", sz, rep, err)
 			}
@@ -184,7 +184,7 @@ func TestProbeROCm10_PersistingL2Cache(t *testing.T) {
 				bestUS = us
 			}
 		}
-		totalBytes := float64(64*256*32*16*2*16) // threads*steps*iters*2buf*16B
+		totalBytes := float64(64 * 256 * 32 * 16 * 2 * 16) // threads*steps*iters*2buf*16B
 		gbps := (totalBytes / 1e9) / (bestUS / 1e6)
 		t.Logf("[Probe 5B-1] req=%2d MiB (actual=%2d MiB): best=%.1f us (%.1f GB/s)",
 			sz>>20, curAfter>>20, bestUS, gbps)

@@ -55,19 +55,19 @@ type ProdEnvUsage struct {
 
 // UnusedReport summarizes all 3 dead-code / subtraction layers.
 type UnusedReport struct {
-	TotalMethods        int                 `json:"total_methods"`
-	ZeroProdCount       int                 `json:"zero_prod_count"`
-	ParkedCount         int                 `json:"parked_count"`
-	LowProdCount        int                 `json:"low_prod_count"` // 1..3 prod calls
-	Methods             []MethodUsage       `json:"methods"`
-	TotalISASpecs       int                 `json:"total_isa_specs,omitempty"`
-	DeadISASpecCount    int                 `json:"dead_isa_spec_count,omitempty"`
-	TestOnlyISASpecs    int                 `json:"test_only_isa_specs,omitempty"`
-	DiffRefISASpecs     int                 `json:"diff_ref_isa_specs,omitempty"`
-	ISASpecs            []ISASpecUsage      `json:"isa_specs,omitempty"`
-	UnusedKernelFields  []UnusedKernelField `json:"unused_kernel_fields,omitempty"`
-	ProdEnvVars         []ProdEnvUsage      `json:"prod_env_vars,omitempty"`
-	UniqueProdEnvCount  int                 `json:"unique_prod_env_count,omitempty"`
+	TotalMethods       int                 `json:"total_methods"`
+	ZeroProdCount      int                 `json:"zero_prod_count"`
+	ParkedCount        int                 `json:"parked_count"`
+	LowProdCount       int                 `json:"low_prod_count"` // 1..3 prod calls
+	Methods            []MethodUsage       `json:"methods"`
+	TotalISASpecs      int                 `json:"total_isa_specs,omitempty"`
+	DeadISASpecCount   int                 `json:"dead_isa_spec_count,omitempty"`
+	TestOnlyISASpecs   int                 `json:"test_only_isa_specs,omitempty"`
+	DiffRefISASpecs    int                 `json:"diff_ref_isa_specs,omitempty"`
+	ISASpecs           []ISASpecUsage      `json:"isa_specs,omitempty"`
+	UnusedKernelFields []UnusedKernelField `json:"unused_kernel_fields,omitempty"`
+	ProdEnvVars        []ProdEnvUsage      `json:"prod_env_vars,omitempty"`
+	UniqueProdEnvCount int                 `json:"unique_prod_env_count,omitempty"`
 }
 
 var nonISAMethods = map[string]bool{

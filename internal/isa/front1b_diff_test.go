@@ -117,7 +117,7 @@ func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
 	bench3D := func(k *hsa.Kernel, lx, gx, gy, gz uint32, args unsafe.Pointer, argSz uint64, iters int) float64 {
 		run3D(k, lx, gx, gy, gz, args, argSz)
 		t0 := time.Now()
-		for i := 0; i < iters; i++ {
+		for range iters {
 			rec.Reset()
 			_ = rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, gz, args, argSz)
 			_, _ = rec.SubmitAndWait(q)
@@ -243,10 +243,7 @@ func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
 			gmWords := uint64(tc.T) * uint64(nSG*8)
 			sgWords := uint64(tc.T) * uint64(nSG)
 			selWords := uint64(tc.T) * uint64(tc.selStride)
-			usedWords := uint64((tc.nBlocks + 32) / 32)
-			if usedWords < 64 {
-				usedWords = 64
-			}
+			usedWords := max(uint64((tc.nBlocks+32)/32), 64)
 			chosWords := uint64(tc.T) * 512
 			if tc.flags&8 != 0 {
 				chosWords = uint64(tc.nBlocks + 16)
@@ -271,9 +268,9 @@ func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
 			sg := bSg.F32Slice()[:sgWords]
 
 			for ti := uint32(0); ti < tc.T; ti++ {
-				for g := uint32(0); g < nGroups; g++ {
+				for g := range nGroups {
 					var gmax float32
-					for bi := uint32(0); bi < 8; bi++ {
+					for bi := range uint32(8) {
 						idx := uint64(ti)*uint64(nGroups)*8 + uint64(g)*8 + uint64(bi)
 						var v float32
 						switch {
@@ -297,9 +294,9 @@ func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
 					}
 					gm[uint64(ti)*uint64(nSG)*16+uint64(g)] = f32ToF16(gmax)
 				}
-				for sgi := uint32(0); sgi < nSG; sgi++ {
+				for sgi := range nSG {
 					var smax float32
-					for gg := uint32(0); gg < 16; gg++ {
+					for gg := range uint32(16) {
 						g := sgi*16 + gg
 						if g < nGroups {
 							v := f16ToF32(gm[uint64(ti)*uint64(nSG)*16+uint64(g)])
@@ -392,10 +389,10 @@ func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
 		sc := u16Slice(bSc, uint64(T)*uint64(nGroups)*8)
 		gm := u16Slice(bGm, uint64(T)*uint64(nSG)*16)
 		sg := bSg.F32Slice()[:uint64(T)*uint64(nSG)]
-		for ti := uint32(0); ti < T; ti++ {
-			for g := uint32(0); g < nGroups; g++ {
+		for ti := range T {
+			for g := range nGroups {
 				var gmax float32
-				for bi := uint32(0); bi < 8; bi++ {
+				for bi := range uint32(8) {
 					v := float32(nextU32()%1000) / 100.0
 					h := f32ToF16(v)
 					sc[uint64(ti)*uint64(nGroups)*8+uint64(g)*8+uint64(bi)] = h
@@ -405,9 +402,9 @@ func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
 				}
 				gm[uint64(ti)*uint64(nSG)*16+uint64(g)] = f32ToF16(gmax)
 			}
-			for sgi := uint32(0); sgi < nSG; sgi++ {
+			for sgi := range nSG {
 				var smax float32
-				for gg := uint32(0); gg < 16; gg++ {
+				for gg := range uint32(16) {
 					if g := sgi*16 + gg; g < nGroups {
 						if fv := f16ToF32(gm[uint64(ti)*uint64(nSG)*16+uint64(g)]); fv > smax {
 							smax = fv
@@ -448,11 +445,11 @@ func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
 		t.Logf("BENCH QSATopKSelectV3 (T=64, 960K dense, VRAM): IR=%.1f µs -> RAW=%.1f µs (%.2fx)", usIR, usRaw, usIR/usRaw)
 
 		// Realistic sparse 960K workload (2% hot blocks, rest near-zero)
-		for ti := uint32(0); ti < T; ti++ {
-			for g := uint32(0); g < nGroups; g++ {
+		for ti := range T {
+			for g := range nGroups {
 				var gmax float32
 				hotGrp := (g*31+ti*17)%50 == 0
-				for bi := uint32(0); bi < 8; bi++ {
+				for bi := range uint32(8) {
 					var v float32
 					if hotGrp {
 						v = 10.0 + float32(nextU32()%1000)/100.0
@@ -467,9 +464,9 @@ func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
 				}
 				gm[uint64(ti)*uint64(nSG)*16+uint64(g)] = f32ToF16(gmax)
 			}
-			for sgi := uint32(0); sgi < nSG; sgi++ {
+			for sgi := range nSG {
 				var smax float32
-				for gg := uint32(0); gg < 16; gg++ {
+				for gg := range uint32(16) {
 					if g := sgi*16 + gg; g < nGroups {
 						if fv := f16ToF32(gm[uint64(ti)*uint64(nSG)*16+uint64(g)]); fv > smax {
 							smax = fv
@@ -635,7 +632,7 @@ func TestFront1BDiffAndBenchOnR9700(t *testing.T) {
 			meanU32[i] = nextU32()
 		}
 		meanF32 := bMean.F32Slice()[:64*2*SealKVMeanU32PerH]
-		for rec := 0; rec < 64*2; rec++ {
+		for rec := range 64 * 2 {
 			meanF32[rec*SealKVMeanU32PerH+64] = 0.05
 			meanF32[rec*SealKVMeanU32PerH+65] = 0.07
 		}

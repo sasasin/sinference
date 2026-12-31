@@ -39,10 +39,7 @@ func NewKB(name string, localX uint32, pcTypes, pcOffs []uint32) *KB {
 			kaSize = off + sz
 		}
 	}
-	kaSize = (kaSize + 7) &^ 7
-	if kaSize < 16 {
-		kaSize = 16
-	}
+	kaSize = max((kaSize+7)&^7, 16)
 	b := ir.NewBuilder(name, localX, kaSize)
 	kb := &KB{
 		B:         b,
@@ -139,19 +136,27 @@ func (kb *KB) SubLane() ir.Val  { return kb.B.SubLane() }
 func (kb *KB) WaveId() ir.Val   { return kb.B.WaveId() }
 
 // Locals
-func (kb *KB) DeclareLocal(t ir.Type, initVal ir.Val) ir.LocalVar { return kb.B.DeclareLocal(t, initVal) }
-func (kb *KB) LoadLocal(lv ir.LocalVar) ir.Val                    { return kb.B.LoadLocal(lv) }
-func (kb *KB) StoreLocal(lv ir.LocalVar, v ir.Val)                { kb.B.StoreLocal(lv, v) }
+func (kb *KB) DeclareLocal(t ir.Type, initVal ir.Val) ir.LocalVar {
+	return kb.B.DeclareLocal(t, initVal)
+}
+func (kb *KB) LoadLocal(lv ir.LocalVar) ir.Val     { return kb.B.LoadLocal(lv) }
+func (kb *KB) StoreLocal(lv ir.LocalVar, v ir.Val) { kb.B.StoreLocal(lv, v) }
 
 // Shared (LDS)
-func (kb *KB) DeclareSharedF32(n uint32) ir.SharedArray     { return kb.B.DeclareShared(ir.TF32, n) }
-func (kb *KB) DeclareSharedU32(n uint32) ir.SharedArray     { return kb.B.DeclareShared(ir.TU32, n) }
-func (kb *KB) DeclareSharedU16(n uint32) ir.SharedArray     { return kb.B.DeclareShared(ir.TU16, n) }
-func (kb *KB) DeclareSharedU64(n uint32) ir.SharedArray     { return kb.B.DeclareShared(ir.TU64, n) }
-func (kb *KB) DeclareSharedF64(n uint32) ir.SharedArray     { return kb.B.DeclareShared(ir.TF64, n) }
-func (kb *KB) DeclareSharedVec2U32(n uint32) ir.SharedArray { return kb.B.DeclareShared(ir.TVec2U32, n) }
-func (kb *KB) DeclareSharedVec4F32(n uint32) ir.SharedArray { return kb.B.DeclareShared(ir.TVec4F32, n) }
-func (kb *KB) DeclareSharedVec4U32(n uint32) ir.SharedArray { return kb.B.DeclareShared(ir.TVec4U32, n) }
+func (kb *KB) DeclareSharedF32(n uint32) ir.SharedArray { return kb.B.DeclareShared(ir.TF32, n) }
+func (kb *KB) DeclareSharedU32(n uint32) ir.SharedArray { return kb.B.DeclareShared(ir.TU32, n) }
+func (kb *KB) DeclareSharedU16(n uint32) ir.SharedArray { return kb.B.DeclareShared(ir.TU16, n) }
+func (kb *KB) DeclareSharedU64(n uint32) ir.SharedArray { return kb.B.DeclareShared(ir.TU64, n) }
+func (kb *KB) DeclareSharedF64(n uint32) ir.SharedArray { return kb.B.DeclareShared(ir.TF64, n) }
+func (kb *KB) DeclareSharedVec2U32(n uint32) ir.SharedArray {
+	return kb.B.DeclareShared(ir.TVec2U32, n)
+}
+func (kb *KB) DeclareSharedVec4F32(n uint32) ir.SharedArray {
+	return kb.B.DeclareShared(ir.TVec4F32, n)
+}
+func (kb *KB) DeclareSharedVec4U32(n uint32) ir.SharedArray {
+	return kb.B.DeclareShared(ir.TVec4U32, n)
+}
 
 func (kb *KB) LoadShared(arr ir.SharedArray, idx ir.Val) ir.Val { return kb.B.LoadShared(arr, idx) }
 func (kb *KB) StoreShared(arr ir.SharedArray, idx, val ir.Val)  { kb.B.StoreShared(arr, idx, val) }
@@ -163,45 +168,91 @@ func (kb *KB) SubgroupBarrier()  { kb.B.SubgroupBarrier() }
 func (kb *KB) MemoryBarrier()    { kb.B.MemoryBarrier() }
 
 // Global memory (normal & non-temporal)
-func (kb *KB) LoadF32(base, idx ir.Val, f ...ir.MemFlags) ir.Val        { return kb.B.LoadF32(base, idx, f...) }
-func (kb *KB) LoadF32NT(base, idx ir.Val) ir.Val                        { return kb.B.LoadF32(base, idx, ir.MemNT) }
-func (kb *KB) StoreF32(base, idx, v ir.Val, f ...ir.MemFlags)           { kb.B.StoreF32(base, idx, v, f...) }
-func (kb *KB) StoreF32NT(base, idx, v ir.Val)                           { kb.B.StoreF32(base, idx, v, ir.MemNT) }
-func (kb *KB) LoadU32(base, idx ir.Val, f ...ir.MemFlags) ir.Val        { return kb.B.LoadU32(base, idx, f...) }
-func (kb *KB) LoadU32NT(base, idx ir.Val) ir.Val                        { return kb.B.LoadU32(base, idx, ir.MemNT) }
-func (kb *KB) StoreU32(base, idx, v ir.Val, f ...ir.MemFlags)           { kb.B.StoreU32(base, idx, v, f...) }
-func (kb *KB) StoreU32NT(base, idx, v ir.Val)                           { kb.B.StoreU32(base, idx, v, ir.MemNT) }
-func (kb *KB) LoadU16(base, idx ir.Val, f ...ir.MemFlags) ir.Val        { return kb.B.LoadU16(base, idx, f...) }
-func (kb *KB) LoadS16(base, idx ir.Val, f ...ir.MemFlags) ir.Val        { return kb.B.LoadS16(base, idx, f...) }
-func (kb *KB) StoreU16(base, idx, v ir.Val, f ...ir.MemFlags)           { kb.B.StoreU16(base, idx, v, f...) }
-func (kb *KB) LoadU8(base, idx ir.Val, f ...ir.MemFlags) ir.Val         { return kb.B.LoadU8(base, idx, f...) }
-func (kb *KB) LoadS8(base, idx ir.Val, f ...ir.MemFlags) ir.Val         { return kb.B.LoadS8(base, idx, f...) }
-func (kb *KB) LoadS8AsF32(base, idx ir.Val, f ...ir.MemFlags) ir.Val    { return kb.B.S32ToF32(kb.B.LoadS8(base, idx, f...)) }
-func (kb *KB) StoreU8(base, idx, v ir.Val, f ...ir.MemFlags)            { kb.B.StoreU8(base, idx, v, f...) }
-func (kb *KB) StoreS8(base, idx, v ir.Val, f ...ir.MemFlags)            { kb.B.StoreU8(base, idx, kb.B.BitcastU32(v), f...) }
-func (kb *KB) LoadU64(base, idx ir.Val, f ...ir.MemFlags) ir.Val        { return kb.B.LoadU64(base, idx, f...) }
-func (kb *KB) StoreU64(base, idx, v ir.Val, f ...ir.MemFlags)           { kb.B.StoreU64(base, idx, v, f...) }
-func (kb *KB) LoadF64(base, idx ir.Val, f ...ir.MemFlags) ir.Val        { return kb.B.LoadF64(base, idx, f...) }
-func (kb *KB) StoreF64(base, idx, v ir.Val, f ...ir.MemFlags)           { kb.B.StoreF64(base, idx, v, f...) }
-func (kb *KB) LoadVec2U32(base, idx ir.Val, f ...ir.MemFlags) ir.Val    { return kb.B.LoadVec2U32(base, idx, f...) }
-func (kb *KB) StoreVec2U32(base, idx, v ir.Val, f ...ir.MemFlags)       { kb.B.StoreVec2U32(base, idx, v, f...) }
-func (kb *KB) LoadVec4F32(base, idx ir.Val, f ...ir.MemFlags) ir.Val    { return kb.B.LoadVec4F32(base, idx, f...) }
-func (kb *KB) LoadVec4F32NT(base, idx ir.Val) ir.Val                    { return kb.B.LoadVec4F32(base, idx, ir.MemNT) }
-func (kb *KB) StoreVec4F32(base, idx, v ir.Val, f ...ir.MemFlags)       { kb.B.StoreVec4F32(base, idx, v, f...) }
-func (kb *KB) StoreVec4F32NT(base, idx, v ir.Val)                       { kb.B.StoreVec4F32(base, idx, v, ir.MemNT) }
-func (kb *KB) LoadVec4U32(base, idx ir.Val, f ...ir.MemFlags) ir.Val    { return kb.B.LoadVec4U32(base, idx, f...) }
-func (kb *KB) LoadVec4U32NT(base, idx ir.Val) ir.Val                    { return kb.B.LoadVec4U32(base, idx, ir.MemNT) }
-func (kb *KB) StoreVec4U32(base, idx, v ir.Val, f ...ir.MemFlags)       { kb.B.StoreVec4U32(base, idx, v, f...) }
-func (kb *KB) StoreVec4U32NT(base, idx, v ir.Val)                       { kb.B.StoreVec4U32(base, idx, v, ir.MemNT) }
-func (kb *KB) LoadUnalignedU16(base, byteOff ir.Val) ir.Val             { return kb.B.LoadUnalignedU16(base, byteOff) }
-func (kb *KB) LoadUnalignedU32(base, byteOff ir.Val) ir.Val             { return kb.B.LoadUnalignedU32(base, byteOff) }
-func (kb *KB) LoadByteOffU8(base, off ir.Val, f ...ir.MemFlags) ir.Val  { return kb.B.LoadByteOffU8(base, off, f...) }
-func (kb *KB) LoadByteOffS8(base, off ir.Val, f ...ir.MemFlags) ir.Val  { return kb.B.LoadByteOffS8(base, off, f...) }
-func (kb *KB) LoadByteOffU16(base, off ir.Val, f ...ir.MemFlags) ir.Val { return kb.B.LoadByteOffU16(base, off, f...) }
-func (kb *KB) LoadByteOffU32(base, off ir.Val, f ...ir.MemFlags) ir.Val { return kb.B.LoadByteOffU32(base, off, f...) }
-func (kb *KB) LoadByteOffF32(base, off ir.Val, f ...ir.MemFlags) ir.Val { return kb.B.LoadByteOffF32(base, off, f...) }
-func (kb *KB) StoreByteOffU32(base, off, v ir.Val, f ...ir.MemFlags)    { kb.B.StoreByteOffU32(base, off, v, f...) }
-func (kb *KB) StoreByteOffF32(base, off, v ir.Val, f ...ir.MemFlags)    { kb.B.StoreByteOffF32(base, off, v, f...) }
+func (kb *KB) LoadF32(base, idx ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadF32(base, idx, f...)
+}
+func (kb *KB) LoadF32NT(base, idx ir.Val) ir.Val              { return kb.B.LoadF32(base, idx, ir.MemNT) }
+func (kb *KB) StoreF32(base, idx, v ir.Val, f ...ir.MemFlags) { kb.B.StoreF32(base, idx, v, f...) }
+func (kb *KB) StoreF32NT(base, idx, v ir.Val)                 { kb.B.StoreF32(base, idx, v, ir.MemNT) }
+func (kb *KB) LoadU32(base, idx ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadU32(base, idx, f...)
+}
+func (kb *KB) LoadU32NT(base, idx ir.Val) ir.Val              { return kb.B.LoadU32(base, idx, ir.MemNT) }
+func (kb *KB) StoreU32(base, idx, v ir.Val, f ...ir.MemFlags) { kb.B.StoreU32(base, idx, v, f...) }
+func (kb *KB) StoreU32NT(base, idx, v ir.Val)                 { kb.B.StoreU32(base, idx, v, ir.MemNT) }
+func (kb *KB) LoadU16(base, idx ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadU16(base, idx, f...)
+}
+func (kb *KB) LoadS16(base, idx ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadS16(base, idx, f...)
+}
+func (kb *KB) StoreU16(base, idx, v ir.Val, f ...ir.MemFlags)   { kb.B.StoreU16(base, idx, v, f...) }
+func (kb *KB) LoadU8(base, idx ir.Val, f ...ir.MemFlags) ir.Val { return kb.B.LoadU8(base, idx, f...) }
+func (kb *KB) LoadS8(base, idx ir.Val, f ...ir.MemFlags) ir.Val { return kb.B.LoadS8(base, idx, f...) }
+func (kb *KB) LoadS8AsF32(base, idx ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.S32ToF32(kb.B.LoadS8(base, idx, f...))
+}
+func (kb *KB) StoreU8(base, idx, v ir.Val, f ...ir.MemFlags) { kb.B.StoreU8(base, idx, v, f...) }
+func (kb *KB) StoreS8(base, idx, v ir.Val, f ...ir.MemFlags) {
+	kb.B.StoreU8(base, idx, kb.B.BitcastU32(v), f...)
+}
+func (kb *KB) LoadU64(base, idx ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadU64(base, idx, f...)
+}
+func (kb *KB) StoreU64(base, idx, v ir.Val, f ...ir.MemFlags) { kb.B.StoreU64(base, idx, v, f...) }
+func (kb *KB) LoadF64(base, idx ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadF64(base, idx, f...)
+}
+func (kb *KB) StoreF64(base, idx, v ir.Val, f ...ir.MemFlags) { kb.B.StoreF64(base, idx, v, f...) }
+func (kb *KB) LoadVec2U32(base, idx ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadVec2U32(base, idx, f...)
+}
+func (kb *KB) StoreVec2U32(base, idx, v ir.Val, f ...ir.MemFlags) {
+	kb.B.StoreVec2U32(base, idx, v, f...)
+}
+func (kb *KB) LoadVec4F32(base, idx ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadVec4F32(base, idx, f...)
+}
+func (kb *KB) LoadVec4F32NT(base, idx ir.Val) ir.Val { return kb.B.LoadVec4F32(base, idx, ir.MemNT) }
+func (kb *KB) StoreVec4F32(base, idx, v ir.Val, f ...ir.MemFlags) {
+	kb.B.StoreVec4F32(base, idx, v, f...)
+}
+func (kb *KB) StoreVec4F32NT(base, idx, v ir.Val) { kb.B.StoreVec4F32(base, idx, v, ir.MemNT) }
+func (kb *KB) LoadVec4U32(base, idx ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadVec4U32(base, idx, f...)
+}
+func (kb *KB) LoadVec4U32NT(base, idx ir.Val) ir.Val { return kb.B.LoadVec4U32(base, idx, ir.MemNT) }
+func (kb *KB) StoreVec4U32(base, idx, v ir.Val, f ...ir.MemFlags) {
+	kb.B.StoreVec4U32(base, idx, v, f...)
+}
+func (kb *KB) StoreVec4U32NT(base, idx, v ir.Val) { kb.B.StoreVec4U32(base, idx, v, ir.MemNT) }
+func (kb *KB) LoadUnalignedU16(base, byteOff ir.Val) ir.Val {
+	return kb.B.LoadUnalignedU16(base, byteOff)
+}
+func (kb *KB) LoadUnalignedU32(base, byteOff ir.Val) ir.Val {
+	return kb.B.LoadUnalignedU32(base, byteOff)
+}
+func (kb *KB) LoadByteOffU8(base, off ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadByteOffU8(base, off, f...)
+}
+func (kb *KB) LoadByteOffS8(base, off ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadByteOffS8(base, off, f...)
+}
+func (kb *KB) LoadByteOffU16(base, off ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadByteOffU16(base, off, f...)
+}
+func (kb *KB) LoadByteOffU32(base, off ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadByteOffU32(base, off, f...)
+}
+func (kb *KB) LoadByteOffF32(base, off ir.Val, f ...ir.MemFlags) ir.Val {
+	return kb.B.LoadByteOffF32(base, off, f...)
+}
+func (kb *KB) StoreByteOffU32(base, off, v ir.Val, f ...ir.MemFlags) {
+	kb.B.StoreByteOffU32(base, off, v, f...)
+}
+func (kb *KB) StoreByteOffF32(base, off, v ir.Val, f ...ir.MemFlags) {
+	kb.B.StoreByteOffF32(base, off, v, f...)
+}
 
 func (kb *KB) AtomicAddGlobalU32(base, idx, v ir.Val, f ...ir.MemFlags) ir.Val {
 	return kb.B.AtomicAddGlobalU32(base, idx, v, f...)
@@ -293,27 +344,27 @@ func (kb *KB) U64BitsToF64(a ir.Val) ir.Val {
 }
 
 // Conversions, Packing & Vectors
-func (kb *KB) S32ToF32(a ir.Val) ir.Val                   { return kb.B.S32ToF32(a) }
-func (kb *KB) U32ToF32(a ir.Val) ir.Val                   { return kb.B.U32ToF32(a) }
-func (kb *KB) F32ToS32(a ir.Val) ir.Val                   { return kb.B.F32ToS32(a) }
-func (kb *KB) F32ToU32(a ir.Val) ir.Val                   { return kb.B.F32ToU32(a) }
-func (kb *KB) U32BitsToF32(a ir.Val) ir.Val               { return kb.B.U32BitsToF32(a) }
-func (kb *KB) F32ToU32Bits(a ir.Val) ir.Val               { return kb.B.F32ToU32Bits(a) }
-func (kb *KB) BitcastU32(a ir.Val) ir.Val                 { return kb.B.BitcastU32(a) }
-func (kb *KB) BitcastS32(a ir.Val) ir.Val                 { return kb.B.BitcastS32(a) }
-func (kb *KB) F32ToFP16Bits(a ir.Val) ir.Val              { return kb.B.F32ToFP16Bits(a) }
-func (kb *KB) PackHalf2x16(lo, hi ir.Val) ir.Val          { return kb.B.PackHalf2x16(lo, hi) }
-func (kb *KB) UnpackFP16Low(u ir.Val) ir.Val              { return kb.B.UnpackFP16Low(u) }
-func (kb *KB) UnpackFP16High(u ir.Val) ir.Val             { return kb.B.UnpackFP16High(u) }
-func (kb *KB) UnpackBF16Low(u ir.Val) ir.Val              { return kb.B.UnpackBF16Low(u) }
-func (kb *KB) UnpackBF16High(u ir.Val) ir.Val             { return kb.B.UnpackBF16High(u) }
-func (kb *KB) SDotPacked4x8(a, b ir.Val) ir.Val           { return kb.B.SDotPacked4x8(a, b, kb.S32(0)) }
-func (kb *KB) SDotPacked4x8Acc(a, b, acc ir.Val) ir.Val   { return kb.B.SDotPacked4x8(a, b, acc) }
-func (kb *KB) ConstructVec2F32(x, y ir.Val) ir.Val        { return kb.B.ConstructVec2F32(x, y) }
-func (kb *KB) ConstructVec2U32(x, y ir.Val) ir.Val        { return kb.B.ConstructVec2U32(x, y) }
-func (kb *KB) ConstructVec4F32(x, y, z, w ir.Val) ir.Val  { return kb.B.ConstructVec4F32(x, y, z, w) }
-func (kb *KB) ConstructVec4U32(x, y, z, w ir.Val) ir.Val  { return kb.B.ConstructVec4U32(x, y, z, w) }
-func (kb *KB) Extract(v ir.Val, i uint32) ir.Val          { return kb.B.Extract(v, i) }
+func (kb *KB) S32ToF32(a ir.Val) ir.Val                  { return kb.B.S32ToF32(a) }
+func (kb *KB) U32ToF32(a ir.Val) ir.Val                  { return kb.B.U32ToF32(a) }
+func (kb *KB) F32ToS32(a ir.Val) ir.Val                  { return kb.B.F32ToS32(a) }
+func (kb *KB) F32ToU32(a ir.Val) ir.Val                  { return kb.B.F32ToU32(a) }
+func (kb *KB) U32BitsToF32(a ir.Val) ir.Val              { return kb.B.U32BitsToF32(a) }
+func (kb *KB) F32ToU32Bits(a ir.Val) ir.Val              { return kb.B.F32ToU32Bits(a) }
+func (kb *KB) BitcastU32(a ir.Val) ir.Val                { return kb.B.BitcastU32(a) }
+func (kb *KB) BitcastS32(a ir.Val) ir.Val                { return kb.B.BitcastS32(a) }
+func (kb *KB) F32ToFP16Bits(a ir.Val) ir.Val             { return kb.B.F32ToFP16Bits(a) }
+func (kb *KB) PackHalf2x16(lo, hi ir.Val) ir.Val         { return kb.B.PackHalf2x16(lo, hi) }
+func (kb *KB) UnpackFP16Low(u ir.Val) ir.Val             { return kb.B.UnpackFP16Low(u) }
+func (kb *KB) UnpackFP16High(u ir.Val) ir.Val            { return kb.B.UnpackFP16High(u) }
+func (kb *KB) UnpackBF16Low(u ir.Val) ir.Val             { return kb.B.UnpackBF16Low(u) }
+func (kb *KB) UnpackBF16High(u ir.Val) ir.Val            { return kb.B.UnpackBF16High(u) }
+func (kb *KB) SDotPacked4x8(a, b ir.Val) ir.Val          { return kb.B.SDotPacked4x8(a, b, kb.S32(0)) }
+func (kb *KB) SDotPacked4x8Acc(a, b, acc ir.Val) ir.Val  { return kb.B.SDotPacked4x8(a, b, acc) }
+func (kb *KB) ConstructVec2F32(x, y ir.Val) ir.Val       { return kb.B.ConstructVec2F32(x, y) }
+func (kb *KB) ConstructVec2U32(x, y ir.Val) ir.Val       { return kb.B.ConstructVec2U32(x, y) }
+func (kb *KB) ConstructVec4F32(x, y, z, w ir.Val) ir.Val { return kb.B.ConstructVec4F32(x, y, z, w) }
+func (kb *KB) ConstructVec4U32(x, y, z, w ir.Val) ir.Val { return kb.B.ConstructVec4U32(x, y, z, w) }
+func (kb *KB) Extract(v ir.Val, i uint32) ir.Val         { return kb.B.Extract(v, i) }
 
 // ClampF16 clamps v to finite FP16 range [-65504, +65504].
 func (kb *KB) ClampF16(v ir.Val) ir.Val {
@@ -375,10 +426,12 @@ func (kb *KB) WMMAZero(matType ir.Type) ir.Val { return kb.B.WMMAZero(matType) }
 func (kb *KB) WMMALoadShared(matType ir.Type, arr ir.SharedArray, elemOff, strideElems ir.Val, layout ir.WMMALayout) ir.Val {
 	return kb.B.WMMALoadShared(matType, arr, elemOff, strideElems, layout)
 }
+
 // WMMALoadSharedU32AsF16 loads a 16x16 FP16 WMMA tile from a u32-packed SharedArray where u32Off and strideU32 are in u32 units.
 func (kb *KB) WMMALoadSharedU32AsF16(matType ir.Type, arr ir.SharedArray, u32Off, strideU32 ir.Val, layout ir.WMMALayout) ir.Val {
 	return kb.B.WMMALoadShared(matType, arr, kb.Shl(u32Off, kb.C1), kb.Shl(strideU32, kb.C1), layout)
 }
+
 // WMMALoadSharedU32AsS8 loads a 16x16 S8 WMMA tile from a u32-packed SharedArray where u32Off and strideU32 are in u32 units.
 func (kb *KB) WMMALoadSharedU32AsS8(matType ir.Type, arr ir.SharedArray, u32Off, strideU32 ir.Val, layout ir.WMMALayout) ir.Val {
 	return kb.B.WMMALoadShared(matType, arr, kb.Shl(u32Off, kb.C2), kb.Shl(strideU32, kb.C2), layout)

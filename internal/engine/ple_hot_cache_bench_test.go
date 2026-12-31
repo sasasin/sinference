@@ -40,7 +40,7 @@ func TestPLEHotCacheProfileAndArbitration(t *testing.T) {
 		}
 		out := make([]int32, n)
 		rng := uint64(0x9e3779b97f4a7c15) ^ uint64(salt+1)*0xbf58476d1ce4e5b9
-		for i := 0; i < n; i++ {
+		for i := range n {
 			rng ^= rng << 13
 			rng ^= rng >> 7
 			rng ^= rng << 17
@@ -75,19 +75,19 @@ func TestPLEHotCacheProfileAndArbitration(t *testing.T) {
 	codeCorpus := codeCorpusSB.String()
 
 	type abResult struct {
-		cold4KPFMS    float64
-		cold4KPLEMS   float64
-		cold16KPFMS   float64
-		cold16KPLEMS  float64
-		warm8KPFMS    float64
-		warm8KPLEMS   float64
-		warm16KPFMS   float64
-		warm16KPLEMS  float64
-		decProseTPS   float64
-		decEditTPS    float64
-		gcCycles      uint32
-		heapAllocMiB  float64
-		hitRate       float64
+		cold4KPFMS   float64
+		cold4KPLEMS  float64
+		cold16KPFMS  float64
+		cold16KPLEMS float64
+		warm8KPFMS   float64
+		warm8KPLEMS  float64
+		warm16KPFMS  float64
+		warm16KPLEMS float64
+		decProseTPS  float64
+		decEditTPS   float64
+		gcCycles     uint32
+		heapAllocMiB float64
+		hitRate      float64
 	}
 
 	runAB := func(label string, disableCache bool, kvQuant string, maxCtx int, persistFile string) abResult {
@@ -184,7 +184,7 @@ func TestPLEHotCacheProfileAndArbitration(t *testing.T) {
 
 		for _, n := range []int{8192, 16384} {
 			toks := makeProse(n)
-			for pass := 0; pass < 2; pass++ {
+			for pass := range 2 {
 				eng.ResetSession(st, false)
 				prof := &PrefillProfile{}
 				eng.ProfilePrefill = prof
@@ -385,7 +385,7 @@ func (b *engineElasticTestBackend) GrowRAMOne() (int, error) { return b.eng.Grow
 func (b *engineElasticTestBackend) ShrinkPLE(deficitMiB uint64) (int, uint64) {
 	return b.eng.ShrinkPLESlabs(deficitMiB)
 }
-func (b *engineElasticTestBackend) GrowPLEOne() (int, string)       { return b.eng.GrowPLEOneSlab() }
+func (b *engineElasticTestBackend) GrowPLEOne() (int, string)        { return b.eng.GrowPLEOneSlab() }
 func (b *engineElasticTestBackend) UnloadForPressure(_ string) error { return nil }
 
 // TestPLEHotCache1MContextPressureEviction verifies on real R9700 hardware for BOTH kv-quant=int8
@@ -467,7 +467,7 @@ func TestPLEHotCache1MContextPressureEviction(t *testing.T) {
 				k2 := make([]uint64, fillT)
 				k3 := make([]uint64, fillT)
 				rng := uint64(0x9e3779b97f4a7c15)
-				for i := 0; i < fillT; i++ {
+				for i := range fillT {
 					rng ^= rng << 13
 					rng ^= rng >> 7
 					rng ^= rng << 17
@@ -647,10 +647,7 @@ func TestPLEHotCacheAdaptiveHeadStartAndDemandGrow(t *testing.T) {
 				pos := offset % len(allToks)
 				for len(out) < n {
 					rem := n - len(out)
-					avail := len(allToks) - pos
-					if avail > rem {
-						avail = rem
-					}
+					avail := min(len(allToks)-pos, rem)
 					out = append(out, allToks[pos:pos+avail]...)
 					pos = (pos + avail) % len(allToks)
 				}
@@ -767,8 +764,8 @@ func TestPLEHotCacheAdaptiveHeadStartAndDemandGrow(t *testing.T) {
 			const batchT = 32768
 			k2 := make([]uint64, batchT)
 			k3 := make([]uint64, batchT)
-			for b := 0; b < 7; b++ {
-				for i := 0; i < batchT; i++ {
+			for b := range 7 {
+				for i := range batchT {
 					rng ^= rng << 13
 					rng ^= rng >> 7
 					rng ^= rng << 17

@@ -145,7 +145,7 @@ func BuildSealKVBlockMeanRawSpec() rdna4.KernelSpec {
 	a.SAddCoU32(sStageEnd, sStageBase, sStageT)
 
 	// 1. Issue all 16 FP16 loads back-to-back with scalarized Stage/Win source selection
-	for i := uint32(0); i < 16; i++ {
+	for i := range uint32(16) {
 		lblWin := fmt.Sprintf("bm_ld_win_%d", i)
 		lblGo := fmt.Sprintf("bm_ld_go_%d", i)
 		a.SAddCoU32(sTmp0, sTok0, rdna4.SImm(i)) // tPos
@@ -185,15 +185,15 @@ func BuildSealKVBlockMeanRawSpec() rdna4.KernelSpec {
 	a.SWaitLoadCnt(0)
 
 	// Convert all 16 FP16 tokens -> F32
-	for i := uint32(0); i < 16; i++ {
+	for i := range uint32(16) {
 		a.VCvtF32F16E64(vTokBase+i, rdna4.VReg(vTokBase+i), false)
 	}
 
 	// 2. Exact pairwise tree sum for block mean (matches IR)
-	for i := uint32(0); i < 8; i++ {
+	for i := range uint32(8) {
 		a.VAddF32(vT0+i, rdna4.VReg(vTokBase+2*i), vTokBase+2*i+1)
 	}
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		a.VAddF32(vT0+i, rdna4.VReg(vT0+2*i), vT0+2*i+1)
 	}
 	a.VAddF32(vT0, rdna4.VReg(vT0), vT1)
@@ -215,7 +215,7 @@ func BuildSealKVBlockMeanRawSpec() rdna4.KernelSpec {
 
 	// Load all 8 wave maxes into vT0..vT7 (zero-offset broadcast)
 	a.SClause(7)
-	for w := uint32(0); w < 8; w++ {
+	for w := range uint32(8) {
 		a.DSLoadB32(vT0+w, vZero, uint16(ldsPeak+w*4))
 	}
 	a.SWaitDSCnt(0)
@@ -282,7 +282,7 @@ func BuildSealKVBlockMeanRawSpec() rdna4.KernelSpec {
 	a.Label("bm_skip_musc")
 
 	// 4. Phase A: Subtract deqMu and compute Wave32 (sum, sumSq) for all 16 tokens with ONE barrier
-	for i := uint32(0); i < 16; i++ {
+	for i := range uint32(16) {
 		a.VSubF32(vTokBase+i, rdna4.VReg(vTokBase+i), vDeqMu)
 		a.VMovB32(vT0, rdna4.VReg(vTokBase+i))
 		a.VMulF32(vT1, rdna4.VReg(vTokBase+i), vTokBase+i)
@@ -300,12 +300,12 @@ func BuildSealKVBlockMeanRawSpec() rdna4.KernelSpec {
 
 	// Phase B: Compute exact sd0/sd1 per token and write ResNorm & ResScale
 	// Determine whether this wave handles high half (d >= 128 <=> subID >= 4)
-	for i := uint32(0); i < 16; i++ {
+	for i := range uint32(16) {
 		a.SClause(15)
-		for w := uint32(0); w < 8; w++ {
+		for w := range uint32(8) {
 			a.DSLoadB32(vT0+w, vZero, uint16(ldsSum+i*32+w*4))
 		}
-		for w := uint32(0); w < 8; w++ {
+		for w := range uint32(8) {
 			a.DSLoadB32(vT8+w, vZero, uint16(ldsSq+i*32+w*4))
 		}
 		a.SWaitDSCnt(0)
@@ -434,24 +434,24 @@ func BuildSealStageToINT8RotRawSpec(kBits, vBits int) rdna4.KernelSpec {
 		sSubID = 3 // uniform per Wave32 (0..7)
 
 		// Kernarg SealStageToFP16RotPushConst (128 B = 32 SGPRs, s4..s35)
-		sKCacheLo, sKCacheHi = 4, 5   // 0x00
-		sVCacheLo, sVCacheHi = 6, 7   // 0x08
-		sKScLo, sKScHi       = 8, 9   // 0x10
-		sVScLo, sVScHi       = 10, 11 // 0x18
-		sP2SLo, sP2SHi       = 12, 13 // 0x20
-		sSysDirLo, sSysDirHi = 14, 15 // 0x28
-		sSinkLo, sSinkHi     = 16, 17 // 0x30
-		sWinLo, sWinHi       = 18, 19 // 0x38
-		sMeanLo, sMeanHi     = 20, 21 // 0x40
-		sCBLo, sCBHi         = 22, 23 // 0x48
+		sKCacheLo, sKCacheHi   = 4, 5   // 0x00
+		sVCacheLo, sVCacheHi   = 6, 7   // 0x08
+		sKScLo, sKScHi         = 8, 9   // 0x10
+		sVScLo, sVScHi         = 10, 11 // 0x18
+		sP2SLo, sP2SHi         = 12, 13 // 0x20
+		sSysDirLo, sSysDirHi   = 14, 15 // 0x28
+		sSinkLo, sSinkHi       = 16, 17 // 0x30
+		sWinLo, sWinHi         = 18, 19 // 0x38
+		sMeanLo, sMeanHi       = 20, 21 // 0x40
+		sCBLo, sCBHi           = 22, 23 // 0x48
 		sDstDescLo, sDstDescHi = 24, 25 // 0x50
-		sLogPLo, sLogPHi     = 26, 27 // 0x58
-		sP2StgLo, sP2StgHi   = 28, 29 // 0x60
-		sCntLo, sCntHi       = 30, 31 // 0x68
-		sStartOrDst          = 32     // 0x70
-		sPageCountPC         = 33     // 0x74
-		sSealedEnd           = 34     // 0x78
-		sFlags               = 35     // 0x7C
+		sLogPLo, sLogPHi       = 26, 27 // 0x58
+		sP2StgLo, sP2StgHi     = 28, 29 // 0x60
+		sCntLo, sCntHi         = 30, 31 // 0x68
+		sStartOrDst            = 32     // 0x70
+		sPageCountPC           = 33     // 0x74
+		sSealedEnd             = 34     // 0x78
+		sFlags                 = 35     // 0x7C
 
 		// Active dst descriptors (even pairs!)
 		sDstKLo, sDstKHi     = 40, 41
@@ -483,34 +483,34 @@ func BuildSealStageToINT8RotRawSpec(kBits, vBits int) rdna4.KernelSpec {
 		sPtrLo, sPtrHi         = 78, 79
 
 		// Scalar state & constants
-		sTotalCnt  = 80
-		sLogPage   = 81
-		sDstSlot   = 82
+		sTotalCnt   = 80
+		sLogPage    = 81
+		sDstSlot    = 82
 		sEffDstSlot = 83
 		sTaggedSlot = 84
-		sSubCell   = 85
-		sKvh       = 86
-		sSlot      = 87
-		sDstCH     = 88
-		sEffPage   = 89
-		sCellHead  = 90
-		sBlk       = 91
-		sRecBase   = 92
-		sTmp0      = 93
-		sTmp1      = 94
-		sTmp2      = 95
-		sTmp3      = 96
-		sPermX4Lo  = 36
-		sPermX4Hi  = 37
-		sPermX8Lo  = 38
-		sPermX8Hi  = 39
-		sHi16Mask  = 97
-		sF127      = 98
-		sFNeg127   = 99
-		sFInv127   = 100
-		sFTiny     = 101
-		sF8        = 102
-		sSaveExec  = 103
+		sSubCell    = 85
+		sKvh        = 86
+		sSlot       = 87
+		sDstCH      = 88
+		sEffPage    = 89
+		sCellHead   = 90
+		sBlk        = 91
+		sRecBase    = 92
+		sTmp0       = 93
+		sTmp1       = 94
+		sTmp2       = 95
+		sTmp3       = 96
+		sPermX4Lo   = 36
+		sPermX4Hi   = 37
+		sPermX8Lo   = 38
+		sPermX8Hi   = 39
+		sHi16Mask   = 97
+		sF127       = 98
+		sFNeg127    = 99
+		sFInv127    = 100
+		sFTiny      = 101
+		sF8         = 102
+		sSaveExec   = 103
 	)
 	const (
 		vLid     = 0
@@ -778,21 +778,21 @@ func BuildSealStageToINT8RotRawSpec(kBits, vBits int) rdna4.KernelSpec {
 		_ = sTmp0
 
 		// Quantize & pack 8 elements into vPk0 (0..3) and vPk1 (4..7) — 4-way pipelined across vT0..vT3
-		for g := uint32(0); g < 2; g++ {
+		for g := range uint32(2) {
 			dstPk := vPk0 + g
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VMulF32(vT0+k, rdna4.VReg(vInvSc), vValBase+g*4+k)
 			}
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VRndneF32(vT0+k, rdna4.VReg(vT0+k))
 			}
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VMed3NumF32(vT0+k, rdna4.VReg(vT0+k), sFNeg127, sF127)
 			}
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VCvtI32F32(vT0+k, rdna4.VReg(vT0+k))
 			}
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VAndB32Lit(vT0+k, 0xFF, vT0+k)
 			}
 			a.VLshlrevB32(vT1, rdna4.SImm(8), vT1)
@@ -853,14 +853,14 @@ func BuildSealStageToINT8RotRawSpec(kBits, vBits int) rdna4.KernelSpec {
 	a.SWaitLoadCnt(0)
 
 	// Unpack K -> vVal[0..7] -> quant8Store
-	for wi := uint32(0); wi < 4; wi++ {
+	for wi := range uint32(4) {
 		a.VCvtF32F16E64(vValBase+wi*2+0, rdna4.VReg(vK0+wi), false)
 		a.VCvtF32F16E64(vValBase+wi*2+1, rdna4.VReg(vK0+wi), true)
 	}
 	emitQuant8Store(sDstKRowLo, sDstKScLo)
 
 	// Unpack V -> vVal[0..7] -> quant8Store
-	for wi := uint32(0); wi < 4; wi++ {
+	for wi := range uint32(4) {
 		a.VCvtF32F16E64(vValBase+wi*2+0, rdna4.VReg(vV0+wi), false)
 		a.VCvtF32F16E64(vValBase+wi*2+1, rdna4.VReg(vV0+wi), true)
 	}
@@ -950,7 +950,7 @@ func BuildSealStageToINT8RotRawSpec(kBits, vBits int) rdna4.KernelSpec {
 
 		// Compute code word byte offsets per lane
 		if bits == 4 {
-			a.VLshlrevB32(vT0, rdna4.SImm(6), vHalf)     // half * 64 B
+			a.VLshlrevB32(vT0, rdna4.SImm(6), vHalf) // half * 64 B
 			a.VLshlrevB32(vOff0, rdna4.SImm(2), vLInHalf)
 			a.VAddNcU32(vOff0, rdna4.VReg(vT0), vOff0)
 			a.VAddNcU32(vT1, rdna4.SImm(1), vLInHalf)
@@ -987,7 +987,7 @@ func BuildSealStageToINT8RotRawSpec(kBits, vBits int) rdna4.KernelSpec {
 
 		// Extract 8 codebook indices (nibbles decoded on-the-fly in FMA loop to save 8 VGPRs)
 		if bits == 4 {
-			for k := uint32(0); k < 8; k++ {
+			for k := range uint32(8) {
 				bitOff := k * 4
 				if bitOff <= 22 {
 					a.VBfeU32(vWinBase+k, rdna4.VReg(vWCur), rdna4.SImm(bitOff), rdna4.SImm(10))
@@ -1007,7 +1007,7 @@ func BuildSealStageToINT8RotRawSpec(kBits, vBits int) rdna4.KernelSpec {
 			a.VAndB32(vT2, rdna4.SImm(1), vLInHalf)
 			a.VCmpE64(0x4D, sTmp0, rdna4.VReg(vT2), rdna4.SImm(0))
 			a.VCndMaskB32E64(vCur32, rdna4.VReg(vWCur), rdna4.VReg(vT0), sTmp0)
-			for k := uint32(0); k < 8; k++ {
+			for k := range uint32(8) {
 				a.VBfeU32(vWinBase+k, rdna4.VReg(vCur32), rdna4.SImm(k*2), rdna4.SImm(10))
 				a.VLshlrevB32(vWinBase+k, rdna4.SImm(2), vWinBase+k)
 			}
@@ -1015,22 +1015,22 @@ func BuildSealStageToINT8RotRawSpec(kBits, vBits int) rdna4.KernelSpec {
 
 		// Batch all 8 LDS codebook loads in-place into vWinBase -> single wait!
 		a.SClause(7)
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			a.DSLoadB32(vWinBase+k, vWinBase+k, 0)
 		}
 		a.SWaitDSCnt(0)
 
 		// val[k] = fma(cb[k], sc, (float(muNib[k]) - 8.0) * muSc) — 8-way pipelined + VOPD dual-issue!
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			a.VBfeU32(vValBase+k, rdna4.VReg(vMW), rdna4.SImm(k*4), rdna4.SImm(4))
 		}
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			a.VCvtF32U32(vValBase+k, rdna4.VReg(vValBase+k))
 		}
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			a.VSubRevF32(vValBase+k, sF8, vValBase+k)
 		}
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			a.VMulF32(vValBase+k, rdna4.VReg(vMuSc), vValBase+k)
 		}
 		for k := uint32(0); k < 8; k += 2 {

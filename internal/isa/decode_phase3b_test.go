@@ -172,16 +172,16 @@ func TestPhase3BVisionKernelsR9700(t *testing.T) {
 		}
 		df := dst.F32Slice()
 		maxDiff := float32(0)
-		for row := 0; row < N; row++ {
+		for row := range N {
 			var sum, sq float64
-			for d := 0; d < D; d++ {
+			for d := range D {
 				v := float64(sf[row*D+d])
 				sum += v
 				sq += v * v
 			}
 			mean := sum / D
 			inv := 1.0 / math.Sqrt(math.Max(sq/D-mean*mean, 0)+float64(eps))
-			for d := 0; d < D; d++ {
+			for d := range D {
 				ref := float32((float64(sf[row*D+d])-mean)*inv)*wf[d] + bf[d]
 				diff := float32(math.Abs(float64(df[row*D+d] - ref)))
 				if diff > maxDiff {
@@ -235,10 +235,10 @@ func TestPhase3BVisionKernelsR9700(t *testing.T) {
 		}
 		yf := yBuf.F32Slice()
 		maxDiff := float32(0)
-		for m := 0; m < M; m++ {
-			for n := 0; n < N; n++ {
+		for m := range M {
+			for n := range N {
 				var acc float64
-				for kk := 0; kk < K; kk++ {
+				for kk := range K {
 					wv := float64(math.Float32frombits(uint32(wu16[n*K+kk]) << 16))
 					acc += float64(xf[m*K+kk]) * wv
 				}
@@ -301,13 +301,13 @@ func TestPhase3BVisionKernelsR9700(t *testing.T) {
 		of := out.F32Slice()
 		maxDiff := float32(0)
 		scale := 1.0 / math.Sqrt(float64(headDim))
-		for qi := 0; qi < N; qi++ {
-			for h := 0; h < D/headDim; h++ {
+		for qi := range N {
+			for h := range D / headDim {
 				scores := make([]float64, N)
 				mx := -1e30
-				for ki := 0; ki < N; ki++ {
+				for ki := range N {
 					var s float64
-					for d := 0; d < headDim; d++ {
+					for d := range headDim {
 						qv := float64(qkvf[qi*3*D+h*headDim+d])
 						kv := float64(qkvf[ki*3*D+D+h*headDim+d])
 						s += qv * kv
@@ -319,13 +319,13 @@ func TestPhase3BVisionKernelsR9700(t *testing.T) {
 					}
 				}
 				var sumW float64
-				for ki := 0; ki < N; ki++ {
+				for ki := range N {
 					scores[ki] = math.Exp(scores[ki] - mx)
 					sumW += scores[ki]
 				}
-				for d := 0; d < headDim; d++ {
+				for d := range headDim {
 					var acc float64
-					for ki := 0; ki < N; ki++ {
+					for ki := range N {
 						acc += scores[ki] * float64(qkvf[ki*3*D+2*D+h*headDim+d])
 					}
 					ref := float32(acc / sumW)
@@ -341,14 +341,14 @@ func TestPhase3BVisionKernelsR9700(t *testing.T) {
 		}
 		// Verify ViTSpatialMerge layout
 		mf := merged.F32Slice()
-		for my := 0; my < gridH/SM; my++ {
-			for mx := 0; mx < gridW/SM; mx++ {
+		for my := range gridH / SM {
+			for mx := range gridW / SM {
 				mIdx := my*(gridW/SM) + mx
-				for sy := 0; sy < SM; sy++ {
-					for sx := 0; sx < SM; sx++ {
+				for sy := range SM {
+					for sx := range SM {
 						srcTok := (my*SM+sy)*gridW + (mx*SM + sx)
 						dstSub := (sy*SM + sx) * D
-						for d := 0; d < D; d++ {
+						for d := range D {
 							if mf[mIdx*SM*SM*D+dstSub+d] != of[srcTok*D+d] {
 								t.Fatalf("ViTSpatialMerge mismatch at m=%d sy=%d sx=%d d=%d", mIdx, sy, sx, d)
 							}
@@ -406,7 +406,7 @@ func TestPhase3BGPUSamplingR9700(t *testing.T) {
 	defer outBuf.Free()
 
 	lf := logitsBuf.F32Slice()
-	for i := 0; i < vocab; i++ {
+	for i := range vocab {
 		lf[i] = float32(math.Sin(float64(i)*0.31)) * 2.0
 	}
 	// Make token 1234 highest, and token 2345 second highest, then penalize 1234!
@@ -537,13 +537,13 @@ func TestPhase3BDecodeQSAAttnAndSplitKVR9700(t *testing.T) {
 		kIn.F32Slice()[i] = float32(math.Cos(float64(i)*0.053)) * 0.5
 		vIn.F32Slice()[i] = float32(math.Sin(float64(i)*0.089)) * 0.5
 	}
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		qNorm.F32Slice()[i] = 1.0
 		kNorm.F32Slice()[i] = 1.0
 	}
 	selU32 := selBuf.U32Slice()
 	widU32 := widthsBuf.U32Slice()
-	for tok := 0; tok < T; tok++ {
+	for tok := range T {
 		widU32[tok] = uint32(tok + 1)
 		for s := 0; s <= tok; s++ {
 			selU32[tok*T+s] = uint32(s)
@@ -673,7 +673,7 @@ func TestPhase3BSealKVEndToEndR9700(t *testing.T) {
 	defer sinkKV.Free()
 	winKV, _ := ctx.AllocHostFine(SealKVRingTokens * 2 * 2 * 128 * 4)
 	defer winKV.Free()
-	meanBuf, _ := ctx.AllocHostFine((T/16) * 2 * SealKVMeanU32PerH * 4)
+	meanBuf, _ := ctx.AllocHostFine((T / 16) * 2 * SealKVMeanU32PerH * 4)
 	defer meanBuf.Free()
 	resNorm, _ := ctx.AllocHostFine((sealedEnd - sealedBeg) * 2 * 2 * 256 * 4)
 	defer resNorm.Free()
@@ -695,7 +695,7 @@ func TestPhase3BSealKVEndToEndR9700(t *testing.T) {
 	defer vSc.Free()
 	p2s, _ := ctx.AllocHostFine(maxPages * 4)
 	defer p2s.Free()
-	for p := 0; p < maxPages; p++ {
+	for p := range maxPages {
 		p2s.U32Slice()[p] = uint32(p)
 	}
 
@@ -715,7 +715,7 @@ func TestPhase3BSealKVEndToEndR9700(t *testing.T) {
 	defer selBuf.Free()
 	widBuf, _ := ctx.AllocHostFine(T * 4)
 	defer widBuf.Free()
-	for tok := 0; tok < T; tok++ {
+	for tok := range T {
 		widBuf.U32Slice()[tok] = uint32(tok + 1)
 		for s := 0; s <= tok; s++ {
 			selBuf.U32Slice()[tok*T+s] = uint32(s)
@@ -742,7 +742,7 @@ func TestPhase3BSealKVEndToEndR9700(t *testing.T) {
 		kIn.F32Slice()[i] = float32(math.Cos(float64(i)*0.041)) * 0.45
 		vIn.F32Slice()[i] = float32(math.Sin(float64(i)*0.067)) * 0.45
 	}
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		qNorm.F32Slice()[i] = 1.0
 		kNorm.F32Slice()[i] = 1.0
 	}
@@ -853,7 +853,7 @@ func TestPhase3BSealKVEndToEndR9700(t *testing.T) {
 		g := got[base : base+n]
 		var maxDiff float32
 		var dot, nr, ng float64
-		for i := 0; i < n; i++ {
+		for i := range n {
 			d := float32(math.Abs(float64(ref[i] - g[i])))
 			if d > maxDiff {
 				maxDiff = d

@@ -6,8 +6,10 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,14 +21,14 @@ import (
 
 	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/iouring"
+	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/oracle"
 	"github.com/sasasin/sinference/internal/prefill"
 	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/speculative"
-	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/tokenizer"
-	"github.com/sasasin/sinference/internal/hsa"
 )
 
 const (
@@ -276,11 +278,11 @@ type SessionState struct {
 	idxDead       [][]float32
 
 	// GPU-visible packed S8+scale Block Indexer buffers [capB, 36 u32] (144 B/block; ReBAR VRAM or GTT fallback)
-	idxPoolS8Buf    []*hsa.Buffer
-	hIdxPoolS8U32   [][]uint32
-	hIdxPoolS8F32   [][]float32
-	idxPoolS8Cap    []int
-	idxPoolS8Synced []int
+	idxPoolS8Buf           []*hsa.Buffer
+	hIdxPoolS8U32          [][]uint32
+	hIdxPoolS8F32          [][]float32
+	idxPoolS8Cap           []int
+	idxPoolS8Synced        []int
 	idxPoolS8VRAM          []bool
 	idxPoolS8Gen           uint64
 	idxPoolPromoteTriedGen uint64
@@ -305,10 +307,7 @@ func (st *SessionState) syncIdxPooledS8(l, kd int) {
 	}
 	needS8 := totalBlocks * kd
 	if cap(st.idxPooledS8[l]) < needS8 {
-		newCap := cap(st.idxPooledS8[l]) * 2
-		if newCap < needS8 {
-			newCap = needS8
-		}
+		newCap := max(cap(st.idxPooledS8[l])*2, needS8)
 		grown := make([]int8, needS8, newCap)
 		copy(grown, st.idxPooledS8[l])
 		st.idxPooledS8[l] = grown
@@ -316,10 +315,7 @@ func (st *SessionState) syncIdxPooledS8(l, kd int) {
 		st.idxPooledS8[l] = st.idxPooledS8[l][:needS8]
 	}
 	if cap(st.idxPooledSc[l]) < totalBlocks {
-		newCap := cap(st.idxPooledSc[l]) * 2
-		if newCap < totalBlocks {
-			newCap = totalBlocks
-		}
+		newCap := max(cap(st.idxPooledSc[l])*2, totalBlocks)
 		grown := make([]float32, totalBlocks, newCap)
 		copy(grown, st.idxPooledSc[l])
 		st.idxPooledSc[l] = grown
@@ -334,15 +330,12 @@ func (st *SessionState) syncIdxPooledS8(l, kd int) {
 	const nW = 8
 	blk := (nNew + nW - 1) / nW
 	var wg sync.WaitGroup
-	for w := 0; w < nW; w++ {
+	for w := range nW {
 		lo := curBlocks + w*blk
 		if lo >= totalBlocks {
 			break
 		}
-		hi := lo + blk
-		if hi > totalBlocks {
-			hi = totalBlocks
-		}
+		hi := min(lo+blk, totalBlocks)
 		wg.Add(1)
 		go func(lo, hi int) {
 			defer wg.Done()
@@ -359,7 +352,7 @@ type Engine struct {
 	Tokenizer *tokenizer.Tokenizer
 	Metrics   Metrics
 
-	hsaCtx            *hsa.Context
+	hsaCtx           *hsa.Context
 	cmdPool          *hsa.CmdPool
 	cbA              *hsa.PM4Recorder
 	cbB              *hsa.PM4Recorder
@@ -370,17 +363,17 @@ type Engine struct {
 	semGPU           *hsa.Timeline
 	semSeq           uint64
 
-	cpuPool      *cpuexec.Pool
-	auxCPUs      []int
-	pinHostCore0 bool
-	pleReader        *iouring.PLEReader
-	pleType          gguf.TensorType
-	pleRowBytes      uint64
-	pleCacheFile     string
-	pleCacheMeta     iouring.PLECacheMeta
-	plePreloadCancel atomic.Bool
-	plePreloadWG     sync.WaitGroup
-	plePreloadOnce   sync.Once
+	cpuPool           *cpuexec.Pool
+	auxCPUs           []int
+	pinHostCore0      bool
+	pleReader         *iouring.PLEReader
+	pleType           gguf.TensorType
+	pleRowBytes       uint64
+	pleCacheFile      string
+	pleCacheMeta      iouring.PLECacheMeta
+	plePreloadCancel  atomic.Bool
+	plePreloadWG      sync.WaitGroup
+	plePreloadOnce    sync.Once
 	expTableDirty     atomic.Bool
 	hasPendingExpSync atomic.Bool
 	pendingExpSync    []int // protected by locMu
@@ -390,64 +383,64 @@ type Engine struct {
 	pleFile *gguf.File
 
 	// Pipelines (Phase 2 fallback + Phase 4/22 optimized pure-FP32 batched T=1..6 kernels)
-	matVecPipes          map[gguf.TensorType]*hsa.Kernel
-	matVecBatchPipes     [6]map[gguf.TensorType]*hsa.Kernel
-	matVecBF16SmallPipes [6]*hsa.Kernel
-	matVecQ8SmallPipes   [6]*hsa.Kernel
-	batchGateUpPipes     map[gguf.TensorType]*hsa.Kernel
-	batchDownPipes       map[gguf.TensorType]*hsa.Kernel
-	uniqGateUpPipes      map[gguf.TensorType]*hsa.Kernel
-	uniqDownPipes        map[gguf.TensorType]*hsa.Kernel
-	pipeReduceDown       *hsa.Kernel
-	pipePLEApply         *hsa.Kernel
-	pipePLECommit        *hsa.Kernel
-	pipeMTPRouter        *hsa.Kernel
-	pipeArgmaxTop1       *hsa.Kernel
-	pipeArgmaxTop1S1     *hsa.Kernel
-	pipeArgmaxTop1S2     *hsa.Kernel
-	pipeArgmaxTop1S2Gate *hsa.Kernel
-	pipeSamplePenalty    *hsa.Kernel
-	pipeSampleTopKS1     *hsa.Kernel
-	pipeSampleVerifyS2   *hsa.Kernel
-	pipeMTPSampleS2Gate  *hsa.Kernel
-	pipeQ8Coop           *hsa.Kernel
-	pipeQ8CoopV4         *hsa.Kernel
-	pipeQ6Coop           *hsa.Kernel
-	pipeQ6Coop32         *hsa.Kernel
-	pipeQ6CoopWMMA       *hsa.Kernel
-	pipeQ6CoopWMMA16     *hsa.Kernel
+	matVecPipes           map[gguf.TensorType]*hsa.Kernel
+	matVecBatchPipes      [6]map[gguf.TensorType]*hsa.Kernel
+	matVecBF16SmallPipes  [6]*hsa.Kernel
+	matVecQ8SmallPipes    [6]*hsa.Kernel
+	batchGateUpPipes      map[gguf.TensorType]*hsa.Kernel
+	batchDownPipes        map[gguf.TensorType]*hsa.Kernel
+	uniqGateUpPipes       map[gguf.TensorType]*hsa.Kernel
+	uniqDownPipes         map[gguf.TensorType]*hsa.Kernel
+	pipeReduceDown        *hsa.Kernel
+	pipePLEApply          *hsa.Kernel
+	pipePLECommit         *hsa.Kernel
+	pipeMTPRouter         *hsa.Kernel
+	pipeArgmaxTop1        *hsa.Kernel
+	pipeArgmaxTop1S1      *hsa.Kernel
+	pipeArgmaxTop1S2      *hsa.Kernel
+	pipeArgmaxTop1S2Gate  *hsa.Kernel
+	pipeSamplePenalty     *hsa.Kernel
+	pipeSampleTopKS1      *hsa.Kernel
+	pipeSampleVerifyS2    *hsa.Kernel
+	pipeMTPSampleS2Gate   *hsa.Kernel
+	pipeQ8Coop            *hsa.Kernel
+	pipeQ8CoopV4          *hsa.Kernel
+	pipeQ6Coop            *hsa.Kernel
+	pipeQ6Coop32          *hsa.Kernel
+	pipeQ6CoopWMMA        *hsa.Kernel
+	pipeQ6CoopWMMA16      *hsa.Kernel
 	pipeQ6T1_8R           *hsa.Kernel
 	pipeQ6T1_16R          *hsa.Kernel
 	pipeQ6T1_32R          *hsa.Kernel
 	pipeUniqGateUpIQ2S16R *hsa.Kernel
 	pipeUniqDownIQ4NL64R  *hsa.Kernel
 	pipeUniqDownQ20_64R   *hsa.Kernel
-	pipeHCNorm           *hsa.Kernel
-	pipeHCNormBatch      *hsa.Kernel
-	pipeSiLUDiv4         *hsa.Kernel
-	pipeHCMixUp          *hsa.Kernel
-	pipeHCMixUpBatch     *hsa.Kernel
-	pipeSwiGLU           *hsa.Kernel
-	pipeVecAdd           *hsa.Kernel
-	pipeGDNConv          *hsa.Kernel
-	pipeGDNConvBatch     *hsa.Kernel
-	pipeGDNConvCom       *hsa.Kernel
-	pipeGDNL2            *hsa.Kernel
-	pipeGDNL2Batch       *hsa.Kernel
-	pipeGDNRec           *hsa.Kernel
-	pipeGDNRecBatch      *hsa.Kernel
-	pipeGDNStateCom      *hsa.Kernel
-	pipeQSANorm          *hsa.Kernel
-	pipeQSANormBatch     *hsa.Kernel
-	pipeQSAAttn          *hsa.Kernel
-	pipeQSAAttnBatch     *hsa.Kernel
-	pipeQSAAttnSplitS1   *hsa.Kernel
-	pipeQSAAttnSplitS2   *hsa.Kernel
-	pipeZeroBuf          *hsa.Kernel
-	pipeCopyVec4         *hsa.Kernel
-	pipeMTPFuseR         *hsa.Kernel
-	pipeMTPEmbNorm       *hsa.Kernel
-	pipeMatVecQ4SoAT1    *hsa.Kernel
+	pipeHCNorm            *hsa.Kernel
+	pipeHCNormBatch       *hsa.Kernel
+	pipeSiLUDiv4          *hsa.Kernel
+	pipeHCMixUp           *hsa.Kernel
+	pipeHCMixUpBatch      *hsa.Kernel
+	pipeSwiGLU            *hsa.Kernel
+	pipeVecAdd            *hsa.Kernel
+	pipeGDNConv           *hsa.Kernel
+	pipeGDNConvBatch      *hsa.Kernel
+	pipeGDNConvCom        *hsa.Kernel
+	pipeGDNL2             *hsa.Kernel
+	pipeGDNL2Batch        *hsa.Kernel
+	pipeGDNRec            *hsa.Kernel
+	pipeGDNRecBatch       *hsa.Kernel
+	pipeGDNStateCom       *hsa.Kernel
+	pipeQSANorm           *hsa.Kernel
+	pipeQSANormBatch      *hsa.Kernel
+	pipeQSAAttn           *hsa.Kernel
+	pipeQSAAttnBatch      *hsa.Kernel
+	pipeQSAAttnSplitS1    *hsa.Kernel
+	pipeQSAAttnSplitS2    *hsa.Kernel
+	pipeZeroBuf           *hsa.Kernel
+	pipeCopyVec4          *hsa.Kernel
+	pipeMTPFuseR          *hsa.Kernel
+	pipeMTPEmbNorm        *hsa.Kernel
+	pipeMatVecQ4SoAT1     *hsa.Kernel
 
 	// Phase 14: SysRAM KV Streaming + Queue 2 Async Prefetch + 1M YaRN + Hadamard Quant KV (INT8/K8V4/Q4_0)
 	pipeKVScatter        *hsa.Kernel
@@ -456,79 +449,79 @@ type Engine struct {
 	pipeQSANormQuant     *hsa.Kernel
 	pipeQSAAttnQuant     *hsa.Kernel
 	// SealKV (L=10 CPTC + INT4 BMS + RHT256) pipelines & shared scratch
-	pipeSealPrep       *hsa.Kernel
-	pipeSealMean       *hsa.Kernel
-	pipeSealEnc4       *hsa.Kernel
-	pipeSealEnc2       *hsa.Kernel
-	pipeSealAttn       *hsa.Kernel
-	pipeSealAttnV5     *hsa.Kernel
-	pipeSealAttnF16Rot *hsa.Kernel
-	pipeSealAttnV5Rot  *hsa.Kernel
-	pipeSealStageFP16  *hsa.Kernel
-	pipeSealStageI8Rot *hsa.Kernel
-	pipeSealDecSplitS1 *hsa.Kernel
-	pipeSealDecSplitS2 *hsa.Kernel
-	sealCodebookBuf    *hsa.Buffer
-	sealStageKV        *hsa.Buffer
-	sealResNorm        *hsa.Buffer
-	sealResScale       *hsa.Buffer
-	scLiveSealEnd      *hsa.Buffer // 64 B ReBAR [12] u32 live per-QSA-layer sealedEnd for 1-CB Megakernel
-	hLiveSealEnd       []uint32
-	sealStageCapToks   int
-	sealBatchCapToks   int
-	sealPfStageMode    int // 0=none, 1=linear Stage, 2=selective Stage no-overflow (V5Rot/F16Rot), 3=selective StageFP16 + V5 fallback
-	sealStageActive    bool
-	sealStageBasePos   int
-	kvPfStage2KBDA     uint64
-	kvPfStage2VBDA     uint64
-	kvPfStage2KScBDA   uint64
-	kvPfStage2VScBDA   uint64
-	kvPfStage2CapP     int
-	kvSelUsedBits        *hsa.Buffer // [ceil(maxPages/32)] u32 DEVICE_LOCAL bitmask for selective KV staging (Pass 1)
-	kvSelLogPages        *hsa.Buffer // [maxPages] u32 DEVICE_LOCAL compacted evicted logical pages (Pass 1)
-	kvSelIndirect        *hsa.Buffer // 64 B DEVICE_LOCAL VkDispatchIndirectCommand {gridX, 1, 1, U} (Pass 1)
-	kvSelUsedBits2       *hsa.Buffer // [ceil(maxPages/32)] u32 DEVICE_LOCAL bitmask for Pass 2 disjoint tail staging
-	kvSelLogPages2       *hsa.Buffer // [maxPages] u32 DEVICE_LOCAL compacted evicted logical pages (Pass 2)
-	kvSelIndirect2       *hsa.Buffer // 64 B DEVICE_LOCAL VkDispatchIndirectCommand {gridX, 1, 1, U} (Pass 2)
-	kvSelPageToStage     *hsa.Buffer // [maxPages] u32 DEVICE_LOCAL logicalPage -> compact kvPfStage slot (0xFFFFFFFF=SysRAM fallback)
-	kvPfStageDesc        *hsa.Buffer // 64 B ReBAR [6]u64 descriptor {stageK, stageV, stageKSc, stageVSc, pageToStage, sysDir}
-	hKVPfStageDesc       []uint64   // mapped view of kvPfStageDesc
-	kvQuant              KVQuantMode
-	kvFlags              uint32
-	maxCtx               int
-	ropeInvFreq          [32]float32
-	ropeMScale           float32
-	ropeInvFreqBuf       *hsa.Buffer
-	kvQueue              uint32
-	kvPool               *hsa.CmdPool
-	kvCB                 *hsa.PM4Recorder
-	kvSem                *hsa.Timeline
-	kvSemSeq             uint64
-	kvPrefetchSig        uint64
-	kvPrefetchLayer      int
-	kvSlotMapBuf         *hsa.Buffer
-	hKVSlotMap           []uint32
-	kvLogMapBuf          *hsa.Buffer
-	hKVLogMap            []uint32
-	kvDecSlotBuf         [12]*hsa.Buffer
-	hKVDecSlot           [12][]uint32
-	kvPfStageCapP        int // shared single-layer DEVICE_LOCAL GDDR6 prefix stage (fallback when ws.Buf10K tail < pStart)
-	kvPfStageActiveCapP  int // active compact stage slot capacity (ws.Buf10K tail alias or kvPfStageCapP)
-	kvPfStageReadyP      int // number of prefix pages staged for kvPfStageLayer
-	kvPfStageLayer       int
-	kvPfStageK           *hsa.Buffer
-	kvPfStageV           *hsa.Buffer
-	kvPfStageKSc         *hsa.Buffer
-	kvPfStageVSc         *hsa.Buffer
-	kvPfStageKBDA        uint64 // active stage BDAs (zero-VRAM aliased inside ws.Buf10K tail for INT8, or kvPfStage* buffers)
-	kvPfStageVBDA        uint64
-	kvPfStageKScBDA      uint64
-	kvPfStageVScBDA      uint64
-	cpStageBuf           *hsa.Buffer // reusable HOST_CACHED staging buffer for off-heap 16K prefix checkpoints (~112 MiB, lazy)
-	hCPStage             []byte
-	checkpointIntv       int
-	optInFast            bool  // true = OPTIN=1 (fast INT8/Q16 Prefill); false = OPTIN=0 (deterministic FP32/FP16 Prefill)
-	qsaLayerIdx          []int // layer -> 0..11 index for QSA layers (-1 for GDN)
+	pipeSealPrep        *hsa.Kernel
+	pipeSealMean        *hsa.Kernel
+	pipeSealEnc4        *hsa.Kernel
+	pipeSealEnc2        *hsa.Kernel
+	pipeSealAttn        *hsa.Kernel
+	pipeSealAttnV5      *hsa.Kernel
+	pipeSealAttnF16Rot  *hsa.Kernel
+	pipeSealAttnV5Rot   *hsa.Kernel
+	pipeSealStageFP16   *hsa.Kernel
+	pipeSealStageI8Rot  *hsa.Kernel
+	pipeSealDecSplitS1  *hsa.Kernel
+	pipeSealDecSplitS2  *hsa.Kernel
+	sealCodebookBuf     *hsa.Buffer
+	sealStageKV         *hsa.Buffer
+	sealResNorm         *hsa.Buffer
+	sealResScale        *hsa.Buffer
+	scLiveSealEnd       *hsa.Buffer // 64 B ReBAR [12] u32 live per-QSA-layer sealedEnd for 1-CB Megakernel
+	hLiveSealEnd        []uint32
+	sealStageCapToks    int
+	sealBatchCapToks    int
+	sealPfStageMode     int // 0=none, 1=linear Stage, 2=selective Stage no-overflow (V5Rot/F16Rot), 3=selective StageFP16 + V5 fallback
+	sealStageActive     bool
+	sealStageBasePos    int
+	kvPfStage2KBDA      uint64
+	kvPfStage2VBDA      uint64
+	kvPfStage2KScBDA    uint64
+	kvPfStage2VScBDA    uint64
+	kvPfStage2CapP      int
+	kvSelUsedBits       *hsa.Buffer // [ceil(maxPages/32)] u32 DEVICE_LOCAL bitmask for selective KV staging (Pass 1)
+	kvSelLogPages       *hsa.Buffer // [maxPages] u32 DEVICE_LOCAL compacted evicted logical pages (Pass 1)
+	kvSelIndirect       *hsa.Buffer // 64 B DEVICE_LOCAL VkDispatchIndirectCommand {gridX, 1, 1, U} (Pass 1)
+	kvSelUsedBits2      *hsa.Buffer // [ceil(maxPages/32)] u32 DEVICE_LOCAL bitmask for Pass 2 disjoint tail staging
+	kvSelLogPages2      *hsa.Buffer // [maxPages] u32 DEVICE_LOCAL compacted evicted logical pages (Pass 2)
+	kvSelIndirect2      *hsa.Buffer // 64 B DEVICE_LOCAL VkDispatchIndirectCommand {gridX, 1, 1, U} (Pass 2)
+	kvSelPageToStage    *hsa.Buffer // [maxPages] u32 DEVICE_LOCAL logicalPage -> compact kvPfStage slot (0xFFFFFFFF=SysRAM fallback)
+	kvPfStageDesc       *hsa.Buffer // 64 B ReBAR [6]u64 descriptor {stageK, stageV, stageKSc, stageVSc, pageToStage, sysDir}
+	hKVPfStageDesc      []uint64    // mapped view of kvPfStageDesc
+	kvQuant             KVQuantMode
+	kvFlags             uint32
+	maxCtx              int
+	ropeInvFreq         [32]float32
+	ropeMScale          float32
+	ropeInvFreqBuf      *hsa.Buffer
+	kvQueue             uint32
+	kvPool              *hsa.CmdPool
+	kvCB                *hsa.PM4Recorder
+	kvSem               *hsa.Timeline
+	kvSemSeq            uint64
+	kvPrefetchSig       uint64
+	kvPrefetchLayer     int
+	kvSlotMapBuf        *hsa.Buffer
+	hKVSlotMap          []uint32
+	kvLogMapBuf         *hsa.Buffer
+	hKVLogMap           []uint32
+	kvDecSlotBuf        [12]*hsa.Buffer
+	hKVDecSlot          [12][]uint32
+	kvPfStageCapP       int // shared single-layer DEVICE_LOCAL GDDR6 prefix stage (fallback when ws.Buf10K tail < pStart)
+	kvPfStageActiveCapP int // active compact stage slot capacity (ws.Buf10K tail alias or kvPfStageCapP)
+	kvPfStageReadyP     int // number of prefix pages staged for kvPfStageLayer
+	kvPfStageLayer      int
+	kvPfStageK          *hsa.Buffer
+	kvPfStageV          *hsa.Buffer
+	kvPfStageKSc        *hsa.Buffer
+	kvPfStageVSc        *hsa.Buffer
+	kvPfStageKBDA       uint64 // active stage BDAs (zero-VRAM aliased inside ws.Buf10K tail for INT8, or kvPfStage* buffers)
+	kvPfStageVBDA       uint64
+	kvPfStageKScBDA     uint64
+	kvPfStageVScBDA     uint64
+	cpStageBuf          *hsa.Buffer // reusable HOST_CACHED staging buffer for off-heap 16K prefix checkpoints (~112 MiB, lazy)
+	hCPStage            []byte
+	checkpointIntv      int
+	optInFast           bool  // true = OPTIN=1 (fast INT8/Q16 Prefill); false = OPTIN=0 (deterministic FP32/FP16 Prefill)
+	qsaLayerIdx         []int // layer -> 0..11 index for QSA layers (-1 for GDN)
 
 	// Phase 4 adaptive VRAM cache + speculative drafter + Phase 5 CoopMatrix Prefill + Phase 7 Resident Megakernel
 	adapt              *AdaptiveCache
@@ -613,47 +606,47 @@ type Engine struct {
 	espScales  []float32 // [48]
 
 	// Reusable ReBAR scratch buffers (HOST_VISIBLE | DEVICE_LOCAL | HOST_COHERENT)
-	scR           *hsa.Buffer
-	scRHost       *hsa.Buffer
-	scXN          *hsa.Buffer
-	scLo          *hsa.Buffer
-	scUp          *hsa.Buffer
-	scX           *hsa.Buffer
-	scXHost       *hsa.Buffer
-	scPrevOut     *hsa.Buffer
-	scPrevInj     *hsa.Buffer
-	scCPUMiss     *hsa.Buffer
-	scQKVIn       *hsa.Buffer
-	scQKVOut      *hsa.Buffer
-	scZ           *hsa.Buffer
-	scAlpha       *hsa.Buffer
-	scBeta        *hsa.Buffer
-	scGDNOut      *hsa.Buffer
-	scQFull       *hsa.Buffer
-	scKCur        *hsa.Buffer
-	scVCur        *hsa.Buffer
+	scR            *hsa.Buffer
+	scRHost        *hsa.Buffer
+	scXN           *hsa.Buffer
+	scLo           *hsa.Buffer
+	scUp           *hsa.Buffer
+	scX            *hsa.Buffer
+	scXHost        *hsa.Buffer
+	scPrevOut      *hsa.Buffer
+	scPrevInj      *hsa.Buffer
+	scCPUMiss      *hsa.Buffer
+	scQKVIn        *hsa.Buffer
+	scQKVOut       *hsa.Buffer
+	scZ            *hsa.Buffer
+	scAlpha        *hsa.Buffer
+	scBeta         *hsa.Buffer
+	scGDNOut       *hsa.Buffer
+	scQFull        *hsa.Buffer
+	scKCur         *hsa.Buffer
+	scVCur         *hsa.Buffer
 	scQSAOut       *hsa.Buffer
 	scQSASplitPart *hsa.Buffer // Pure DEVICE_LOCAL [max(2*32, MaxBatchT*16), NHead, 260] F32 for GQA Split-KV attention
-	scIdxQ        *hsa.Buffer
-	scIdxKRaw     *hsa.Buffer
-	scSel         *hsa.Buffer
-	scSelIdent    *hsa.Buffer // Read-only [MaxBatchT * QSASelStride] identity 0..QSASelStride-1 for zero-rewrite shortCtx QSA!
-	scLiveBasePos *hsa.Buffer // 64 B ReBAR live BasePos for pre-recorded Super47 QSA CBs!
-	scRouter      *hsa.Buffer
-	scExpGate     *hsa.Buffer
-	scExpUp       *hsa.Buffer
-	scExpHid      *hsa.Buffer
-	scShGate      *hsa.Buffer
-	scShUp        *hsa.Buffer
-	scShHid       *hsa.Buffer
-	scPLEEmb      *hsa.Buffer
-	scPLEKey      *hsa.Buffer
-	scPLEVal      *hsa.Buffer
-	scLogits      *hsa.Buffer
-	scLogitsDev   *hsa.Buffer // Pure DEVICE_LOCAL [MaxBatchT, VocabSize] F32 for zero-PCIe greedy GPU argmax!
-	scArgmaxPart  *hsa.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
-	scTop1Out     *hsa.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
-	scTopKPart    *hsa.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 4096 * 8] B Stage-1 Top-K partials
+	scIdxQ         *hsa.Buffer
+	scIdxKRaw      *hsa.Buffer
+	scSel          *hsa.Buffer
+	scSelIdent     *hsa.Buffer // Read-only [MaxBatchT * QSASelStride] identity 0..QSASelStride-1 for zero-rewrite shortCtx QSA!
+	scLiveBasePos  *hsa.Buffer // 64 B ReBAR live BasePos for pre-recorded Super47 QSA CBs!
+	scRouter       *hsa.Buffer
+	scExpGate      *hsa.Buffer
+	scExpUp        *hsa.Buffer
+	scExpHid       *hsa.Buffer
+	scShGate       *hsa.Buffer
+	scShUp         *hsa.Buffer
+	scShHid        *hsa.Buffer
+	scPLEEmb       *hsa.Buffer
+	scPLEKey       *hsa.Buffer
+	scPLEVal       *hsa.Buffer
+	scLogits       *hsa.Buffer
+	scLogitsDev    *hsa.Buffer // Pure DEVICE_LOCAL [MaxBatchT, VocabSize] F32 for zero-PCIe greedy GPU argmax!
+	scArgmaxPart   *hsa.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 64 * 16] B Stage-1 partials
+	scTop1Out      *hsa.Buffer // HOST_CACHED [MaxBatchT * 16] B Stage-2 greedy top-1 token IDs
+	scTopKPart     *hsa.Buffer // Pure DEVICE_LOCAL [MaxBatchT * 4096 * 8] B Stage-1 Top-K partials
 
 	// GPU Decode QSA Block Indexer (Issue #18 & #35: zero-sync 2K..1M OpSDot Scorer + Multi-WG 0-ULP Top-K)
 	disableGPUDecodeIdx  bool
@@ -777,9 +770,7 @@ func Load(opts Options) (*Engine, error) {
 	var pfStop atomic.Bool
 	var pfWG sync.WaitGroup
 	if readMemAvailableGiB() >= 12.0 {
-		pfWG.Add(1)
-		go func() {
-			defer pfWG.Done()
+		pfWG.Go(func() {
 			var sink byte
 			// Touch non-expert dense tensors in Shard 2 sequentially (4 KiB stride) + MTP file
 			for _, ti := range s2.Tensors {
@@ -809,7 +800,7 @@ func Load(opts Options) (*Engine, error) {
 				}
 			}
 			_ = sink
-		}()
+		})
 	}
 	stopPrefetch := func() {
 		pfStop.Store(true)
@@ -924,10 +915,7 @@ func Load(opts Options) (*Engine, error) {
 		maxCtx = cfg.ContextLength
 	}
 	// Align residentCells to a multiple of 4 (1 page = 4 cells)
-	resCells := (opts.KVResidentCells / 4) * 4
-	if resCells < 256 {
-		resCells = 256
-	}
+	resCells := max((opts.KVResidentCells/4)*4, 256)
 
 	optInFast := !opts.DeterministicPrefill
 	if os.Getenv("SINFERENCE_OPTIN") == "0" {
@@ -946,16 +934,16 @@ func Load(opts Options) (*Engine, error) {
 	}
 
 	e := &Engine{
-		Cfg:                cfg,
-		Tokenizer:          tok,
-		hsaCtx:              hsaCtx,
-		cpuPool:            pool,
-		auxCPUs:            auxCPUs,
-		pinHostCore0:       len(auxCPUs) > 0,
-		pleReader:          pleReader,
-		pleType:            pleInfo.Type,
-		pleRowBytes:        pleRowBytes,
-		pleCacheFile:       opts.PLECacheFile,
+		Cfg:          cfg,
+		Tokenizer:    tok,
+		hsaCtx:       hsaCtx,
+		cpuPool:      pool,
+		auxCPUs:      auxCPUs,
+		pinHostCore0: len(auxCPUs) > 0,
+		pleReader:    pleReader,
+		pleType:      pleInfo.Type,
+		pleRowBytes:  pleRowBytes,
+		pleCacheFile: opts.PLECacheFile,
 		pleCacheMeta: iouring.PLECacheMeta{
 			PLEType:     uint32(pleInfo.Type),
 			RowBytes:    pleRowBytes,
@@ -1158,7 +1146,7 @@ func (e *Engine) Close() {
 		for _, p := range e.matVecPipes {
 			p.Destroy()
 		}
-		for bt := 0; bt < 5; bt++ {
+		for bt := range 5 {
 			for _, p := range e.matVecBatchPipes[bt] {
 				p.Destroy()
 			}
@@ -1592,7 +1580,7 @@ func (e *Engine) compilePipelines() error {
 func (e *Engine) allocScratch() error {
 	// CPU-cached WB SysRAM (memoryTypes[5]): 40+ GB/s CPU reads, zero WC ReBAR read stall!
 	allocHostReadF32 := func(n int) (*hsa.Buffer, []float32, error) {
-		b, err := e.hsaCtx.AllocHostFine(uint64(n*4))
+		b, err := e.hsaCtx.AllocHostFine(uint64(n * 4))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1601,7 +1589,7 @@ func (e *Engine) allocScratch() error {
 		return b, unsafe.Slice((*float32)(p), n), nil
 	}
 	allocHostReadU32 := func(n int) (*hsa.Buffer, []uint32, error) {
-		b, err := e.hsaCtx.AllocHostFine(uint64(n*4))
+		b, err := e.hsaCtx.AllocHostFine(uint64(n * 4))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1696,10 +1684,7 @@ func (e *Engine) allocScratch() error {
 	if e.scQSAOut, err = allocDevOnly(uint64(T * e.Cfg.NHead * e.Cfg.HeadDim * 4)); err != nil {
 		return err
 	}
-	splitSlots := T * 16
-	if splitSlots < 2*32 {
-		splitSlots = 2 * 32
-	}
+	splitSlots := max(T*16, 2*32)
 	if e.scQSASplitPart, err = allocDevOnly(uint64(splitSlots * e.Cfg.NHead * isa.QSAAttentionSplitPartStrideF32 * 4)); err != nil {
 		return err
 	}
@@ -1716,9 +1701,9 @@ func (e *Engine) allocScratch() error {
 	if e.scSelIdent, hSelIdent, err = allocReBARWriteU32(T * QSASelStride); err != nil {
 		return err
 	}
-	for ti := 0; ti < T; ti++ {
+	for ti := range T {
 		base := ti * QSASelStride
-		for p := 0; p < QSASelStride; p++ {
+		for p := range QSASelStride {
 			hSelIdent[base+p] = uint32(p)
 		}
 	}
@@ -1777,9 +1762,9 @@ func (e *Engine) allocScratch() error {
 	if e.scArgmaxPart, err = allocDevOnly(uint64(T * 64 * 16)); err != nil {
 		return err
 	}
-	topBuf, err := e.hsaCtx.AllocHostFine(uint64(T*16))
+	topBuf, err := e.hsaCtx.AllocHostFine(uint64(T * 16))
 	if err != nil {
-		topBuf, err = e.hsaCtx.AllocHostFine(uint64(T*16))
+		topBuf, err = e.hsaCtx.AllocHostFine(uint64(T * 16))
 		if err != nil {
 			return err
 		}
@@ -1873,7 +1858,7 @@ func (e *Engine) allocScratch() error {
 	}
 	gdnLogSz := uint64(T * e.Cfg.SSMTimeRank * 257 * 4)
 	gdnQKVSz := uint64(T * e.Cfg.HCD * 4)
-	for g := 0; g < 36; g++ {
+	for g := range 36 {
 		if e.scGDNLog[g], err = allocDevOnly(gdnLogSz); err != nil {
 			return err
 		}
@@ -1893,10 +1878,7 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, opts Options) err
 	allocInSlab := func(data []byte) (uint64, error) {
 		need := align64(uint64(len(data)))
 		if curSlab == nil || curOff+need > slabSz {
-			sz := uint64(slabSz)
-			if need > sz {
-				sz = need
-			}
+			sz := max(need, uint64(slabSz))
 			b, err := e.hsaCtx.AllocVRAM(sz)
 			if err != nil {
 				b, err = e.hsaCtx.AllocVRAM(sz)
@@ -2208,8 +2190,8 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, opts Options) err
 			dirMode = "per-layer"
 		}
 		singleLayer := -1
-		if strings.HasPrefix(dirMode, "single:") {
-			lvl, err := strconv.Atoi(strings.TrimPrefix(dirMode, "single:"))
+		if after, ok := strings.CutPrefix(dirMode, "single:"); ok {
+			lvl, err := strconv.Atoi(after)
 			if err != nil || lvl < 0 || lvl >= e.Cfg.BlockCount {
 				return fmt.Errorf("invalid cvec-dir %q (layer must be 0..%d)", opts.CVecDir, e.Cfg.BlockCount-1)
 			}
@@ -2580,10 +2562,10 @@ func (e *Engine) NewSession() (*SessionState, error) {
 		residentCells:     e.kvResCells,
 		residentPages:     e.kvResCells / 4,
 	}
-	for i := 0; i < MaxBatchT; i++ {
+	for i := range MaxBatchT {
 		st.pendingPLENormed[i] = make([]float32, e.Cfg.HCD)
 	}
-	for i := 0; i < 9; i++ {
+	for i := range 9 {
 		st.pleConvHist[i] = make([]float32, e.Cfg.HCD)
 	}
 
@@ -2603,10 +2585,7 @@ func (e *Engine) NewSession() (*SessionState, error) {
 	gdnHistSz := uint64(3 * e.Cfg.HCD * 4)
 	lay := e.kvQuant.pageLayout()
 	resPages := uint64(st.residentPages)
-	maxPages := (e.maxCtx + 3) / 4
-	if maxPages < st.residentPages {
-		maxPages = st.residentPages
-	}
+	maxPages := max((e.maxCtx+3)/4, st.residentPages)
 	kvKSz := resPages * lay.kBytes
 	kvVSz := resPages * lay.vBytes
 	kvKScSz := resPages * lay.kScBytes
@@ -2757,7 +2736,7 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 	} else {
 		st.ESPKey = ""
 	}
-	for i := 0; i < 9; i++ {
+	for i := range 9 {
 		clear(st.pleConvHist[i])
 	}
 	for l := 0; l < e.Cfg.BlockCount; l++ {
@@ -2913,7 +2892,7 @@ func (e *Engine) pleHashKeys(tokens []int32, pos int) (k2, k3 uint64) {
 func (e *Engine) pleHashRows(tokens []int32, pos int) [16]uint64 {
 	mixed2, mixed3 := e.pleHashKeys(tokens, pos)
 	var rows [16]uint64
-	for h := 0; h < 8; h++ {
+	for h := range 8 {
 		rows[h] = e.Cfg.PLEHeadOffsets[h] + (mixed2 % e.Cfg.PLEHeadSizes[h])
 	}
 	for h := 8; h < 16; h++ {
@@ -2937,7 +2916,7 @@ func rmsNormCPU(dst, src, w []float32, eps float64) {
 func applyPartialRoPECPU(vec []float32, pos, ropeDim int, freqBase float64) {
 	half := ropeDim / 2
 	p := float64(pos)
-	for i := 0; i < half; i++ {
+	for i := range half {
 		theta := p * math.Pow(freqBase, -2.0*float64(i)/float64(ropeDim))
 		c, s := float32(math.Cos(theta)), float32(math.Sin(theta))
 		x0, x1 := vec[i], vec[i+half]
@@ -2980,10 +2959,7 @@ func BuildMRoPEPositions(promptLen int, spans []ImageSpan) ([]uint32, int32) {
 					}
 				}
 			}
-			adv := sp.GridH
-			if sp.GridW > adv {
-				adv = sp.GridW
-			}
+			adv := max(sp.GridW, sp.GridH)
 			if adv < 1 {
 				adv = 1
 			}
@@ -3200,10 +3176,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 	reqImgDigest := computeImageDigest(req.ImageSpans)
 	common := 0
 	if st.ESPOn == req.ESPOn && st.ESPKey == reqESPKey && st.ImageDigest == reqImgDigest && len(st.Tokens) > 0 {
-		lim := len(st.Tokens)
-		if len(req.PromptTokens) < lim {
-			lim = len(req.PromptTokens)
-		}
+		lim := min(len(req.PromptTokens), len(st.Tokens))
 		for common < lim && st.Tokens[common] == req.PromptTokens[common] {
 			common++
 		}
@@ -3271,10 +3244,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			predMax = e.pf.ws.MaxTokens()
 		}
 		if st.residentCells >= 512 && predMax > st.residentCells-4 {
-			predMax = ((st.residentCells - 4) / 4) * 4
-			if predMax < 256 {
-				predMax = 256
-			}
+			predMax = max(((st.residentCells-4)/4)*4, 256)
 		}
 		tailRem := 0
 		if predMax >= 256 && len(toPrefill) > predMax {
@@ -3345,10 +3315,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					return nil, err
 				}
 			}
-			end := off + MaxBatchT
-			if end > len(toPrefill) {
-				end = len(toPrefill)
-			}
+			end := min(off+MaxBatchT, len(toPrefill))
 			chunk := toPrefill[off:end]
 			isLastChunk := (end == len(toPrefill))
 			chunkLogits, err := e.ForwardBatch(st, chunk, isLastChunk, req.ESPOn, true)
@@ -3399,12 +3366,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 		if t == tokenizer.TokenEOS || t == tokenizer.TokenBOS {
 			return true
 		}
-		for _, s := range req.StopTokens {
-			if t == s {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(req.StopTokens, t)
 	}
 
 	maxTok := req.MaxTokens
@@ -3520,10 +3482,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 			wantThinkEndBoundaryT1 := e.checkpointIntv > 0 && !savedThinkEndCP && baseTok == tokenizer.TokenThinkEnd && len(gen) >= 128
 			if !e.disableSpeculative && rem > 1 && !wantThinkEndBoundaryT1 {
 				tDH := time.Now()
-				maxD := rem - 1
-				if maxD > speculative.WideSuffixMaxK {
-					maxD = speculative.WideSuffixMaxK
-				}
+				maxD := min(rem-1, speculative.WideSuffixMaxK)
 				// 1. Context-aware Suffix V2 / Wide Suffix (T=16):
 				// When neural MTP is active, scale minOrder with context length (4 -> 5 at 4K -> 6 at 16K+)
 				// and apply short cooldown on low-acceptance false positives so random n-gram collisions
@@ -3624,10 +3583,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 							// Phase 22 Hybrid MTP+Suffix Extension: if MTP's drafted tail lands on a high-confidence 6+-gram
 							// from the prompt or prior output, extend for FREE (capped to T<=8 to stay on 1-CB VkEvent Chain47!).
 							// MinOrder=6 prevents noisy 4-gram Prose false positives that would drop off the T<=5 fast path.
-							capExtra := 7 - len(drafts)
-							if capExtra > maxD-len(drafts) {
-								capExtra = maxD - len(drafts)
-							}
+							capExtra := min(7-len(drafts), maxD-len(drafts))
 							if capExtra > 0 {
 								var pend [24]int32
 								pend[0] = baseTok
@@ -3690,9 +3646,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					var winCounts map[int32]int
 					if hasPenalties {
 						winCounts = make(map[int32]int, len(genCounts)+len(drafts))
-						for k, v := range genCounts {
-							winCounts[k] = v
-						}
+						maps.Copy(winCounts, genCounts)
 					}
 					vr = speculative.VerifyWindowStochastic(
 						winLogits, e.Cfg.VocabSize, drafts, basePos, inThinking, hasThinkTempSplit,
@@ -3786,13 +3740,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					// Priority 7-1: If </think> was accepted inside this speculative window after >=128 generated tokens,
 					// save a lightweight checkpoint right here so downstream <tool_call> diffs reuse all thinking tokens.
 					if e.checkpointIntv > 0 && !savedThinkEndCP && len(gen) >= 128 {
-						committedThinkEnd := false
-						for _, t := range win[1:vr.CommitCount] {
-							if t == tokenizer.TokenThinkEnd {
-								committedThinkEnd = true
-								break
-							}
-						}
+						committedThinkEnd := slices.Contains(win[1:vr.CommitCount], tokenizer.TokenThinkEnd)
 						if committedThinkEnd {
 							copy(st.LastR[:e.Cfg.HCD], lastR)
 							if e.mtp != nil {

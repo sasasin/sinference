@@ -116,7 +116,7 @@ func emitDecodeQ6KScales1Reg(a *rdna4.Asm, vScRaw, vD, vSc uint32) {
 	a.VBfeI32(vSc+1, rdna4.VReg(vScRaw), rdna4.SImm(8), rdna4.SImm(8))
 	a.VBfeI32(vSc+2, rdna4.VReg(vScRaw), rdna4.SImm(16), rdna4.SImm(8))
 	a.VBfeI32(vSc+3, rdna4.VReg(vScRaw), rdna4.SImm(24), rdna4.SImm(8))
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		a.VCvtF32I32(vSc+i, rdna4.VReg(vSc+i))
 	}
 	a.VDualMulF32(vSc+0, rdna4.VReg(vD), vSc+0, vSc+1, rdna4.VReg(vD), vSc+1)
@@ -286,7 +286,7 @@ func buildMatVecQ6K1RRawCore(name string, maxT int) rdna4.KernelSpec {
 	}
 
 	emitDecodeQ6KScales1Reg(a, vCurSc, vCurD, vSc)
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		sh := k * 8
 		a.VBfeU32(vS0, rdna4.VReg(vCurQl0), rdna4.SImm(sh), rdna4.SImm(8))
 		a.VBfeU32(vS1, rdna4.VReg(vCurQl32), rdna4.SImm(sh), rdna4.SImm(8))
@@ -413,7 +413,9 @@ func buildMatVecQ6K1RRawCore(name string, maxT int) rdna4.KernelSpec {
 
 // =========================================================================
 // Mode B: 2 SIMULTANEOUS rows/wave, T=1 exact FP32, Row-SoA, THLoadNT QL/QH,
-//         1-VGPR pre-swizzled Sc, VOPD dual-issue, zero LDS, VGPR=64, SGPR=56
+//
+//	1-VGPR pre-swizzled Sc, VOPD dual-issue, zero LDS, VGPR=64, SGPR=56
+//
 // =========================================================================
 func buildMatVecQ6K2RT1RawCore(name string, rowsPerWave int) rdna4.KernelSpec {
 	return buildMatVecQ6K2RT1RawCoreTH(name, rowsPerWave, rdna4.THLoadRTNT, rdna4.THDefault)
@@ -562,14 +564,14 @@ func buildMatVecQ6K2RT1RawCoreTH(name string, rowsPerWave int, thW, thX uint32) 
 	}
 
 	emitDecodeDotRow := func(vAcc, vQl0, vQl32, vQh uint32) {
-		for quad := uint32(0); quad < 4; quad++ {
+		for quad := range uint32(4) {
 			qlReg := vQl0
 			if quad&1 == 1 {
 				qlReg = vQl32
 			}
 			hiNib := quad >= 2
 			qhBit := quad * 2
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				sh := k * 8
 				if hiNib {
 					a.VBfeU32(vT0, rdna4.VReg(qlReg), rdna4.SImm(sh+4), rdna4.SImm(4))
@@ -717,8 +719,10 @@ func buildMatVecQ6K2RT1RawCoreTH(name string, rowsPerWave int, thW, thX uint32) 
 
 // =========================================================================
 // Mode C: 2 SIMULTANEOUS rows/wave, dynamic BatchT in 1..8, 8 KB smemX,
-//         Row-SoA, THLoadNT QL/QH, 1-VGPR pre-swizzled Sc, interleaved VOPD
-//         scale-FMAs, zero SLoad, VGPR=96, SGPR=64
+//
+//	Row-SoA, THLoadNT QL/QH, 1-VGPR pre-swizzled Sc, interleaved VOPD
+//	scale-FMAs, zero SLoad, VGPR=96, SGPR=64
+//
 // =========================================================================
 func buildMatVecQ6K2RCoopRawCore(name string, rowsPerWave int) rdna4.KernelSpec {
 	return buildMatVecQ6K2RCoopRawCoreTH(name, rowsPerWave, rdna4.THLoadRTNT, rdna4.THDefault)
@@ -888,14 +892,14 @@ func buildMatVecQ6K2RCoopRawCoreTH(name string, rowsPerWave int, thW, thX uint32
 	}
 
 	emitDecodeToFP16x2 := func(vWDst, vQl0, vQl32, vQh uint32) {
-		for quad := uint32(0); quad < 4; quad++ {
+		for quad := range uint32(4) {
 			qlReg := vQl0
 			if quad&1 == 1 {
 				qlReg = vQl32
 			}
 			hiNib := quad >= 2
 			qhBit := quad * 2
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				sh := k * 8
 				if hiNib {
 					a.VBfeU32(vT0, rdna4.VReg(qlReg), rdna4.SImm(sh+4), rdna4.SImm(4))
@@ -942,7 +946,7 @@ func buildMatVecQ6K2RCoopRawCoreTH(name string, rowsPerWave int, thW, thX uint32
 	a.SMovB32(sCurXLo, sXLo)
 	a.SMovB32(sCurXHi, sXHi)
 	a.SMovB32(sP, rdna4.SImm(0))
-	for t := uint32(0); t < 8; t++ {
+	for t := range uint32(8) {
 		a.VDualMovB32(vAcc+t*2+0, rdna4.SImm(0), vAcc+t*2+1, rdna4.SImm(0))
 	}
 
@@ -988,7 +992,7 @@ func buildMatVecQ6K2RCoopRawCoreTH(name string, rowsPerWave int, thW, thX uint32
 
 	a.SMovB32(sTokXLo, sCurXLo)
 	a.SMovB32(sTokXHi, sCurXHi)
-	for dt := uint32(0); dt < 8; dt++ {
+	for dt := range uint32(8) {
 		if dt > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(dt))
 			a.SCBranchSCC1("sx_ld_done")
@@ -999,7 +1003,7 @@ func buildMatVecQ6K2RCoopRawCoreTH(name string, rowsPerWave int, thW, thX uint32
 	}
 	a.Label("sx_ld_done")
 	a.SWaitLoadCnt(0)
-	for dt := uint32(0); dt < 8; dt++ {
+	for dt := range uint32(8) {
 		if dt > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(dt))
 			a.SCBranchSCC1("sx_st_done")
@@ -1028,7 +1032,7 @@ func buildMatVecQ6K2RCoopRawCoreTH(name string, rowsPerWave int, thW, thX uint32
 	a.DSLoadB64(vXBufA+2, vXOff, ldsXBase+64)
 	a.DSLoadB64(vXBufA+4, vXOff, ldsXBase+128)
 	a.DSLoadB64(vXBufA+6, vXOff, ldsXBase+192)
-	for dt := uint32(0); dt < 8; dt++ {
+	for dt := range uint32(8) {
 		curBuf, nxtBuf := uint32(vXBufA), uint32(vXBufB)
 		if dt&1 == 1 {
 			curBuf, nxtBuf = vXBufB, vXBufA
@@ -1059,7 +1063,7 @@ func buildMatVecQ6K2RCoopRawCoreTH(name string, rowsPerWave int, thW, thX uint32
 		a.VDualDot2AccF32F16(vR1S+0, rdna4.VReg(vW1+1), curBuf+1, vR1S+1, rdna4.VReg(vW1+3), curBuf+3)
 		a.VDualDot2AccF32F16(vR1S+2, rdna4.VReg(vW1+5), curBuf+5, vR1S+3, rdna4.VReg(vW1+7), curBuf+7)
 
-		for q := uint32(0); q < 4; q++ {
+		for q := range uint32(4) {
 			a.VDualFmacF32(vAcc+dt*2+0, rdna4.VReg(vSc0+q), vS0+q, vAcc+dt*2+1, rdna4.VReg(vSc1+q), vR1S+q)
 		}
 
@@ -1086,7 +1090,7 @@ func buildMatVecQ6K2RCoopRawCoreTH(name string, rowsPerWave int, thW, thX uint32
 		a.SCmpGeU32(sRow, sRows)
 		a.SCBranchSCC1(fmt.Sprintf("ep_skip_%d", idx))
 		a.SLshlB32(sTmp0, sRow, rdna4.SImm(2))
-		for t := uint32(0); t < 8; t++ {
+		for t := range uint32(8) {
 			if t > 0 {
 				a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 				a.SCBranchSCC1(fmt.Sprintf("ep_done_%d", idx))

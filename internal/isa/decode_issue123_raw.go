@@ -77,51 +77,51 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 	// SGPR layout (SGPRCount = 80):
 	//   s2 = wgIdX (0..63)
 	const (
-		sRLo, sRHi           = 4, 5   // 0x00: RAddr
-		sXNLo, sXNHi         = 6, 7   // 0x08: XNAddr
-		sNWLo, sNWHi         = 8, 9   // 0x10: NormWAddr
-		sPrevLo, sPrevHi     = 10, 11 // 0x18: PrevOutAddr
-		sInjLo, sInjHi       = 12, 13 // 0x20: PrevInjAddr
-		sEspDirLo, sEspDirHi = 14, 15 // 0x28: ESPDirAddr
-		sEspFlgLo, sEspFlgHi = 16, 17 // 0x30: ESPFlagAddr
-		sMissLo, sMissHi     = 18, 19 // 0x38: CPUMissAddr
-		sHdrLo, sHdrHi       = 20, 21 // 0x40: MoEHdrAddr
-		sWDownLo, sWDownHi   = 22, 23 // 0x48: WDownAddr
-		sYDownLo, sYDownHi   = 24, 25 // 0x50: YDownAddr
-		sWInjLo, sWInjHi     = 26, 27 // 0x58: WInjAddr
-		sYInjLo, sYInjHi     = 28, 29 // 0x60: YInjAddr
-		sBarLo, sBarHi       = 30, 31 // 0x68: BarAddr
-		sBatchT              = 32     // 0x70
-		sHasPrev             = 33     // 0x74
-		sEspScale            = 34     // 0x78
-		sSubID               = 36     // 0..9
-		sRLocal              = 37     // 0..4
-		sKHalf               = 38     // 0..1
-		sRow                 = 39     // 0..319
-		sIsInjWave           = 40     // 1 if wg<4 && rLocal==0 && WInjAddr!=0
-		sScLo, sScHi         = 42, 43 // weight scale ptr
-		sQsLo, sQsHi         = 44, 45 // weight qs ptr
+		sRLo, sRHi             = 4, 5   // 0x00: RAddr
+		sXNLo, sXNHi           = 6, 7   // 0x08: XNAddr
+		sNWLo, sNWHi           = 8, 9   // 0x10: NormWAddr
+		sPrevLo, sPrevHi       = 10, 11 // 0x18: PrevOutAddr
+		sInjLo, sInjHi         = 12, 13 // 0x20: PrevInjAddr
+		sEspDirLo, sEspDirHi   = 14, 15 // 0x28: ESPDirAddr
+		sEspFlgLo, sEspFlgHi   = 16, 17 // 0x30: ESPFlagAddr
+		sMissLo, sMissHi       = 18, 19 // 0x38: CPUMissAddr
+		sHdrLo, sHdrHi         = 20, 21 // 0x40: MoEHdrAddr
+		sWDownLo, sWDownHi     = 22, 23 // 0x48: WDownAddr
+		sYDownLo, sYDownHi     = 24, 25 // 0x50: YDownAddr
+		sWInjLo, sWInjHi       = 26, 27 // 0x58: WInjAddr
+		sYInjLo, sYInjHi       = 28, 29 // 0x60: YInjAddr
+		sBarLo, sBarHi         = 30, 31 // 0x68: BarAddr
+		sBatchT                = 32     // 0x70
+		sHasPrev               = 33     // 0x74
+		sEspScale              = 34     // 0x78
+		sSubID                 = 36     // 0..9
+		sRLocal                = 37     // 0..4
+		sKHalf                 = 38     // 0..1
+		sRow                   = 39     // 0..319
+		sIsInjWave             = 40     // 1 if wg<4 && rLocal==0 && WInjAddr!=0
+		sScLo, sScHi           = 42, 43 // weight scale ptr
+		sQsLo, sQsHi           = 44, 45 // weight qs ptr
 		sInjWPtrLo, sInjWPtrHi = 46, 47
-		sIter                = 48
-		sHasNext             = 49
-		sSaveExec            = 50
-		sTmp0, sTmp1         = 52, 53 // EVEN pair
-		sTokXLo, sTokXHi     = 54, 55
-		sHalfOff             = 56 // kHalf * 16384
-		sPrefetched          = 57
-		sNumWGs              = 58
-		sTok                 = 59 // Phase 1
-		sC                   = 60 // Phase 1
-		sScVal               = 61 // Phase 1
-		sAddMiss             = 62 // Phase 1
-		sEspFlag             = 63 // Phase 1
-		sM0                  = 64 // Phase 1
-		sM1                  = 65 // Phase 1
-		sM2                  = 66 // Phase 1
-		sInjIdx              = 67 // Phase 1
-		sQuarter             = 68
-		sNegLog2E            = 69
-		sLim                 = 70
+		sIter                  = 48
+		sHasNext               = 49
+		sSaveExec              = 50
+		sTmp0, sTmp1           = 52, 53 // EVEN pair
+		sTokXLo, sTokXHi       = 54, 55
+		sHalfOff               = 56 // kHalf * 16384
+		sPrefetched            = 57
+		sNumWGs                = 58
+		sTok                   = 59 // Phase 1
+		sC                     = 60 // Phase 1
+		sScVal                 = 61 // Phase 1
+		sAddMiss               = 62 // Phase 1
+		sEspFlag               = 63 // Phase 1
+		sM0                    = 64 // Phase 1
+		sM1                    = 65 // Phase 1
+		sM2                    = 66 // Phase 1
+		sInjIdx                = 67 // Phase 1
+		sQuarter               = 68
+		sNegLog2E              = 69
+		sLim                   = 70
 	)
 
 	// Reuse Phase-1 pointer pairs safely (Phase 1 finishes before Phase 2 uses them!):
@@ -188,8 +188,8 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 	//   [16384 .. 32767] : smemX1 (8 tokens x 512 F32 for kHalf=1)
 	//   Reused in epilogue as smemRed (6 rows x 16 tokens x 4 B = 384 B)
 	const (
-		ldsBytes uint32 = 32768
-		ldsRed   uint16 = 0
+		ldsBytes     uint32 = 32768
+		ldsRed       uint16 = 0
 		bitsNegLog2E uint32 = 0xBFB8AA3B
 		bitsQuarter  uint32 = 0x3E800000
 		bitsEps      uint32 = 0x358637BD
@@ -205,14 +205,14 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 	a.SMovB32(2, rdna4.RegTTmp9) // wg (0..63)
 
 	// Load all 128 B kernargs
-	a.SLoadB128(sRLo, 0, 0x00)     // R, XN
-	a.SLoadB128(sNWLo, 0, 0x10)    // NormW, PrevOut
-	a.SLoadB128(sInjLo, 0, 0x20)   // PrevInj, ESPDir
+	a.SLoadB128(sRLo, 0, 0x00)      // R, XN
+	a.SLoadB128(sNWLo, 0, 0x10)     // NormW, PrevOut
+	a.SLoadB128(sInjLo, 0, 0x20)    // PrevInj, ESPDir
 	a.SLoadB128(sEspFlgLo, 0, 0x30) // ESPFlag, CPUMiss
-	a.SLoadB128(sHdrLo, 0, 0x40)   // MoEHdr, WDown
-	a.SLoadB128(sYDownLo, 0, 0x50) // YDown, WInj
-	a.SLoadB128(sYInjLo, 0, 0x60)  // YInj, Bar
-	a.SLoadB128(sBatchT, 0, 0x70)  // BatchT, HasPrev, ESPScale, Pad
+	a.SLoadB128(sHdrLo, 0, 0x40)    // MoEHdr, WDown
+	a.SLoadB128(sYDownLo, 0, 0x50)  // YDown, WInj
+	a.SLoadB128(sYInjLo, 0, 0x60)   // YInj, Bar
+	a.SLoadB128(sBatchT, 0, 0x70)   // BatchT, HasPrev, ESPScale, Pad
 	a.SWaitKMCnt(0)
 
 	a.SCmpEqU32(sBatchT, rdna4.SImm(0))
@@ -468,11 +468,11 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 		a.SWaitLoadCnt(0)
 		a.SCmpEqU32(sAddMiss, rdna4.SImm(0))
 		a.SCBranchSCC1("p1_no_miss")
-		for i := uint32(0); i < 12; i++ {
+		for i := range uint32(12) {
 			a.VAddF32(pP0+i, rdna4.VReg(pP0+i), pM0+i)
 		}
 		a.Label("p1_no_miss")
-		for i := uint32(0); i < 12; i++ {
+		for i := range uint32(12) {
 			a.VFmacF32(pR0+i, sScVal, pP0+i)
 		}
 		a.SCmpLgU32(sEspScale, rdna4.SImm(0))
@@ -501,10 +501,10 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 		a.SWaitLoadCnt(0)
 		a.VMovB32(vT0, rdna4.SImm(0))
 		masks := [3]uint32{sM0, sM1, sM2}
-		for ch := uint32(0); ch < 3; ch++ {
+		for ch := range uint32(3) {
 			a.SAndSaveExecB32(sSaveExec, masks[ch])
 			a.SCBranchExecZ(fmt.Sprintf("p1_edot_%d", ch))
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VFmacF32(vT0, rdna4.VReg(pR0+ch*4+k), pP0+ch*4+k)
 			}
 			a.Label(fmt.Sprintf("p1_edot_%d", ch))
@@ -521,7 +521,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 		a.VReadFirstLaneB32(sTmp0, vT0)
 		a.SMovB32Lit(sTmp1, 0x80000000)
 		a.SXorB32(sTmp0, sTmp0, sTmp1)
-		for i := uint32(0); i < 12; i++ {
+		for i := range uint32(12) {
 			a.VFmacF32(pR0+i, sTmp0, pP0+i)
 		}
 		emitStore3Dev(pR0, sRPtrLo, "p1_st_r_esp")
@@ -529,10 +529,10 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 		a.Label("p1_norm")
 		emitLoad3(pP0, sNWPtrLo, rdna4.ScopeCU, "p1_ld_nw")
 		a.VMovB32(vT0, rdna4.SImm(0))
-		for ch := uint32(0); ch < 3; ch++ {
+		for ch := range uint32(3) {
 			a.SAndSaveExecB32(sSaveExec, masks[ch])
 			a.SCBranchExecZ(fmt.Sprintf("p1_sq_%d", ch))
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VFmacF32(vT0, rdna4.VReg(pR0+ch*4+k), pR0+ch*4+k)
 			}
 			a.Label(fmt.Sprintf("p1_sq_%d", ch))
@@ -555,7 +555,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 		a.VReadFirstLaneB32(sTmp0, vT1)
 
 		a.SWaitLoadCnt(0)
-		for i := uint32(0); i < 12; i++ {
+		for i := range uint32(12) {
 			a.VMulF32(pP0+i, rdna4.VReg(pR0+i), pP0+i)
 			a.VMulF32(pP0+i, sTmp0, pP0+i)
 		}
@@ -598,17 +598,17 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 	a.Label("p2_ptrs_ready")
 
 	// Zero accumulators
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		a.VMovB32(vAcc+t, rdna4.SImm(0))
 		a.VMovB32(vInjAcc+t, rdna4.SImm(0))
 	}
 
 	// Precompute X loader / reader LDS offsets
-	a.VLshlrevB32(vXOff, rdna4.SImm(4), vLane)     // lane * 16 B (global load offset inside 512 F32)
-	a.SLshlB32(sTmp0, sRLocal, rdna4.SImm(11))     // rLocal * 2048 B
-	a.SAddCoU32(sTmp0, sTmp0, sHalfOff)            // + kHalf * 8192 B
+	a.VLshlrevB32(vXOff, rdna4.SImm(4), vLane) // lane * 16 B (global load offset inside 512 F32)
+	a.SLshlB32(sTmp0, sRLocal, rdna4.SImm(11)) // rLocal * 2048 B
+	a.SAddCoU32(sTmp0, sTmp0, sHalfOff)        // + kHalf * 8192 B
 	a.VAddNcU32(vSmXWr, sTmp0, vXOff)
-	a.VLshlrevB32(vRdXOff, rdna4.SImm(6), vLane)   // lane * 64 B (16 F32 per lane)
+	a.VLshlrevB32(vRdXOff, rdna4.SImm(6), vLane) // lane * 64 B (16 F32 per lane)
 	a.VAddNcU32(vRdXOff, sHalfOff, vRdXOff)
 
 	// Cooperative load of up to 8 tokens (tBase..tBase+7) x 512 F32 per K-half into smemX (32 KB)!
@@ -703,7 +703,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 			a.SClause(1)
 			a.DSLoadB128(evenBuf0[1], vRdXOff, off0+16)
 			a.DSLoadB128(evenBuf1[1], vRdXOff, off1+16)
-			for g := uint32(0); g < 4; g++ {
+			for g := range uint32(4) {
 				wB := g * 4
 				b0 := evenBuf0[g&1]
 				b1 := evenBuf1[g&1]
@@ -745,7 +745,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 			a.SClause(1)
 			a.DSLoadB128(oddBuf[0], vRdXOff, off0)
 			a.DSLoadB128(oddBuf[1], vRdXOff, off0+16)
-			for g := uint32(0); g < 4; g++ {
+			for g := range uint32(4) {
 				wB := g * 4
 				b0 := oddBuf[g&1]
 				if g == 1 || g == 2 {
@@ -758,7 +758,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 				} else {
 					a.SWaitDSCnt(0)
 				}
-				for k := uint32(0); k < 4; k++ {
+				for k := range uint32(4) {
 					a.VFmacF32(vAcc+t0, rdna4.VReg(vW+wB+k), b0+k)
 				}
 				a.SCmpEqU32(sIsInjWave, rdna4.SImm(0))
@@ -767,7 +767,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 				a.VAndB32Lit(vT1, 0xFFFF0000, vInjW+g*2+0)
 				a.VLshlrevB32(vT2, rdna4.SImm(16), vInjW+g*2+1)
 				a.VAndB32Lit(vT3, 0xFFFF0000, vInjW+g*2+1)
-				for k := uint32(0); k < 4; k++ {
+				for k := range uint32(4) {
 					a.VFmacF32(vInjAcc+t0, rdna4.VReg(vT0+k), b0+k)
 				}
 				a.Label(fmt.Sprintf("%s_noinjo_%d_%d", tag, dt, g))
@@ -783,7 +783,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 	a.Label("dn_kloop")
 	// Wait for WDown (+ WInj) prefetch, then issue Pass-0 X load overlapped with vW decode & VDualMulF32!
 	a.SWaitLoadCnt(0)
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		a.VMovB32(vCurQ+i, rdna4.VReg(vPrefQ+i))
 	}
 	a.VMovB32(vCurD, rdna4.VReg(vPrefD))
@@ -792,8 +792,8 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 
 	// Decode 16 int8 weights ONCE and scale in 8x VDualMulF32 while Pass-0 X loads are in flight!
 	a.VCvtF32F16E64(vCurD, rdna4.VReg(vCurD), false)
-	for w := uint32(0); w < 4; w++ {
-		for k := uint32(0); k < 4; k++ {
+	for w := range uint32(4) {
+		for k := range uint32(4) {
 			a.VBfeI32(vW+w*4+k, rdna4.VReg(vCurQ+w), rdna4.SImm(k*8), rdna4.SImm(8))
 			a.VCvtF32I32(vW+w*4+k, rdna4.VReg(vW+w*4+k))
 		}
@@ -854,7 +854,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 	a.Label("dn_kloop_done")
 
 	// Epilogue: Wave32 DPP reduce -> kHalf==1 writes smemRed -> SBarrier -> kHalf==0 finishes & stores!
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("dred_done")
@@ -864,7 +864,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 	a.Label("dred_done")
 	a.SCmpEqU32(sIsInjWave, rdna4.SImm(0))
 	a.SCBranchSCC1("skip_ired")
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("ired_done")
@@ -881,7 +881,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 	a.SMovB32(rdna4.RegExecLo, rdna4.SImm(1))
 	a.SLshlB32(sTmp0, sRLocal, rdna4.SImm(6)) // rLocal * 64 B
 	a.VMovB32(vT0, sTmp0)
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("rwr_done")
@@ -892,7 +892,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 	a.SCmpEqU32(sIsInjWave, rdna4.SImm(0))
 	a.SCBranchSCC1("skip_iwr")
 	a.VMovB32(vT0, rdna4.SImm(0))
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("iwr_done")
@@ -916,7 +916,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 	a.VMovB32(vT4, sTmp1)
 	a.SMovB32Lit(sQuarter, bitsQuarter)
 	a.SMovB32Lit(sNegLog2E, bitsNegLog2E)
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("dst_done")
@@ -940,7 +940,7 @@ func BuildDecodeHCWriteNormDownSiLUDynRawSpec(fuseWriteNorm bool) rdna4.KernelSp
 	a.VMovB32(vT0, rdna4.SImm(0))
 	a.SLshlB32(sTmp1, 2, rdna4.SImm(2)) // wg * 4 (row 0..3)
 	a.VMovB32(vT4, sTmp1)
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("ist_done")
@@ -1021,7 +1021,7 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 		sBatchT          = 8    // 0x20
 		sWg              = 32
 		sSubID           = 14 // 0..3
-		sRow             = 15     // 0..639
+		sRow             = 15 // 0..639
 		sGScLo, sGScHi   = 16, 17
 		sGQsLo, sGQsHi   = 18, 19
 		sUScLo, sUScHi   = 20, 21
@@ -1100,17 +1100,17 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 
 	// Fall through to sgu_loop for all T=1..16 (preserves per-weight scale order for Gate B!)
 
-	a.VLshlrevB32(vXOff, rdna4.SImm(4), vLane)   // lane * 16 B
-	a.SLshlB32(sTmp0, sSubID, rdna4.SImm(11))    // subID * 2048 B
+	a.VLshlrevB32(vXOff, rdna4.SImm(4), vLane) // lane * 16 B
+	a.SLshlB32(sTmp0, sSubID, rdna4.SImm(11))  // subID * 2048 B
 	a.VAddNcU32(vSmXWr, sTmp0, vXOff)
 	a.VLshlrevB32(vRdXOff, rdna4.SImm(6), vLane) // lane * 64 B (16 F32/lane)
 
-	for i := uint32(0); i < 32; i++ {
+	for i := range uint32(32) {
 		a.VMovB32(vAccGU+i, rdna4.SImm(0))
 	}
 
 	emitLoadSmemX8 := func(tStart uint32, tag string) {
-		for p := uint32(0); p < 2; p++ {
+		for p := range uint32(2) {
 			a.SAddCoU32(sTmp0, sSubID, rdna4.SImm(tStart+p*4))
 			a.SCmpLtU32(sTmp0, sBatchT)
 			a.SCBranchSCC0(fmt.Sprintf("%s_sk%d", tag, p))
@@ -1135,9 +1135,9 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 		}
 	}
 	emitDecodeHalf := func(half uint32) {
-		for w := uint32(0); w < 2; w++ {
+		for w := range uint32(2) {
 			sw := half*2 + w
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VBfeI32(vG+w*4+k, rdna4.VReg(vCurG+sw), rdna4.SImm(k*8), rdna4.SImm(8))
 				a.VCvtF32I32(vG+w*4+k, rdna4.VReg(vG+w*4+k))
 				a.VBfeI32(vU+w*4+k, rdna4.VReg(vCurU+sw), rdna4.SImm(k*8), rdna4.SImm(8))
@@ -1153,7 +1153,7 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 		a.SMinU32(sLim, sBatchT, rdna4.SImm(tBase+8))
 		a.SSubCoU32(sLim, sLim, rdna4.SImm(tBase))
 		hOff := uint16(half * 32)
-		for dt := uint32(0); dt < 8; dt++ {
+		for dt := range uint32(8) {
 			t := tBase + dt
 			a.SCmpLeU32(sLim, rdna4.SImm(dt))
 			a.SCBranchSCC1(tag + "_done")
@@ -1162,12 +1162,12 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 			a.DSLoadB128(vX, vRdXOff, off)
 			a.DSLoadB128(vX1, vRdXOff, off+16)
 			a.SWaitDSCnt(1)
-			for p := uint32(0); p < 2; p++ {
+			for p := range uint32(2) {
 				a.VDualFmacF32(vAccGU+t*2, rdna4.VReg(vG+p*2+0), vX+p*2+0, vAccGU+t*2+1, rdna4.VReg(vU+p*2+1), vX+p*2+1)
 				a.VDualFmacF32(vAccGU+t*2, rdna4.VReg(vG+p*2+1), vX+p*2+1, vAccGU+t*2+1, rdna4.VReg(vU+p*2+0), vX+p*2+0)
 			}
 			a.SWaitDSCnt(0)
-			for p := uint32(0); p < 2; p++ {
+			for p := range uint32(2) {
 				a.VDualFmacF32(vAccGU+t*2, rdna4.VReg(vG+4+p*2+0), vX1+p*2+0, vAccGU+t*2+1, rdna4.VReg(vU+4+p*2+1), vX1+p*2+1)
 				a.VDualFmacF32(vAccGU+t*2, rdna4.VReg(vG+4+p*2+1), vX1+p*2+1, vAccGU+t*2+1, rdna4.VReg(vU+4+p*2+0), vX1+p*2+0)
 			}
@@ -1181,7 +1181,7 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 
 	a.Label("sgu_loop")
 	a.SWaitLoadCnt(0)
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		a.VMovB32(vCurG+i, rdna4.VReg(vPrefG+i))
 		a.VMovB32(vCurU+i, rdna4.VReg(vPrefU+i))
 	}
@@ -1239,7 +1239,7 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 	// Epilogue: Wave32 DPP reduce + SiLU(gSum) * uSum -> store ShHidOut[t, row]
 	a.Label("sgu_epilog")
 	a.SMovB32Lit(sNegLog2E, 0xBFB8AA3B)
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("sred_done")
@@ -1251,7 +1251,7 @@ func BuildDecodeSharedGateUpSwiGLUDynRawSpec() rdna4.KernelSpec {
 	a.SMovB32(rdna4.RegExecLo, rdna4.SImm(1))
 	a.SLshlB32(sTmp0, sRow, rdna4.SImm(2))
 	a.VMovB32(vT2, sTmp0)
-	for t := uint32(0); t < 16; t++ {
+	for t := range uint32(16) {
 		if t > 0 {
 			a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 			a.SCBranchSCC1("sst_done")

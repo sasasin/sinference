@@ -143,15 +143,15 @@ func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
 	// Format 1: Qwen3.8 XML: <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
 	if strings.HasPrefix(block, "<function=") {
 		after := block[len("<function="):]
-		gt := strings.IndexByte(after, '>')
-		if gt < 0 {
+		before, after0, ok := strings.Cut(after, ">")
+		if !ok {
 			return ToolCall{}, false
 		}
-		name := strings.TrimSpace(after[:gt])
+		name := strings.TrimSpace(before)
 		if !isValidToolName(name) {
 			return ToolCall{}, false
 		}
-		body := after[gt+1:]
+		body := after0
 		if fEnd := strings.Index(body, "</function>"); fEnd >= 0 {
 			body = body[:fEnd]
 		}
@@ -162,17 +162,17 @@ func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
 				break
 			}
 			pa := body[pStart+len("<parameter="):]
-			pgt := strings.IndexByte(pa, '>')
-			if pgt < 0 {
+			before0, after0, ok0 := strings.Cut(pa, ">")
+			if !ok0 {
 				break
 			}
-			pName := strings.TrimSpace(pa[:pgt])
-			pRest := pa[pgt+1:]
-			pEnd := strings.Index(pRest, "</parameter>")
-			if pEnd < 0 {
+			pName := strings.TrimSpace(before0)
+			pRest := after0
+			before, after, ok := strings.Cut(pRest, "</parameter>")
+			if !ok {
 				break
 			}
-			pValRaw := strings.Trim(pRest[:pEnd], "\r\n")
+			pValRaw := strings.Trim(before, "\r\n")
 			// Try parsing JSON primitive/object/array; fall back to raw string
 			var parsed any
 			if err := json.Unmarshal([]byte(pValRaw), &parsed); err == nil {
@@ -180,7 +180,7 @@ func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
 			} else {
 				args[pName] = pValRaw
 			}
-			body = pRest[pEnd+len("</parameter>"):]
+			body = after
 		}
 		b, _ := json.Marshal(args)
 		return ToolCall{

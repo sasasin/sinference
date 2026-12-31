@@ -39,7 +39,7 @@ func TestPLEHashTraps(t *testing.T) {
 		t.Fatalf("EOS as current token wrongly truncated prev2!")
 	}
 	// 2-gram heads (0..7) should match between toksC and toksD since prev1=200 & t0=248044 match
-	for h := 0; h < 8; h++ {
+	for h := range 8 {
 		if rC[h] != rD[h] {
 			t.Fatalf("2-gram head %d mismatch: %d vs %d", h, rC[h], rD[h])
 		}
@@ -55,7 +55,7 @@ func TestPLEHashTraps(t *testing.T) {
 	}
 
 	// Verify all row indices stay within each head's [offset, offset+size)
-	for h := 0; h < 16; h++ {
+	for h := range 16 {
 		lo := m.Cfg.PLEHeadOffsets[h]
 		hi := lo + m.Cfg.PLEHeadSizes[h]
 		if rC[h] < lo || rC[h] >= hi {

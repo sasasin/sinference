@@ -105,10 +105,7 @@ func GPURouterPlanIRSpec(batchT int) rdna4.KernelSpec {
 		numWaves = 8
 	}
 	maxSlots := uint32(maxT * 10)
-	logWaves := uint32(maxT)
-	if logWaves > numWaves {
-		logWaves = numWaves
-	}
+	logWaves := min(uint32(maxT), numWaves)
 
 	pcTypes := []uint32{
 		ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU64,
@@ -155,7 +152,7 @@ func GPURouterPlanIRSpec(batchT int) rdna4.KernelSpec {
 	vAlready := kb.DeclareLocal(ir.TU32, kb.C0)
 	var vLog [16]ir.LocalVar
 	if fastParallel {
-		for e := 0; e < 16; e++ {
+		for e := range 16 {
 			vLog[e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 		}
 	}
@@ -211,11 +208,11 @@ func GPURouterPlanIRSpec(batchT int) rdna4.KernelSpec {
 	emitTop10Tok := func(t ir.Val) {
 		rOffV4 := kb.IMul(t, c128)
 		var logIdx [16]ir.Val
-		for g := uint32(0); g < 4; g++ {
+		for g := range uint32(4) {
 			iv4 := kb.IAdd(lane, kb.U32(g*32))
 			v4 := kb.LoadVec4F32(routerAddr, kb.IAdd(rOffV4, iv4))
 			baseIdx := kb.Shl(iv4, kb.C2)
-			for c := uint32(0); c < 4; c++ {
+			for c := range uint32(4) {
 				e := g*4 + c
 				kb.StoreLocal(vLog[e], kb.Extract(v4, c))
 				logIdx[e] = kb.IAdd(baseIdx, kb.U32(c))
@@ -241,7 +238,7 @@ func GPURouterPlanIRSpec(batchT int) rdna4.KernelSpec {
 				kb.StoreShared(smemTopVal, outIdx, maxV)
 				kb.StoreShared(smemTokIdx, outIdx, t)
 			})
-			for e := 0; e < 16; e++ {
+			for e := range 16 {
 				cur := kb.LoadLocal(vLog[e])
 				kb.StoreLocal(vLog[e], kb.Select(kb.IEq(logIdx[e], winID), cNegInf, cur))
 			}
@@ -777,10 +774,10 @@ type WaitCPUMissPushConst struct {
 // Grid = Indirect({0|1, 1, 1}), localX = 1.
 func WaitCPUMissSpec() rdna4.KernelSpec {
 	a := rdna4.NewAsm()
-	a.SLoadB64(2, 0, 0)         // s[2:3] = DoneSeqAddr
-	a.SLoadB64(4, 0, 8)         // s[4:5] = MoEHdrAddr
+	a.SLoadB64(2, 0, 0) // s[2:3] = DoneSeqAddr
+	a.SLoadB64(4, 0, 8) // s[4:5] = MoEHdrAddr
 	a.SWaitKMCnt(0)
-	a.VMovB32(0, rdna4.SImm(0)) // v0 = byte offset 0
+	a.VMovB32(0, rdna4.SImm(0))                                     // v0 = byte offset 0
 	a.GlobalLoadB32Ex(1, 0, 4, 40, rdna4.THDefault, rdna4.ScopeDEV) // v1 = wantSeq (hdr[10])
 	a.SWaitLoadCnt(0)
 	a.VMovB32(2, rdna4.VReg(1)) // v[2:3] = {wantSeq, wantSeq} for non-clobbering CAS
@@ -1097,7 +1094,7 @@ func emitMegaQ8SmallRows(kb *KB, wAddr, xAddr, yAddr ir.Val, rows, cols uint32, 
 			x1 := make([]ir.Val, batchT)
 			x2 := make([]ir.Val, batchT)
 			x3 := make([]ir.Val, batchT)
-			for t := 0; t < batchT; t++ {
+			for t := range batchT {
 				xIdx := idx
 				if t > 0 {
 					xIdx = kb.IAdd(idx, kb.IMul(kb.U32(uint32(t)), colsV4))
@@ -1114,7 +1111,7 @@ func emitMegaQ8SmallRows(kb *KB, wAddr, xAddr, yAddr ir.Val, rows, cols uint32, 
 				q1 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C8, kb.C8))
 				q2 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C16, kb.C8))
 				q3 := kb.S32ToF32(kb.BitFieldSExtract(qWord, c24, kb.C8))
-				for t := 0; t < batchT; t++ {
+				for t := range batchT {
 					bs := kb.FMul(q0, x0[t])
 					bs = kb.FMA(q1, x1[t], bs)
 					bs = kb.FMA(q2, x2[t], bs)
@@ -1126,7 +1123,7 @@ func emitMegaQ8SmallRows(kb *KB, wAddr, xAddr, yAddr ir.Val, rows, cols uint32, 
 		})
 
 		for r := 0; r < rowsPerWG; r++ {
-			for t := 0; t < batchT; t++ {
+			for t := range batchT {
 				subS := kb.SubgroupFAdd(partials[r*batchT+t])
 				kb.If(kb.IEq(lane, kb.C0), func() {
 					kb.StoreShared(smemF32, kb.IAdd(kb.U32(uint32(t*4)), subID), subS)
@@ -1134,7 +1131,7 @@ func emitMegaQ8SmallRows(kb *KB, wAddr, xAddr, yAddr ir.Val, rows, cols uint32, 
 			}
 			kb.WorkgroupBarrier()
 			kb.If(kb.IEq(lid, kb.C0), func() {
-				for t := 0; t < batchT; t++ {
+				for t := range batchT {
 					base := uint32(t * 4)
 					tot := kb.FAdd(
 						kb.FAdd(kb.LoadShared(smemF32, kb.U32(base)), kb.LoadShared(smemF32, kb.U32(base+1))),
@@ -1166,7 +1163,7 @@ func emitMegaBF16MatVec(kb *KB, wAddr, xAddr, yAddr ir.Val, rows, cols uint32, b
 		kb.ForU32(relWG, cRows, wgCount, func(row ir.Val) {
 			rowBase := kb.IAddU64(wAddr, kb.IMulU64(kb.U32ToU64(row), rowBytes))
 			initAccs := make([]ir.Val, batchT)
-			for t := 0; t < batchT; t++ {
+			for t := range batchT {
 				initAccs[t] = kb.CF0
 			}
 			partials := kb.ForU32AccumN(lid, colsV4, c128, initAccs, func(v4Idx ir.Val, accs []ir.Val) []ir.Val {
@@ -1178,7 +1175,7 @@ func emitMegaBF16MatVec(kb *KB, wAddr, xAddr, yAddr ir.Val, rows, cols uint32, b
 				f2 := kb.UnpackBF16Low(w23)
 				f3 := kb.UnpackBF16High(w23)
 				out := make([]ir.Val, batchT)
-				for t := 0; t < batchT; t++ {
+				for t := range batchT {
 					xIdx := v4Idx
 					if t > 0 {
 						xIdx = kb.IAdd(v4Idx, kb.IMul(kb.U32(uint32(t)), colsV4))
@@ -1191,7 +1188,7 @@ func emitMegaBF16MatVec(kb *KB, wAddr, xAddr, yAddr ir.Val, rows, cols uint32, b
 				}
 				return out
 			})
-			for t := 0; t < batchT; t++ {
+			for t := range batchT {
 				subS := kb.SubgroupFAdd(partials[t])
 				kb.If(kb.IEq(lane, kb.C0), func() {
 					kb.StoreShared(smemF32, kb.IAdd(kb.U32(uint32(t*4)), subID), subS)
@@ -1199,7 +1196,7 @@ func emitMegaBF16MatVec(kb *KB, wAddr, xAddr, yAddr ir.Val, rows, cols uint32, b
 			}
 			kb.WorkgroupBarrier()
 			kb.If(kb.IEq(lid, kb.C0), func() {
-				for t := 0; t < batchT; t++ {
+				for t := range batchT {
 					base := uint32(t * 4)
 					tot := kb.FAdd(
 						kb.FAdd(kb.LoadShared(smemF32, kb.U32(base)), kb.LoadShared(smemF32, kb.U32(base+1))),
@@ -1240,7 +1237,7 @@ func emitMegaHCUpMixLDS(kb *KB, wUpAddr, loAddr, xnAddr, xAddr, xHostAddr ir.Val
 	stride := kb.Shl(numWGs, kb.C2)
 
 	kb.ForU32(startD, cD, stride, func(d ir.Val) {
-		for t := 0; t < batchT; t++ {
+		for t := range batchT {
 			kb.StoreLocal(vMix[t], kb.CF0)
 		}
 		kb.ForU32(kb.C0, kb.C4, kb.C1, func(c ir.Val) {
@@ -1249,7 +1246,7 @@ func emitMegaHCUpMixLDS(kb *KB, wUpAddr, loAddr, xnAddr, xAddr, xHostAddr ir.Val
 			qsB := kb.IAddU64(rb, scaleBytes)
 
 			initAccs := make([]ir.Val, batchT)
-			for t := 0; t < batchT; t++ {
+			for t := range batchT {
 				initAccs[t] = kb.CF0
 			}
 			partials := kb.ForU32AccumN(bLane, nb, kb.C4, initAccs, func(b ir.Val, accs []ir.Val) []ir.Val {
@@ -1261,7 +1258,7 @@ func emitMegaHCUpMixLDS(kb *KB, wUpAddr, loAddr, xnAddr, xAddr, xHostAddr ir.Val
 				q2 := kb.S32ToF32(kb.BitFieldSExtract(qWord, kb.C16, kb.C8))
 				q3 := kb.S32ToF32(kb.BitFieldSExtract(qWord, c24, kb.C8))
 				out := make([]ir.Val, batchT)
-				for t := 0; t < batchT; t++ {
+				for t := range batchT {
 					xIdx := idx
 					if t > 0 {
 						xIdx = kb.IAdd(idx, kb.IMul(kb.U32(uint32(t)), colsV4))
@@ -1275,7 +1272,7 @@ func emitMegaHCUpMixLDS(kb *KB, wUpAddr, loAddr, xnAddr, xAddr, xHostAddr ir.Val
 				}
 				return out
 			})
-			for t := 0; t < batchT; t++ {
+			for t := range batchT {
 				upVal := kb.SubgroupFAdd(partials[t])
 				kb.If(kb.IEq(lane, kb.C0), func() {
 					xnIdx := kb.IAdd(kb.U32(uint32(t)*10240), row)
@@ -1285,7 +1282,7 @@ func emitMegaHCUpMixLDS(kb *KB, wUpAddr, loAddr, xnAddr, xAddr, xHostAddr ir.Val
 			}
 		})
 		kb.If(kb.IEq(lane, kb.C0), func() {
-			for t := 0; t < batchT; t++ {
+			for t := range batchT {
 				xIdx := d
 				if t > 0 {
 					xIdx = kb.IAdd(d, kb.U32(uint32(t)*D))
@@ -1328,11 +1325,11 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 		wRow := kb.IAddU64(wRouterAddr, kb.IMulU64(kb.U32ToU64(row), rowBytesF32))
 		isShWave := kb.IEq(row, kb.C0)
 
-		for t := 0; t < batchT; t++ {
+		for t := range batchT {
 			kb.StoreLocal(vShAcc[t], kb.CF0)
 		}
 		initAccs := make([]ir.Val, batchT)
-		for t := 0; t < batchT; t++ {
+		for t := range batchT {
 			initAccs[t] = kb.CF0
 		}
 		partials := kb.ForU32AccumN(kb.C0, c10, kb.C1, initAccs, func(tile ir.Val, accs []ir.Val) []ir.Val {
@@ -1341,7 +1338,7 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 
 			curAccs := make([]ir.Val, batchT)
 			copy(curAccs, accs)
-			for half := uint32(0); half < 2; half++ {
+			for half := range uint32(2) {
 				locV4 := lane
 				if half == 1 {
 					locV4 = kb.IAdd(lane, kb.C32)
@@ -1349,7 +1346,7 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 				wv := kb.LoadVec4F32(wRow, kb.IAdd(tileBaseV4, locV4))
 				f0, f1, f2, f3 := kb.Extract(wv, 0), kb.Extract(wv, 1), kb.Extract(wv, 2), kb.Extract(wv, 3)
 
-				for t := 0; t < batchT; t++ {
+				for t := range batchT {
 					sIdx := locV4
 					if t > 0 {
 						sIdx = kb.IAdd(locV4, kb.U32(uint32(t*64)))
@@ -1363,7 +1360,7 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 				kb.If(isShWave, func() {
 					wsh := kb.LoadVec4F32(wShDotAddr, kb.IAdd(tileBaseV4, locV4))
 					s0, s1, s2, s3 := kb.Extract(wsh, 0), kb.Extract(wsh, 1), kb.Extract(wsh, 2), kb.Extract(wsh, 3)
-					for t := 0; t < batchT; t++ {
+					for t := range batchT {
 						sIdx := locV4
 						if t > 0 {
 							sIdx = kb.IAdd(locV4, kb.U32(uint32(t*64)))
@@ -1380,7 +1377,7 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 			return curAccs
 		})
 
-		for t := 0; t < batchT; t++ {
+		for t := range batchT {
 			sum := kb.SubgroupFAdd(partials[t])
 			kb.If(kb.IEq(lane, kb.C0), func() {
 				yIdx := row
@@ -1391,7 +1388,7 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 			})
 		}
 		kb.If(isShWave, func() {
-			for t := 0; t < batchT; t++ {
+			for t := range batchT {
 				sum := kb.SubgroupFAdd(kb.LoadLocal(vShAcc[t]))
 				kb.If(kb.IEq(lane, kb.C0), func() {
 					kb.StoreF32(shDotOutAddr, kb.U32(uint32(t)), sum)
@@ -1436,7 +1433,7 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 				cur := make([]ir.Val, 4*batchT)
 				copy(cur, accs)
 
-				for bStep := uint32(0); bStep < 2; bStep++ {
+				for bStep := range uint32(2) {
 					locB := bLane
 					if bStep == 1 {
 						locB = kb.IAdd(bLane, kb.C4)
@@ -1449,7 +1446,7 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 					x1 := make([]ir.Val, batchT)
 					x2 := make([]ir.Val, batchT)
 					x3 := make([]ir.Val, batchT)
-					for t := 0; t < batchT; t++ {
+					for t := range batchT {
 						sIdx := locIdx
 						if t > 0 {
 							sIdx = kb.IAdd(locIdx, kb.U32(uint32(t*64)))
@@ -1474,7 +1471,7 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 
 						gOut := make([]ir.Val, batchT)
 						uOut := make([]ir.Val, batchT)
-						for t := 0; t < batchT; t++ {
+						for t := range batchT {
 							gs := kb.FMul(gq0, x0[t])
 							gs = kb.FMA(gq1, x1[t], gs)
 							gs = kb.FMA(gq2, x2[t], gs)
@@ -1501,12 +1498,12 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 					kb.If(hasR2, func() {
 						gIn2 := make([]ir.Val, batchT)
 						uIn2 := make([]ir.Val, batchT)
-						for t := 0; t < batchT; t++ {
+						for t := range batchT {
 							gIn2[t] = kb.LoadLocal(vShAcc[t])
 							uIn2[t] = kb.LoadLocal(vShAcc[batchT+t])
 						}
 						g2, u2 := stepRow(gSc2, gQs2, uSc2, uQs2, gIn2, uIn2)
-						for t := 0; t < batchT; t++ {
+						for t := range batchT {
 							kb.StoreLocal(vShAcc[t], g2[t])
 							kb.StoreLocal(vShAcc[batchT+t], u2[t])
 						}
@@ -1517,7 +1514,7 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 			})
 
 			emitWriteRow := func(row ir.Val, gParts, uParts []ir.Val) {
-				for t := 0; t < batchT; t++ {
+				for t := range batchT {
 					gSum := kb.SubgroupFAdd(gParts[t])
 					uSum := kb.SubgroupFAdd(uParts[t])
 					kb.If(kb.IEq(lane, kb.C0), func() {
@@ -1534,7 +1531,7 @@ func emitMegaRouterAndSharedTiled(kb *KB, xAddr, wRouterAddr, routerOutAddr, wSh
 			kb.If(hasR2, func() {
 				g2 := make([]ir.Val, batchT)
 				u2 := make([]ir.Val, batchT)
-				for t := 0; t < batchT; t++ {
+				for t := range batchT {
 					g2[t] = kb.LoadLocal(vShAcc[t])
 					u2[t] = kb.LoadLocal(vShAcc[batchT+t])
 				}

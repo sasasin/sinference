@@ -46,8 +46,8 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 	smemG := kb.DeclareSharedF32(128)
 
 	var regS [4][8]ir.LocalVar
-	for ks := 0; ks < 4; ks++ {
-		for e := 0; e < 8; e++ {
+	for ks := range 4 {
+		for e := range 8 {
 			regS[ks][e] = kb.DeclareLocal(ir.TF32, kb.CF0)
 		}
 	}
@@ -83,9 +83,9 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 	sColLoc := kb.IAdd(kb.Shl(subN, kb.C4), rnLane)
 	sColPair := kb.Shr(sColLoc, kb.C1)
 	sColGlob := kb.IAdd(vCol0, sColLoc)
-	for ks := uint32(0); ks < 4; ks++ {
+	for ks := range uint32(4) {
 		kBase := kb.IAdd(kb.U32(ks*32), kb.IAdd(kb.Shl(subK, kb.C4), rmBase))
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			ki := kb.IAdd(kBase, kb.U32(e))
 			kb.StoreLocal(regS[ks][e], kb.LoadF32(stateAddr, kb.IAdd(sBase, kb.IAdd(kb.Shl(ki, kb.C7), sColGlob))))
 		}
@@ -109,9 +109,9 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 		sHistV4Off := kb.Shl(hcIdx, kb.U32(11))
 
 		// 1. Stage S_c -> smemS + load G + load U_tilde
-		for ks := uint32(0); ks < 4; ks++ {
+		for ks := range uint32(4) {
 			kBase := kb.IAdd(kb.U32(ks*32), kb.IAdd(kb.Shl(subK, kb.C4), rmBase))
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				c0 := kb.ClampF16(kb.LoadLocal(regS[ks][e]))
 				c1 := kb.SubgroupShuffleXor(c0, kb.C1)
 				pk := kb.PackHalf2x16(c0, c1)
@@ -130,7 +130,7 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 			ri := kb.IAdd(uRow0, kb.U32(rStep))
 			utV4 := kb.LoadVec4U32(uAddr, kb.IAdd(chunkV4Off, kb.IAdd(kb.Shl(ri, kb.C4), kb.IAdd(vBlkV4Off, uColV4))))
 			smB := kb.IAdd(kb.IMul(ri, c18), uColU32)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemU, kb.IAdd(smB, kb.U32(wi)), kb.Extract(utV4, wi))
 			}
 		}
@@ -153,17 +153,17 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 		loadWStrip := func(ks uint32) [2]ir.Val {
 			kV4Off := kb.U32(ks * 4)
 			var wv [2]ir.Val
-			for rIdx := uint32(0); rIdx < 2; rIdx++ {
+			for rIdx := range uint32(2) {
 				ri := kb.IAdd(uRow0, kb.U32(rIdx*32))
 				wv[rIdx] = kb.LoadVec4U32(wAddr, kb.IAdd(chunkV4Off, kb.IAdd(kb.Shl(ri, kb.C4), kb.IAdd(kV4Off, uColV4))))
 			}
 			return wv
 		}
 		commitWStrip := func(wv [2]ir.Val) {
-			for rIdx := uint32(0); rIdx < 2; rIdx++ {
+			for rIdx := range uint32(2) {
 				ri := kb.IAdd(uRow0, kb.U32(rIdx*32))
 				smB := kb.IAdd(kb.IMul(ri, c18), uColU32)
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					kb.StoreShared(smemWK, kb.IAdd(smB, kb.U32(wi)), kb.Extract(wv[rIdx], wi))
 				}
 			}
@@ -172,12 +172,12 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 		kb.WorkgroupBarrier()
 		ws0 := kb.WMMAZero(ir.TMatC_F32)
 		ws1 := kb.WMMAZero(ir.TMatC_F32)
-		for ks := uint32(0); ks < 4; ks++ {
+		for ks := range uint32(4) {
 			var nextW [2]ir.Val
 			if ks+1 < 4 {
 				nextW = loadWStrip(ks + 1)
 			}
-			for kk := uint32(0); kk < 2; kk++ {
+			for kk := range uint32(2) {
 				mA := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemWK, kb.IAdd(kb.IMul(mRowBase, c18), kb.U32(kk*8)), c18, ir.WMMARowMajor)
 				sOff := (ks*32 + kk*16) * 18
 				mB0 := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemS, kb.U32(sOff), c18, ir.WMMARowMajor)
@@ -196,9 +196,9 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 		gEnd := kb.LoadShared(smemG, kb.U32(63))
 		decEnd := kb.Exp(gEnd)
 		wsTiles := [2]ir.Val{ws0, ws1}
-		for nt := uint32(0); nt < 2; nt++ {
+		for nt := range uint32(2) {
 			colPair := kb.IAdd(kb.U32(nt*8), kb.Shr(rnLane, kb.C1))
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				ri := kb.IAdd(mRowBase, kb.IAdd(rmBase, kb.U32(e)))
 				uIdx := kb.IAdd(kb.IMul(ri, c18), colPair)
 				pkOld := kb.LoadShared(smemU, uIdx)
@@ -238,7 +238,7 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 			loadKF16Strip := func(ks uint32) [2]ir.Val {
 				kF16Off := kb.IAdd(kHeadF16Off, kb.U32(ks*4))
 				var kv [2]ir.Val
-				for rIdx := uint32(0); rIdx < 2; rIdx++ {
+				for rIdx := range uint32(2) {
 					ri := kb.IAdd(uRow0, kb.U32(rIdx*32))
 					ti := kb.IAdd(t0, ri)
 					tiSafe := kb.Select(kb.ULt(ti, T), ti, kb.C0)
@@ -247,11 +247,11 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 				return kv
 			}
 			commitKF16Strip := func(kv [2]ir.Val) {
-				for rIdx := uint32(0); rIdx < 2; rIdx++ {
+				for rIdx := range uint32(2) {
 					ri := kb.IAdd(uRow0, kb.U32(rIdx*32))
 					kDec := kb.LoadShared(smemG, kb.IAdd(ri, c64))
 					smB := kb.IAdd(kb.IMul(ri, c18), uColU32)
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						pk := kb.Extract(kv[rIdx], wi)
 						k0 := kb.ClampF16(kb.FMul(kb.UnpackFP16Low(pk), kDec))
 						k1 := kb.ClampF16(kb.FMul(kb.UnpackFP16High(pk), kDec))
@@ -261,18 +261,18 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 			}
 			commitKF16Strip(loadKF16Strip(0))
 			kb.WorkgroupBarrier()
-			for ks := uint32(0); ks < 4; ks++ {
+			for ks := range uint32(4) {
 				var nextK [2]ir.Val
 				if ks+1 < 4 {
 					nextK = loadKF16Strip(ks + 1)
 				}
 				dS := kb.WMMAZero(ir.TMatC_F32)
-				for ts := uint32(0); ts < 4; ts++ {
+				for ts := range uint32(4) {
 					mA := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemWK, kb.IAdd(kb.U32(ts*16*18), kRowOffU32), c18, ir.WMMAColMajor)
 					mB := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemU, kb.IAdd(kb.U32(ts*16*18), uColOffU32), c18, ir.WMMARowMajor)
 					dS = kb.WMMAMulAdd(mA, mB, dS)
 				}
-				for e := uint32(0); e < 8; e++ {
+				for e := range uint32(8) {
 					dv := kb.WMMAExtract(dS, e)
 					kb.StoreLocal(regS[ks][e], kb.FMA(kb.LoadLocal(regS[ks][e]), decEnd, dv))
 				}
@@ -283,7 +283,7 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 				}
 			}
 		} else {
-			for ks := uint32(0); ks < 4; ks++ {
+			for ks := range uint32(4) {
 				kV4Off := kb.IAdd(kHeadV4Off, kb.U32(ks*8))
 				kF16Off := kb.IAdd(kHeadF16Off, kb.U32(ks*4))
 				kb.IfElse(qkvIsF16, func() {
@@ -294,7 +294,7 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 						kv := kb.LoadVec4U32(qkvAddr, kb.IAdd(kb.IMul(tiSafe, c1280), kb.IAdd(kF16Off, uColV4)))
 						kDec := kb.LoadShared(smemG, kb.IAdd(ri, c64))
 						smB := kb.IAdd(kb.IMul(ri, c18), uColU32)
-						for wi := uint32(0); wi < 4; wi++ {
+						for wi := range uint32(4) {
 							pk := kb.Extract(kv, wi)
 							k0 := kb.ClampF16(kb.FMul(kb.UnpackFP16Low(pk), kDec))
 							k1 := kb.ClampF16(kb.FMul(kb.UnpackFP16High(pk), kDec))
@@ -319,12 +319,12 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 				})
 				kb.WorkgroupBarrier()
 				dS := kb.WMMAZero(ir.TMatC_F32)
-				for ts := uint32(0); ts < 4; ts++ {
+				for ts := range uint32(4) {
 					mA := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemWK, kb.IAdd(kb.U32(ts*16*18), kRowOffU32), c18, ir.WMMAColMajor)
 					mB := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemU, kb.IAdd(kb.U32(ts*16*18), uColOffU32), c18, ir.WMMARowMajor)
 					dS = kb.WMMAMulAdd(mA, mB, dS)
 				}
-				for e := uint32(0); e < 8; e++ {
+				for e := range uint32(8) {
 					dv := kb.WMMAExtract(dS, e)
 					kb.StoreLocal(regS[ks][e], kb.FMA(kb.LoadLocal(regS[ks][e]), decEnd, dv))
 				}
@@ -334,9 +334,9 @@ func gdnChunkStateSpec(name string, forceF16QKV bool) rdna4.KernelSpec {
 	})
 
 	// Store final F32 state S[h] ONCE
-	for ks := uint32(0); ks < 4; ks++ {
+	for ks := range uint32(4) {
 		kBase := kb.IAdd(kb.U32(ks*32), kb.IAdd(kb.Shl(subK, kb.C4), rmBase))
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			ki := kb.IAdd(kBase, kb.U32(e))
 			kb.StoreF32(stateAddr, kb.IAdd(sBase, kb.IAdd(kb.Shl(ki, kb.C7), sColGlob)), kb.LoadLocal(regS[ks][e]))
 		}
@@ -453,7 +453,7 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 			tiSafe := kb.Select(ok, ti, kb.C0)
 			qv := kb.Select(ok, kb.LoadVec4U32(qkvAddr, kb.IAdd(kb.IMul(tiSafe, c1280), kb.IAdd(qHeadF16Off, suColV4))), cV4Zero)
 			smB := kb.IAdd(kb.IMul(ri, c66), suColU32)
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemQ, kb.IAdd(smB, kb.U32(wi)), kb.Extract(qv, wi))
 			}
 		}
@@ -466,7 +466,7 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 				tiSafe := kb.Select(ok, ti, kb.C0)
 				qv := kb.Select(ok, kb.LoadVec4U32(qkvAddr, kb.IAdd(kb.IMul(tiSafe, c1280), kb.IAdd(qHeadF16Off, suColV4))), cV4Zero)
 				smB := kb.IAdd(kb.IMul(ri, c66), suColU32)
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					kb.StoreShared(smemQ, kb.IAdd(smB, kb.U32(wi)), kb.Extract(qv, wi))
 				}
 			}
@@ -503,18 +503,18 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 	qk1 := kb.WMMAZero(ir.TMatC_F32)
 	if forceF16Path {
 		storeKV4 := func(kv ir.Val) {
-			for wi := uint32(0); wi < 4; wi++ {
+			for wi := range uint32(4) {
 				kb.StoreShared(smemB, kb.IAdd(kfSmBase, kb.U32(wi)), kb.Extract(kv, wi))
 			}
 		}
 		storeKV4(kb.Select(kfOk, kb.LoadVec4U32(qkvAddr, kfRowBase), cV4Zero))
 		kb.WorkgroupBarrier()
-		for kh := uint32(0); kh < 4; kh++ {
+		for kh := range uint32(4) {
 			var nextK ir.Val
 			if kh+1 < 4 {
 				nextK = kb.Select(kfOk, kb.LoadVec4U32(qkvAddr, kb.IAdd(kfRowBase, kb.U32((kh+1)*4))), cV4Zero)
 			}
-			for ks := uint32(0); ks < 2; ks++ {
+			for ks := range uint32(2) {
 				mA := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemQ, kb.IAdd(qWaveRowBase, kb.U32(kh*16+ks*8)), c66, ir.WMMARowMajor)
 				mB0 := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, kb.IAdd(kb.IMul(kb.Shl(waveV, kb.C5), c18), kb.U32(ks*8)), c18, ir.WMMAColMajor)
 				mB1 := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, kb.IAdd(kb.IMul(kb.IAdd(kb.Shl(waveV, kb.C5), c16), c18), kb.U32(ks*8)), c18, ir.WMMAColMajor)
@@ -528,11 +528,11 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 			}
 		}
 	} else {
-		for kh := uint32(0); kh < 4; kh++ {
+		for kh := range uint32(4) {
 			kV4Off := kb.IAdd(kHeadV4Off, kb.U32(kh*8))
 			kb.IfElse(qkvIsF16, func() {
 				kv := kb.Select(kfOk, kb.LoadVec4U32(qkvAddr, kb.IAdd(kfRowBase, kb.U32(kh*4))), cV4Zero)
-				for wi := uint32(0); wi < 4; wi++ {
+				for wi := range uint32(4) {
 					kb.StoreShared(smemB, kb.IAdd(kfSmBase, kb.U32(wi)), kb.Extract(kv, wi))
 				}
 			}, func() {
@@ -550,7 +550,7 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 				}
 			})
 			kb.WorkgroupBarrier()
-			for ks := uint32(0); ks < 2; ks++ {
+			for ks := range uint32(2) {
 				mA := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemQ, kb.IAdd(qWaveRowBase, kb.U32(kh*16+ks*8)), c66, ir.WMMARowMajor)
 				mB0 := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, kb.IAdd(kb.IMul(kb.Shl(waveV, kb.C5), c18), kb.U32(ks*8)), c18, ir.WMMAColMajor)
 				mB1 := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, kb.IAdd(kb.IMul(kb.IAdd(kb.Shl(waveV, kb.C5), c16), c18), kb.U32(ks*8)), c18, ir.WMMAColMajor)
@@ -562,11 +562,11 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 	}
 
 	qkTiles := [2]ir.Val{qk0, qk1}
-	for nt := uint32(0); nt < 2; nt++ {
+	for nt := range uint32(2) {
 		j := kb.IAdd(kb.Shl(waveV, kb.C5), kb.IAdd(kb.U32(nt*16), rnLane))
 		gj := kb.LoadShared(smemG, j)
 		jPair := kb.Shr(j, kb.C1)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			i := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 			gi := kb.LoadShared(smemG, i)
 			keep := kb.UGe(i, j)
@@ -590,20 +590,20 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 		kb.WMMAZero(ir.TMatC_F32), kb.WMMAZero(ir.TMatC_F32),
 	}
 	storeStripB := func(v4 ir.Val) {
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			kb.StoreShared(smemB, kb.IAdd(suSmBase, kb.U32(wi)), kb.Extract(v4, wi))
 		}
 	}
 	storeStripB(kb.LoadVec4U32(sHistAddr, kb.IAdd(sHistV4Off, kb.IAdd(kb.Shl(suRow, kb.C4), suColV4))))
 	kb.WorkgroupBarrier()
-	for strip := uint32(0); strip < 8; strip++ {
+	for strip := range uint32(8) {
 		var nextS ir.Val
 		if strip+1 < 8 {
 			kRowN := kb.IAdd(kb.U32((strip+1)*16), suRow)
 			nextS = kb.LoadVec4U32(sHistAddr, kb.IAdd(sHistV4Off, kb.IAdd(kb.Shl(kRowN, kb.C4), suColV4)))
 		}
 		mA := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemQ, kb.IAdd(qWaveRowBase, kb.U32(strip*8)), c66, ir.WMMARowMajor)
-		for nt := uint32(0); nt < 4; nt++ {
+		for nt := range uint32(4) {
 			mB := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, kb.IAdd(vHalfU32, kb.U32(nt*8)), c66, ir.WMMARowMajor)
 			oi[nt] = kb.WMMAMulAdd(mA, mB, oi[nt])
 		}
@@ -616,13 +616,13 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 
 	uPref0 := kb.LoadVec4U32(uAddr, kb.IAdd(chunkV4Off, kb.IAdd(kb.Shl(suRow, kb.C4), suColV4)))
 	var expG [8]ir.Val
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 		expG[e] = kb.Exp(kb.LoadShared(smemG, ri))
 	}
 	var oReg [4][8]ir.Val
-	for nt := uint32(0); nt < 4; nt++ {
-		for e := uint32(0); e < 8; e++ {
+	for nt := range uint32(4) {
+		for e := range uint32(8) {
 			oReg[nt][e] = kb.FMul(kb.WMMAExtract(oi[nt], e), expG[e])
 		}
 	}
@@ -635,14 +635,14 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 	mWaveRowBase := kb.IMul(kb.Shl(waveR, kb.C4), c34)
 	storeStripB(uPref0)
 	kb.WorkgroupBarrier()
-	for strip := uint32(0); strip < 4; strip++ {
+	for strip := range uint32(4) {
 		var nextU ir.Val
 		if strip+1 < 4 {
 			uRowN := kb.IAdd(kb.U32((strip+1)*16), suRow)
 			nextU = kb.LoadVec4U32(uAddr, kb.IAdd(chunkV4Off, kb.IAdd(kb.Shl(uRowN, kb.C4), suColV4)))
 		}
 		mA := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemM, kb.IAdd(mWaveRowBase, kb.U32(strip*8)), c34, ir.WMMARowMajor)
-		for nt := uint32(0); nt < 4; nt++ {
+		for nt := range uint32(4) {
 			mB := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, kb.IAdd(vHalfU32, kb.U32(nt*8)), c66, ir.WMMARowMajor)
 			oa[nt] = kb.WMMAMulAdd(mA, mB, oa[nt])
 		}
@@ -655,10 +655,10 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 
 	// 5. RMSNorm * normW * sigmoid(Z)
 	isRowLeader := kb.IEq(rnLane, kb.C0)
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 		sq4 := kb.CF0
-		for nt := uint32(0); nt < 4; nt++ {
+		for nt := range uint32(4) {
 			v := kb.FMul(kb.FAdd(oReg[nt][e], kb.WMMAExtract(oa[nt], e)), cfInvSqrt128)
 			oReg[nt][e] = v
 			sq4 = kb.FMA(v, v, sq4)
@@ -674,7 +674,7 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 
 	hOff128 := kb.Shl(h, kb.C7)
 	hOff64 := kb.Shl(h, kb.C6)
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 		ti := kb.IAdd(t0, ri)
 		tOk := kb.ULt(ti, T)
@@ -683,7 +683,7 @@ func gdnChunkOutNormSpec(name string, forceF16Path bool) rdna4.KernelSpec {
 		invRMS := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FMul(totSq, cfInv128), cfEps)))
 		zRowBase := kb.IAdd(kb.IMul(kb.Select(tOk, ti, kb.C0), c6144), hOff128)
 		f16RowBase := kb.IAdd(kb.IMul(kb.Select(tOk, ti, kb.C0), c3072), hOff64)
-		for nt := uint32(0); nt < 4; nt++ {
+		for nt := range uint32(4) {
 			d := kb.IAdd(vHalfD, kb.IAdd(kb.U32(nt*16), rnLane))
 			zIdx := kb.IAdd(zRowBase, d)
 			var zf ir.Val
@@ -989,10 +989,10 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 
 	var vQK [2]ir.LocalVar
 	var vOI [4]ir.LocalVar
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		vQK[i] = kb.DeclareLocal(ir.TMatC_F32, kb.WMMAZero(ir.TMatC_F32))
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		vOI[i] = kb.DeclareLocal(ir.TMatC_F32, kb.WMMAZero(ir.TMatC_F32))
 	}
 
@@ -1035,7 +1035,7 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 	vHalfD := kb.Shl(waveV, kb.C6)
 
 	var nw [4]ir.Val
-	for nt := uint32(0); nt < 4; nt++ {
+	for nt := range uint32(4) {
 		d := kb.IAdd(vHalfD, kb.IAdd(kb.U32(nt*16), rnLane))
 		nw[nt] = kb.LoadF32(normWAddr, d)
 	}
@@ -1063,7 +1063,7 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 	mWaveRowBase := kb.IMul(kb.Shl(waveR, kb.C4), c34)
 
 	storeV4To := func(arr ir.SharedArray, base, v4 ir.Val) {
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			kb.StoreShared(arr, kb.IAdd(base, kb.U32(wi)), kb.Extract(v4, wi))
 		}
 	}
@@ -1094,7 +1094,7 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 		emitQKStrip := func() {
 			c0 := kb.LoadLocal(vQK[0])
 			c1 := kb.LoadLocal(vQK[1])
-			for ks := uint32(0); ks < 2; ks++ {
+			for ks := range uint32(2) {
 				mA := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemM, kb.IAdd(q18WaveRowBase, kb.U32(ks*8)), c18, ir.WMMARowMajor)
 				mB0 := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, kb.IAdd(kb.IMul(kb.Shl(waveV, kb.C5), c18), kb.U32(ks*8)), c18, ir.WMMAColMajor)
 				mB1 := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, kb.IAdd(kb.IMul(kb.IAdd(kb.Shl(waveV, kb.C5), c16), c18), kb.U32(ks*8)), c18, ir.WMMAColMajor)
@@ -1118,11 +1118,11 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 		kb.WorkgroupBarrier()
 
 		qkTiles := [2]ir.Val{kb.LoadLocal(vQK[0]), kb.LoadLocal(vQK[1])}
-		for nt := uint32(0); nt < 2; nt++ {
+		for nt := range uint32(2) {
 			j := kb.IAdd(kb.Shl(waveV, kb.C5), kb.IAdd(kb.U32(nt*16), rnLane))
 			gj := kb.LoadShared(smemG, j)
 			jPair := kb.Shr(j, kb.C1)
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				i := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 				gi := kb.LoadShared(smemG, i)
 				keep := kb.UGe(i, j)
@@ -1144,7 +1144,7 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 			q1 := kb.Select(kfOk, kb.LoadU32(qkvAddr, kb.IAdd(off, kb.C1)), kb.C0)
 			return q0, q1
 		}
-		for nt := 0; nt < 4; nt++ {
+		for nt := range 4 {
 			kb.StoreLocal(vOI[nt], kb.WMMAZero(ir.TMatC_F32))
 		}
 		q0Init, q1Init := loadQ16Dyn(kb.C0)
@@ -1154,7 +1154,7 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 		kb.WorkgroupBarrier()
 		emitOIStrip := func() {
 			mA := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemQ16, q10WaveRowBase, c10, ir.WMMARowMajor)
-			for nt := uint32(0); nt < 4; nt++ {
+			for nt := range uint32(4) {
 				mB := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, kb.IAdd(vHalfU32, kb.U32(nt*8)), c66, ir.WMMARowMajor)
 				kb.StoreLocal(vOI[nt], kb.WMMAMulAdd(mA, mB, kb.LoadLocal(vOI[nt])))
 			}
@@ -1175,14 +1175,14 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 
 		uPref0 := kb.LoadVec4U32NT(uAddr, kb.IAdd(chunkV4Off, kb.IAdd(kb.Shl(suRow, kb.C4), suColV4)))
 		var expG [8]ir.Val
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 			expG[e] = kb.Exp(kb.LoadShared(smemG, ri))
 		}
 		var oReg [4][8]ir.Val
-		for nt := uint32(0); nt < 4; nt++ {
+		for nt := range uint32(4) {
 			oiVal := kb.LoadLocal(vOI[nt])
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				oReg[nt][e] = kb.FMul(kb.WMMAExtract(oiVal, e), expG[e])
 			}
 		}
@@ -1194,14 +1194,14 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 		}
 		storeV4To(smemB, suSmBase, uPref0)
 		kb.WorkgroupBarrier()
-		for strip := uint32(0); strip < 4; strip++ {
+		for strip := range uint32(4) {
 			var nextU ir.Val
 			if strip+1 < 4 {
 				uRowN := kb.IAdd(kb.U32((strip+1)*16), suRow)
 				nextU = kb.LoadVec4U32NT(uAddr, kb.IAdd(chunkV4Off, kb.IAdd(kb.Shl(uRowN, kb.C4), suColV4)))
 			}
 			mA := kb.WMMALoadSharedU32AsF16(ir.TMatA_F16, smemM, kb.IAdd(mWaveRowBase, kb.U32(strip*8)), c34, ir.WMMARowMajor)
-			for nt := uint32(0); nt < 4; nt++ {
+			for nt := range uint32(4) {
 				mB := kb.WMMALoadSharedU32AsF16(ir.TMatB_F16, smemB, kb.IAdd(vHalfU32, kb.U32(nt*8)), c66, ir.WMMARowMajor)
 				oa[nt] = kb.WMMAMulAdd(mA, mB, oa[nt])
 			}
@@ -1214,10 +1214,10 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 		kb.WorkgroupBarrier()
 
 		// 5. RMSNorm * normW * sigmoid(Z) -> FP16-rounded values
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 			sq4 := kb.CF0
-			for nt := uint32(0); nt < 4; nt++ {
+			for nt := range uint32(4) {
 				v := kb.FMul(kb.FAdd(oReg[nt][e], kb.WMMAExtract(oa[nt], e)), cfInvSqrt128)
 				oReg[nt][e] = v
 				sq4 = kb.FMA(v, v, sq4)
@@ -1232,7 +1232,7 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 		kb.WorkgroupBarrier()
 
 		hOff128 := kb.Shl(h, kb.C7)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 			ti := kb.IAdd(t0, ri)
 			tOk := kb.ULt(ti, T)
@@ -1243,7 +1243,7 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 			)
 			invRMS := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FMul(totSq, cfInv128), cfEps)))
 			zRowBase := kb.IAdd(kb.IMul(kb.Select(tOk, ti, kb.C0), c6144), hOff128)
-			for nt := uint32(0); nt < 4; nt++ {
+			for nt := range uint32(4) {
 				d := kb.IAdd(vHalfD, kb.IAdd(kb.U32(nt*16), rnLane))
 				zf := kb.LoadF32NT(zOutAddr, kb.IAdd(zRowBase, d))
 				outVal := kb.FMul(kb.FMul(kb.FMul(oReg[nt][e], invRMS), nw[nt]), kb.Sigmoid(zf))
@@ -1252,10 +1252,10 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 		}
 
 		kb.IfElse(kb.IEq(hi, kb.C0), func() {
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 				riBase := kb.Shl(ri, kb.C6)
-				for nt := uint32(0); nt < 4; nt++ {
+				for nt := range uint32(4) {
 					d := kb.IAdd(vHalfD, kb.IAdd(kb.U32(nt*16), rnLane))
 					v0 := oReg[nt][e]
 					v1 := kb.SubgroupShuffleXor(v0, kb.C1)
@@ -1268,11 +1268,11 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 			kb.WorkgroupBarrier()
 		}, func() {
 			kb.WorkgroupBarrier()
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 				riBase := kb.Shl(ri, kb.C6)
 				m4 := kb.CF0
-				for nt := uint32(0); nt < 4; nt++ {
+				for nt := range uint32(4) {
 					d := kb.IAdd(vHalfD, kb.IAdd(kb.U32(nt*16), rnLane))
 					pk0 := kb.LoadShared(smemH0, kb.IAdd(riBase, kb.Shr(d, kb.C1)))
 					h0v := kb.Select(isOddCol, kb.UnpackFP16High(pk0), kb.UnpackFP16Low(pk0))
@@ -1288,7 +1288,7 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 			kb.WorkgroupBarrier()
 
 			var invScArr [8]ir.Val
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 				ti := kb.IAdd(t0, ri)
 				tOk := kb.ULt(ti, T)
@@ -1305,7 +1305,7 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 				})
 				riBase64 := kb.Shl(ri, kb.C6)
 				riBase32 := kb.Shl(ri, kb.C5)
-				for nt := uint32(0); nt < 4; nt++ {
+				for nt := range uint32(4) {
 					d := kb.IAdd(vHalfD, kb.IAdd(kb.U32(nt*16), rnLane))
 					pk0 := kb.LoadShared(smemH0, kb.IAdd(riBase64, kb.Shr(d, kb.C1)))
 					h0v := kb.Select(isOddCol, kb.UnpackFP16High(pk0), kb.UnpackFP16Low(pk0))
@@ -1320,11 +1320,11 @@ func gdnChunkOutNormS8IRSpec() rdna4.KernelSpec {
 				}
 			}
 			kb.WorkgroupBarrier()
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				ri := kb.IAdd(kb.Shl(waveR, kb.C4), kb.IAdd(rmBase, kb.U32(e)))
 				riBase32 := kb.Shl(ri, kb.C5)
 				invSc := invScArr[e]
-				for nt := uint32(0); nt < 4; nt++ {
+				for nt := range uint32(4) {
 					d := kb.IAdd(vHalfD, kb.IAdd(kb.U32(nt*16), rnLane))
 					q1 := kb.BitAnd(kb.BitcastU32(kb.F32ToClampedS8(kb.FMul(oReg[nt][e], invSc), cfNeg127, cf127)), cFF)
 					packH1 := kb.BitOr(

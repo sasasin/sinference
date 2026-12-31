@@ -7,8 +7,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/prefill"
 	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/prefill"
 )
 
 // PPLResult holds exact next-token cross-entropy metrics over a token sequence.
@@ -31,7 +31,7 @@ func logSoftmaxNLL(logits []float32, target int32) float64 {
 		}
 	}
 	var sumExp float64
-	for i := 0; i < len(logits); i++ {
+	for i := range logits {
 		sumExp += math.Exp(float64(logits[i]) - maxV)
 	}
 	return (maxV + math.Log(sumExp)) - float64(logits[target])
@@ -58,10 +58,7 @@ func (e *Engine) EvalPerplexity(st *SessionState, tokens []int32, espOn bool) (P
 	}
 	maxChunk := ps.ws.MaxTokens()
 	if st.residentCells >= 512 && maxChunk > st.residentCells-4 {
-		maxChunk = ((st.residentCells - 4) / 4) * 4
-		if maxChunk < 256 {
-			maxChunk = 256
-		}
+		maxChunk = max(((st.residentCells-4)/4)*4, 256)
 	}
 
 	// Disable MTP population during pure PPL evaluation so ws.RFull/PrevOut/PrevInj remain intact after Layer 47.
@@ -81,10 +78,7 @@ func (e *Engine) EvalPerplexity(st *SessionState, tokens []int32, espOn bool) (P
 		}
 		// Each position t in [sp.Start, sp.End) predicts tokens[t+1] if t+1 < len(tokens).
 		nextStart := sp.Start + 1
-		nextEnd := sp.End + 1
-		if nextEnd > len(tokens) {
-			nextEnd = len(tokens)
-		}
+		nextEnd := min(sp.End+1, len(tokens))
 		if nextEnd <= nextStart {
 			continue
 		}
@@ -113,10 +107,7 @@ func (e *Engine) EvalPerplexity(st *SessionState, tokens []int32, espOn bool) (P
 func (e *Engine) evalChunkNLL(ps *prefillState, T int, nextTargets []int32, espOn bool) (float64, int, error) {
 	ws := ps.ws
 	cfg := &e.Cfg
-	nPred := len(nextTargets)
-	if nPred > T {
-		nPred = T
-	}
+	nPred := min(len(nextTargets), T)
 	if nPred <= 0 {
 		return 0, 0, nil
 	}
@@ -152,10 +143,7 @@ func (e *Engine) evalChunkNLL(ps *prefillState, T int, nextTargets []int32, espO
 	rRowBytes := uint64(cfg.HCD) * 4
 
 	for base := 0; base < nPred; base += MaxBatchT {
-		bt := nPred - base
-		if bt > MaxBatchT {
-			bt = MaxBatchT
-		}
+		bt := min(nPred-base, MaxBatchT)
 		e.hsaCtx.BeginCmd(e.cbA)
 		e.cmdCopyBytes(e.cbA, ws.RFull.Addr+uint64(base)*rRowBytes, e.scR.Addr, uint64(bt)*rRowBytes)
 		e.hsaCtx.RecordBarrierCompute(e.cbA)

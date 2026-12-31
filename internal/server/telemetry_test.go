@@ -12,7 +12,7 @@ func TestPassiveTelemetryDetectsAllAnomalies(t *testing.T) {
 	pt.now = func() time.Time { return now }
 
 	// Normal requests must emit zero warnings.
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		ws := pt.Observe(TelemetryEvent{
 			DecodeToks:    64,
 			DecodeSec:     0.5, // 128 tok/s

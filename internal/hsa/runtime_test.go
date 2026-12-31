@@ -24,8 +24,8 @@ func TestHSARuntimePrimitivesR9700(t *testing.T) {
 
 	// Build a trivial kernel that writes val to dst[0]
 	a := rdna4.NewAsm()
-	a.SLoadB64(2, 0, 0)  // s[2:3] = dstAddr
-	a.SLoadB32(4, 0, 8)  // s4 = val
+	a.SLoadB64(2, 0, 0) // s[2:3] = dstAddr
+	a.SLoadB32(4, 0, 8) // s4 = val
 	a.SWaitKMCnt(0)
 	a.VMovB32(0, rdna4.SImm(0))
 	a.VMovB32(1, 4) // v1 = s4
@@ -132,7 +132,7 @@ func TestHSARuntimePrimitivesR9700(t *testing.T) {
 
 	ctx.BeginCmd(rec2)
 	// Write > 4096 bytes of kernargs (> 64 dispatches) to exercise auto-grow across 80 distinct slots!
-	for i := uint32(0); i < 80; i++ {
+	for i := range uint32(80) {
 		arg := writeArgs{Dst: outBuf.Addr + 8 + uint64(i)*4, Val: 0x3000 + i}
 		if err := ctx.RecordDispatch(rec2, k, unsafe.Pointer(&arg), 16, 1, 1, 1); err != nil {
 			t.Fatalf("auto-grow dispatch %d: %v", i, err)
@@ -147,7 +147,7 @@ func TestHSARuntimePrimitivesR9700(t *testing.T) {
 	if err := ctx.WaitTimeline(tl, 2, 5_000_000_000); err != nil {
 		t.Fatalf("WaitTimeline(2): %v", err)
 	}
-	for i := uint32(0); i < 80; i++ {
+	for i := range uint32(80) {
 		if got := outBuf.U32Slice()[2+i]; got != 0x3000+i {
 			t.Fatalf("expected out[%d]=0x%x, got 0x%x", 2+i, 0x3000+i, got)
 		}
@@ -319,7 +319,7 @@ func TestTimelineMultiGoroutineMultiQueueRace(t *testing.T) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, numWorkers*itersPerWorker)
 
-	for w := 0; w < numWorkers; w++ {
+	for w := range numWorkers {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
@@ -335,7 +335,7 @@ func TestTimelineMultiGoroutineMultiQueueRace(t *testing.T) {
 				Val uint32
 				Pad uint32
 			}
-			for it := 0; it < itersPerWorker; it++ {
+			for it := range itersPerWorker {
 				slotIdx := workerID*itersPerWorker + it
 				want := uint32(0xA0000000 | (workerID << 16) | it)
 				args := writeArgs{Dst: outBuf.Addr + uint64(slotIdx)*4, Val: want}
@@ -501,7 +501,7 @@ func TestCondExecWaitEventAndCloseDrain(t *testing.T) {
 	}
 	defer recDrain.Free()
 	ctx2.BeginCmd(recDrain)
-	for i := uint32(0); i < 64; i++ {
+	for i := range uint32(64) {
 		recDrain.WriteData32(drainBuf.Addr+uint64(i)*4, 0xD000+i)
 	}
 	if err := ctx2.EndCmd(recDrain); err != nil {
@@ -516,7 +516,7 @@ func TestCondExecWaitEventAndCloseDrain(t *testing.T) {
 	}
 	// Intentionally skip WaitTimeline and close directly to verify best-effort queue drain.
 	ctx2.Close()
-	for i := uint32(0); i < 64; i++ {
+	for i := range uint32(64) {
 		if got := atomic.LoadUint32(&drainU32[i]); got != 0xD000+i {
 			t.Fatalf("Context.Close did not drain queue: drain[%d]=0x%x want 0x%x", i, got, 0xD000+i)
 		}

@@ -82,7 +82,7 @@ func makeSynthQuantMatrix(typ gguf.TensorType, rows, cols int, seed uint64) []by
 	}
 	// Small normal finite FP16 scales in [~0.001 .. 0.0078] (model-realistic magnitudes, no subnormals/NaN/Inf).
 	scales := [4]uint16{0x1400, 0x1800, 0x1C00, 0x2000}
-	for b := 0; b < nblk; b++ {
+	for b := range nblk {
 		off := b * bbytes
 		sc := scales[next()%4]
 		binary.LittleEndian.PutUint16(out[off:off+2], sc)
@@ -172,11 +172,11 @@ func TestCPUKernelsGolden0ULP(t *testing.T) {
 			ref1 := make([]float32, D)
 			quant.MatVecF32(c.gateType, gW, FFN, D, x[:D], gv)
 			quant.MatVecF32(c.gateType, uW, FFN, D, x[:D], uv)
-			for i := 0; i < FFN; i++ {
+			for i := range FFN {
 				gv[i] = float32(float64(gv[i])/(1.0+math.Exp(-float64(gv[i])))) * uv[i]
 			}
 			quant.MatVecF32(c.downType, dW, D, FFN, gv, ref1)
-			for i := 0; i < D; i++ {
+			for i := range D {
 				ref1[i] *= 0.75
 			}
 			cos1, maxDiff1 := compareF32(got1, ref1)
@@ -188,7 +188,7 @@ func TestCPUKernelsGolden0ULP(t *testing.T) {
 			// T=4 grouped batch (same expert evaluated across all 4 tokens)
 			exB := make([]MissExpert, batchT)
 			refB := make([]float32, batchT*D)
-			for tok := 0; tok < batchT; tok++ {
+			for tok := range batchT {
 				wt := float32(0.25 + float64(tok)*0.15)
 				exB[tok] = MissExpert{
 					GatePtr:  unsafe.Pointer(&gW[0]),
@@ -201,11 +201,11 @@ func TestCPUKernelsGolden0ULP(t *testing.T) {
 				}
 				quant.MatVecF32(c.gateType, gW, FFN, D, x[tok*D:(tok+1)*D], gv)
 				quant.MatVecF32(c.gateType, uW, FFN, D, x[tok*D:(tok+1)*D], uv)
-				for i := 0; i < FFN; i++ {
+				for i := range FFN {
 					gv[i] = float32(float64(gv[i])/(1.0+math.Exp(-float64(gv[i])))) * uv[i]
 				}
 				quant.MatVecF32(c.downType, dW, D, FFN, gv, refB[tok*D:(tok+1)*D])
-				for i := 0; i < D; i++ {
+				for i := range D {
 					refB[tok*D+i] *= wt
 				}
 			}

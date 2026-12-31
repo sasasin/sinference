@@ -3,10 +3,10 @@ package engine
 import (
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/speculative"
-	"github.com/sasasin/sinference/internal/isa"
-	"github.com/sasasin/sinference/internal/tokenizer"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/speculative"
+	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
 // canUseGPUSampling reports whether the current sampling parameters and penalty cardinality
@@ -125,10 +125,7 @@ func (e *Engine) prepareGPUSampleParam(
 // readGPUSampleResult decodes the 96-byte HOST_CACHED GPUSampleOut into a speculative.VerifyResult.
 func (e *Engine) readGPUSampleResult() speculative.VerifyResult {
 	out := e.hSampleOut
-	n := int(out.EmittedCount)
-	if n > MaxBatchT {
-		n = MaxBatchT
-	}
+	n := min(int(out.EmittedCount), MaxBatchT)
 	emitted := make([]int32, n)
 	for i := 0; i < n; i++ {
 		emitted[i] = int32(out.EmittedTokens[i])

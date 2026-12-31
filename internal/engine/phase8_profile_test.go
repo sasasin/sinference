@@ -310,7 +310,7 @@ func TestPhase8DecodeProfile(t *testing.T) {
 	gp.Reset()
 	tMTP := time.Now()
 	const nMTP = 10
-	for i := 0; i < nMTP; i++ {
+	for range nMTP {
 		_, _ = eng.mtp.Draft(100, eng.activeSession.LastR[:eng.Cfg.HCD], eng.activeSession.Pos-1, 3, 0.2)
 	}
 	mtpWall := float64(time.Since(tMTP).Microseconds()) / 1000.0

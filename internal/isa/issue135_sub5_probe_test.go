@@ -110,7 +110,7 @@ func buildFusedALU3ProbeKernel(useFused bool, iters uint32) rdna4.KernelSpec {
 	a.VMovB32(4, rdna4.SImm(13))
 	a.VMovB32(5, rdna4.SImm(1))
 
-	for i := uint32(0); i < iters; i++ {
+	for range iters {
 		if useFused {
 			a.VLshlOrB32(2, rdna4.VReg(2), rdna4.SImm(1), rdna4.VReg(3))
 			a.VAdd3U32(2, rdna4.VReg(2), rdna4.VReg(4), rdna4.VReg(5))
@@ -198,7 +198,7 @@ func TestProbeIssue135Sub5(t *testing.T) {
 	}
 	kChk.Destroy()
 	oU32 := unsafe.Slice((*uint32)(dstO.Ptr), numWG*32*4)
-	for i := 0; i < 32*4; i++ {
+	for i := range 32 * 4 {
 		if oU32[i] != srcU32[i] {
 			t.Fatalf("stride64/b32 mismatch at %d: got %d want %d", i, oU32[i], srcU32[i])
 		}

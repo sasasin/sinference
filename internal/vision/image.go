@@ -41,7 +41,7 @@ func DecodeImageBytes(data []byte, align, minPixels, maxPixels int, mean, std [3
 	plane := w * h
 
 	// Fast RGBA/NRGBA extraction via bilinear sampling
-	for y := 0; y < h; y++ {
+	for y := range h {
 		sy := (float64(y)+0.5)*float64(srcH)/float64(h) - 0.5
 		if sy < 0 {
 			sy = 0
@@ -57,7 +57,7 @@ func DecodeImageBytes(data []byte, align, minPixels, maxPixels int, mean, std [3
 		fy := float32(sy - float64(y0))
 		rowOff := y * w
 
-		for x := 0; x < w; x++ {
+		for x := range w {
 			sx := (float64(x)+0.5)*float64(srcW)/float64(w) - 0.5
 			if sx < 0 {
 				sx = 0

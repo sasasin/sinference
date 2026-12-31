@@ -90,22 +90,22 @@ func buildFP8Tiny16x16Spec() rdna4.KernelSpec {
 	a.SWaitKMCnt(0)
 
 	// lane = v0 (0..31); row/col = lane & 15, half = (lane >> 4) & 1 (each lane loads 8 FP8 = 2 dwords!)
-	a.VAndB32(1, rdna4.SImm(15), 0)       // v1 = row/col (0..15)
-	a.VLshrrevB32(2, rdna4.SImm(4), 0)    // v2 = half (0..1)
-	a.VLshlrevB32(3, rdna4.SImm(4), 1)    // v3 = row * 16
-	a.VLshlrevB32(4, rdna4.SImm(3), 2)    // v4 = half * 8
-	a.VAddNcU32(5, rdna4.VReg(3), 4)      // v5 = offset
-	a.GlobalLoadB64(10, 5, 4, 0)          // A -> v[10:11]
-	a.GlobalLoadB64(12, 5, 6, 0)          // B -> v[12:13]
-	for i := uint32(0); i < 8; i++ {
+	a.VAndB32(1, rdna4.SImm(15), 0)    // v1 = row/col (0..15)
+	a.VLshrrevB32(2, rdna4.SImm(4), 0) // v2 = half (0..1)
+	a.VLshlrevB32(3, rdna4.SImm(4), 1) // v3 = row * 16
+	a.VLshlrevB32(4, rdna4.SImm(3), 2) // v4 = half * 8
+	a.VAddNcU32(5, rdna4.VReg(3), 4)   // v5 = offset
+	a.GlobalLoadB64(10, 5, 4, 0)       // A -> v[10:11]
+	a.GlobalLoadB64(12, 5, 6, 0)       // B -> v[12:13]
+	for i := range uint32(8) {
 		a.VMovB32(20+i, rdna4.SImm(0))
 	}
 	a.SWaitLoadCnt(0)
 	a.VWmmaFP8F32(20, 10, 12, 20)
 	// Store 8 output F32 values per lane: row = half*8 + e, col = lane & 15
 	a.VLshlrevB32(6, rdna4.SImm(3), 2) // half*8
-	for e := uint32(0); e < 8; e++ {
-		a.VAddNcU32(7, rdna4.SImm(e), 6)  // row
+	for e := range uint32(8) {
+		a.VAddNcU32(7, rdna4.SImm(e), 6)   // row
 		a.VLshlrevB32(7, rdna4.SImm(4), 7) // row*16
 		a.VAddNcU32(7, rdna4.VReg(1), 7)   // row*16 + col
 		a.VLshlrevB32(7, rdna4.SImm(2), 7) // byte off
@@ -186,8 +186,8 @@ func buildGemmFP8128x128ProbeSpec() rdna4.KernelSpec {
 
 	// Global load offsets: each thread loads 16B from 2 rows (64 rows total across 256 threads x 4 cols)
 	a.VLshrrevB32(vT0, rdna4.SImm(2), vLid) // row0 (0..63)
-	a.VAndB32(vT1, rdna4.SImm(3), vLid)    // col16 (0..3)
-	a.VLshlrevB32(vT1, rdna4.SImm(4), vT1) // col byte (0,16,32,48)
+	a.VAndB32(vT1, rdna4.SImm(3), vLid)     // col16 (0..3)
+	a.VLshlrevB32(vT1, rdna4.SImm(4), vT1)  // col byte (0,16,32,48)
 	a.VMulLoU32(vXOff0, rdna4.VReg(vT0), sK)
 	a.VAddNcU32(vXOff0, rdna4.VReg(vT1), vXOff0)
 	a.SLshlB32(sTmp0, sK, rdna4.SImm(6)) // 64*K
@@ -218,7 +218,7 @@ func buildGemmFP8128x128ProbeSpec() rdna4.KernelSpec {
 	a.VAddNcU32(vSmRdB, rdna4.VReg(vT1), vSmRdB)
 
 	// Zero accumulators v[0:63]
-	for i := uint32(0); i < 64; i++ {
+	for i := range uint32(64) {
 		a.VMovB32(i, rdna4.SImm(0))
 	}
 
@@ -238,7 +238,7 @@ func buildGemmFP8128x128ProbeSpec() rdna4.KernelSpec {
 	a.SBarrier()
 
 	emit32WMMA := func() {
-		for ks := uint32(0); ks < 4; ks++ {
+		for ks := range uint32(4) {
 			kOff := uint16(ks * 16)
 			base := uint32(vPing)
 			if ks&1 == 1 {
@@ -316,10 +316,10 @@ func buildGemmFP8128x128ProbeSpec() rdna4.KernelSpec {
 	a.VAddNcU32(vT4, rdna4.VReg(vT0), vT4)
 	a.VAddNcU32(vT4, sTileN, vT4) // col base
 
-	for hm := uint32(0); hm < 4; hm++ {
-		for hn := uint32(0); hn < 2; hn++ {
+	for hm := range uint32(4) {
+		for hn := range uint32(2) {
 			ci := hm*2 + hn
-			for e := uint32(0); e < 8; e++ {
+			for e := range uint32(8) {
 				a.VAddNcU32(vT0, rdna4.SImm(hm*16+e), vT3)
 				a.VMulLoU32(vT0, rdna4.VReg(vT0), sN)
 				a.VAddNcU32(vT0, rdna4.VReg(vT4), vT0)
@@ -404,7 +404,7 @@ func TestProbeROCm10_FP8WMMA(t *testing.T) {
 	defer hC.Free()
 	fA := make([]float32, 256)
 	fB := make([]float32, 256)
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		va := float32(((i*7+3)%17)-8) * 0.25
 		vb := float32(((i*11+5)%13)-6) * 0.25
 		ea := encodeFP8E4M3(va)
@@ -422,10 +422,10 @@ func TestProbeROCm10_FP8WMMA(t *testing.T) {
 		t.Fatalf("tiny fp8 submit: %v", err)
 	}
 	maxErr := 0.0
-	for m := 0; m < 16; m++ {
-		for n := 0; n < 16; n++ {
+	for m := range 16 {
+		for n := range 16 {
 			ref := 0.0
-			for k := 0; k < 16; k++ {
+			for k := range 16 {
 				ref += float64(fA[m*16+k]) * float64(fB[n*16+k])
 			}
 			got := float64(hC.F32Slice()[m*16+n])
@@ -490,7 +490,7 @@ func TestProbeROCm10_FP8WMMA(t *testing.T) {
 			var sumMS float64
 			var sumW float64
 			const reps = 40
-			for r := 0; r < reps; r++ {
+			for r := range reps {
 				if _, err := rec.SubmitAndWait(q); err != nil {
 					t.Fatalf("%s %s rep %d: %v", label, sh.name, r, err)
 				}
@@ -577,10 +577,7 @@ func TestProbeROCm10_FP8WMMA(t *testing.T) {
 		t.Fatalf("RawBytes: %v", err)
 	}
 	cols := int(ti.Dims[0])
-	rows := int(ti.Dims[1])
-	if rows > 256 {
-		rows = 256
-	}
+	rows := min(int(ti.Dims[1]), 256)
 	rowBytes := len(raw) / int(ti.Dims[1])
 	wF32 := make([]float32, rows*cols)
 	for r := 0; r < rows; r++ {
@@ -623,10 +620,10 @@ func TestProbeROCm10_FP8WMMA(t *testing.T) {
 			qfn(xF[i:i+256], xQ[i:i+256])
 		}
 		var dY, nY1, nY2, seY float64
-		for m := 0; m < M; m++ {
+		for m := range M {
 			for r := 0; r < rows; r++ {
 				var rRef, rGot float64
-				for k := 0; k < cols; k++ {
+				for k := range cols {
 					rRef += float64(xF[m*cols+k]) * float64(wF32[r*cols+k])
 					rGot += float64(xQ[m*cols+k]) * float64(wq[r*cols+k])
 				}

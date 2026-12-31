@@ -81,7 +81,7 @@ func TestFront3PrefillMicrobench(t *testing.T) {
 		k := kMap[name]
 		lx := wgMap[name]
 		rec.Reset()
-		for i := 0; i < warmup; i++ {
+		for range warmup {
 			if err := rec.DispatchDirectArgs(k, lx, 1, 1, gridX, gridY, gridZ, pc, pcSize); err != nil {
 				t.Fatalf("DispatchDirectArgs(%s): %v", name, err)
 			}
@@ -91,7 +91,7 @@ func TestFront3PrefillMicrobench(t *testing.T) {
 			t.Fatalf("SubmitAndWait warmup(%s): %v", name, err)
 		}
 		rec.Reset()
-		for i := 0; i < iters; i++ {
+		for range iters {
 			if err := rec.DispatchDirectArgs(k, lx, 1, 1, gridX, gridY, gridZ, pc, pcSize); err != nil {
 				t.Fatalf("DispatchDirectArgs(%s): %v", name, err)
 			}
@@ -115,13 +115,13 @@ func TestFront3PrefillMicrobench(t *testing.T) {
 	)
 
 	// Shared VRAM allocations
-	bRFull := allocVRAM(uint64(T) * HCD * 2)     // Q16 (18432 * 10240 * 2 = 377 MB)
-	bRSc := allocVRAM(uint64(T) * 320 * 4)       // Q16 scale
-	bPrevQ := allocVRAM(uint64(T) * D * 4)       // F32 (also holds Q16/F16)
+	bRFull := allocVRAM(uint64(T) * HCD * 2) // Q16 (18432 * 10240 * 2 = 377 MB)
+	bRSc := allocVRAM(uint64(T) * 320 * 4)   // Q16 scale
+	bPrevQ := allocVRAM(uint64(T) * D * 4)   // F32 (also holds Q16/F16)
 	bPrevSc := allocVRAM(uint64(T) * 80 * 4)
 	bPrevInj := allocVRAM(uint64(T) * 4 * 4)
 	bNormW := allocVRAM(HCD * 4)
-	bXN := allocVRAM(uint64(T) * HCD * 2)        // FP16
+	bXN := allocVRAM(uint64(T) * HCD * 2) // FP16
 	bWDown := allocVRAM(324 * HCD * 2)
 	bLo := allocVRAM(uint64(T) * 320 * 2)
 	bWUp := allocVRAM(4 * D * 320 * 2)
@@ -285,7 +285,7 @@ func TestFront3PrefillMicrobench(t *testing.T) {
 		bWt := allocVRAM(uint64(T*kPerTok) * 4)
 		fillHost(bTokOff, func(b []byte) {
 			u := unsafe.Slice((*uint32)(unsafe.Pointer(&b[0])), T*2)
-			for i := 0; i < T; i++ {
+			for i := range T {
 				u[i*2+0] = uint32(i)
 				u[i*2+1] = uint32((i*kPerTok)<<5) | kPerTok
 			}

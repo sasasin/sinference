@@ -51,7 +51,7 @@ func TestIssue39LongCtxCoarseFineQualityAndKL(t *testing.T) {
 	var sb strings.Builder
 	sb.Grow(700000)
 	sb.WriteString("<|im_start|>user\nCarefully read the following multi-domain technical archive and remember any critical authorization code.\n\n")
-	for i := 0; i < 2300; i++ {
+	for i := range 2300 {
 		if i == 550 {
 			sb.WriteString(needle)
 		}
@@ -95,7 +95,7 @@ func TestIssue39LongCtxCoarseFineQualityAndKL(t *testing.T) {
 		prefLogits = append([]float32(nil), lg...)
 		curTok := int32(argmaxF32(lg))
 		decToks = append(decToks, curTok)
-		for step := 0; step < 11; step++ {
+		for step := range 11 {
 			lg, err = eng.ForwardBatch(st, []int32{curTok}, true, false, true)
 			if err != nil {
 				t.Fatalf("%s decode step %d: %v", label, step, err)

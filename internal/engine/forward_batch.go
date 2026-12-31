@@ -9,10 +9,10 @@ import (
 
 	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/gguf"
-	"github.com/sasasin/sinference/internal/iouring"
-	"github.com/sasasin/sinference/internal/quant"
-	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/iouring"
+	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/quant"
 )
 
 // DecodeProfile accumulates per-stage wall milliseconds when attached to Engine.ProfileDecode.
@@ -157,10 +157,7 @@ func (e *Engine) cmdMatVecBatch(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA ui
 		}
 	}
 	for t0 := 0; t0 < batchT; t0 += 6 {
-		bt := batchT - t0
-		if bt > 6 {
-			bt = 6
-		}
+		bt := min(batchT-t0, 6)
 		if gt.typ == gguf.TypeBF16 && gt.rows <= 320 && e.matVecBF16SmallPipes[bt-1] != nil {
 			pc := isa.MatVecPushConst{
 				WAddr:   gt.bda,
@@ -260,10 +257,7 @@ func (e *Engine) recordHCReadBatch(cb *hsa.PM4Recorder, T int, normBDA uint64, d
 
 func (e *Engine) cmdCopyF32(cb *hsa.PM4Recorder, srcBDA, dstBDA uint64, numFloats int) {
 	nVec4 := uint32(numFloats / 4)
-	wgs := (nVec4 + 255) / 256
-	if wgs > 64 {
-		wgs = 64
-	}
+	wgs := min((nVec4+255)/256, 64)
 	if wgs < 1 {
 		wgs = 1
 	}
@@ -363,7 +357,7 @@ func (e *Engine) recordGDNLayerPartA(cb *hsa.PM4Recorder, st *SessionState, l in
 func (e *Engine) preRecordGDNBuffers(st *SessionState) error {
 	for bt := 1; bt <= 5; bt++ {
 		commit := (bt == 1)
-		for wm := 0; wm < 2; wm++ {
+		for wm := range 2 {
 			for l := 0; l < e.Cfg.BlockCount; l++ {
 				gIdx := e.gdnLayerIdx[l]
 				if gIdx < 0 {
@@ -462,7 +456,7 @@ func (e *Engine) forwardBatchCore(
 			tPLESync = time.Now()
 		}
 		var keys2Buf, keys3Buf [MaxBatchT]uint64
-		for t := 0; t < T; t++ {
+		for t := range T {
 			keys2Buf[t], keys3Buf[t] = e.pleHashKeys(st.Tokens, oldTokLen+t)
 		}
 		var allHit bool
@@ -514,7 +508,7 @@ func (e *Engine) forwardBatchCore(
 	// 1. Decode token embeddings (IQ4_XS) — or inject multimodal visual embeddings at <|image_pad|> — and replicate across 4 HC streams in ReBAR scR[0..T-1]
 	embRB, _ := e.tokenEmbdInfo.RowBytes()
 	var emb [2560]float32
-	for t := 0; t < T; t++ {
+	for t := range T {
 		if imgVec := st.activeImgEmbeds[basePos+t]; imgVec != nil {
 			copy(emb[:], imgVec)
 		} else {
@@ -530,7 +524,7 @@ func (e *Engine) forwardBatchCore(
 	}
 	var batchPos3DAddr uint64
 	if len(st.activePos3D) > 0 || st.MRoPEDelta != 0 {
-		for t := 0; t < T; t++ {
+		for t := range T {
 			p3 := st.ropePos3D(basePos + t)
 			e.hPos3D[t*3+0] = p3[0]
 			e.hPos3D[t*3+1] = p3[1]
@@ -619,7 +613,7 @@ func (e *Engine) forwardBatchCore(
 				ks := st.kvLayers[l]
 				if shortCtxAll {
 					var shortMiss []int32
-					for p := 0; p < pStart; p++ {
+					for p := range pStart {
 						if ks.pageToSlot[p] < 0 {
 							shortMiss = append(shortMiss, int32(p))
 						}
@@ -656,7 +650,7 @@ func (e *Engine) forwardBatchCore(
 			// 2. Write live ReBAR scalars ONCE for all 12 QSA layers!
 			e.hLiveBasePos[0] = uint32(basePos)
 			if shortCtxAll {
-				for t := 0; t < T; t++ {
+				for t := range T {
 					e.hWidths[t] = uint32(basePos + t + 1)
 				}
 			}
@@ -875,7 +869,7 @@ func (e *Engine) forwardBatchCore(
 				gl := &e.layers[l]
 				qIdx := e.qsaLayerIdx[l]
 				qBase := qIdx * MaxBatchT * cfg.IdxKeyDim
-				for t := 0; t < T; t++ {
+				for t := range T {
 					pos := basePos + t
 					rawK := make([]float32, cfg.IdxKeyDim)
 					copy(rawK, e.hIdxKRaw[qBase+t*cfg.IdxKeyDim:qBase+(t+1)*cfg.IdxKeyDim])
@@ -934,7 +928,7 @@ func (e *Engine) forwardBatchCore(
 				copy(st.LastR[:T*cfg.HCD], e.hR[:T*cfg.HCD])
 			}
 			if mode == 0 {
-				for t := 0; t < T; t++ {
+				for t := range T {
 					outTopIDs[t] = int32(e.hTop1Out[t*4])
 				}
 				if prof != nil {
@@ -1228,7 +1222,7 @@ func (e *Engine) forwardBatchCore(
 							}
 						}
 					}
-					for t := 0; t < T; t++ {
+					for t := range T {
 						e.hWidths[t] = uint32(basePos + t + 1)
 					}
 				}
@@ -1436,7 +1430,7 @@ func (e *Engine) forwardBatchCore(
 				kd := cfg.IdxKeyDim
 				var meanK [128]float32
 				var pooled [128]float32
-				for t := 0; t < T; t++ {
+				for t := range T {
 					pos := basePos + t
 					rawK := make([]float32, kd)
 					copy(rawK, e.hIdxKRaw[t*kd:(t+1)*kd])
@@ -1455,12 +1449,12 @@ func (e *Engine) forwardBatchCore(
 						clear(meanK[:kd])
 						for j := 0; j < cfg.CompressRatio; j++ {
 							src := st.idxKRaw[l].Get(b*cfg.CompressRatio + j)
-							for d := 0; d < kd; d++ {
+							for d := range kd {
 								meanK[d] += src[d]
 							}
 						}
 						invR := float32(1.0 / float64(cfg.CompressRatio))
-						for d := 0; d < kd; d++ {
+						for d := range kd {
 							meanK[d] *= invR
 						}
 						rmsNormCPU(pooled[:kd], meanK[:kd], gl.idxKNorm, cfg.RMSNormEps)
@@ -1496,10 +1490,7 @@ func (e *Engine) forwardBatchCore(
 				var needGen uint32
 				if !allResidentFast {
 					if len(e.qsaNeedGen) <= pEnd {
-						newSz := pEnd + 1024
-						if newSz < len(e.qsaNeedGen)*2 {
-							newSz = len(e.qsaNeedGen) * 2
-						}
+						newSz := max(pEnd+1024, len(e.qsaNeedGen)*2)
 						e.qsaNeedGen = make([]uint32, newSz)
 					}
 					e.qsaNeedCur++
@@ -1541,7 +1532,7 @@ func (e *Engine) forwardBatchCore(
 					// Prepare normalized + Partial MRoPE YaRN queries for all T tokens in one flat buffer
 					var qBuf [MaxBatchT * 8 * 128]float32
 					qSlice := qBuf[:T*qDim]
-					for t := 0; t < T; t++ {
+					for t := range T {
 						pos := basePos + t
 						qOff := t * qDim
 						copy(qSlice[qOff:qOff+qDim], e.hIdxQ[qOff:qOff+qDim])
@@ -1581,13 +1572,10 @@ func (e *Engine) forwardBatchCore(
 					var chosenFlat [MaxBatchT * 512]int32
 					var chosenCnt [MaxBatchT]int32
 					needParallelTopK := false
-					for t := 0; t < T; t++ {
+					for t := range T {
 						nKV := basePos + t + 1
 						if nKV > cfg.IdxTopK+cfg.CompressRatio-1 {
-							nb := nKV / cfg.CompressRatio
-							if nb > totalBlocks {
-								nb = totalBlocks
-							}
+							nb := min(nKV/cfg.CompressRatio, totalBlocks)
 							nBlocksTok[t] = int32(nb)
 							needParallelTopK = true
 						}
@@ -1604,13 +1592,13 @@ func (e *Engine) forwardBatchCore(
 					}
 
 					var chosenBuf [512]int
-					for t := 0; t < T; t++ {
+					for t := range T {
 						pos := basePos + t
 						nKV := pos + 1
 						selBase := t * QSASelStride
 						if nKV <= cfg.IdxTopK+cfg.CompressRatio-1 {
 							e.hWidths[t] = uint32(nKV)
-							for p := 0; p < nKV; p++ {
+							for p := range nKV {
 								e.hSel[selBase+p] = uint32(p)
 							}
 							for pg := 0; pg <= (nKV-1)/4; pg++ {
@@ -1635,10 +1623,7 @@ func (e *Engine) forwardBatchCore(
 									}
 								}
 							} else {
-								topB := topBMax
-								if topB > nBlocksT {
-									topB = nBlocksT
-								}
+								topB := min(topBMax, nBlocksT)
 								chosen := selectTopKBlocks(scoreBuf[t*totalBlocks:t*totalBlocks+nBlocksT], 0, topB, chosenBuf[:0])
 								for _, b := range chosen {
 									addNeedPage(int32(b))
@@ -1703,12 +1688,12 @@ func (e *Engine) forwardBatchCore(
 							}
 						}
 					} else {
-						for ti := 0; ti < T; ti++ {
+						for ti := range T {
 							w := int(e.hWidths[ti])
 							selBase := ti * QSASelStride
 							seen := make(map[int32]struct{}, 520)
 							var tokPages []int32
-							for j := 0; j < w; j++ {
+							for j := range w {
 								pg := int32(e.hSel[selBase+j] >> 2)
 								if e.kvQuant.IsSealKV() && (int(pg) < sealMinP || int(pg) >= sealMaxP) {
 									continue
@@ -1871,7 +1856,7 @@ func (e *Engine) forwardBatchCore(
 		layerGateType = e.expertLocs[l*cfg.ExpertCount].GateType
 		layerDownType = e.expertLocs[l*cfg.ExpertCount].DownType
 
-		for t := 0; t < T; t++ {
+		for t := range T {
 			rRow := e.hRouter[t*cfg.ExpertCount : (t+1)*cfg.ExpertCount]
 			// Single-pass top-10 selection directly on raw logits (exp is strictly monotonic, tie-break lower id!)
 			type topItem struct {
@@ -1879,7 +1864,7 @@ func (e *Engine) forwardBatchCore(
 				v  float32
 			}
 			var top10 [10]topItem
-			for k := 0; k < 10; k++ {
+			for k := range 10 {
 				top10[k] = topItem{id: k, v: rRow[k]}
 			}
 			// Find current min in top10
@@ -1902,7 +1887,7 @@ func (e *Engine) forwardBatchCore(
 				}
 			}
 			// Sort the 10 winners descending (for deterministic accumulation order!)
-			for k := 0; k < 9; k++ {
+			for k := range 9 {
 				best := k
 				for j := k + 1; j < 10; j++ {
 					if top10[j].v > top10[best].v || (top10[j].v == top10[best].v && top10[j].id < top10[best].id) {
@@ -1914,7 +1899,7 @@ func (e *Engine) forwardBatchCore(
 			maxR := top10[0].v
 			var topP [10]float64
 			var sumTop float64
-			for k := 0; k < 10; k++ {
+			for k := range 10 {
 				ev := math.Exp(float64(top10[k].v - maxR))
 				topP[k] = ev
 				sumTop += ev
@@ -1925,7 +1910,7 @@ func (e *Engine) forwardBatchCore(
 			sg := float32(1.0 / (1.0 + math.Exp(-float64(e.hShGateDot[t]))))
 
 			startHit := totalHits
-			for k := 0; k < 10; k++ {
+			for k := range 10 {
 				w := float32(topP[k] / denom)
 				eid := top10[k].id
 				flat := l*cfg.ExpertCount + eid
@@ -2131,7 +2116,7 @@ func (e *Engine) forwardBatchCore(
 	}
 
 	// Drain any remaining double-buffered CB timeline signals before LMHead / exit
-	for s := 0; s < 2; s++ {
+	for s := range 2 {
 		if cbSig[s] != 0 {
 			if err := e.hsaCtx.WaitTimeline(e.semGPU, cbSig[s], math.MaxUint64); err != nil {
 				return nil, err
@@ -2214,7 +2199,7 @@ func (e *Engine) forwardBatchCore(
 	if greedyArgmax && logitsBDA == e.scLogitsDev.Addr {
 		e.hsaCtx.RecordBarrierCompute(e.cbA)
 		vBytes := uint64(cfg.VocabSize) * 4
-		for t := 0; t < T; t++ {
+		for t := range T {
 			pcArg1 := isa.ArgmaxTop1ProbPushConst{
 				LogitsAddr: logitsBDA + uint64(t)*vBytes,
 				OutAddr:    e.scArgmaxPart.Addr + uint64(t)*64*16,
@@ -2223,7 +2208,7 @@ func (e *Engine) forwardBatchCore(
 			_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeArgmaxTop1S1, unsafe.Pointer(&pcArg1), uint64(uint32(unsafe.Sizeof(pcArg1))), 64, 1, 1)
 		}
 		e.hsaCtx.RecordBarrierCompute(e.cbA)
-		for t := 0; t < T; t++ {
+		for t := range T {
 			pcArg2 := isa.ArgmaxTop1ProbPushConst{
 				LogitsAddr: e.scArgmaxPart.Addr + uint64(t)*64*16,
 				OutAddr:    e.scTop1Out.Addr + uint64(t)*16,
@@ -2254,7 +2239,7 @@ func (e *Engine) forwardBatchCore(
 		copy(st.LastR[:T*cfg.HCD], e.hR[:T*cfg.HCD])
 	}
 	if greedyArgmax && logitsBDA == e.scLogitsDev.Addr {
-		for t := 0; t < T; t++ {
+		for t := range T {
 			outTopIDs[t] = int32(e.hTop1Out[t*4])
 		}
 		if prof != nil {
@@ -2299,7 +2284,7 @@ func (e *Engine) dequantPLESetToEmb(is3g bool, uniqIdx int, rawSet []byte, tokMa
 		dstBase := t*e.Cfg.D + headBase
 		if firstTok < 0 {
 			firstTok = t
-			for h := 0; h < 8; h++ {
+			for h := range 8 {
 				if err := quant.DequantizeRow(e.pleType, rawSet[h*rb:(h+1)*rb], e.hPLEEmb[dstBase+h*160:dstBase+(h+1)*160]); err != nil {
 					return err
 				}
@@ -2333,9 +2318,9 @@ func (e *Engine) dequantPLEMissedSets(m *iouring.PLESetMisses, missRaw []byte) e
 }
 
 func (e *Engine) advancePLEHist(st *SessionState, k int) {
-	for t := 0; t < k; t++ {
+	for t := range k {
 		old0 := st.pleConvHist[0]
-		for i := 0; i < 8; i++ {
+		for i := range 8 {
 			st.pleConvHist[i] = st.pleConvHist[i+1]
 		}
 		copy(old0, st.pendingPLENormed[t])

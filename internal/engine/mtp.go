@@ -9,10 +9,10 @@ import (
 
 	"github.com/sasasin/sinference/internal/cpuexec"
 	"github.com/sasasin/sinference/internal/gguf"
-	"github.com/sasasin/sinference/internal/quant"
-	"github.com/sasasin/sinference/internal/isa"
-	"github.com/sasasin/sinference/internal/tokenizer"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/quant"
+	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
 const (
@@ -39,13 +39,13 @@ type MTPDrafter struct {
 	scratchAll []*hsa.Buffer
 
 	// Input fusion weights
-	preFcNormEmb    []float32  // [2560] F32 on host for fast ReBAR prep
-	preFcNormEmbGPU uint64     // [2560] F32 in pure DEVICE_LOCAL VRAM (for GPU-loopback step>=1!)
-	preFcNormHid    []float32  // [10240] F32
-	preFcNormHidGPU uint64     // [10240] F32 in pure DEVICE_LOCAL VRAM (for GPU-resident step>=1!)
+	preFcNormEmb    []float32   // [2560] F32 on host for fast ReBAR prep
+	preFcNormEmbGPU uint64      // [2560] F32 in pure DEVICE_LOCAL VRAM (for GPU-loopback step>=1!)
+	preFcNormHid    []float32   // [10240] F32
+	preFcNormHidGPU uint64      // [10240] F32 in pure DEVICE_LOCAL VRAM (for GPU-resident step>=1!)
 	embTableBuf     *hsa.Buffer // [nDraftVocab, 1360 B] raw IQ4_XS embeddings in HOST_CACHED GTT (0 MiB VRAM!)
-	fcEmb           gpuTensor  // [2560, 2560] BF16/Q8_0
-	fcHid           gpuTensor  // [2560, 2560] BF16/Q8_0
+	fcEmb           gpuTensor   // [2560, 2560] BF16/Q8_0
+	fcHid           gpuTensor   // [2560, 2560] BF16/Q8_0
 
 	// 1-layer QSA + MoE weights
 	hcAttnNorm   uint64
@@ -94,7 +94,7 @@ type MTPDrafter struct {
 
 	// Narrowed 58,625-vocab draft head (84.4 MiB Q4_0 Row-SoA in pure DEVICE_LOCAL VRAM -> ~145 us, +39 MiB VRAM saved!)
 	draftVocabIDs []int32
-	draftIDMap    []int32    // [VocabSize] -> draftVocab index (or -1 if outside narrowed draft vocab)
+	draftIDMap    []int32     // [VocabSize] -> draftVocab index (or -1 if outside narrowed draft vocab)
 	draftVocabBuf *hsa.Buffer // [len(draftVocabIDs)] u32 in VRAM for GPU draftIdx -> fullVocabID mapping
 	draftHead     gpuTensor
 	draftHeadQ4   bool
@@ -206,10 +206,7 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 	allocInSlab := func(data []byte) (uint64, error) {
 		need := align64(uint64(len(data)))
 		if curSlab == nil || curOff+need > slabSz {
-			sz := uint64(slabSz)
-			if need > sz {
-				sz = need
-			}
+			sz := max(need, uint64(slabSz))
 			b, err := eng.hsaCtx.AllocVRAM(sz)
 			if err != nil {
 				b, err = eng.hsaCtx.AllocVRAM(sz)
@@ -526,7 +523,7 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 		if rawIDs, err := os.ReadFile(draftVocabPath); err == nil && len(rawIDs) >= 4 && len(rawIDs)%4 == 0 {
 			nVocab := len(rawIDs) / 4
 			ids := make([]int32, nVocab)
-			for i := 0; i < nVocab; i++ {
+			for i := range nVocab {
 				ids[i] = int32(binary.LittleEndian.Uint32(rawIDs[i*4 : i*4+4]))
 			}
 			outTi := eng.shard2.TensorMap["output.weight"]
@@ -795,49 +792,49 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 		m.Close()
 		return nil, err
 	}
-	for k := 0; k < len(m.cbDraft); k++ {
+	for k := range len(m.cbDraft) {
 		if m.cbDraft[k], err = eng.cmdPool.Alloc(); err != nil {
 			m.Close()
 			return nil, err
 		}
 	}
-	for k := 0; k < len(m.cbDraftCont); k++ {
+	for k := range len(m.cbDraftCont) {
 		if m.cbDraftCont[k], err = eng.cmdPool.Alloc(); err != nil {
 			m.Close()
 			return nil, err
 		}
 	}
-	for k := 0; k < len(m.cbPrepAndPop); k++ {
+	for k := range len(m.cbPrepAndPop) {
 		if m.cbPrepAndPop[k], err = eng.cmdPool.Alloc(); err != nil {
 			m.Close()
 			return nil, err
 		}
 	}
-	for k := 0; k < len(m.cbDraftGPU); k++ {
+	for k := range len(m.cbDraftGPU) {
 		if m.cbDraftGPU[k], err = eng.cmdPool.Alloc(); err != nil {
 			m.Close()
 			return nil, err
 		}
 	}
-	for k := 0; k < len(m.cbPrepAndPopLong); k++ {
+	for k := range len(m.cbPrepAndPopLong) {
 		if m.cbPrepAndPopLong[k], err = eng.cmdPool.Alloc(); err != nil {
 			m.Close()
 			return nil, err
 		}
 	}
-	for k := 0; k < len(m.cbDraftGPULong); k++ {
+	for k := range len(m.cbDraftGPULong) {
 		if m.cbDraftGPULong[k], err = eng.cmdPool.Alloc(); err != nil {
 			m.Close()
 			return nil, err
 		}
 	}
-	for k := 0; k < len(m.cbDraftContGPU); k++ {
+	for k := range len(m.cbDraftContGPU) {
 		if m.cbDraftContGPU[k], err = eng.cmdPool.Alloc(); err != nil {
 			m.Close()
 			return nil, err
 		}
 	}
-	for k := 0; k < len(m.cbDraftStoch); k++ {
+	for k := range len(m.cbDraftStoch) {
 		if m.cbDraftStoch[k], err = eng.cmdPool.Alloc(); err != nil {
 			m.Close()
 			return nil, err
@@ -964,7 +961,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 			if stoch {
 				cbDraftArr = &m.cbDraftStoch
 			}
-			for k := 0; k < len(cbDraftArr); k++ {
+			for k := range len(cbDraftArr) {
 				cb := cbDraftArr[k]
 				e.hsaCtx.BeginCmd(cb)
 				e.hsaCtx.SetIndirectGate(nil, nil)
@@ -994,7 +991,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 			}
 		}
 		// Continuation CBs after a 2-step prefix (steps 2..2+k, reading step 1's top1 at offset 8).
-		for k := 0; k < len(m.cbDraftCont); k++ {
+		for k := range len(m.cbDraftCont) {
 			cb := m.cbDraftCont[k]
 			e.hsaCtx.BeginCmd(cb)
 			for s := 0; s <= k; s++ {
@@ -1037,7 +1034,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 				cbPrepArr = &m.cbPrepAndPopStoch
 				cbGPUArr = &m.cbDraftGPUStoch
 			}
-			for popBT := 0; popBT < len(cbPrepArr); popBT++ {
+			for popBT := range len(cbPrepArr) {
 				cb := cbPrepArr[popBT]
 				e.hsaCtx.BeginCmd(cb)
 				btAll := popBT + 1 // slots 0..popBT-1 = popToks, slot popBT = baseTok!
@@ -1050,7 +1047,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 				}
 				_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), 4, uint32(btAll), 1)
 				// 2. Concurrently dequant+RMSNorm popToks[0..popBT-1] and baseTok (slot popBT) into m.scEmbDev[0..popBT]
-				for i := 0; i < btAll; i++ {
+				for i := range btAll {
 					pcEmb := isa.MTPEmbLookupNormPushConst{
 						EmbRawAddr:   m.embTableBuf.Addr,
 						LutAddr:      e.lutIQ4BDA,
@@ -1069,7 +1066,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 				e.cmdMatVecBatch(cb, m.fcEmb, m.scEmbDev.Addr, m.scEmbProj.Addr, btAll, 1.0, 0)
 				e.cmdMatVecBatch(cb, m.fcHid, m.scHidNormDev.Addr, m.scHidProj.Addr, btAll*cfg.HC, 1.0, 0)
 				e.hsaCtx.RecordBarrierCompute(cb)
-				for t := 0; t < btAll; t++ {
+				for t := range btAll {
 					pcFuse := isa.ElemPushConst{
 						AAddr: m.scEmbProj.Addr + uint64(t*cfg.D*4),
 						BAddr: m.scHidProj.Addr + uint64(t*cfg.HCD*4),
@@ -1117,7 +1114,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 				}
 			}
 			// cbDraftGPU[k] executes Steps 1 .. k+1 (total k+1 continuation steps after fused Step 0!)
-			for k := 0; k < len(cbGPUArr); k++ {
+			for k := range len(cbGPUArr) {
 				cb := cbGPUArr[k]
 				e.hsaCtx.BeginCmd(cb)
 				e.hsaCtx.SetIndirectGate(nil, nil)
@@ -1155,7 +1152,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 					cbPrepLongArr = &m.cbPrepAndPopLongSt
 					cbGPULongArr = &m.cbDraftGPULongSt
 				}
-				for popBT := 0; popBT < len(cbPrepLongArr); popBT++ {
+				for popBT := range len(cbPrepLongArr) {
 					cb := cbPrepLongArr[popBT]
 					e.hsaCtx.BeginCmd(cb)
 					btAll := popBT + 1
@@ -1166,7 +1163,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 						D:           uint32(cfg.D), HasPrev: 0, DoNorm: 1,
 					}
 					_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), 4, uint32(btAll), 1)
-					for i := 0; i < btAll; i++ {
+					for i := range btAll {
 						pcEmb := isa.MTPEmbLookupNormPushConst{
 							EmbRawAddr:   m.embTableBuf.Addr,
 							LutAddr:      e.lutIQ4BDA,
@@ -1184,7 +1181,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 					e.cmdMatVecBatch(cb, m.fcEmb, m.scEmbDev.Addr, m.scEmbProj.Addr, btAll, 1.0, 0)
 					e.cmdMatVecBatch(cb, m.fcHid, m.scHidNormDev.Addr, m.scHidProj.Addr, btAll*cfg.HC, 1.0, 0)
 					e.hsaCtx.RecordBarrierCompute(cb)
-					for t := 0; t < btAll; t++ {
+					for t := range btAll {
 						pcFuse := isa.ElemPushConst{
 							AAddr: m.scEmbProj.Addr + uint64(t*cfg.D*4),
 							BAddr: m.scHidProj.Addr + uint64(t*cfg.HCD*4),
@@ -1223,7 +1220,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 					kOffInRow := uint64(cfg.IdxHeads * cfg.IdxKeyDim * 4)
 					baseIdxQBDA := m.scIdxQK.Addr + uint64(popBT)*qkRowBytes
 					e.cmdCopyF32(cb, baseIdxQBDA, e.scDecIdxQDev.Addr, cfg.IdxHeads*cfg.IdxKeyDim)
-					for i := 0; i < btAll; i++ {
+					for i := range btAll {
 						e.cmdCopyF32(cb, m.scIdxQK.Addr+uint64(i)*qkRowBytes+kOffInRow, m.scIdxCurK.Addr+uint64(i*cfg.IdxKeyDim*4), cfg.IdxKeyDim)
 					}
 					if popBT > 0 {
@@ -1251,7 +1248,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 						return err
 					}
 				}
-				for k := 0; k < len(cbGPULongArr); k++ {
+				for k := range len(cbGPULongArr) {
 					cb := cbGPULongArr[k]
 					e.hsaCtx.BeginCmd(cb)
 					e.hsaCtx.SetIndirectGate(nil, nil)
@@ -1274,7 +1271,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 			}
 			m.cbLongReady = true
 		}
-		for k := 0; k < len(m.cbDraftContGPU); k++ {
+		for k := range len(m.cbDraftContGPU) {
 			cb := m.cbDraftContGPU[k]
 			e.hsaCtx.BeginCmd(cb)
 			for s := 0; s <= k; s++ {
@@ -1347,10 +1344,7 @@ func (m *MTPDrafter) RollbackWithTail(pos int, tail [][]float32) {
 	if m == nil {
 		return
 	}
-	mtpLen := pos - 1
-	if mtpLen < 0 {
-		mtpLen = 0
-	}
+	mtpLen := max(pos-1, 0)
 	if m.kvPos > mtpLen {
 		m.kvPos = mtpLen
 	}
@@ -1393,7 +1387,7 @@ func (m *MTPDrafter) recordIdxK(startPos, bt int) {
 	kd := cfg.IdxKeyDim
 	qDim := cfg.IdxHeads * kd // 512
 	stride := qDim + kd       // 640
-	for t := 0; t < bt; t++ {
+	for t := range bt {
 		pos := startPos + t
 		rawK := make([]float32, kd)
 		copy(rawK, m.hIdxQK[t*stride+qDim:t*stride+stride])
@@ -1417,7 +1411,7 @@ func (m *MTPDrafter) recordIdxK(startPos, bt int) {
 					ok = false
 					break
 				}
-				for d := 0; d < kd; d++ {
+				for d := range kd {
 					meanK[d] += src[d]
 				}
 			}
@@ -1425,15 +1419,12 @@ func (m *MTPDrafter) recordIdxK(startPos, bt int) {
 				continue
 			}
 			invR := float32(1.0 / float64(cfg.CompressRatio))
-			for d := 0; d < kd; d++ {
+			for d := range kd {
 				meanK[d] *= invR
 			}
 			needLen := (b + 1) * kd
 			if cap(m.idxPool) < needLen {
-				newCap := cap(m.idxPool) * 2
-				if newCap < needLen+1024*kd {
-					newCap = needLen + 1024*kd
-				}
+				newCap := max(cap(m.idxPool)*2, needLen+1024*kd)
 				grown := make([]float32, needLen, newCap)
 				copy(grown, m.idxPool)
 				m.idxPool = grown
@@ -1477,10 +1468,7 @@ func (m *MTPDrafter) recordIdxKFlat(startPos int, idxKFlat []float32, count int)
 	// into m.idxKRaw, instead of allocating & inserting all 16K tokens only to immediately prune them!
 	headUnalignedEnd := startPos
 	if startPos%cr != 0 {
-		headUnalignedEnd = (firstBlock + 1) * cr
-		if headUnalignedEnd > endPos {
-			headUnalignedEnd = endPos
-		}
+		headUnalignedEnd = min((firstBlock+1)*cr, endPos)
 		for pos := startPos; pos < headUnalignedEnd; pos++ {
 			t := pos - startPos
 			row := make([]float32, kd)
@@ -1488,10 +1476,7 @@ func (m *MTPDrafter) recordIdxKFlat(startPos int, idxKFlat []float32, count int)
 			m.idxKRaw.Set(pos, row)
 		}
 	}
-	tailStart := (endPos / cr) * cr
-	if tailStart < headUnalignedEnd {
-		tailStart = headUnalignedEnd
-	}
+	tailStart := max((endPos/cr)*cr, headUnalignedEnd)
 	for pos := tailStart; pos < endPos; pos++ {
 		t := pos - startPos
 		row := make([]float32, kd)
@@ -1502,10 +1487,7 @@ func (m *MTPDrafter) recordIdxKFlat(startPos int, idxKFlat []float32, count int)
 	if lastBlock >= firstBlock {
 		needLen := (lastBlock + 1) * kd
 		if cap(m.idxPool) < needLen {
-			newCap := cap(m.idxPool) * 2
-			if newCap < needLen {
-				newCap = needLen
-			}
+			newCap := max(cap(m.idxPool)*2, needLen)
 			grown := make([]float32, needLen, newCap)
 			copy(grown, m.idxPool)
 			m.idxPool = grown
@@ -1520,24 +1502,24 @@ func (m *MTPDrafter) recordIdxKFlat(startPos int, idxKFlat []float32, count int)
 			bStart := b * cr
 			if bStart >= startPos && bStart+cr <= endPos {
 				baseOff := (bStart - startPos) * kd
-				for j := 0; j < cr; j++ {
+				for j := range cr {
 					src := idxKFlat[baseOff+j*kd : baseOff+(j+1)*kd]
-					for d := 0; d < kd; d++ {
+					for d := range kd {
 						meanK[d] += src[d]
 					}
 				}
 			} else {
-				for j := 0; j < cr; j++ {
+				for j := range cr {
 					src := m.idxKRaw.Get(bStart + j)
 					if len(src) < kd {
 						return
 					}
-					for d := 0; d < kd; d++ {
+					for d := range kd {
 						meanK[d] += src[d]
 					}
 				}
 			}
-			for d := 0; d < kd; d++ {
+			for d := range kd {
 				meanK[d] *= invR
 			}
 			dst := m.idxPool[b*kd : (b+1)*kd]
@@ -1554,15 +1536,12 @@ func (m *MTPDrafter) recordIdxKFlat(startPos int, idxKFlat []float32, count int)
 			const nW = 12
 			var wg sync.WaitGroup
 			chunk := (nBlks + nW - 1) / nW
-			for w := 0; w < nW; w++ {
+			for w := range nW {
 				s := firstBlock + w*chunk
 				if s > lastBlock {
 					break
 				}
-				en := s + chunk - 1
-				if en > lastBlock {
-					en = lastBlock
-				}
+				en := min(s+chunk-1, lastBlock)
 				wg.Add(1)
 				go func(bs, be int) {
 					defer wg.Done()
@@ -1594,10 +1573,7 @@ func (m *MTPDrafter) syncIdxPoolS8(kd int) {
 	}
 	needS8 := totalBlocks * kd
 	if cap(m.idxPoolS8) < needS8 {
-		newCap := cap(m.idxPoolS8) * 2
-		if newCap < needS8+1024*kd {
-			newCap = needS8 + 1024*kd
-		}
+		newCap := max(cap(m.idxPoolS8)*2, needS8+1024*kd)
 		grown := make([]int8, needS8, newCap)
 		copy(grown, m.idxPoolS8)
 		m.idxPoolS8 = grown
@@ -1605,10 +1581,7 @@ func (m *MTPDrafter) syncIdxPoolS8(kd int) {
 		m.idxPoolS8 = m.idxPoolS8[:needS8]
 	}
 	if cap(m.idxPoolSc) < totalBlocks {
-		newCap := cap(m.idxPoolSc) * 2
-		if newCap < totalBlocks+1024 {
-			newCap = totalBlocks + 1024
-		}
+		newCap := max(cap(m.idxPoolSc)*2, totalBlocks+1024)
 		grown := make([]float32, totalBlocks, newCap)
 		copy(grown, m.idxPoolSc)
 		m.idxPoolSc = grown
@@ -1825,10 +1798,7 @@ func (m *MTPDrafter) stepInternal(tokenID int32, rIn []float32, pos int, saveKV 
 				e.cpuPool.ScoreQSABlocks(idxQ, m.idxPool[minBlk*kd:nBlocks*kd], scoreBuf, 1, cfg.IdxHeads, kd, winBlocks)
 			}
 		}
-		topB := cfg.IdxTopK / cfg.CompressRatio
-		if topB > winBlocks {
-			topB = winBlocks
-		}
+		topB := min(cfg.IdxTopK/cfg.CompressRatio, winBlocks)
 		var chosenBuf [512]int
 		chosen := selectTopKBlocks(scoreBuf, minBlk, topB, chosenBuf[:0])
 		idxCount := 0
@@ -1864,10 +1834,7 @@ func (m *MTPDrafter) stepInternal(tokenID int32, rIn []float32, pos int, saveKV 
 	}
 
 	// Build MTP QSA selection list BEFORE GPU submit (O(1) incremental append on step>=1 when pos < IdxTopK!)
-	nHist := m.kvPos
-	if nHist > pos {
-		nHist = pos
-	}
+	nHist := min(m.kvPos, pos)
 	start := 0
 	if nHist+1 > cfg.IdxTopK {
 		start = (nHist + 1) - cfg.IdxTopK
@@ -2325,10 +2292,7 @@ func (m *MTPDrafter) PopulateKVBatch(tokens []int32, rFlat []float32, startPos i
 	var emb [2560]float32
 
 	for off := 0; off < len(tokens); off += MaxBatchT {
-		bt := len(tokens) - off
-		if bt > MaxBatchT {
-			bt = MaxBatchT
-		}
+		bt := min(len(tokens)-off, MaxBatchT)
 		for t := 0; t < bt; t++ {
 			embOff := uint64(tokens[off+t]) * embRB
 			if err := quant.DequantizeRow(e.tokenEmbdInfo.Type, e.tokenEmbdData[embOff:embOff+embRB], emb[:]); err != nil {
@@ -2402,7 +2366,7 @@ func (m *MTPDrafter) recordPopulateKVCB(tokens []int32, rFlat []float32, startPo
 	bt := len(tokens)
 	embRB, _ := e.tokenEmbdInfo.RowBytes()
 	var emb [2560]float32
-	for t := 0; t < bt; t++ {
+	for t := range bt {
 		embOff := uint64(tokens[t]) * embRB
 		if err := quant.DequantizeRow(e.tokenEmbdInfo.Type, e.tokenEmbdData[embOff:embOff+embRB], emb[:]); err != nil {
 			return err
@@ -2423,7 +2387,7 @@ func (m *MTPDrafter) recordPopulateKVCB(tokens []int32, rFlat []float32, startPo
 	e.cmdMatVecBatch(m.cb, m.fcEmb, embInBDA, m.scEmbProj.Addr, bt, 1.0, 0)
 	e.cmdMatVecBatch(m.cb, m.fcHid, hidInBDA, m.scHidProj.Addr, bt*cfg.HC, 1.0, 0)
 	e.hsaCtx.RecordBarrierCompute(m.cb)
-	for t := 0; t < bt; t++ {
+	for t := range bt {
 		pcFuse := isa.ElemPushConst{
 			AAddr: m.scEmbProj.Addr + uint64(t*cfg.D*4),
 			BAddr: m.scHidProj.Addr + uint64(t*cfg.HCD*4),
@@ -2487,7 +2451,7 @@ func (m *MTPDrafter) DraftFromGPURWithSampling(baseTok int32, baseR []float32, m
 		(isShortMTP || isLongMTP1CB) &&
 		baseTok >= 0 && int(baseTok) < len(m.draftIDMap) && m.draftIDMap[baseTok] >= 0 {
 		allInMap := true
-		for t := 0; t < popBT; t++ {
+		for t := range popBT {
 			tok := m.pendToks[t]
 			if tok < 0 || int(tok) >= len(m.draftIDMap) || m.draftIDMap[tok] < 0 {
 				allInMap = false
@@ -2495,7 +2459,7 @@ func (m *MTPDrafter) DraftFromGPURWithSampling(baseTok int32, baseR []float32, m
 			}
 		}
 		if allInMap {
-			for t := 0; t < popBT; t++ {
+			for t := range popBT {
 				m.hStepToksU32[t] = uint32(m.draftIDMap[m.pendToks[t]])
 			}
 			m.hStepToksU32[popBT] = uint32(m.draftIDMap[baseTok])
@@ -2510,7 +2474,7 @@ func (m *MTPDrafter) DraftFromGPURWithSampling(baseTok int32, baseR []float32, m
 				kd := cfg.IdxKeyDim
 				rem := popStartPos & 3
 				tailStart := popStartPos - rem
-				for r := 0; r < rem; r++ {
+				for r := range rem {
 					row := m.idxKRaw.Get(tailStart + r)
 					if row != nil {
 						copy(m.hIdxTailK[r*kd:(r+1)*kd], row)
@@ -2589,7 +2553,7 @@ func (m *MTPDrafter) DraftFromGPURWithSampling(baseTok int32, baseR []float32, m
 				}
 				drafts := make([]int32, 0, maxSpec)
 				cumProb := float32(1.0)
-				for s := 0; s < 2; s++ {
+				for s := range 2 {
 					pred := mapTok(int(m.hTop1U32[2*s]))
 					prob := m.hTop1F32[2*s+1]
 					cumProb *= prob
@@ -2649,7 +2613,7 @@ func (m *MTPDrafter) DraftFromGPURWithSampling(baseTok int32, baseR []float32, m
 			}
 			drafts := make([]int32, 0, maxSpec)
 			cumProb := float32(1.0)
-			for s := 0; s < maxSpec; s++ {
+			for s := range maxSpec {
 				pred := mapTok(int(m.hTop1U32[2*s]))
 				prob := m.hTop1F32[2*s+1]
 				cumProb *= prob
@@ -2762,7 +2726,7 @@ func (m *MTPDrafter) DraftWithSampling(baseTok int32, baseR []float32, mtpPos in
 			}
 			drafts := make([]int32, 0, maxSpec)
 			cumProb := float32(1.0)
-			for s := 0; s < 2; s++ {
+			for s := range 2 {
 				pred := mapTok(int(m.hTop1U32[2*s]))
 				prob := m.hTop1F32[2*s+1]
 				cumProb *= prob
@@ -2822,7 +2786,7 @@ func (m *MTPDrafter) DraftWithSampling(baseTok int32, baseR []float32, mtpPos in
 		}
 		drafts := make([]int32, 0, maxSpec)
 		cumProb := float32(1.0)
-		for s := 0; s < maxSpec; s++ {
+		for s := range maxSpec {
 			pred := mapTok(int(m.hTop1U32[2*s]))
 			prob := m.hTop1F32[2*s+1]
 			cumProb *= prob
@@ -2850,7 +2814,7 @@ func (m *MTPDrafter) DraftWithSampling(baseTok int32, baseR []float32, mtpPos in
 	curR := baseR
 	cumProb := float32(1.0)
 	curThink := samp != nil && samp.InThinking
-	for step := 0; step < maxSpec; step++ {
+	for step := range maxSpec {
 		if useStoch {
 			if curThink {
 				m.hMTPSampParam.Flags |= isa.GPUSampleFlagInThinking

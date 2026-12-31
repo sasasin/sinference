@@ -157,7 +157,7 @@ func BuildMoEUniqDownV2IQ4NLFastRawSpec(pairsPerWave uint32) rdna4.KernelSpec {
 	a.SCSelectB32(sRemV4, sRemV4, rdna4.SImm(0))
 
 	a.SLshlB32(sTmp1, sCols, rdna4.SImm(2))
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		a.SMulI32(sTmp0, sHid0+k, sTmp1)
 		a.SMulHiU32(sSaveExec, sHid0+k, sTmp1)
 		a.SAddCoU32(sXTok0+k*2, sHidBaseLo, sTmp0)
@@ -206,7 +206,7 @@ func BuildMoEUniqDownV2IQ4NLFastRawSpec(pairsPerWave uint32) rdna4.KernelSpec {
 	a.SWaitLoadCnt(0)
 	emitCommitPair("pair_st_skip")
 
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		a.VMovB32(vAcc+k, rdna4.SImm(0))
 	}
 
@@ -246,7 +246,7 @@ func BuildMoEUniqDownV2IQ4NLFastRawSpec(pairsPerWave uint32) rdna4.KernelSpec {
 
 	a.SWaitDSCnt(0)
 	a.VCvtF32F16E64(vD, rdna4.VReg(vD), false)
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		a.VAndB32(vT0, rdna4.SImm(15), vB0+k)
 		a.VLshlrevB32(vT0, rdna4.SImm(2), vT0)
 		a.VLshrrevB32(vT1, rdna4.SImm(4), vB0+k)
@@ -319,7 +319,7 @@ func BuildMoEUniqDownV2IQ4NLFastRawSpec(pairsPerWave uint32) rdna4.KernelSpec {
 	a.Label("skip_next_pref")
 
 	a.SAddCoU32(sRow1, sRow0, rdna4.SImm(1))
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		if k > 0 {
 			a.SCmpLeU32(sCount, rdna4.SImm(k))
 			a.SCBranchSCC1("edone")
@@ -563,7 +563,7 @@ func BuildMoEUniqDownV2Q20FastRawSpec(quadsPerWave uint32, valuUnpack bool) rdna
 	a.SCSelectB32(sRemV4, sRemV4, rdna4.SImm(0))
 
 	a.SLshlB32(sTmp1, sCols, rdna4.SImm(2))
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		a.SMulI32(sTmp0, sHid0+k, sTmp1)
 		a.SMulHiU32(sSaveExec, sHid0+k, sTmp1)
 		a.SAddCoU32(sXTok0+k*2, sHidBaseLo, sTmp0)
@@ -611,7 +611,7 @@ func BuildMoEUniqDownV2Q20FastRawSpec(quadsPerWave uint32, valuUnpack bool) rdna
 	a.SWaitLoadCnt(0)
 	emitCommitQuad("q_st_skip")
 
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		a.VMovB32(vAcc+k, rdna4.SImm(0))
 	}
 
@@ -657,7 +657,7 @@ func BuildMoEUniqDownV2Q20FastRawSpec(quadsPerWave uint32, valuUnpack bool) rdna
 	a.VCvtF32F16E64(vD, rdna4.VReg(vD), false)
 
 	if valuUnpack {
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			vb := vB0 + k
 			a.VAndB32(vT0, rdna4.SImm(3), vb)
 			a.VBfeU32(vT1, rdna4.VReg(vb), rdna4.SImm(2), rdna4.SImm(2))
@@ -673,7 +673,7 @@ func BuildMoEUniqDownV2Q20FastRawSpec(quadsPerWave uint32, valuUnpack bool) rdna
 			a.VAddF32(vW+k*4+3, sNeg1, vW+k*4+3)
 		}
 	} else {
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			a.VAndB32(vT0, rdna4.SImm(15), vB0+k)
 			a.VLshlrevB32(vT0, rdna4.SImm(2), vT0)
 			a.VLshrrevB32(vT1, rdna4.SImm(4), vB0+k)
@@ -693,7 +693,7 @@ func BuildMoEUniqDownV2Q20FastRawSpec(quadsPerWave uint32, valuUnpack bool) rdna
 		} else {
 			a.VMovB32(vT0, rdna4.SImm(0))
 			a.VMovB32(vT1, rdna4.SImm(0))
-			for p := uint32(0); p < 8; p++ {
+			for p := range uint32(8) {
 				a.VFmaMixF32Lo16(vT0, rdna4.VReg(vW+8+p), rdna4.VReg(vXSrc+p*2+0), rdna4.VReg(vT0))
 				a.VFmaMixF32Hi16(vT1, rdna4.VReg(vW+8+p), rdna4.VReg(vXSrc+p*2+1), rdna4.VReg(vT1))
 			}
@@ -765,7 +765,7 @@ func BuildMoEUniqDownV2Q20FastRawSpec(quadsPerWave uint32, valuUnpack bool) rdna
 	a.VCmpGtU32(sRows, vB0)
 	a.SAndB32(sTmp1, sTmp1, rdna4.RegVccLo)
 
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		if k > 0 {
 			a.SCmpLeU32(sCount, rdna4.SImm(k))
 			a.SCBranchSCC1("q2_edone")
@@ -825,6 +825,7 @@ func BuildMoEUniqDownV2Q20FastRawSpec(quadsPerWave uint32, valuUnpack bool) rdna
 //   - Cooperatively loads & packs X[0..Count-1, 0..Cols-1] ONCE into 20 KB FP16 smemX
 //     (zero global X loads inside blk_loop -> 16x/32x less X traffic!).
 //   - Replaces 16x VCvtF32F16E64 + 64x VFmacF32 with native VDot2F32F16 (64 VGPRs -> W/SM=16!).
+//
 // Supports Cols <= 2560 (multiple of 256). Grid = (ceil(Rows/(4*rowGroups)), NumUnique, 1), localX = 128.
 func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 	name := fmt.Sprintf("MoE_UniqGateUpV2_%d_VX_%dR", gguf.TypeIQ2_S, rowGroups*4)
@@ -880,9 +881,9 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 
 	// VGPR map (64 VGPRs -> W/SM=16 max occupancy!):
 	const (
-		vG        = 0  // 0..3
-		vU        = 4  // 4..7
-		vCurLutG  = 8  // 8..11 (%4 = 0..3)
+		vG        = 0 // 0..3
+		vU        = 4 // 4..7
+		vCurLutG  = 8 // 8..11 (%4 = 0..3)
 		vLid      = 12
 		vCurLutU  = 13 // 13..16 (+1 offset -> %4 = 1..0 vs vCurLutG for VOPD!)
 		vXPK0     = 17 // 17..20
@@ -968,7 +969,7 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 	a.SMovB32Lit(sQuarter, 0x3E800000)
 
 	a.SLshlB32(sTmp1, sCols, rdna4.SImm(2))
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		a.SMulI32(sTmp0, sTok0+k, sTmp1)
 		a.SMulHiU32(sSaveExec, sTok0+k, sTmp1)
 		a.SAddCoU32(sXTok0+k*2, sXLo, sTmp0)
@@ -1052,7 +1053,7 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 
 	// 4. Prologue cooperative load & FP16x2 pack of X[0..Count-1, 0..Cols-1] into smemX!
 	//    128 threads x 5 iters = 640 Vec4s (2560 floats). Zero global X reads inside blk_loop!
-	for t := uint32(0); t < 4; t++ {
+	for t := range uint32(4) {
 		if t > 0 {
 			a.SCmpLeU32(sCount, rdna4.SImm(t))
 			a.SCBranchSCC1("smemx_done")
@@ -1151,7 +1152,7 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 
 	emitVDotTok := func(t, vXSrc uint32) {
 		a.VDualMovB32(vT4, rdna4.SImm(0), vT5, rdna4.SImm(0))
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			a.VDualDot2AccF32F16(vT4, rdna4.VReg(vCurLutG+wi), vXSrc+wi, vT5, rdna4.VReg(vCurLutU+wi), vXSrc+wi)
 		}
 		a.VFmacF32(vG+t, rdna4.VReg(vCurDbG), vT4)
@@ -1160,7 +1161,7 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 
 	a.SMovB32(sRowGrp, rdna4.SImm(0))
 	a.Label("rowGrp_loop")
-	for k := uint32(0); k < 4; k++ {
+	for k := range uint32(4) {
 		a.VMovB32(vG+k, rdna4.SImm(0))
 		a.VMovB32(vU+k, rdna4.SImm(0))
 	}
@@ -1193,7 +1194,7 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 	a.DSLoadB128(vXPK0, vXOff, ldsX)
 
 	a.SWaitLoadCntDSCnt(0, 0)
-	for wi := uint32(0); wi < 4; wi++ {
+	for wi := range uint32(4) {
 		a.VXorB32(vCurLutG+wi, rdna4.VReg(vCurLutG+wi), vSmG+wi)
 		a.VXorB32(vCurLutU+wi, rdna4.VReg(vCurLutU+wi), vSmU+wi)
 	}
@@ -1287,7 +1288,7 @@ func BuildMoEUniqGateUpV2IQ2SVDotRawSpec(rowGroups uint32) rdna4.KernelSpec {
 	}
 
 	const bitsNegLog2E uint32 = 0xBFB8AA3B
-	for t := uint32(0); t < 4; t++ {
+	for t := range uint32(4) {
 		if t > 0 {
 			a.SCmpLeU32(sCount, rdna4.SImm(t))
 			a.SCBranchSCC1("epilog_done")

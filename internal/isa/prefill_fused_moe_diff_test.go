@@ -90,7 +90,7 @@ func TestGroupedFusedMoERealisticDiff(t *testing.T) {
 
 	bLutIQ4, _ := ctx.AllocHostFine(16)
 	defer bLutIQ4.Free()
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		bLutIQ4.Bytes()[i] = byte(quant.KValuesIQ4NL()[i])
 	}
 
@@ -113,7 +113,7 @@ func TestGroupedFusedMoERealisticDiff(t *testing.T) {
 			raw[i] = byte(rng.Intn(256))
 		}
 		// Varied per-block & per-row FP16 scales (including negative & different magnitudes!)
-		for r := 0; r < rows; r++ {
+		for r := range rows {
 			rowB := raw[r*rb : (r+1)*rb]
 			for off := 0; off < rb; off += bs {
 				sc := float32((rng.Float64()*2 - 1) * 0.05)
@@ -126,7 +126,7 @@ func TestGroupedFusedMoERealisticDiff(t *testing.T) {
 			}
 		}
 		wf := make([]float32, rows*cols)
-		for r := 0; r < rows; r++ {
+		for r := range rows {
 			_ = quant.DequantizeRow(typ, raw[r*rb:(r+1)*rb], wf[r*cols:(r+1)*cols])
 		}
 		return buf, wf
@@ -160,11 +160,11 @@ func TestGroupedFusedMoERealisticDiff(t *testing.T) {
 		xF := make([]float32, totalToks*K)
 		xS8 := unsafe.Slice((*int8)(bXS8.Ptr), totalToks*K)
 		xSc := bXSc.F32Slice()
-		for m := 0; m < totalToks; m++ {
-			for blk := 0; blk < K/256; blk++ {
+		for m := range totalToks {
+			for blk := range K / 256 {
 				sc := float32(0.01 + 0.03*rng.Float64())
 				xSc[m*(K/256)+blk] = sc
-				for d := 0; d < 256; d++ {
+				for d := range 256 {
 					qv := int8(rng.Intn(255) - 127)
 					xS8[m*K+blk*256+d] = qv
 					xF[m*K+blk*256+d] = float32(qv) * sc
@@ -177,13 +177,13 @@ func TestGroupedFusedMoERealisticDiff(t *testing.T) {
 		}
 
 		cases := []struct {
-			typ    gguf.TensorType
-			qBlk   int
-			mCnt   int
-			mTile  int
-			name   string
-			wgX    uint32
-			nTile  uint32
+			typ   gguf.TensorType
+			qBlk  int
+			mCnt  int
+			mTile int
+			name  string
+			wgX   uint32
+			nTile uint32
 		}{
 			{gguf.TypeIQ2_S, 32, 7, 64, "GroupedFusedMoEGateUpS8V2Tail_IQ2_S_q32", 256, 128},
 			{gguf.TypeIQ2_S, 64, 7, 64, "GroupedFusedMoEGateUpS8V2Tail_IQ2_S_q64", 256, 128},
@@ -230,9 +230,9 @@ func TestGroupedFusedMoERealisticDiff(t *testing.T) {
 			for m := 0; m < tc.mCnt; m++ {
 				srcTok := int(bkt[tokOff+m])
 				oRow := outOff + m
-				for n := 0; n < N; n++ {
+				for n := range N {
 					var g, u float64
-					for k := 0; k < K; k++ {
+					for k := range K {
 						xv := float64(xF[srcTok*K+k])
 						g += xv * float64(wG[n*K+k])
 						u += xv * float64(wU[n*K+k])
@@ -293,7 +293,7 @@ func TestGroupedFusedMoERealisticDiff(t *testing.T) {
 			xSc := bXSc.F32Slice()
 			nBlkX := K / tc.qBlk
 			for m := 0; m < outOff+tc.mCnt; m++ {
-				for blk := 0; blk < nBlkX; blk++ {
+				for blk := range nBlkX {
 					sc := float32(0.01 + 0.03*rng.Float64())
 					xSc[m*nBlkX+blk] = sc
 					for d := 0; d < tc.qBlk; d++ {
@@ -325,9 +325,9 @@ func TestGroupedFusedMoERealisticDiff(t *testing.T) {
 			var dot, na, nb float64
 			for m := 0; m < tc.mCnt; m++ {
 				oRow := outOff + m
-				for n := 0; n < N; n++ {
+				for n := range N {
 					var sum float64
-					for k := 0; k < K; k++ {
+					for k := range K {
 						sum += float64(xF[oRow*K+k]) * float64(wD[n*K+k])
 					}
 					got := float64(f16ToFloat32(gotU16[oRow*N+n]))

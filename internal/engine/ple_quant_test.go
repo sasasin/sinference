@@ -39,9 +39,9 @@ func writeMinimalPLEGGUF(t *testing.T, path string, tensorType gguf.TensorType) 
 	appendU64(0) // 0 KVs
 
 	appendStr("per_layer_token_embd.weight")
-	appendU32(2)         // 2 dims
-	appendU64(160)       // dim[0] = 160
-	appendU64(16)        // dim[1] = 16 rows
+	appendU32(2)   // 2 dims
+	appendU64(160) // dim[0] = 160
+	appendU64(16)  // dim[1] = 16 rows
 	appendU32(uint32(tensorType))
 	appendU64(0) // offset 0
 

@@ -109,7 +109,7 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 	bench3D := func(k *hsa.Kernel, lx, gx, gy, gz uint32, pc unsafe.Pointer, pcSize uint64, iters int) float64 {
 		run3D(k, lx, gx, gy, gz, pc, pcSize)
 		t0 := time.Now()
-		for i := 0; i < iters; i++ {
+		for range iters {
 			rec.Reset()
 			_ = rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, gz, pc, pcSize)
 			_, _ = rec.SubmitAndWait(q)
@@ -120,7 +120,7 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 		// Warmup
 		run3D(k, lx, gx, gy, gz, pc, pcSize)
 		rec.Reset()
-		for i := 0; i < iters; i++ {
+		for range iters {
 			_ = rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, gz, pc, pcSize)
 			rec.BarrierCompute(false)
 		}
@@ -189,7 +189,7 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 
 		xs := f32Slice(bX, D)
 		ws := f32Slice(bShW, D)
-		for i := 0; i < D; i++ {
+		for i := range D {
 			xs[i] = 0.15 + nextF32(0.5)
 			ws[i] = 0.03 + nextF32(0.2)
 		}
@@ -210,7 +210,7 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 
 		planIR := unsafe.Slice((*BatchHitPlanEntry)(bPlanIR.Ptr), 10)
 		planRaw := unsafe.Slice((*BatchHitPlanEntry)(bPlanRaw.Ptr), 10)
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			if planIR[i].BDAGate != planRaw[i].BDAGate || planIR[i].BDAUp != planRaw[i].BDAUp || planIR[i].BDADown != planRaw[i].BDADown || planIR[i].TokenIdx != planRaw[i].TokenIdx {
 				t.Fatalf("plan[%d] ptr mismatch: IR=%+v RAW=%+v", i, planIR[i], planRaw[i])
 			}
@@ -269,7 +269,7 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 
 		fillExpTable := func(mode string) {
 			tab := unsafe.Slice((*ExpertTableEntry)(bExpTab.Ptr), 512)
-			for e := 0; e < 512; e++ {
+			for e := range 512 {
 				switch mode {
 				case "nomiss":
 					tab[e] = ExpertTableEntry{
@@ -299,8 +299,8 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 
 		fillLogits := func(forceDup bool) {
 			r := f32Slice(bRouter, maxT*512)
-			for tok := 0; tok < maxT; tok++ {
-				for e := 0; e < 512; e++ {
+			for tok := range maxT {
+				for e := range 512 {
 					r[tok*512+e] = nextF32(3.0)
 				}
 				if forceDup {
@@ -414,7 +414,7 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 					oRaw.ReadySeq, oRaw.MissCount, oRaw.TotalHits, oRaw.NumUnique)
 			}
 			slots := int(tc.dynT) * 10
-			for i := 0; i < slots; i++ {
+			for i := range slots {
 				if oIR.ChosenEID[i] != oRaw.ChosenEID[i] {
 					t.Fatalf("%s: ChosenEID[%d] IR=%d RAW=%d", tc.name, i, oIR.ChosenEID[i], oRaw.ChosenEID[i])
 				}
@@ -580,10 +580,10 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 			}
 		}
 		mU := u32Slice(bMean, nBlocks*2*SealKVMeanU32PerH)
-		for blk := 0; blk < nBlocks; blk++ {
-			for kvh := 0; kvh < 2; kvh++ {
+		for blk := range nBlocks {
+			for kvh := range 2 {
 				base := (blk*2 + kvh) * SealKVMeanU32PerH
-				for j := 0; j < 64; j++ {
+				for j := range 64 {
 					mU[base+j] = nextU32()
 				}
 				mU[base+64] = math.Float32bits(nextF32(0.1))
@@ -592,7 +592,7 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 		}
 
 		p2s := u32Slice(bP2S, nLogPages)
-		for p := 0; p < nLogPages; p++ {
+		for p := range nLogPages {
 			if p%3 == 1 {
 				p2s[p] = 0xFFFFFFFF
 			} else {
@@ -606,8 +606,8 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 		sd[3] = bVScSys.Addr
 
 		sel := u32Slice(bSel, maxT*selStride)
-		for tok := 0; tok < maxT; tok++ {
-			for i := 0; i < selStride; i++ {
+		for tok := range maxT {
+			for i := range selStride {
 				switch i % 4 {
 				case 0:
 					sel[tok*selStride+i] = uint32(i % 128)
@@ -671,9 +671,9 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 				pIR := f32Slice(bPartIR, uint64(nCheck*slotStride))
 				pRaw := f32Slice(bPartRaw, uint64(nCheck*slotStride))
 				var maxDiff float32
-				for slot := 0; slot < nCheck; slot++ {
+				for slot := range nCheck {
 					base := slot * slotStride
-					for d := 0; d < 258; d++ {
+					for d := range 258 {
 						diff := absDiff(pIR[base+d], pRaw[base+d])
 						if math.IsNaN(float64(pRaw[base+d])) || diff > 1e-4 {
 							t.Fatalf("%s T=%d splits=%d width=%d ptr=%v slot=%d d=%d: IR=%g RAW=%g diff=%g",
@@ -691,7 +691,7 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 		}
 
 		ws := u32Slice(bWidths, maxT)
-		for tok := 0; tok < maxT; tok++ {
+		for tok := range maxT {
 			ws[tok] = 256
 		}
 		for _, bc := range []struct {
@@ -734,11 +734,11 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 			qf[i] = nextF32(2.0)
 		}
 		pf := f32Slice(bPart, maxT*24*maxSplits*slotStride)
-		for tok := 0; tok < maxT; tok++ {
-			for qh := 0; qh < 24; qh++ {
-				for s := 0; s < maxSplits; s++ {
+		for tok := range maxT {
+			for qh := range 24 {
+				for s := range maxSplits {
 					base := ((tok*24+qh)*maxSplits + s) * slotStride
-					for d := 0; d < 256; d++ {
+					for d := range 256 {
 						pf[base+d] = nextF32(1.0)
 					}
 					if s%3 == 2 {

@@ -164,7 +164,7 @@ func TestPM4DirectUserSGPR(t *testing.T) {
 	found := false
 	for i := 0; i < len(rec.dw)-9; i++ {
 		if rec.dw[i] == wantPkt && rec.dw[i+1] == shComputeUserData0 {
-			for j := 0; j < 8; j++ {
+			for j := range 8 {
 				if rec.dw[i+2+j] != args[j] {
 					t.Fatalf("user data [%d] = 0x%08x want 0x%08x", j, rec.dw[i+2+j], args[j])
 				}
@@ -192,7 +192,7 @@ func TestPM4DirectUserSGPR(t *testing.T) {
 	if tail[0] != wantPkt16 || tail[1] != shComputeUserData0 {
 		t.Fatalf("unexpected direct16 header: %x", tail[:2])
 	}
-	for j := 0; j < 16; j++ {
+	for j := range 16 {
 		var want uint32
 		if j < 3 {
 			want = shortArgs[j]

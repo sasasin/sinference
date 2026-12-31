@@ -106,6 +106,7 @@ func emitSigmoidF32(a *rdna4.Asm, vDst, vSrc, sLog2E uint32) {
 //   - 1x GlobalLoadB64 (8 S8 weights) + 1x GlobalLoadU16 (FP16 block scale, 4x fewer vs IR)
 //   - 8x VBfeI32 + VCvtF32I32 + VMulF32 + 4x PackHalf2x16 (RN, exact IR parity)
 //   - 1x GlobalStoreB128NT (16 B streaming store)
+//
 // Clean fallback handles any cols not divisible by 8 (pair-wise).
 func BuildDequantQ8FP16RawSpec() rdna4.KernelSpec {
 	const (
@@ -211,9 +212,9 @@ func BuildDequantQ8FP16RawSpec() rdna4.KernelSpec {
 	a.VCvtF32F16E64(vD, rdna4.VReg(vD), false)
 
 	// Unpack 8 S8 -> F32 * d -> pack 4x half2x16 (RN, exact IR parity)
-	for wi := uint32(0); wi < 2; wi++ {
+	for wi := range uint32(2) {
 		wReg := vW0 + wi
-		for p := uint32(0); p < 2; p++ {
+		for p := range uint32(2) {
 			b0 := p * 16
 			b1 := b0 + 8
 			a.VBfeI32(vS0, rdna4.VReg(wReg), rdna4.SImm(b0), rdna4.SImm(8))
@@ -409,10 +410,10 @@ func BuildDequantQ8S8256RawSpec() rdna4.KernelSpec {
 	a.VCvtF32F16E64(vD1, rdna4.VReg(vD1), false)
 
 	a.VMovB32(vM, rdna4.SImm(0))
-	for wi := uint32(0); wi < 2; wi++ {
+	for wi := range uint32(2) {
 		wReg := vW0 + wi
 		dReg := vD0 + wi
-		for bi := uint32(0); bi < 4; bi++ {
+		for bi := range uint32(4) {
 			fReg := vF + wi*4 + bi
 			a.VBfeI32(vT0, rdna4.VReg(wReg), rdna4.SImm(bi*8), rdna4.SImm(8))
 			a.VCvtF32I32(fReg, rdna4.VReg(vT0))
@@ -441,9 +442,9 @@ func BuildDequantQ8S8256RawSpec() rdna4.KernelSpec {
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
 	// Quantize & pack 2x 4-S8 u32s -> 2x GlobalStoreB32NT
-	for wi := uint32(0); wi < 2; wi++ {
+	for wi := range uint32(2) {
 		a.VMovB32(vPk, rdna4.SImm(0))
-		for bi := uint32(0); bi < 4; bi++ {
+		for bi := range uint32(4) {
 			fReg := vF + wi*4 + bi
 			a.VMulF32(vT0, rdna4.VReg(fReg), vInvSc)
 			a.VRndneF32(vT0, rdna4.VReg(vT0))
@@ -496,11 +497,11 @@ func BuildDequantQ8S8256RawSpec() rdna4.KernelSpec {
 //
 // Key optimizations vs IR:
 //   - Single SClause batch issuing all 6 ql/qh byte loads + 1x scales load (lanes 0..15)
-//     + 1x FP16 d load (lane 0) -> single SWaitLoadCnt(0).
+//   - 1x FP16 d load (lane 0) -> single SWaitLoadCnt(0).
 //   - Pre-multiplies d * scales[0..15] on lanes 0..15 and broadcasts via VReadLaneB32
 //     to SGPRs (zero LDS, zero redundant global loads).
 //   - Zero-LDS Wave32 maxAbs reduction + 1-cycle DPPQuadPerm 4-lane S8 byte packing
-//     + 8x GlobalStoreB32NT streaming stores.
+//   - 8x GlobalStoreB32NT streaming stores.
 func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 	const (
 		sBlk         = 2
@@ -510,39 +511,39 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 		sScLo, sScHi = 8, 9
 		sRows        = 10
 		sCols        = 11
-		sNB256          = 12
-		sBlkQLLo        = 14 // even-aligned for GlobalLoadU8
-		sBlkQLHi        = 15
-		sDstLo          = 16
-		sDstHi          = 17
-		sD              = 18
-		sTmp0           = 19
-		sTmp1           = 20
-		sPermX4Lo       = 22
-		sPermX4Hi       = 23
-		sPermX8Lo       = 24
-		sPermX8Hi       = 25
-		sF127           = 26
-		sFNeg127        = 27
-		sFInv127        = 28
-		sFTiny          = 29
-		sF32            = 30 // 32.0f
-		sLo16Mask       = 31
-		sSaveExec       = 32
-		sPackMask       = 33 // 0x11111111 (lane & 3 == 0)
-		sZero           = 34
-		sDScBase        = 36 // 36..51 (16 pre-multiplied F32 d*scale[0..15])
-		sBlkQHLo        = 52
-		sBlkQHHi        = 53
-		sBlkScLo        = 54
-		sBlkScHi        = 55
-		sBlkDLo         = 56
-		sBlkDHi         = 57
-		sTmp2           = 58
-		sTotLo          = 59
-		sTotHi          = 60
-		sIdxLo          = 61
-		sIdxHi          = 62
+		sNB256       = 12
+		sBlkQLLo     = 14 // even-aligned for GlobalLoadU8
+		sBlkQLHi     = 15
+		sDstLo       = 16
+		sDstHi       = 17
+		sD           = 18
+		sTmp0        = 19
+		sTmp1        = 20
+		sPermX4Lo    = 22
+		sPermX4Hi    = 23
+		sPermX8Lo    = 24
+		sPermX8Hi    = 25
+		sF127        = 26
+		sFNeg127     = 27
+		sFInv127     = 28
+		sFTiny       = 29
+		sF32         = 30 // 32.0f
+		sLo16Mask    = 31
+		sSaveExec    = 32
+		sPackMask    = 33 // 0x11111111 (lane & 3 == 0)
+		sZero        = 34
+		sDScBase     = 36 // 36..51 (16 pre-multiplied F32 d*scale[0..15])
+		sBlkQHLo     = 52
+		sBlkQHHi     = 53
+		sBlkScLo     = 54
+		sBlkScHi     = 55
+		sBlkDLo      = 56
+		sBlkDHi      = 57
+		sTmp2        = 58
+		sTotLo       = 59
+		sTotHi       = 60
+		sIdxLo       = 61
+		sIdxHi       = 62
 	)
 	const (
 		vLane   = 0
@@ -681,16 +682,16 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 
 	a.VCvtF32I32(vScRaw, rdna4.VReg(vScRaw))
 	a.VMulF32(vScRaw, sD, vScRaw)
-	for i := uint32(0); i < 16; i++ {
+	for i := range uint32(16) {
 		a.VReadLaneB32(sDScBase+i, vScRaw, rdna4.SImm(i))
 	}
 
 	// Decode 8 elements/lane and accumulate maxAbs
 	a.VMovB32(vM, rdna4.SImm(0))
-	for half := uint32(0); half < 2; half++ {
+	for half := range uint32(2) {
 		qlBase := vQl0 + half*2
 		qhReg := vQh0 + half
-		for q := uint32(0); q < 4; q++ {
+		for q := range uint32(4) {
 			idx := half*4 + q
 			qlReg := qlBase + (q & 1)
 			fReg := vF + idx
@@ -733,7 +734,7 @@ func BuildDequantQ6S8256RawSpec() rdna4.KernelSpec {
 
 	// Pack col byte offset for leaders (lane & 3 == 0): (lane >> 2) << 2 == lane
 	a.VMovB32(vDstOff, rdna4.VReg(vLane))
-	for idx := uint32(0); idx < 8; idx++ {
+	for idx := range uint32(8) {
 		fReg := vF + idx
 		a.VMulF32(vT0, rdna4.VReg(fReg), vInvSc)
 		a.VRndneF32(vT0, rdna4.VReg(vT0))

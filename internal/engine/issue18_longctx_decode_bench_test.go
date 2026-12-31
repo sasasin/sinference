@@ -47,10 +47,7 @@ func extendSessionToPos(t *testing.T, eng *Engine, st *SessionState, targetExtPo
 		if eng.kvQuant.IsSealKV() && l < len(st.sealLayers) && st.sealLayers[l] != nil {
 			sl := st.sealLayers[l]
 			srcSealedP := sl.sealedEnd / 4
-			targetSealed := ((targetExtPos - 256) / 16) * 16
-			if targetSealed < sl.sealedEnd {
-				targetSealed = sl.sealedEnd
-			}
+			targetSealed := max(((targetExtPos-256)/16)*16, sl.sealedEnd)
 			targetSealedP := targetSealed / 4
 			// Tile sealed pages [32 .. srcSealedP) into [srcSealedP .. targetSealedP)
 			validP := srcSealedP - 32
@@ -183,10 +180,7 @@ func evictOldVRAMKVPages(eng *Engine, st *SessionState, keepRecentPages int) {
 			continue
 		}
 		ks := st.kvLayers[l]
-		keepFrom := ks.touchedPages - keepRecentPages
-		if keepFrom < 0 {
-			keepFrom = 0
-		}
+		keepFrom := max(ks.touchedPages-keepRecentPages, 0)
 		for s := 0; s < ks.resPages; s++ {
 			lp := ks.slotToPage[s]
 			if lp >= 0 && int(lp) < keepFrom {
@@ -252,7 +246,7 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 		"Rotary position embeddings with YaRN frequency scaling preserve local phase resolution while interpolating low-frequency bands to support one-million-token context windows stably.\n",
 	}
 	var corpSB strings.Builder
-	for i := 0; i < 650; i++ {
+	for i := range 650 {
 		corpSB.WriteString(fmt.Sprintf("[Log %04d] ", i))
 		corpSB.WriteString(paragraphs[i%len(paragraphs)])
 	}
@@ -266,7 +260,7 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 	tailToks := eng.Tokenizer.Encode(tailPrompt, true)
 	// Pad tailToks to ~1024 tokens with real prose context before the question
 	var tailPadSB strings.Builder
-	for i := 0; i < 24; i++ {
+	for i := range 24 {
 		tailPadSB.WriteString(paragraphs[i%len(paragraphs)])
 	}
 	tailPadSB.WriteString("\nQuestion: Explain in detail how paged KV streaming, block indexing, and speculative decoding work together on RDNA4 GPUs.")
@@ -317,10 +311,7 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 			}
 			seeded16K = false
 			// Build exact targetLen prompt ending with tailToks
-			prefixNeed := targetLen - len(tailToks)
-			if prefixNeed < 0 {
-				prefixNeed = 0
-			}
+			prefixNeed := max(targetLen-len(tailToks), 0)
 			prompt := make([]int32, 0, prefixNeed+len(tailToks))
 			for len(prompt) < prefixNeed {
 				rem := prefixNeed - len(prompt)
@@ -377,7 +368,7 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 	benchT1 := func(label string, firstTok int32, steps int) {
 		// Brief 2-step warmup
 		tok := firstTok
-		for w := 0; w < 2; w++ {
+		for range 2 {
 			lb, err := eng.ForwardBatch(st, []int32{tok}, true, false, true)
 			if err != nil {
 				t.Fatalf("%s warmup: %v", label, err)
@@ -389,7 +380,7 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 		h0 := eng.Metrics.ExpertVRAMHits.Load()
 		m0 := eng.Metrics.ExpertRAMMisses.Load()
 		t0 := time.Now()
-		for s := 0; s < steps; s++ {
+		for s := range steps {
 			lb, err := eng.ForwardBatch(st, []int32{tok}, true, false, true)
 			if err != nil {
 				t.Fatalf("%s clean step %d: %v", label, s, err)
@@ -407,7 +398,7 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 		prof := &DecodeProfile{}
 		eng.ProfileDecode = prof
 		t1 := time.Now()
-		for s := 0; s < steps; s++ {
+		for s := range steps {
 			lb, err := eng.ForwardBatch(st, []int32{tok}, true, false, true)
 			if err != nil {
 				t.Fatalf("%s prof step %d: %v", label, s, err)
@@ -542,7 +533,7 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 			gp.Reset()
 			t0 := time.Now()
 			tok := firstTok
-			for s := 0; s < 4; s++ {
+			for range 4 {
 				lb, err := eng.ForwardBatch(st, []int32{tok}, true, false, true)
 				if err != nil {
 					t.Fatalf("gpuprof T=1 at %s: %v", label, err)
@@ -555,7 +546,7 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 			gp.Reset()
 			t0 = time.Now()
 			batch := []int32{tok, tok, tok, tok}
-			for s := 0; s < 2; s++ {
+			for range 2 {
 				if _, err := eng.ForwardBatch(st, batch, true, false, false); err != nil {
 					t.Fatalf("gpuprof T=4 at %s: %v", label, err)
 				}
@@ -659,7 +650,7 @@ func TestIssue18GPUDecodeIdxExactMatch(t *testing.T) {
 				if specFeed == nil {
 					// Record 8 natural greedy tokens as realistic T=4 draft batches
 					cur := nextTok
-					for k := 0; k < 8; k++ {
+					for k := range 8 {
 						nextFeed = append(nextFeed, cur)
 						lb, err := eng.ForwardBatch(st, []int32{cur}, true, false, true)
 						if err != nil {
@@ -669,7 +660,7 @@ func TestIssue18GPUDecodeIdxExactMatch(t *testing.T) {
 					}
 					return
 				}
-				for w := 0; w < 3; w++ {
+				for w := range 3 {
 					off := w * 2
 					batch := []int32{specFeed[off], specFeed[off+1], specFeed[off+2], specFeed[off+3]}
 					lb, err := eng.ForwardBatch(st, batch, true, false, false)
@@ -740,4 +731,3 @@ func TestIssue18GPUDecodeIdxExactMatch(t *testing.T) {
 		})
 	}
 }
-

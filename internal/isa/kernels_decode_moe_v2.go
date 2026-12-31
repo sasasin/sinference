@@ -159,7 +159,7 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) rdna4.KernelSp
 			gBaseAddr = kb.LoadU64(planAddr, pBase64)
 			uBaseAddr = kb.LoadU64(planAddr, kb.IAdd(pBase64, kb.C1))
 			count = kb.LoadU32(planAddr, kb.IAdd(pBase32, kb.U32(6)))
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				tok := kb.LoadU32(planAddr, kb.IAdd(pBase32, kb.U32(8+k)))
 				hidSlot[k] = kb.LoadU32(planAddr, kb.IAdd(pBase32, kb.U32(12+k)))
 				xTokAddrs[k] = kb.IAddU64(xBaseAddr, kb.IMulU64(kb.U32ToU64(kb.IMul(tok, cols)), kb.U64(4)))
@@ -296,7 +296,7 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) rdna4.KernelSp
 					qsG := smemU32Unaligned2At(gC, qsOff)
 					qsU := smemU32Unaligned2At(uC, qsOff)
 					var wG, wU [16]ir.Val
-					for k := uint32(0); k < 4; k++ {
+					for k := range uint32(4) {
 						sh := kb.U32(k * 8)
 						qbG := kb.BitFieldUExtract(qsG, sh, kb.C8)
 						qbU := kb.BitFieldUExtract(qsU, sh, kb.C8)
@@ -315,7 +315,7 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) rdna4.KernelSp
 						dotOne := func() {
 							bsG := kb.CF0
 							bsU := kb.CF0
-							for k := uint32(0); k < 4; k++ {
+							for k := range uint32(4) {
 								xv := kb.LoadVec4F32(xTokAddrs[t], kb.IAdd(xBaseV4, kb.U32(k)))
 								x0, x1, x2, x3 := kb.Extract(xv, 0), kb.Extract(xv, 1), kb.Extract(xv, 2), kb.Extract(xv, 3)
 								bsG = kb.FMA(wG[k*4+0], x0, bsG)
@@ -379,7 +379,7 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) rdna4.KernelSp
 						bGlob := kb.IAdd(bPassOff, b)
 						xBaseV4 := kb.IAdd(kb.Shl(bGlob, kb.C3), q4)
 						var gLo, gHi, uLo, uHi [4]ir.Val
-						for k := uint32(0); k < 4; k++ {
+						for k := range uint32(4) {
 							sh := kb.U32(k * 8)
 							qbG := kb.BitFieldUExtract(qsG, sh, kb.C8)
 							qbU := kb.BitFieldUExtract(qsU, sh, kb.C8)
@@ -393,7 +393,7 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) rdna4.KernelSp
 								xvLo := kb.LoadVec4F32(xTokAddrs[t], xBaseV4)
 								xvHi := kb.LoadVec4F32(xTokAddrs[t], kb.IAdd(xBaseV4, kb.C4))
 								bsG, bsU := kb.CF0, kb.CF0
-								for k := uint32(0); k < 4; k++ {
+								for k := range uint32(4) {
 									xLo := kb.Extract(xvLo, k)
 									xHi := kb.Extract(xvHi, k)
 									bsG = kb.FMA(gLo[k], xLo, bsG)
@@ -451,7 +451,7 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) rdna4.KernelSp
 						bGlob := kb.IAdd(bPassOff, b)
 						xIdx := kb.IAdd(kb.Shl(bGlob, kb.C3), q8)
 						var wG, wU [4]ir.Val
-						for k := uint32(0); k < 4; k++ {
+						for k := range uint32(4) {
 							sh := kb.U32(k * 8)
 							wG[k] = kb.S32ToF32(kb.BitFieldSExtract(qsG, sh, kb.C8))
 							wU[k] = kb.S32ToF32(kb.BitFieldSExtract(qsU, sh, kb.C8))
@@ -460,7 +460,7 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) rdna4.KernelSp
 							dotOne := func() {
 								xv := kb.LoadVec4F32(xTokAddrs[t], xIdx)
 								bsG, bsU := kb.CF0, kb.CF0
-								for k := uint32(0); k < 4; k++ {
+								for k := range uint32(4) {
 									xk := kb.Extract(xv, k)
 									bsG = kb.FMA(wG[k], xk, bsG)
 									bsU = kb.FMA(wU[k], xk, bsU)
@@ -560,14 +560,14 @@ func batchGateUpV2Core(gateType gguf.TensorType, uniqueMode bool) rdna4.KernelSp
 					} else {
 						sm4G := kb.LoadShared(smemSign, sIdxG)
 						sm4U := kb.LoadShared(smemSign, sIdxU)
-						for wi := uint32(0); wi < 4; wi++ {
+						for wi := range uint32(4) {
 							smG[wi] = kb.Extract(sm4G, wi)
 							smU[wi] = kb.Extract(sm4U, wi)
 						}
 					}
 
 					var wG, wU [8]ir.Val
-					for wi := uint32(0); wi < 4; wi++ {
+					for wi := range uint32(4) {
 						pg := kb.BitXor(kb.Extract(g4G, wi), smG[wi])
 						wG[wi*2+0] = kb.UnpackFP16Low(pg)
 						wG[wi*2+1] = kb.UnpackFP16High(pg)
@@ -671,7 +671,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 
 	vUniq := kb.DeclareLocal(ir.TU32, kb.C0)
 	var vAcc [4]ir.LocalVar
-	for k := 0; k < 4; k++ {
+	for k := range 4 {
 		vAcc[k] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -725,7 +725,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 
 		var hidSlot [4]ir.Val
 		var xAddrs [4]ir.Val
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			hidSlot[k] = kb.LoadU32(planAddr, kb.IAdd(pBase32, kb.U32(12+k)))
 			xAddrs[k] = kb.IAddU64(hidBaseAddr, kb.IMulU64(kb.U32ToU64(kb.IMul(hidSlot[k], cols)), kb.U64(4)))
 		}
@@ -795,7 +795,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 			}
 
 			evalPair := func(pairIdx uint32, doPrefetchNext bool) {
-				for k := 0; k < 4; k++ {
+				for k := range 4 {
 					kb.StoreLocal(vAcc[k], kb.CF0)
 				}
 				var p1V4 ir.Val
@@ -813,13 +813,13 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 					d := kb.UnpackFP16Low(smemU16(bOff))
 					qsW := smemU32Unaligned2(kb.IAdd(bOff, kb.IAdd(kb.C2, kb.Shl(q4, kb.C2))))
 					var vLo, vHi [4]ir.Val
-					for k := uint32(0); k < 4; k++ {
+					for k := range uint32(4) {
 						qb := kb.BitFieldUExtract(qsW, kb.U32(k*8), kb.C8)
 						vLo[k] = kb.LoadShared(smemLut, kb.BitAnd(qb, c0F))
 						vHi[k] = kb.LoadShared(smemLut, kb.Shr(qb, kb.C4))
 					}
 					xBaseV4 := kb.IAdd(kb.Shl(b, kb.C3), q4)
-					for t := uint32(0); t < 4; t++ {
+					for t := range uint32(4) {
 						doOne := func() {
 							xvLo := kb.LoadVec4F32(xAddrs[t], xBaseV4)
 							xvHi := kb.LoadVec4F32(xAddrs[t], kb.IAdd(xBaseV4, kb.C4))
@@ -842,7 +842,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 				})
 
 				row := kb.IAdd(rowWaveBase, kb.IAdd(kb.U32(pairIdx*2), rHalf))
-				for k := uint32(0); k < 4; k++ {
+				for k := range uint32(4) {
 					emitOne := func() {
 						av := kb.LoadLocal(vAcc[k])
 						s := kb.FAdd(av, kb.SubgroupShuffleXor(av, kb.C1))
@@ -901,7 +901,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 			})
 			kb.SubgroupBarrier()
 
-			for k := 0; k < 4; k++ {
+			for k := range 4 {
 				kb.StoreLocal(vAcc[k], kb.CF0)
 			}
 			kb.ForU32(lane8, nChunks, kb.C8, func(c ir.Val) {
@@ -911,17 +911,17 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 				d := kb.UnpackFP16Low(smemU16(bOff))
 				qsW := smemU32Unaligned2(kb.IAdd(bOff, kb.IAdd(kb.C2, kb.Shl(q4, kb.C2))))
 				var wVals [16]ir.Val
-				for k := uint32(0); k < 8; k++ {
+				for k := range uint32(8) {
 					nib := kb.BitAnd(kb.Shr(qsW, kb.U32(k*4)), c0F)
 					p2 := kb.LoadShared(smemLut, nib)
 					wVals[k*2+0] = kb.UnpackFP16Low(p2)
 					wVals[k*2+1] = kb.UnpackFP16High(p2)
 				}
 				xBaseV4 := kb.IAdd(kb.Shl(b, kb.C4), kb.Shl(q4, kb.C2))
-				for t := uint32(0); t < 4; t++ {
+				for t := range uint32(4) {
 					doOne := func() {
 						bs := kb.CF0
-						for k := uint32(0); k < 4; k++ {
+						for k := range uint32(4) {
 							xv := kb.LoadVec4F32(xAddrs[t], kb.IAdd(xBaseV4, kb.U32(k)))
 							bs = kb.FMA(wVals[k*4+0], kb.Extract(xv, 0), bs)
 							bs = kb.FMA(wVals[k*4+1], kb.Extract(xv, 1), bs)
@@ -939,7 +939,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 			})
 
 			row := kb.IAdd(rowWaveBase, rQuad)
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				emitOne := func() {
 					av := kb.LoadLocal(vAcc[k])
 					s := kb.FAdd(av, kb.SubgroupShuffleXor(av, kb.C1))
@@ -979,7 +979,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 				})
 				kb.SubgroupBarrier()
 
-				for k := 0; k < 4; k++ {
+				for k := range 4 {
 					kb.StoreLocal(vAcc[k], kb.CF0)
 				}
 				kb.ForU32(lane16, nChunks, kb.C16, func(c ir.Val) {
@@ -991,7 +991,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 					qsW := smemU32Unaligned2(kb.IAdd(bOff, kb.IAdd(kb.C6, kb.Shl(q4, kb.C2))))
 					jBase := kb.Shl(q4, kb.C2)
 					var wLo, wHi [4]ir.Val
-					for k := uint32(0); k < 4; k++ {
+					for k := range uint32(4) {
 						qb := kb.BitFieldUExtract(qsW, kb.U32(k*8), kb.C8)
 						jk := kb.IAdd(jBase, kb.U32(k))
 						xh0 := kb.Shl(kb.BitAnd(kb.Shr(qh, jk), kb.C1), kb.C4)
@@ -1000,7 +1000,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 						wHi[k] = kb.FSub(kb.U32ToF32(kb.BitOr(kb.Shr(qb, kb.C4), xh1)), cf16)
 					}
 					xBaseV4 := kb.IAdd(kb.Shl(b, kb.C3), q4)
-					for t := uint32(0); t < 4; t++ {
+					for t := range uint32(4) {
 						doOne := func() {
 							xvLo := kb.LoadVec4F32(xAddrs[t], xBaseV4)
 							xvHi := kb.LoadVec4F32(xAddrs[t], kb.IAdd(xBaseV4, kb.C4))
@@ -1023,7 +1023,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 				})
 
 				row := kb.IAdd(rowPairBase, rHalf)
-				for k := uint32(0); k < 4; k++ {
+				for k := range uint32(4) {
 					emitOne := func() {
 						av := kb.LoadLocal(vAcc[k])
 						s := kb.FAdd(av, kb.SubgroupShuffleXor(av, kb.C1))
@@ -1063,7 +1063,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 				})
 				kb.SubgroupBarrier()
 
-				for k := 0; k < 4; k++ {
+				for k := range 4 {
 					kb.StoreLocal(vAcc[k], kb.CF0)
 				}
 				kb.ForU32(lane16, nChunks, kb.C16, func(c ir.Val) {
@@ -1073,11 +1073,11 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 					d := kb.UnpackFP16Low(smemU16(bOff))
 					qsW := smemU32Unaligned2(kb.IAdd(bOff, kb.IAdd(kb.C2, kb.Shl(q8, kb.C2))))
 					var wVals [4]ir.Val
-					for k := uint32(0); k < 4; k++ {
+					for k := range uint32(4) {
 						wVals[k] = kb.S32ToF32(kb.BitFieldSExtract(qsW, kb.U32(k*8), kb.C8))
 					}
 					xIdx := kb.IAdd(kb.Shl(b, kb.C3), q8)
-					for t := uint32(0); t < 4; t++ {
+					for t := range uint32(4) {
 						doOne := func() {
 							xv := kb.LoadVec4F32(xAddrs[t], xIdx)
 							bs := kb.FMul(wVals[0], kb.Extract(xv, 0))
@@ -1095,7 +1095,7 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 				})
 
 				row := kb.IAdd(rowPairBase, rHalf)
-				for k := uint32(0); k < 4; k++ {
+				for k := range uint32(4) {
 					emitOne := func() {
 						av := kb.LoadLocal(vAcc[k])
 						s := kb.FAdd(av, kb.SubgroupShuffleXor(av, kb.C1))
@@ -1215,7 +1215,7 @@ func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec 
 				xAddr := kb.IAddU64(hidBaseAddr, kb.IMulU64(kb.U32ToU64(kb.IMul(h, cols)), kb.U64(4)))
 				wBase := kb.IAddU64(dAddr, rowOff64)
 
-				for wi := uint32(0); wi < 5; wi++ {
+				for wi := range uint32(5) {
 					idx := kb.IAdd(lane, kb.U32(wi*32))
 					kb.StoreShared(smemW, kb.IAdd(subBase, idx), kb.LoadU32(wBase, idx))
 				}
@@ -1233,7 +1233,7 @@ func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec 
 					qsW := smemU32Unaligned2(kb.IAdd(bOff, kb.IAdd(kb.C2, kb.Shl(q4, kb.C2))))
 					xBaseV4 := kb.IAdd(kb.Shl(b, kb.C4), kb.Shl(q4, kb.C2))
 					bs := kb.CF0
-					for k := uint32(0); k < 4; k++ {
+					for k := range uint32(4) {
 						qb := kb.BitFieldUExtract(qsW, kb.U32(k*8), kb.C8)
 						xv := kb.LoadVec4F32(xAddr, kb.IAdd(xBaseV4, kb.U32(k)))
 						q0 := kb.FSub(kb.U32ToF32(kb.BitAnd(qb, kb.C3)), kb.CF1)
@@ -1326,7 +1326,7 @@ func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec 
 						xvLo := kb.LoadVec4F32(xAddr, xBaseV4)
 						xvHi := kb.LoadVec4F32(xAddr, kb.IAdd(xBaseV4, kb.C4))
 						bs := kb.CF0
-						for k := uint32(0); k < 4; k++ {
+						for k := range uint32(4) {
 							qb := kb.BitFieldUExtract(qsW, kb.U32(k*8), kb.C8)
 							v0 := kb.LoadShared(smemLut, kb.BitAnd(qb, c0F))
 							v1 := kb.LoadShared(smemLut, kb.Shr(qb, kb.C4))
@@ -1342,7 +1342,7 @@ func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec 
 				addTot(vTot1, kb.FMul(wF32, evalHalf()))
 			})
 
-			for pairIdx := uint32(0); pairIdx < 2; pairIdx++ {
+			for pairIdx := range uint32(2) {
 				lv := vTot0
 				if pairIdx == 1 {
 					lv = vTot1
@@ -1383,7 +1383,7 @@ func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec 
 				wF32 := kb.LoadF32(planAddr, kb.IAdd(kb.Shl(h, kb.C3), kb.C6))
 				xAddr := kb.IAddU64(hidBaseAddr, kb.IMulU64(kb.U32ToU64(kb.IMul(h, cols)), kb.U64(4)))
 
-				for pairIdx := uint32(0); pairIdx < 2; pairIdx++ {
+				for pairIdx := range uint32(2) {
 					pAddr := kb.IAddU64(dAddr, rowOff64)
 					lv := vTot0
 					if pairIdx == 1 {
@@ -1407,7 +1407,7 @@ func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec 
 						xvLo := kb.LoadVec4F32(xAddr, xBaseV4)
 						xvHi := kb.LoadVec4F32(xAddr, kb.IAdd(xBaseV4, kb.C4))
 						bs := kb.CF0
-						for k := uint32(0); k < 4; k++ {
+						for k := range uint32(4) {
 							qb := kb.BitFieldUExtract(qsW, kb.U32(k*8), kb.C8)
 							jk := kb.IAdd(jBase, kb.U32(k))
 							xh0 := kb.Shl(kb.BitAnd(kb.Shr(qh, jk), kb.C1), kb.C4)
@@ -1423,7 +1423,7 @@ func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec 
 				}
 			})
 
-			for pairIdx := uint32(0); pairIdx < 2; pairIdx++ {
+			for pairIdx := range uint32(2) {
 				lv := vTot0
 				if pairIdx == 1 {
 					lv = vTot1
@@ -1465,7 +1465,7 @@ func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec 
 				pair0Addr := kb.IAddU64(dAddr, rowOff64)
 				pair1Addr := kb.IAddU64(pair0Addr, pair2Off64)
 
-				for pairIdx := uint32(0); pairIdx < 2; pairIdx++ {
+				for pairIdx := range uint32(2) {
 					pAddr := pair0Addr
 					lv := vTot0
 					if pairIdx == 1 {
@@ -1485,7 +1485,7 @@ func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec 
 						qsW := smemU32Unaligned2(kb.IAdd(bOff, kb.IAdd(kb.C2, kb.Shl(q8, kb.C2))))
 						xv := kb.LoadVec4F32(xAddr, kb.IAdd(kb.Shl(b, kb.C3), q8))
 						bs := kb.CF0
-						for k := uint32(0); k < 4; k++ {
+						for k := range uint32(4) {
 							w := kb.S32ToF32(kb.BitFieldSExtract(qsW, kb.U32(k*8), kb.C8))
 							bs = kb.FMA(w, kb.Extract(xv, k), bs)
 						}
@@ -1495,7 +1495,7 @@ func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec 
 				}
 			})
 
-			for pairIdx := uint32(0); pairIdx < 2; pairIdx++ {
+			for pairIdx := range uint32(2) {
 				lv := vTot0
 				if pairIdx == 1 {
 					lv = vTot1

@@ -26,7 +26,7 @@ func VerifyWindowStochastic(
 	curThinking := inThinking
 	emitted := make([]int32, 0, K+1)
 
-	for i := 0; i < K; i++ {
+	for i := range K {
 		row := logits[i*vocabSize : (i+1)*vocabSize]
 		pos := basePos + 1 + uint64(i)
 		accepted, targetTok := verify(row, drafts[i], curThinking, pos)
@@ -119,7 +119,7 @@ func VerifyWindow(
 	curThinking := inThinking
 	emitted := make([]int32, 0, K+1)
 
-	for i := 0; i < K; i++ {
+	for i := range K {
 		row := logits[i*vocabSize : (i+1)*vocabSize]
 		pos := basePos + 1 + uint64(i)
 		targetTok := sample(row, curThinking, pos)
@@ -190,7 +190,7 @@ func VerifyWindowTopIDs(topIDs []int32, drafts []int32, inThinking bool) VerifyR
 	K := len(drafts)
 	curThinking := inThinking
 	emitted := make([]int32, 0, K+1)
-	for i := 0; i < K; i++ {
+	for i := range K {
 		targetTok := topIDs[i]
 		emitted = append(emitted, targetTok)
 		if targetTok == tokenizer.TokenThinkStart {

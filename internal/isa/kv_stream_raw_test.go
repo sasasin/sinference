@@ -86,7 +86,7 @@ func TestKVStreamRawBitExactAndBench(t *testing.T) {
 	const nSegs = (nPages + KVSysSegPages - 1) / KVSysSegPages
 	sysDir := allocHost(nSegs * 32)
 	dirU64 := unsafe.Slice((*uint64)(sysDir.Ptr), nSegs*4)
-	for s := 0; s < nSegs; s++ {
+	for s := range nSegs {
 		off := uint64(s * KVSysSegPages)
 		dirU64[s*4+0] = stK.Addr + off*kBytes
 		dirU64[s*4+1] = stV.Addr + off*vBytes
@@ -108,7 +108,7 @@ func TestKVStreamRawBitExactAndBench(t *testing.T) {
 
 	logMap := allocHost(nPages * 4)
 	logU := logMap.U32Slice()
-	for i := 0; i < nPages; i++ {
+	for i := range nPages {
 		logU[i] = uint32((i*73 + 17) % nPages)
 	}
 
@@ -190,7 +190,7 @@ func TestKVStreamRawBitExactAndBench(t *testing.T) {
 	dRaw := unsafe.Slice((*uint64)(dirGaRaw.Ptr), nSegs*4)
 	dirGaIR := allocHost(nSegs * 32)
 	dIR := unsafe.Slice((*uint64)(dirGaIR.Ptr), nSegs*4)
-	for s := 0; s < nSegs; s++ {
+	for s := range nSegs {
 		off := uint64(s * KVSysSegPages)
 		dRaw[s*4+0] = gaKRaw.Addr + off*kBytes
 		dRaw[s*4+1] = gaVRaw.Addr + off*vBytes
@@ -228,7 +228,7 @@ func TestKVStreamRawBitExactAndBench(t *testing.T) {
 		run(k, pc)
 		const iters = 10
 		var tot time.Duration
-		for i := 0; i < iters; i++ {
+		for range iters {
 			rec.Reset()
 			rec.DispatchDirectArgs(k, 256, 1, 1, nPages, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
 			t0 := time.Now()

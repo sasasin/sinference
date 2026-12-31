@@ -104,8 +104,8 @@ func TestVisionEncoderGPUvsCPUAndSpeed(t *testing.T) {
 
 	// 3. Test PNG EncodeImageBytes (arbitrary resolution auto-resized to multiple of 32)
 	rgba := image.NewRGBA(image.Rect(0, 0, 100, 75))
-	for y := 0; y < 75; y++ {
-		for x := 0; x < 100; x++ {
+	for y := range 75 {
+		for x := range 100 {
 			rgba.Set(x, y, color.RGBA{R: 220, G: 30, B: 30, A: 255})
 		}
 	}

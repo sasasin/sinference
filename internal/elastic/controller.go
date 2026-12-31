@@ -53,10 +53,7 @@ func Thresholds(keepMiB uint64) (lowMiB, targetMiB, highMiB uint64) {
 		sub = keepMiB - SegmentMiB
 	}
 	pct85 := (keepMiB * 85) / 100
-	lowMiB = sub
-	if pct85 > lowMiB {
-		lowMiB = pct85
-	}
+	lowMiB = max(pct85, sub)
 	targetMiB = keepMiB
 	highMiB = keepMiB + 2*SegmentMiB
 	return lowMiB, targetMiB, highMiB
@@ -64,29 +61,29 @@ func Thresholds(keepMiB uint64) (lowMiB, targetMiB, highMiB uint64) {
 
 // Snapshot is the backend telemetry observed by the controller on each idle tick (or GET /v1/elastic).
 type Snapshot struct {
-	Loaded              bool   `json:"loaded"`
-	VRAMTotalBytes      uint64 `json:"vram_total_bytes"`
-	VRAMFreeBytes       uint64 `json:"vram_free_bytes"`
-	VRAMMappedBytes     uint64 `json:"vram_mapped_bytes"`
-	VRAMFloorSegBytes   uint64 `json:"vram_floor_seg_bytes"`
-	VRAMMaxSegBytes     uint64 `json:"vram_max_seg_bytes"`
-	VRAMSegs            int    `json:"vram_segs"`
-	VRAMMaxSegs         int    `json:"vram_max_segs"`
-	OwnRegionBytes      uint64 `json:"own_region_bytes"`
-	OwnRegionShed       bool   `json:"own_region_shed"`
-	AtVRAMFloor         bool   `json:"at_vram_floor"`
-	RAMAvailBytes       uint64 `json:"ram_avail_bytes"`
-	RAMMappedBytes      uint64 `json:"ram_mapped_bytes"`
-	RAMMaxSegBytes      uint64 `json:"ram_max_seg_bytes"`
-	RAMLoadedSegs       int    `json:"ram_loaded_segs"`
-	RAMTotalSegs        int    `json:"ram_total_segs"`
-	SpillBytes          uint64 `json:"spill_bytes"`
-	SpillSegs           int    `json:"spill_segs"`
-	SpillExperts        int    `json:"spill_experts"`
-	AtRAMFloor          bool   `json:"at_ram_floor"`
-	VRAMExperts         int    `json:"vram_experts"`
-	RAMExperts          int    `json:"ram_experts"`
-	SSDExperts          int    `json:"ssd_experts"`
+	Loaded              bool    `json:"loaded"`
+	VRAMTotalBytes      uint64  `json:"vram_total_bytes"`
+	VRAMFreeBytes       uint64  `json:"vram_free_bytes"`
+	VRAMMappedBytes     uint64  `json:"vram_mapped_bytes"`
+	VRAMFloorSegBytes   uint64  `json:"vram_floor_seg_bytes"`
+	VRAMMaxSegBytes     uint64  `json:"vram_max_seg_bytes"`
+	VRAMSegs            int     `json:"vram_segs"`
+	VRAMMaxSegs         int     `json:"vram_max_segs"`
+	OwnRegionBytes      uint64  `json:"own_region_bytes"`
+	OwnRegionShed       bool    `json:"own_region_shed"`
+	AtVRAMFloor         bool    `json:"at_vram_floor"`
+	RAMAvailBytes       uint64  `json:"ram_avail_bytes"`
+	RAMMappedBytes      uint64  `json:"ram_mapped_bytes"`
+	RAMMaxSegBytes      uint64  `json:"ram_max_seg_bytes"`
+	RAMLoadedSegs       int     `json:"ram_loaded_segs"`
+	RAMTotalSegs        int     `json:"ram_total_segs"`
+	SpillBytes          uint64  `json:"spill_bytes"`
+	SpillSegs           int     `json:"spill_segs"`
+	SpillExperts        int     `json:"spill_experts"`
+	AtRAMFloor          bool    `json:"at_ram_floor"`
+	VRAMExperts         int     `json:"vram_experts"`
+	RAMExperts          int     `json:"ram_experts"`
+	SSDExperts          int     `json:"ssd_experts"`
 	CanGrowVRAM         bool    `json:"can_grow_vram"`
 	CanGrowRAM          bool    `json:"can_grow_ram"`
 	Phase2RAMReady      bool    `json:"phase2_ram_ready"`
@@ -268,10 +265,7 @@ func (c *Controller) ApplyManualReserveNow(now time.Time) Action {
 		return ActionNone
 	}
 	deficitMiB := effVRAM - vFreeMiB
-	segs := int((deficitMiB + SegmentMiB - 1) / SegmentMiB)
-	if segs < 1 {
-		segs = 1
-	}
+	segs := max(int((deficitMiB+SegmentMiB-1)/SegmentMiB), 1)
 	shrunk, _ := c.backend.ShrinkVRAM(segs, c.cfg.SysRAMKeepMiB)
 	snapAfter := c.backend.Snapshot()
 	if shrunk > 0 {
@@ -386,10 +380,7 @@ func (c *Controller) Step(now time.Time) Action {
 				if vTarget > vFreeMiB {
 					deficitMiB = vTarget - vFreeMiB
 				}
-				segs := int((deficitMiB + SegmentMiB - 1) / SegmentMiB)
-				if segs < 1 {
-					segs = 1
-				}
+				segs := max(int((deficitMiB+SegmentMiB-1)/SegmentMiB), 1)
 				shrunk, _ = c.backend.ShrinkVRAM(segs, sysKeep)
 				if shrunk > 0 {
 					c.vramShrinkCount++
@@ -475,10 +466,7 @@ func (c *Controller) Step(now time.Time) Action {
 					}
 				}
 			}
-			segs := int((deficitMiB + SegmentMiB - 1) / SegmentMiB)
-			if segs < 1 {
-				segs = 1
-			}
+			segs := max(int((deficitMiB+SegmentMiB-1)/SegmentMiB), 1)
 			if shrunk := c.backend.ShrinkRAM(segs); shrunk > 0 {
 				c.ramShrinkCount++
 				c.lastShrinkAt = now

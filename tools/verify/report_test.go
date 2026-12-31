@@ -150,20 +150,20 @@ func TestParseRunAndHealth(t *testing.T) {
 		t.Fatalf("unexpected min freeVRAM: %+v", pr.Health)
 	}
 	wantMetrics := map[string]float64{
-		"phase8_prefill/int8/18432tok":                5294.6,
-		"phase8_decode/int8/Prose MTP+Suffix (p2)":    126.66,
-		"startup/sealkv42/2048tok_pf":                 2808.5,
-		"startup/sealkv42/2048tok_ttft":               729.2,
-		"pi/int8/suite1/Prose MTP+Suffix (p2)":        110.31,
-		"pi/int8/suite2/pf_16384tok":                  6227.7,
-		"pi/int8/suite3/dec_avg":                      119.0,
-		"issue17/int8/P960K-bulk18K":                  5985.4,
-		"issue18/sealkv42/t1_960K-steady":             56.27,
-		"issue18/sealkv42/spec_960K-steady":           148.24,
-		"issue63_benchy/int8/ctx_pp @ d983040":        5526.90,
-		"issue63_aiperf/int8/json_greedy/out_tps":     135.38,
-		"issue63_aiperf/int8/json_greedy/itl":         7.39,
-		"issue63_aiperf/int8/json_greedy/ttft":        157.20,
+		"phase8_prefill/int8/18432tok":             5294.6,
+		"phase8_decode/int8/Prose MTP+Suffix (p2)": 126.66,
+		"startup/sealkv42/2048tok_pf":              2808.5,
+		"startup/sealkv42/2048tok_ttft":            729.2,
+		"pi/int8/suite1/Prose MTP+Suffix (p2)":     110.31,
+		"pi/int8/suite2/pf_16384tok":               6227.7,
+		"pi/int8/suite3/dec_avg":                   119.0,
+		"issue17/int8/P960K-bulk18K":               5985.4,
+		"issue18/sealkv42/t1_960K-steady":          56.27,
+		"issue18/sealkv42/spec_960K-steady":        148.24,
+		"issue63_benchy/int8/ctx_pp @ d983040":     5526.90,
+		"issue63_aiperf/int8/json_greedy/out_tps":  135.38,
+		"issue63_aiperf/int8/json_greedy/itl":      7.39,
+		"issue63_aiperf/int8/json_greedy/ttft":     157.20,
 	}
 	for k, want := range wantMetrics {
 		got, ok := pr.metricByID[k]

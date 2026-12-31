@@ -15,7 +15,7 @@ func (e *Engine) sealUseINT8Rot() bool {
 const (
 	sealSinkBytes = uint64(isa.SealKVSinkTokens) * 2 * 2 * 128 * 4 // 256 KiB/layer (exact FP16 rotated K/V)
 	sealWinBytes  = uint64(isa.SealKVRingTokens) * 2 * 2 * 128 * 4 // 1 MiB/layer (512-tok ring, exact FP16)
-	sealTokBytes  = uint64(2 * 2 * 128 * 4)                          // 2,048 B/tok (2 kvh * 2 sides * 256 FP16)
+	sealTokBytes  = uint64(2 * 2 * 128 * 4)                        // 2,048 B/tok (2 kvh * 2 sides * 256 FP16)
 	sealBlkBytes  = uint64(2 * isa.SealKVMeanU32PerH * 4)          // 544 B / 16-tok block (INT4 BMS + scales)
 )
 
@@ -360,10 +360,7 @@ func (e *Engine) cmdSealKVPrepAndSealEx(cb *hsa.PM4Recorder, st *SessionState, l
 		if preLen > 0 {
 			// Copy unsealed tail [oldSealed .. basePos) out of WinKV ring before SealPrep overwrites WinKV!
 			w0 := oldSealed & (isa.SealKVRingTokens - 1)
-			firstPart := isa.SealKVRingTokens - w0
-			if firstPart > preLen {
-				firstPart = preLen
-			}
+			firstPart := min(isa.SealKVRingTokens-w0, preLen)
 			e.cmdCopyBytes(cb, sl.winBuf.Addr+uint64(w0)*sealTokBytes, e.sealStageKV.Addr, uint64(firstPart)*sealTokBytes)
 			if secondPart := preLen - firstPart; secondPart > 0 {
 				e.cmdCopyBytes(cb, sl.winBuf.Addr, e.sealStageKV.Addr+uint64(firstPart)*sealTokBytes, uint64(secondPart)*sealTokBytes)
@@ -447,7 +444,7 @@ func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, ol
 	var slotMapBDA uint64
 	if isDecode && nSealP <= len(e.hKVDecSlot[qIdx]) {
 		decSlots := e.hKVDecSlot[qIdx]
-		for pi := 0; pi < nSealP; pi++ {
+		for pi := range nSealP {
 			decSlots[pi] = uint32(ks.pageToSlot[pStart+pi])
 		}
 		slotMapBDA = e.kvDecSlotBuf[qIdx].Addr
@@ -455,17 +452,14 @@ func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, ol
 		if err := e.ensureKVIndexMaps(nSealP); err != nil {
 			return err
 		}
-		for pi := 0; pi < nSealP; pi++ {
+		for pi := range nSealP {
 			e.hKVSlotMap[pi] = uint32(ks.pageToSlot[pStart+pi])
 		}
 		slotMapBDA = e.kvSlotMapBuf.Addr
 	}
 
 	const maxBatchToks = 4096
-	needBatch := nSealToks
-	if needBatch > maxBatchToks {
-		needBatch = maxBatchToks
-	}
+	needBatch := min(nSealToks, maxBatchToks)
 	if err := e.ensureSealScratch(0, needBatch); err != nil {
 		return err
 	}
@@ -481,10 +475,7 @@ func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, ol
 	}
 
 	for off := 0; off < nSealToks; off += maxBatchToks {
-		bTok := nSealToks - off
-		if bTok > maxBatchToks {
-			bTok = maxBatchToks
-		}
+		bTok := min(nSealToks-off, maxBatchToks)
 		bBlk := bTok / isa.SealKVBlockTokens
 		sTok := oldSealed + off
 		sBlk := sTok / isa.SealKVBlockTokens
@@ -698,7 +689,7 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 				return fmt.Errorf("preSealPendingDecodeBlocks: nSealP=%d exceeds hKVDecSlot", nSealP)
 			}
 			decSlots := e.hKVDecSlot[qIdx]
-			for pi := 0; pi < nSealP; pi++ {
+			for pi := range nSealP {
 				decSlots[pi] = uint32(ks.pageToSlot[pStart+pi])
 			}
 			jobs[nJobs] = sealJob{
@@ -1032,10 +1023,7 @@ func (e *Engine) cmdSealStageFP16Selective(cb *hsa.PM4Recorder, st *SessionState
 
 	// 1. Compact ALL used prefix pages [0..pStart) (p2sAddr=0 -> Sink + VRAM + SysRAM GTT all included!)
 	nWords := (pStart + 31) / 32
-	compactWGs := uint32((nWords + 255) / 256)
-	if compactWGs < 1 {
-		compactWGs = 1
-	}
+	compactWGs := max(uint32((nWords+255)/256), 1)
 	if compactWGs > 32 {
 		compactWGs = 32
 	}

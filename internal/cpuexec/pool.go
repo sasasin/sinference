@@ -147,9 +147,10 @@ func (p *Pool) RunExpertsBatch(experts []MissExpert, x []float32, out []float32,
 
 // ScoreQSABlocks computes ReLU-summed multi-head block indexer scores across all batchT tokens
 // and nBlocks contiguous pooled keys in parallel across all physical cores using AVX2+FMA.
-//   q:         [batchT * nHeads * keyDim]
-//   kPooled:   [nBlocks * keyDim]
-//   outScores: [batchT * nBlocks]
+//
+//	q:         [batchT * nHeads * keyDim]
+//	kPooled:   [nBlocks * keyDim]
+//	outScores: [batchT * nBlocks]
 func (p *Pool) ScoreQSABlocks(q, kPooled, outScores []float32, batchT, nHeads, keyDim, nBlocks int) {
 	if p == nil || p.c == nil || batchT <= 0 || nHeads <= 0 || keyDim <= 0 || nBlocks <= 0 {
 		return
@@ -168,10 +169,11 @@ func (p *Pool) ScoreQSABlocks(q, kPooled, outScores []float32, batchT, nHeads, k
 
 // ScoreQSABlocksS8 computes ReLU-summed multi-head block indexer scores across all batchT tokens
 // and nBlocks INT8-quantized pooled keys in parallel across all physical cores using AVX2 INT8.
-//   q:         [batchT * nHeads * keyDim]
-//   kS8:       [nBlocks * keyDim]
-//   kScales:   [nBlocks]
-//   outScores: [batchT * nBlocks]
+//
+//	q:         [batchT * nHeads * keyDim]
+//	kS8:       [nBlocks * keyDim]
+//	kScales:   [nBlocks]
+//	outScores: [batchT * nBlocks]
 func (p *Pool) ScoreQSABlocksS8(q []float32, kS8 []int8, kScales []float32, outScores []float32, batchT, nHeads, keyDim, nBlocks int) {
 	if p == nil || p.c == nil || batchT <= 0 || nHeads <= 0 || keyDim <= 0 || nBlocks <= 0 {
 		return

@@ -15,10 +15,10 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/diag"
-	"github.com/sasasin/sinference/internal/iouring"
-	"github.com/sasasin/sinference/internal/prefill"
-	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference/internal/iouring"
+	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/prefill"
 )
 
 const elasticBounceBytes = 32 * 1024 * 1024 // Double-buffered 2x32 MiB pinned host bounce buffers for overlapped H2D/D2H
@@ -40,28 +40,28 @@ type expertFileMeta struct {
 
 // ElasticStats reports live Tier 1/2/3 & own_region telemetry for GET /v1/elastic and the hysteresis controller.
 type ElasticStats struct {
-	VRAMTotalBytes      uint64 `json:"vram_total_bytes"`
-	VRAMFreeBytes       uint64 `json:"vram_free_bytes"`
-	VRAMMappedBytes     uint64 `json:"vram_mapped_bytes"`
-	VRAMFloorSegBytes   uint64 `json:"vram_floor_seg_bytes"`
-	VRAMMaxSegBytes     uint64 `json:"vram_max_seg_bytes"`
-	VRAMSegs            int    `json:"vram_segs"`
-	VRAMMaxSegs         int    `json:"vram_max_segs"`
-	OwnRegionBytes      uint64 `json:"own_region_bytes"`
-	OwnRegionShed       bool   `json:"own_region_shed"`
-	AtVRAMFloor         bool   `json:"at_vram_floor"`
-	RAMAvailBytes       uint64 `json:"ram_avail_bytes"`
-	RAMMappedBytes      uint64 `json:"ram_mapped_bytes"`
-	RAMMaxSegBytes      uint64 `json:"ram_max_seg_bytes"`
-	RAMLoadedSegs       int    `json:"ram_loaded_segs"`
-	RAMTotalSegs        int    `json:"ram_total_segs"`
-	SpillBytes          uint64 `json:"spill_bytes"`
-	SpillSegs           int    `json:"spill_segs"`
-	SpillExperts        int    `json:"spill_experts"`
-	AtRAMFloor          bool   `json:"at_ram_floor"`
-	VRAMExperts         int    `json:"vram_experts"`
-	RAMExperts          int    `json:"ram_experts"`
-	SSDExperts          int    `json:"ssd_experts"`
+	VRAMTotalBytes      uint64  `json:"vram_total_bytes"`
+	VRAMFreeBytes       uint64  `json:"vram_free_bytes"`
+	VRAMMappedBytes     uint64  `json:"vram_mapped_bytes"`
+	VRAMFloorSegBytes   uint64  `json:"vram_floor_seg_bytes"`
+	VRAMMaxSegBytes     uint64  `json:"vram_max_seg_bytes"`
+	VRAMSegs            int     `json:"vram_segs"`
+	VRAMMaxSegs         int     `json:"vram_max_segs"`
+	OwnRegionBytes      uint64  `json:"own_region_bytes"`
+	OwnRegionShed       bool    `json:"own_region_shed"`
+	AtVRAMFloor         bool    `json:"at_vram_floor"`
+	RAMAvailBytes       uint64  `json:"ram_avail_bytes"`
+	RAMMappedBytes      uint64  `json:"ram_mapped_bytes"`
+	RAMMaxSegBytes      uint64  `json:"ram_max_seg_bytes"`
+	RAMLoadedSegs       int     `json:"ram_loaded_segs"`
+	RAMTotalSegs        int     `json:"ram_total_segs"`
+	SpillBytes          uint64  `json:"spill_bytes"`
+	SpillSegs           int     `json:"spill_segs"`
+	SpillExperts        int     `json:"spill_experts"`
+	AtRAMFloor          bool    `json:"at_ram_floor"`
+	VRAMExperts         int     `json:"vram_experts"`
+	RAMExperts          int     `json:"ram_experts"`
+	SSDExperts          int     `json:"ssd_experts"`
 	CanGrowVRAM         bool    `json:"can_grow_vram"`
 	CanGrowRAM          bool    `json:"can_grow_ram"`
 	Phase2RAMReady      bool    `json:"phase2_ram_ready"`
@@ -280,14 +280,8 @@ func (e *Engine) QueryVRAMFreeBytes() (totalBytes, freeBytes uint64) {
 		}
 	}
 	if hasSys && hasVK {
-		totalBytes = sysTot
-		if vkTot > totalBytes {
-			totalBytes = vkTot
-		}
-		freeBytes = sysFree
-		if vkFree < freeBytes {
-			freeBytes = vkFree
-		}
+		totalBytes = max(vkTot, sysTot)
+		freeBytes = min(vkFree, sysFree)
 		return totalBytes, freeBytes
 	}
 	if hasVK {
@@ -305,7 +299,7 @@ func (e *Engine) ensureElasticBounce() error {
 	}
 	pool := e.hsaCtx.NewCmdPool()
 	var cbs [2]*hsa.PM4Recorder
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		var err error
 		if cbs[i], err = pool.Alloc(); err != nil {
 			pool.Destroy()
@@ -315,7 +309,7 @@ func (e *Engine) ensureElasticBounce() error {
 	sem := e.hsaCtx.NewTimeline()
 	var bufs [2]*hsa.Buffer
 	var mems [2][]byte
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		buf, err := e.hsaCtx.AllocHostFine(elasticBounceBytes)
 		if err != nil {
 			for j := 0; j < i; j++ {
@@ -341,7 +335,7 @@ func (e *Engine) closeElasticBounce() {
 	if e == nil || e.hsaCtx == nil {
 		return
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if e.elasticBounceBuf[i] != nil {
 			e.elasticBounceBuf[i].Free()
 			e.elasticBounceBuf[i] = nil
@@ -380,10 +374,7 @@ func (e *Engine) trySDMAHostVRAMLocked(vramPtr unsafe.Pointer, host []byte, d2h 
 	engMask := e.hsaCtx.DefaultSDMAEngine()
 	const maxChunk = 512 << 20
 	for off := 0; off < len(host); off += maxChunk {
-		n := len(host) - off
-		if n > maxChunk {
-			n = maxChunk
-		}
+		n := min(len(host)-off, maxChunk)
 		hPtr := unsafe.Pointer(&host[off])
 		lb, err := e.hsaCtx.LockHostMemory(hPtr, uint64(n))
 		if err != nil {
@@ -416,7 +407,7 @@ func (e *Engine) copyVRAMToHostLocked(srcBuf *hsa.Buffer, srcOff uint64, dst []b
 	engMask := e.hsaCtx.DefaultSDMAEngine()
 	var slotSig [2]*hsa.Signal
 	defer func() {
-		for i := 0; i < 2; i++ {
+		for i := range 2 {
 			if slotSig[i] != nil {
 				_ = slotSig[i].WaitZero(e.hsaCtx.TimeoutTicks(hsa.DefaultTimeoutSeconds), true)
 				slotSig[i].Destroy()
@@ -428,10 +419,7 @@ func (e *Engine) copyVRAMToHostLocked(srcBuf *hsa.Buffer, srcOff uint64, dst []b
 	submitChunk := func(ci int) error {
 		slot := ci & 1
 		off := ci * elasticBounceBytes
-		end := off + elasticBounceBytes
-		if end > len(dst) {
-			end = len(dst)
-		}
+		end := min(off+elasticBounceBytes, len(dst))
 		n := end - off
 		sig, err := e.hsaCtx.CreateSignal(1)
 		if err != nil {
@@ -452,7 +440,7 @@ func (e *Engine) copyVRAMToHostLocked(srcBuf *hsa.Buffer, srcOff uint64, dst []b
 	if err := submitChunk(0); err != nil {
 		return err
 	}
-	for ci := 0; ci < nChunks; ci++ {
+	for ci := range nChunks {
 		slot := ci & 1
 		if ci+1 < nChunks {
 			if err := submitChunk(ci + 1); err != nil {
@@ -465,10 +453,7 @@ func (e *Engine) copyVRAMToHostLocked(srcBuf *hsa.Buffer, srcOff uint64, dst []b
 		slotSig[slot].Destroy()
 		slotSig[slot] = nil
 		off := ci * elasticBounceBytes
-		end := off + elasticBounceBytes
-		if end > len(dst) {
-			end = len(dst)
-		}
+		end := min(off+elasticBounceBytes, len(dst))
 		parallelCopyBytes(dst[off:end], e.elasticBounceMem[slot][:end-off])
 	}
 	return nil
@@ -491,7 +476,7 @@ func (e *Engine) copyHostToVRAMLocked(dstBuf *hsa.Buffer, dstOff uint64, src []b
 	nChunks := (len(src) + elasticBounceBytes - 1) / elasticBounceBytes
 	var slotSem [2]uint64
 
-	for ci := 0; ci < nChunks; ci++ {
+	for ci := range nChunks {
 		slot := ci & 1
 		if slotSem[slot] > 0 {
 			if err := e.hsaCtx.WaitTimeline(e.elasticSem, slotSem[slot], math.MaxUint64); err != nil {
@@ -499,10 +484,7 @@ func (e *Engine) copyHostToVRAMLocked(dstBuf *hsa.Buffer, dstOff uint64, src []b
 			}
 		}
 		off := ci * elasticBounceBytes
-		end := off + elasticBounceBytes
-		if end > len(src) {
-			end = len(src)
-		}
+		end := min(off+elasticBounceBytes, len(src))
 		n := end - off
 		mem := e.elasticBounceMem[slot]
 		parallelCopyBytes(mem[:n], src[off:end])
@@ -879,15 +861,9 @@ func (e *Engine) ensureQSAScoreBuffersWithBudget(st *SessionState, ws *prefill.W
 		}
 		needAvail := keepReserve + deltaVRAM
 		if availVRAM < needAvail {
-			wantSegs := int((needAvail - availVRAM + SegmentBytes - 1) / SegmentBytes)
-			if wantSegs > 2 {
-				wantSegs = 2
-			}
+			wantSegs := min(int((needAvail-availVRAM+SegmentBytes-1)/SegmentBytes), 2)
 			e.elasticMu.Lock()
-			minKeepSegs := int(ceilSegmentBytes(e.vramFloorBytes) / SegmentBytes)
-			if minKeepSegs < 8 {
-				minKeepSegs = 8
-			}
+			minKeepSegs := max(int(ceilSegmentBytes(e.vramFloorBytes)/SegmentBytes), 8)
 			if canSpill := len(e.vramSegs) - minKeepSegs; wantSegs > canSpill {
 				wantSegs = canSpill
 			}
@@ -1524,10 +1500,7 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 				}
 			}
 		} else {
-			nW := 8
-			if len(items) < nW {
-				nW = len(items)
-			}
+			nW := min(len(items), 8)
 			if nW <= 1 {
 				for _, it := range items {
 					c := it.cand
@@ -1544,10 +1517,7 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 					if s >= len(items) {
 						break
 					}
-					en := s + perW
-					if en > len(items) {
-						en = len(items)
-					}
+					en := min(s+perW, len(items))
 					wg.Add(1)
 					go func(sub []placedItem) {
 						defer wg.Done()
@@ -1783,10 +1753,7 @@ func (e *Engine) compactSpillLocked() (compactedSegs int, reclaimedBytes uint64,
 		offs[i] = cur
 		cur += s.blobSz
 	}
-	nW := 8
-	if len(survivors) < nW {
-		nW = len(survivors)
-	}
+	nW := min(len(survivors), 8)
 	if nW <= 1 {
 		for i, s := range survivors {
 			off := offs[i]
@@ -1802,10 +1769,7 @@ func (e *Engine) compactSpillLocked() (compactedSegs int, reclaimedBytes uint64,
 			if st >= len(survivors) {
 				break
 			}
-			en := st + perW
-			if en > len(survivors) {
-				en = len(survivors)
-			}
+			en := min(st+perW, len(survivors))
 			wg.Add(1)
 			go func(start, end int) {
 				defer wg.Done()
@@ -1923,6 +1887,7 @@ func (e *Engine) GrowPLEOneSlab() (grown int, poolKind string) {
 //   - Phase 2 SysRAM MoE loading has completed and no MoE RAM segments are waiting to reload (Tier priority: VRAM > MoE RAM > PLE),
 //   - At least one PLE pool currently has demand-driven eviction pressure (not saturated), AND
 //   - OS MemAvailable strictly exceeds keep + 2048 MiB (same anti-flapping margin as elastic.Controller).
+//
 // Completely independent of kv-quant and max-ctx.
 func (e *Engine) maybeGrowPLECacheOnDemand() (grown2g, grown3g int) {
 	if e == nil || e.pleReader == nil {
@@ -1956,10 +1921,7 @@ func (e *Engine) maybeGrowPLECacheOnDemand() (grown2g, grown3g int) {
 		return 0, 0
 	}
 	availSlabs := int((availBytes - pleHighBytes) / iouring.PLESlabBytes)
-	maxStep := 2
-	if availSlabs < maxStep {
-		maxStep = availSlabs
-	}
+	maxStep := min(availSlabs, 2)
 	g2, g3 := sc.GrowDemandSlabs(maxStep)
 	if (g2 > 0 || g3 > 0) && diag.Enabled(diag.Elastic) {
 		st := sc.Stats()
@@ -1984,9 +1946,7 @@ func (e *Engine) startPLECachePreload() {
 		return
 	}
 	e.plePreloadOnce.Do(func() {
-		e.plePreloadWG.Add(1)
-		go func() {
-			defer e.plePreloadWG.Done()
+		e.plePreloadWG.Go(func() {
 			if e.plePreloadCancel.Load() {
 				return
 			}
@@ -2019,7 +1979,7 @@ func (e *Engine) startPLECachePreload() {
 				diag.Printf(diag.Elastic, "[elastic] event=ple_preload status=done file=%q sets=%d ram_avail_mib=%d->%d",
 					e.pleCacheFile, loaded, avail>>20, ReadMemAvailableBytes()>>20)
 			}
-		}()
+		})
 	})
 }
 
@@ -2167,10 +2127,8 @@ func (e *Engine) GrowRAMOneSegment() (loadedExperts int, err error) {
 	var nextIdx atomic.Int64
 	var readErr atomic.Value
 	var wg sync.WaitGroup
-	for w := 0; w < numReaders; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range numReaders {
+		wg.Go(func() {
 			bounce, errM := syscall.Mmap(-1, 0, 2<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 			if errM != nil {
 				readErr.Store(errM)
@@ -2197,7 +2155,7 @@ func (e *Engine) GrowRAMOneSegment() (loadedExperts int, err error) {
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if v := readErr.Load(); v != nil {

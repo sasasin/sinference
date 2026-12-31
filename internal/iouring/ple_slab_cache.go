@@ -153,10 +153,7 @@ func newPLESlabPool(setBytes, maxSlabs, initLimitSlabs int) (*pleSlabPool, error
 	if initLimitSlabs < 0 {
 		initLimitSlabs = 0
 	}
-	slotsPerSlab := PLESlabBytes / setBytes
-	if slotsPerSlab > 0x3FFFF {
-		slotsPerSlab = 0x3FFFF
-	}
+	slotsPerSlab := min(PLESlabBytes/setBytes, 0x3FFFF)
 
 	// Size 4-way index to cover maxSlabs * slotsPerSlab entries cleanly without resizing/rehashing.
 	targetEntries := maxSlabs * slotsPerSlab
@@ -208,7 +205,7 @@ func (p *pleSlabPool) nextGenLocked(slabID uint8) uint8 {
 		// scrub stale references to this slabID across buckets to guarantee zero false positives.
 		for bi := range p.buckets {
 			b := &p.buckets[bi]
-			for i := 0; i < 4; i++ {
+			for i := range 4 {
 				if loc := b.locs[i]; loc != 0 {
 					_, sid, _ := unpackPLELoc(loc)
 					if sid == slabID {
@@ -247,7 +244,7 @@ func (p *pleSlabPool) lookupSliceRLocked(key uint64) ([]byte, bool) {
 	}
 	p.lookups.Add(1)
 	b := &p.buckets[pleBucketHash(key, p.idxMask)]
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		loc := b.locs[i]
 		if loc == 0 || b.keys[i] != key {
 			continue
@@ -289,7 +286,7 @@ func (p *pleSlabPool) probeOnlyRLocked(key uint64) bool {
 		return false
 	}
 	b := &p.buckets[pleBucketHash(key, p.idxMask)]
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		loc := b.locs[i]
 		if loc == 0 || b.keys[i] != key {
 			continue
@@ -321,7 +318,7 @@ func (p *pleSlabPool) ensureActiveSlabLocked() (*pleSlab, error) {
 	}
 	// Allocate a new 128 MiB slab if below current dynamic limitSlabs.
 	if len(p.order) < p.limitSlabs {
-		for id := uint8(0); id < pleMaxPoolSlabs; id++ {
+		for id := range uint8(pleMaxPoolSlabs) {
 			if p.slabs[id] == nil {
 				gen := p.nextGenLocked(id)
 				s, err := allocPLESlab(id, gen, p.slotsPerSlab)
@@ -352,7 +349,7 @@ func (p *pleSlabPool) ensureActiveSlabLocked() (*pleSlab, error) {
 		k := old.slotKeys[i]
 		b := &p.buckets[pleBucketHash(k, p.idxMask)]
 		foundIdx := -1
-		for j := 0; j < 4; j++ {
+		for j := range 4 {
 			if b.locs[j] == packPLELoc(oldGen, oldID, uint32(i)) && b.keys[j] == k {
 				foundIdx = j
 				break
@@ -395,7 +392,7 @@ func (p *pleSlabPool) insertLocked(key uint64, raw []byte, initRef uint8) {
 	victim := -1
 	minRef := uint32(255)
 	m := b.meta.Load()
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		loc := b.locs[i]
 		if _, _, ok := p.isLocValidLocked(loc); !ok {
 			if victim < 0 {
@@ -430,7 +427,7 @@ func (p *pleSlabPool) insertLocked(key uint64, raw []byte, initRef uint8) {
 	m = b.meta.Load()
 	victim = -1
 	minRef = 255
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if _, _, ok := p.isLocValidLocked(b.locs[i]); !ok {
 			victim = i
 			break
@@ -447,7 +444,7 @@ func (p *pleSlabPool) insertLocked(key uint64, raw []byte, initRef uint8) {
 	// If evicting a live bucket entry, age the remaining entries in the bucket.
 	if _, _, live := p.isLocValidLocked(b.locs[victim]); live {
 		p.evictions++
-		for i := 0; i < 4; i++ {
+		for i := range 4 {
 			if i == victim {
 				continue
 			}
@@ -480,10 +477,7 @@ func (p *pleSlabPool) shrinkOneLocked() (bool, uint64) {
 	var estFreed uint64
 	if s := p.slabs[oldID]; s != nil {
 		// Anonymous mmap only faults pages up to s.used; report actual resident bytes released.
-		estFreed = uint64(s.used) * uint64(p.setBytes+8)
-		if estFreed > PLESlabBytes {
-			estFreed = PLESlabBytes
-		}
+		estFreed = min(uint64(s.used)*uint64(p.setBytes+8), PLESlabBytes)
 		s.free()
 		p.slabs[oldID] = nil
 	}
@@ -566,10 +560,7 @@ func (p *pleSlabPool) canGrowLocked() (bool, int64) {
 		return false, 0
 	}
 	evDelta := p.evictions - p.evictionsAtGrow
-	minEv := int64(p.slotsPerSlab / 10)
-	if minEv < 4096 {
-		minEv = 4096
-	}
+	minEv := max(int64(p.slotsPerSlab/10), 4096)
 	if evDelta >= minEv {
 		return true, evDelta
 	}
@@ -586,22 +577,22 @@ func (p *pleSlabPool) mappedBytesLocked() uint64 {
 
 // PLECacheStats reports live PLE hot cache telemetry for GET /v1/elastic and diagnostics.
 type PLECacheStats struct {
-	Enabled         bool    `json:"enabled"`
-	MappedBytes     uint64  `json:"mapped_bytes"`
-	DataBytes       uint64  `json:"data_bytes"`
-	IndexBytes      uint64  `json:"index_bytes"`
-	Slabs           int     `json:"slabs"`
-	LimitSlabs      int     `json:"limit_slabs"`
-	MaxSlabs        int     `json:"max_slabs"`
-	Slabs2g         int     `json:"slabs_2g"`
-	Slabs3g         int     `json:"slabs_3g"`
-	CanGrow         bool    `json:"can_grow"`
-	Saturated       bool    `json:"saturated"`
-	Lookups         int64   `json:"lookups"`
-	Hits            int64   `json:"hits"`
-	HitRate         float64 `json:"hit_rate"`
-	HitRate2g       float64 `json:"hit_rate_2g"`
-	HitRate3g       float64 `json:"hit_rate_3g"`
+	Enabled            bool    `json:"enabled"`
+	MappedBytes        uint64  `json:"mapped_bytes"`
+	DataBytes          uint64  `json:"data_bytes"`
+	IndexBytes         uint64  `json:"index_bytes"`
+	Slabs              int     `json:"slabs"`
+	LimitSlabs         int     `json:"limit_slabs"`
+	MaxSlabs           int     `json:"max_slabs"`
+	Slabs2g            int     `json:"slabs_2g"`
+	Slabs3g            int     `json:"slabs_3g"`
+	CanGrow            bool    `json:"can_grow"`
+	Saturated          bool    `json:"saturated"`
+	Lookups            int64   `json:"lookups"`
+	Hits               int64   `json:"hits"`
+	HitRate            float64 `json:"hit_rate"`
+	HitRate2g          float64 `json:"hit_rate_2g"`
+	HitRate3g          float64 `json:"hit_rate_3g"`
 	Inserts            int64   `json:"inserts"`
 	Evictions          int64   `json:"evictions"`
 	DoorkeeperFiltered int64   `json:"doorkeeper_filtered"`
@@ -662,23 +653,14 @@ func NewPLESlabCache(cfg PLECacheConfig) (*PLESlabCache, error) {
 	if maxMiB == 0 {
 		return nil, nil
 	}
-	totalMaxSlabs := maxMiB / (PLESlabBytes >> 20)
-	if totalMaxSlabs < 1 {
-		totalMaxSlabs = 1
-	}
+	totalMaxSlabs := max(maxMiB/(PLESlabBytes>>20), 1)
 	if totalMaxSlabs > pleMaxPoolSlabs*2 {
 		totalMaxSlabs = pleMaxPoolSlabs * 2
 	}
 
 	// Empirically optimal 50:50 split (with 2-gram taking odd slab when totalMaxSlabs is odd).
-	max2 := (totalMaxSlabs + 1) / 2
-	if max2 > pleMaxPoolSlabs {
-		max2 = pleMaxPoolSlabs
-	}
-	max3 := totalMaxSlabs - max2
-	if max3 > pleMaxPoolSlabs {
-		max3 = pleMaxPoolSlabs
-	}
+	max2 := min((totalMaxSlabs+1)/2, pleMaxPoolSlabs)
+	max3 := min(totalMaxSlabs-max2, pleMaxPoolSlabs)
 
 	// Start quietly with 1 slab per active pool (128 MiB each -> 256 MiB total, allocated lazily on first writes).
 	init2 := 1
@@ -771,10 +753,7 @@ func (c *PLESlabCache) EstimateHitRate(keys2, keys3 []uint64) float64 {
 		return 0
 	}
 	n := len(keys2)
-	step := n / 512
-	if step < 1 {
-		step = 1
-	}
+	step := max(n/512, 1)
 	probes := 0
 	hits := 0
 	for i := 0; i < n; i += step {
@@ -874,10 +853,7 @@ func (c *PLESlabCache) enqueueAsyncInsert(uniq2, uniq3 []uint64, freq3 []uint32,
 		// or Decode lookups never wait behind a monolithic 30,000-set fill / compaction!
 		if c.pool2 != nil {
 			for base := 0; base < len(miss2List); base += pleAsyncInsertChunk {
-				end := base + pleAsyncInsertChunk
-				if end > len(miss2List) {
-					end = len(miss2List)
-				}
+				end := min(base+pleAsyncInsertChunk, len(miss2List))
 				c.mu.Lock()
 				if c.pool2 != nil {
 					for _, u := range miss2List[base:end] {
@@ -892,10 +868,7 @@ func (c *PLESlabCache) enqueueAsyncInsert(uniq2, uniq3 []uint64, freq3 []uint32,
 		}
 		if c.pool3 != nil {
 			for base := 0; base < len(miss3List); base += pleAsyncInsertChunk {
-				end := base + pleAsyncInsertChunk
-				if end > len(miss3List) {
-					end = len(miss3List)
-				}
+				end := min(base+pleAsyncInsertChunk, len(miss3List))
 				c.mu.Lock()
 				if c.pool3 != nil {
 					for _, u := range miss3List[base:end] {
@@ -1156,7 +1129,7 @@ func (p *PLEReader) TryReadSetsDirect(
 	m.T = T
 
 	// Stack-resident deduplication (0 heap allocs).
-	for t := 0; t < T; t++ {
+	for t := range T {
 		k := keys2[t]
 		found := -1
 		for i := 0; i < m.NU2; i++ {
@@ -1174,7 +1147,7 @@ func (p *PLEReader) TryReadSetsDirect(
 			m.NU2++
 		}
 	}
-	for t := 0; t < T; t++ {
+	for t := range T {
 		k := keys3[t]
 		found := -1
 		for i := 0; i < m.NU3; i++ {
@@ -1257,7 +1230,7 @@ func (p *PLEReader) ReadMissedSets(m *PLESetMisses, headSizes, headOffsets []uin
 	pos := 0
 	for i := 0; i < m.NMiss2; i++ {
 		k := m.Uniq2[m.Miss2[i]]
-		for h := 0; h < 8; h++ {
+		for h := range 8 {
 			missRows[pos] = headOffsets[h] + (k % headSizes[h])
 			pos++
 		}
@@ -1376,7 +1349,7 @@ func (p *PLEReader) ReadSets(keys2, keys3 []uint64, headSizes, headOffsets []uin
 		pos := 0
 		for _, u := range miss2 {
 			k := uniq2Keys[u]
-			for h := 0; h < 8; h++ {
+			for h := range 8 {
 				missRows[pos] = headOffsets[h] + (k % headSizes[h])
 				pos++
 			}
@@ -1416,7 +1389,7 @@ func (p *PLEReader) ReadSets(keys2, keys3 []uint64, headSizes, headOffsets []uin
 	}
 
 	// Scatter 2-gram (head 0..7) and 3-gram (head 8..15) sets into token-major dst [T, 16, rowBytes].
-	for t := 0; t < T; t++ {
+	for t := range T {
 		u2 := map2[t]
 		u3 := map3[t]
 		base := t * 2 * sb
@@ -1453,10 +1426,7 @@ func (st *pleCompactStage) acquire(needRawBytes, needMapU32 int) error {
 			st.rawMmap = nil
 		}
 		// Round up to 4 MiB granularity to avoid repeated mmap churn across chunks.
-		allocBytes := ((needRawBytes + (4 << 20) - 1) / (4 << 20)) * (4 << 20)
-		if allocBytes < 4096 {
-			allocBytes = 4096
-		}
+		allocBytes := max(((needRawBytes+(4<<20)-1)/(4<<20))*(4<<20), 4096)
 		raw, err := syscall.Mmap(-1, 0, allocBytes, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 		if err != nil {
 			return fmt.Errorf("mmap PLE compact stage raw (%d MiB): %w", allocBytes>>20, err)
@@ -1470,10 +1440,7 @@ func (st *pleCompactStage) acquire(needRawBytes, needMapU32 int) error {
 			st.mapU32 = nil
 		}
 		needMapBytes := needMapU32 * 4
-		allocMapBytes := ((needMapBytes + 65535) / 65536) * 65536
-		if allocMapBytes < 4096 {
-			allocMapBytes = 4096
-		}
+		allocMapBytes := max(((needMapBytes+65535)/65536)*65536, 4096)
 		mb, err := syscall.Mmap(-1, 0, allocMapBytes, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 		if err != nil {
 			return fmt.Errorf("mmap PLE compact stage map (%d KiB): %w", allocMapBytes>>10, err)
@@ -1667,7 +1634,7 @@ func (p *PLEReader) readSetsCompactCore(
 		mapIdx = stage.mapU32[:T*2]
 		// Compact 8-row set index [T*2]: GPU PLEDecode(Flags=1) derives uIdx = (setIdx<<3) | (head&7)!
 		u2Base := uint32(nU2)
-		for t := 0; t < T; t++ {
+		for t := range T {
 			off := t * 2
 			mapIdx[off+0] = idx2[t]
 			mapIdx[off+1] = u2Base + idx3[t]
@@ -1676,7 +1643,7 @@ func (p *PLEReader) readSetsCompactCore(
 		uniqRaw = make([]byte, needRawBytes)
 		// Legacy row-level mapIdx[T*16]: set u occupies contiguous rows [u*8 .. u*8+7].
 		mapIdx = make([]uint32, T*16)
-		for t := 0; t < T; t++ {
+		for t := range T {
 			b2 := idx2[t] * 8
 			b3 := uint32(nU2+int(idx3[t])) * 8
 			off := t * 16
@@ -1711,10 +1678,7 @@ func (p *PLEReader) readSetsCompactCore(
 
 	if p.slabCache != nil {
 		p.slabCache.mu.RLock()
-		nW := runtime.GOMAXPROCS(0)
-		if nW > 8 {
-			nW = 8
-		}
+		nW := min(runtime.GOMAXPROCS(0), 8)
 		if totalSets < 1024 || nW <= 1 {
 			for i, k := range uniq2 {
 				if !p.slabCache.pool2.lookupRLocked(k, uniqRaw[i*sb:(i+1)*sb]) {
@@ -1735,10 +1699,7 @@ func (p *PLEReader) readSetsCompactCore(
 				if s >= totalSets {
 					break
 				}
-				e := s + chunk
-				if e > totalSets {
-					e = totalSets
-				}
+				e := min(s+chunk, totalSets)
 				wg.Add(1)
 				go func(start, end int) {
 					defer wg.Done()
@@ -1761,13 +1722,13 @@ func (p *PLEReader) readSetsCompactCore(
 		p.slabCache.mu.RUnlock()
 
 		miss2List = make([]int, 0, nU2/4+16)
-		for i := 0; i < nU2; i++ {
+		for i := range nU2 {
 			if missMask[i] != 0 {
 				miss2List = append(miss2List, i)
 			}
 		}
 		miss3List = make([]int, 0, nU3/2+16)
-		for i := 0; i < nU3; i++ {
+		for i := range nU3 {
 			if missMask[nU2+i] != 0 {
 				miss3List = append(miss3List, i)
 			}
@@ -1797,7 +1758,7 @@ func (p *PLEReader) readSetsCompactCore(
 	for _, u := range miss2List {
 		k := uniq2[u]
 		setOff := uint32(u * sb)
-		for h := 0; h < 8; h++ {
+		for h := range 8 {
 			row := headOffsets[h] + (k % headSizes[h])
 			jobs = append(jobs, setRowJob{
 				fileOff: p.baseOffset + row*p.rowBytes,
@@ -1822,14 +1783,11 @@ func (p *PLEReader) readSetsCompactCore(
 	if missCount <= 512 {
 		fd := int(p.file.Fd())
 		for base := 0; base < missCount; base += p.maxBatch {
-			end := base + p.maxBatch
-			if end > missCount {
-				end = missCount
-			}
+			end := min(base+p.maxBatch, missCount)
 			cnt := end - base
 			reqs := make([]ReadReq, cnt)
 			subOffs := make([]int, cnt)
-			for i := 0; i < cnt; i++ {
+			for i := range cnt {
 				fileOff := jobs[base+i].fileOff
 				alignedOff := fileOff &^ 4095
 				subOff := int(fileOff - alignedOff)
@@ -1846,7 +1804,7 @@ func (p *PLEReader) readSetsCompactCore(
 				releaseOnErr()
 				return nil, nil, 0, nil, bErr
 			}
-			for i := 0; i < cnt; i++ {
+			for i := range cnt {
 				jb := jobs[base+i]
 				src := p.bounce[i*8192+subOffs[i] : i*8192+subOffs[i]+rb]
 				copy(uniqRaw[jb.dstOff:int(jb.dstOff)+rb], src)
@@ -1905,10 +1863,7 @@ func (p *PLEReader) readSetsCompactCore(
 			return nil, nil, 0, nil, pErr
 		}
 		nReads := len(reads)
-		nWorkers := pleCompactWorkers
-		if nReads < nWorkers {
-			nWorkers = nReads
-		}
+		nWorkers := min(nReads, pleCompactWorkers)
 		fd := int(p.file.Fd())
 		var wg sync.WaitGroup
 		errs := make([]error, nWorkers)
@@ -1918,22 +1873,16 @@ func (p *PLEReader) readSetsCompactCore(
 			if start >= nReads {
 				continue
 			}
-			endAll := start + chunkPerWorker
-			if endAll > nReads {
-				endAll = nReads
-			}
+			endAll := min(start+chunkPerWorker, nReads)
 			wg.Add(1)
 			go func(wid, s, e int) {
 				defer wg.Done()
 				cw := &p.compactWorkers[wid]
 				reqs := make([]ReadReq, pleCompactBatchSz)
 				for base := s; base < e; base += pleCompactBatchSz {
-					end := base + pleCompactBatchSz
-					if end > e {
-						end = e
-					}
+					end := min(base+pleCompactBatchSz, e)
 					cnt := end - base
-					for i := 0; i < cnt; i++ {
+					for i := range cnt {
 						pr := reads[base+i]
 						slot := cw.bounce[i*8192 : i*8192+int(pr.readLen)]
 						reqs[i] = ReadReq{FD: fd, Offset: pr.alignedOff, Buf: slot}
@@ -1942,7 +1891,7 @@ func (p *PLEReader) readSetsCompactCore(
 						errs[wid] = bErr
 						return
 					}
-					for i := 0; i < cnt; i++ {
+					for i := range cnt {
 						pr := reads[base+i]
 						slotBase := i * 8192
 						for ji := pr.jobStart; ji < pr.jobEnd; ji++ {

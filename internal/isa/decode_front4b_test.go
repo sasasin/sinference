@@ -76,15 +76,15 @@ func TestFront4BDecodeDiff(t *testing.T) {
 		rowB := nb * 34
 		raw := make([]byte, rows*rowB)
 		deq := make([]float32, rows*cols)
-		for r := 0; r < rows; r++ {
+		for r := range rows {
 			base := r * rowB
-			for b := 0; b < nb; b++ {
+			for b := range nb {
 				sc := float32(0.01 + 0.02*rng.Float64())
 				u16 := f32ToF16Bits(sc)
 				raw[base+b*2] = byte(u16)
 				raw[base+b*2+1] = byte(u16 >> 8)
 				scF := f16BitsToF32(u16)
-				for j := 0; j < 32; j++ {
+				for j := range 32 {
 					qv := int8(rng.Intn(25) - 12)
 					raw[base+nb*2+b*32+j] = byte(qv)
 					deq[r*cols+b*32+j] = scF * float32(qv)
@@ -135,12 +135,12 @@ func TestFront4BDecodeDiff(t *testing.T) {
 				}
 				maxErr := 0.0
 				for tok := 0; tok < int(bt); tok++ {
-					for d := 0; d < D; d++ {
+					for d := range D {
 						var sum float64
-						for c := 0; c < 4; c++ {
+						for c := range 4 {
 							r := c*D + d
 							var dot float64
-							for k := 0; k < K; k++ {
+							for k := range K {
 								dot += float64(wDeq[r*K+k]) * float64(lof[tok*K+k])
 							}
 							sig := 1.0 / (1.0 + math.Exp(-dot))
@@ -208,7 +208,7 @@ func TestFront4BDecodeDiff(t *testing.T) {
 				refR = append([]float32(nil), orf[:rows]...)
 				refSh = append([]float32(nil), oshf[:1]...)
 			} else {
-				for r := 0; r < rows; r++ {
+				for r := range rows {
 					if math.Float32bits(orf[r]) != math.Float32bits(refR[r]) {
 						t.Fatalf("RouterShDotDyn T=%d tok0 row %d not bit-exact", bt, r)
 					}
@@ -219,9 +219,9 @@ func TestFront4BDecodeDiff(t *testing.T) {
 			}
 			maxErr := 0.0
 			for tok := 0; tok < int(bt); tok++ {
-				for r := 0; r < rows; r++ {
+				for r := range rows {
 					var s float64
-					for c := 0; c < cols; c++ {
+					for c := range cols {
 						s += float64(wrf[r*cols+c]) * float64(xf[tok*cols+c])
 					}
 					if d := math.Abs(float64(orf[tok*rows+r]) - s); d > maxErr {
@@ -229,7 +229,7 @@ func TestFront4BDecodeDiff(t *testing.T) {
 					}
 				}
 				var sh float64
-				for c := 0; c < cols; c++ {
+				for c := range cols {
 					sh += float64(wshf[c]) * float64(xf[tok*cols+c])
 				}
 				if d := math.Abs(float64(oshf[tok]) - sh); d > maxErr {
@@ -271,9 +271,9 @@ func TestFront4BDecodeDiff(t *testing.T) {
 			}
 			maxErr := 0.0
 			for tok := 0; tok < int(bt); tok++ {
-				for r := 0; r < rows; r++ {
+				for r := range rows {
 					var s float64
-					for c := 0; c < cols; c++ {
+					for c := range cols {
 						s += float64(wDeq[r*cols+c]) * float64(xf[tok*cols+c])
 					}
 					if d := math.Abs(float64(yf[tok*rows+r]) - 0.75*s); d > maxErr {
@@ -296,9 +296,9 @@ func TestFront4BDecodeDiff(t *testing.T) {
 			Tok, Hid   [4]uint32
 		}
 		type multiPlan struct {
-			G, U, D    uint64
-			WF32       float32
-			TokIdx     uint32
+			G, U, D uint64
+			WF32    float32
+			TokIdx  uint32
 		}
 		const (
 			ffnDim = 640
@@ -328,12 +328,12 @@ func TestFront4BDecodeDiff(t *testing.T) {
 			bX.F32Slice()[i] = float32(rng.NormFloat64() * 0.25)
 		}
 		bLut1 := allocH(16384)
-		for i := 0; i < 1024*8; i++ {
+		for i := range 1024 * 8 {
 			u16 := f32ToF16Bits(float32(rng.Float64() * 0.5))
 			bLut1.Bytes()[i*2], bLut1.Bytes()[i*2+1] = byte(u16), byte(u16>>8)
 		}
 		bLut4 := allocH(16)
-		for i := 0; i < 16; i++ {
+		for i := range 16 {
 			bLut4.Bytes()[i] = byte(int8(i*8 - 64))
 		}
 		bHdr := allocH(128)
@@ -352,7 +352,7 @@ func TestFront4BDecodeDiff(t *testing.T) {
 			t.Fatal(err)
 		}
 		mp := unsafe.Slice((*multiPlan)(bPlan.Ptr), 1)
-		for tok := uint32(0); tok < 4; tok++ {
+		for tok := range uint32(4) {
 			mp[0] = multiPlan{G: bG.Addr, U: bU.Addr, D: bD4.Addr, WF32: 1.0, TokIdx: tok}
 			bHdr.U32Slice()[0] = 1
 			pcM := BatchMultiExpertPushConst{PlanAddr: bPlan.Addr, RangesAddr: bHdr.Addr, XAddr: bX.Addr, OutAddr: bOutB.Addr + uint64(tok*ffnDim*4), LutAddr: bLut1.Addr, TotalHits: 0xFFFFFFFF, Rows: ffnDim, Cols: modelD}
@@ -362,7 +362,7 @@ func TestFront4BDecodeDiff(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for i := 0; i < 4*ffnDim; i++ {
+		for i := range 4 * ffnDim {
 			if math.Float32bits(bOutA.F32Slice()[i]) != math.Float32bits(bOutB.F32Slice()[i]) {
 				t.Fatalf("IQ2_S_VX_16R vs MultiGateUpV2_22 mismatch at %d: %g vs %g", i, bOutA.F32Slice()[i], bOutB.F32Slice()[i])
 			}
@@ -381,7 +381,7 @@ func TestFront4BDecodeDiff(t *testing.T) {
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 4*modelD; i++ {
+		for i := range 4 * modelD {
 			if math.Float32bits(bOutA.F32Slice()[i]) != math.Float32bits(bOutB.F32Slice()[i]) {
 				t.Fatalf("IQ4_NL_64R mismatch at %d: %g vs %g", i, bOutA.F32Slice()[i], bOutB.F32Slice()[i])
 			}
@@ -396,7 +396,7 @@ func TestFront4BDecodeDiff(t *testing.T) {
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 4*modelD; i++ {
+		for i := range 4 * modelD {
 			if math.Float32bits(bOutA.F32Slice()[i]) != math.Float32bits(bOutB.F32Slice()[i]) {
 				t.Fatalf("Q2_0_64R_VU mismatch at %d: %g vs %g", i, bOutA.F32Slice()[i], bOutB.F32Slice()[i])
 			}

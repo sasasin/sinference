@@ -344,7 +344,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 			var stageOff [maxMiss][3]uint64
 			var curOff uint64
 
-			for i := 0; i < missCnt; i++ {
+			for i := range missCnt {
 				loc := pk.locs[i]
 				bdaG[i] = gttAddrOf(loc, loc.PtrGate)
 				bdaU[i] = gttAddrOf(loc, loc.PtrUp)
@@ -367,7 +367,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 					return bdaG[i], bdaU[i], bdaD[i]
 				}
 				if T == 1 {
-					for i := 0; i < missCnt; i++ {
+					for i := range missCnt {
 						g, u, d := getBDA(i)
 						w := float32(0.10 + 0.01*float32(i))
 						eng.hHitPlan[i] = isa.BatchHitPlanEntry{BDAGate: g, BDAUp: u, BDADown: d, Weight: w, TokenIdx: 0}
@@ -381,13 +381,13 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 				}
 				var tokHits [MaxBatchT][]isa.HitReduceEntry
 				slot := uint32(0)
-				for i := 0; i < missCnt; i++ {
+				for i := range missCnt {
 					g, u, d := getBDA(i)
 					var ent isa.UniqueExpertPlanEntry
 					ent.BDAGate, ent.BDAUp, ent.BDADown = g, u, d
 					if cc.shared {
 						ent.Count = 3
-						for k := 0; k < 3; k++ {
+						for k := range 3 {
 							tok := uint32((i*3 + k) % T)
 							w := float32(0.10 + 0.01*float32(i+k))
 							ent.TokIdx[k] = tok
@@ -415,7 +415,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 					eng.hUniqPlan[i] = ent
 				}
 				rOff := uint32(0)
-				for tok := 0; tok < T; tok++ {
+				for tok := range T {
 					start := rOff
 					for _, h := range tokHits[tok] {
 						eng.hHitReduce[rOff] = h
@@ -492,7 +492,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 				t.Fatalf("GTT warmup T=%d miss=%d: %v", T, missCnt, err)
 			}
 			var gttBestUS float64 = 1e9
-			for rep := 0; rep < 5; rep++ {
+			for range 5 {
 				_ = ctx.SDMACopySync(outDev.Ptr, true, zeroHost.Ptr, false, uint64(T*cfg.D*4), sdmaEng)
 				if _, err := rec.SubmitAndWait(q); err != nil {
 					t.Fatalf("GTT run T=%d miss=%d: %v", T, missCnt, err)
@@ -511,10 +511,10 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 			fillPlans(true)
 			recordMoE(nUniq)
 			var sdmaBestUS, vramBestUS float64 = 1e9, 1e9
-			for rep := 0; rep < 5; rep++ {
+			for range 5 {
 				_ = ctx.SDMACopySync(outDev.Ptr, true, zeroHost.Ptr, false, uint64(T*cfg.D*4), sdmaEng)
 				tS := time.Now()
-				for i := 0; i < missCnt; i++ {
+				for i := range missCnt {
 					loc := pk.locs[i]
 					_ = ctx.SDMACopySync(unsafe.Add(stageVRAM.Ptr, stageOff[i][0]), true, loc.PtrGate, false, loc.GateSize, sdmaEng)
 					_ = ctx.SDMACopySync(unsafe.Add(stageVRAM.Ptr, stageOff[i][1]), true, loc.PtrUp, false, loc.UpSize, sdmaEng)
@@ -536,7 +536,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 			clear(cpuOut[:T*cfg.D])
 			eng.cpuPool.RunExpertsBatch(cpuMisses, xF32[:T*cfg.D], cpuOut[:T*cfg.D], T, cfg.D, cfg.ExpertFFNDim) // warmup
 			var cpuBestUS float64 = 1e9
-			for rep := 0; rep < 5; rep++ {
+			for range 5 {
 				clear(cpuOut[:T*cfg.D])
 				tC := time.Now()
 				eng.cpuPool.RunExpertsBatch(cpuMisses, xF32[:T*cfg.D], cpuOut[:T*cfg.D], T, cfg.D, cfg.ExpertFFNDim)
@@ -746,7 +746,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 		var stageTotal [maxMiss]uint64
 		var gttSrcPtr [maxMiss]unsafe.Pointer
 		curOff := uint64(0)
-		for i := 0; i < maxMiss; i++ {
+		for i := range maxMiss {
 			loc := pk.locs[i]
 			aG := (loc.GateSize + 63) &^ 63
 			aU := (loc.UpSize + 63) &^ 63
@@ -769,7 +769,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 			fillPlans := func(useStageVRAM bool) uint32 {
 				cpuMisses = cpuMisses[:0]
 				if T == 1 {
-					for i := 0; i < missCnt; i++ {
+					for i := range missCnt {
 						loc := pk.locs[i]
 						var g, u, d uint64
 						if useStageVRAM {
@@ -789,7 +789,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 				}
 				var tokHits [MaxBatchT][]isa.HitReduceEntry
 				slot := uint32(0)
-				for i := 0; i < missCnt; i++ {
+				for i := range missCnt {
 					loc := pk.locs[i]
 					var ent isa.UniqueExpertPlanEntry
 					if useStageVRAM {
@@ -803,7 +803,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 					}
 					if cc.shared {
 						ent.Count = 3
-						for k := 0; k < 3; k++ {
+						for k := range 3 {
 							tok := uint32((i*3 + k) % T)
 							w := float32(0.08 + 0.01*float32(i*3+k))
 							ent.TokIdx[k] = tok
@@ -831,7 +831,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 					eng.hUniqPlan[i] = ent
 				}
 				rOff := uint32(0)
-				for tok := 0; tok < T; tok++ {
+				for tok := range T {
 					start := rOff
 					for _, h := range tokHits[tok] {
 						eng.hHitReduce[rOff] = h
@@ -900,7 +900,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 			recordMoE(nUniq)
 			_, _ = rec.SubmitAndWait(q) // warmup
 			var gttBestUS float64 = 1e9
-			for rep := 0; rep < 5; rep++ {
+			for range 5 {
 				if _, err := rec.SubmitAndWait(q); err != nil {
 					t.Fatalf("GTT run: %v", err)
 				}
@@ -914,12 +914,12 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 			recordMoE(nUniq)
 			var sdmaBestUS, vramBestUS float64 = 1e9, 1e9
 			var totalBytes uint64
-			for i := 0; i < missCnt; i++ {
+			for i := range missCnt {
 				totalBytes += stageTotal[i]
 			}
-			for rep := 0; rep < 6; rep++ {
+			for rep := range 6 {
 				var ops0, ops1 int64
-				for i := 0; i < missCnt; i++ {
+				for i := range missCnt {
 					op := int64(3)
 					if stageContig[i] {
 						op = 1
@@ -937,7 +937,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 					sig1.StoreRelease(ops1)
 				}
 				tS := time.Now()
-				for i := 0; i < missCnt; i++ {
+				for i := range missCnt {
 					em := eng0
 					sg := sig0
 					if eng1 != 0 && (i&1) == 1 {
@@ -977,7 +977,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 			clear(cpuOut[:T*cfg.D])
 			eng.cpuPool.RunExpertsBatch(cpuMisses, xF32[:T*cfg.D], cpuOut[:T*cfg.D], T, cfg.D, cfg.ExpertFFNDim)
 			var cpuBestUS float64 = 1e9
-			for rep := 0; rep < 5; rep++ {
+			for range 5 {
 				tC := time.Now()
 				eng.cpuPool.RunExpertsBatch(cpuMisses, xF32[:T*cfg.D], cpuOut[:T*cfg.D], T, cfg.D, cfg.ExpertFFNDim)
 				if us := float64(time.Since(tC).Microseconds()); us < cpuBestUS {

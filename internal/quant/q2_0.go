@@ -69,7 +69,7 @@ func QuantizeQ2_0Block(x []float32, dst []byte) {
 	var sumSq float32
 	minV = x[0]
 	maxV = x[0]
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		v := x[i]
 		if v < minV {
 			minV = v
@@ -80,7 +80,7 @@ func QuantizeQ2_0Block(x []float32, dst []byte) {
 		sumSq += v * v
 	}
 	if minV == 0 && maxV == 0 {
-		for i := 0; i < 18; i++ {
+		for i := range 18 {
 			dst[i] = 0
 		}
 		return
@@ -114,10 +114,10 @@ func QuantizeQ2_0Block(x []float32, dst []byte) {
 		if d == 0 {
 			continue
 		}
-		for iter := 0; iter < 5; iter++ {
+		for range 5 {
 			invD := 1.0 / d
 			var num, den float32
-			for i := 0; i < 64; i++ {
+			for i := range 64 {
 				v := x[i] * invD
 				var k float32
 				if v < -0.5 {
@@ -154,7 +154,7 @@ func QuantizeQ2_0Block(x []float32, dst []byte) {
 		}
 		invDQ := 1.0 / dq
 		var errSum float32
-		for i := 0; i < 64; i++ {
+		for i := range 64 {
 			v := x[i] * invDQ
 			var q uint8
 			var k float32
@@ -183,7 +183,7 @@ func QuantizeQ2_0Block(x []float32, dst []byte) {
 	}
 
 	binary.LittleEndian.PutUint16(dst[0:2], bestD16)
-	for j := 0; j < 16; j++ {
+	for j := range 16 {
 		dst[2+j] = bestQ[4*j+0] | (bestQ[4*j+1] << 2) | (bestQ[4*j+2] << 4) | (bestQ[4*j+3] << 6)
 	}
 }
@@ -206,9 +206,9 @@ func QuantizeBF16ToQ2_0(srcBF16 []byte, dst []byte, n int, workers int) error {
 	}
 	if nb < 256 || workers == 1 {
 		var buf [64]float32
-		for b := 0; b < nb; b++ {
+		for b := range nb {
 			off := b * 128
-			for i := 0; i < 64; i++ {
+			for i := range 64 {
 				buf[i] = BF16ToF32(binary.LittleEndian.Uint16(srcBF16[off+i*2:]))
 			}
 			QuantizeQ2_0Block(buf[:], dst[b*18:b*18+18])
@@ -223,17 +223,14 @@ func QuantizeBF16ToQ2_0(srcBF16 []byte, dst []byte, n int, workers int) error {
 		if b0 >= nb {
 			break
 		}
-		b1 := b0 + chunk
-		if b1 > nb {
-			b1 = nb
-		}
+		b1 := min(b0+chunk, nb)
 		wg.Add(1)
 		go func(start, end int) {
 			defer wg.Done()
 			var buf [64]float32
 			for b := start; b < end; b++ {
 				off := b * 128
-				for i := 0; i < 64; i++ {
+				for i := range 64 {
 					buf[i] = BF16ToF32(binary.LittleEndian.Uint16(srcBF16[off+i*2:]))
 				}
 				QuantizeQ2_0Block(buf[:], dst[b*18:b*18+18])
@@ -250,7 +247,7 @@ func QuantizeBF16ToQ2_0(srcBF16 []byte, dst []byte, n int, workers int) error {
 //	blk[2:34] = 32 x int8 values, decoded as d * float32(q_i)
 func QuantizeQ8_0Block(x []float32, dst []byte) {
 	var amax float32
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		v := x[i]
 		if v < 0 {
 			v = -v
@@ -260,7 +257,7 @@ func QuantizeQ8_0Block(x []float32, dst []byte) {
 		}
 	}
 	if amax == 0 {
-		for i := 0; i < 34; i++ {
+		for i := range 34 {
 			dst[i] = 0
 		}
 		return
@@ -268,14 +265,14 @@ func QuantizeQ8_0Block(x []float32, dst []byte) {
 	d16 := F32ToFP16(amax / 127.0)
 	dq := FP16ToF32(d16)
 	if dq == 0 {
-		for i := 0; i < 34; i++ {
+		for i := range 34 {
 			dst[i] = 0
 		}
 		return
 	}
 	invD := 1.0 / dq
 	binary.LittleEndian.PutUint16(dst[0:2], d16)
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		q := int32(math.Round(float64(x[i] * invD)))
 		if q < -127 {
 			q = -127
@@ -306,7 +303,7 @@ func QuantizeBF16ToQ8_0(srcBF16 []byte, dst []byte, n int, workers int) error {
 		var buf [32]float32
 		for b := start; b < end; b++ {
 			off := b * 64
-			for i := 0; i < 32; i++ {
+			for i := range 32 {
 				buf[i] = BF16ToF32(binary.LittleEndian.Uint16(srcBF16[off+i*2:]))
 			}
 			QuantizeQ8_0Block(buf[:], dst[b*34:b*34+34])
@@ -323,10 +320,7 @@ func QuantizeBF16ToQ8_0(srcBF16 []byte, dst []byte, n int, workers int) error {
 		if b0 >= nb {
 			break
 		}
-		b1 := b0 + chunk
-		if b1 > nb {
-			b1 = nb
-		}
+		b1 := min(b0+chunk, nb)
 		wg.Add(1)
 		go func(s, e int) {
 			defer wg.Done()
@@ -377,7 +371,7 @@ func QuantizeIQ4_NLBlock(x []float32, dst []byte) {
 		}
 	}
 	if minV == 0 && maxV == 0 {
-		for i := 0; i < 18; i++ {
+		for i := range 18 {
 			dst[i] = 0
 		}
 		return
@@ -403,10 +397,10 @@ func QuantizeIQ4_NLBlock(x []float32, dst []byte) {
 		if d == 0 {
 			continue
 		}
-		for iter := 0; iter < 4; iter++ {
+		for range 4 {
 			invD := 1.0 / d
 			var num, den float32
-			for i := 0; i < 32; i++ {
+			for i := range 32 {
 				q := nearestIQ4NL(x[i] * invD)
 				c := float32(kvaluesIQ4NL[q])
 				num += x[i] * c
@@ -433,7 +427,7 @@ func QuantizeIQ4_NLBlock(x []float32, dst []byte) {
 		}
 		invDQ := 1.0 / dq
 		var errSum float32
-		for i := 0; i < 32; i++ {
+		for i := range 32 {
 			q := nearestIQ4NL(x[i] * invDQ)
 			qCur[i] = q
 			diff := x[i] - dq*float32(kvaluesIQ4NL[q])
@@ -447,7 +441,7 @@ func QuantizeIQ4_NLBlock(x []float32, dst []byte) {
 	}
 
 	binary.LittleEndian.PutUint16(dst[0:2], bestD16)
-	for j := 0; j < 16; j++ {
+	for j := range 16 {
 		dst[2+j] = (bestQ[j] & 0x0F) | ((bestQ[j+16] & 0x0F) << 4)
 	}
 }
@@ -472,7 +466,7 @@ func QuantizeBF16ToIQ4_NL(srcBF16 []byte, dst []byte, n int, workers int) error 
 		var buf [32]float32
 		for b := start; b < end; b++ {
 			off := b * 64
-			for i := 0; i < 32; i++ {
+			for i := range 32 {
 				buf[i] = BF16ToF32(binary.LittleEndian.Uint16(srcBF16[off+i*2:]))
 			}
 			QuantizeIQ4_NLBlock(buf[:], dst[b*18:b*18+18])
@@ -489,10 +483,7 @@ func QuantizeBF16ToIQ4_NL(srcBF16 []byte, dst []byte, n int, workers int) error 
 		if b0 >= nb {
 			break
 		}
-		b1 := b0 + chunk
-		if b1 > nb {
-			b1 = nb
-		}
+		b1 := min(b0+chunk, nb)
 		wg.Add(1)
 		go func(s, e int) {
 			defer wg.Done()

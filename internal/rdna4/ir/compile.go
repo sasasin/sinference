@@ -45,16 +45,10 @@ func (b *Builder) Compile() (rdna4.KernelSpec, error) {
 		return rdna4.KernelSpec{}, err
 	}
 
-	vgpr := uint32(c.maxVGPR + 1)
-	if vgpr < 8 {
-		vgpr = 8
-	}
+	vgpr := max(uint32(c.maxVGPR+1), 8)
 	vgpr = (vgpr + 7) &^ 7
 
-	sgpr := uint32(c.maxSGPR + 1)
-	if sgpr < 16 {
-		sgpr = 16
-	}
+	sgpr := max(uint32(c.maxSGPR+1), 16)
 	sgpr = (sgpr + 7) &^ 7
 
 	// In CU mode (WGPModeZero=true, 2 SIMDs/CU, 1536 VGPRs/SIMD on gfx1201), a single workgroup
@@ -161,7 +155,7 @@ func (c *compiler) flushScopedStore() {
 
 func (c *compiler) markLoadDst(base, width uint32) {
 	c.loadSeq++
-	for i := uint32(0); i < width; i++ {
+	for i := range width {
 		if base+i < 256 {
 			c.vgprLoadSeq[base+i] = c.loadSeq
 		}
@@ -170,7 +164,7 @@ func (c *compiler) markLoadDst(base, width uint32) {
 
 func (c *compiler) markDSDst(base, width uint32) {
 	c.dsSeq++
-	for i := uint32(0); i < width; i++ {
+	for i := range width {
 		if base+i < 256 {
 			c.vgprDSSeq[base+i] = c.dsSeq
 		}
@@ -183,7 +177,7 @@ func (c *compiler) recordDSOp() {
 
 func (c *compiler) waitVGPRRange(base, width uint32) {
 	var needLoad, needDS uint64
-	for i := uint32(0); i < width; i++ {
+	for i := range width {
 		r := base + i
 		if r >= 256 {
 			continue
@@ -552,7 +546,7 @@ func (c *compiler) allocateRegisters() error {
 						valEnd[v] = loopEnd
 					}
 				}
-				for l := 0; l < nLocals; l++ {
+				for l := range nLocals {
 					if locStart[l] >= 0 && locStart[l] < loopStart && locEnd[l] >= loopStart && locEnd[l] < loopEnd {
 						locEnd[l] = loopEnd
 					}
@@ -625,7 +619,7 @@ func (c *compiler) allocateRegisters() error {
 			vRanges = append(vRanges, liveRange{id: v, width: t.VGPRWidth(), start: valStart[v], end: valEnd[v]})
 		}
 	}
-	for l := 0; l < nLocals; l++ {
+	for l := range nLocals {
 		if locStart[l] < 0 {
 			continue
 		}
@@ -738,10 +732,7 @@ func (c *compiler) allocateRegisters() error {
 		}
 	}
 	// Reserve s[0:1] kernarg, s2..s4 wgIdX/Y/Z, s6..nextArgS-1 cached kernargs
-	sStart := int(nextArgS)
-	if sStart < 6 {
-		sStart = 6
-	}
+	sStart := max(int(nextArgS), 6)
 	maxS, err := allocLinear(sRanges, sStart, 76)
 	if err != nil {
 		return err
@@ -968,7 +959,7 @@ func (c *compiler) emitCommVOP2(dst uint32, a, b Val, vop2fn func(vdst, src0, vs
 
 func (c *compiler) emitCopyVal(dstBase, srcBase uint32, t Type) {
 	w := t.VGPRWidth()
-	for i := 0; i < w; i++ {
+	for i := range w {
 		if dstBase+uint32(i) != srcBase+uint32(i) {
 			c.a.VMovB32(dstBase+uint32(i), rdna4.VReg(srcBase+uint32(i)))
 		}
@@ -1429,7 +1420,7 @@ func (c *compiler) emitInst(in *Inst) error {
 				a.VCndMaskB32E64(d, c.valInlineOrV(in.Args[2], 0), c.valInlineOrV(in.Args[1], 2), condS)
 			} else {
 				tR, fR := c.valV(in.Args[1], 0), c.valV(in.Args[2], 2)
-				for i := 0; i < w; i++ {
+				for i := range w {
 					a.VCndMaskB32E64(d+uint32(i), rdna4.VReg(fR+uint32(i)), rdna4.VReg(tR+uint32(i)), condS)
 				}
 			}
@@ -1684,7 +1675,7 @@ func (c *compiler) emitInst(in *Inst) error {
 	case OpWMMAZero:
 		d := c.vr(in.Dst)
 		w := in.Type.VGPRWidth()
-		for i := 0; i < w; i++ {
+		for i := range w {
 			a.VMovB32(d+uint32(i), rdna4.SImm(0))
 		}
 	case OpWMMALoadShared:
@@ -1887,10 +1878,10 @@ func (c *compiler) emitInst(in *Inst) error {
 // reciprocal + 1-step integer exactness correction (100% exact for all u32).
 func (c *compiler) emitUDivMod(dstQ, dstR, va, vb uint32) {
 	a := c.a
-	da := c.vt(0)  // [0:1] f64(a)
-	db := c.vt(2)  // [2:3] f64(b)
-	rb := c.vt(4)  // [4:5] rcp(db)
-	tmp := c.vt(6) // [6:7] scratch f64 / u32
+	da := c.vt(0)   // [0:1] f64(a)
+	db := c.vt(2)   // [2:3] f64(b)
+	rb := c.vt(4)   // [4:5] rcp(db)
+	tmp := c.vt(6)  // [6:7] scratch f64 / u32
 	one := c.vt(10) // [10:11] 1.0 f64
 
 	a.VMovB32(one, rdna4.SImm(0))
@@ -1913,7 +1904,7 @@ func (c *compiler) emitUDivMod(dstQ, dstR, va, vb uint32) {
 
 	// If (pHi != 0) || (pLo > va), q was 1 too high -> q--, pLo -= b
 	st0, st1 := c.st(0), c.st(1)
-	a.VCmpE64(0x4D, st0, rdna4.VReg(pHi), rdna4.SImm(0)) // pHi != 0
+	a.VCmpE64(0x4D, st0, rdna4.VReg(pHi), rdna4.SImm(0))  // pHi != 0
 	a.VCmpE64(0x4C, st1, rdna4.VReg(pLo), rdna4.VReg(va)) // pLo > va
 	a.SOrB32(st0, st0, st1)
 	qDec, pDec := c.vt(2), c.vt(3)
@@ -1975,7 +1966,7 @@ func (c *compiler) emitFDiv64(dst, va, vb uint32) {
 	a.VMovB32Lit(one+1, 0x3FF00000)
 	a.VRcpF64(r, rdna4.VReg(vb))
 	// 2 Newton-Raphson steps -> full 53-bit IEEE precision
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		a.VFmaF64Mod(errV, rdna4.VReg(vb), rdna4.VReg(r), rdna4.VReg(one), rdna4.NegSrc0)
 		a.VFmaF64(r, rdna4.VReg(errV), rdna4.VReg(r), rdna4.VReg(r))
 	}
@@ -2124,9 +2115,9 @@ func (c *compiler) emitWMMALoad(in *Inst, isShared bool) {
 	tmpE, tmpVal := c.vt(2), c.vt(3)
 	if elemBytes == 1 {
 		// Pack 4 bytes into dst+0, 4 bytes into dst+1
-		for w := uint32(0); w < 2; w++ {
+		for w := range uint32(2) {
 			a.VMovB32(dst+w, rdna4.SImm(0))
-			for bIdx := uint32(0); bIdx < 4; bIdx++ {
+			for bIdx := range uint32(4) {
 				ki := w*4 + bIdx
 				a.VAddNcU32(tmpE, rdna4.SImm(ki), halfK)
 				a.VMulLoU32(offE, rdna4.VReg(tmpE), rdna4.VReg(strideR))
@@ -2155,9 +2146,9 @@ func (c *compiler) emitWMMALoad(in *Inst, isShared bool) {
 		}
 	} else {
 		// Pack 2x16-bit into dst+w (w=0..3)
-		for w := uint32(0); w < 4; w++ {
+		for w := range uint32(4) {
 			a.VMovB32(dst+w, rdna4.SImm(0))
-			for hIdx := uint32(0); hIdx < 2; hIdx++ {
+			for hIdx := range uint32(2) {
 				ki := w*2 + hIdx
 				a.VAddNcU32(tmpE, rdna4.SImm(ki), halfK)
 				a.VMulLoU32(offE, rdna4.VReg(tmpE), rdna4.VReg(strideR))
@@ -2210,7 +2201,7 @@ func (c *compiler) emitWMMAStore(in *Inst, isShared bool) {
 	row, offE, byteOff := c.vt(0), c.vt(1), c.vt(2)
 
 	isF16 := matT == TMatC_F16
-	for e := uint32(0); e < 8; e++ {
+	for e := range uint32(8) {
 		if e == 0 {
 			a.VMovB32(row, rdna4.VReg(rowBase))
 		} else {

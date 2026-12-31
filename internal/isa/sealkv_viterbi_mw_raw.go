@@ -196,7 +196,7 @@ func buildSealKVViterbiMWRawSpec(bits int, fastMode bool) rdna4.KernelSpec {
 		a.VLshlrevB32(vHistOff, rdna4.SImm(2), vLid)
 		// vCb[p] = cb[p*64 + lid]
 		a.SClause(15)
-		for p := uint32(0); p < 16; p++ {
+		for p := range uint32(16) {
 			a.GlobalLoadB32(vCbBase+p, vHistOff, sCbLo, int32(p*S*4))
 		}
 	} else {
@@ -215,7 +215,7 @@ func buildSealKVViterbiMWRawSpec(bits int, fastMode bool) rdna4.KernelSpec {
 		a.VLshlrevB32(vHistOff, rdna4.SImm(3), vLid)
 		// vCb[p*2..p*2+1] = cb[p*256 + 2*lid .. +1]
 		a.SClause(3)
-		for p := uint32(0); p < 4; p++ {
+		for p := range uint32(4) {
 			a.GlobalLoadB64(vCbBase+p*2, vHistOff, sCbLo, int32(p*S*4))
 		}
 	}
@@ -296,7 +296,7 @@ func buildSealKVViterbiMWRawSpec(bits int, fastMode bool) rdna4.KernelSpec {
 		}
 		a.SWaitKMCnt(0)
 
-		for sub := uint32(0); sub < 4; sub++ {
+		for sub := range uint32(4) {
 			sXCur := uint32(sX0) + (3 - sub)
 			shiftOff := sub * uint32(bits)
 			rdLDS := ldsCost0
@@ -325,7 +325,7 @@ func buildSealKVViterbiMWRawSpec(bits int, fastMode bool) rdna4.KernelSpec {
 					dRegs := [3][2]uint32{{vD0 + 0, vD0 + 1}, {vD0 + 2, vD0 + 3}, {46, 47}}
 					a.VDualSubF32(dRegs[0][0], sXCur, vCbBase+0, dRegs[0][1], sXCur, vCbBase+1)
 					a.VDualSubF32(dRegs[1][0], sXCur, vCbBase+2, dRegs[1][1], sXCur, vCbBase+3)
-					for pair := uint32(0); pair < 6; pair++ {
+					for pair := range uint32(6) {
 						cur := dRegs[(pair+2)%3]
 						prv := dRegs[pair%3]
 						ps := (pair + 2) * 2
@@ -336,14 +336,14 @@ func buildSealKVViterbiMWRawSpec(bits int, fastMode bool) rdna4.KernelSpec {
 					a.VDualFmacF32(vPrevBase+12, rdna4.VReg(dRegs[0][0]), dRegs[0][0], vPrevBase+13, rdna4.VReg(dRegs[0][1]), dRegs[0][1])
 					a.VDualFmacF32(vPrevBase+14, rdna4.VReg(dRegs[1][0]), dRegs[1][0], vPrevBase+15, rdna4.VReg(dRegs[1][1]), dRegs[1][1])
 					// Pack (cost & ~15) | p in-place across all 16 vPrev regs (zero RAW stalls before reduction!)
-					for p := uint32(0); p < 16; p++ {
+					for p := range uint32(16) {
 						a.VAndOrB32(vPrevBase+p, rdna4.VReg(vPrevBase+p), sNotPMask, rdna4.SImm(p))
 					}
 					// Binary VMinU32 tree (level-by-level independent ops)
-					for i := uint32(0); i < 8; i++ {
+					for i := range uint32(8) {
 						a.VMinU32(vPrevBase+2*i, rdna4.VReg(vPrevBase+2*i), vPrevBase+2*i+1)
 					}
-					for i := uint32(0); i < 4; i++ {
+					for i := range uint32(4) {
 						a.VMinU32(vPrevBase+4*i, rdna4.VReg(vPrevBase+4*i), vPrevBase+4*i+2)
 					}
 					a.VMinU32(vPrevBase+0, rdna4.VReg(vPrevBase+0), vPrevBase+4)
@@ -352,7 +352,7 @@ func buildSealKVViterbiMWRawSpec(bits int, fastMode bool) rdna4.KernelSpec {
 					a.VAndB32(vBestP, rdna4.SImm(P-1), vBestCBase)
 					a.VAndB32(vBestCBase, sNotPMask, vBestCBase)
 				} else {
-					for g := uint32(0); g < 4; g++ {
+					for g := range uint32(4) {
 						pBase := g * 4
 						// Dual-issue VOPD: 2x VDualSubF32 + 2x VDualFmacF32 (in-place into vPrev[pBase..+3]!)
 						a.VDualSubF32(vD0+0, sXCur, vCbBase+pBase+0, vD0+1, sXCur, vCbBase+pBase+1)
@@ -408,7 +408,7 @@ func buildSealKVViterbiMWRawSpec(bits int, fastMode bool) rdna4.KernelSpec {
 				prevRegs := [2]uint32{vPrevBase, vPrev1Base}
 				dstRegs := [2]uint32{vD0, vD1}
 				if fastMode {
-					for p := uint32(0); p < 4; p++ {
+					for p := range uint32(4) {
 						a.VAndOrB32(vD0+p, rdna4.VReg(vPrevBase+p), sNotPMask, rdna4.SImm(p))
 						a.VAndOrB32(vD1+p, rdna4.VReg(vPrev1Base+p), sNotPMask, rdna4.SImm(p))
 					}
@@ -428,7 +428,7 @@ func buildSealKVViterbiMWRawSpec(bits int, fastMode bool) rdna4.KernelSpec {
 					a.VOrB32(vHAccBase+0, rdna4.VReg(vHAccBase+0), vD0+2)
 					a.VOrB32(vHAccBase+1, rdna4.VReg(vHAccBase+1), vD1+2)
 				} else {
-					for k := uint32(0); k < 2; k++ {
+					for k := range uint32(2) {
 						pb := prevRegs[k]
 						db := dstRegs[k]
 						a.VCmpLtF32E64(sTmp0, rdna4.VReg(pb+1), rdna4.VReg(pb+0))

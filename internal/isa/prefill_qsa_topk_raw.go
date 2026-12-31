@@ -135,19 +135,19 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 		vO0 = 8 // materialized to 0xFFFFFFFF right before fast-eq init
 
 		// 8 histogram buckets (emitFindThresh) / FP64 UMod scratch (emitMapCell, disjoint!)
-		vH0 = 12 // 12..19
-		vH1 = 13
-		vH2 = 14
-		vH3 = 15
-		vH4 = 16
-		vH5 = 17
-		vH6 = 18
-		vH7 = 19
-		vD0 = 12 // 12..23 (12 VGPRs, 2-aligned pairs!)
-		vD2 = 14
-		vD4 = 16
-		vD6 = 18
-		vD8 = 20
+		vH0  = 12 // 12..19
+		vH1  = 13
+		vH2  = 14
+		vH3  = 15
+		vH4  = 16
+		vH5  = 17
+		vH6  = 18
+		vH7  = 19
+		vD0  = 12 // 12..23 (12 VGPRs, 2-aligned pairs!)
+		vD2  = 14
+		vD4  = 16
+		vD6  = 18
+		vD8  = 20
 		vD10 = 22
 
 		// Pass 0b/1/2 coords (disjoint from emitBitonicSort and emitMapCell!)
@@ -254,9 +254,9 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 		a.VSubRevNcU32(vTmpB, sResCells, vD0) // pLo - resCells
 		a.VCndMaskB32E64(vD0, rdna4.VReg(vD0), rdna4.VReg(vTmpB), sTmp0)
 
-		a.VSubNcU32(vTmpC, rdna4.VReg(vP), vD0) // rem = p - pLo
+		a.VSubNcU32(vTmpC, rdna4.VReg(vP), vD0)              // rem = p - pLo
 		a.VCmpE64(0x4E, sTmp0, rdna4.VReg(vTmpC), sResCells) // rem >= resCells
-		a.VSubRevNcU32(vTmpD, sResCells, vTmpC) // rem - resCells
+		a.VSubRevNcU32(vTmpD, sResCells, vTmpC)              // rem - resCells
 		a.VCndMaskB32E64(vDst, rdna4.VReg(vTmpC), rdna4.VReg(vTmpD), sTmp0)
 		a.Label(lblSkip)
 	}
@@ -324,7 +324,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 
 	// Helper: zero smemHist[0..2047] (8192 B / 256 = 32 B/thread = 2x DSStoreB128)
 	emitZeroHist := func() {
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a.VMovB32(vZ0+i, rdna4.SImm(0))
 		}
 		a.VLshlrevB32(vT0, rdna4.SImm(4), vLid)
@@ -515,13 +515,13 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 
 		// Load all 8 wave totals & compute scalar wavePref for this subID + totAll
 		a.SClause(7)
-		for w := uint32(0); w < 8; w++ {
+		for w := range uint32(8) {
 			a.DSLoadB32(vT0+w, vZero, uint16(ldsCtrl+(8+w)*4))
 		}
 		a.SWaitDSCnt(0)
 		a.SMovB32(sTmp0, rdna4.SImm(0)) // wavePref
 		a.SMovB32(sTmp1, rdna4.SImm(0)) // totAll
-		for w := uint32(0); w < 8; w++ {
+		for w := range uint32(8) {
 			a.VReadFirstLaneB32(sTmp2, vT0+w)
 			a.SAddCoU32(sTmp1, sTmp1, sTmp2)
 			a.SCmpLtU32(rdna4.SImm(w), sSubID)
@@ -546,7 +546,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 		a.VMovB32Lit(vT3, 2047)
 		a.VSubNcU32(vT2, rdna4.VReg(vT3), vT2) // bkt for k=0 (which is in vH7!)
 		regs := [8]uint32{vH7, vH6, vH5, vH4, vH3, vH2, vH1, vH0}
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			lblNextK := uniq("ft_nk")
 			a.VAddNcU32(vT4, rdna4.VReg(vCur), regs[k]) // nxt = cur + cnt
 			a.VCmpE64(0x4E, sTmp2, rdna4.VReg(vT4), sTopKB)
@@ -837,7 +837,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 	// Precompute 64-bit row base pointers
 	emitRowBase64(sScRowLo, sScLo, sTIdx, sNGroups, 4) // vec4 u32 = 16 B
 	a.SLshlB32(sTmp5, sNSuperGroups, rdna4.SImm(3))
-	emitRowBase64(sGmRowLo, sGmLo, sTIdx, sTmp5, 2) // u32 = 4 B
+	emitRowBase64(sGmRowLo, sGmLo, sTIdx, sTmp5, 2)         // u32 = 4 B
 	emitRowBase64(sSgRowLo, sSgLo, sTIdx, sNSuperGroups, 2) // f32 = 4 B
 	a.SMovB32Lit(sTmp5, 512)
 	emitRowBase64(sChosRowLo, sChosLo, sTIdx, sTmp5, 2)
@@ -894,7 +894,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 	a.SBarrier()
 
 	a.SClause(7)
-	for w := uint32(0); w < 8; w++ {
+	for w := range uint32(8) {
 		a.DSLoadB32(vT0+w, vZero, uint16(ldsMaxRed+w*4))
 	}
 	a.SWaitDSCnt(0)
@@ -911,7 +911,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 	a.Label("tk_bkt_sc_done")
 
 	// Zero histogram (2x DSStoreB128) & ctrl[0..19]
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		a.VMovB32(vZ0+i, rdna4.SImm(0))
 	}
 	a.VLshlrevB32(vT0, rdna4.SImm(4), vLid)
@@ -1075,8 +1075,8 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 		a.VCmpE64(0x49, sTmp4, rdna4.VReg(vG), sNFullGroups)
 		a.SNotB32(sTmp5, sTmp4)
 		a.SAndB32(sTmp5, sTmp5, rdna4.RegExecLo) // non-zero iff any active lane is a tail group
-		for wi := uint32(0); wi < 4; wi++ {
-			for bp := uint32(0); bp < 2; bp++ {
+		for wi := range uint32(4) {
+			for bp := range uint32(2) {
 				bOff := wi*2 + bp
 				lblNoTail := uniq("u8_nt")
 				a.VAddNcU32(vB, rdna4.SImm(bOff), vBStart)
@@ -1378,8 +1378,8 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 	a.VLshlrevB32(vT0, rdna4.SImm(4), vG)
 	a.GlobalLoadB128Ex(vW0, vT0, sScRowLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.SWaitLoadCnt(0)
-	for wi := uint32(0); wi < 4; wi++ {
-		for bp := uint32(0); bp < 2; bp++ {
+	for wi := range uint32(4) {
+		for bp := range uint32(2) {
 			bitIdx := wi*2 + bp
 			lblSk := uniq("fb2b_b")
 			a.VAddNcU32(vB, rdna4.SImm(bitIdx), vBStart)
@@ -1422,13 +1422,13 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 	a.SBarrier()
 
 	a.SClause(7)
-	for w := uint32(0); w < 8; w++ {
+	for w := range uint32(8) {
 		a.DSLoadB32(vT0+w, vZero, uint16(ldsCtrl+(8+w)*4))
 	}
 	a.SWaitDSCnt(0)
 	a.SMovB32(sTmp0, rdna4.SImm(0)) // wavePref
 	a.SMovB32(sTmp1, rdna4.SImm(0)) // chunkTot
-	for w := uint32(0); w < 8; w++ {
+	for w := range uint32(8) {
 		a.VReadFirstLaneB32(sTmp2, vT0+w)
 		a.SAddCoU32(sTmp1, sTmp1, sTmp2)
 		a.SCmpLtU32(rdna4.SImm(w), sSubID)
@@ -1452,7 +1452,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 	a.SCBranchExecZ("tk_fb_2b_end")
 	a.SAddCoU32(sTmp2, sCurEq, sTmp0)
 	a.VAddNcU32(vEqRank, sTmp2, vExcl)
-	for bitIdx := uint32(0); bitIdx < 8; bitIdx++ {
+	for bitIdx := range uint32(8) {
 		lblSkBit := uniq("fb2b_eb")
 		lblSkSt := uniq("fb2b_es")
 		a.VAndB32Lit(vT0, uint32(1<<bitIdx), vEqMask)
@@ -1486,7 +1486,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 	a.Label("tk_post_p2")
 	a.SCmpEqU32(sHasCand, rdna4.SImm(0))
 	a.SCBranchSCC1("tk_no_remap")
-	for pass := uint32(0); pass < 2; pass++ {
+	for pass := range uint32(2) {
 		off := uint16(ldsChosen + pass*256*4)
 		a.VLshlrevB32(vT0, rdna4.SImm(2), vLid)
 		a.DSLoadB32(vT1, vT0, off)
@@ -1506,7 +1506,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 	emitBitonicSort()
 
 	// Expand 512 sorted blocks -> 2048 KV cell indices (2 passes of 256 threads)
-	for pass := uint32(0); pass < 2; pass++ {
+	for pass := range uint32(2) {
 		off := uint16(ldsChosen + pass*256*4)
 		a.VLshlrevB32(vT0, rdna4.SImm(2), vLid)
 		a.DSLoadB32(vB, vT0, off)
@@ -1546,7 +1546,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 	a.SMovB32(sLoopI, rdna4.SImm(0))
 	a.Label("tk_tail_loop")
 	a.SLshlB32(sTmp0, sNValidKV, rdna4.SImm(2)) // pooledEnd (emitMapCell clobbers sTmp0)
-	a.SAddCoU32(sTmp1, sTmp0, sLoopI)          // pooledEnd + r
+	a.SAddCoU32(sTmp1, sTmp0, sLoopI)           // pooledEnd + r
 	a.VMovB32(vPG, sTmp1)
 	emitMapCell(vT0, vPG)
 	a.SAddCoU32Lit(sTmp2, sLoopI, 2048)

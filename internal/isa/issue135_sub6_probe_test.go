@@ -233,8 +233,8 @@ func TestProbeIssue135Sub6_GlobalLoadTr(t *testing.T) {
 
 	// 1. GlobalLoadTrB128 layout (16x16 uint16 = 512 B)
 	srcU16 := unsafe.Slice((*uint16)(src.Ptr), 16*16)
-	for r := 0; r < 16; r++ {
-		for c := 0; c < 16; c++ {
+	for r := range 16 {
+		for c := range 16 {
 			srcU16[r*16+c] = uint16((r << 8) | c)
 		}
 	}
@@ -257,9 +257,9 @@ func TestProbeIssue135Sub6_GlobalLoadTr(t *testing.T) {
 		t.Fatalf("GlobalLoadTrB128 permutation lost elements: unique=%d/256", len(seen))
 	}
 	var sample128 string
-	for lane := 0; lane < 4; lane++ {
+	for lane := range 4 {
 		sample128 += fmt.Sprintf(" L%d=[", lane)
-		for j := 0; j < 8; j++ {
+		for j := range 8 {
 			v := dstU16[lane*8+j]
 			if j > 0 {
 				sample128 += ","
@@ -273,7 +273,7 @@ func TestProbeIssue135Sub6_GlobalLoadTr(t *testing.T) {
 	var sample128Hi string
 	for lane := 16; lane < 18; lane++ {
 		sample128Hi += fmt.Sprintf(" L%d=[", lane)
-		for j := 0; j < 8; j++ {
+		for j := range 8 {
 			v := dstU16[lane*8+j]
 			if j > 0 {
 				sample128Hi += ","
@@ -286,8 +286,8 @@ func TestProbeIssue135Sub6_GlobalLoadTr(t *testing.T) {
 
 	// 2. GlobalLoadTrB64 layout (16x16 uint8 = 256 B)
 	srcU8 := unsafe.Slice((*uint8)(src.Ptr), 16*16)
-	for r := 0; r < 16; r++ {
-		for c := 0; c < 16; c++ {
+	for r := range 16 {
+		for c := range 16 {
 			srcU8[r*16+c] = uint8((r << 4) | c)
 		}
 	}
@@ -310,9 +310,9 @@ func TestProbeIssue135Sub6_GlobalLoadTr(t *testing.T) {
 		t.Fatalf("GlobalLoadTrB64 permutation lost elements: unique=%d/256", len(seen8))
 	}
 	var sample64 string
-	for lane := 0; lane < 4; lane++ {
+	for lane := range 4 {
 		sample64 += fmt.Sprintf(" L%d=[", lane)
-		for j := 0; j < 8; j++ {
+		for j := range 8 {
 			v := dstU8[lane*8+j]
 			if j > 0 {
 				sample64 += ","
@@ -417,8 +417,8 @@ func TestProbeIssue135Sub6_BufferLoadOOB(t *testing.T) {
 		k.Destroy()
 		out := unsafe.Slice((*uint32)(dstO.Ptr), 32*(laneBytes/4))
 		dwordsPerLane := laneBytes / 4
-		for lane := 0; lane < 32; lane++ {
-			for d := 0; d < dwordsPerLane; d++ {
+		for lane := range 32 {
+			for d := range dwordsPerLane {
 				got := out[lane*dwordsPerLane+d]
 				var want uint32
 				if lane < 19 {

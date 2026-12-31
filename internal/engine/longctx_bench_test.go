@@ -22,7 +22,7 @@ func TestLongContext32KElasticPrefillAndDecode(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:           testShard1,
 		Shard2Path:           testShard2,
-		PLEPath:           testPLE,
+		PLEPath:              testPLE,
 		ProfilePath:          testProfile,
 		MTPPath:              testMTP,
 		DraftVocabPath:       testDraftVocab,
@@ -123,7 +123,7 @@ func TestLongContext32KElasticPrefillAndDecode(t *testing.T) {
 	var sb2 strings.Builder
 	sb2.WriteString(sb.String())
 	sb2.WriteString("\n\n---\nAdditional code review log:\n")
-	for i := 0; i < 190; i++ {
+	for i := range 190 {
 		sb2.WriteString("- Checked module worker pool, Vulkan command buffer submission, and ring buffer index alignment for batch step ")
 		sb2.WriteString(strings.Repeat("x", i%5))
 		sb2.WriteString(".\n")

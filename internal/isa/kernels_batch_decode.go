@@ -9,19 +9,19 @@ import (
 
 // HCWriteNormBatchPushConst extends HCWriteNormPushConst with dynamic ESPFlagAddr and optional CPUMiss add.
 type HCWriteNormBatchPushConst struct {
-	RAddr       uint64  // [T, 4, 2560] F32
-	XNAddr      uint64  // [T, 4, 2560] F32
-	NormWAddr   uint64  // [4, 2560] F32
-	PrevOutAddr uint64  // [T, 2560] F32
-	PrevInjAddr uint64  // [T, 4] F32
-	ESPDirAddr  uint64  // [2560] F32 unit vector
-	ESPFlagAddr uint64  // [1] uint32 (0=off, 1=project, 2=add)
-	D           uint32  // 2560
-	HasPrev     uint32  // bit 0: flush PrevOut; bit 1: add CPUMissAddr; bit 2: dynamic check MoEHdrAddr[3]!=0
-	DoNorm      uint32  // 0 or 1
+	RAddr       uint64 // [T, 4, 2560] F32
+	XNAddr      uint64 // [T, 4, 2560] F32
+	NormWAddr   uint64 // [4, 2560] F32
+	PrevOutAddr uint64 // [T, 2560] F32
+	PrevInjAddr uint64 // [T, 4] F32
+	ESPDirAddr  uint64 // [2560] F32 unit vector
+	ESPFlagAddr uint64 // [1] uint32 (0=off, 1=project, 2=add)
+	D           uint32 // 2560
+	HasPrev     uint32 // bit 0: flush PrevOut; bit 1: add CPUMissAddr; bit 2: dynamic check MoEHdrAddr[3]!=0
+	DoNorm      uint32 // 0 or 1
 	ESPScale    float32
-	CPUMissAddr uint64  // optional [T, 2560] F32 CPU miss buffer
-	MoEHdrAddr  uint64  // optional [16] u32 MegaMoEHeader
+	CPUMissAddr uint64 // optional [T, 2560] F32 CPU miss buffer
+	MoEHdrAddr  uint64 // optional [16] u32 MegaMoEHeader
 }
 
 // HCWriteNormBatchSpec runs Grid = (4, T, 1), local_size_x = 256.
@@ -187,7 +187,7 @@ func HCMixUpBatchSpec() rdna4.KernelSpec {
 		hcd := kb.Shl(D, kb.C2)
 		tBase := kb.IMul(tok, hcd)
 		acc := kb.CF0
-		for c := uint32(0); c < 4; c++ {
+		for c := range uint32(4) {
 			idx := kb.IAdd(tBase, kb.IAdd(kb.IMul(kb.U32(c), D), d))
 			acc = kb.FMA(kb.LoadF32(xnBuf, idx), kb.Sigmoid(kb.LoadF32(upBuf, idx)), acc)
 		}
@@ -509,7 +509,7 @@ func gdnRecurrenceBatchIRUnused() rdna4.KernelSpec {
 	smemRed := kb.DeclareSharedF32(4)
 
 	var vS [32]ir.LocalVar
-	for j := 0; j < 32; j++ {
+	for j := range 32 {
 		vS[j] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 
@@ -559,7 +559,7 @@ func gdnRecurrenceBatchIRUnused() rdna4.KernelSpec {
 	ssmA := kb.LoadF32(aBuf, vh)
 	normW := kb.LoadF32(normBuf, vi)
 
-	for j := uint32(0); j < 32; j++ {
+	for j := range uint32(32) {
 		ki := kb.IAdd(kOff, kb.U32(j))
 		sIdx := kb.IAdd(sBase, kb.IAdd(kb.Shl(ki, kb.C7), vi))
 		kb.StoreLocal(vS[j], kb.LoadF32(stateBuf, sIdx))
@@ -584,7 +584,7 @@ func gdnRecurrenceBatchIRUnused() rdna4.KernelSpec {
 		vVal := kb.LoadF32(qkvBuf, kb.IAdd(qkvTBase, kb.IAdd(c4096, kb.IAdd(vhOff, vi))))
 
 		kvPart := kb.CF0
-		for j := uint32(0); j < 32; j++ {
+		for j := range uint32(32) {
 			ki := kb.IAdd(kOff, kb.U32(j))
 			kvPart = kb.FMA(kb.LoadLocal(vS[j]), kb.LoadShared(smemK, ki), kvPart)
 		}
@@ -608,7 +608,7 @@ func gdnRecurrenceBatchIRUnused() rdna4.KernelSpec {
 		})
 
 		oPart := kb.CF0
-		for j := uint32(0); j < 32; j++ {
+		for j := range uint32(32) {
 			ki := kb.IAdd(kOff, kb.U32(j))
 			nv := kb.FMA(kb.LoadShared(smemK, ki), delta, kb.FMul(gt, kb.LoadLocal(vS[j])))
 			kb.StoreLocal(vS[j], nv)
@@ -644,7 +644,7 @@ func gdnRecurrenceBatchIRUnused() rdna4.KernelSpec {
 	})
 
 	kb.If(kb.INe(commitMode, kb.C0), func() {
-		for j := uint32(0); j < 32; j++ {
+		for j := range uint32(32) {
 			ki := kb.IAdd(kOff, kb.U32(j))
 			sIdx := kb.IAdd(sBase, kb.IAdd(kb.Shl(ki, kb.C7), vi))
 			kb.StoreF32(stateBuf, sIdx, kb.LoadLocal(vS[j]))
@@ -890,7 +890,7 @@ func PLECommitSpec() rdna4.KernelSpec {
 		accK := kb.ArgU32(9)
 
 		var newH [9]ir.Val
-		for j := uint32(0); j < 9; j++ {
+		for j := range uint32(9) {
 			idx := kb.IAdd(accK, kb.U32(j))
 			isHist := kb.ULt(idx, c9)
 			hIdx := kb.Select(isHist, idx, kb.C0)
@@ -899,7 +899,7 @@ func PLECommitSpec() rdna4.KernelSpec {
 			pVal := kb.LoadF32(pendBuf, kb.IAdd(kb.IMul(pIdx, c10240), ch))
 			newH[j] = kb.Select(isHist, hVal, pVal)
 		}
-		for j := uint32(0); j < 9; j++ {
+		for j := range uint32(9) {
 			kb.StoreF32(histBuf, kb.IAdd(kb.IMul(kb.U32(j), c10240), ch), newH[j])
 		}
 	})
@@ -985,7 +985,7 @@ func MTPEmbLookupNormSpec() rdna4.KernelSpec {
 	var loVals [4]ir.Val
 	var hiVals [4]ir.Val
 	sq := kb.CF0
-	for bi := uint32(0); bi < 4; bi++ {
+	for bi := range uint32(4) {
 		qByte := kb.Shr(qWord, kb.U32(bi*8))
 		lv := kb.FMul(dl, kb.LoadShared(smemLut, kb.BitAnd(qByte, c0F)))
 		hv := kb.FMul(dl, kb.LoadShared(smemLut, kb.BitAnd(kb.Shr(qByte, kb.C4), c0F)))
@@ -1006,7 +1006,7 @@ func MTPEmbLookupNormSpec() rdna4.KernelSpec {
 
 	colLoBase := kb.IAdd(kb.Shl(blkIdx, kb.C8), kb.IAdd(kb.Shl(ib, kb.C5), kb.Shl(j4, kb.C2)))
 	colHiBase := kb.IAdd(colLoBase, kb.C16)
-	for bi := uint32(0); bi < 4; bi++ {
+	for bi := range uint32(4) {
 		cLo := kb.IAdd(colLoBase, kb.U32(bi))
 		cHi := kb.IAdd(colHiBase, kb.U32(bi))
 		kb.StoreF32(embOut, cLo, kb.FMul(kb.FMul(loVals[bi], kb.LoadF32(normW, cLo)), rs))

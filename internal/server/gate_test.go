@@ -67,9 +67,7 @@ func TestAdmissionGateStrictFIFOAndCancelAndTimeout(t *testing.T) {
 	}
 
 	launch := func(id int, ctx context.Context) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			enqueued <- id
 			rel, err := g.Acquire(ctx)
 			if err != nil {
@@ -80,7 +78,7 @@ func TestAdmissionGateStrictFIFOAndCancelAndTimeout(t *testing.T) {
 			orderMu.Unlock()
 			time.Sleep(15 * time.Millisecond)
 			rel()
-		}()
+		})
 	}
 
 	launch(1, context.Background())
@@ -301,21 +299,17 @@ func TestServerVisionRunsOnlyAfterGateAcquired(t *testing.T) {
 	defer ts.Close()
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"llm1"}]}`))
 		if err == nil {
 			resp.Body.Close()
 		}
-	}()
+	})
 	<-firstRunning
 
 	// Second request with structured multimodal content arrives while LLM is active.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"img"}]}]}`))
 		if err != nil {
@@ -326,7 +320,7 @@ func TestServerVisionRunsOnlyAfterGateAcquired(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("second req status=%d, want 200", resp.StatusCode)
 		}
-	}()
+	})
 
 	// Give second request time to enter the queue while first is still running.
 	time.Sleep(40 * time.Millisecond)
@@ -582,9 +576,7 @@ func TestRealEngineConcurrentMetricsRaceFreeAndMaxQueue0(t *testing.T) {
 	// Poll /metrics and /health continuously during inference to verify zero data races under `go test -race`.
 	ctx, cancel := context.WithCancel(context.Background())
 	var pollWG sync.WaitGroup
-	pollWG.Add(1)
-	go func() {
-		defer pollWG.Done()
+	pollWG.Go(func() {
 		for ctx.Err() == nil {
 			if r, err := http.Get(ts.URL + "/metrics?format=json"); err == nil {
 				_, _ = io.Copy(io.Discard, r.Body)
@@ -600,7 +592,7 @@ func TestRealEngineConcurrentMetricsRaceFreeAndMaxQueue0(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-	}()
+	})
 
 	// Launch 2 concurrent requests: 1 must succeed (200), the other must get 503 + Retry-After.
 	type resInfo struct {
@@ -608,7 +600,7 @@ func TestRealEngineConcurrentMetricsRaceFreeAndMaxQueue0(t *testing.T) {
 		retryAfter string
 	}
 	results := make(chan resInfo, 2)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		go func() {
 			body := `{"model":"Qwen3.8-Flash-Next-UD-IQ2_XS","messages":[{"role":"user","content":"Count from 1 to 20 separated by spaces."}],"temperature":0,"max_tokens":32}`
 			resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
@@ -624,7 +616,7 @@ func TestRealEngineConcurrentMetricsRaceFreeAndMaxQueue0(t *testing.T) {
 	}
 
 	got200, got503 := 0, 0
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		r := <-results
 		switch r.status {
 		case http.StatusOK:

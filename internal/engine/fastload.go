@@ -82,10 +82,7 @@ func directReadInto(fd int, fileOff uint64, dst []byte, bounce []byte) error {
 		curDst := 0
 		maxStep := len(bounce) - 4096
 		for rem > 0 {
-			step := rem
-			if step > maxStep {
-				step = maxStep
-			}
+			step := min(rem, maxStep)
 			if err := directReadInto(fd, curFile, dst[curDst:curDst+step], bounce); err != nil {
 				return err
 			}
@@ -219,7 +216,7 @@ func warnIOUringFallback(stage string, err error) {
 // loadExpertsFast2Stage implements Section 4.2's 2-Stage One-Pass Parallel O_DIRECT FASTLOAD:
 //   - Waits on opts.VisionGate (if provided) right before sizing Tier 1 VRAM segments.
 //   - Stage 1 (Blocking -> READY): 4-thread parallel O_DIRECT read of VRAM-hot experts in file-offset order
-//     + 28.3 GB/s GPU CopyVec4 upload into discrete 512 MiB BDA VRAM segments.
+//   - 28.3 GB/s GPU CopyVec4 upload into discrete 512 MiB BDA VRAM segments.
 //   - Stage 2 (Background goroutine, cleanly cancellable): allocates Tier 2 512 MiB HugePage mmap segments
 //     and fills all remaining complement experts via 4-thread parallel O_DIRECT, atomically promoting
 //     each expert from Shard 2 fallback to off-heap HugePage RAM.
@@ -338,7 +335,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			gFileOff:  m.gBaseOff + uint64(eid)*m.gSz,
 			uFileOff:  m.uBaseOff + uint64(eid)*m.uSz,
 			dFileOff:  m.dBaseOff + uint64(eid)*m.dSz,
-			gSz: m.gSz, uSz: m.uSz, dSz: m.dSz,
+			gSz:       m.gSz, uSz: m.uSz, dSz: m.dSz,
 			aG: aG, aU: aU, aD: aD, blobSz: blobSz,
 		}
 		e.expertMeta[flat] = expertFileMeta{
@@ -436,10 +433,8 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			var nextIdx atomic.Int64
 			var readErr atomic.Value
 			var wg sync.WaitGroup
-			for w := 0; w < numReaders; w++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+			for range numReaders {
+				wg.Go(func() {
 					ring, errRing := iouring.NewRing(128) // nil -> graceful fallback to syscall.Pread
 					if errRing != nil {
 						warnIOUringFallback("stage1", errRing)
@@ -463,10 +458,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 						if start >= len(entries) {
 							return
 						}
-						end := start + expertsPerBatch
-						if end > len(entries) {
-							end = len(entries)
-						}
+						end := min(start+expertsPerBatch, len(entries))
 						jobs = jobs[:0]
 						for idx := start; idx < end; idx++ {
 							ent := entries[idx]
@@ -482,7 +474,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 							return
 						}
 					}
-				}()
+				})
 			}
 			wg.Wait()
 			if v := readErr.Load(); v != nil {
@@ -526,7 +518,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 
 	numRAMSegs := curRAMSeg + 1
 	e.ramSegs = make([]*RAMSegment, numRAMSegs)
-	for i := 0; i < numRAMSegs; i++ {
+	for i := range numRAMSegs {
 		e.ramSegs[i] = &RAMSegment{}
 	}
 	for _, ent := range ramPlan {
@@ -536,7 +528,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			s.Used = end
 		}
 	}
-	for i := 0; i < numRAMSegs; i++ {
+	for i := range numRAMSegs {
 		plan := e.ramSegs[i].Plan
 		sort.Slice(plan, func(a, b int) bool { return plan[a].fileOrder < plan[b].fileOrder })
 	}
@@ -573,158 +565,151 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		if !started.CompareAndSwap(false, true) {
 			return
 		}
-		e.phase2WG.Add(1)
-		go func() {
-			defer e.phase2WG.Done()
+		e.phase2WG.Go(func() {
 			defer directFile.Close()
-		if len(e.auxCPUs) > 0 {
-			restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
-			defer restore()
-		}
-		// Drop Shard 2 OS page cache BEFORE allocating 18+ GiB anonymous ramSegs so Linux swappiness=60
-		// never swaps out our Tier-2 HugePage experts to disk/swap!
-		fadviseDontNeedFile(opts.Shard2Path)
-
-		// Allocate only the initially-loaded Tier 2 512 MiB MADV_HUGEPAGE off-heap mmap segments (lazy fault behind O_DIRECT!).
-		for i := 0; i < initLoadRAMSegs; i++ {
-			if e.phase2Cancel.Load() {
-				return
+			if len(e.auxCPUs) > 0 {
+				restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
+				defer restore()
 			}
-			seg, err := AllocRAMSegment(0) // 0 pre-touch: fault hidden behind O_DIRECT writes!
-			if err != nil {
-				return
-			}
-			e.locMu.Lock()
-			e.ramSegs[i].Mem = seg.Mem
-			e.locMu.Unlock()
-		}
+			// Drop Shard 2 OS page cache BEFORE allocating 18+ GiB anonymous ramSegs so Linux swappiness=60
+			// never swaps out our Tier-2 HugePage experts to disk/swap!
+			fadviseDontNeedFile(opts.Shard2Path)
 
-		// 4 parallel io_uring 64-blob async O_DIRECT workers reading cold complement experts into Tier 2 HugePage segments
-		const numReaders = 4
-		const expertsPerBatch = 20
-		var nextIdx atomic.Int64
-		var wg sync.WaitGroup
-		for w := 0; w < numReaders; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if len(e.auxCPUs) > 0 {
-					restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
-					defer restore()
-				}
-				ring, errRing := iouring.NewRing(128)
-				if errRing != nil {
-					warnIOUringFallback("phase2", errRing)
-				}
-				if ring != nil {
-					defer ring.Close()
-				}
-				arena, err := syscall.Mmap(-1, 0, 32<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
-				if err != nil {
-					return
-				}
-				defer syscall.Munmap(arena)
-				for off := 0; off < len(arena); off += 4096 {
-					arena[off] = 0
-				}
-				jobs := make([]ioUringBlobJob, 0, expertsPerBatch*3)
-				batchEnts := make([]expertPlanEntry, 0, expertsPerBatch)
-				for {
-					if e.phase2Cancel.Load() {
-						return
-					}
-					start := int(nextIdx.Add(expertsPerBatch) - expertsPerBatch)
-					if start >= len(initPlan) {
-						return
-					}
-					end := start + expertsPerBatch
-					if end > len(initPlan) {
-						end = len(initPlan)
-					}
-					jobs = jobs[:0]
-					batchEnts = batchEnts[:0]
-					for idx := start; idx < end; idx++ {
-						ent := initPlan[idx]
-						seg := e.ramSegs[ent.segIdx]
-						if seg == nil || seg.Mem == nil {
-							return
-						}
-						dst := seg.Mem[ent.segOff : ent.segOff+ent.blobSz]
-						jobs = append(jobs,
-							ioUringBlobJob{fileOff: ent.gFileOff, dst: dst[0:ent.gSz]},
-							ioUringBlobJob{fileOff: ent.uFileOff, dst: dst[ent.aG : ent.aG+ent.uSz]},
-							ioUringBlobJob{fileOff: ent.dFileOff, dst: dst[ent.aG+ent.aU : ent.aG+ent.aU+ent.dSz]},
-						)
-						batchEnts = append(batchEnts, ent)
-					}
-					if err := readBlobsDirectIOUring(ring, directFD, jobs, arena); err != nil {
-						log.Printf("[fastload] warning: io_uring Phase 2 batch [%d:%d] failed (%v); falling back to Pread", start, end, err)
-						if errFb := readBlobsDirectIOUring(nil, directFD, jobs, arena); errFb != nil {
-							log.Printf("[fastload] error: Phase 2 Pread fallback [%d:%d] failed: %v", start, end, errFb)
-							return
-						}
-					}
-					// Atomically publish Tier 2 HugePage pointers under expertLocMu
-					e.locMu.Lock()
-					for _, ent := range batchEnts {
-						seg := e.ramSegs[ent.segIdx]
-						if seg == nil || seg.Mem == nil {
-							continue
-						}
-						dst := seg.Mem[ent.segOff : ent.segOff+ent.blobSz]
-						loc := &e.expertLocs[ent.flat]
-						if loc.Tier == TierSSD {
-							loc.Tier = TierRAM
-							loc.SegIdx = ent.segIdx
-							loc.Offset = ent.segOff
-							loc.PtrGate = unsafe.Pointer(&dst[0])
-							loc.PtrUp = unsafe.Pointer(&dst[ent.aG])
-							loc.PtrDown = unsafe.Pointer(&dst[ent.aG+ent.aU])
-						}
-					}
-					e.locMu.Unlock()
-				}
-			}()
-		}
-		wg.Wait()
-		if !e.phase2Cancel.Load() {
-			// Pin loaded Tier-2 RAMSegments into GTT for hybrid zero-copy GPU MoE execution (~5 ms/seg).
-			// Defer hExpTable publication via expTableDirty to a GPU-idle window boundary (never write hExpTable while GPU reads it).
+			// Allocate only the initially-loaded Tier 2 512 MiB MADV_HUGEPAGE off-heap mmap segments (lazy fault behind O_DIRECT!).
 			for i := 0; i < initLoadRAMSegs; i++ {
 				if e.phase2Cancel.Load() {
 					return
 				}
-				if !e.canLockRAMSegmentGTT() {
-					break
+				seg, err := AllocRAMSegment(0) // 0 pre-touch: fault hidden behind O_DIRECT writes!
+				if err != nil {
+					return
 				}
-				seg := e.ramSegs[i]
-				if seg == nil || seg.Mem == nil {
-					continue
-				}
-				if errLock := seg.LockGTT(e.hsaCtx); errLock != nil {
-					log.Printf("[gtt] warning: LockGTT RAM seg %d failed (CPU-only fallback): %v", i, errLock)
-					continue
-				}
-				lockedAny := false
 				e.locMu.Lock()
-				for _, ent := range seg.Plan {
-					loc := &e.expertLocs[ent.flat]
-					if loc.Tier == TierRAM && loc.SegIdx == i && loc.PtrGate != nil {
-						loc.GTTBDAGate = seg.GTTAddrOf(loc.PtrGate)
-						loc.GTTBDAUp = seg.GTTAddrOf(loc.PtrUp)
-						loc.GTTBDADown = seg.GTTAddrOf(loc.PtrDown)
-						lockedAny = true
+				e.ramSegs[i].Mem = seg.Mem
+				e.locMu.Unlock()
+			}
+
+			// 4 parallel io_uring 64-blob async O_DIRECT workers reading cold complement experts into Tier 2 HugePage segments
+			const numReaders = 4
+			const expertsPerBatch = 20
+			var nextIdx atomic.Int64
+			var wg sync.WaitGroup
+			for range numReaders {
+				wg.Go(func() {
+					if len(e.auxCPUs) > 0 {
+						restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
+						defer restore()
+					}
+					ring, errRing := iouring.NewRing(128)
+					if errRing != nil {
+						warnIOUringFallback("phase2", errRing)
+					}
+					if ring != nil {
+						defer ring.Close()
+					}
+					arena, err := syscall.Mmap(-1, 0, 32<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+					if err != nil {
+						return
+					}
+					defer syscall.Munmap(arena)
+					for off := 0; off < len(arena); off += 4096 {
+						arena[off] = 0
+					}
+					jobs := make([]ioUringBlobJob, 0, expertsPerBatch*3)
+					batchEnts := make([]expertPlanEntry, 0, expertsPerBatch)
+					for {
+						if e.phase2Cancel.Load() {
+							return
+						}
+						start := int(nextIdx.Add(expertsPerBatch) - expertsPerBatch)
+						if start >= len(initPlan) {
+							return
+						}
+						end := min(start+expertsPerBatch, len(initPlan))
+						jobs = jobs[:0]
+						batchEnts = batchEnts[:0]
+						for idx := start; idx < end; idx++ {
+							ent := initPlan[idx]
+							seg := e.ramSegs[ent.segIdx]
+							if seg == nil || seg.Mem == nil {
+								return
+							}
+							dst := seg.Mem[ent.segOff : ent.segOff+ent.blobSz]
+							jobs = append(jobs,
+								ioUringBlobJob{fileOff: ent.gFileOff, dst: dst[0:ent.gSz]},
+								ioUringBlobJob{fileOff: ent.uFileOff, dst: dst[ent.aG : ent.aG+ent.uSz]},
+								ioUringBlobJob{fileOff: ent.dFileOff, dst: dst[ent.aG+ent.aU : ent.aG+ent.aU+ent.dSz]},
+							)
+							batchEnts = append(batchEnts, ent)
+						}
+						if err := readBlobsDirectIOUring(ring, directFD, jobs, arena); err != nil {
+							log.Printf("[fastload] warning: io_uring Phase 2 batch [%d:%d] failed (%v); falling back to Pread", start, end, err)
+							if errFb := readBlobsDirectIOUring(nil, directFD, jobs, arena); errFb != nil {
+								log.Printf("[fastload] error: Phase 2 Pread fallback [%d:%d] failed: %v", start, end, errFb)
+								return
+							}
+						}
+						// Atomically publish Tier 2 HugePage pointers under expertLocMu
+						e.locMu.Lock()
+						for _, ent := range batchEnts {
+							seg := e.ramSegs[ent.segIdx]
+							if seg == nil || seg.Mem == nil {
+								continue
+							}
+							dst := seg.Mem[ent.segOff : ent.segOff+ent.blobSz]
+							loc := &e.expertLocs[ent.flat]
+							if loc.Tier == TierSSD {
+								loc.Tier = TierRAM
+								loc.SegIdx = ent.segIdx
+								loc.Offset = ent.segOff
+								loc.PtrGate = unsafe.Pointer(&dst[0])
+								loc.PtrUp = unsafe.Pointer(&dst[ent.aG])
+								loc.PtrDown = unsafe.Pointer(&dst[ent.aG+ent.aU])
+							}
+						}
+						e.locMu.Unlock()
+					}
+				})
+			}
+			wg.Wait()
+			if !e.phase2Cancel.Load() {
+				// Pin loaded Tier-2 RAMSegments into GTT for hybrid zero-copy GPU MoE execution (~5 ms/seg).
+				// Defer hExpTable publication via expTableDirty to a GPU-idle window boundary (never write hExpTable while GPU reads it).
+				for i := 0; i < initLoadRAMSegs; i++ {
+					if e.phase2Cancel.Load() {
+						return
+					}
+					if !e.canLockRAMSegmentGTT() {
+						break
+					}
+					seg := e.ramSegs[i]
+					if seg == nil || seg.Mem == nil {
+						continue
+					}
+					if errLock := seg.LockGTT(e.hsaCtx); errLock != nil {
+						log.Printf("[gtt] warning: LockGTT RAM seg %d failed (CPU-only fallback): %v", i, errLock)
+						continue
+					}
+					lockedAny := false
+					e.locMu.Lock()
+					for _, ent := range seg.Plan {
+						loc := &e.expertLocs[ent.flat]
+						if loc.Tier == TierRAM && loc.SegIdx == i && loc.PtrGate != nil {
+							loc.GTTBDAGate = seg.GTTAddrOf(loc.PtrGate)
+							loc.GTTBDAUp = seg.GTTAddrOf(loc.PtrUp)
+							loc.GTTBDADown = seg.GTTAddrOf(loc.PtrDown)
+							lockedAny = true
+						}
+					}
+					e.locMu.Unlock()
+					if lockedAny {
+						e.expTableDirty.Store(true)
 					}
 				}
-				e.locMu.Unlock()
-				if lockedAny {
-					e.expTableDirty.Store(true)
-				}
+				e.Metrics.Phase2RAMReady.Store(true)
+				e.startPLECachePreload()
 			}
-			e.Metrics.Phase2RAMReady.Store(true)
-			e.startPLECachePreload()
-		}
-		}()
+		})
 	}
 	cleanupPhase2 = func() {
 		if !started.Load() {

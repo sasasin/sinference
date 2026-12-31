@@ -12,9 +12,9 @@ import (
 
 func cpuSealRHT256Inv(in [256]float32) [256]float32 {
 	var v [256]float32
-	for j := 0; j < 8; j++ {
+	for j := range 8 {
 		m := sealSignMask[j]
-		for lane := 0; lane < 32; lane++ {
+		for lane := range 32 {
 			val := in[j*32+lane]
 			if ((m >> lane) & 1) != 0 {
 				val = -val
@@ -34,7 +34,7 @@ func cpuSealRHT256Inv(in [256]float32) [256]float32 {
 		}
 	}
 	const inv16 = float32(1.0 / 16.0)
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		v[i] *= inv16
 	}
 	return v
@@ -124,16 +124,16 @@ func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
 	outS8Sc := allocHost(uint64(T*24) * 4)
 
 	qF := qFull.F32Slice()
-	for tok := 0; tok < T; tok++ {
-		for h := 0; h < 24; h++ {
+	for tok := range T {
+		for h := range 24 {
 			base := tok*24*512 + h*512
-			for d := 0; d < 256; d++ {
+			for d := range 256 {
 				qF[base+d] = float32(math.Sin(float64(tok*17+h*11+d*3))) * 0.55
 				qF[base+256+d] = float32(math.Cos(float64(tok*5+h*7+d*2))) * 0.45
 			}
 		}
 		widths.U32Slice()[tok] = widthsVals[tok]
-		for j := 0; j < selStr; j++ {
+		for j := range selStr {
 			sel.U32Slice()[tok*selStr+j] = uint32(j)
 		}
 	}
@@ -141,7 +141,7 @@ func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
 		for ch := 0; ch < cells*2; ch++ {
 			kS[ch] = 0.008 + float32((ch+seed)%7)*0.002
 			vS[ch] = 0.010 + float32((ch+seed)%5)*0.003
-			for d := 0; d < 256; d++ {
+			for d := range 256 {
 				kB[ch*256+d] = int8(math.Round(math.Sin(float64((ch+seed)*13+d*3)) * 100))
 				vB[ch*256+d] = int8(math.Round(math.Cos(float64((ch+seed)*7+d*5)) * 100))
 			}
@@ -170,19 +170,19 @@ func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
 
 		ref := make([]float32, T*24*256)
 		invSqrt256 := float32(1.0 / math.Sqrt(256.0))
-		for tok := 0; tok < T; tok++ {
+		for tok := range T {
 			w := int(widthsVals[tok])
 			if w == 0 {
 				continue
 			}
-			for h := 0; h < 24; h++ {
+			for h := range 24 {
 				kvh := h / 12
 				qBase := tok*24*512 + h*512
 				logits := make([]float64, w)
 				maxL := -1e30
 				chList := make([]int, w)
 				useSys := make([]bool, w)
-				for j := 0; j < w; j++ {
+				for j := range w {
 					slot := int(sel.U32Slice()[tok*selStr+j])
 					lp := slot >> 2
 					sub := slot & 3
@@ -212,7 +212,7 @@ func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
 						kb, ks = sKB, sKS
 					}
 					var dot float64
-					for d := 0; d < 256; d++ {
+					for d := range 256 {
 						dot += float64(qF[qBase+d]) * float64(kb[ch*256+d]) * float64(ks[ch])
 					}
 					logits[j] = dot * float64(invSqrt256)
@@ -222,14 +222,14 @@ func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
 				}
 				var sumP float64
 				probs := make([]float64, w)
-				for j := 0; j < w; j++ {
+				for j := range w {
 					probs[j] = math.Exp(logits[j] - maxL)
 					sumP += probs[j]
 				}
 				var acc256 [256]float32
-				for d := 0; d < 256; d++ {
+				for d := range 256 {
 					var acc float64
-					for j := 0; j < w; j++ {
+					for j := range w {
 						ch := chList[j]
 						vb, vs := vVB, vVS
 						if useSys[j] {
@@ -242,7 +242,7 @@ func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
 				if isRot {
 					acc256 = cpuSealRHT256Inv(acc256)
 				}
-				for d := 0; d < 256; d++ {
+				for d := range 256 {
 					gate := 1.0 / (1.0 + math.Exp(-float64(qF[qBase+256+d])))
 					ref[tok*24*256+h*256+d] = acc256[d] * float32(gate)
 				}
@@ -266,7 +266,7 @@ func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p2sU := p2s.U32Slice()
-			for lp := 0; lp < nLogP; lp++ {
+			for lp := range nLogP {
 				if tc.hasSys && lp >= 20 {
 					if tc.isRot {
 						// Stage2 bit points to sysK/sysV at page (lp - 20)
@@ -284,7 +284,7 @@ func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
 			// Since lp=20..31 -> effPage=20..31 >= nSys(16), shift V5_hasSys1_SysSeg to use lp<16 or allocate 32 pages.
 			// Actually check: we have nVRAM=32, nSys=16 -> so let's only set lp<16 to sys for V5_hasSys1_SysSeg!
 			if tc.hasSys && !tc.isRot {
-				for lp := 0; lp < nLogP; lp++ {
+				for lp := range nLogP {
 					if lp >= 4 && lp < 16 {
 						p2sU[lp] = 0xFFFFFFFF
 					} else {
@@ -348,8 +348,8 @@ func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
 
 			var maxF32, maxF16, maxS8 float32
 			for tok := 1; tok < T; tok++ { // tok=0 has width=0
-				for h := 0; h < 24; h++ {
-					for d := 0; d < 256; d++ {
+				for h := range 24 {
+					for d := range 256 {
 						idx := tok*24*256 + h*256 + d
 						want := ref[idx]
 						g0 := gotF32[idx]
@@ -477,7 +477,7 @@ func TestBenchQSAPrefillAttnV5(t *testing.T) {
 	qF := qFull.F32Slice()
 	for i := 0; i < len(qF); i += 64 {
 		v := float32((i%19)-9) * 0.05
-		for j := 0; j < 64; j++ {
+		for j := range 64 {
 			qF[i+j] = v
 		}
 	}
@@ -485,7 +485,7 @@ func TestBenchQSAPrefillAttnV5(t *testing.T) {
 	vScF := vSc.F32Slice()
 	skScF := sysKSc.F32Slice()
 	svScF := sysVSc.F32Slice()
-	for i := 0; i < len(kScF); i++ {
+	for i := range kScF {
 		kScF[i] = 0.01
 		vScF[i] = 0.01
 		skScF[i] = 0.01
@@ -494,31 +494,28 @@ func TestBenchQSAPrefillAttnV5(t *testing.T) {
 	// Realistic sink + sliding recent/strided selection spanning 18432 tokens
 	selU := sel.U32Slice()
 	wU := widths.U32Slice()
-	for tok := 0; tok < T; tok++ {
+	for tok := range T {
 		wU[tok] = width
 		row := selU[tok*selStr : tok*selStr+width]
 		// 256 sink tokens
-		for j := 0; j < 256; j++ {
+		for j := range 256 {
 			row[j] = uint32(j)
 		}
 		// 1024 recent causal window (wrapping within [256..T-1] for uniform width=2048 load)
-		recStart := tok - 1023
-		if recStart < 256 {
-			recStart = 256
-		}
+		recStart := max(tok-1023, 256)
 		if recStart+1024 > T {
 			recStart = T - 1024
 		}
-		for j := 0; j < 1024; j++ {
+		for j := range 1024 {
 			row[256+j] = uint32(recStart + j)
 		}
 		// 768 strided across [256..T-1]
-		for j := 0; j < 768; j++ {
+		for j := range 768 {
 			row[1280+j] = uint32(256 + ((tok*7 + j*23) % (T - 256)))
 		}
 	}
 	p2sU := p2s.U32Slice()
-	for lp := 0; lp < nKVPages; lp++ {
+	for lp := range nKVPages {
 		p2sU[lp] = uint32(lp)
 	}
 
@@ -534,7 +531,7 @@ func TestBenchQSAPrefillAttnV5(t *testing.T) {
 		const iters = 5
 		var sumMs float64
 		var minMs float64 = 1e9
-		for i := 0; i < iters; i++ {
+		for range iters {
 			rec.Reset()
 			_ = rec.DispatchDirectArgs(k, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
 			t0 := time.Now()
@@ -549,7 +546,7 @@ func TestBenchQSAPrefillAttnV5(t *testing.T) {
 		}
 		avgMs := sumMs / float64(iters)
 		// Effective KV bytes read across 2 KV heads * T tokens * width * 2 (K+V) * 256 B
-		kvBytes := float64(2*T*width*2*256)
+		kvBytes := float64(2 * T * width * 2 * 256)
 		gbps := (kvBytes / (avgMs / 1000.0)) / 1e9
 		// Hardware WMMA ops: 2*T WGs * (width/64) iters * 8 waves * (8 QK + 4 PV) WMMAs * 16*16*32*2 ops
 		hwOps := float64(2*T) * float64(width/64) * 8.0 * 12.0 * float64(16*16*32*2)

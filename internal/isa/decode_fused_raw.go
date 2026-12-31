@@ -88,10 +88,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		vgprCount = ((b + 52 + 7) / 8) * 8 // T=4: 56, T=6: 64, T=8: 72 (all W/SM=16!)
 	}
 
-	ldsBytes := uint32(batchT * 16)
-	if ldsBytes < 16 {
-		ldsBytes = 16
-	}
+	ldsBytes := max(uint32(batchT*16), 16)
 
 	a := rdna4.NewAsm()
 	a.VMovB32(vLid, rdna4.VReg(0))
@@ -141,10 +138,10 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		a.GlobalLoadU16(d, vScOff, sScLo, 0)
 	}
 	emitDecodeWord := func(w uint32) {
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			a.VBfeI32(vR+k, rdna4.VReg(vCurQ+w), rdna4.SImm(k*8), rdna4.SImm(8))
 		}
-		for k := uint32(0); k < 4; k++ {
+		for k := range uint32(4) {
 			a.VCvtF32I32(vR+k, rdna4.VReg(vR+k))
 		}
 		if useVDot2 {
@@ -152,7 +149,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 			a.VCvtPkRtzF16F32(vR+0, rdna4.VReg(vR+0), vR+1)
 			a.VCvtPkRtzF16F32(vR+1, rdna4.VReg(vR+2), vR+3)
 		} else {
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VMulF32(vR+k, rdna4.VReg(vCurD), vR+k)
 			}
 		}
@@ -193,7 +190,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		}
 	}
 	emitFMAToks := func(vSrc uint32, tBase uint32) {
-		for dt := uint32(0); dt < 4; dt++ {
+		for dt := range uint32(4) {
 			t := tBase + dt
 			if int(t) >= batchT {
 				break
@@ -204,7 +201,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 				a.VDot2F32F16(vDot+t, rdna4.VReg(vR+0), rdna4.VReg(vR+2), rdna4.VReg(vDot+t))
 				a.VDot2F32F16(vDot+t, rdna4.VReg(vR+1), rdna4.VReg(vR+3), rdna4.VReg(vDot+t))
 			} else {
-				for k := uint32(0); k < 4; k++ {
+				for k := range uint32(4) {
 					a.VFmacF32(t, rdna4.VReg(vR+k), vSrc+dt*4+k)
 				}
 			}
@@ -220,7 +217,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 
 	// Main 64-block (2048-col) software-pipelined loop
 	a.Label("blk64_loop")
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		a.VMovB32(vCurQ+i, rdna4.VReg(vPrefQ+i))
 	}
 	a.VMovB32(vCurD, rdna4.VReg(vPrefD))
@@ -254,9 +251,9 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		a.SWaitLoadCnt(0)
 		a.Label("t1_wait_done")
 
-		for w := uint32(0); w < 4; w++ {
+		for w := range uint32(4) {
 			emitDecodeWord(w)
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VFmacF32(0, rdna4.VReg(vR+k), vX0+w*4+k)
 			}
 		}
@@ -332,9 +329,9 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		a.GlobalLoadB128(vX0+12, vXOff, sCurXLo, 48)
 		a.SWaitLoadCnt(0)
 		a.VCvtF32F16E64(vCurD, rdna4.VReg(vCurD), false)
-		for w := uint32(0); w < 4; w++ {
+		for w := range uint32(4) {
 			emitDecodeWord(w)
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VFmacF32(0, rdna4.VReg(vR+k), vX0+w*4+k)
 			}
 		}
@@ -342,7 +339,7 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		a.SWaitLoadCnt(0)
 		a.VCvtF32F16E64(vCurD, rdna4.VReg(vCurD), false)
 		emitZeroDots()
-		for w := uint32(0); w < 4; w++ {
+		for w := range uint32(4) {
 			emitDecodeWord(w)
 			for tBase := uint32(0); tBase < uint32(batchT); tBase += 4 {
 				emitLoadToks(vX0, tBase, w)
@@ -374,8 +371,8 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 	a.SCBranchSCC0("epilog_done")
 	a.SMovB32(rdna4.RegExecLo, rdna4.SImm(1)) // thread 0 only
 	a.VMovB32(vTmp0, rdna4.SImm(0))
-	a.SMovB32Lit(sQuarter, 0x3E800000)  // 0.25f
-	a.SMovB32Lit(sNegLog2E, 0xBFB8AA3B) // -log2(e)
+	a.SMovB32Lit(sQuarter, 0x3E800000)    // 0.25f
+	a.SMovB32Lit(sNegLog2E, 0xBFB8AA3B)   // -log2(e)
 	a.SLshlB32(sTmp0, sWg, rdna4.SImm(2)) // row * 4 bytes
 	a.SLshlB32(sTmp1, sRows, rdna4.SImm(2))
 	for t := uint32(0); t < uint32(batchT); t++ {
@@ -384,11 +381,11 @@ func BuildDecodeHCDownSiLURawSpec(batchT int) rdna4.KernelSpec {
 		a.VAddF32(vR+0, rdna4.VReg(vR+0), vR+1)
 		a.VAddF32(vR+2, rdna4.VReg(vR+2), vR+3)
 		a.VAddF32(vR+0, rdna4.VReg(vR+0), vR+2)
-		a.VMulF32(vR+0, sQuarter, vR+0)      // x = 0.25 * sum
-		a.VMulF32(vTmp1, sNegLog2E, vR+0)    // -x * log2(e)
-		a.VExpF32(vTmp1, rdna4.VReg(vTmp1))  // exp(-x)
+		a.VMulF32(vR+0, sQuarter, vR+0)     // x = 0.25 * sum
+		a.VMulF32(vTmp1, sNegLog2E, vR+0)   // -x * log2(e)
+		a.VExpF32(vTmp1, rdna4.VReg(vTmp1)) // exp(-x)
 		a.VAddF32(vTmp1, rdna4.SFltPos1, vTmp1)
-		a.VRcpF32(vTmp1, rdna4.VReg(vTmp1))  // sigmoid(x)
+		a.VRcpF32(vTmp1, rdna4.VReg(vTmp1)) // sigmoid(x)
 		a.VMulF32(vR+0, rdna4.VReg(vR+0), vTmp1)
 		a.VMovB32(vTmp1, sTmp0)
 		a.GlobalStoreB32(vTmp1, vR+0, sYLo, 0)
@@ -453,24 +450,24 @@ func BuildDecodeHCUpMixRawSpec(batchT int, writeHostX bool) rdna4.KernelSpec {
 	name := fmt.Sprintf("decode_hc_up_mix_t%d%s", batchT, suffix)
 
 	const (
-		sWUpLo, sWUpHi     = 0, 1
-		sLoLo, sLoHi       = 2, 3
-		sXNLo, sXNHi       = 4, 5
-		sXLo, sXHi         = 6, 7
-		sXHostLo, sXHostHi = 8, 9
-		sWg                = 32
-		sSubID             = 14
-		sD                 = 15
-		sScLo, sScHi       = 16, 17
-		sQsLo, sQsHi       = 18, 19
-		sTmp0              = 20
-		sTmp1              = 21
-		sMask20            = 22
-		sQuarter           = 23
-		sNegLog2E          = 24
-		sSaveExec          = 25
-		sXNRowOff          = 26
-		sDi                = 27
+		sWUpLo, sWUpHi       = 0, 1
+		sLoLo, sLoHi         = 2, 3
+		sXNLo, sXNHi         = 4, 5
+		sXLo, sXHi           = 6, 7
+		sXHostLo, sXHostHi   = 8, 9
+		sWg                  = 32
+		sSubID               = 14
+		sD                   = 15
+		sScLo, sScHi         = 16, 17
+		sQsLo, sQsHi         = 18, 19
+		sTmp0                = 20
+		sTmp1                = 21
+		sMask20              = 22
+		sQuarter             = 23
+		sNegLog2E            = 24
+		sSaveExec            = 25
+		sXNRowOff            = 26
+		sDi                  = 27
 		sScBaseLo, sScBaseHi = 28, 29
 		sQsBaseLo, sQsBaseHi = 30, 31
 	)
@@ -510,7 +507,7 @@ func BuildDecodeHCUpMixRawSpec(batchT int, writeHostX bool) rdna4.KernelSpec {
 	nLoChunks := (totalLoV4 + 127) / 128
 	chunkRegs := [5]uint32{vLo0 + 0, vLo0 + 4, vLo0 + 8, vLo0 + 12, vCurQ}
 	a.SMovB32Lit(sTmp0, totalLoV4)
-	for ch := uint32(0); ch < nLoChunks; ch++ {
+	for ch := range nLoChunks {
 		if ch == 0 {
 			a.VMovB32(vTmp0, rdna4.VReg(vLid))
 		} else {
@@ -525,7 +522,7 @@ func BuildDecodeHCUpMixRawSpec(batchT int, writeHostX bool) rdna4.KernelSpec {
 		a.SMovB32(rdna4.RegExecLo, sSaveExec)
 	}
 	a.SWaitLoadCnt(0)
-	for ch := uint32(0); ch < nLoChunks; ch++ {
+	for ch := range nLoChunks {
 		if ch == 0 {
 			a.VMovB32(vTmp0, rdna4.VReg(vLid))
 		} else {
@@ -591,9 +588,9 @@ func BuildDecodeHCUpMixRawSpec(batchT int, writeHostX bool) rdna4.KernelSpec {
 		a.VMovB32(t, rdna4.SImm(0))
 	}
 	a.SLshlB32(sXNRowOff, sD, rdna4.SImm(2))
-	for c := uint32(0); c < 4; c++ {
+	for c := range uint32(4) {
 		a.SWaitLoadCnt(0)
-		for i := uint32(0); i < 4; i++ {
+		for i := range uint32(4) {
 			a.VMovB32(vCurQ+i, rdna4.VReg(vPrefQ+i))
 		}
 		a.VMovB32(vCurD, rdna4.VReg(vPrefD))
@@ -635,11 +632,11 @@ func BuildDecodeHCUpMixRawSpec(batchT int, writeHostX bool) rdna4.KernelSpec {
 		}
 
 		a.SMovB32(rdna4.RegExecLo, sMask20)
-		for w := uint32(0); w < 4; w++ {
-			for k := uint32(0); k < 4; k++ {
+		for w := range uint32(4) {
+			for k := range uint32(4) {
 				a.VBfeI32(vR+k, rdna4.VReg(vCurQ+w), rdna4.SImm(k*8), rdna4.SImm(8))
 			}
-			for k := uint32(0); k < 4; k++ {
+			for k := range uint32(4) {
 				a.VCvtF32I32(vR+k, rdna4.VReg(vR+k))
 			}
 			// Pack UNSCALED exact int8 weights (-128..+127) -> 0 weight underflow!
@@ -647,10 +644,7 @@ func BuildDecodeHCUpMixRawSpec(batchT int, writeHostX bool) rdna4.KernelSpec {
 			a.VCvtPkRtzF16F32(vR+1, rdna4.VReg(vR+2), vR+3)
 
 			for tBase := uint32(0); tBase < uint32(batchT); tBase += 8 {
-				cnt := uint32(batchT) - tBase
-				if cnt > 8 {
-					cnt = 8
-				}
+				cnt := min(uint32(batchT)-tBase, 8)
 				if cnt > 1 {
 					a.SClause(uint16(cnt - 1))
 				}
@@ -845,7 +839,7 @@ func BuildDecodeRouterShDotRawSpec(batchT int) rdna4.KernelSpec {
 
 	a.VLshrrevB32(vTmp0, rdna4.SImm(5), vLid)
 	a.VReadLaneB32(sSubID, vTmp0, rdna4.SImm(0))
-	a.VAndB32(vTmp0, rdna4.SImm(31), vLid) // lane (0..31)
+	a.VAndB32(vTmp0, rdna4.SImm(31), vLid)     // lane (0..31)
 	a.VLshlrevB32(vOff0, rdna4.SImm(4), vTmp0) // lane * 16 B (0..496)
 
 	// row0 = wg*4 + subID*2, row1 = row0 + 1
@@ -874,11 +868,11 @@ func BuildDecodeRouterShDotRawSpec(batchT int) rdna4.KernelSpec {
 	a.GlobalLoadB128Ex(vPrefW1+4, vOff0, sWRow1Lo, 512, rdna4.THLoadRTNT, rdna4.ScopeCU)
 
 	// 10 unrolled iterations x 256 floats (1024 B/iter) = 2560 floats!
-	for iter := uint32(0); iter < 10; iter++ {
+	for iter := range uint32(10) {
 		baseOff := int32(iter * 1024)
 
 		a.SWaitLoadCnt(0)
-		for i := uint32(0); i < 8; i++ {
+		for i := range uint32(8) {
 			a.VMovB32(vCurW0+i, rdna4.VReg(vPrefW0+i))
 			a.VMovB32(vCurW1+i, rdna4.VReg(vPrefW1+i))
 		}
@@ -914,13 +908,13 @@ func BuildDecodeRouterShDotRawSpec(batchT int) rdna4.KernelSpec {
 		}
 
 		// Token 0 FMAs (BOTH row0 & row1 + optional shDot!)
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			a.VFmacF32(0, rdna4.VReg(vCurW0+k), vX0+k)
 			a.VFmacF32(uint32(batchT)+0, rdna4.VReg(vCurW1+k), vX0+k)
 		}
 		a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
 		a.SCBranchSCC1(fmt.Sprintf("skip_sh0_%d", iter))
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			a.VFmacF32(uint32(2*batchT)+0, rdna4.VReg(vShW+k), vX0+k)
 		}
 		a.Label(fmt.Sprintf("skip_sh0_%d", iter))
@@ -952,13 +946,13 @@ func BuildDecodeRouterShDotRawSpec(batchT int) rdna4.KernelSpec {
 					a.GlobalLoadB128Ex(vPrefW1+4, vOff0, sWRow1Lo, nxtOff+512, rdna4.THLoadRTNT, rdna4.ScopeCU)
 				}
 			}
-			for k := uint32(0); k < 8; k++ {
+			for k := range uint32(8) {
 				a.VFmacF32(t, rdna4.VReg(vCurW0+k), curX+k)
 				a.VFmacF32(uint32(batchT)+t, rdna4.VReg(vCurW1+k), curX+k)
 			}
 			a.SCmpEqU32(sIsShWave, rdna4.SImm(0))
 			a.SCBranchSCC1(fmt.Sprintf("skip_sh_%d_%d", iter, t))
-			for k := uint32(0); k < 8; k++ {
+			for k := range uint32(8) {
 				a.VFmacF32(uint32(2*batchT)+t, rdna4.VReg(vShW+k), curX+k)
 			}
 			a.Label(fmt.Sprintf("skip_sh_%d_%d", iter, t))
@@ -1082,10 +1076,10 @@ func buildDecodeRouterShDotT1FastRawSpec() rdna4.KernelSpec {
 	a.GlobalLoadB128Ex(vPrefW+0, vOff0, sWRowLo, 0, rdna4.THLoadRTNT, rdna4.ScopeCU)
 	a.GlobalLoadB128Ex(vPrefW+4, vOff0, sWRowLo, 512, rdna4.THLoadRTNT, rdna4.ScopeCU)
 
-	for iter := uint32(0); iter < 10; iter++ {
+	for iter := range uint32(10) {
 		baseOff := int32(iter * 1024)
 		a.SWaitLoadCnt(0)
-		for i := uint32(0); i < 8; i++ {
+		for i := range uint32(8) {
 			a.VMovB32(vCurW+i, rdna4.VReg(vPrefW+i))
 		}
 

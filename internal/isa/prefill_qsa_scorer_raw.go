@@ -279,7 +279,7 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 	}
 
 	// Zero accSc[0..31]
-	for r := uint32(0); r < 32; r++ {
+	for r := range uint32(32) {
 		a.VMovB32(vAcc+r, rdna4.SImm(0))
 	}
 
@@ -422,7 +422,7 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 	a.SAddCoCiU32(sQSCurHi, sQHi, rdna4.SImm(0))
 
 	emitPrefetchQHead := func(label string, headOffB int32, scOffB int32) {
-		for r := uint32(0); r < 8; r++ {
+		for r := range uint32(8) {
 			a.VMovB32(vNextQ0+r, rdna4.SImm(0))
 		}
 		a.VMovB32(vNextQSc, rdna4.SImm(0))
@@ -467,13 +467,13 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 
 	// Precompute per-lane WMMA offsets
 	a.VAndB32(vLane, rdna4.SImm(31), vLid)
-	a.VLshrrevB32(vT0, rdna4.SImm(5), vLid)  // subID 0..7
-	a.VLshrrevB32(vT1, rdna4.SImm(2), vT0)   // subM 0..1
+	a.VLshrrevB32(vT0, rdna4.SImm(5), vLid) // subID 0..7
+	a.VLshrrevB32(vT1, rdna4.SImm(2), vT0)  // subM 0..1
 	a.VLshlrevB32(vSubMInWG, rdna4.SImm(5), vT1)
-	a.VAndB32(vT2, rdna4.SImm(3), vT0)       // subN 0..3
+	a.VAndB32(vT2, rdna4.SImm(3), vT0) // subN 0..3
 	a.VLshlrevB32(vSubNInWG, rdna4.SImm(5), vT2)
 	a.VAndB32(vRnLane, rdna4.SImm(15), vLane)
-	a.VLshrrevB32(vT3, rdna4.SImm(4), vLane) // 0 or 1
+	a.VLshrrevB32(vT3, rdna4.SImm(4), vLane)   // 0 or 1
 	a.VLshlrevB32(vRmBase, rdna4.SImm(3), vT3) // 0 or 8
 
 	// smRdQ = (subMInWG + rnLane) * 144 + rmBase
@@ -513,7 +513,7 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 		a.DSLoadB64(f[3], vSmRdK, ldsK+uint16(16*smStrideB)+kOff)
 	}
 	issueKS(0)
-	for ks := uint16(0); ks < 8; ks++ {
+	for ks := range uint16(8) {
 		if ks < 7 {
 			issueKS(ks + 1)
 			a.SWaitDSCnt(4)
@@ -530,11 +530,11 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 	// Scale-accumulate ReLU(curC) * qSc into accSc using 4-way temps + VOPD VDualFmacF32 (100% bit-exact!)
 	a.VAddNcU32(vT0, rdna4.VReg(vSubMInWG), vRmBase)
 	a.VLshlrevB32(vT0, rdna4.SImm(2), vT0) // byte offset into smemScQ
-	for tm := uint32(0); tm < 2; tm++ {
+	for tm := range uint32(2) {
 		tmBaseOff := uint16(tm * 16 * 4)
 		// Load all 8 qSc values for this tm upfront
 		a.SClause(7)
-		for e := uint32(0); e < 8; e++ {
+		for e := range uint32(8) {
 			a.DSLoadB32(vA0+e, vT0, ldsScQ+tmBaseOff+uint16(e*4))
 		}
 		a.SWaitDSCnt(0)
@@ -575,7 +575,7 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 	a.SBarrier()
 
 	// Load kSc for tn=0,1 and compute bGlob/bOk/bPairB
-	for tn := uint32(0); tn < 2; tn++ {
+	for tn := range uint32(2) {
 		bLoc := uint32(vT0)
 		a.VAddNcU32(bLoc, rdna4.VReg(vSubNInWG), vRnLane)
 		if tn == 1 {
@@ -611,8 +611,8 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 	a.VCmpGtU32(sNBlocks, vBGlob1)
 	a.VCndMaskB32(vBOk1, rdna4.SImm(0), vTmpA)
 
-	for tm := uint32(0); tm < 2; tm++ {
-		for e := uint32(0); e < 8; e++ {
+	for tm := range uint32(2) {
+		for e := range uint32(8) {
 			// tLoc = subMInWG + tm*16 + rmBase + e
 			a.VAddNcU32(vT0, rdna4.VReg(vSubMInWG), vRmBase)
 			a.VAddNcU32(vT0, rdna4.SImm(tm*16+e), vT0)
@@ -627,7 +627,7 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 				a.VLshrrevB32(vT2, rdna4.SImm(2), vT2)
 			}
 
-			for tn := uint32(0); tn < 2; tn++ {
+			for tn := range uint32(2) {
 				idx := (tm*2+tn)*8 + e
 				kScReg := uint32(vKSc0)
 				bGlobReg := uint32(vBGlob0)
@@ -643,7 +643,7 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 				a.VMed3NumF32(vTmpA, rdna4.VReg(vTmpA), rdna4.SImm(0), sFClampHi)
 				if mode != QSAScorerModeCoarse {
 					// causalOk = (bOk != 0) && (bGlob < nValidB)
-					a.VCmpLtU32(rdna4.VReg(bGlobReg), vT2) // vcc = bGlob < nValidB
+					a.VCmpLtU32(rdna4.VReg(bGlobReg), vT2)      // vcc = bGlob < nValidB
 					a.VCndMaskB32(vTmpC, rdna4.SImm(0), bOkReg) // 1 iff both true
 					a.VCmpNeU32(rdna4.SImm(0), vTmpC)
 					a.VCndMaskB32(vTmpA, rdna4.SImm(0), vTmpA)
@@ -679,8 +679,8 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 	a.SLshlB32(sSGByteOff, sWgB, rdna4.SImm(2))
 
 	a.VMovB32(vZero, rdna4.SImm(0))
-	a.VLshrrevB32(vStR, rdna4.SImm(4), vLid)      // 0..15
-	a.VAndB32(vStC16, rdna4.SImm(15), vLid)       // 0..15
+	a.VLshrrevB32(vStR, rdna4.SImm(4), vLid)       // 0..15
+	a.VAndB32(vStC16, rdna4.SImm(15), vLid)        // 0..15
 	a.VLshlrevB32(vStCU32B, rdna4.SImm(4), vStC16) // byte offset within row (0..240)
 	a.VAddNcU32(vGGlob, sGGlobBase, vStC16)
 
@@ -723,7 +723,7 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 		a.DSLoadB128(vR0, vRowOffB, ldsK)
 		a.DSLoadB128(vR1, vRowOffB, ldsK+uint16(epStrideB))
 		a.SWaitDSCnt(0)
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			a.VMovB32(vR2+wi, rdna4.VReg(vR0+wi))
 			a.VMovB32(vR3+wi, rdna4.VReg(vR1+wi))
 		}
@@ -743,7 +743,7 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 		// bGrpStart = gGlob << 3
 		a.VLshlrevB32(vT6, rdna4.SImm(3), vGGlob)
 		a.VMovB32(vGMVal, rdna4.SImm(0))
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			// Max across 4 rows for low & high FP16
 			a.VCvtF32F16E64(vT0, rdna4.VReg(vR0+wi), false)
 			a.VCvtF32F16E64(vT1, rdna4.VReg(vR1+wi), false)
@@ -762,7 +762,7 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 			a.VMaxNumF32(vT1, rdna4.VReg(vT1), vT2) // mxHi
 
 			// Pin sink/recent & causal mask for blkLo, blkHi
-			for bp := uint32(0); bp < 2; bp++ {
+			for bp := range uint32(2) {
 				mxReg := uint32(vT0)
 				if bp == 1 {
 					mxReg = vT1
@@ -823,7 +823,7 @@ func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 
 		// gmVal = max of 8 FP16 scores in vW0..vW3
 		a.VMovB32(vGMVal, rdna4.SImm(0))
-		for wi := uint32(0); wi < 4; wi++ {
+		for wi := range uint32(4) {
 			a.VCvtF32F16E64(vT0, rdna4.VReg(vW0+wi), false)
 			a.VCvtF32F16E64(vT1, rdna4.VReg(vW0+wi), true)
 			a.VMaxNumF32(vT0, rdna4.VReg(vT0), vT1)

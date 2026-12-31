@@ -44,7 +44,7 @@ func TestParseCPUList(t *testing.T) {
 func TestDetectCPUTopologyFromMockSysfs(t *testing.T) {
 	t.Run("AMDSplitSMT", func(t *testing.T) {
 		root := t.TempDir()
-		for c := 0; c < 12; c++ {
+		for c := range 12 {
 			s := fmt.Sprintf("%d,%d", c, c+12)
 			writeMockSiblings(t, root, c, s)
 			writeMockSiblings(t, root, c+12, s)
@@ -69,7 +69,7 @@ func TestDetectCPUTopologyFromMockSysfs(t *testing.T) {
 
 	t.Run("AdjacentSMT", func(t *testing.T) {
 		root := t.TempDir()
-		for p := 0; p < 4; p++ {
+		for p := range 4 {
 			s := fmt.Sprintf("%d-%d", p*2, p*2+1)
 			writeMockSiblings(t, root, p*2, s)
 			writeMockSiblings(t, root, p*2+1, s)
@@ -94,7 +94,7 @@ func TestDetectCPUTopologyFromMockSysfs(t *testing.T) {
 
 	t.Run("NoSMT", func(t *testing.T) {
 		root := t.TempDir()
-		for c := 0; c < 4; c++ {
+		for c := range 4 {
 			writeMockSiblings(t, root, c, fmt.Sprintf("%d", c))
 		}
 		topo := detectCPUTopologyFromSysfs(root, 4)

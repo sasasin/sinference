@@ -72,7 +72,7 @@ func TestBenchGroupedFusedMoE(t *testing.T) {
 	bLutSigns := allocVRAM(uint64(len(quant.KSignsIQ2XS())))
 	copy(bLutSigns.Bytes(), quant.KSignsIQ2XS()[:])
 	bLutIQ4 := allocVRAM(16)
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		bLutIQ4.Bytes()[i] = byte(quant.KValuesIQ4NL()[i])
 	}
 
@@ -156,7 +156,7 @@ func TestBenchGroupedFusedMoE(t *testing.T) {
 		tmap := bTile.U32Slice()
 		tilesPerJob := (mPerJob + mTile - 1) / mTile
 		totalTiles := uint32(nJobs * tilesPerJob)
-		for j := 0; j < nJobs; j++ {
+		for j := range nJobs {
 			off := uint32(j * mPerJob)
 			if isGU {
 				ms := guMatSize(typ)
@@ -184,7 +184,7 @@ func TestBenchGroupedFusedMoE(t *testing.T) {
 					OutOff:  off,
 				}
 			}
-			for mt := 0; mt < tilesPerJob; mt++ {
+			for mt := range tilesPerJob {
 				ti := (j*tilesPerJob + mt) * 2
 				tmap[ti] = uint32(j)
 				tmap[ti+1] = uint32(mt * mTile)
@@ -228,7 +228,7 @@ func TestBenchGroupedFusedMoE(t *testing.T) {
 
 		const iters = 10
 		var sumMs, minMs float64 = 0, 1e9
-		for i := 0; i < iters; i++ {
+		for range iters {
 			rec.Reset()
 			_ = rec.DispatchDirectArgs(k, wgX, 1, 1, gx, totalTiles, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
 			t0 := time.Now()

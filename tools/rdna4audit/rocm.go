@@ -36,23 +36,23 @@ type PM4Packet struct {
 
 // ROCmDiffReport holds the 3-layer outer join against local ROCm & amdgpu headers.
 type ROCmDiffReport struct {
-	ROCmDir             string          `json:"rocm_dir"`
-	ROCmVersion         string          `json:"rocm_version"`
-	NVDPath             string          `json:"nvd_path,omitempty"`
-	HSACOs              []string        `json:"hsacos"`
-	TotalInsts          int             `json:"total_insts"`
-	UniqueMnemonics     int             `json:"unique_mnemonics"`
-	ImplementedCount    int             `json:"implemented_count"`
-	UnmatchedMnemonics  []MnemonicCount `json:"unmatched_mnemonics"`
-	AllMnemonics        []MnemonicCount `json:"all_mnemonics,omitempty"`
-	HSATotalCount       int             `json:"hsa_total_count"`
-	HSAUsedCount        int             `json:"hsa_used_count"`
-	HSAUsedSymbols      []string        `json:"hsa_used_symbols"`
-	HSAUnusedSymbols    []string        `json:"hsa_unused_symbols"`
-	PM4TotalCount       int             `json:"pm4_total_count"`
-	PM4UsedCount        int             `json:"pm4_used_count"`
-	PM4UsedPackets      []PM4Packet     `json:"pm4_used_packets"`
-	PM4UnusedPackets    []PM4Packet     `json:"pm4_unused_packets"`
+	ROCmDir            string          `json:"rocm_dir"`
+	ROCmVersion        string          `json:"rocm_version"`
+	NVDPath            string          `json:"nvd_path,omitempty"`
+	HSACOs             []string        `json:"hsacos"`
+	TotalInsts         int             `json:"total_insts"`
+	UniqueMnemonics    int             `json:"unique_mnemonics"`
+	ImplementedCount   int             `json:"implemented_count"`
+	UnmatchedMnemonics []MnemonicCount `json:"unmatched_mnemonics"`
+	AllMnemonics       []MnemonicCount `json:"all_mnemonics,omitempty"`
+	HSATotalCount      int             `json:"hsa_total_count"`
+	HSAUsedCount       int             `json:"hsa_used_count"`
+	HSAUsedSymbols     []string        `json:"hsa_used_symbols"`
+	HSAUnusedSymbols   []string        `json:"hsa_unused_symbols"`
+	PM4TotalCount      int             `json:"pm4_total_count"`
+	PM4UsedCount       int             `json:"pm4_used_count"`
+	PM4UsedPackets     []PM4Packet     `json:"pm4_used_packets"`
+	PM4UnusedPackets   []PM4Packet     `json:"pm4_unused_packets"`
 }
 
 func detectROCmDir(override string) (string, error) {
@@ -146,8 +146,8 @@ var (
 func normalizeMnemonic(m string) string {
 	m = strings.ToLower(strings.TrimSpace(m))
 	for _, suf := range []string{"_e32", "_e64", "_dpp", "_sdwa", "_vop3"} {
-		if strings.HasSuffix(m, suf) {
-			m = strings.TrimSuffix(m, suf)
+		if before, ok := strings.CutSuffix(m, suf); ok {
+			m = before
 			break
 		}
 	}
@@ -411,7 +411,9 @@ func parseNVDPackets(content string) []PM4Packet {
 		seen[m[1]] = true
 		out = append(out, PM4Packet{Name: m[1], Opcode: op})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Opcode < out[j].Opcode || (out[i].Opcode == out[j].Opcode && out[i].Name < out[j].Name) })
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Opcode < out[j].Opcode || (out[i].Opcode == out[j].Opcode && out[i].Name < out[j].Name)
+	})
 	return out
 }
 

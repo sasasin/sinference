@@ -123,7 +123,7 @@ func BuildMatVecBF16BatchRawSpec(batchT int) rdna4.KernelSpec {
 
 	// Main software-pipelined 256-col loop
 	a.Label("col256_loop")
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		a.VMovB32(vCurW+i, rdna4.VReg(vPrefW+i))
 	}
 	a.SAddCoU32Lit(sCol, sCol, 256)
@@ -151,7 +151,7 @@ func BuildMatVecBF16BatchRawSpec(batchT int) rdna4.KernelSpec {
 	}
 
 	// Unpack 8 BF16s -> 8 exact F32s in vWF[0..7] while X loads arrive!
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		a.VLshlrevB32(vWF+i*2+0, rdna4.SImm(16), vCurW+i)
 		a.VAndB32Lit(vWF+i*2+1, 0xFFFF0000, vCurW+i)
 	}
@@ -169,7 +169,7 @@ func BuildMatVecBF16BatchRawSpec(batchT int) rdna4.KernelSpec {
 	}
 
 	// Token 0 FMAs
-	for k := uint32(0); k < 8; k++ {
+	for k := range uint32(8) {
 		a.VFmacF32(0, rdna4.VReg(vWF+k), vX0+k)
 	}
 
@@ -205,7 +205,7 @@ func BuildMatVecBF16BatchRawSpec(batchT int) rdna4.KernelSpec {
 				a.Label(fmt.Sprintf("sk_wpref_%d", t))
 			}
 		}
-		for k := uint32(0); k < 8; k++ {
+		for k := range uint32(8) {
 			a.VFmacF32(t, rdna4.VReg(vWF+k), curX+k)
 		}
 	}

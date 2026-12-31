@@ -35,7 +35,7 @@ func softmaxKL(pLogits, qLogits []float32) (kl float64, top1P, top1Q int, cosSim
 	pExp := make([]float64, n)
 	qExp := make([]float64, n)
 	var dot, nP, nQ float64
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ep := math.Exp(float64(pLogits[i] - maxP))
 		eq := math.Exp(float64(qLogits[i] - maxQ))
 		pExp[i] = ep
@@ -48,7 +48,7 @@ func softmaxKL(pLogits, qLogits []float32) (kl float64, top1P, top1Q int, cosSim
 		nQ += fq * fq
 	}
 	cosSim = dot / (math.Sqrt(nP) * math.Sqrt(nQ))
-	for i := 0; i < n; i++ {
+	for i := range n {
 		p := pExp[i] / sumP
 		q := qExp[i] / sumQ
 		if p > 1e-12 {
@@ -73,7 +73,7 @@ func TestPhase5GateBQualityAndESP(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
-		PLEPath:         testPLE,
+		PLEPath:            testPLE,
 		ProfilePath:        testProfile,
 		ESPPath:            testESP,
 		MaxVRAMSegments:    16, // fast load while exercising both Tier 1 VRAM hits & Tier 2 ReBAR streaming ring overlap!
@@ -204,7 +204,7 @@ func TestPhase5PrefillBenchmark(t *testing.T) {
 	eng, err := Load(Options{
 		Shard1Path:         testShard1,
 		Shard2Path:         testShard2,
-		PLEPath:         testPLE,
+		PLEPath:            testPLE,
 		ProfilePath:        testProfile,
 		ESPPath:            testESP,
 		KeepVRAMMiB:        5120,

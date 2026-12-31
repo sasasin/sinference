@@ -53,7 +53,7 @@ func ViTLayerNormSpec() rdna4.KernelSpec {
 		kb.If(kb.IEq(lane, kb.C0), func() { kb.StoreShared(smemRed, subID, wSum) })
 		kb.WorkgroupBarrier()
 		totSum := kb.CF0
-		for w := uint32(0); w < 8; w++ {
+		for w := range uint32(8) {
 			totSum = kb.FAdd(totSum, kb.LoadShared(smemRed, kb.U32(w)))
 		}
 		invD := kb.FDiv(kb.CF1, kb.U32ToF32(D))
@@ -69,7 +69,7 @@ func ViTLayerNormSpec() rdna4.KernelSpec {
 		kb.If(kb.IEq(lane, kb.C0), func() { kb.StoreShared(smemRed, subID, wVar) })
 		kb.WorkgroupBarrier()
 		totVar := kb.CF0
-		for w := uint32(0); w < 8; w++ {
+		for w := range uint32(8) {
 			totVar = kb.FAdd(totVar, kb.LoadShared(smemRed, kb.U32(w)))
 		}
 		invStd := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FMul(totVar, invD), eps)))
@@ -113,7 +113,7 @@ func ViTBF16GemmSpec() rdna4.KernelSpec {
 	smemB := kb.DeclareSharedF32(BN * BK)
 
 	var acc [16]ir.LocalVar
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		acc[i] = kb.DeclareLocal(ir.TF32, kb.CF0)
 	}
 	vTmp := kb.DeclareLocal(ir.TF32, kb.CF0)
@@ -146,7 +146,7 @@ func ViTBF16GemmSpec() rdna4.KernelSpec {
 	kb.ForU32(kb.C0, K, kb.C16, func(k0 ir.Val) {
 		kCol := kb.IAdd(k0, tx)
 		kValid := kb.ULt(kCol, K)
-		for p := uint32(0); p < 4; p++ {
+		for p := range uint32(4) {
 			rowLocal := kb.IAdd(ty, kb.U32(p*16))
 			smIdx := kb.IAdd(kb.Shl(rowLocal, kb.C4), tx)
 
@@ -169,16 +169,16 @@ func ViTBF16GemmSpec() rdna4.KernelSpec {
 		kb.ForU32(kb.C0, kb.C16, kb.C1, func(kk ir.Val) {
 			var aReg [4]ir.Val
 			var bReg [4]ir.Val
-			for r := uint32(0); r < 4; r++ {
+			for r := range uint32(4) {
 				mr := kb.IAdd(tmBase, kb.U32(r))
 				aReg[r] = kb.LoadShared(smemA, kb.IAdd(kb.Shl(mr, kb.C4), kk))
 			}
-			for c := uint32(0); c < 4; c++ {
+			for c := range uint32(4) {
 				nc := kb.IAdd(tnBase, kb.U32(c))
 				bReg[c] = kb.LoadShared(smemB, kb.IAdd(kb.Shl(nc, kb.C4), kk))
 			}
-			for r := 0; r < 4; r++ {
-				for c := 0; c < 4; c++ {
+			for r := range 4 {
+				for c := range 4 {
 					kb.StoreLocal(acc[r*4+c], kb.FMA(aReg[r], bReg[c], kb.LoadLocal(acc[r*4+c])))
 				}
 			}
@@ -197,7 +197,7 @@ func ViTBF16GemmSpec() rdna4.KernelSpec {
 	cClampHi := kb.F32(80.0)
 
 	var biasReg [4]ir.Val
-	for c := uint32(0); c < 4; c++ {
+	for c := range uint32(4) {
 		nc := kb.IAdd(nTileBase, kb.IAdd(tnBase, kb.U32(c)))
 		kb.StoreLocal(vTmp, kb.CF0)
 		kb.If(kb.LogAnd(hasBias, kb.ULt(nc, N)), func() {
@@ -206,11 +206,11 @@ func ViTBF16GemmSpec() rdna4.KernelSpec {
 		biasReg[c] = kb.LoadLocal(vTmp)
 	}
 
-	for r := uint32(0); r < 4; r++ {
+	for r := range uint32(4) {
 		mIdx := kb.IAdd(mTileBase, kb.IAdd(tmBase, kb.U32(r)))
 		kb.If(kb.ULt(mIdx, M), func() {
 			rowOff := kb.IMul(mIdx, N)
-			for c := uint32(0); c < 4; c++ {
+			for c := range uint32(4) {
 				nIdx := kb.IAdd(nTileBase, kb.IAdd(tnBase, kb.U32(c)))
 				kb.If(kb.ULt(nIdx, N), func() {
 					val := kb.FAdd(kb.LoadLocal(acc[r*4+c]), biasReg[c])
@@ -236,7 +236,7 @@ func ViTBF16GemmSpec() rdna4.KernelSpec {
 
 // ViT2DRoPEPushConst is the 32-byte kernarg block for ViT2DRoPESpec.
 type ViT2DRoPEPushConst struct {
-	QKVAddr  uint64  // [N, 3 * D] F32
+	QKVAddr  uint64 // [N, 3 * D] F32
 	N        uint32
 	GridW    uint32
 	D        uint32  // 1152
@@ -300,8 +300,8 @@ func ViT2DRoPESpec() rdna4.KernelSpec {
 
 // ViTAttentionPushConst is the 32-byte kernarg block for ViTAttentionSpec.
 type ViTAttentionPushConst struct {
-	QKVAddr uint64  // [N, 3 * D] F32
-	OutAddr uint64  // [N, D] F32
+	QKVAddr uint64 // [N, 3 * D] F32
+	OutAddr uint64 // [N, D] F32
 	N       uint32
 	D       uint32  // 1152
 	HeadDim uint32  // 72 (<= 96)

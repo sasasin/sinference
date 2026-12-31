@@ -163,7 +163,7 @@ func TestIssue25DGCCommitBench(t *testing.T) {
 
 	const iters = 200
 	var directGPUNs, directHostNs float64
-	for i := 0; i < iters+20; i++ {
+	for i := range iters + 20 {
 		tH := time.Now()
 		eng.hsaCtx.BeginCmd(cbDirectTS)
 		eng.hsaCtx.RecordWriteTimestamp(cbDirectTS, qp, 0)
@@ -204,7 +204,7 @@ func TestIssue25DGCCommitBench(t *testing.T) {
 
 	d := eng.dgcCommit
 	var dgcGPUNs, dgcHostNs float64
-	for i := 0; i < iters+20; i++ {
+	for i := range iters + 20 {
 		tH := time.Now()
 		d.patchCommitK(3)
 		hostDt := float64(time.Since(tH).Nanoseconds())
@@ -232,7 +232,7 @@ func TestIssue25DGCCommitBench(t *testing.T) {
 	pToksCode := eng.Tokenizer.Encode(pCode, true)
 
 	// Warm AdaptiveCache so both modes run at identical steady-state VRAM hit rate
-	for w := 0; w < 2; w++ {
+	for range 2 {
 		eng.ResetSession(eng.activeSession, false)
 		_, _ = eng.Generate(GenerateRequest{PromptTokens: pToksProse, MaxTokens: 96, Sampling: greedy})
 		eng.ResetSession(eng.activeSession, false)
