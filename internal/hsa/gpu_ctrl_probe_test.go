@@ -787,7 +787,9 @@ func TestProbeGPUCtrl_SelfDispatch(t *testing.T) {
 	}
 	defer bwRec.Free()
 	ctx.RecordWriteTimestamp(bwRec, tsPool, 0)
-	bwRec.DispatchDirectArgs(kBW, 256, 1, 1, bwBytes/32768, 1, 1, unsafe.Pointer(&bwArgs[0]), 16)
+	if err := bwRec.DispatchDirectArgs(kBW, 256, 1, 1, bwBytes/32768, 1, 1, unsafe.Pointer(&bwArgs[0]), 16); err != nil {
+		t.Fatal(err)
+	}
 	ctx.RecordWriteTimestamp(bwRec, tsPool, 1)
 	if err := bwRec.Upload(); err != nil {
 		t.Fatalf("bwRec Upload: %v", err)

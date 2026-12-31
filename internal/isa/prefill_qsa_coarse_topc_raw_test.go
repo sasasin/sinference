@@ -151,12 +151,16 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 
 	// Run & verify 100% bit-exact parity (sorted set equality per tile)
 	rec.Reset()
-	rec.DispatchDirectArgs(kRaw, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
+	if err := rec.DispatchDirectArgs(kRaw, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw))); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("kRaw: %v", err)
 	}
 	rec.Reset()
-	rec.DispatchDirectArgs(kIR, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)))
+	if err := rec.DispatchDirectArgs(kIR, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR))); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("kIR: %v", err)
 	}
@@ -284,12 +288,16 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 		pcSI := pcSR
 		pcSI.CandBlocksAddr = sIR.Addr
 		rec.Reset()
-		rec.DispatchDirectArgs(kRaw, 256, 1, 1, sTiles, 1, 1, unsafe.Pointer(&pcSR), uint64(unsafe.Sizeof(pcSR)))
+		if err := rec.DispatchDirectArgs(kRaw, 256, 1, 1, sTiles, 1, 1, unsafe.Pointer(&pcSR), uint64(unsafe.Sizeof(pcSR))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("kRaw short: %v", err)
 		}
 		rec.Reset()
-		rec.DispatchDirectArgs(kIR, 256, 1, 1, sTiles, 1, 1, unsafe.Pointer(&pcSI), uint64(unsafe.Sizeof(pcSI)))
+		if err := rec.DispatchDirectArgs(kIR, 256, 1, 1, sTiles, 1, 1, unsafe.Pointer(&pcSI), uint64(unsafe.Sizeof(pcSI))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("kIR short: %v", err)
 		}
@@ -309,13 +317,17 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 	// Benchmark 960K+18K (288 tiles, 250368 blocks, 12288 cands)
 	bench := func(label string, k *hsa.Kernel, pc QSACoarseTopCPushConst) float64 {
 		rec.Reset()
-		rec.DispatchDirectArgs(k, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+		if err := rec.DispatchDirectArgs(k, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+			t.Fatal(err)
+		}
 		_, _ = rec.SubmitAndWait(q)
 		const iters = 10
 		var tot time.Duration
 		for range iters {
 			rec.Reset()
-			rec.DispatchDirectArgs(k, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+			if err := rec.DispatchDirectArgs(k, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+				t.Fatal(err)
+			}
 			t0 := time.Now()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatalf("%s: %v", label, err)

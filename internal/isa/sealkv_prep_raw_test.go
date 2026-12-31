@@ -269,7 +269,9 @@ func TestSealKVPrepRawDiffAndBenchR9700(t *testing.T) {
 	}
 	bench := func(k *hsa.Kernel) float64 {
 		rec.Reset()
-		ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), 4, T, 1)
+		if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), 4, T, 1); err != nil {
+			t.Fatal(err)
+		}
 		ctx.RecordBarrierCompute(rec)
 		_, _ = rec.SubmitAndWait(q)
 		const reps = 10

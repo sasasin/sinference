@@ -28,7 +28,7 @@ func readMemAvailableGiB() float64 {
 	if err != nil {
 		return 64.0
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := sc.Text()
@@ -408,7 +408,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 		// Allocate one reusable 512 MiB off-heap host staging buffer for segment assembly (zero Go GC heap!)
 		segHost, err := AllocRAMSegment(12)
 		if err != nil {
-			directFile.Close()
+			_ = directFile.Close()
 			return nil, nil, err
 		}
 		defer segHost.Free()
@@ -448,7 +448,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 						readErr.Store(err)
 						return
 					}
-					defer syscall.Munmap(arena)
+					defer func() { _ = syscall.Munmap(arena) }()
 					for off := 0; off < len(arena); off += 4096 {
 						arena[off] = 0
 					}
@@ -478,14 +478,14 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			}
 			wg.Wait()
 			if v := readErr.Load(); v != nil {
-				directFile.Close()
+				_ = directFile.Close()
 				return nil, nil, v.(error)
 			}
 
 			// Upload assembled 512 MiB segment to VRAM at 28.3 GB/s via CopyVec4Shader
 			used := e.vramSegs[segIdx].Used
 			if err := uploader.Upload(e.vramSegs[segIdx].Buf, 0, segHost.Mem[:used]); err != nil {
-				directFile.Close()
+				_ = directFile.Close()
 				return nil, nil, err
 			}
 
@@ -510,7 +510,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 
 	// --- Stage 2: Background Tier 2 Complement RAM Expansion (Non-Blocking after READY!) ---
 	if !opts.CopyRAMExperts || len(ramPlan) == 0 {
-		directFile.Close()
+		_ = directFile.Close()
 		e.Metrics.Phase2RAMReady.Store(true)
 		e.startPLECachePreload()
 		return nil, nil, nil
@@ -566,7 +566,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 			return
 		}
 		e.phase2WG.Go(func() {
-			defer directFile.Close()
+			defer func() { _ = directFile.Close() }()
 			if len(e.auxCPUs) > 0 {
 				restore := cpuexec.PinCurrentThreadToCPUs(e.auxCPUs)
 				defer restore()
@@ -611,7 +611,7 @@ func (e *Engine) loadExpertsFast2Stage(uploader *StagingUploader, opts Options) 
 					if err != nil {
 						return
 					}
-					defer syscall.Munmap(arena)
+					defer func() { _ = syscall.Munmap(arena) }()
 					for off := 0; off < len(arena); off += 4096 {
 						arena[off] = 0
 					}

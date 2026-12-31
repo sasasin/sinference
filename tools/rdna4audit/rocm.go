@@ -287,7 +287,7 @@ func isELFFile(path string) bool {
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var magic [4]byte
 	if _, err := f.Read(magic[:]); err != nil {
 		return false

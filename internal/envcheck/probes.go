@@ -160,7 +160,7 @@ func ProbeODirectNoPageCache(dir string) ProbeResult {
 		return res
 	}
 	path := filepath.Clean(f.Name())
-	defer os.Remove(path)
+	defer func() { _ = os.Remove(path) }()
 
 	data := make([]byte, fileBytes)
 	for i := range data {
@@ -194,7 +194,7 @@ func ProbeODirectNoPageCache(dir string) ProbeResult {
 		res.Detail = fmt.Sprintf("open O_DIRECT failed: %v", err)
 		return res
 	}
-	defer df.Close()
+	defer func() { _ = df.Close() }()
 
 	bounce, err := syscall.Mmap(-1, 0, fileBytes, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 	if err != nil {

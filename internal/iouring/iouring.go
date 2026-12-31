@@ -119,13 +119,13 @@ func NewRing(entries uint32) (*Ring, error) {
 
 	sqRing, err := syscall.Mmap(r.fd, int64(ioringOffSQRing), sqSz, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED|syscall.MAP_POPULATE)
 	if err != nil {
-		syscall.Close(r.fd)
+		_ = syscall.Close(r.fd)
 		return nil, fmt.Errorf("mmap sqRing: %w", err)
 	}
 	cqRing, err := syscall.Mmap(r.fd, int64(ioringOffCQRing), cqSz, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED|syscall.MAP_POPULATE)
 	if err != nil {
 		_ = syscall.Munmap(sqRing)
-		syscall.Close(r.fd)
+		_ = syscall.Close(r.fd)
 		return nil, fmt.Errorf("mmap cqRing: %w", err)
 	}
 	sqesSz := int(params.sqEntries) * int(unsafe.Sizeof(ioUringSQE{}))
@@ -133,7 +133,7 @@ func NewRing(entries uint32) (*Ring, error) {
 	if err != nil {
 		_ = syscall.Munmap(cqRing)
 		_ = syscall.Munmap(sqRing)
-		syscall.Close(r.fd)
+		_ = syscall.Close(r.fd)
 		return nil, fmt.Errorf("mmap sqes: %w", err)
 	}
 
@@ -331,14 +331,14 @@ func NewPLEReader(plePath string, baseOffset uint64, rowBytes uint64, maxBatch i
 	}
 	ring, err := NewRing(256)
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	// Each row (90 B IQ4_NL / 170 B Q8_0 / 320 B BF16) can span at most 2 x 4KiB pages -> 8 KiB per slot
 	bounce, err := syscall.Mmap(-1, 0, maxBatch*8192, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 	if err != nil {
 		ring.Close()
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	return &PLEReader{

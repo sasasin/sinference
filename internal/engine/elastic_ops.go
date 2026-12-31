@@ -87,7 +87,7 @@ func ReadMemAvailableBytes() uint64 {
 	if err != nil {
 		return 0
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := sc.Text()
@@ -1412,10 +1412,10 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 		}
 	}
 	if directFile != nil {
-		defer directFile.Close()
+		defer func() { _ = directFile.Close() }()
 	}
 	if directBounce != nil {
-		defer syscall.Munmap(directBounce)
+		defer func() { _ = syscall.Munmap(directBounce) }()
 	}
 
 	type placedItem struct {
@@ -2121,7 +2121,7 @@ func (e *Engine) GrowRAMOneSegment() (loadedExperts int, err error) {
 		newSeg.Free()
 		return 0, err
 	}
-	defer directFile.Close()
+	defer func() { _ = directFile.Close() }()
 	directFD := int(directFile.Fd())
 
 	plan := segMeta.Plan
@@ -2136,7 +2136,7 @@ func (e *Engine) GrowRAMOneSegment() (loadedExperts int, err error) {
 				readErr.Store(errM)
 				return
 			}
-			defer syscall.Munmap(bounce)
+			defer func() { _ = syscall.Munmap(bounce) }()
 			for {
 				idx := int(nextIdx.Add(1) - 1)
 				if idx >= len(plan) {

@@ -71,7 +71,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("/health failed: %v %v", resp, err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	// 2. OpenAI /v1/chat/completions (non-streaming)
 	body := `{"model":"Qwen3.8-Flash-Next-UD-IQ2_XS","messages":[{"role":"user","content":"What is the capital of Japan? Answer in one short sentence."}],"temperature":0,"max_tokens":16}`
@@ -81,7 +81,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	}
 	var oai map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&oai)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	choices := oai["choices"].([]any)
 	msg := choices[0].(map[string]any)["message"].(map[string]any)
 	content := msg["content"].(string)
@@ -98,7 +98,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	}
 	var anth map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&anth)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	blocks := anth["content"].([]any)
 	aText := blocks[0].(map[string]any)["text"].(string)
 	t.Logf("Anthropic /v1/messages -> %q", aText)
@@ -114,7 +114,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	}
 	var rObj map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&rObj)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	t.Logf("OpenAI /v1/responses -> %q", rObj["output_text"])
 	if !strings.Contains(rObj["output_text"].(string), "4") {
 		t.Fatalf("unexpected Responses output: %v", rObj["output_text"])
@@ -125,7 +125,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("/metrics failed")
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	// 6. GET /v1/elastic
 	resp, err = testHTTPGet(t, ts.URL+"/v1/elastic")
@@ -134,7 +134,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	}
 	var el elastic.Status
 	_ = json.NewDecoder(resp.Body).Decode(&el)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if !el.Loaded || el.VRAMSegs == 0 {
 		t.Fatalf("unexpected /v1/elastic status: %+v", el)
 	}
@@ -166,7 +166,7 @@ func TestElasticEndpointsSafeWhenUnloaded(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
 		t.Fatalf("decode /v1/elastic: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if st.Loaded || !st.Enabled || st.VRAMKeepMiB != 1280 || st.VRAMLowMiB != 1088 || st.VRAMHighMiB != 2304 {
 		t.Fatalf("unexpected unloaded /v1/elastic: %+v", st)
 	}
@@ -178,7 +178,7 @@ func TestElasticEndpointsSafeWhenUnloaded(t *testing.T) {
 	}
 	var st2 elastic.Status
 	_ = json.NewDecoder(resp.Body).Decode(&st2)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if st2.ManualReserveMiB != 3072 || st2.EffectiveVRAMKeep != 3072 {
 		t.Fatalf("unexpected /v1/vram response: %+v", st2)
 	}
@@ -190,7 +190,7 @@ func TestElasticEndpointsSafeWhenUnloaded(t *testing.T) {
 	}
 	var st3 elastic.Status
 	_ = json.NewDecoder(resp.Body).Decode(&st3)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if st3.ManualReserveMiB != 0 || st3.EffectiveVRAMKeep != 1280 {
 		t.Fatalf("unexpected /v1/vram clear response: %+v", st3)
 	}
@@ -200,7 +200,7 @@ func TestElasticEndpointsSafeWhenUnloaded(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for negative reserve_mib, got %v %v", resp, err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 }
 
 func TestPhase15MultiTurnThinkPrefixMatch(t *testing.T) {
@@ -270,7 +270,7 @@ func TestOpenAIChatSSEDefersFirstChunkUntilPrefillComplete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d, want 200", resp.StatusCode)

@@ -17,8 +17,8 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 	fs := flag.NewFlagSet("sinference hsaprobe", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.Usage = func() {
-		fmt.Fprintf(errOut, "Usage: sinference hsaprobe [flags]\n\n")
-		fmt.Fprintf(errOut, "Run Raw HSA / RDNA4 (gfx1201) PM4_IB, SDMA, and VRAM budget microprobes.\n\n")
+		_, _ = fmt.Fprintf(errOut, "Usage: sinference hsaprobe [flags]\n\n")
+		_, _ = fmt.Fprintf(errOut, "Run Raw HSA / RDNA4 (gfx1201) PM4_IB, SDMA, and VRAM budget microprobes.\n\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -30,7 +30,7 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 
 	ctx, err := hsa.NewContext()
 	if err != nil {
-		fmt.Fprintf(errOut, "HSA init failed: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "HSA init failed: %v\n", err)
 		return 1
 	}
 	defer ctx.Close()
@@ -48,21 +48,21 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 	// 1. PM4_IB dispatch latency probe (1000 Noop + BarrierCompute)
 	noopK, err := ctx.LoadSpec(isa.NoopComputeSpec(32))
 	if err != nil {
-		fmt.Fprintf(errOut, "load NoopComputeSpec: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "load NoopComputeSpec: %v\n", err)
 		return 1
 	}
 	defer noopK.Destroy()
 
 	rec, err := ctx.NewPM4Recorder(256*1024, 64*1024)
 	if err != nil {
-		fmt.Fprintf(errOut, "NewPM4Recorder: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "NewPM4Recorder: %v\n", err)
 		return 1
 	}
 	defer rec.Free()
 
 	ts, err := ctx.NewTimestampPool(2)
 	if err != nil {
-		fmt.Fprintf(errOut, "NewTimestampPool: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "NewTimestampPool: %v\n", err)
 		return 1
 	}
 	defer ts.Destroy()
@@ -73,23 +73,23 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 	var dummy uint64
 	for i := range nDisps {
 		if err := ctx.RecordDispatch(rec, noopK, unsafe.Pointer(&dummy), 8, 1, 1, 1); err != nil {
-			fmt.Fprintf(errOut, "dispatch %d: %v\n", i, err)
+			_, _ = fmt.Fprintf(errOut, "dispatch %d: %v\n", i, err)
 			return 1
 		}
 		ctx.RecordBarrierCompute(rec)
 	}
 	ctx.RecordWriteTimestamp(rec, ts, 1)
 	if err := ctx.EndCmd(rec); err != nil {
-		fmt.Fprintf(errOut, "EndCmd: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "EndCmd: %v\n", err)
 		return 1
 	}
 	// Warmup + measure
 	if err := ctx.SubmitAndWait(0, rec); err != nil {
-		fmt.Fprintf(errOut, "warmup submit: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "warmup submit: %v\n", err)
 		return 1
 	}
 	if err := ctx.SubmitAndWait(0, rec); err != nil {
-		fmt.Fprintf(errOut, "measure submit: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "measure submit: %v\n", err)
 		return 1
 	}
 	tvals := ts.Read(0, 2)
@@ -100,13 +100,13 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 	const copyBytes = 64 << 20
 	hostBuf, err := ctx.AllocHostFine(copyBytes)
 	if err != nil {
-		fmt.Fprintf(errOut, "AllocHostFine: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "AllocHostFine: %v\n", err)
 		return 1
 	}
 	defer hostBuf.Free()
 	devBuf, err := ctx.AllocVRAM(copyBytes)
 	if err != nil {
-		fmt.Fprintf(errOut, "AllocVRAM: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "AllocVRAM: %v\n", err)
 		return 1
 	}
 	defer devBuf.Free()
@@ -115,7 +115,7 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 	t0 := time.Now()
 	for range 4 {
 		if err := ctx.SDMACopySync(devBuf.Ptr, true, hostBuf.Ptr, false, copyBytes, 0); err != nil {
-			fmt.Fprintf(errOut, "SDMA H2D: %v\n", err)
+			_, _ = fmt.Fprintf(errOut, "SDMA H2D: %v\n", err)
 			return 1
 		}
 	}
@@ -123,7 +123,7 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 	t0 = time.Now()
 	for range 4 {
 		if err := ctx.SDMACopySync(hostBuf.Ptr, false, devBuf.Ptr, true, copyBytes, 0); err != nil {
-			fmt.Fprintf(errOut, "SDMA D2H: %v\n", err)
+			_, _ = fmt.Fprintf(errOut, "SDMA D2H: %v\n", err)
 			return 1
 		}
 	}

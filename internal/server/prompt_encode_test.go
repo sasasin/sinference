@@ -20,7 +20,7 @@ func loadTestTokenizer(t *testing.T) *tokenizer.Tokenizer {
 	if err != nil {
 		t.Fatalf("gguf.Open: %v", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	tok, err := tokenizer.LoadFromGGUF(f)
 	if err != nil {
 		t.Fatalf("tokenizer.LoadFromGGUF: %v", err)

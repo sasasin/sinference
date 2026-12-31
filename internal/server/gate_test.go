@@ -217,7 +217,7 @@ func TestServerReject503WithRetryAfterAndNoPrework(t *testing.T) {
 			t.Fatalf("%s: post failed: %v", tc.name, err)
 		}
 		raw, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusServiceUnavailable {
 			t.Fatalf("%s: status=%d, want 503 (body=%s)", tc.name, resp.StatusCode, string(raw))
 		}
@@ -245,7 +245,7 @@ func TestServerReject503WithRetryAfterAndNoPrework(t *testing.T) {
 	}
 	var mJSON map[string]any
 	_ = json.NewDecoder(mResp.Body).Decode(&mJSON)
-	mResp.Body.Close()
+	_ = mResp.Body.Close()
 	if mJSON["rejected_requests_total"].(float64) != 3 || mJSON["max_queue"].(float64) != 0 {
 		t.Fatalf("unexpected metrics json: %+v", mJSON)
 	}
@@ -256,7 +256,7 @@ func TestServerReject503WithRetryAfterAndNoPrework(t *testing.T) {
 	}
 	var hJSON map[string]any
 	_ = json.NewDecoder(hResp.Body).Decode(&hJSON)
-	hResp.Body.Close()
+	_ = hResp.Body.Close()
 	if hJSON["in_flight"].(float64) != 1 || hJSON["queued_requests"].(float64) != 0 || hJSON["max_queue"].(float64) != 0 {
 		t.Fatalf("unexpected health json: %+v", hJSON)
 	}
@@ -307,7 +307,7 @@ func TestServerVisionRunsOnlyAfterGateAcquired(t *testing.T) {
 		resp, err := testHTTPPost(t, ts.URL+"/v1/chat/completions", "application/json",
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"llm1"}]}`))
 		if err == nil {
-			resp.Body.Close()
+			_ = resp.Body.Close()
 		}
 	})
 	<-firstRunning
@@ -320,7 +320,7 @@ func TestServerVisionRunsOnlyAfterGateAcquired(t *testing.T) {
 			t.Errorf("second req failed: %v", err)
 			return
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("second req status=%d, want 200", resp.StatusCode)
 		}
@@ -374,7 +374,7 @@ func TestServerMaxCtxPrecheckReturns400BeforeSSE(t *testing.T) {
 			t.Fatalf("%s: %v", ep.path, err)
 		}
 		raw, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("%s (%s): status=%d, want 400 (body=%s)", ep.path, ep.body, resp.StatusCode, string(raw))
 		}
@@ -408,7 +408,7 @@ func TestServerStreamErrorPropagationAll3Protocols(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if !strings.Contains(string(body), "simulated GPU failure") || !strings.Contains(string(body), "data: [DONE]") {
 		t.Fatalf("OpenAI chat SSE did not propagate error: %s", string(body))
 	}
@@ -420,7 +420,7 @@ func TestServerStreamErrorPropagationAll3Protocols(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if !strings.Contains(string(body), "event: error") || !strings.Contains(string(body), "event: response.failed") || strings.Contains(string(body), "event: response.completed") {
 		t.Fatalf("OpenAI responses SSE did not propagate error properly: %s", string(body))
 	}
@@ -432,7 +432,7 @@ func TestServerStreamErrorPropagationAll3Protocols(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if !strings.Contains(string(body), "event: error") || strings.Contains(string(body), "end_turn") || strings.Contains(string(body), "message_stop") {
 		t.Fatalf("Anthropic messages SSE did not propagate error properly: %s", string(body))
 	}
@@ -448,7 +448,7 @@ func TestServerRequestBodyLimit413(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status=%d, want 413", resp.StatusCode)
 	}
@@ -480,7 +480,7 @@ func TestServerQueueTimeout503AndPrometheusWaitingMetric(t *testing.T) {
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hold"}]}`))
 		if err == nil {
 			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 		}
 	}()
 	<-firstStarted
@@ -515,7 +515,7 @@ func TestServerQueueTimeout503AndPrometheusWaitingMetric(t *testing.T) {
 		r, err := testHTTPGet(t, ts.URL+"/metrics")
 		if err == nil {
 			raw, _ := io.ReadAll(r.Body)
-			r.Body.Close()
+			_ = r.Body.Close()
 			if strings.Contains(string(raw), `vllm:num_requests_waiting{model_name="Qwen3.8-Flash-Next-UD-IQ2_XS"} 1`) {
 				sawWaiting = true
 				break
@@ -545,7 +545,7 @@ func TestServerQueueTimeout503AndPrometheusWaitingMetric(t *testing.T) {
 	}
 	var mJSON map[string]any
 	_ = json.NewDecoder(mResp.Body).Decode(&mJSON)
-	mResp.Body.Close()
+	_ = mResp.Body.Close()
 	if mJSON["queue_timeout_requests_total"].(float64) != 1 || mJSON["queued_requests"].(float64) != 0 {
 		t.Fatalf("unexpected metrics after timeout: %+v", mJSON)
 	}
@@ -593,15 +593,15 @@ func TestRealEngineConcurrentMetricsRaceFreeAndMaxQueue0(t *testing.T) {
 		for ctx.Err() == nil {
 			if r, err := testHTTPGet(t, ts.URL+"/metrics?format=json"); err == nil {
 				_, _ = io.Copy(io.Discard, r.Body)
-				r.Body.Close()
+				_ = r.Body.Close()
 			}
 			if r, err := testHTTPGet(t, ts.URL+"/metrics"); err == nil {
 				_, _ = io.Copy(io.Discard, r.Body)
-				r.Body.Close()
+				_ = r.Body.Close()
 			}
 			if r, err := testHTTPGet(t, ts.URL+"/health"); err == nil {
 				_, _ = io.Copy(io.Discard, r.Body)
-				r.Body.Close()
+				_ = r.Body.Close()
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -623,7 +623,7 @@ func TestRealEngineConcurrentMetricsRaceFreeAndMaxQueue0(t *testing.T) {
 				return
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			results <- resInfo{status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}
 		}()
 	}

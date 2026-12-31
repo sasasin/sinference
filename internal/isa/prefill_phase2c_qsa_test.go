@@ -187,15 +187,27 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		}
 
 		rec.Reset()
-		rec.DispatchDirectArgs(kernels["qsa_idx_pool_k"], 128, 1, 1, nBlocks, 1, 1, unsafe.Pointer(&pcPoolK), uint64(unsafe.Sizeof(pcPoolK)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_idx_pool_k"], 128, 1, 1, nBlocks, 1, 1, unsafe.Pointer(&pcPoolK), uint64(unsafe.Sizeof(pcPoolK))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kernels["qsa_quant_pool_k_s8"], 32, 1, 1, nBlocks, 1, 1, unsafe.Pointer(&pcQuantK), uint64(unsafe.Sizeof(pcQuantK)))
-		rec.DispatchDirectArgs(kernels["qsa_idx_norm_q"], 128, 1, 1, 1, T, 1, unsafe.Pointer(&pcNormQ), uint64(unsafe.Sizeof(pcNormQ)))
-		rec.DispatchDirectArgs(kernels["qsa_idx_norm_q"], 128, 1, 1, 1, T, 1, unsafe.Pointer(&pcNormQRef), uint64(unsafe.Sizeof(pcNormQRef)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_quant_pool_k_s8"], 32, 1, 1, nBlocks, 1, 1, unsafe.Pointer(&pcQuantK), uint64(unsafe.Sizeof(pcQuantK))); err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.DispatchDirectArgs(kernels["qsa_idx_norm_q"], 128, 1, 1, 1, T, 1, unsafe.Pointer(&pcNormQ), uint64(unsafe.Sizeof(pcNormQ))); err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.DispatchDirectArgs(kernels["qsa_idx_norm_q"], 128, 1, 1, 1, T, 1, unsafe.Pointer(&pcNormQRef), uint64(unsafe.Sizeof(pcNormQRef))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kernels["qsa_block_scorer_s8_coop_v4"], 256, 1, 1, (nBlocks+127)/128, (T+63)/64, 1, unsafe.Pointer(&pcScV4), uint64(unsafe.Sizeof(pcScV4)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_block_scorer_s8_coop_v4"], 256, 1, 1, (nBlocks+127)/128, (T+63)/64, 1, unsafe.Pointer(&pcScV4), uint64(unsafe.Sizeof(pcScV4))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kernels["qsa_topk_select_v3"], 256, 1, 1, T, 1, 1, unsafe.Pointer(&pcScV4), uint64(unsafe.Sizeof(pcScV4)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_topk_select_v3"], 256, 1, 1, T, 1, 1, unsafe.Pointer(&pcScV4), uint64(unsafe.Sizeof(pcScV4))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("SubmitAndWait V4+TopKV3: %v", err)
 		}
@@ -284,9 +296,13 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		pcScV3.ChosenBlocksAddr = 0
 
 		rec.Reset()
-		rec.DispatchDirectArgs(kernels["qsa_block_scorer_s8_coop_v4"], 256, 1, 1, (nBlocks+127)/128, (T+63)/64, 1, unsafe.Pointer(&pcScV3), uint64(unsafe.Sizeof(pcScV3)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_block_scorer_s8_coop_v4"], 256, 1, 1, (nBlocks+127)/128, (T+63)/64, 1, unsafe.Pointer(&pcScV3), uint64(unsafe.Sizeof(pcScV3))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kernels["qsa_topk_select_v2"], 256, 1, 1, T, 1, 1, unsafe.Pointer(&pcScV3), uint64(unsafe.Sizeof(pcScV3)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_topk_select_v2"], 256, 1, 1, T, 1, 1, unsafe.Pointer(&pcScV3), uint64(unsafe.Sizeof(pcScV3))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("SubmitAndWait V4+TopKV2: %v", err)
 		}
@@ -304,7 +320,9 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		pcCoop2.GroupMaxAddr = gmCoop2.Addr
 		pcCoop2.Flags = 0
 		rec.Reset()
-		rec.DispatchDirectArgs(kernels["qsa_block_scorer_coop_v2"], 256, 1, 1, (nBlocks+63)/64, (T+127)/128, 1, unsafe.Pointer(&pcCoop2), uint64(unsafe.Sizeof(pcCoop2)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_block_scorer_coop_v2"], 256, 1, 1, (nBlocks+63)/64, (T+127)/128, 1, unsafe.Pointer(&pcCoop2), uint64(unsafe.Sizeof(pcCoop2))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("SubmitAndWait CoopV2: %v", err)
 		}
@@ -395,15 +413,25 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		}
 
 		rec.Reset()
-		rec.DispatchDirectArgs(kernels["qsa_idx_pool_coarse_q"], 128, 1, 1, nCoarseQ, 1, 1, unsafe.Pointer(&pcCQ), uint64(unsafe.Sizeof(pcCQ)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_idx_pool_coarse_q"], 128, 1, 1, nCoarseQ, 1, 1, unsafe.Pointer(&pcCQ), uint64(unsafe.Sizeof(pcCQ))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kernels["qsa_coarse_scorer_s8"], 256, 1, 1, (nBlocks+127)/128, 1, 1, unsafe.Pointer(&pcCSc), uint64(unsafe.Sizeof(pcCSc)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_coarse_scorer_s8"], 256, 1, 1, (nBlocks+127)/128, 1, 1, unsafe.Pointer(&pcCSc), uint64(unsafe.Sizeof(pcCSc))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kernels["qsa_coarse_top_c"], 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pcCTopC), uint64(unsafe.Sizeof(pcCTopC)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_coarse_top_c"], 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pcCTopC), uint64(unsafe.Sizeof(pcCTopC))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kernels["qsa_block_scorer_s8_indirect_v4"], 256, 1, 1, (candCount+127)/128, 1, 1, unsafe.Pointer(&pcInd), uint64(unsafe.Sizeof(pcInd)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_block_scorer_s8_indirect_v4"], 256, 1, 1, (candCount+127)/128, 1, 1, unsafe.Pointer(&pcInd), uint64(unsafe.Sizeof(pcInd))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kernels["qsa_topk_select_v3"], 256, 1, 1, T, 1, 1, unsafe.Pointer(&pcInd), uint64(unsafe.Sizeof(pcInd)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_topk_select_v3"], 256, 1, 1, T, 1, 1, unsafe.Pointer(&pcInd), uint64(unsafe.Sizeof(pcInd))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("SubmitAndWait CoarseToFine: %v", err)
 		}
@@ -524,11 +552,19 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		pcAttnS8.Pad = 2
 
 		rec.Reset()
-		rec.DispatchDirectArgs(kernels["prefill_qsa_norm_rope_kv"], 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcNorm), uint64(unsafe.Sizeof(pcNorm)))
+		if err := rec.DispatchDirectArgs(kernels["prefill_qsa_norm_rope_kv"], 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcNorm), uint64(unsafe.Sizeof(pcNorm))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kernels["qsa_prefill_attn_v5"], 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcAttnF32), uint64(unsafe.Sizeof(pcAttnF32)))
-		rec.DispatchDirectArgs(kernels["qsa_prefill_attn_v5"], 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcAttnF16), uint64(unsafe.Sizeof(pcAttnF16)))
-		rec.DispatchDirectArgs(kernels["qsa_prefill_attn_v5"], 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcAttnS8), uint64(unsafe.Sizeof(pcAttnS8)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_prefill_attn_v5"], 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcAttnF32), uint64(unsafe.Sizeof(pcAttnF32))); err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.DispatchDirectArgs(kernels["qsa_prefill_attn_v5"], 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcAttnF16), uint64(unsafe.Sizeof(pcAttnF16))); err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.DispatchDirectArgs(kernels["qsa_prefill_attn_v5"], 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcAttnS8), uint64(unsafe.Sizeof(pcAttnS8))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("SubmitAndWait NormRoPEKV+AttnV5: %v", err)
 		}
@@ -605,7 +641,9 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		pcRot := pcAttnF32
 		pcRot.OutAddr = outRot.Addr
 		rec.Reset()
-		rec.DispatchDirectArgs(kernels["qsa_prefill_attn_v5_rot"], 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcRot), uint64(unsafe.Sizeof(pcRot)))
+		if err := rec.DispatchDirectArgs(kernels["qsa_prefill_attn_v5_rot"], 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcRot), uint64(unsafe.Sizeof(pcRot))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("SubmitAndWait AttnV5Rot: %v", err)
 		}

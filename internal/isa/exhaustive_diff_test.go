@@ -944,7 +944,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 				// Populate bRQ16 from rOrig using CompressQ16
 				pcRQ := Q16PushConst{F32Addr: bRFull.Addr, Q16Addr: bRQ16.Addr, ScaleAddr: bRQ16Sc.Addr, Rows: T * 4, Cols: D}
 				rec.Reset()
-				rec.DispatchDirectArgs(kQ16, 32, 1, 1, D/32, T*4, 1, unsafe.Pointer(&pcRQ), uint64(unsafe.Sizeof(pcRQ)))
+				if err := rec.DispatchDirectArgs(kQ16, 32, 1, 1, D/32, T*4, 1, unsafe.Pointer(&pcRQ), uint64(unsafe.Sizeof(pcRQ))); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := rec.SubmitAndWait(q); err != nil {
 					t.Fatal(err)
 				}
@@ -1342,11 +1344,17 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		pcCopy := CopyVec4PushConst{SrcAddr: bA.Addr, DstAddr: bB.Addr, Count: 256, Stride: 256}
 		pcZero := ElemPushConst{AAddr: bA.Addr, Count: 1024}
 		rec.Reset()
-		rec.DispatchDirectArgs(kFill, 256, 1, 1, 4, 1, 1, unsafe.Pointer(&pcFill), uint64(unsafe.Sizeof(pcFill)))
+		if err := rec.DispatchDirectArgs(kFill, 256, 1, 1, 4, 1, 1, unsafe.Pointer(&pcFill), uint64(unsafe.Sizeof(pcFill))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kCopy, 256, 1, 1, 1, 1, 1, unsafe.Pointer(&pcCopy), uint64(unsafe.Sizeof(pcCopy)))
+		if err := rec.DispatchDirectArgs(kCopy, 256, 1, 1, 1, 1, 1, unsafe.Pointer(&pcCopy), uint64(unsafe.Sizeof(pcCopy))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kZero, 256, 1, 1, 4, 1, 1, unsafe.Pointer(&pcZero), uint64(unsafe.Sizeof(pcZero)))
+		if err := rec.DispatchDirectArgs(kZero, 256, 1, 1, 4, 1, 1, unsafe.Pointer(&pcZero), uint64(unsafe.Sizeof(pcZero))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -1374,7 +1382,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		// SwiGLU: C = SiLU(A) * B (localX=64)
 		pcSwi := ElemPushConst{AAddr: bA.Addr, BAddr: bB.Addr, CAddr: bC.Addr, Count: 1024}
 		rec.Reset()
-		rec.DispatchDirectArgs(kSwi, 64, 1, 1, 16, 1, 1, unsafe.Pointer(&pcSwi), uint64(unsafe.Sizeof(pcSwi)))
+		if err := rec.DispatchDirectArgs(kSwi, 64, 1, 1, 16, 1, 1, unsafe.Pointer(&pcSwi), uint64(unsafe.Sizeof(pcSwi))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -1388,7 +1398,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		// SiLUDiv4: in-place A = SiLU(A * 0.25) (localX=64)
 		pcSiLU := ElemPushConst{AAddr: bA.Addr, Count: 1024}
 		rec.Reset()
-		rec.DispatchDirectArgs(kSiLU, 64, 1, 1, 16, 1, 1, unsafe.Pointer(&pcSiLU), uint64(unsafe.Sizeof(pcSiLU)))
+		if err := rec.DispatchDirectArgs(kSiLU, 64, 1, 1, 16, 1, 1, unsafe.Pointer(&pcSiLU), uint64(unsafe.Sizeof(pcSiLU))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -1404,7 +1416,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		copy(bB.F32Slice(), bInit)
 		pcAdd := ElemPushConst{AAddr: bA.Addr, BAddr: bB.Addr, Count: 1024, Scale: 0.35}
 		rec.Reset()
-		rec.DispatchDirectArgs(kAdd, 128, 1, 1, 8, 1, 1, unsafe.Pointer(&pcAdd), uint64(unsafe.Sizeof(pcAdd)))
+		if err := rec.DispatchDirectArgs(kAdd, 128, 1, 1, 8, 1, 1, unsafe.Pointer(&pcAdd), uint64(unsafe.Sizeof(pcAdd))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -1421,7 +1435,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		copy(bB.F32Slice(), bInit)
 		pcFuse := ElemPushConst{AAddr: bA.Addr, BAddr: bB.Addr, CAddr: bC.Addr, Count: fD}
 		rec.Reset()
-		rec.DispatchDirectArgs(kFuse, 128, 1, 1, (4*fD)/128, 1, 1, unsafe.Pointer(&pcFuse), uint64(unsafe.Sizeof(pcFuse)))
+		if err := rec.DispatchDirectArgs(kFuse, 128, 1, 1, (4*fD)/128, 1, 1, unsafe.Pointer(&pcFuse), uint64(unsafe.Sizeof(pcFuse))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -1452,7 +1468,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		kHCDn, _ := exe.ResolveKernel("decode_hc_down_silu_t2")
 		pcHCDn := DecodeHCDownSiLUPushConst{WAddr: bWDn.Addr, XAddr: bFXN.Addr, YAddr: bFLo.Addr, Rows: 320, Cols: 4 * D}
 		rec.Reset()
-		rec.DispatchDirectArgs(kHCDn, 128, 1, 1, 320, 1, 1, unsafe.Pointer(&pcHCDn), uint64(unsafe.Sizeof(pcHCDn)))
+		if err := rec.DispatchDirectArgs(kHCDn, 128, 1, 1, 320, 1, 1, unsafe.Pointer(&pcHCDn), uint64(unsafe.Sizeof(pcHCDn))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -1480,7 +1498,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		kHCUp, _ := exe.ResolveKernel("decode_hc_up_mix_t2_host")
 		pcHCUp := DecodeHCUpMixPushConst{WUpAddr: bWUp.Addr, LoAddr: bFLo.Addr, XNAddr: bFXN.Addr, XAddr: bFX.Addr, XHostAddr: bFXHost.Addr}
 		rec.Reset()
-		rec.DispatchDirectArgs(kHCUp, 128, 1, 1, D/16, 1, 1, unsafe.Pointer(&pcHCUp), uint64(unsafe.Sizeof(pcHCUp)))
+		if err := rec.DispatchDirectArgs(kHCUp, 128, 1, 1, D/16, 1, 1, unsafe.Pointer(&pcHCUp), uint64(unsafe.Sizeof(pcHCUp))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -1527,7 +1547,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			WShDotAddr: bWSh.Addr, ShDotOutAddr: bShOut.Addr,
 		}
 		rec.Reset()
-		rec.DispatchDirectArgs(kRot, 64, 1, 1, 512/4, 1, 1, unsafe.Pointer(&pcRot), uint64(unsafe.Sizeof(pcRot)))
+		if err := rec.DispatchDirectArgs(kRot, 64, 1, 1, 512/4, 1, 1, unsafe.Pointer(&pcRot), uint64(unsafe.Sizeof(pcRot))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -1565,7 +1587,9 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		kSGU, _ := exe.ResolveKernel("decode_shared_gate_up_swiglu_t4")
 		pcSGU := DecodeSharedGateUpPushConst{XAddr: bFX.Addr, WShGateAddr: bWSG.Addr, WShUpAddr: bWSU.Addr, ShHidOutAddr: bShHid.Addr}
 		rec.Reset()
-		rec.DispatchDirectArgs(kSGU, 128, 1, 1, 640/4, 1, 1, unsafe.Pointer(&pcSGU), uint64(unsafe.Sizeof(pcSGU)))
+		if err := rec.DispatchDirectArgs(kSGU, 128, 1, 1, 640/4, 1, 1, unsafe.Pointer(&pcSGU), uint64(unsafe.Sizeof(pcSGU))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -1682,10 +1706,16 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			StartBlock: sealedBeg / 16,
 		}
 		rec.Reset()
-		rec.DispatchDirectArgs(kPrep, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcPrep), uint64(unsafe.Sizeof(pcPrep)))
-		rec.DispatchDirectArgs(kPrep, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcPrepRot), uint64(unsafe.Sizeof(pcPrepRot)))
+		if err := rec.DispatchDirectArgs(kPrep, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcPrep), uint64(unsafe.Sizeof(pcPrep))); err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.DispatchDirectArgs(kPrep, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcPrepRot), uint64(unsafe.Sizeof(pcPrepRot))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kBMS, 256, 1, 1, numBlocks, 2, 2, unsafe.Pointer(&pcBMS), uint64(unsafe.Sizeof(pcBMS)))
+		if err := rec.DispatchDirectArgs(kBMS, 256, 1, 1, numBlocks, 2, 2, unsafe.Pointer(&pcBMS), uint64(unsafe.Sizeof(pcBMS))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -1718,8 +1748,12 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			pcV3V.CacheScaleAddr = vs.Addr
 			pcV3V.Side = 1
 			rec.Reset()
-			rec.DispatchDirectArgs(kV3, vitLocalX, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3K), uint64(unsafe.Sizeof(pcV3K)))
-			rec.DispatchDirectArgs(kV3, vitLocalX, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3V), uint64(unsafe.Sizeof(pcV3V)))
+			if err := rec.DispatchDirectArgs(kV3, vitLocalX, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3K), uint64(unsafe.Sizeof(pcV3K))); err != nil {
+				t.Fatal(err)
+			}
+			if err := rec.DispatchDirectArgs(kV3, vitLocalX, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3V), uint64(unsafe.Sizeof(pcV3V))); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)
 			}
@@ -1828,15 +1862,29 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 				}
 
 				rec.Reset()
-				rec.DispatchDirectArgs(kAttn, 256, 1, 1, 24, T, 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn)))
-				rec.DispatchDirectArgs(kV5, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcV5), uint64(unsafe.Sizeof(pcV5)))
-				rec.DispatchDirectArgs(kStF16, 256, 1, 1, maxPages, 1, 1, unsafe.Pointer(&pcStF16), uint64(unsafe.Sizeof(pcStF16)))
-				rec.DispatchDirectArgs(kStI8, 256, 1, 1, maxPages, 1, 1, unsafe.Pointer(&pcStI8), uint64(unsafe.Sizeof(pcStI8)))
+				if err := rec.DispatchDirectArgs(kAttn, 256, 1, 1, 24, T, 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn))); err != nil {
+					t.Fatal(err)
+				}
+				if err := rec.DispatchDirectArgs(kV5, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcV5), uint64(unsafe.Sizeof(pcV5))); err != nil {
+					t.Fatal(err)
+				}
+				if err := rec.DispatchDirectArgs(kStF16, 256, 1, 1, maxPages, 1, 1, unsafe.Pointer(&pcStF16), uint64(unsafe.Sizeof(pcStF16))); err != nil {
+					t.Fatal(err)
+				}
+				if err := rec.DispatchDirectArgs(kStI8, 256, 1, 1, maxPages, 1, 1, unsafe.Pointer(&pcStI8), uint64(unsafe.Sizeof(pcStI8))); err != nil {
+					t.Fatal(err)
+				}
 				rec.BarrierCompute(false)
-				rec.DispatchDirectArgs(kF16, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcF16), uint64(unsafe.Sizeof(pcF16)))
-				rec.DispatchDirectArgs(kSpl1, 384, 1, 1, 2, T, numSplits, unsafe.Pointer(&pcSpl1), uint64(unsafe.Sizeof(pcSpl1)))
+				if err := rec.DispatchDirectArgs(kF16, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcF16), uint64(unsafe.Sizeof(pcF16))); err != nil {
+					t.Fatal(err)
+				}
+				if err := rec.DispatchDirectArgs(kSpl1, 384, 1, 1, 2, T, numSplits, unsafe.Pointer(&pcSpl1), uint64(unsafe.Sizeof(pcSpl1))); err != nil {
+					t.Fatal(err)
+				}
 				rec.BarrierCompute(false)
-				rec.DispatchDirectArgs(kSpl2, 32, 1, 1, 24, T, 1, unsafe.Pointer(&pcSpl2), uint64(unsafe.Sizeof(pcSpl2)))
+				if err := rec.DispatchDirectArgs(kSpl2, 32, 1, 1, 24, T, 1, unsafe.Pointer(&pcSpl2), uint64(unsafe.Sizeof(pcSpl2))); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := rec.SubmitAndWait(q); err != nil {
 					t.Fatal(err)
 				}
@@ -1927,9 +1975,13 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		pcGath.StageKScAddr = bOutKSc.Addr
 		pcGath.StageVScAddr = bOutVSc.Addr
 		rec.Reset()
-		rec.DispatchDirectArgs(kScat, 256, 1, 1, nPages, 1, 1, unsafe.Pointer(&pcScat), uint64(unsafe.Sizeof(pcScat)))
+		if err := rec.DispatchDirectArgs(kScat, 256, 1, 1, nPages, 1, 1, unsafe.Pointer(&pcScat), uint64(unsafe.Sizeof(pcScat))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kGath, 256, 1, 1, nPages, 1, 1, unsafe.Pointer(&pcGath), uint64(unsafe.Sizeof(pcGath)))
+		if err := rec.DispatchDirectArgs(kGath, 256, 1, 1, nPages, 1, 1, unsafe.Pointer(&pcGath), uint64(unsafe.Sizeof(pcGath))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -2006,16 +2058,28 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		}
 
 		rec.Reset()
-		rec.DispatchDirectArgs(kNormQ, 128, 1, 1, 1, T, 1, unsafe.Pointer(&pcNQ), uint64(unsafe.Sizeof(pcNQ)))
+		if err := rec.DispatchDirectArgs(kNormQ, 128, 1, 1, 1, T, 1, unsafe.Pointer(&pcNQ), uint64(unsafe.Sizeof(pcNQ))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kSc1, 256, 1, 1, 512, 1, 1, unsafe.Pointer(&pcScorer1), uint64(unsafe.Sizeof(pcScorer1)))
-		rec.DispatchDirectArgs(kSc2, 256, 1, 1, 512, 1, 1, unsafe.Pointer(&pcScorer2), uint64(unsafe.Sizeof(pcScorer2)))
+		if err := rec.DispatchDirectArgs(kSc1, 256, 1, 1, 512, 1, 1, unsafe.Pointer(&pcScorer1), uint64(unsafe.Sizeof(pcScorer1))); err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.DispatchDirectArgs(kSc2, 256, 1, 1, 512, 1, 1, unsafe.Pointer(&pcScorer2), uint64(unsafe.Sizeof(pcScorer2))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kHist, 256, 1, 1, 64, T, 1, unsafe.Pointer(&pcTopK), uint64(unsafe.Sizeof(pcTopK)))
+		if err := rec.DispatchDirectArgs(kHist, 256, 1, 1, 64, T, 1, unsafe.Pointer(&pcTopK), uint64(unsafe.Sizeof(pcTopK))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kFilt, 256, 1, 1, 64, T, 1, unsafe.Pointer(&pcTopK), uint64(unsafe.Sizeof(pcTopK)))
+		if err := rec.DispatchDirectArgs(kFilt, 256, 1, 1, 64, T, 1, unsafe.Pointer(&pcTopK), uint64(unsafe.Sizeof(pcTopK))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kFin, 256, 1, 1, T, 1, 1, unsafe.Pointer(&pcTopK), uint64(unsafe.Sizeof(pcTopK)))
+		if err := rec.DispatchDirectArgs(kFin, 256, 1, 1, T, 1, 1, unsafe.Pointer(&pcTopK), uint64(unsafe.Sizeof(pcTopK))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}

@@ -738,28 +738,28 @@ func Load(opts Options) (*Engine, error) {
 	}
 	s2, err := gguf.Open(opts.Shard2Path, gguf.OpenOptions{SkipLargeArrays: true, Mmap: true})
 	if err != nil {
-		s1.Close()
+		_ = s1.Close()
 		return nil, fmt.Errorf("open shard2: %w", err)
 	}
 	pleFile, err := gguf.Open(opts.PLEPath, gguf.OpenOptions{SkipLargeArrays: true, Mmap: false})
 	if err != nil {
-		s1.Close()
-		s2.Close()
+		_ = s1.Close()
+		_ = s2.Close()
 		return nil, fmt.Errorf("open ple: %w", err)
 	}
 	pleInfo := pleFile.TensorMap["per_layer_token_embd.weight"]
 	pleRowBytes, err := gguf.ValidatePLETensor(pleInfo)
 	if err != nil {
-		s1.Close()
-		s2.Close()
-		pleFile.Close()
+		_ = s1.Close()
+		_ = s2.Close()
+		_ = pleFile.Close()
 		return nil, err
 	}
 	tok, err := tokenizer.LoadFromGGUF(s1)
 	if err != nil {
-		s1.Close()
-		s2.Close()
-		pleFile.Close()
+		_ = s1.Close()
+		_ = s2.Close()
+		_ = pleFile.Close()
 		return nil, err
 	}
 
@@ -808,18 +808,18 @@ func Load(opts Options) (*Engine, error) {
 
 	hsaCtx, err := hsa.NewContext()
 	if err != nil {
-		s1.Close()
-		s2.Close()
-		pleFile.Close()
+		_ = s1.Close()
+		_ = s2.Close()
+		_ = pleFile.Close()
 		return nil, fmt.Errorf("hsa init: %w", err)
 	}
 
 	pleReader, err := iouring.NewPLEReader(opts.PLEPath, pleInfo.FileOffset, pleRowBytes, 64)
 	if err != nil {
 		hsaCtx.Close()
-		s1.Close()
-		s2.Close()
-		pleFile.Close()
+		_ = s1.Close()
+		_ = s2.Close()
+		_ = pleFile.Close()
 		return nil, fmt.Errorf("io_uring PLE init: %w", err)
 	}
 	if !opts.DisablePLECache {
@@ -834,9 +834,9 @@ func Load(opts Options) (*Engine, error) {
 		if errSC != nil {
 			pleReader.Close()
 			hsaCtx.Close()
-			s1.Close()
-			s2.Close()
-			pleFile.Close()
+			_ = s1.Close()
+			_ = s2.Close()
+			_ = pleFile.Close()
 			return nil, fmt.Errorf("PLE hot cache init: %w", errSC)
 		}
 		pleReader.SetSlabCache(sc)
@@ -1234,7 +1234,7 @@ func (e *Engine) Close() {
 	e.plePreloadCancel.Store(true)
 	e.plePreloadWG.Wait()
 	if e.pleCacheFile != "" {
-		e.SavePLECacheIfDirty(false)
+		_, _ = e.SavePLECacheIfDirty(false)
 	}
 	if e.pleReader != nil {
 		e.pleReader.Close()
@@ -2242,24 +2242,24 @@ func (e *Engine) uploadDenseAndLUTs(uploader *StagingUploader, opts Options) err
 			}
 			if singleLayer >= 0 {
 				if err := loadLayer(singleLayer); err != nil {
-					ef.Close()
+					_ = ef.Close()
 					return err
 				}
 			} else {
 				for l := firstL; l <= lastL; l++ {
 					if err := loadLayer(l); err != nil {
-						ef.Close()
+						_ = ef.Close()
 						return err
 					}
 				}
 			}
-			ef.Close()
+			_ = ef.Close()
 		}
 
 		h := sha256.New()
-		fmt.Fprintf(h, "esp:%s:%s:%d-%d:", mode, dirMode, firstL, lastL)
+		_, _ = fmt.Fprintf(h, "esp:%s:%s:%d-%d:", mode, dirMode, firstL, lastL)
 		for _, cv := range cvecs {
-			fmt.Fprintf(h, "%s@%.6g;", cv.Path, cv.Scale)
+			_, _ = fmt.Fprintf(h, "%s@%.6g;", cv.Path, cv.Scale)
 		}
 		var tmp [4]byte
 

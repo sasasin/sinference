@@ -267,7 +267,7 @@ func (c *PLESlabCache) LoadFile(path string, budgetBytes int64, meta PLECacheMet
 		}
 		return 0, "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	// Allocate 4 MiB page-aligned off-heap read buffer for O_DIRECT sequential streaming.
 	const bufBytes = 4 << 20

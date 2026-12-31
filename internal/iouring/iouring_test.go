@@ -43,7 +43,7 @@ func TestPLEReaderDirectIO(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer gf.Close()
+			defer func() { _ = gf.Close() }()
 			ti := gf.TensorMap["per_layer_token_embd.weight"]
 			rb, err := gguf.ValidatePLETensor(ti)
 			if err != nil {
@@ -113,7 +113,7 @@ func TestPLEReaderCompactLargeBatchAccuracyAndSpeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer gf.Close()
+	defer func() { _ = gf.Close() }()
 	ti := gf.TensorMap["per_layer_token_embd.weight"]
 	rb, err := gguf.ValidatePLETensor(ti)
 	if err != nil {

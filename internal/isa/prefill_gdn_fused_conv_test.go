@@ -143,9 +143,13 @@ func TestGDNChunkPrepF16FusedConvVDiffAndBenchR9700(t *testing.T) {
 		// Reference: Conv(80) -> Prep(Pad0=3)
 		rec.Reset()
 		ctx.RecordBarrierHostToCompute(rec)
-		ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), 80, nChunks, 1)
+		if err := ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), 80, nChunks, 1); err != nil {
+			t.Fatal(err)
+		}
 		ctx.RecordBarrierCompute(rec)
-		ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcPrepRef), uint64(unsafe.Sizeof(pcPrepRef)), 48, nChunks, 1)
+		if err := ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcPrepRef), uint64(unsafe.Sizeof(pcPrepRef)), 48, nChunks, 1); err != nil {
+			t.Fatal(err)
+		}
 		ctx.RecordBarrierCompute(rec)
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
@@ -155,9 +159,13 @@ func TestGDNChunkPrepF16FusedConvVDiffAndBenchR9700(t *testing.T) {
 		clear(bOut.Bytes())
 		rec.Reset()
 		ctx.RecordBarrierHostToCompute(rec)
-		ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), 32, nChunks, 1)
+		if err := ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), 32, nChunks, 1); err != nil {
+			t.Fatal(err)
+		}
 		ctx.RecordBarrierCompute(rec)
-		ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcPrepFused), uint64(unsafe.Sizeof(pcPrepFused)), 48, nChunks, 1)
+		if err := ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcPrepFused), uint64(unsafe.Sizeof(pcPrepFused)), 48, nChunks, 1); err != nil {
+			t.Fatal(err)
+		}
 		ctx.RecordBarrierCompute(rec)
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
@@ -218,9 +226,13 @@ func TestGDNChunkPrepF16FusedConvVDiffAndBenchR9700(t *testing.T) {
 
 	bench := func(convWGs uint32, pcP GDNChunkPushConst) float64 {
 		rec.Reset()
-		ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), convWGs, nChunks, 1)
+		if err := ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), convWGs, nChunks, 1); err != nil {
+			t.Fatal(err)
+		}
 		ctx.RecordBarrierCompute(rec)
-		ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcP), uint64(unsafe.Sizeof(pcP)), 48, nChunks, 1)
+		if err := ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcP), uint64(unsafe.Sizeof(pcP)), 48, nChunks, 1); err != nil {
+			t.Fatal(err)
+		}
 		ctx.RecordBarrierCompute(rec)
 		_, _ = rec.SubmitAndWait(q)
 		const reps = 8

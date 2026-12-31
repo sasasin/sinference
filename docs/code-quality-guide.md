@@ -1,6 +1,6 @@
 # Go 静的コード品質ガイド
 
-`sinference` の Go コード品質基準・リンタ選定・リファクタリング時の検証手順を定めます。数値の正本は [`tools/verify/quality_limits.go`](../tools/verify/quality_limits.go) と `.golangci.yml`（導入後）に置きます。
+`sinference` の Go コード品質基準・リンタ選定・リファクタリング時の検証手順を定めます。数値の正本は [`tools/verify/quality_limits.go`](../tools/verify/quality_limits.go) と [`.golangci.yml`](../.golangci.yml) に置きます。
 
 ---
 
@@ -36,6 +36,9 @@
 | `mnd`（マジックナンバー禁止） | RDNA4 オペコード・ビットマスク・タイル定数と不適合のため |
 | `revive` の `exported` 全強制 / `staticcheck` の `ST*` | `internal/` 主体のコードベースに定型コメントを強制するとノイズが大きくなるため |
 | `exhaustruct`, `varnamelen`, `wrapcheck`, `ireturn`, `godot` | 過度なスタイル強制により `//nolint` の温床になるため |
+| `gocritic` の `commentedOutCode` | RDNA4 アセンブリ・数式コメントをコメントアウトコードと誤検知するため |
+| `gocritic` の `captLocal` | 行列・テンソル次元名（`T`, `M`, `N`, `K`, `D`, `C`）と衝突するため |
+| `gocritic` の `dupSubExpr` / `uncheckedInlineErr` | CGO 展開コード（`pool.go` / `hsa.go`）で偽陽性を出すため |
 
 ---
 

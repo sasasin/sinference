@@ -19,8 +19,8 @@ func runMTPConvert(args []string, errOut io.Writer) int {
 	downTypeFlag := fs.String("down-type", "", "override quantization type for down_proj (q2_0, iq4_nl, q8_0)")
 	workers := fs.Int("workers", 0, "number of quantization worker goroutines (0 = all CPU cores)")
 	fs.Usage = func() {
-		fmt.Fprintf(errOut, "Usage: sinference mtpconvert -in <shared-BF16.gguf> -out <mtp.gguf> [-expert-type q2_0|iq4_nl|q8_0] [-gate-up-type ...] [-down-type ...] [-workers N]\n\n")
-		fmt.Fprintf(errOut, "Converts Unsloth/llama.cpp Qwen3.8-Flash-Next BF16 MTP GGUF into sinference-compatible quantized MTP GGUF.\n\n")
+		_, _ = fmt.Fprintf(errOut, "Usage: sinference mtpconvert -in <shared-BF16.gguf> -out <mtp.gguf> [-expert-type q2_0|iq4_nl|q8_0] [-gate-up-type ...] [-down-type ...] [-workers N]\n\n")
+		_, _ = fmt.Fprintf(errOut, "Converts Unsloth/llama.cpp Qwen3.8-Flash-Next BF16 MTP GGUF into sinference-compatible quantized MTP GGUF.\n\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -37,19 +37,19 @@ func runMTPConvert(args []string, errOut io.Writer) int {
 
 	baseType, err := mtpconvert.ParseExpertType(*expertType)
 	if err != nil {
-		fmt.Fprintf(errOut, "mtpconvert error: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "mtpconvert error: %v\n", err)
 		return 2
 	}
 	guType, dnType := baseType, baseType
 	if *gateUpTypeFlag != "" {
 		if guType, err = mtpconvert.ParseExpertType(*gateUpTypeFlag); err != nil {
-			fmt.Fprintf(errOut, "mtpconvert error: %v\n", err)
+			_, _ = fmt.Fprintf(errOut, "mtpconvert error: %v\n", err)
 			return 2
 		}
 	}
 	if *downTypeFlag != "" {
 		if dnType, err = mtpconvert.ParseExpertType(*downTypeFlag); err != nil {
-			fmt.Fprintf(errOut, "mtpconvert error: %v\n", err)
+			_, _ = fmt.Fprintf(errOut, "mtpconvert error: %v\n", err)
 			return 2
 		}
 	}
@@ -61,11 +61,11 @@ func runMTPConvert(args []string, errOut io.Writer) int {
 		DownType:   dnType,
 		Workers:    *workers,
 		Logf: func(format string, args ...any) {
-			fmt.Fprintf(errOut, "[mtpconvert] "+format+"\n", args...)
+			_, _ = fmt.Fprintf(errOut, "[mtpconvert] "+format+"\n", args...)
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(errOut, "mtpconvert error: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "mtpconvert error: %v\n", err)
 		return 1
 	}
 

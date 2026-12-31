@@ -134,12 +134,16 @@ func TestHCWriteNormBatchRawDiff(t *testing.T) {
 			pc1.XNAddr = bXN1.Addr
 
 			rec.Reset()
-			rec.DispatchDirectArgs(kIR, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pc0), uint64(unsafe.Sizeof(pc0)))
+			if err := rec.DispatchDirectArgs(kIR, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pc0), uint64(unsafe.Sizeof(pc0))); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatalf("IR failed: %v", err)
 			}
 			rec.Reset()
-			rec.DispatchDirectArgs(kRaw, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pc1), uint64(unsafe.Sizeof(pc1)))
+			if err := rec.DispatchDirectArgs(kRaw, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pc1), uint64(unsafe.Sizeof(pc1))); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatalf("Raw failed: %v", err)
 			}

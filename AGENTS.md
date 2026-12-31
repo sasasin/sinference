@@ -23,6 +23,7 @@
 - `tools/rdna4audit`: RDNA 4 (`gfx1201`) 固有監査ツール（3 層デッドコード検知・ROCm バイナリ差分・ABI 突合・外界接点カバレッジ、GPU 不要）
 - `docs/verification-guide.md`: 検証ポリシー・所要時間内訳・分析手順・ティア追加基準
 - `docs/code-quality-guide.md`: Go 静的監査・フォーマッタ・リンタ選定・構造複雑度基準と分割指針
+- `.golangci.yml`: 単体 CLI 用 `golangci-lint` v2 設定（除外ルールなし）
 - `docs/rdna4-hardware-guide.md`: `gfx1201` 機能判定台帳・待機中プリミティブ・ROCm 更新時の再点検手順
 
 ## 3. 検証・ベンチマークコマンド

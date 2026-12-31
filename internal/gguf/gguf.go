@@ -204,7 +204,7 @@ func Open(path string, opts OpenOptions) (*File, error) {
 	}
 	st, err := f.Stat()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 
@@ -213,7 +213,7 @@ func Open(path string, opts OpenOptions) (*File, error) {
 		if opts.Mmap && gf.FileSize > 0 {
 			mm, err := syscall.Mmap(int(f.Fd()), 0, int(gf.FileSize), syscall.PROT_READ, syscall.MAP_SHARED)
 			if err != nil {
-				f.Close()
+				_ = f.Close()
 				return nil, fmt.Errorf("gguf %s: mmap(%d): %w", path, gf.FileSize, err)
 			}
 			gf.mmap = mm
@@ -224,30 +224,30 @@ func Open(path string, opts OpenOptions) (*File, error) {
 	r := &countingReader{br: bufio.NewReaderSize(f, 1<<20)}
 	magic, err := r.u32()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, fmt.Errorf("gguf %s: read magic: %w", path, err)
 	}
 	if magic != MagicGGUF {
-		f.Close()
+		_ = f.Close()
 		return nil, fmt.Errorf("gguf %s: invalid magic 0x%08x", path, magic)
 	}
 	version, err := r.u32()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	if version < 2 || version > 3 {
-		f.Close()
+		_ = f.Close()
 		return nil, fmt.Errorf("gguf %s: unsupported version %d", path, version)
 	}
 	tensorCount, err := r.u64()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	kvCount, err := r.u64()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 
@@ -265,17 +265,17 @@ func Open(path string, opts OpenOptions) (*File, error) {
 	for i := range kvCount {
 		key, err := r.str()
 		if err != nil {
-			f.Close()
+			_ = f.Close()
 			return nil, fmt.Errorf("gguf %s: kv[%d] key: %w", path, i, err)
 		}
 		vtype, err := r.u32()
 		if err != nil {
-			f.Close()
+			_ = f.Close()
 			return nil, fmt.Errorf("gguf %s: kv %q type: %w", path, key, err)
 		}
 		val, err := r.val(ValueType(vtype), opts.SkipLargeArrays)
 		if err != nil {
-			f.Close()
+			_ = f.Close()
 			return nil, fmt.Errorf("gguf %s: kv %q val: %w", path, key, err)
 		}
 		gf.Metadata[key] = val
@@ -288,30 +288,30 @@ func Open(path string, opts OpenOptions) (*File, error) {
 	for i := range tensorCount {
 		name, err := r.str()
 		if err != nil {
-			f.Close()
+			_ = f.Close()
 			return nil, fmt.Errorf("gguf %s: tensor[%d] name: %w", path, i, err)
 		}
 		ndims, err := r.u32()
 		if err != nil {
-			f.Close()
+			_ = f.Close()
 			return nil, err
 		}
 		dims := make([]uint64, ndims)
 		for d := range ndims {
 			dims[d], err = r.u64()
 			if err != nil {
-				f.Close()
+				_ = f.Close()
 				return nil, err
 			}
 		}
 		tt, err := r.u32()
 		if err != nil {
-			f.Close()
+			_ = f.Close()
 			return nil, err
 		}
 		off, err := r.u64()
 		if err != nil {
-			f.Close()
+			_ = f.Close()
 			return nil, err
 		}
 		ti := &TensorInfo{
@@ -346,7 +346,7 @@ func Open(path string, opts OpenOptions) (*File, error) {
 	if opts.Mmap && gf.FileSize > 0 {
 		mm, err := syscall.Mmap(int(f.Fd()), 0, int(gf.FileSize), syscall.PROT_READ, syscall.MAP_SHARED)
 		if err != nil {
-			f.Close()
+			_ = f.Close()
 			return nil, fmt.Errorf("gguf %s: mmap(%d): %w", path, gf.FileSize, err)
 		}
 		gf.mmap = mm

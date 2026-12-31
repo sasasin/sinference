@@ -169,29 +169,29 @@ func LoadModel(paths LoadPaths) (*Model, error) {
 	}
 	s2, err := gguf.Open(paths.Shard2, gguf.OpenOptions{SkipLargeArrays: true, Mmap: true})
 	if err != nil {
-		s1.Close()
+		_ = s1.Close()
 		return nil, fmt.Errorf("open shard2: %w", err)
 	}
 	pleFile, err := gguf.Open(paths.PLE, gguf.OpenOptions{SkipLargeArrays: true, Mmap: false})
 	if err != nil {
-		s1.Close()
-		s2.Close()
+		_ = s1.Close()
+		_ = s2.Close()
 		return nil, fmt.Errorf("open ple: %w", err)
 	}
 	pleInfo := pleFile.TensorMap["per_layer_token_embd.weight"]
 	pleRowBytes, err := gguf.ValidatePLETensor(pleInfo)
 	if err != nil {
-		s1.Close()
-		s2.Close()
-		pleFile.Close()
+		_ = s1.Close()
+		_ = s2.Close()
+		_ = pleFile.Close()
 		return nil, err
 	}
 
 	tok, err := tokenizer.LoadFromGGUF(s1)
 	if err != nil {
-		s1.Close()
-		s2.Close()
-		pleFile.Close()
+		_ = s1.Close()
+		_ = s2.Close()
+		_ = pleFile.Close()
 		return nil, fmt.Errorf("load tokenizer: %w", err)
 	}
 
@@ -515,7 +515,7 @@ func (m *Model) loadESP(path string, firstLayer, lastLayer int, scale float64) e
 	if err != nil {
 		return err
 	}
-	defer ef.Close()
+	defer func() { _ = ef.Close() }()
 
 	n := m.Cfg.BlockCount
 	esp := ESPConfig{

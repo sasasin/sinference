@@ -51,7 +51,7 @@ func TestPhase18AdaptProfileSaveReloadAndIOUringBatch(t *testing.T) {
 	if err != nil {
 		t.Skipf("O_DIRECT unavailable on tempdir: %v", err)
 	}
-	defer df.Close()
+	defer func() { _ = df.Close() }()
 	ring, err := iouring.NewRing(128)
 	if err != nil {
 		t.Skipf("io_uring unavailable: %v", err)
@@ -61,7 +61,7 @@ func TestPhase18AdaptProfileSaveReloadAndIOUringBatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mmap arena: %v", err)
 	}
-	defer syscall.Munmap(arena)
+	defer func() { _ = syscall.Munmap(arena) }()
 
 	// 64 unaligned sub-ranges spanning the file
 	jobs := make([]ioUringBlobJob, 64)

@@ -159,7 +159,7 @@ func Convert(opts Options) (Stats, error) {
 	if err != nil {
 		return Stats{}, fmt.Errorf("open input GGUF: %w", err)
 	}
-	defer gf.Close()
+	defer func() { _ = gf.Close() }()
 
 	prefix, err := detectBlockPrefix(gf)
 	if err != nil {
