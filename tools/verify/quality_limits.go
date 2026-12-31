@@ -56,7 +56,6 @@ var fileLineBaselines = map[string]int{
 	"internal/isa/prefill_qsa_v5_raw.go":              1672,
 	"internal/isa/sealkv_helpers_raw.go":              1087,
 	"internal/rdna4/asm.go":                           1138,
-	"internal/rdna4/ir/compile.go":                    2263,
 	"internal/server/server.go":                       1678,
 }
 
@@ -353,11 +352,6 @@ var funcQualityBaselines = map[string]funcBaseline{
 	"internal/rdna4/elf.go::InspectKD":                                                             {Lines: 89, Cyclo: 21, Cognit: 27, Depth: 3, Params: 2},
 	"internal/rdna4/elf.go::ValidateKernelSpec":                                                    {Lines: 89, Cyclo: 29, Cognit: 38, Depth: 3, Params: 1},
 	"internal/rdna4/elf.go::buildMultiHSACOValidated":                                              {Lines: 205, Cyclo: 9, Cognit: 9, Depth: 2, Params: 1},
-	"internal/rdna4/ir/compile.go::(*compiler).allocateRegisters":                                  {Lines: 469, Cyclo: 136, Cognit: 308, Depth: 6, Params: 0},
-	"internal/rdna4/ir/compile.go::(*compiler).emitInst":                                           {Lines: 877, Cyclo: 239, Cognit: 164, Depth: 4, Params: 1},
-	"internal/rdna4/ir/compile.go::(*compiler).emitWMMALoad":                                       {Lines: 165, Cyclo: 41, Cognit: 85, Depth: 5, Params: 2},
-	"internal/rdna4/ir/compile.go::(*compiler).emitWMMAStore":                                      {Lines: 75, Cyclo: 11, Cognit: 30, Depth: 3, Params: 2},
-	"internal/rdna4/ir/verify.go::(*verifier).verifyInst":                                          {Lines: 471, Cyclo: 218, Cognit: 226, Depth: 3, Params: 4},
 	"internal/server/gate.go::(*admissionGate).Acquire":                                            {Lines: 82, Cyclo: 18, Cognit: 26, Depth: 4, Params: 1},
 	"internal/server/multimodal.go::extractMultimodalParts":                                        {Lines: 81, Cyclo: 21, Cognit: 60, Depth: 4, Params: 2},
 	"internal/server/parser.go::(*PromptSegmentCache).Encode":                                      {Lines: 80, Cyclo: 25, Cognit: 39, Depth: 4, Params: 2},

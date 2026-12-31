@@ -96,475 +96,555 @@ func (v *verifier) verifySeq(seq []Inst, nonUniformDepth, loopDepth int, dryRun 
 }
 
 func (v *verifier) verifyInst(in *Inst, nonUniformDepth, loopDepth int, dryRun bool) error {
-	b := v.b
+	if err := v.validateInstOperands(in, dryRun); err != nil {
+		return err
+	}
+	if handled, err := v.verifyControlFlow(in, nonUniformDepth, loopDepth, dryRun); handled {
+		return err
+	}
+
+	dstNU, err := v.verifyNonControlInst(in, nonUniformDepth)
+	if err != nil {
+		return err
+	}
+	if in.Dst != 0 {
+		v.defined[in.Dst] = true
+		v.nonUniform[in.Dst] = dstNU
+	}
+	return nil
+}
+
+func (v *verifier) validateInstOperands(in *Inst, dryRun bool) error {
 	for _, a := range in.Args {
 		if err := v.checkArg(a, in.Op); err != nil {
 			return err
 		}
 	}
-	if in.Dst != 0 {
-		if int(in.Dst) >= len(b.vals) {
-			return fmt.Errorf("ir.Verify(%s): op %d has out-of-range Dst %d", b.Name, in.Op, in.Dst)
+	if in.Dst == 0 {
+		return nil
+	}
+	if int(in.Dst) >= len(v.b.vals) {
+		return fmt.Errorf("ir.Verify(%s): op %d has out-of-range Dst %d", v.b.Name, in.Op, in.Dst)
+	}
+	if v.defined[in.Dst] && !dryRun {
+		return fmt.Errorf("ir.Verify(%s): SSA Val %d redefined", v.b.Name, in.Dst)
+	}
+	return nil
+}
+
+func (v *verifier) verifyControlFlow(in *Inst, nonUniformDepth, loopDepth int, dryRun bool) (bool, error) {
+	switch in.Op {
+	case OpIf:
+		return true, v.verifyIf(in, nonUniformDepth, loopDepth, dryRun)
+	case OpLoop:
+		return true, v.verifyLoop(in, nonUniformDepth, loopDepth, dryRun)
+	case OpBreak, OpContinue:
+		if loopDepth == 0 {
+			return true, fmt.Errorf("ir.Verify(%s): OpBreak/OpContinue outside loop", v.b.Name)
 		}
-		if v.defined[in.Dst] && !dryRun {
-			return fmt.Errorf("ir.Verify(%s): SSA Val %d redefined", b.Name, in.Dst)
+		return true, nil
+	case OpReturn:
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func (v *verifier) verifyIf(in *Inst, nonUniformDepth, loopDepth int, dryRun bool) error {
+	if len(in.Args) != 1 || v.b.TypeOf(in.Args[0]) != TBool {
+		return fmt.Errorf("ir.Verify(%s): OpIf condition must be TBool", v.b.Name)
+	}
+	branchNU := nonUniformDepth
+	if v.nonUniform[in.Args[0]] {
+		branchNU++
+	}
+	savedDef := v.cloneBool(v.defined)
+	savedInit := v.cloneBool(v.localInit)
+	if err := v.verifySeq(in.Then, branchNU, loopDepth, dryRun); err != nil {
+		return err
+	}
+	thenInit := v.cloneBool(v.localInit)
+	v.defined = v.cloneBool(savedDef)
+	v.localInit = v.cloneBool(savedInit)
+	if err := v.verifySeq(in.Else, branchNU, loopDepth, dryRun); err != nil {
+		return err
+	}
+	elseInit := v.localInit
+	// Restore outer SSA scope; a local is definitely initialized after IfElse only if initialized on both paths.
+	v.defined = savedDef
+	v.localInit = savedInit
+	for li := range v.localInit {
+		if thenInit[li] && elseInit[li] {
+			v.localInit[li] = true
 		}
 	}
+	return nil
+}
 
-	var dstNU bool
+func (v *verifier) verifyLoop(in *Inst, nonUniformDepth, loopDepth int, dryRun bool) error {
+	savedDef := v.cloneBool(v.defined)
+	savedInit := v.cloneBool(v.localInit)
+	// Pass 1: discover whether Body or Step taints any local used in Cond.
+	if err := v.verifySeq(in.Cond, nonUniformDepth, loopDepth+1, true); err != nil {
+		return err
+	}
+	if err := v.checkArg(in.CondVal, OpLoop); err != nil {
+		return err
+	}
+	if v.b.TypeOf(in.CondVal) != TBool {
+		return fmt.Errorf("ir.Verify(%s): OpLoop CondVal must be TBool", v.b.Name)
+	}
+	loopNU := nonUniformDepth
+	if v.nonUniform[in.CondVal] {
+		loopNU++
+	}
+	if err := v.verifySeq(in.Body, loopNU, loopDepth+1, true); err != nil {
+		return err
+	}
+	if err := v.verifySeq(in.Step, loopNU, loopDepth+1, true); err != nil {
+		return err
+	}
+	// Pass 2: re-verify Cond/Body/Step with propagated local non-uniformity!
+	v.defined = v.cloneBool(savedDef)
+	v.localInit = v.cloneBool(savedInit)
+	if err := v.verifySeq(in.Cond, nonUniformDepth, loopDepth+1, dryRun); err != nil {
+		return err
+	}
+	loopNU = nonUniformDepth
+	if v.nonUniform[in.CondVal] {
+		loopNU++
+	}
+	if err := v.verifySeq(in.Body, loopNU, loopDepth+1, dryRun); err != nil {
+		return err
+	}
+	if err := v.verifySeq(in.Step, loopNU, loopDepth+1, dryRun); err != nil {
+		return err
+	}
+	v.defined = savedDef
+	v.localInit = savedInit
+	return nil
+}
+
+func (v *verifier) verifyNonControlInst(in *Inst, nonUniformDepth int) (bool, error) {
+	if nu, ok, err := v.verifyCoreOp(in, nonUniformDepth); ok {
+		return nu, err
+	}
+	if nu, ok, err := v.verifyIntOp(in); ok {
+		return nu, err
+	}
+	if nu, ok, err := v.verifyFloatOp(in); ok {
+		return nu, err
+	}
+	if nu, ok, err := v.verifyConvVecOp(in); ok {
+		return nu, err
+	}
+	if nu, ok, err := v.verifyCmpBoolOp(in); ok {
+		return nu, err
+	}
+	if nu, ok, err := v.verifyMemoryOp(in, nonUniformDepth); ok {
+		return nu, err
+	}
+	if nu, ok, err := v.verifySubgroupOp(in, nonUniformDepth); ok {
+		return nu, err
+	}
+	if nu, ok, err := v.verifyWMMAOp(in); ok {
+		return nu, err
+	}
+	return false, fmt.Errorf("ir.Verify(%s): unknown op %d", v.b.Name, in.Op)
+}
+
+func (v *verifier) verifyCoreOp(in *Inst, nonUniformDepth int) (bool, bool, error) {
 	switch in.Op {
-	case OpNop:
-
-	case OpConst:
-		dstNU = false
-
+	case OpNop, OpConst:
+		return false, true, nil
 	case OpArgLoad:
-		sz := uint32(4)
-		if in.Type == TU64 || in.Type == TF64 {
-			sz = 8
-		}
-		if b.KernargSize > 0 && in.ImmU32+sz > b.KernargSize {
-			return fmt.Errorf("ir.Verify(%s): OpArgLoad offset=%d size=%d exceeds KernargSize=%d", b.Name, in.ImmU32, sz, b.KernargSize)
-		}
-		if b.DirectUserSGPR {
-			if in.ImmU32%4 != 0 {
-				return fmt.Errorf("ir.Verify(%s): DirectUserSGPR OpArgLoad offset=%d not 4-byte aligned", b.Name, in.ImmU32)
-			}
-			if sz == 8 && in.ImmU32%8 != 0 {
-				return fmt.Errorf("ir.Verify(%s): DirectUserSGPR 64-bit OpArgLoad offset=%d not 8-byte aligned", b.Name, in.ImmU32)
-			}
-		}
-		dstNU = false
-
+		return false, true, v.verifyArgLoad(in)
 	case OpBuiltin:
-		switch in.ImmU32 {
-		case BuiltinWGIdX, BuiltinWGIdY, BuiltinWGIdZ:
-			dstNU = false
-		case BuiltinLocalIdx, BuiltinGIdX, BuiltinSubLane, BuiltinWaveId:
-			dstNU = true
-		default:
-			return fmt.Errorf("ir.Verify(%s): unknown BuiltinKind %d", b.Name, in.ImmU32)
-		}
-
+		nu, err := v.verifyBuiltin(in)
+		return nu, true, err
 	case OpLocalLoad:
-		if int(in.LocalID) >= len(b.locals) {
-			return fmt.Errorf("ir.Verify(%s): OpLocalLoad invalid LocalID %d", b.Name, in.LocalID)
-		}
-		if !v.localInit[in.LocalID] {
-			return fmt.Errorf("ir.Verify(%s): OpLocalLoad of uninitialized LocalID %d", b.Name, in.LocalID)
-		}
-		if in.Type != b.locals[in.LocalID] {
-			return fmt.Errorf("ir.Verify(%s): OpLocalLoad type %d != local type %d", b.Name, in.Type, b.locals[in.LocalID])
-		}
-		dstNU = v.localNonU[in.LocalID]
-
+		nu, err := v.verifyLocalLoad(in)
+		return nu, true, err
 	case OpLocalStore:
-		if int(in.LocalID) >= len(b.locals) {
-			return fmt.Errorf("ir.Verify(%s): OpLocalStore invalid LocalID %d", b.Name, in.LocalID)
-		}
-		if len(in.Args) != 1 {
-			return fmt.Errorf("ir.Verify(%s): OpLocalStore expects 1 arg, got %d", b.Name, len(in.Args))
-		}
-		if b.TypeOf(in.Args[0]) != b.locals[in.LocalID] {
-			return fmt.Errorf("ir.Verify(%s): OpLocalStore arg type %d != local type %d", b.Name, b.TypeOf(in.Args[0]), b.locals[in.LocalID])
-		}
-		v.localInit[in.LocalID] = true
-		if nonUniformDepth > 0 || v.nonUniform[in.Args[0]] {
-			v.localNonU[in.LocalID] = true
-		}
+		return false, true, v.verifyLocalStore(in, nonUniformDepth)
+	default:
+		return false, false, nil
+	}
+}
 
-	// 32-bit integer arithmetic
+func (v *verifier) verifyArgLoad(in *Inst) error {
+	b := v.b
+	sz := uint32(4)
+	if in.Type == TU64 || in.Type == TF64 {
+		sz = 8
+	}
+	if b.KernargSize > 0 && in.ImmU32+sz > b.KernargSize {
+		return fmt.Errorf("ir.Verify(%s): OpArgLoad offset=%d size=%d exceeds KernargSize=%d", b.Name, in.ImmU32, sz, b.KernargSize)
+	}
+	if !b.DirectUserSGPR {
+		return nil
+	}
+	if in.ImmU32%4 != 0 {
+		return fmt.Errorf("ir.Verify(%s): DirectUserSGPR OpArgLoad offset=%d not 4-byte aligned", b.Name, in.ImmU32)
+	}
+	if sz == 8 && in.ImmU32%8 != 0 {
+		return fmt.Errorf("ir.Verify(%s): DirectUserSGPR 64-bit OpArgLoad offset=%d not 8-byte aligned", b.Name, in.ImmU32)
+	}
+	return nil
+}
+
+func (v *verifier) verifyBuiltin(in *Inst) (bool, error) {
+	switch in.ImmU32 {
+	case BuiltinWGIdX, BuiltinWGIdY, BuiltinWGIdZ:
+		return false, nil
+	case BuiltinLocalIdx, BuiltinGIdX, BuiltinSubLane, BuiltinWaveId:
+		return true, nil
+	default:
+		return false, fmt.Errorf("ir.Verify(%s): unknown BuiltinKind %d", v.b.Name, in.ImmU32)
+	}
+}
+
+func (v *verifier) verifyLocalLoad(in *Inst) (bool, error) {
+	b := v.b
+	if int(in.LocalID) >= len(b.locals) {
+		return false, fmt.Errorf("ir.Verify(%s): OpLocalLoad invalid LocalID %d", b.Name, in.LocalID)
+	}
+	if !v.localInit[in.LocalID] {
+		return false, fmt.Errorf("ir.Verify(%s): OpLocalLoad of uninitialized LocalID %d", b.Name, in.LocalID)
+	}
+	if in.Type != b.locals[in.LocalID] {
+		return false, fmt.Errorf("ir.Verify(%s): OpLocalLoad type %d != local type %d", b.Name, in.Type, b.locals[in.LocalID])
+	}
+	return v.localNonU[in.LocalID], nil
+}
+
+func (v *verifier) verifyLocalStore(in *Inst, nonUniformDepth int) error {
+	b := v.b
+	if int(in.LocalID) >= len(b.locals) {
+		return fmt.Errorf("ir.Verify(%s): OpLocalStore invalid LocalID %d", b.Name, in.LocalID)
+	}
+	if len(in.Args) != 1 {
+		return fmt.Errorf("ir.Verify(%s): OpLocalStore expects 1 arg, got %d", b.Name, len(in.Args))
+	}
+	if b.TypeOf(in.Args[0]) != b.locals[in.LocalID] {
+		return fmt.Errorf("ir.Verify(%s): OpLocalStore arg type %d != local type %d", b.Name, b.TypeOf(in.Args[0]), b.locals[in.LocalID])
+	}
+	v.localInit[in.LocalID] = true
+	if nonUniformDepth > 0 || v.nonUniform[in.Args[0]] {
+		v.localNonU[in.LocalID] = true
+	}
+	return nil
+}
+
+func (v *verifier) allArgsPred(args []Val, count int, pred func(Type) bool) bool {
+	if len(args) != count {
+		return false
+	}
+	for _, a := range args {
+		if !pred(v.b.TypeOf(a)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (v *verifier) verifyIntOp(in *Inst) (bool, bool, error) {
+	b := v.b
+	switch in.Op {
 	case OpIAdd, OpISub, OpIMul, OpUDiv, OpUMod, OpSDiv,
 		OpShl, OpShr, OpAShr, OpBitAnd, OpBitOr, OpBitXor,
 		OpUMin, OpUMax, OpSMin, OpSMax:
-		if len(in.Args) != 2 || !isInt32Type(b.TypeOf(in.Args[0])) || !isInt32Type(b.TypeOf(in.Args[1])) {
-			return fmt.Errorf("ir.Verify(%s): integer op %d type mismatch", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 2, isInt32Type) {
+			return false, true, fmt.Errorf("ir.Verify(%s): integer op %d type mismatch", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpBitNot, OpSNeg:
-		if len(in.Args) != 1 || !isInt32Type(b.TypeOf(in.Args[0])) {
-			return fmt.Errorf("ir.Verify(%s): unary integer op %d type mismatch", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 1, isInt32Type) {
+			return false, true, fmt.Errorf("ir.Verify(%s): unary integer op %d type mismatch", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpBitFieldUExtract, OpBitFieldSExtract:
-		if len(in.Args) != 3 || !isInt32Type(b.TypeOf(in.Args[0])) || !isInt32Type(b.TypeOf(in.Args[1])) || !isInt32Type(b.TypeOf(in.Args[2])) {
-			return fmt.Errorf("ir.Verify(%s): bitfield extract op %d type mismatch", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 3, isInt32Type) {
+			return false, true, fmt.Errorf("ir.Verify(%s): bitfield extract op %d type mismatch", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
-	// 64-bit integer arithmetic
 	case OpIAddU64, OpISubU64, OpIMulU64, OpBitXorU64:
 		if len(in.Args) != 2 || b.TypeOf(in.Args[0]) != TU64 || b.TypeOf(in.Args[1]) != TU64 {
-			return fmt.Errorf("ir.Verify(%s): u64 op %d requires (TU64, TU64)", b.Name, in.Op)
+			return false, true, fmt.Errorf("ir.Verify(%s): u64 op %d requires (TU64, TU64)", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpShlU64, OpShrU64:
 		if len(in.Args) != 2 || b.TypeOf(in.Args[0]) != TU64 || (!isInt32Type(b.TypeOf(in.Args[1])) && b.TypeOf(in.Args[1]) != TU64) {
-			return fmt.Errorf("ir.Verify(%s): u64 shift op %d requires (TU64, int32|TU64)", b.Name, in.Op)
+			return false, true, fmt.Errorf("ir.Verify(%s): u64 shift op %d requires (TU64, int32|TU64)", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpU32ToU64:
-		if len(in.Args) != 1 || !isInt32Type(b.TypeOf(in.Args[0])) {
-			return fmt.Errorf("ir.Verify(%s): OpU32ToU64 requires int32 arg", b.Name)
+		if !v.allArgsPred(in.Args, 1, isInt32Type) {
+			return false, true, fmt.Errorf("ir.Verify(%s): OpU32ToU64 requires int32 arg", b.Name)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpU64ToU32:
 		if len(in.Args) != 1 || b.TypeOf(in.Args[0]) != TU64 {
-			return fmt.Errorf("ir.Verify(%s): OpU64ToU32 requires TU64 arg", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpU64ToU32 requires TU64 arg", b.Name)
 		}
-		dstNU = v.anyNonUniform(in.Args)
+	default:
+		return false, false, nil
+	}
+	return v.anyNonUniform(in.Args), true, nil
+}
 
-	// FP32 arithmetic
+func (v *verifier) verifyFloatOp(in *Inst) (bool, bool, error) {
+	b := v.b
+	switch in.Op {
 	case OpFAdd, OpFSub, OpFMul, OpFDiv, OpFMin, OpFMax:
-		if len(in.Args) != 2 || !isFloat32(b.TypeOf(in.Args[0])) || !isFloat32(b.TypeOf(in.Args[1])) {
-			return fmt.Errorf("ir.Verify(%s): fp32 binary op %d requires (TF32, TF32)", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 2, isFloat32) {
+			return false, true, fmt.Errorf("ir.Verify(%s): fp32 binary op %d requires (TF32, TF32)", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpFMA:
-		if len(in.Args) != 3 || !isFloat32(b.TypeOf(in.Args[0])) || !isFloat32(b.TypeOf(in.Args[1])) || !isFloat32(b.TypeOf(in.Args[2])) {
-			return fmt.Errorf("ir.Verify(%s): OpFMA requires 3 TF32 args", b.Name)
+		if !v.allArgsPred(in.Args, 3, isFloat32) {
+			return false, true, fmt.Errorf("ir.Verify(%s): OpFMA requires 3 TF32 args", b.Name)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpFNeg, OpFAbs, OpSqrt, OpRsq, OpRcp, OpExp, OpExp2, OpLog, OpSin, OpCos, OpFloor, OpTrunc, OpRndne:
-		if len(in.Args) != 1 || !isFloat32(b.TypeOf(in.Args[0])) {
-			return fmt.Errorf("ir.Verify(%s): fp32 unary op %d requires TF32", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 1, isFloat32) {
+			return false, true, fmt.Errorf("ir.Verify(%s): fp32 unary op %d requires TF32", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
-	// FP64 arithmetic
 	case OpFAdd64, OpFSub64, OpFMul64, OpFDiv64:
-		if len(in.Args) != 2 || !isFloat64(b.TypeOf(in.Args[0])) || !isFloat64(b.TypeOf(in.Args[1])) {
-			return fmt.Errorf("ir.Verify(%s): fp64 op %d requires (TF64, TF64)", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 2, isFloat64) {
+			return false, true, fmt.Errorf("ir.Verify(%s): fp64 op %d requires (TF64, TF64)", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpF32ToF64:
-		if len(in.Args) != 1 || !isFloat32(b.TypeOf(in.Args[0])) {
-			return fmt.Errorf("ir.Verify(%s): OpF32ToF64 requires TF32", b.Name)
+		if !v.allArgsPred(in.Args, 1, isFloat32) {
+			return false, true, fmt.Errorf("ir.Verify(%s): OpF32ToF64 requires TF32", b.Name)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpF64ToF32, OpF64ToS32:
-		if len(in.Args) != 1 || !isFloat64(b.TypeOf(in.Args[0])) {
-			return fmt.Errorf("ir.Verify(%s): op %d requires TF64", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 1, isFloat64) {
+			return false, true, fmt.Errorf("ir.Verify(%s): op %d requires TF64", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpS32ToF64, OpU32ToF64:
-		if len(in.Args) != 1 || !isInt32Type(b.TypeOf(in.Args[0])) {
-			return fmt.Errorf("ir.Verify(%s): op %d requires int32", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 1, isInt32Type) {
+			return false, true, fmt.Errorf("ir.Verify(%s): op %d requires int32", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpU64ToF64, OpU64BitsToF64:
 		if len(in.Args) != 1 || b.TypeOf(in.Args[0]) != TU64 {
-			return fmt.Errorf("ir.Verify(%s): op %d requires TU64", b.Name, in.Op)
+			return false, true, fmt.Errorf("ir.Verify(%s): op %d requires TU64", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
+	default:
+		return false, false, nil
+	}
+	return v.anyNonUniform(in.Args), true, nil
+}
 
-	// Conversions & packing
+func (v *verifier) verifyConvVecOp(in *Inst) (bool, bool, error) {
+	b := v.b
+	switch in.Op {
 	case OpS32ToF32, OpU32ToF32, OpUnpackFP16Low, OpUnpackFP16High, OpUnpackBF16Low, OpUnpackBF16High:
-		if len(in.Args) != 1 || !isInt32Type(b.TypeOf(in.Args[0])) {
-			return fmt.Errorf("ir.Verify(%s): conversion op %d requires int32", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 1, isInt32Type) {
+			return false, true, fmt.Errorf("ir.Verify(%s): conversion op %d requires int32", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpF32ToS32, OpF32ToU32, OpF32ToFP16Bits:
-		if len(in.Args) != 1 || !isFloat32(b.TypeOf(in.Args[0])) {
-			return fmt.Errorf("ir.Verify(%s): conversion op %d requires TF32", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 1, isFloat32) {
+			return false, true, fmt.Errorf("ir.Verify(%s): conversion op %d requires TF32", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpPackHalf2x16:
-		if len(in.Args) != 2 || !isFloat32(b.TypeOf(in.Args[0])) || !isFloat32(b.TypeOf(in.Args[1])) {
-			return fmt.Errorf("ir.Verify(%s): OpPackHalf2x16 requires (TF32, TF32)", b.Name)
+		if !v.allArgsPred(in.Args, 2, isFloat32) {
+			return false, true, fmt.Errorf("ir.Verify(%s): OpPackHalf2x16 requires (TF32, TF32)", b.Name)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpBitcast:
 		if len(in.Args) != 1 || b.TypeOf(in.Args[0]).VGPRWidth() != in.Type.VGPRWidth() {
-			return fmt.Errorf("ir.Verify(%s): OpBitcast width mismatch (%d vs %d)", b.Name, b.TypeOf(in.Args[0]).VGPRWidth(), in.Type.VGPRWidth())
+			return false, true, fmt.Errorf("ir.Verify(%s): OpBitcast width mismatch (%d vs %d)", b.Name, b.TypeOf(in.Args[0]).VGPRWidth(), in.Type.VGPRWidth())
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpSDotPacked4x8:
-		if len(in.Args) != 3 || !isInt32Type(b.TypeOf(in.Args[0])) || !isInt32Type(b.TypeOf(in.Args[1])) || !isInt32Type(b.TypeOf(in.Args[2])) {
-			return fmt.Errorf("ir.Verify(%s): OpSDotPacked4x8 requires 3 int32 args", b.Name)
+		if !v.allArgsPred(in.Args, 3, isInt32Type) {
+			return false, true, fmt.Errorf("ir.Verify(%s): OpSDotPacked4x8 requires 3 int32 args", b.Name)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
-	// Vectors
 	case OpVecConstruct:
 		if len(in.Args) != in.Type.VGPRWidth() {
-			return fmt.Errorf("ir.Verify(%s): OpVecConstruct arg count %d != width %d", b.Name, len(in.Args), in.Type.VGPRWidth())
+			return false, true, fmt.Errorf("ir.Verify(%s): OpVecConstruct arg count %d != width %d", b.Name, len(in.Args), in.Type.VGPRWidth())
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpVecExtract:
 		if len(in.Args) != 1 || int(in.ImmU32) >= b.TypeOf(in.Args[0]).VGPRWidth() {
-			return fmt.Errorf("ir.Verify(%s): OpVecExtract lane %d out of range", b.Name, in.ImmU32)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpVecExtract lane %d out of range", b.Name, in.ImmU32)
 		}
-		dstNU = v.anyNonUniform(in.Args)
+	default:
+		return false, false, nil
+	}
+	return v.anyNonUniform(in.Args), true, nil
+}
 
-	// Comparisons
+func (v *verifier) verifyCmpBoolOp(in *Inst) (bool, bool, error) {
+	b := v.b
+	switch in.Op {
 	case OpIEq, OpINe, OpULt, OpULe, OpUGt, OpUGe, OpSLt, OpSLe, OpSGt, OpSGe:
-		if len(in.Args) != 2 || !isInt32Type(b.TypeOf(in.Args[0])) || !isInt32Type(b.TypeOf(in.Args[1])) {
-			return fmt.Errorf("ir.Verify(%s): int comparison op %d requires int32 args", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 2, isInt32Type) {
+			return false, true, fmt.Errorf("ir.Verify(%s): int comparison op %d requires int32 args", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpIEqU64, OpINeU64:
 		if len(in.Args) != 2 || b.TypeOf(in.Args[0]) != TU64 || b.TypeOf(in.Args[1]) != TU64 {
-			return fmt.Errorf("ir.Verify(%s): u64 comparison op %d requires TU64 args", b.Name, in.Op)
+			return false, true, fmt.Errorf("ir.Verify(%s): u64 comparison op %d requires TU64 args", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpFEq, OpFNe, OpFLt, OpFLe, OpFGt, OpFGe:
-		if len(in.Args) != 2 || !isFloat32(b.TypeOf(in.Args[0])) || !isFloat32(b.TypeOf(in.Args[1])) {
-			return fmt.Errorf("ir.Verify(%s): fp32 comparison op %d requires TF32 args", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 2, isFloat32) {
+			return false, true, fmt.Errorf("ir.Verify(%s): fp32 comparison op %d requires TF32 args", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpFEq64, OpFNe64, OpFLt64, OpFLe64, OpFGt64, OpFGe64:
-		if len(in.Args) != 2 || !isFloat64(b.TypeOf(in.Args[0])) || !isFloat64(b.TypeOf(in.Args[1])) {
-			return fmt.Errorf("ir.Verify(%s): fp64 comparison op %d requires TF64 args", b.Name, in.Op)
+		if !v.allArgsPred(in.Args, 2, isFloat64) {
+			return false, true, fmt.Errorf("ir.Verify(%s): fp64 comparison op %d requires TF64 args", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
-	// Boolean & Select
 	case OpLogAnd, OpLogOr:
 		if len(in.Args) != 2 || b.TypeOf(in.Args[0]) != TBool || b.TypeOf(in.Args[1]) != TBool {
-			return fmt.Errorf("ir.Verify(%s): boolean op %d requires TBool args", b.Name, in.Op)
+			return false, true, fmt.Errorf("ir.Verify(%s): boolean op %d requires TBool args", b.Name, in.Op)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpLogNot:
 		if len(in.Args) != 1 || b.TypeOf(in.Args[0]) != TBool {
-			return fmt.Errorf("ir.Verify(%s): OpLogNot requires TBool arg", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpLogNot requires TBool arg", b.Name)
 		}
-		dstNU = v.anyNonUniform(in.Args)
-
 	case OpSelect:
 		if len(in.Args) != 3 || b.TypeOf(in.Args[0]) != TBool {
-			return fmt.Errorf("ir.Verify(%s): OpSelect requires (TBool, T, T)", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpSelect requires (TBool, T, T)", b.Name)
 		}
 		if b.TypeOf(in.Args[1]) != in.Type || b.TypeOf(in.Args[2]) != in.Type {
-			return fmt.Errorf("ir.Verify(%s): OpSelect branch types (%d, %d) != dst type %d", b.Name, b.TypeOf(in.Args[1]), b.TypeOf(in.Args[2]), in.Type)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpSelect branch types (%d, %d) != dst type %d", b.Name, b.TypeOf(in.Args[1]), b.TypeOf(in.Args[2]), in.Type)
 		}
-		dstNU = v.anyNonUniform(in.Args)
+	default:
+		return false, false, nil
+	}
+	return v.anyNonUniform(in.Args), true, nil
+}
 
-	// Global memory
+func (v *verifier) verifyMemoryOp(in *Inst, nonUniformDepth int) (bool, bool, error) {
+	if nu, ok, err := v.verifyGlobalMemoryOp(in, nonUniformDepth); ok {
+		return nu, true, err
+	}
+	return v.verifySharedMemoryOp(in, nonUniformDepth)
+}
+
+func (v *verifier) verifyGlobalMemoryOp(in *Inst, nonUniformDepth int) (bool, bool, error) {
+	b := v.b
+	switch in.Op {
 	case OpGlobalLoad:
 		if len(in.Args) != 2 || b.TypeOf(in.Args[0]) != TU64 || !isInt32Type(b.TypeOf(in.Args[1])) {
-			return fmt.Errorf("ir.Verify(%s): OpGlobalLoad requires (TU64, uint32)", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpGlobalLoad requires (TU64, uint32)", b.Name)
 		}
-		dstNU = nonUniformDepth > 0 || v.anyNonUniform(in.Args)
-
+		return nonUniformDepth > 0 || v.anyNonUniform(in.Args), true, nil
 	case OpGlobalStore:
 		if len(in.Args) != 3 || b.TypeOf(in.Args[0]) != TU64 || !isInt32Type(b.TypeOf(in.Args[1])) {
-			return fmt.Errorf("ir.Verify(%s): OpGlobalStore requires (TU64, uint32, val)", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpGlobalStore requires (TU64, uint32, val)", b.Name)
 		}
-
+		return false, true, nil
 	case OpGlobalAtomic:
 		minArgs := 3
 		if in.ImmU32 == AtomicCmpSwapU32 {
 			minArgs = 4
 		}
 		if len(in.Args) < minArgs || b.TypeOf(in.Args[0]) != TU64 || !isInt32Type(b.TypeOf(in.Args[1])) {
-			return fmt.Errorf("ir.Verify(%s): OpGlobalAtomic invalid args", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpGlobalAtomic invalid args", b.Name)
 		}
-		dstNU = true
+		return true, true, nil
+	default:
+		return false, false, nil
+	}
+}
 
-	// Shared (LDS) memory
+func (v *verifier) verifySharedMemoryOp(in *Inst, nonUniformDepth int) (bool, bool, error) {
+	b := v.b
+	switch in.Op {
 	case OpSharedLoad:
 		if len(in.Args) != 1 || !isInt32Type(b.TypeOf(in.Args[0])) {
-			return fmt.Errorf("ir.Verify(%s): OpSharedLoad requires uint32 offset", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpSharedLoad requires uint32 offset", b.Name)
 		}
 		if in.ImmU32 >= b.ldsBytes {
-			return fmt.Errorf("ir.Verify(%s): OpSharedLoad base offset %d >= LDSBytes %d", b.Name, in.ImmU32, b.ldsBytes)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpSharedLoad base offset %d >= LDSBytes %d", b.Name, in.ImmU32, b.ldsBytes)
 		}
-		dstNU = nonUniformDepth > 0 || v.anyNonUniform(in.Args)
-
+		return nonUniformDepth > 0 || v.anyNonUniform(in.Args), true, nil
 	case OpSharedStore:
 		if len(in.Args) != 2 || !isInt32Type(b.TypeOf(in.Args[0])) {
-			return fmt.Errorf("ir.Verify(%s): OpSharedStore requires (uint32 offset, val)", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpSharedStore requires (uint32 offset, val)", b.Name)
 		}
 		if in.ImmU32 >= b.ldsBytes {
-			return fmt.Errorf("ir.Verify(%s): OpSharedStore base offset %d >= LDSBytes %d", b.Name, in.ImmU32, b.ldsBytes)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpSharedStore base offset %d >= LDSBytes %d", b.Name, in.ImmU32, b.ldsBytes)
 		}
-
+		return false, true, nil
 	case OpSharedAtomic:
 		if len(in.Args) != 2 || !isInt32Type(b.TypeOf(in.Args[0])) {
-			return fmt.Errorf("ir.Verify(%s): OpSharedAtomic requires (uint32 offset, val)", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpSharedAtomic requires (uint32 offset, val)", b.Name)
 		}
 		if in.ImmU32 >= b.ldsBytes {
-			return fmt.Errorf("ir.Verify(%s): OpSharedAtomic base offset %d >= LDSBytes %d", b.Name, in.ImmU32, b.ldsBytes)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpSharedAtomic base offset %d >= LDSBytes %d", b.Name, in.ImmU32, b.ldsBytes)
 		}
-		dstNU = true
+		return true, true, nil
+	default:
+		return false, false, nil
+	}
+}
 
+func (v *verifier) verifySubgroupOp(in *Inst, nonUniformDepth int) (bool, bool, error) {
+	b := v.b
+	switch in.Op {
 	case OpWorkgroupBarrier:
 		if nonUniformDepth > 0 && !b.AllowNonUniformBarrier {
-			return fmt.Errorf("ir.Verify(%s): OpWorkgroupBarrier inside non-uniform (thread-dependent) branch or loop (causes gfx1201 hardware deadlock)", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpWorkgroupBarrier inside non-uniform (thread-dependent) branch or loop (causes gfx1201 hardware deadlock)", b.Name)
 		}
-
+		return false, true, nil
 	case OpMemoryBarrier, OpSubgroupBarrier:
-
-	// Wave32 subgroup ops
+		return false, true, nil
 	case OpSubgroupFAdd, OpSubgroupFMax, OpSubgroupUAdd, OpSubgroupUMin:
 		if len(in.Args) != 1 {
-			return fmt.Errorf("ir.Verify(%s): subgroup reduce op %d expects 1 arg", b.Name, in.Op)
+			return false, true, fmt.Errorf("ir.Verify(%s): subgroup reduce op %d expects 1 arg", b.Name, in.Op)
 		}
 		// Uniform across the workgroup only when the workgroup has a single Wave32.
-		dstNU = b.LocalX > 32
-
+		return b.LocalX > 32, true, nil
 	case OpSubgroupShuffle, OpSubgroupShuffleXor:
 		if len(in.Args) != 2 || !isInt32Type(b.TypeOf(in.Args[1])) {
-			return fmt.Errorf("ir.Verify(%s): subgroup shuffle op %d invalid args", b.Name, in.Op)
+			return false, true, fmt.Errorf("ir.Verify(%s): subgroup shuffle op %d invalid args", b.Name, in.Op)
 		}
-		dstNU = true
-
+		return true, true, nil
 	case OpSubgroupExclusiveAddU32, OpSubgroupInclusiveAddF32:
 		if len(in.Args) != 1 {
-			return fmt.Errorf("ir.Verify(%s): subgroup scan op %d expects 1 arg", b.Name, in.Op)
+			return false, true, fmt.Errorf("ir.Verify(%s): subgroup scan op %d expects 1 arg", b.Name, in.Op)
 		}
-		dstNU = true
+		return true, true, nil
+	default:
+		return false, false, nil
+	}
+}
 
-	// WMMA ops
+func (v *verifier) verifyWMMAOp(in *Inst) (bool, bool, error) {
+	b := v.b
+	switch in.Op {
 	case OpWMMAZero:
-		dstNU = false
+		return false, true, nil
 	case OpWMMALoadShared:
 		if len(in.Args) != 2 {
-			return fmt.Errorf("ir.Verify(%s): OpWMMALoadShared expects 2 args", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpWMMALoadShared expects 2 args", b.Name)
 		}
-		dstNU = true
+		return true, true, nil
 	case OpWMMALoadGlobal:
 		if len(in.Args) != 3 || b.TypeOf(in.Args[0]) != TU64 {
-			return fmt.Errorf("ir.Verify(%s): OpWMMALoadGlobal expects (TU64, offset, stride)", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpWMMALoadGlobal expects (TU64, offset, stride)", b.Name)
 		}
-		dstNU = true
+		return true, true, nil
 	case OpWMMAMulAdd:
 		if len(in.Args) != 3 {
-			return fmt.Errorf("ir.Verify(%s): OpWMMAMulAdd expects 3 args", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpWMMAMulAdd expects 3 args", b.Name)
 		}
-		dstNU = true
+		return true, true, nil
 	case OpWMMAStoreShared:
 		if len(in.Args) != 3 {
-			return fmt.Errorf("ir.Verify(%s): OpWMMAStoreShared expects 3 args", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpWMMAStoreShared expects 3 args", b.Name)
 		}
+		return false, true, nil
 	case OpWMMAStoreGlobal:
 		if len(in.Args) != 4 || b.TypeOf(in.Args[0]) != TU64 {
-			return fmt.Errorf("ir.Verify(%s): OpWMMAStoreGlobal expects 4 args", b.Name)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpWMMAStoreGlobal expects 4 args", b.Name)
 		}
+		return false, true, nil
 	case OpWMMAExtract:
 		if len(in.Args) != 1 || in.ImmU32 >= 8 {
-			return fmt.Errorf("ir.Verify(%s): OpWMMAExtract invalid elem %d", b.Name, in.ImmU32)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpWMMAExtract invalid elem %d", b.Name, in.ImmU32)
 		}
-		dstNU = true
+		return true, true, nil
 	case OpWMMAInsert:
 		if len(in.Args) != 2 || in.ImmU32 >= 8 {
-			return fmt.Errorf("ir.Verify(%s): OpWMMAInsert invalid elem %d", b.Name, in.ImmU32)
+			return false, true, fmt.Errorf("ir.Verify(%s): OpWMMAInsert invalid elem %d", b.Name, in.ImmU32)
 		}
-		dstNU = true
-
-	// Control Flow
-	case OpIf:
-		if len(in.Args) != 1 || b.TypeOf(in.Args[0]) != TBool {
-			return fmt.Errorf("ir.Verify(%s): OpIf condition must be TBool", b.Name)
-		}
-		branchNU := nonUniformDepth
-		if v.nonUniform[in.Args[0]] {
-			branchNU++
-		}
-		savedDef := v.cloneBool(v.defined)
-		savedInit := v.cloneBool(v.localInit)
-		if err := v.verifySeq(in.Then, branchNU, loopDepth, dryRun); err != nil {
-			return err
-		}
-		thenInit := v.cloneBool(v.localInit)
-		v.defined = v.cloneBool(savedDef)
-		v.localInit = v.cloneBool(savedInit)
-		if err := v.verifySeq(in.Else, branchNU, loopDepth, dryRun); err != nil {
-			return err
-		}
-		elseInit := v.localInit
-		// Restore outer SSA scope; a local is definitely initialized after IfElse only if initialized on both paths.
-		v.defined = savedDef
-		v.localInit = savedInit
-		for li := range v.localInit {
-			if thenInit[li] && elseInit[li] {
-				v.localInit[li] = true
-			}
-		}
-		return nil
-
-	case OpLoop:
-		savedDef := v.cloneBool(v.defined)
-		savedInit := v.cloneBool(v.localInit)
-		// Pass 1: discover whether Body or Step taints any local used in Cond.
-		if err := v.verifySeq(in.Cond, nonUniformDepth, loopDepth+1, true); err != nil {
-			return err
-		}
-		if err := v.checkArg(in.CondVal, OpLoop); err != nil {
-			return err
-		}
-		if b.TypeOf(in.CondVal) != TBool {
-			return fmt.Errorf("ir.Verify(%s): OpLoop CondVal must be TBool", b.Name)
-		}
-		loopNU := nonUniformDepth
-		if v.nonUniform[in.CondVal] {
-			loopNU++
-		}
-		if err := v.verifySeq(in.Body, loopNU, loopDepth+1, true); err != nil {
-			return err
-		}
-		if err := v.verifySeq(in.Step, loopNU, loopDepth+1, true); err != nil {
-			return err
-		}
-		// Pass 2: re-verify Cond/Body/Step with propagated local non-uniformity!
-		v.defined = v.cloneBool(savedDef)
-		v.localInit = v.cloneBool(savedInit)
-		if err := v.verifySeq(in.Cond, nonUniformDepth, loopDepth+1, dryRun); err != nil {
-			return err
-		}
-		loopNU = nonUniformDepth
-		if v.nonUniform[in.CondVal] {
-			loopNU++
-		}
-		if err := v.verifySeq(in.Body, loopNU, loopDepth+1, dryRun); err != nil {
-			return err
-		}
-		if err := v.verifySeq(in.Step, loopNU, loopDepth+1, dryRun); err != nil {
-			return err
-		}
-		v.defined = savedDef
-		v.localInit = savedInit
-		return nil
-
-	case OpBreak, OpContinue:
-		if loopDepth == 0 {
-			return fmt.Errorf("ir.Verify(%s): OpBreak/OpContinue outside loop", b.Name)
-		}
-		return nil
-
-	case OpReturn:
-		return nil
-
+		return true, true, nil
 	default:
-		return fmt.Errorf("ir.Verify(%s): unknown op %d", b.Name, in.Op)
+		return false, false, nil
 	}
-
-	if in.Dst != 0 {
-		v.defined[in.Dst] = true
-		v.nonUniform[in.Dst] = dstNU
-	}
-	return nil
 }
 
 // collectKernargFields extracts sorted unique (Offset, Size, Kind) entries from all OpArgLoad ops.
