@@ -155,15 +155,15 @@ type reduceExpertDownPC struct {
 	Flags        uint32
 }
 
-func TestPushConstLayoutAllKernels(t *testing.T) {
-	type entry struct {
-		spec rdna4.KernelSpec
-		pc   any
-	}
+type kernelLayoutEntry struct {
+	spec rdna4.KernelSpec
+	pc   any
+}
 
-	var entries []entry
+func allProdKernelEntries() []kernelLayoutEntry {
+	var entries []kernelLayoutEntry
 	add := func(spec rdna4.KernelSpec, pc any) {
-		entries = append(entries, entry{spec: spec, pc: pc})
+		entries = append(entries, kernelLayoutEntry{spec: spec, pc: pc})
 	}
 
 	// 1. Prefill GEMM & Quantization (kernels_prefill_gemm.go)
@@ -393,6 +393,11 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 	add(ViTAttentionSpec(), ViTAttentionPushConst{})
 	add(ViTSpatialMergeSpec(), ViTSpatialMergePushConst{})
 
+	return entries
+}
+
+func TestPushConstLayoutAllKernels(t *testing.T) {
+	entries := allProdKernelEntries()
 	for _, e := range entries {
 		t.Run(e.spec.Name, func(t *testing.T) {
 			checkKernelStructLayout(t, e.spec, e.pc)
@@ -448,7 +453,7 @@ func TestLayoutVerifyCoversAllProdSpecs(t *testing.T) {
 	tested := make(map[string]bool)
 	for _, decl := range selfFile.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "TestPushConstLayoutAllKernels" {
+		if !ok || (fn.Name.Name != "allProdKernelEntries" && fn.Name.Name != "TestPushConstLayoutAllKernels") {
 			continue
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
