@@ -64,7 +64,7 @@ func TestGroupedFusedMoERealisticDiff(t *testing.T) {
 			t.Fatalf("resolve %s: %v", name, err)
 		}
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(k, wgX, 1, 1, gx, gy, 1, pc, pcSz); err != nil {
+		if err := rec.DispatchDirectArgs(k, hsa.D3(wgX, 1, 1), hsa.D3(gx, gy, 1), pc, pcSz); err != nil {
 			t.Fatal(err)
 		}
 		if err := rec.Upload(); err != nil {

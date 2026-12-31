@@ -243,7 +243,7 @@ func TestProbeIssue135Sub6_GlobalLoadTr(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec.Reset()
-	_ = ctx.RecordDispatch(rec, kB128, unsafe.Pointer(&args[0]), 16, 1, 1, 1)
+	_ = ctx.RecordDispatch(rec, kB128, unsafe.Pointer(&args[0]), 16, hsa.D3(1, 1, 1))
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestProbeIssue135Sub6_GlobalLoadTr(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec.Reset()
-	_ = ctx.RecordDispatch(rec, kB64, unsafe.Pointer(&args[0]), 16, 1, 1, 1)
+	_ = ctx.RecordDispatch(rec, kB64, unsafe.Pointer(&args[0]), 16, hsa.D3(1, 1, 1))
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +409,7 @@ func TestProbeIssue135Sub6_BufferLoadOOB(t *testing.T) {
 		}
 		a := bufArgs{Src: src.Addr, Dst: dstO.Addr, NumRecords: numRec}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, k, unsafe.Pointer(&a), uint64(unsafe.Sizeof(a)), 1, 1, 1)
+		_ = ctx.RecordDispatch(rec, k, unsafe.Pointer(&a), uint64(unsafe.Sizeof(a)), hsa.D3(1, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			k.Destroy()
 			t.Fatal(err)
@@ -455,12 +455,12 @@ func TestProbeIssue135Sub6_BufferLoadOOB(t *testing.T) {
 		aB := bufArgs{Src: src.Addr, Dst: dstB.Addr, NumRecords: tc.numRec}
 		aO := bufArgs{Src: src.Addr, Dst: dstO.Addr, NumRecords: tc.numRec}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kPred, unsafe.Pointer(&aB), uint64(unsafe.Sizeof(aB)), numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kPred, unsafe.Pointer(&aB), uint64(unsafe.Sizeof(aB)), hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kBuf, unsafe.Pointer(&aO), uint64(unsafe.Sizeof(aO)), numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kBuf, unsafe.Pointer(&aO), uint64(unsafe.Sizeof(aO)), hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -575,7 +575,7 @@ func TestProbeIssue135Sub6_DMADataFillVsZeroBuf(t *testing.T) {
 		for r := 0; r <= 7; r++ {
 			rec.Reset()
 			ctx.RecordWriteTimestamp(rec, tsPool, 0)
-			_ = ctx.RecordDispatch(rec, kZero, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), (cnt+255)/256, 1, 1)
+			_ = ctx.RecordDispatch(rec, kZero, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3((cnt+255)/256, 1, 1))
 			rec.CSPartialFlush()
 			ctx.RecordWriteTimestamp(rec, tsPool, 1)
 			if _, err := rec.SubmitAndWait(q); err != nil {

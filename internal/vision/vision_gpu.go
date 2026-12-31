@@ -280,20 +280,12 @@ type vitBlockDims struct {
 }
 
 func (gs *gpuState) dispatchGemm(pc isa.ViTBF16GemmPushConst) error {
-	return gs.rec.DispatchDirectArgs(
-		gs.kGemm, 256, 1, 1,
-		(pc.N+63)/64, (pc.M+63)/64, 1,
-		unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)),
-	)
+	return gs.rec.DispatchDirectArgs(gs.kGemm, hsa.D3(256, 1, 1), hsa.D3((pc.N+63)/64, (pc.M+63)/64, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
 }
 
 func (gs *gpuState) dispatchLN(srcBDA, dstBDA, wBDA, bBDA uint64, pc isa.ViTLayerNormPushConst) error {
 	pc.SrcAddr, pc.DstAddr, pc.WAddr, pc.BAddr = srcBDA, dstBDA, wBDA, bBDA
-	return gs.rec.DispatchDirectArgs(
-		gs.kLN, 256, 1, 1,
-		pc.N, 1, 1,
-		unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)),
-	)
+	return gs.rec.DispatchDirectArgs(gs.kLN, hsa.D3(256, 1, 1), hsa.D3(pc.N, 1, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
 }
 
 func (gs *gpuState) recordViTBlock(cfg *Config, blk *vitBlockGPU, d vitBlockDims) error {
@@ -317,7 +309,7 @@ func (gs *gpuState) recordViTBlock(cfg *Config, blk *vitBlockGPU, d vitBlockDims
 		QKVAddr: gs.bufQKV.Addr, N: N, GridW: uint32(d.gridW),
 		D: D, HeadDim: uint32(cfg.HeadDim), ThetaLog: d.thetaLog,
 	}
-	if err := rec.DispatchDirectArgs(gs.kRoPE, 64, 1, 1, N, uint32(cfg.NumHeads), 1, unsafe.Pointer(&pcRoPE), uint64(unsafe.Sizeof(pcRoPE))); err != nil {
+	if err := rec.DispatchDirectArgs(gs.kRoPE, hsa.D3(64, 1, 1), hsa.D3(N, uint32(cfg.NumHeads), 1), unsafe.Pointer(&pcRoPE), uint64(unsafe.Sizeof(pcRoPE))); err != nil {
 		return err
 	}
 	rec.BarrierCompute(false)
@@ -325,7 +317,7 @@ func (gs *gpuState) recordViTBlock(cfg *Config, blk *vitBlockGPU, d vitBlockDims
 		QKVAddr: gs.bufQKV.Addr, OutAddr: gs.bufAttn.Addr,
 		N: N, D: D, HeadDim: uint32(cfg.HeadDim), Scale: d.attnScale,
 	}
-	if err := rec.DispatchDirectArgs(gs.kAttn, 32, 1, 1, N, uint32(cfg.NumHeads), 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn))); err != nil {
+	if err := rec.DispatchDirectArgs(gs.kAttn, hsa.D3(32, 1, 1), hsa.D3(N, uint32(cfg.NumHeads), 1), unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn))); err != nil {
 		return err
 	}
 	rec.BarrierCompute(false)
@@ -404,7 +396,7 @@ func (e *Encoder) encodeImageGPU(rgbCHW []float32, w, h int) ([][]float32, error
 		GridW: uint32(gridW), MergedW: uint32(mergedW), MergedN: uint32(mergedN),
 		D: uint32(D), SM: uint32(sm),
 	}
-	if err := rec.DispatchDirectArgs(gs.kMerge, 256, 1, 1, uint32(mergedN), 1, 1, unsafe.Pointer(&pcMerge), uint64(unsafe.Sizeof(pcMerge))); err != nil {
+	if err := rec.DispatchDirectArgs(gs.kMerge, hsa.D3(256, 1, 1), hsa.D3(uint32(mergedN), 1, 1), unsafe.Pointer(&pcMerge), uint64(unsafe.Sizeof(pcMerge))); err != nil {
 		return nil, err
 	}
 	rec.BarrierCompute(false)

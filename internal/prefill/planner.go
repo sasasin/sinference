@@ -378,7 +378,7 @@ func (r *ReBARExpertRing) issueSDMABatchJobs(sources []ExpertSource, jobs []sdma
 			sig = sig1
 		}
 		if job.contiguous {
-			if err := r.hsaCtx.SDMACopyAsync(dstBase, true, src.GTTGatePtr, false, job.totalBytes, job.engMask, nil, sig); err != nil {
+			if err := r.hsaCtx.SDMACopyAsync(dstBase, src.GTTGatePtr, job.totalBytes, hsa.SDMACopyOpts{DstIsGPU: true, EngineMask: job.engMask, CompSig: sig}); err != nil {
 				return issued0, issued1, err
 			}
 			bump(job.engMask)
@@ -396,7 +396,7 @@ func (r *ReBARExpertRing) issueSDMABatchJobs(sources []ExpertSource, jobs []sdma
 			{unsafe.Add(dstBase, aG+aU), src.GTTDownPtr, src.DownSize},
 		}
 		for _, p := range parts {
-			if err := r.hsaCtx.SDMACopyAsync(p.dst, true, p.src, false, p.size, job.engMask, nil, sig); err != nil {
+			if err := r.hsaCtx.SDMACopyAsync(p.dst, p.src, p.size, hsa.SDMACopyOpts{DstIsGPU: true, EngineMask: job.engMask, CompSig: sig}); err != nil {
 				return issued0, issued1, err
 			}
 			bump(job.engMask)

@@ -60,7 +60,7 @@ func TestProfileLayer0GPU(t *testing.T) {
 			PrevOutAddr: eng.scPrevOut.Addr, PrevInjAddr: eng.scPrevInj.Addr,
 			ESPFlagAddr: eng.scESPFlag.Addr, D: uint32(cfg.D), HasPrev: 0, DoNorm: 1,
 		}
-		_ = ctx.RecordDispatch(cb, eng.pipeHCNormBatch, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), 4, uint32(T), 1)
+		_ = ctx.RecordDispatch(cb, eng.pipeHCNormBatch, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), hsa.D3(4, uint32(T), 1))
 		ctx.RecordBarrierCompute(cb)
 		mark("HCWriteNorm")
 
@@ -94,7 +94,7 @@ func TestProfileLayer0GPU(t *testing.T) {
 			HistAddr: st.gdnHistBufs[0].Addr, WeightAddr: gl.ssmConv1D,
 			Channels: uint32(cfg.HCD), BatchT: uint32(T), UpdateHist: 1,
 		}
-		_ = ctx.RecordDispatch(cb, eng.pipeGDNConvBatch, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), 1, 1)
+		_ = ctx.RecordDispatch(cb, eng.pipeGDNConvBatch, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), hsa.D3(uint32(cfg.HCD/128), 1, 1))
 		ctx.RecordBarrierCompute(cb)
 		mark("GDNConv")
 
@@ -110,7 +110,7 @@ func TestProfileLayer0GPU(t *testing.T) {
 			StateAddr: st.gdnStateBufs[0].Addr, WorkStateAddr: workBDA, LogAddr: eng.scGDNLog[0].Addr,
 			OutAddr: eng.scGDNOut.Addr, BatchT: uint32(T), CommitMode: commitMode,
 		}
-		_ = ctx.RecordDispatch(cb, eng.pipeGDNRecBatch, unsafe.Pointer(&pcRec), uint64(uint32(unsafe.Sizeof(pcRec))), 48, 1, 1)
+		_ = ctx.RecordDispatch(cb, eng.pipeGDNRecBatch, unsafe.Pointer(&pcRec), uint64(uint32(unsafe.Sizeof(pcRec))), hsa.D3(48, 1, 1))
 		ctx.RecordBarrierCompute(cb)
 		mark("GDNRecurrence")
 

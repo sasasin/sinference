@@ -333,7 +333,7 @@ func TestQSAPrefillAttnV5RawAccuracy(t *testing.T) {
 					pc.OutScaleAddr = outS8Sc.Addr
 				}
 				rec.Reset()
-				if err := rec.DispatchDirectArgs(tc.k, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+				if err := rec.DispatchDirectArgs(tc.k, hsa.D3(256, 1, 1), hsa.D3(2, T, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
 					t.Fatalf("DispatchDirectArgs: %v", err)
 				}
 				if _, err := rec.SubmitAndWait(q); err != nil {
@@ -522,7 +522,7 @@ func TestBenchQSAPrefillAttnV5(t *testing.T) {
 	benchCase := func(name string, k *hsa.Kernel, pc QSAAttentionBatchPushConst) {
 		// Warmup
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(k, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+		if err := rec.DispatchDirectArgs(k, hsa.D3(256, 1, 1), hsa.D3(2, T, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
 			t.Fatalf("DispatchDirectArgs(%s): %v", name, err)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
@@ -533,7 +533,7 @@ func TestBenchQSAPrefillAttnV5(t *testing.T) {
 		minMs := 1e9
 		for range iters {
 			rec.Reset()
-			_ = rec.DispatchDirectArgs(k, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+			_ = rec.DispatchDirectArgs(k, hsa.D3(256, 1, 1), hsa.D3(2, T, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
 			t0 := time.Now()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatalf("SubmitAndWait(%s): %v", name, err)

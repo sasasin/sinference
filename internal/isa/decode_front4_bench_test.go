@@ -131,7 +131,7 @@ func TestFront4AQ6KMicrobench(t *testing.T) {
 		}
 		rec.Reset()
 		for range 50 {
-			if err := rec.DispatchDirectArgs(kWarm, 128, 1, 1, (248320+31)/32, 1, 1, unsafe.Pointer(&pcWarm), uint64(unsafe.Sizeof(pcWarm))); err != nil {
+			if err := rec.DispatchDirectArgs(kWarm, hsa.D3(128, 1, 1), hsa.D3((248320+31)/32, 1, 1), unsafe.Pointer(&pcWarm), uint64(unsafe.Sizeof(pcWarm))); err != nil {
 				t.Fatalf("warmup dispatch: %v", err)
 			}
 			rec.BarrierCompute(true)
@@ -150,7 +150,7 @@ func TestFront4AQ6KMicrobench(t *testing.T) {
 		}
 		rec.Reset()
 		for i := 0; i < warmup; i++ {
-			if err := rec.DispatchDirectArgs(k, lx, 1, 1, gridX, 1, 1, pc, pcSz); err != nil {
+			if err := rec.DispatchDirectArgs(k, hsa.D3(lx, 1, 1), hsa.D3(gridX, 1, 1), pc, pcSz); err != nil {
 				t.Fatalf("Dispatch(%s): %v", label, err)
 			}
 			rec.BarrierCompute(true)
@@ -160,7 +160,7 @@ func TestFront4AQ6KMicrobench(t *testing.T) {
 		}
 		rec.Reset()
 		for i := 0; i < iters; i++ {
-			if err := rec.DispatchDirectArgs(k, lx, 1, 1, gridX, 1, 1, pc, pcSz); err != nil {
+			if err := rec.DispatchDirectArgs(k, hsa.D3(lx, 1, 1), hsa.D3(gridX, 1, 1), pc, pcSz); err != nil {
 				t.Fatalf("Dispatch(%s): %v", label, err)
 			}
 			rec.BarrierCompute(true)

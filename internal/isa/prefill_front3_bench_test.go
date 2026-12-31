@@ -82,7 +82,7 @@ func TestFront3PrefillMicrobench(t *testing.T) {
 		lx := wgMap[name]
 		rec.Reset()
 		for range warmup {
-			if err := rec.DispatchDirectArgs(k, lx, 1, 1, gridX, gridY, gridZ, pc, pcSize); err != nil {
+			if err := rec.DispatchDirectArgs(k, hsa.D3(lx, 1, 1), hsa.D3(gridX, gridY, gridZ), pc, pcSize); err != nil {
 				t.Fatalf("DispatchDirectArgs(%s): %v", name, err)
 			}
 			rec.BarrierCompute(true)
@@ -92,7 +92,7 @@ func TestFront3PrefillMicrobench(t *testing.T) {
 		}
 		rec.Reset()
 		for range iters {
-			if err := rec.DispatchDirectArgs(k, lx, 1, 1, gridX, gridY, gridZ, pc, pcSize); err != nil {
+			if err := rec.DispatchDirectArgs(k, hsa.D3(lx, 1, 1), hsa.D3(gridX, gridY, gridZ), pc, pcSize); err != nil {
 				t.Fatalf("DispatchDirectArgs(%s): %v", name, err)
 			}
 			rec.BarrierCompute(true)

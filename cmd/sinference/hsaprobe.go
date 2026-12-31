@@ -87,7 +87,7 @@ func probePM4Dispatch(ctx *hsa.Context) error {
 	ctx.RecordWriteTimestamp(rec, ts, 0)
 	var dummy uint64
 	for i := range nDisps {
-		if err := ctx.RecordDispatch(rec, noopK, unsafe.Pointer(&dummy), 8, 1, 1, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, noopK, unsafe.Pointer(&dummy), 8, hsa.D3(1, 1, 1)); err != nil {
 			return fmt.Errorf("dispatch %d: %w", i, err)
 		}
 		ctx.RecordBarrierCompute(rec)

@@ -154,7 +154,7 @@ func TestProbeIssue135Sub2_Correctness(t *testing.T) {
 		// Direct dispatch
 		clear(outU32)
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(k, 32, 1, 1, numWG, 1, 1, unsafe.Pointer(&args[0]), uint64(n)*4); err != nil {
+		if err := rec.DispatchDirectArgs(k, hsa.D3(32, 1, 1), hsa.D3(numWG, 1, 1), unsafe.Pointer(&args[0]), uint64(n)*4); err != nil {
 			k.Destroy()
 			t.Fatalf("DispatchDirectArgs USER_SGPR=%d: %v", n, err)
 		}
@@ -183,7 +183,7 @@ func TestProbeIssue135Sub2_Correctness(t *testing.T) {
 		rec.WriteData32(indBuf.Addr+4, 1)
 		rec.WriteData32(indBuf.Addr+8, 1)
 		rec.BarrierCompute(true)
-		if err := rec.DispatchIndirectArgs(k, 32, 1, 1, indBuf.Addr, unsafe.Pointer(&args[0]), uint64(n)*4); err != nil {
+		if err := rec.DispatchIndirectArgs(k, hsa.D3(32, 1, 1), indBuf.Addr, unsafe.Pointer(&args[0]), uint64(n)*4); err != nil {
 			k.Destroy()
 			t.Fatalf("DispatchIndirectArgs USER_SGPR=%d: %v", n, err)
 		}
@@ -266,7 +266,7 @@ func TestProbeIssue135Sub2_Latency(t *testing.T) {
 					rec.Reset()
 					ctx.RecordWriteTimestamp(rec, tsPool, 0)
 					for range chainN {
-						_ = ctx.RecordDispatch(rec, k, unsafe.Pointer(&args[0]), uint64(n)*4, gx, 1, 1)
+						_ = ctx.RecordDispatch(rec, k, unsafe.Pointer(&args[0]), uint64(n)*4, hsa.D3(gx, 1, 1))
 						rec.CSPartialFlush()
 					}
 					ctx.RecordWriteTimestamp(rec, tsPool, 1)
@@ -380,7 +380,7 @@ func TestProbeIssue135Sub2_IRDirectMultiHSACO(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rec.Free()
-	if err := rec.DispatchDirectArgs(k, wgX, 1, 1, gx, gy, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+	if err := rec.DispatchDirectArgs(k, hsa.D3(wgX, 1, 1), hsa.D3(gx, gy, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
 		t.Fatalf("DispatchDirectArgs: %v", err)
 	}
 	if _, err := rec.SubmitAndWait(q); err != nil {

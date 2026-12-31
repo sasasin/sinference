@@ -151,14 +151,14 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 
 	// Run & verify 100% bit-exact parity (sorted set equality per tile)
 	rec.Reset()
-	if err := rec.DispatchDirectArgs(kRaw, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw))); err != nil {
+	if err := rec.DispatchDirectArgs(kRaw, hsa.D3(256, 1, 1), hsa.D3(nTiles, 1, 1), unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("kRaw: %v", err)
 	}
 	rec.Reset()
-	if err := rec.DispatchDirectArgs(kIR, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR))); err != nil {
+	if err := rec.DispatchDirectArgs(kIR, hsa.D3(256, 1, 1), hsa.D3(nTiles, 1, 1), unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
@@ -288,14 +288,14 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 		pcSI := pcSR
 		pcSI.CandBlocksAddr = sIR.Addr
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(kRaw, 256, 1, 1, sTiles, 1, 1, unsafe.Pointer(&pcSR), uint64(unsafe.Sizeof(pcSR))); err != nil {
+		if err := rec.DispatchDirectArgs(kRaw, hsa.D3(256, 1, 1), hsa.D3(sTiles, 1, 1), unsafe.Pointer(&pcSR), uint64(unsafe.Sizeof(pcSR))); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("kRaw short: %v", err)
 		}
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(kIR, 256, 1, 1, sTiles, 1, 1, unsafe.Pointer(&pcSI), uint64(unsafe.Sizeof(pcSI))); err != nil {
+		if err := rec.DispatchDirectArgs(kIR, hsa.D3(256, 1, 1), hsa.D3(sTiles, 1, 1), unsafe.Pointer(&pcSI), uint64(unsafe.Sizeof(pcSI))); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
@@ -317,7 +317,7 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 	// Benchmark 960K+18K (288 tiles, 250368 blocks, 12288 cands)
 	bench := func(label string, k *hsa.Kernel, pc QSACoarseTopCPushConst) float64 {
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(k, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+		if err := rec.DispatchDirectArgs(k, hsa.D3(256, 1, 1), hsa.D3(nTiles, 1, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
 			t.Fatal(err)
 		}
 		_, _ = rec.SubmitAndWait(q)
@@ -325,7 +325,7 @@ func TestQSACoarseTopCRawDiffAndBench(t *testing.T) {
 		var tot time.Duration
 		for range iters {
 			rec.Reset()
-			if err := rec.DispatchDirectArgs(k, 256, 1, 1, nTiles, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+			if err := rec.DispatchDirectArgs(k, hsa.D3(256, 1, 1), hsa.D3(nTiles, 1, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
 				t.Fatal(err)
 			}
 			t0 := time.Now()

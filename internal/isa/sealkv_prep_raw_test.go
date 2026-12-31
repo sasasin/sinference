@@ -147,7 +147,7 @@ func TestSealKVPrepRawDiffAndBenchR9700(t *testing.T) {
 			name, bQRaw.Addr, bKIn.Addr, bVIn.Addr, bSinkRaw.Addr, bWinRaw.Addr, bStgRaw.Addr, bPos3D.Addr, bBasePtr.Addr)
 		rec.Reset()
 		ctx.RecordBarrierHostToCompute(rec)
-		if err := ctx.RecordDispatch(rec, kIR, unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)), 4, T, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kIR, unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)), hsa.D3(4, T, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
@@ -157,7 +157,7 @@ func TestSealKVPrepRawDiffAndBenchR9700(t *testing.T) {
 		t.Logf("[%s] kIR OK", name)
 		rec.Reset()
 		ctx.RecordBarrierHostToCompute(rec)
-		if err := ctx.RecordDispatch(rec, kRaw, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)), 4, T, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kRaw, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)), hsa.D3(4, T, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
@@ -269,7 +269,7 @@ func TestSealKVPrepRawDiffAndBenchR9700(t *testing.T) {
 	}
 	bench := func(k *hsa.Kernel) float64 {
 		rec.Reset()
-		if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), 4, T, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(4, T, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)

@@ -425,11 +425,7 @@ func (e *Engine) copyVRAMToHostLocked(srcBuf *hsa.Buffer, srcOff uint64, dst []b
 		if err != nil {
 			return err
 		}
-		if err := e.hsaCtx.SDMACopyAsync(
-			e.elasticBounceBuf[slot].Ptr, false,
-			unsafe.Add(srcBuf.Ptr, int(srcOff)+off), true,
-			uint64(n), engMask, nil, sig,
-		); err != nil {
+		if err := e.hsaCtx.SDMACopyAsync(e.elasticBounceBuf[slot].Ptr, unsafe.Add(srcBuf.Ptr, int(srcOff)+off), uint64(n), hsa.SDMACopyOpts{SrcIsGPU: true, EngineMask: engMask, CompSig: sig}); err != nil {
 			sig.Destroy()
 			return err
 		}
@@ -500,7 +496,7 @@ func (e *Engine) copyHostToVRAMLocked(dstBuf *hsa.Buffer, dstOff uint64, src []b
 		}
 		cb := e.elasticCB[slot]
 		e.hsaCtx.BeginCmd(cb)
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), 512, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(512, 1, 1))
 		if err := e.hsaCtx.EndCmd(cb); err != nil {
 			_ = e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
 			return err
@@ -1547,7 +1543,7 @@ func (e *Engine) growVRAMOneSegmentCoreLocked(runPrep, runCompact, runSync bool)
 		}
 		cb := e.elasticCB[slot]
 		e.hsaCtx.BeginCmd(cb)
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), 512, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(512, 1, 1))
 		if err := e.hsaCtx.EndCmd(cb); err != nil {
 			_ = e.hsaCtx.WaitTimeline(e.elasticSem, e.elasticSemSeq, math.MaxUint64)
 			b.Free()

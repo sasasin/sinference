@@ -7,6 +7,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
@@ -168,14 +169,14 @@ func TestIssue25DGCCommitBench(t *testing.T) {
 		eng.hsaCtx.BeginCmd(cbDirectTS)
 		eng.hsaCtx.RecordWriteTimestamp(cbDirectTS, qp, 0)
 		pcPLE := isa.PLEBatchPushConst{HistAddr: st.pleConvHistBuf.Addr, PendingAddr: st.plePendingBuf.Addr, BatchT: 3}
-		_ = eng.hsaCtx.RecordDispatch(cbDirectTS, eng.pipePLECommit, unsafe.Pointer(&pcPLE), uint64(unsafe.Sizeof(pcPLE)), uint32(cfg.HCD/128), 1, 1)
+		_ = eng.hsaCtx.RecordDispatch(cbDirectTS, eng.pipePLECommit, unsafe.Pointer(&pcPLE), uint64(unsafe.Sizeof(pcPLE)), hsa.D3(uint32(cfg.HCD/128), 1, 1))
 		for l := 0; l < cfg.BlockCount; l++ {
 			gIdx := eng.gdnLayerIdx[l]
 			if gIdx < 0 {
 				continue
 			}
 			pcConv := isa.GDNConvBatchPushConst{QKVInAddr: eng.scGDNQKV[gIdx].Addr, HistAddr: st.gdnHistBufs[l].Addr, Channels: uint32(cfg.HCD), BatchT: 3}
-			_ = eng.hsaCtx.RecordDispatch(cbDirectTS, eng.pipeGDNConvCom, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), uint32(cfg.HCD/128), 1, 1)
+			_ = eng.hsaCtx.RecordDispatch(cbDirectTS, eng.pipeGDNConvCom, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), hsa.D3(uint32(cfg.HCD/128), 1, 1))
 			var pcCom struct {
 				StateAddr uint64
 				LogAddr   uint64
@@ -185,7 +186,7 @@ func TestIssue25DGCCommitBench(t *testing.T) {
 			pcCom.StateAddr = st.gdnStateBufs[l].Addr
 			pcCom.LogAddr = eng.scGDNLog[gIdx].Addr
 			pcCom.AcceptedK = 3
-			_ = eng.hsaCtx.RecordDispatch(cbDirectTS, eng.pipeGDNStateCom, unsafe.Pointer(&pcCom), 24, uint32(cfg.SSMTimeRank), 4, 1)
+			_ = eng.hsaCtx.RecordDispatch(cbDirectTS, eng.pipeGDNStateCom, unsafe.Pointer(&pcCom), 24, hsa.D3(uint32(cfg.SSMTimeRank), 4, 1))
 		}
 		eng.hsaCtx.RecordWriteTimestamp(cbDirectTS, qp, 1)
 		if err := eng.hsaCtx.EndCmd(cbDirectTS); err != nil {

@@ -125,7 +125,7 @@ func TestSealKVViterbiMWBitExactAndBenchR9700(t *testing.T) {
 			}
 			rec.Reset()
 			ctx.RecordBarrierHostToCompute(rec)
-			if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), grid, 1, 1); err != nil {
+			if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(grid, 1, 1)); err != nil {
 				t.Fatal(err)
 			}
 			ctx.RecordBarrierCompute(rec)
@@ -263,7 +263,7 @@ func TestSealKVViterbiSEMaskScalingR9700(t *testing.T) {
 		rec.Reset()
 		rec.SetSEMask(tc.se[0], tc.se[1], tc.se[2], tc.se[3])
 		ctx.RecordBarrierHostToCompute(rec)
-		if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), uint32(nTok*4), 1, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(uint32(nTok*4), 1, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)

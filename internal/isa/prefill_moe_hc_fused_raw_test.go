@@ -141,10 +141,10 @@ func TestMoEWaveReduceHCWriteNormDiffAndBenchR9700(t *testing.T) {
 
 		rec.Reset()
 		ctx.RecordBarrierHostToCompute(rec)
-		if err := ctx.RecordDispatch(rec, kGemm, unsafe.Pointer(&pc16), uint64(unsafe.Sizeof(pc16)), (N+127)/128, (M+127)/128, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kGemm, unsafe.Pointer(&pc16), uint64(unsafe.Sizeof(pc16)), hsa.D3((N+127)/128, (M+127)/128, 1)); err != nil {
 			t.Fatal(err)
 		}
-		if err := ctx.RecordDispatch(rec, kGemm, unsafe.Pointer(&pc20), uint64(unsafe.Sizeof(pc20)), (N+127)/128, (M+127)/128, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kGemm, unsafe.Pointer(&pc20), uint64(unsafe.Sizeof(pc20)), hsa.D3((N+127)/128, (M+127)/128, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
@@ -329,15 +329,15 @@ func TestMoEWaveReduceHCWriteNormDiffAndBenchR9700(t *testing.T) {
 
 		rec.Reset()
 		ctx.RecordBarrierHostToCompute(rec)
-		if err := ctx.RecordDispatch(rec, kWR, unsafe.Pointer(&pcWR), uint64(unsafe.Sizeof(pcWR)), 2, T, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kWR, unsafe.Pointer(&pcWR), uint64(unsafe.Sizeof(pcWR)), hsa.D3(2, T, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
-		if err := ctx.RecordDispatch(rec, kHC, unsafe.Pointer(&pcHC), uint64(unsafe.Sizeof(pcHC)), T, 1, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kHC, unsafe.Pointer(&pcHC), uint64(unsafe.Sizeof(pcHC)), hsa.D3(T, 1, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
-		if err := ctx.RecordDispatch(rec, kFused, unsafe.Pointer(&pcFus), uint64(unsafe.Sizeof(pcFus)), T, 1, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kFused, unsafe.Pointer(&pcFus), uint64(unsafe.Sizeof(pcFus)), hsa.D3(T, 1, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
@@ -413,10 +413,10 @@ func TestMoEWaveReduceHCWriteNormDiffAndBenchR9700(t *testing.T) {
 		pc2.Flags = 2 | 1
 		rec.Reset()
 		ctx.RecordBarrierHostToCompute(rec)
-		if err := ctx.RecordDispatch(rec, kWR, unsafe.Pointer(&pc1), uint64(unsafe.Sizeof(pc1)), 2, T, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kWR, unsafe.Pointer(&pc1), uint64(unsafe.Sizeof(pc1)), hsa.D3(2, T, 1)); err != nil {
 			t.Fatal(err)
 		}
-		if err := ctx.RecordDispatch(rec, kWR, unsafe.Pointer(&pc2), uint64(unsafe.Sizeof(pc2)), 2, T, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kWR, unsafe.Pointer(&pc2), uint64(unsafe.Sizeof(pc2)), hsa.D3(2, T, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
@@ -517,17 +517,17 @@ func TestMoEWaveReduceHCWriteNormDiffAndBenchR9700(t *testing.T) {
 		return float64(sum.Microseconds()) / float64(reps) / 1000.0
 	}
 	msRef := timeRec(func() {
-		if err := ctx.RecordDispatch(rec, kWR, unsafe.Pointer(&pcBWR), uint64(unsafe.Sizeof(pcBWR)), 2, BT, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kWR, unsafe.Pointer(&pcBWR), uint64(unsafe.Sizeof(pcBWR)), hsa.D3(2, BT, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
-		if err := ctx.RecordDispatch(rec, kHC, unsafe.Pointer(&pcBHC), uint64(unsafe.Sizeof(pcBHC)), BT, 1, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kHC, unsafe.Pointer(&pcBHC), uint64(unsafe.Sizeof(pcBHC)), hsa.D3(BT, 1, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
 	})
 	msFus := timeRec(func() {
-		if err := ctx.RecordDispatch(rec, kFused, unsafe.Pointer(&pcBFus), uint64(unsafe.Sizeof(pcBFus)), BT, 1, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kFused, unsafe.Pointer(&pcBFus), uint64(unsafe.Sizeof(pcBFus)), hsa.D3(BT, 1, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)

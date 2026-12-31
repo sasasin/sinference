@@ -9,128 +9,12 @@ import "C"
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"unsafe"
 
 	"github.com/sasasin/sinference/internal/rdna4"
 )
-
-// Fence scope constants for AQL and PM4_IB packets.
-const (
-	FenceNone   uint16 = 0
-	FenceAgent  uint16 = 1
-	FenceSystem uint16 = 2
-)
-
-// Hardware AQL queue priority levels (matching hsa_amd_queue_priority_t).
-const (
-	QueuePriorityLow    = 0
-	QueuePriorityNormal = 1
-	QueuePriorityHigh   = 2
-)
-
-// DefaultTimeoutSeconds is the default GPU synchronization timeout.
-const DefaultTimeoutSeconds uint64 = 5
-
-// TimeoutTicks converts seconds to HSA system timestamp ticks.
-const (
-	// MaxWaitTimeoutSeconds caps all GPU hardware signal waits so a GPU hang or
-	// deadlock can never block the host forever.
-	MaxWaitTimeoutSeconds uint64 = 60
-)
-
-// TimeoutTicks converts seconds to HSA system-clock ticks for Signal.WaitZero,
-// clamping 0 or values exceeding MaxWaitTimeoutSeconds to MaxWaitTimeoutSeconds.
-func (c *Context) TimeoutTicks(seconds uint64) uint64 {
-	if seconds == 0 || seconds > MaxWaitTimeoutSeconds {
-		seconds = MaxWaitTimeoutSeconds
-	}
-	freq := c.Info.TimestampFreq
-	if freq == 0 {
-		freq = 1_000_000_000
-	}
-	return seconds * freq
-}
-
-// TimeoutTicksNS converts nanoseconds to bounded finite HSA system-clock ticks
-// (clamped to [1ms, MaxWaitTimeoutSeconds]; 0 defaults to MaxWaitTimeoutSeconds).
-func (c *Context) TimeoutTicksNS(ns uint64) uint64 {
-	const maxNS = MaxWaitTimeoutSeconds * 1_000_000_000
-	if ns == 0 || ns > maxNS {
-		ns = maxNS
-	}
-	freq := c.Info.TimestampFreq
-	if freq == 0 {
-		freq = 1_000_000_000
-	}
-	// Avoid uint64 overflow: split whole seconds and sub-second nanoseconds.
-	secs := ns / 1_000_000_000
-	remNS := ns % 1_000_000_000
-	ticks := secs*freq + (remNS*freq)/1_000_000_000
-	if ticks == 0 {
-		ticks = 1
-	}
-	return ticks
-}
-
-// DefaultSDMAEngine returns a single valid SDMA engine bit (lowest set bit of SDMAEngineMask),
-// or 0 to let ROCr pick automatically.
-func (c *Context) DefaultSDMAEngine() uint32 {
-	m := c.Info.SDMAEngineMask
-	if m == 0 {
-		return 0
-	}
-	return m & -m
-}
-
-// Info describes the discovered AMD HSA GPU environment.
-type Info struct {
-	HSASoPath         string
-	GPUName           string
-	CUCount           uint32
-	WaveSize          uint32
-	MaxQueues         uint32
-	PCIDomain         uint32
-	PCIBDFID          uint32
-	VRAMBytes         uint64
-	TimestampFreq     uint64
-	HasFineVRAM       bool
-	SDMAEngineMask    uint32
-	VRAMAccessFromCPU uint64
-	DRMCardSysfsDir   string // e.g. /sys/class/drm/card1/device
-}
-
-// VRAMBudget reports live VRAM usage from Linux AMDGPU DRM sysfs.
-type VRAMBudget struct {
-	TotalBytes uint64
-	UsedBytes  uint64
-	FreeBytes  uint64
-}
-
-// DispatchTiming holds hardware 10 ns GPU dispatch timestamps.
-type DispatchTiming struct {
-	StartTicks uint64
-	EndTicks   uint64
-	ElapsedUS  float64
-}
-
-// Context manages a live Raw HSA session and GPU resources.
-type Context struct {
-	Info   Info
-	Hook   DispatchHook
-	mu     sync.Mutex
-	closed bool
-
-	queues  [8]*Queue
-	queueMu [8]sync.Mutex
-
-	indirectGateBuf   *Buffer
-	indirectGateAlloc func(gx, gy, gz uint32) uint64
-}
 
 var hsaRuntimeMu sync.Mutex
 
@@ -160,94 +44,6 @@ func NewContext() (*Context, error) {
 	}
 	info.DRMCardSysfsDir = findDRMCardDir(info.PCIDomain, info.PCIBDFID)
 	return &Context{Info: info}, nil
-}
-
-// Close drains active queues (best-effort, bounded) and destroys Context-owned queues.
-// The underlying HSA runtime stays initialized for the process lifetime to avoid unstable repeated init/shutdown.
-func (c *Context) Close() {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return
-	}
-	c.closed = true
-	var qs [len(c.queues)]*Queue
-	for i := range c.queues {
-		qs[i] = c.queues[i]
-		c.queues[i] = nil
-	}
-	c.mu.Unlock()
-
-	// Best-effort drain of each active queue before destroying it so MES/CP
-	// does not receive REMOVE_QUEUE while waves or PM4 IBs are still in flight.
-	for i, q := range qs {
-		if q == nil {
-			continue
-		}
-		if sig, err := c.CreateSignal(1); err == nil {
-			c.queueMu[i].Lock()
-			err = q.EnqueueBarrierAND(nil, sig)
-			c.queueMu[i].Unlock()
-			if err == nil {
-				_ = sig.WaitZero(c.TimeoutTicks(5), true)
-			}
-			sig.Destroy()
-		}
-		c.queueMu[i].Lock()
-		q.Destroy()
-		c.queueMu[i].Unlock()
-	}
-}
-
-func findDRMCardDir(domain, bdfid uint32) string {
-	bus := (bdfid >> 8) & 0xFF
-	dev := (bdfid >> 3) & 0x1F
-	fn := bdfid & 0x7
-	wantSlot := fmt.Sprintf("PCI_SLOT_NAME=%04x:%02x:%02x.%x", domain, bus, dev, fn)
-
-	matches, err := filepath.Glob("/sys/class/drm/card*/device/uevent")
-	if err != nil {
-		return ""
-	}
-	for _, uev := range matches {
-		b, err := os.ReadFile(uev)
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(b), "\n") {
-			if strings.TrimSpace(line) == wantSlot {
-				return filepath.Dir(uev)
-			}
-		}
-	}
-	return ""
-}
-
-// QueryVRAMBudget reads live total/used VRAM from Linux AMDGPU DRM sysfs.
-func (c *Context) QueryVRAMBudget() (VRAMBudget, error) {
-	if c.Info.DRMCardSysfsDir == "" {
-		return VRAMBudget{}, fmt.Errorf("hsa.QueryVRAMBudget: DRM sysfs device directory not found")
-	}
-	readU64 := func(name string) (uint64, error) {
-		b, err := os.ReadFile(filepath.Join(c.Info.DRMCardSysfsDir, name))
-		if err != nil {
-			return 0, err
-		}
-		return strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
-	}
-	total, err := readU64("mem_info_vram_total")
-	if err != nil {
-		return VRAMBudget{}, err
-	}
-	used, err := readU64("mem_info_vram_used")
-	if err != nil {
-		return VRAMBudget{}, err
-	}
-	var free uint64
-	if total > used {
-		free = total - used
-	}
-	return VRAMBudget{TotalBytes: total, UsedBytes: used, FreeBytes: free}, nil
 }
 
 // =========================================================================
@@ -777,33 +573,24 @@ func (q *Queue) SetCUMask(cuMask []uint32) error {
 }
 
 // DispatchAQLAsync enqueues a single AQL kernel dispatch packet and rings the doorbell.
-// Note: gridX/Y/Z are TOTAL WORK-ITEMS (workgroups * wgSize), matching HSA AQL convention.
-func (q *Queue) DispatchAQLAsync(
-	k *Kernel,
-	gridX, gridY, gridZ uint32,
-	wgX, wgY, wgZ uint16,
-	ldsBytes uint32,
-	kernarg unsafe.Pointer,
-	barrier bool,
-	acq, rel uint16,
-	compSig *Signal,
-) error {
+// Note: grid is TOTAL WORK-ITEMS (workgroups * wgSize), matching HSA AQL convention.
+func (q *Queue) DispatchAQLAsync(k *Kernel, grid, wg Dim3, kernarg unsafe.Pointer, opts AQLDispatchOpts) error {
 	if k.DirectUserSGPR > 0 {
 		return fmt.Errorf("hsa.DispatchAQLAsync(%s): DirectUserSGPR=%d kernels require PM4_IB (PM4Recorder)", k.Name, k.DirectUserSGPR)
 	}
 	b := 0
-	if barrier {
+	if opts.Barrier {
 		b = 1
 	}
 	var sh uint64
-	if compSig != nil {
-		sh = compSig.handle
+	if opts.CompSig != nil {
+		sh = opts.CompSig.handle
 	}
 	if C.hsa_rt_dispatch_aql_async(
 		q.ptr, C.uint64_t(k.KernelObject),
-		C.uint32_t(gridX), C.uint32_t(gridY), C.uint32_t(gridZ),
-		C.uint16_t(wgX), C.uint16_t(wgY), C.uint16_t(wgZ),
-		C.uint32_t(ldsBytes), kernarg, C.int(b), C.uint16_t(acq), C.uint16_t(rel),
+		C.uint32_t(grid.X), C.uint32_t(grid.Y), C.uint32_t(grid.Z),
+		C.uint16_t(wg.X), C.uint16_t(wg.Y), C.uint16_t(wg.Z),
+		C.uint32_t(opts.LDSBytes), kernarg, C.int(b), C.uint16_t(opts.Acq), C.uint16_t(opts.Rel),
 		C.uint64_t(sh),
 	) != 0 {
 		return fmt.Errorf("hsa.DispatchAQLAsync failed")
@@ -812,16 +599,11 @@ func (q *Queue) DispatchAQLAsync(
 }
 
 // DispatchAQLSync enqueues an AQL kernel dispatch and waits for completion.
-func (q *Queue) DispatchAQLSync(
-	k *Kernel,
-	gridX, gridY, gridZ uint32,
-	wgX, wgY, wgZ uint16,
-	ldsBytes uint32,
-	kernarg unsafe.Pointer,
-	acq, rel uint16,
-) (DispatchTiming, error) {
+func (q *Queue) DispatchAQLSync(k *Kernel, grid, wg Dim3, kernarg unsafe.Pointer, opts AQLDispatchOpts) (DispatchTiming, error) {
 	q.sig.StoreRelease(1)
-	if err := q.DispatchAQLAsync(k, gridX, gridY, gridZ, wgX, wgY, wgZ, ldsBytes, kernarg, true, acq, rel, q.sig); err != nil {
+	opts.Barrier = true
+	opts.CompSig = q.sig
+	if err := q.DispatchAQLAsync(k, grid, wg, kernarg, opts); err != nil {
 		return DispatchTiming{}, err
 	}
 	if err := q.sig.WaitZero(q.ctx.TimeoutTicks(DefaultTimeoutSeconds), true); err != nil {
@@ -885,35 +667,28 @@ func (q *Queue) DispatchPM4IBSync(ibPtr unsafe.Pointer, ibDwords uint32, acq, re
 
 // SDMACopyAsync launches an asynchronous SDMA engine transfer (H2D, D2H, or D2D)
 // that overlaps concurrently with compute queues.
-func (c *Context) SDMACopyAsync(
-	dst unsafe.Pointer, dstIsGPU bool,
-	src unsafe.Pointer, srcIsGPU bool,
-	bytes uint64,
-	engineMask uint32,
-	deps []*Signal,
-	compSig *Signal,
-) error {
+func (c *Context) SDMACopyAsync(dst, src unsafe.Pointer, bytes uint64, opts SDMACopyOpts) error {
 	dg, sg := 0, 0
-	if dstIsGPU {
+	if opts.DstIsGPU {
 		dg = 1
 	}
-	if srcIsGPU {
+	if opts.SrcIsGPU {
 		sg = 1
 	}
 	var dh [8]C.uint64_t
-	if len(deps) > len(dh) {
+	if len(opts.Deps) > len(dh) {
 		return fmt.Errorf("hsa.SDMACopyAsync: max %d dep signals", len(dh))
 	}
-	for i, s := range deps {
+	for i, s := range opts.Deps {
 		dh[i] = C.uint64_t(s.handle)
 	}
 	var depPtr *C.uint64_t
-	if len(deps) > 0 {
+	if len(opts.Deps) > 0 {
 		depPtr = &dh[0]
 	}
 	rc := C.hsa_rt_sdma_copy_async(
 		dst, C.int(dg), src, C.int(sg), C.size_t(bytes),
-		C.uint32_t(engineMask), depPtr, C.int(len(deps)), C.uint64_t(compSig.handle),
+		C.uint32_t(opts.EngineMask), depPtr, C.int(len(opts.Deps)), C.uint64_t(opts.CompSig.handle),
 	)
 	if rc != 0 {
 		return fmt.Errorf("hsa.SDMACopyAsync: rc=0x%x", uint32(rc))
@@ -928,7 +703,7 @@ func (c *Context) SDMACopySync(dst unsafe.Pointer, dstIsGPU bool, src unsafe.Poi
 		return err
 	}
 	defer sig.Destroy()
-	if err := c.SDMACopyAsync(dst, dstIsGPU, src, srcIsGPU, bytes, engineMask, nil, sig); err != nil {
+	if err := c.SDMACopyAsync(dst, src, bytes, SDMACopyOpts{DstIsGPU: dstIsGPU, SrcIsGPU: srcIsGPU, EngineMask: engineMask, CompSig: sig}); err != nil {
 		return err
 	}
 	if err := sig.WaitZero(c.TimeoutTicks(DefaultTimeoutSeconds), true); err != nil {

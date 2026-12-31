@@ -190,69 +190,82 @@ func (r *Ring) ReadBatch(reqs []ReadReq) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	sqeSlice := unsafe.Slice((*ioUringSQE)(unsafe.Pointer(&r.sqes[0])), r.entries)
 	maxBatch := int(r.entries)
 	for base := 0; base < len(reqs); base += maxBatch {
 		end := min(base+maxBatch, len(reqs))
-		n := end - base
-
-		tail := atomic.LoadUint32(r.sqTail)
-		for i := range n {
-			idx := (tail + uint32(i)) & r.sqMask
-			sqe := &sqeSlice[idx]
-			*sqe = ioUringSQE{
-				opcode:   ioringOpRead,
-				fd:       int32(reqs[base+i].FD),
-				off:      reqs[base+i].Offset,
-				addr:     uint64(uintptr(unsafe.Pointer(&reqs[base+i].Buf[0]))),
-				len:      uint32(len(reqs[base+i].Buf)),
-				userData: uint64(i),
-			}
-			r.sqArray[idx] = idx
-		}
-		atomic.StoreUint32(r.sqTail, tail+uint32(n))
-
-		submitted := uint32(0)
-		done := 0
-		for done < n {
-			toSubmit := uint32(n) - submitted
-			minComplete := uint32(n - done)
-			ret, _, errno := syscall.Syscall6(
-				sysIOUringEnter,
-				uintptr(r.fd),
-				uintptr(toSubmit),
-				uintptr(minComplete),
-				uintptr(ioringEnterGetEvents),
-				0, 0,
-			)
-			if errno != 0 {
-				if errno == syscall.EINTR {
-					continue
-				}
-				return fmt.Errorf("io_uring_enter failed: %w", errno)
-			}
-			if toSubmit > 0 && ret > 0 {
-				if uint32(ret) >= toSubmit {
-					submitted = uint32(n)
-				} else {
-					submitted += uint32(ret)
-				}
-			}
-			head := atomic.LoadUint32(r.cqHead)
-			cTail := atomic.LoadUint32(r.cqTail)
-			for head != cTail {
-				cqe := r.cqes[head&r.cqMask]
-				head++
-				done++
-				if cqe.res < 0 {
-					atomic.StoreUint32(r.cqHead, head)
-					return fmt.Errorf("io_uring read req[%d] failed: errno=%d", cqe.userData, -cqe.res)
-				}
-			}
-			atomic.StoreUint32(r.cqHead, head)
+		r.enqueueSQEs(reqs[base:end])
+		if err := r.submitAndDrainCQEs(end - base); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (r *Ring) enqueueSQEs(batch []ReadReq) {
+	sqeSlice := unsafe.Slice((*ioUringSQE)(unsafe.Pointer(&r.sqes[0])), r.entries)
+	tail := atomic.LoadUint32(r.sqTail)
+	for i, req := range batch {
+		idx := (tail + uint32(i)) & r.sqMask
+		sqeSlice[idx] = ioUringSQE{
+			opcode:   ioringOpRead,
+			fd:       int32(req.FD),
+			off:      req.Offset,
+			addr:     uint64(uintptr(unsafe.Pointer(&req.Buf[0]))),
+			len:      uint32(len(req.Buf)),
+			userData: uint64(i),
+		}
+		r.sqArray[idx] = idx
+	}
+	atomic.StoreUint32(r.sqTail, tail+uint32(len(batch)))
+}
+
+func (r *Ring) submitAndDrainCQEs(n int) error {
+	submitted := uint32(0)
+	done := 0
+	for done < n {
+		toSubmit := uint32(n) - submitted
+		minComplete := uint32(n - done)
+		ret, _, errno := syscall.Syscall6(
+			sysIOUringEnter,
+			uintptr(r.fd),
+			uintptr(toSubmit),
+			uintptr(minComplete),
+			uintptr(ioringEnterGetEvents),
+			0, 0,
+		)
+		if errno != 0 {
+			if errno == syscall.EINTR {
+				continue
+			}
+			return fmt.Errorf("io_uring_enter failed: %w", errno)
+		}
+		if toSubmit > 0 && ret > 0 {
+			submitted = min(submitted+uint32(ret), uint32(n))
+		}
+		drained, err := r.drainCQEs()
+		done += drained
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Ring) drainCQEs() (int, error) {
+	head := atomic.LoadUint32(r.cqHead)
+	cTail := atomic.LoadUint32(r.cqTail)
+	drained := 0
+	for head != cTail {
+		cqe := r.cqes[head&r.cqMask]
+		head++
+		drained++
+		if cqe.res < 0 {
+			atomic.StoreUint32(r.cqHead, head)
+			return drained, fmt.Errorf("io_uring read req[%d] failed: errno=%d", cqe.userData, -cqe.res)
+		}
+	}
+	atomic.StoreUint32(r.cqHead, head)
+	return drained, nil
 }
 
 // OpenDirect opens a file read-only with O_DIRECT (falling back to regular open if filesystem rejects O_DIRECT).

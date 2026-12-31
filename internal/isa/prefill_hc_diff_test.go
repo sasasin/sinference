@@ -90,13 +90,13 @@ func TestPrefillHCRawVsIRBitExact(t *testing.T) {
 	pcRaw := FusedHCUpMixQuant256PushConst{LoAddr: bLo.Addr, WUpAddr: bWUp.Addr, XNF16Addr: bXN.Addr, XOutAddr: bXOutRaw.Addr, XS8Addr: bXS8Raw.Addr, XScaleAddr: bXScRaw.Addr, T: T}
 
 	rec.Reset()
-	_ = rec.DispatchDirectArgs(kIR, 256, 1, 1, D/256, (T+31)/32, 1, unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)))
+	_ = rec.DispatchDirectArgs(kIR, hsa.D3(256, 1, 1), hsa.D3(D/256, (T+31)/32, 1), unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)))
 	_ = rec.Upload()
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatal(err)
 	}
 	rec.Reset()
-	_ = rec.DispatchDirectArgs(kRaw, 512, 1, 1, D/256, (T+127)/128, 1, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
+	_ = rec.DispatchDirectArgs(kRaw, hsa.D3(512, 1, 1), hsa.D3(D/256, (T+127)/128, 1), unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
 	_ = rec.Upload()
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatal(err)
@@ -171,13 +171,13 @@ func TestPrefillHCRawVsIRBitExact(t *testing.T) {
 		pcIR2 := FusedHCUpMixQuant256PushConst{LoAddr: bLo2.Addr, WUpAddr: bWUp.Addr, XNF16Addr: bXN2.Addr, XOutAddr: bXOutIR2.Addr, XS8Addr: bXS8IR2.Addr, XScaleAddr: bXScIR2.Addr, T: T2}
 		pcRaw2 := FusedHCUpMixQuant256PushConst{LoAddr: bLo2.Addr, WUpAddr: bWUp.Addr, XNF16Addr: bXN2.Addr, XOutAddr: bXOutRaw2.Addr, XS8Addr: bXS8Raw2.Addr, XScaleAddr: bXScRaw2.Addr, T: T2}
 		rec.Reset()
-		_ = rec.DispatchDirectArgs(kIR, 256, 1, 1, D/256, (T2+31)/32, 1, unsafe.Pointer(&pcIR2), uint64(unsafe.Sizeof(pcIR2)))
+		_ = rec.DispatchDirectArgs(kIR, hsa.D3(256, 1, 1), hsa.D3(D/256, (T2+31)/32, 1), unsafe.Pointer(&pcIR2), uint64(unsafe.Sizeof(pcIR2)))
 		_ = rec.Upload()
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = rec.DispatchDirectArgs(kRaw, 512, 1, 1, D/256, (T2+127)/128, 1, unsafe.Pointer(&pcRaw2), uint64(unsafe.Sizeof(pcRaw2)))
+		_ = rec.DispatchDirectArgs(kRaw, hsa.D3(512, 1, 1), hsa.D3(D/256, (T2+127)/128, 1), unsafe.Pointer(&pcRaw2), uint64(unsafe.Sizeof(pcRaw2)))
 		_ = rec.Upload()
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)

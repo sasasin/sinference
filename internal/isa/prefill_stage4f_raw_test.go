@@ -118,13 +118,13 @@ func TestPrefillStage4FRawVsIR(t *testing.T) {
 			gy := (tc.M + 127) / 128
 
 			rec.Reset()
-			_ = rec.DispatchDirectArgs(kIR, 256, 1, 1, gx, gy, 1, unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)))
+			_ = rec.DispatchDirectArgs(kIR, hsa.D3(256, 1, 1), hsa.D3(gx, gy, 1), unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)))
 			_ = rec.Upload()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)
 			}
 			rec.Reset()
-			_ = rec.DispatchDirectArgs(kRaw, 256, 1, 1, gx, gy, 1, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
+			_ = rec.DispatchDirectArgs(kRaw, hsa.D3(256, 1, 1), hsa.D3(gx, gy, 1), unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
 			_ = rec.Upload()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)
@@ -238,13 +238,13 @@ func TestPrefillStage4FRawVsIR(t *testing.T) {
 			pcRaw := MoEWaveReduceQ16PushConst{SrcAddr: bSrc.Addr, DstAddr: bDstRaw.Addr, TokOffAddr: bTokOff.Addr, RowAddr: bRows.Addr, WtAddr: bWts.Addr, DmQ16Addr: bQ16Raw.Addr, DmQ16ScAddr: bScRaw.Addr, UCount: UCount, Cols: Cols, Flags: flags}
 
 			rec.Reset()
-			_ = rec.DispatchDirectArgs(kIR, 160, 1, 1, 2, UCount, 1, unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)))
+			_ = rec.DispatchDirectArgs(kIR, hsa.D3(160, 1, 1), hsa.D3(2, UCount, 1), unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)))
 			_ = rec.Upload()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)
 			}
 			rec.Reset()
-			_ = rec.DispatchDirectArgs(kRaw, 160, 1, 1, 2, UCount, 1, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
+			_ = rec.DispatchDirectArgs(kRaw, hsa.D3(160, 1, 1), hsa.D3(2, UCount, 1), unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
 			_ = rec.Upload()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)
@@ -387,13 +387,13 @@ func TestPrefillStage4FRawVsIR(t *testing.T) {
 			}
 
 			rec.Reset()
-			_ = rec.DispatchDirectArgs(kIR, 160, 1, 1, T, 1, 1, unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)))
+			_ = rec.DispatchDirectArgs(kIR, hsa.D3(160, 1, 1), hsa.D3(T, 1, 1), unsafe.Pointer(&pcIR), uint64(unsafe.Sizeof(pcIR)))
 			_ = rec.Upload()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)
 			}
 			rec.Reset()
-			_ = rec.DispatchDirectArgs(kRaw, 160, 1, 1, T, 1, 1, unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
+			_ = rec.DispatchDirectArgs(kRaw, hsa.D3(160, 1, 1), hsa.D3(T, 1, 1), unsafe.Pointer(&pcRaw), uint64(unsafe.Sizeof(pcRaw)))
 			_ = rec.Upload()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)

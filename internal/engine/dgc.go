@@ -94,7 +94,7 @@ func (e *Engine) ensureDGCCommitSession(st *SessionState) {
 		PendingAddr: st.plePendingBuf.Addr,
 		BatchT:      1,
 	}
-	if ptr, err := rec.DispatchDirectArgsPtr(e.pipePLECommit, e.pipePLECommit.LocalX, 1, 1, uint32(cfg.HCD/128), 1, 1, unsafe.Pointer(&pcPLE), uint64(unsafe.Sizeof(pcPLE))); err == nil {
+	if ptr, err := rec.DispatchDirectArgsPtr(e.pipePLECommit, hsa.D3(e.pipePLECommit.LocalX, 1, 1), hsa.D3(uint32(cfg.HCD/128), 1, 1), unsafe.Pointer(&pcPLE), uint64(unsafe.Sizeof(pcPLE))); err == nil {
 		d.kPatchPtrs = append(d.kPatchPtrs, (*uint32)(unsafe.Add(ptr, unsafe.Offsetof(pcPLE.BatchT))))
 	}
 
@@ -109,7 +109,7 @@ func (e *Engine) ensureDGCCommitSession(st *SessionState) {
 			Channels:  uint32(cfg.HCD),
 			BatchT:    1,
 		}
-		if ptr, err := rec.DispatchDirectArgsPtr(e.pipeGDNConvCom, e.pipeGDNConvCom.LocalX, 1, 1, uint32(cfg.HCD/128), 1, 1, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv))); err == nil {
+		if ptr, err := rec.DispatchDirectArgsPtr(e.pipeGDNConvCom, hsa.D3(e.pipeGDNConvCom.LocalX, 1, 1), hsa.D3(uint32(cfg.HCD/128), 1, 1), unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv))); err == nil {
 			d.kPatchPtrs = append(d.kPatchPtrs, (*uint32)(unsafe.Add(ptr, unsafe.Offsetof(pcConv.BatchT))))
 		}
 
@@ -122,7 +122,7 @@ func (e *Engine) ensureDGCCommitSession(st *SessionState) {
 		pcCom.StateAddr = st.gdnStateBufs[l].Addr
 		pcCom.LogAddr = e.scGDNLog[gIdx].Addr
 		pcCom.AcceptedK = 1
-		if ptr, err := rec.DispatchDirectArgsPtr(e.pipeGDNStateCom, e.pipeGDNStateCom.LocalX, 1, 1, uint32(cfg.SSMTimeRank), 4, 1, unsafe.Pointer(&pcCom), 24); err == nil {
+		if ptr, err := rec.DispatchDirectArgsPtr(e.pipeGDNStateCom, hsa.D3(e.pipeGDNStateCom.LocalX, 1, 1), hsa.D3(uint32(cfg.SSMTimeRank), 4, 1), unsafe.Pointer(&pcCom), 24); err == nil {
 			d.kPatchPtrs = append(d.kPatchPtrs, (*uint32)(unsafe.Add(ptr, unsafe.Offsetof(pcCom.AcceptedK))))
 		}
 	}

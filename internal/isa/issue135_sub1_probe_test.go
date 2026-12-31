@@ -220,7 +220,7 @@ func TestProbeIssue135Sub1_Interleave(t *testing.T) {
 				if c.set {
 					rec.SetDispatchInterleave(c.ilv, c.is2D, c.order)
 				}
-				_ = ctx.RecordDispatch(rec, kProd256, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), 2, 2, 1)
+				_ = ctx.RecordDispatch(rec, kProd256, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(2, 2, 1))
 				if c.set {
 					rec.ResetDispatchInterleave()
 				}
@@ -244,7 +244,7 @@ func TestProbeIssue135Sub1_Interleave(t *testing.T) {
 			M: 18432, N: 10240, K: 2560, Scale: 1.0,
 		}
 		benchPM4(t, ctx, q, rec, tsPool, func() {
-			_ = ctx.RecordDispatch(rec, kProd256, unsafe.Pointer(&pcWarm), uint64(unsafe.Sizeof(pcWarm)), 80, 144, 1)
+			_ = ctx.RecordDispatch(rec, kProd256, unsafe.Pointer(&pcWarm), uint64(unsafe.Sizeof(pcWarm)), hsa.D3(80, 144, 1))
 		}, 12, 1)
 	}
 
@@ -272,7 +272,7 @@ func TestProbeIssue135Sub1_Interleave(t *testing.T) {
 				if c.set {
 					rec.SetDispatchInterleave(c.ilv, c.is2D, c.order)
 				}
-				_ = ctx.RecordDispatch(rec, kProd256, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), gx, gy, 1)
+				_ = ctx.RecordDispatch(rec, kProd256, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(gx, gy, 1))
 				if c.set {
 					rec.ResetDispatchInterleave()
 				}
@@ -383,7 +383,7 @@ func TestProbeIssue135Sub1_ResourceLimits(t *testing.T) {
 			lim := hsa.MakeResourceLimits(lc.wavesSH, lc.tgPerCU)
 			minUS, medUS := benchPM4(t, ctx, q, rec, tsPool, func() {
 				rec.SetResourceLimits(lim)
-				_ = ctx.RecordDispatch(rec, kProd256, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), gx, gy, 1)
+				_ = ctx.RecordDispatch(rec, kProd256, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(gx, gy, 1))
 				rec.SetResourceLimits(0)
 			}, 2, 7)
 			if baseMed == 0 {
@@ -416,7 +416,7 @@ func TestProbeIssue135Sub1_ResourceLimits(t *testing.T) {
 			lim := hsa.MakeResourceLimits(lc.wavesSH, lc.tgPerCU)
 			minUS, medUS := benchPM4(t, ctx, q, rec, tsPool, func() {
 				rec.SetResourceLimits(lim)
-				_ = ctx.RecordDispatch(rec, mk.kern, unsafe.Pointer(&mvPC), uint64(unsafe.Sizeof(mvPC)), mk.gx, 1, 1)
+				_ = ctx.RecordDispatch(rec, mk.kern, unsafe.Pointer(&mvPC), uint64(unsafe.Sizeof(mvPC)), hsa.D3(mk.gx, 1, 1))
 				rec.SetResourceLimits(0)
 			}, 3, 15)
 			if baseMed == 0 {
@@ -518,7 +518,7 @@ func TestProbeIssue135Sub1_TemporalHints(t *testing.T) {
 		var baseMed float64
 		for i, p := range thPairs {
 			minUS, medUS := benchPM4(t, ctx, q, rec, tsPool, func() {
-				_ = ctx.RecordDispatch(rec, gemmKerns[i], unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), gx, gy, 1)
+				_ = ctx.RecordDispatch(rec, gemmKerns[i], unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(gx, gy, 1))
 			}, 2, 7)
 			if baseMed == 0 {
 				baseMed = medUS
@@ -556,7 +556,7 @@ func TestProbeIssue135Sub1_TemporalHints(t *testing.T) {
 			t.Fatalf("LoadSpec Q6K: %v", err)
 		}
 		minUS, medUS := benchPM4(t, ctx, q, rec, tsPool, func() {
-			_ = ctx.RecordDispatch(rec, k, unsafe.Pointer(&mvPC), uint64(unsafe.Sizeof(mvPC)), (mvN+15)/16, 1, 1)
+			_ = ctx.RecordDispatch(rec, k, unsafe.Pointer(&mvPC), uint64(unsafe.Sizeof(mvPC)), hsa.D3((mvN+15)/16, 1, 1))
 		}, 3, 15)
 		k.Destroy()
 		if baseQ6K == 0 {
@@ -579,7 +579,7 @@ func TestProbeIssue135Sub1_TemporalHints(t *testing.T) {
 			t.Fatalf("LoadSpec Q6K_Coop: %v", err)
 		}
 		minUS, medUS := benchPM4(t, ctx, q, rec, tsPool, func() {
-			_ = ctx.RecordDispatch(rec, k, unsafe.Pointer(&coopPC), uint64(unsafe.Sizeof(coopPC)), (mvN+15)/16, 1, 1)
+			_ = ctx.RecordDispatch(rec, k, unsafe.Pointer(&coopPC), uint64(unsafe.Sizeof(coopPC)), hsa.D3((mvN+15)/16, 1, 1))
 		}, 3, 15)
 		k.Destroy()
 		if baseQ6KC == 0 {
@@ -607,7 +607,7 @@ func TestProbeIssue135Sub1_TemporalHints(t *testing.T) {
 			t.Fatalf("LoadSpec Q8_B1: %v", err)
 		}
 		minUS, medUS := benchPM4(t, ctx, q, rec, tsPool, func() {
-			_ = ctx.RecordDispatch(rec, k, unsafe.Pointer(&mvPC), uint64(unsafe.Sizeof(mvPC)), (mvN+7)/8, 1, 1)
+			_ = ctx.RecordDispatch(rec, k, unsafe.Pointer(&mvPC), uint64(unsafe.Sizeof(mvPC)), hsa.D3((mvN+7)/8, 1, 1))
 		}, 3, 15)
 		k.Destroy()
 		if baseQ8 == 0 {
@@ -702,7 +702,7 @@ func TestProbeIssue135Sub1_Verify(t *testing.T) {
 			M: 18432, N: 10240, K: 2560, Scale: 1.0,
 		}
 		benchPM4(t, ctx, q, rec, tsPool, func() {
-			_ = ctx.RecordDispatch(rec, kProdRT, unsafe.Pointer(&pcW), uint64(unsafe.Sizeof(pcW)), 80, 144, 1)
+			_ = ctx.RecordDispatch(rec, kProdRT, unsafe.Pointer(&pcW), uint64(unsafe.Sizeof(pcW)), hsa.D3(80, 144, 1))
 		}, 10, 1)
 	}
 
@@ -769,7 +769,7 @@ func TestProbeIssue135Sub1_Verify(t *testing.T) {
 				if c.hasI {
 					rec.SetDispatchInterleave(c.ilv, c.is2D, c.order)
 				}
-				_ = ctx.RecordDispatch(rec, c.kern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), gx, gy, 1)
+				_ = ctx.RecordDispatch(rec, c.kern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(gx, gy, 1))
 				if c.hasI {
 					rec.ResetDispatchInterleave()
 				}
@@ -808,10 +808,10 @@ func TestProbeIssue135Sub1_Verify(t *testing.T) {
 				wAddr := wRing.Addr + uint64(sl)*slotBytes
 				if isCoop {
 					pc := MatVecCoopPushConst{WAddr: wAddr, XAddr: mvX.Addr, YAddr: mvY.Addr, Rows: mvN, Cols: mvK, Scale: 1.0, BatchT: 4}
-					_ = ctx.RecordDispatch(rec, kern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), gx, 1, 1)
+					_ = ctx.RecordDispatch(rec, kern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(gx, 1, 1))
 				} else {
 					pc := MatVecPushConst{WAddr: wAddr, XAddr: mvX.Addr, YAddr: mvY.Addr, Rows: mvN, Cols: mvK, Scale: 1.0}
-					_ = ctx.RecordDispatch(rec, kern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), gx, 1, 1)
+					_ = ctx.RecordDispatch(rec, kern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(gx, 1, 1))
 				}
 				ctx.RecordWriteTimestamp(rec, tsPool, uint32(sl*2+1))
 				rec.CSPartialFlush()
@@ -973,7 +973,7 @@ func TestProbeIssue135Sub1_DeepDive(t *testing.T) {
 		M: 18432, N: 10240, K: 2560, Scale: 1.0,
 	}
 	benchPM4(t, ctx, q, rec, tsPool, func() {
-		_ = ctx.RecordDispatch(rec, kProd, unsafe.Pointer(&pcG), uint64(unsafe.Sizeof(pcG)), 80, 144, 1)
+		_ = ctx.RecordDispatch(rec, kProd, unsafe.Pointer(&pcG), uint64(unsafe.Sizeof(pcG)), hsa.D3(80, 144, 1))
 	}, 10, 1)
 
 	wVals := []uint32{0, 128, 160, 192, 208, 224, 232, 240, 256, 288, 320, 512, 1023}
@@ -990,7 +990,7 @@ func TestProbeIssue135Sub1_DeepDive(t *testing.T) {
 			if wVals[ci] != 0 {
 				rec.SetResourceLimits(lim)
 			}
-			_ = ctx.RecordDispatch(rec, kProd, unsafe.Pointer(&pcG), uint64(unsafe.Sizeof(pcG)), 80, 144, 1)
+			_ = ctx.RecordDispatch(rec, kProd, unsafe.Pointer(&pcG), uint64(unsafe.Sizeof(pcG)), hsa.D3(80, 144, 1))
 			if wVals[ci] != 0 {
 				rec.SetResourceLimits(0)
 			}
@@ -1022,7 +1022,7 @@ func TestProbeIssue135Sub1_DeepDive(t *testing.T) {
 			for sl := range nSlots {
 				ctx.RecordWriteTimestamp(rec, tsPool, uint32(sl*2))
 				pc := MatVecPushConst{WAddr: wRing.Addr + uint64(sl)*slotBytes, XAddr: mvX.Addr, YAddr: mvY.Addr, Rows: mvN, Cols: mvK, Scale: 1.0}
-				_ = ctx.RecordDispatch(rec, kern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), gx, 1, 1)
+				_ = ctx.RecordDispatch(rec, kern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(gx, 1, 1))
 				ctx.RecordWriteTimestamp(rec, tsPool, uint32(sl*2+1))
 				rec.CSPartialFlush()
 			}

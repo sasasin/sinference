@@ -78,14 +78,14 @@ func TestHSARuntimePrimitivesR9700(t *testing.T) {
 
 	ctx.BeginCmd(rec)
 	ctx.RecordWriteTimestamp(rec, tsPool, 0)
-	if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&args1), 16, 1, 1, 1); err != nil {
+	if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&args1), 16, D3(1, 1, 1)); err != nil {
 		t.Fatal(err)
 	}
 	ctx.RecordBarrierHostToCompute(rec)
 	if err := ctx.RecordWaitEventHost(rec, ev); err != nil {
 		t.Fatal(err)
 	}
-	if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&args2), 16, 1, 1, 1); err != nil {
+	if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&args2), 16, D3(1, 1, 1)); err != nil {
 		t.Fatal(err)
 	}
 	ctx.RecordWriteTimestamp(rec, tsPool, 1)
@@ -134,7 +134,7 @@ func TestHSARuntimePrimitivesR9700(t *testing.T) {
 	// Write > 4096 bytes of kernargs (> 64 dispatches) to exercise auto-grow across 80 distinct slots!
 	for i := range uint32(80) {
 		arg := writeArgs{Dst: outBuf.Addr + 8 + uint64(i)*4, Val: 0x3000 + i}
-		if err := ctx.RecordDispatch(rec2, k, unsafe.Pointer(&arg), 16, 1, 1, 1); err != nil {
+		if err := ctx.RecordDispatch(rec2, k, unsafe.Pointer(&arg), 16, D3(1, 1, 1)); err != nil {
 			t.Fatalf("auto-grow dispatch %d: %v", i, err)
 		}
 	}
@@ -341,7 +341,7 @@ func TestTimelineMultiGoroutineMultiQueueRace(t *testing.T) {
 				args := writeArgs{Dst: outBuf.Addr + uint64(slotIdx)*4, Val: want}
 
 				ctx.BeginCmd(rec)
-				if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&args), 16, 1, 1, 1); err != nil {
+				if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&args), 16, D3(1, 1, 1)); err != nil {
 					errCh <- err
 					return
 				}

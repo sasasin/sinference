@@ -176,7 +176,7 @@ func TestProbeIssue135Sub6_HSAFillAndBatchCopy(t *testing.T) {
 				sig.StoreRelease(int64(n))
 				t1 := time.Now()
 				for i := range n {
-					if err := ctx.SDMACopyAsync(dsts[i], true, srcs[i], false, sizes[i], eng, nil, sig); err != nil {
+					if err := ctx.SDMACopyAsync(dsts[i], srcs[i], sizes[i], SDMACopyOpts{DstIsGPU: true, EngineMask: eng, CompSig: sig}); err != nil {
 						t.Fatal(err)
 					}
 				}

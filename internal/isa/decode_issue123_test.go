@@ -145,11 +145,11 @@ func TestIssue123GDNConvRecDiffAndBench(t *testing.T) {
 			OutAddr: bOut0.Addr, BatchT: tc.T, CommitMode: tc.commitMode,
 		}
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(kConvL2, 128, 1, 1, C/128, 1, 1, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv))); err != nil {
+		if err := rec.DispatchDirectArgs(kConvL2, hsa.D3(128, 1, 1), hsa.D3(C/128, 1, 1), unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv))); err != nil {
 			t.Fatal(err)
 		}
 		rec.BarrierCompute(true)
-		if err := rec.DispatchDirectArgs(kRec, 512, 1, 1, nHeads, 1, 1, unsafe.Pointer(&pcRec), uint64(unsafe.Sizeof(pcRec))); err != nil {
+		if err := rec.DispatchDirectArgs(kRec, hsa.D3(512, 1, 1), hsa.D3(nHeads, 1, 1), unsafe.Pointer(&pcRec), uint64(unsafe.Sizeof(pcRec))); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
@@ -166,7 +166,7 @@ func TestIssue123GDNConvRecDiffAndBench(t *testing.T) {
 			BatchT: tc.T, CommitMode: tc.commitMode,
 		}
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(kFused, 512, 1, 1, nHeads, 1, 1, unsafe.Pointer(&pcFused), uint64(unsafe.Sizeof(pcFused))); err != nil {
+		if err := rec.DispatchDirectArgs(kFused, hsa.D3(512, 1, 1), hsa.D3(nHeads, 1, 1), unsafe.Pointer(&pcFused), uint64(unsafe.Sizeof(pcFused))); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
@@ -250,9 +250,9 @@ func TestIssue123GDNConvRecDiffAndBench(t *testing.T) {
 		// Warmup & time unfused
 		rec.Reset()
 		for range 10 {
-			_ = rec.DispatchDirectArgs(kConvL2, 128, 1, 1, C/128, 1, 1, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)))
+			_ = rec.DispatchDirectArgs(kConvL2, hsa.D3(128, 1, 1), hsa.D3(C/128, 1, 1), unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)))
 			rec.BarrierCompute(true)
-			_ = rec.DispatchDirectArgs(kRec, 512, 1, 1, nHeads, 1, 1, unsafe.Pointer(&pcRec), uint64(unsafe.Sizeof(pcRec)))
+			_ = rec.DispatchDirectArgs(kRec, hsa.D3(512, 1, 1), hsa.D3(nHeads, 1, 1), unsafe.Pointer(&pcRec), uint64(unsafe.Sizeof(pcRec)))
 			rec.BarrierCompute(true)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
@@ -260,9 +260,9 @@ func TestIssue123GDNConvRecDiffAndBench(t *testing.T) {
 		}
 		rec.Reset()
 		for range iters {
-			_ = rec.DispatchDirectArgs(kConvL2, 128, 1, 1, C/128, 1, 1, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)))
+			_ = rec.DispatchDirectArgs(kConvL2, hsa.D3(128, 1, 1), hsa.D3(C/128, 1, 1), unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)))
 			rec.BarrierCompute(true)
-			_ = rec.DispatchDirectArgs(kRec, 512, 1, 1, nHeads, 1, 1, unsafe.Pointer(&pcRec), uint64(unsafe.Sizeof(pcRec)))
+			_ = rec.DispatchDirectArgs(kRec, hsa.D3(512, 1, 1), hsa.D3(nHeads, 1, 1), unsafe.Pointer(&pcRec), uint64(unsafe.Sizeof(pcRec)))
 			rec.BarrierCompute(true)
 		}
 		t0 := time.Now()
@@ -274,7 +274,7 @@ func TestIssue123GDNConvRecDiffAndBench(t *testing.T) {
 		// Warmup & time fused
 		rec.Reset()
 		for range 10 {
-			_ = rec.DispatchDirectArgs(kFused, 512, 1, 1, nHeads, 1, 1, unsafe.Pointer(&pcFused), uint64(unsafe.Sizeof(pcFused)))
+			_ = rec.DispatchDirectArgs(kFused, hsa.D3(512, 1, 1), hsa.D3(nHeads, 1, 1), unsafe.Pointer(&pcFused), uint64(unsafe.Sizeof(pcFused)))
 			rec.BarrierCompute(true)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
@@ -282,7 +282,7 @@ func TestIssue123GDNConvRecDiffAndBench(t *testing.T) {
 		}
 		rec.Reset()
 		for range iters {
-			_ = rec.DispatchDirectArgs(kFused, 512, 1, 1, nHeads, 1, 1, unsafe.Pointer(&pcFused), uint64(unsafe.Sizeof(pcFused)))
+			_ = rec.DispatchDirectArgs(kFused, hsa.D3(512, 1, 1), hsa.D3(nHeads, 1, 1), unsafe.Pointer(&pcFused), uint64(unsafe.Sizeof(pcFused)))
 			rec.BarrierCompute(true)
 		}
 		t0 = time.Now()
@@ -507,7 +507,7 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 			CPUMissAddr: bMiss.Addr, MoEHdrAddr: bHdr.Addr,
 		}
 		rec.Reset()
-		_ = rec.DispatchDirectArgs(kHC, 256, 1, 1, 4, tc.T, 1, unsafe.Pointer(&pcHC), uint64(unsafe.Sizeof(pcHC)))
+		_ = rec.DispatchDirectArgs(kHC, hsa.D3(256, 1, 1), hsa.D3(4, tc.T, 1), unsafe.Pointer(&pcHC), uint64(unsafe.Sizeof(pcHC)))
 		rec.BarrierCompute(true)
 		for t0 := uint32(0); t0 < tc.T; t0 += 6 {
 			bt := min(tc.T-t0, 6)
@@ -523,7 +523,7 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 				YAddr: bYDown0.Addr + uint64(t0)*HCLR*4,
 				Rows:  HCLR, Cols: HCD,
 			}
-			_ = rec.DispatchDirectArgs(kDn, 128, 1, 1, HCLR, 1, 1, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)))
+			_ = rec.DispatchDirectArgs(kDn, hsa.D3(128, 1, 1), hsa.D3(HCLR, 1, 1), unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)))
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("ref failed T=%d: %v", tc.T, err)
@@ -541,7 +541,7 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 			BatchT:  tc.T, HasPrev: tc.hasPrev, ESPScale: tc.espScale,
 		}
 		rec.Reset()
-		_ = rec.DispatchDirectArgs(kFus, 320, 1, 1, 64, 1, 1, unsafe.Pointer(&pcFus), uint64(unsafe.Sizeof(pcFus)))
+		_ = rec.DispatchDirectArgs(kFus, hsa.D3(320, 1, 1), hsa.D3(64, 1, 1), unsafe.Pointer(&pcFus), uint64(unsafe.Sizeof(pcFus)))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("fused failed T=%d: %v", tc.T, err)
 		}
@@ -615,7 +615,7 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 		runOld := func(n int) float64 {
 			rec.Reset()
 			for range n {
-				_ = rec.DispatchDirectArgs(kHC, 256, 1, 1, 4, bt, 1, unsafe.Pointer(&pcHC), uint64(unsafe.Sizeof(pcHC)))
+				_ = rec.DispatchDirectArgs(kHC, hsa.D3(256, 1, 1), hsa.D3(4, bt, 1), unsafe.Pointer(&pcHC), uint64(unsafe.Sizeof(pcHC)))
 				rec.BarrierCompute(true)
 				for t0 := uint32(0); t0 < bt; t0 += 6 {
 					rem := bt - t0
@@ -629,7 +629,7 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 						WAddr: bWDown.Addr, XAddr: vXN.Addr + uint64(t0)*HCD*4,
 						YAddr: vYDown.Addr + uint64(t0)*HCLR*4, Rows: HCLR, Cols: HCD,
 					}
-					_ = rec.DispatchDirectArgs(kDn, 128, 1, 1, HCLR, 1, 1, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)))
+					_ = rec.DispatchDirectArgs(kDn, hsa.D3(128, 1, 1), hsa.D3(HCLR, 1, 1), unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)))
 				}
 				rec.BarrierCompute(true)
 			}
@@ -642,7 +642,7 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 		runSep := func(n int) float64 {
 			rec.Reset()
 			for range n {
-				_ = rec.DispatchDirectArgs(kHC, 256, 1, 1, 4, bt, 1, unsafe.Pointer(&pcHC), uint64(unsafe.Sizeof(pcHC)))
+				_ = rec.DispatchDirectArgs(kHC, hsa.D3(256, 1, 1), hsa.D3(4, bt, 1), unsafe.Pointer(&pcHC), uint64(unsafe.Sizeof(pcHC)))
 				rec.BarrierCompute(true)
 			}
 			t0 := time.Now()
@@ -654,7 +654,7 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 		runFus := func(n int) float64 {
 			rec.Reset()
 			for range n {
-				_ = rec.DispatchDirectArgs(kFus, 320, 1, 1, 64, 1, 1, unsafe.Pointer(&pcFus), uint64(unsafe.Sizeof(pcFus)))
+				_ = rec.DispatchDirectArgs(kFus, hsa.D3(320, 1, 1), hsa.D3(64, 1, 1), unsafe.Pointer(&pcFus), uint64(unsafe.Sizeof(pcFus)))
 				rec.BarrierCompute(true)
 			}
 			t0 := time.Now()
@@ -836,9 +836,9 @@ func TestIssue123Step3DiffAndBench(t *testing.T) {
 			WShDotAddr: bWShDot.Addr, ShDotOutAddr: bShD0.Addr, BatchT: bt,
 		}
 		rec.Reset()
-		_ = rec.DispatchDirectArgs(kUpDyn, 128, 1, 1, D/16, 1, 1, unsafe.Pointer(&pcUp), uint64(unsafe.Sizeof(pcUp)))
+		_ = rec.DispatchDirectArgs(kUpDyn, hsa.D3(128, 1, 1), hsa.D3(D/16, 1, 1), unsafe.Pointer(&pcUp), uint64(unsafe.Sizeof(pcUp)))
 		rec.BarrierCompute(true)
-		_ = rec.DispatchDirectArgs(kRtrDyn, 256, 1, 1, nRtr/4, 1, 1, unsafe.Pointer(&pcRt), uint64(unsafe.Sizeof(pcRt)))
+		_ = rec.DispatchDirectArgs(kRtrDyn, hsa.D3(256, 1, 1), hsa.D3(nRtr/4, 1, 1), unsafe.Pointer(&pcRt), uint64(unsafe.Sizeof(pcRt)))
 		for t0 := uint32(0); t0 < bt; t0 += 6 {
 			rem := bt - t0
 			kSG := kSG6
@@ -851,7 +851,7 @@ func TestIssue123Step3DiffAndBench(t *testing.T) {
 				XAddr: bX0.Addr + uint64(t0)*D*4, WShGateAddr: bWShGate.Addr,
 				WShUpAddr: bWShUp.Addr, ShHidOutAddr: bShH0.Addr + uint64(t0)*shDim*4,
 			}
-			_ = rec.DispatchDirectArgs(kSG, 128, 1, 1, shDim/4, 1, 1, unsafe.Pointer(&pcSG), uint64(unsafe.Sizeof(pcSG)))
+			_ = rec.DispatchDirectArgs(kSG, hsa.D3(128, 1, 1), hsa.D3(shDim/4, 1, 1), unsafe.Pointer(&pcSG), uint64(unsafe.Sizeof(pcSG)))
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("ref failed T=%d: %v", bt, err)
@@ -863,7 +863,7 @@ func TestIssue123Step3DiffAndBench(t *testing.T) {
 			WShUpAddr: bWShUp.Addr, ShHidOutAddr: bShH1.Addr, BatchT: bt,
 		}
 		rec.Reset()
-		_ = rec.DispatchDirectArgs(kSGDyn, 128, 1, 1, shDim/4, 1, 1, unsafe.Pointer(&pcSGD), uint64(unsafe.Sizeof(pcSGD)))
+		_ = rec.DispatchDirectArgs(kSGDyn, hsa.D3(128, 1, 1), hsa.D3(shDim/4, 1, 1), unsafe.Pointer(&pcSGD), uint64(unsafe.Sizeof(pcSGD)))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("sgDyn failed T=%d: %v", bt, err)
 		}
@@ -911,10 +911,10 @@ func TestIssue123Step3DiffAndBench(t *testing.T) {
 		runOld := func(n int) float64 {
 			rec.Reset()
 			for range n {
-				_ = rec.DispatchDirectArgs(kUpDyn, 128, 1, 1, D/16, 1, 1, unsafe.Pointer(&pcUp), uint64(unsafe.Sizeof(pcUp)))
+				_ = rec.DispatchDirectArgs(kUpDyn, hsa.D3(128, 1, 1), hsa.D3(D/16, 1, 1), unsafe.Pointer(&pcUp), uint64(unsafe.Sizeof(pcUp)))
 				rec.BarrierCompute(true)
 				if bt >= 9 {
-					_ = rec.DispatchDirectArgs(kRtrDyn, 256, 1, 1, nRtr/4, 1, 1, unsafe.Pointer(&pcRtD), uint64(unsafe.Sizeof(pcRtD)))
+					_ = rec.DispatchDirectArgs(kRtrDyn, hsa.D3(256, 1, 1), hsa.D3(nRtr/4, 1, 1), unsafe.Pointer(&pcRtD), uint64(unsafe.Sizeof(pcRtD)))
 				} else {
 					kR := kRtr8
 					if bt == 1 {
@@ -926,7 +926,7 @@ func TestIssue123Step3DiffAndBench(t *testing.T) {
 						XAddr: vX.Addr, WRouterAddr: vWRtr.Addr, RouterOutAddr: vRtrOut.Addr,
 						WShDotAddr: vWShDot.Addr, ShDotOutAddr: vShDotOut.Addr,
 					}
-					_ = rec.DispatchDirectArgs(kR, 64, 1, 1, nRtr/4, 1, 1, unsafe.Pointer(&pcRt), uint64(unsafe.Sizeof(pcRt)))
+					_ = rec.DispatchDirectArgs(kR, hsa.D3(64, 1, 1), hsa.D3(nRtr/4, 1, 1), unsafe.Pointer(&pcRt), uint64(unsafe.Sizeof(pcRt)))
 				}
 				for t0 := uint32(0); t0 < bt; t0 += 6 {
 					rem := bt - t0
@@ -940,7 +940,7 @@ func TestIssue123Step3DiffAndBench(t *testing.T) {
 						XAddr: vX.Addr + uint64(t0)*D*4, WShGateAddr: bWShGate.Addr,
 						WShUpAddr: bWShUp.Addr, ShHidOutAddr: vShHidOut.Addr + uint64(t0)*shDim*4,
 					}
-					_ = rec.DispatchDirectArgs(kSG, 128, 1, 1, shDim/4, 1, 1, unsafe.Pointer(&pcSG), uint64(unsafe.Sizeof(pcSG)))
+					_ = rec.DispatchDirectArgs(kSG, hsa.D3(128, 1, 1), hsa.D3(shDim/4, 1, 1), unsafe.Pointer(&pcSG), uint64(unsafe.Sizeof(pcSG)))
 				}
 				rec.BarrierCompute(true)
 			}
@@ -954,10 +954,10 @@ func TestIssue123Step3DiffAndBench(t *testing.T) {
 		runCandA := func(n int) float64 {
 			rec.Reset()
 			for range n {
-				_ = rec.DispatchDirectArgs(kUpDyn, 128, 1, 1, D/16, 1, 1, unsafe.Pointer(&pcUp), uint64(unsafe.Sizeof(pcUp)))
+				_ = rec.DispatchDirectArgs(kUpDyn, hsa.D3(128, 1, 1), hsa.D3(D/16, 1, 1), unsafe.Pointer(&pcUp), uint64(unsafe.Sizeof(pcUp)))
 				rec.BarrierCompute(true)
-				_ = rec.DispatchDirectArgs(kRtrDyn, 256, 1, 1, nRtr/4, 1, 1, unsafe.Pointer(&pcRtD), uint64(unsafe.Sizeof(pcRtD)))
-				_ = rec.DispatchDirectArgs(kSGDyn, 128, 1, 1, shDim/4, 1, 1, unsafe.Pointer(&pcSGD), uint64(unsafe.Sizeof(pcSGD)))
+				_ = rec.DispatchDirectArgs(kRtrDyn, hsa.D3(256, 1, 1), hsa.D3(nRtr/4, 1, 1), unsafe.Pointer(&pcRtD), uint64(unsafe.Sizeof(pcRtD)))
+				_ = rec.DispatchDirectArgs(kSGDyn, hsa.D3(128, 1, 1), hsa.D3(shDim/4, 1, 1), unsafe.Pointer(&pcSGD), uint64(unsafe.Sizeof(pcSGD)))
 				rec.BarrierCompute(true)
 			}
 			t0 := time.Now()
@@ -981,7 +981,7 @@ func TestIssue123Step3DiffAndBench(t *testing.T) {
 						XAddr: vX.Addr + uint64(t0)*D*4, WShGateAddr: bWShGate.Addr,
 						WShUpAddr: bWShUp.Addr, ShHidOutAddr: vShHidOut.Addr + uint64(t0)*shDim*4,
 					}
-					_ = rec.DispatchDirectArgs(kSG, 128, 1, 1, shDim/4, 1, 1, unsafe.Pointer(&pcSG), uint64(unsafe.Sizeof(pcSG)))
+					_ = rec.DispatchDirectArgs(kSG, hsa.D3(128, 1, 1), hsa.D3(shDim/4, 1, 1), unsafe.Pointer(&pcSG), uint64(unsafe.Sizeof(pcSG)))
 				}
 				rec.BarrierCompute(true)
 			}
@@ -994,7 +994,7 @@ func TestIssue123Step3DiffAndBench(t *testing.T) {
 		runSGDyn := func(n int) float64 {
 			rec.Reset()
 			for range n {
-				_ = rec.DispatchDirectArgs(kSGDyn, 128, 1, 1, shDim/4, 1, 1, unsafe.Pointer(&pcSGD), uint64(unsafe.Sizeof(pcSGD)))
+				_ = rec.DispatchDirectArgs(kSGDyn, hsa.D3(128, 1, 1), hsa.D3(shDim/4, 1, 1), unsafe.Pointer(&pcSGD), uint64(unsafe.Sizeof(pcSGD)))
 				rec.BarrierCompute(true)
 			}
 			t0 := time.Now()

@@ -393,7 +393,7 @@ func (e *Engine) cmdSealKVPrepAndSealEx(cb *hsa.PM4Recorder, st *SessionState, l
 		RoPEMScale:      e.ropeMScale,
 		Flags:           prepFlags,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealPrep, unsafe.Pointer(&pcPrep), uint64(uint32(unsafe.Sizeof(pcPrep))), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealPrep, unsafe.Pointer(&pcPrep), uint64(uint32(unsafe.Sizeof(pcPrep))), hsa.D3(uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if targetSealed <= oldSealed {
@@ -490,7 +490,7 @@ func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, ol
 			StageBasePos: uint32(stageBasePos),
 			StageT:       uint32(stageT),
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealMean, unsafe.Pointer(&pcMean), uint64(uint32(unsafe.Sizeof(pcMean))), uint32(bBlk), 2, 2)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealMean, unsafe.Pointer(&pcMean), uint64(uint32(unsafe.Sizeof(pcMean))), hsa.D3(uint32(bBlk), 2, 2))
 		e.hsaCtx.RecordBarrierCompute(cb)
 
 		totalJobs := uint32(bTok * 4)
@@ -523,7 +523,7 @@ func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, ol
 			TotalJobs:      kTot,
 			GridStride:     kStride,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, kPipe, unsafe.Pointer(&pcEncK), uint64(uint32(unsafe.Sizeof(pcEncK))), kGrid, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, kPipe, unsafe.Pointer(&pcEncK), uint64(uint32(unsafe.Sizeof(pcEncK))), hsa.D3(kGrid, 1, 1))
 
 		pcEncV := isa.SealKVViterbiPushConst{
 			ResNormAddr:    e.sealResNorm.Addr,
@@ -538,7 +538,7 @@ func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, ol
 			TotalJobs:      vTot,
 			GridStride:     vStride,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, vPipe, unsafe.Pointer(&pcEncV), uint64(uint32(unsafe.Sizeof(pcEncV))), vGrid, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, vPipe, unsafe.Pointer(&pcEncV), uint64(uint32(unsafe.Sizeof(pcEncV))), hsa.D3(vGrid, 1, 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 	}
 
@@ -549,7 +549,7 @@ func (e *Engine) cmdSealEncodeRange(cb *hsa.PM4Recorder, st *SessionState, l, ol
 		gathGrid = 4
 		pcGath.Flags |= 4 << 16
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint64(uint32(unsafe.Sizeof(pcGath))), gathGrid, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVGather, unsafe.Pointer(&pcGath), uint64(uint32(unsafe.Sizeof(pcGath))), hsa.D3(gathGrid, 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if pStart+nSealP > ks.touchedPages {
@@ -738,7 +738,7 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 				ResScaleAddr: e.sealResScale.Addr,
 				StartBlock:   uint32(sBlk),
 			}
-			_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeSealMean, unsafe.Pointer(&pcMean), uint64(uint32(unsafe.Sizeof(pcMean))), uint32(nBlks), 2, 2)
+			_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeSealMean, unsafe.Pointer(&pcMean), uint64(uint32(unsafe.Sizeof(pcMean))), hsa.D3(uint32(nBlks), 2, 2))
 			e.hsaCtx.RecordBarrierCompute(e.cbA)
 
 			pcEncK := isa.SealKVViterbiPushConst{
@@ -754,16 +754,16 @@ func (e *Engine) preSealPendingDecodeBlocks(st *SessionState, basePos, T int) er
 			}
 			kGrid := (uint32(nToks*4) + isa.SealKVViterbiEncodeV2WavesPerWG(kBits) - 1) / isa.SealKVViterbiEncodeV2WavesPerWG(kBits)
 			vGrid := (uint32(nToks*4) + isa.SealKVViterbiEncodeV2WavesPerWG(vBits) - 1) / isa.SealKVViterbiEncodeV2WavesPerWG(vBits)
-			_ = e.hsaCtx.RecordDispatch(e.cbA, kPipe, unsafe.Pointer(&pcEncK), uint64(uint32(unsafe.Sizeof(pcEncK))), kGrid, 1, 1)
+			_ = e.hsaCtx.RecordDispatch(e.cbA, kPipe, unsafe.Pointer(&pcEncK), uint64(uint32(unsafe.Sizeof(pcEncK))), hsa.D3(kGrid, 1, 1))
 			pcEncV := pcEncK
 			pcEncV.CacheCodeAddr = st.qsaVCache[l].Addr
 			pcEncV.CacheScaleAddr = st.qsaVScale[l].Addr
 			pcEncV.Side = 1
-			_ = e.hsaCtx.RecordDispatch(e.cbA, vPipe, unsafe.Pointer(&pcEncV), uint64(uint32(unsafe.Sizeof(pcEncV))), vGrid, 1, 1)
+			_ = e.hsaCtx.RecordDispatch(e.cbA, vPipe, unsafe.Pointer(&pcEncV), uint64(uint32(unsafe.Sizeof(pcEncV))), hsa.D3(vGrid, 1, 1))
 			e.hsaCtx.RecordBarrierCompute(e.cbA)
 
 			pcGath := e.kvDirectTransferPC(st, l, jb.slotMapBDA, 0, jb.pStart, jb.nSealP)
-			_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint64(uint32(unsafe.Sizeof(pcGath))), uint32(jb.nSealP), 1, 1)
+			_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint64(uint32(unsafe.Sizeof(pcGath))), hsa.D3(uint32(jb.nSealP), 1, 1))
 			e.hsaCtx.RecordBarrierCompute(e.cbA)
 
 			if jb.pStart+jb.nSealP > ks.touchedPages {
@@ -825,7 +825,7 @@ func (e *Engine) cmdSealKVAttentionDecode(cb *hsa.PM4Recorder, st *SessionState,
 			SelStrideAndSplit: isa.PackSealSplitStrideNum(selStride, numSplits),
 			SealedEnd:         uint32(sl.sealedEnd),
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealDecSplitS1, unsafe.Pointer(&pcS1), uint64(uint32(unsafe.Sizeof(pcS1))), uint32(e.Cfg.NHeadKV), uint32(T), numSplits)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealDecSplitS1, unsafe.Pointer(&pcS1), uint64(uint32(unsafe.Sizeof(pcS1))), hsa.D3(uint32(e.Cfg.NHeadKV), uint32(T), numSplits))
 		e.hsaCtx.RecordBarrierCompute(cb)
 		pcS2 := isa.QSAAttentionSplitReducePushConst{
 			PartAddr:  e.scQSASplitPart.Addr,
@@ -833,7 +833,7 @@ func (e *Engine) cmdSealKVAttentionDecode(cb *hsa.PM4Recorder, st *SessionState,
 			OutAddr:   outAddr,
 			NumSplits: numSplits,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealDecSplitS2, unsafe.Pointer(&pcS2), uint64(uint32(unsafe.Sizeof(pcS2))), uint32(e.Cfg.NHead), uint32(T), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealDecSplitS2, unsafe.Pointer(&pcS2), uint64(uint32(unsafe.Sizeof(pcS2))), hsa.D3(uint32(e.Cfg.NHead), uint32(T), 1))
 		return
 	}
 	e.cmdSealKVAttention(cb, st, l, qFullAddr, selAddr, widthsAddr, outAddr, selStride, uint32(T), 0)
@@ -871,7 +871,7 @@ func (e *Engine) cmdSealKVAttention(cb *hsa.PM4Recorder, st *SessionState, l int
 		SealedEnd:      uint32(sl.sealedEnd),
 		PadOutF16:      padOutF16,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealAttn, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), uint32(e.Cfg.NHead), T, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealAttn, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(uint32(e.Cfg.NHead), T, 1))
 }
 
 // cmdSealStageFP16Linear decodes contiguous 3-region SealKV pages [0 .. totalPages) into lossless rotated FP16
@@ -921,7 +921,7 @@ func (e *Engine) cmdSealStageFP16Linear(cb *hsa.PM4Recorder, st *SessionState, l
 		SealedEnd:      uint32(sl.sealedEnd),
 		Flags:          1, // identity: dstSlot = logPage
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, stagePipe, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), uint32(totalPages), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, stagePipe, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(uint32(totalPages), 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 	e.kvPfStageLayer = l
 	e.kvPfStageReadyP = totalPages
@@ -1038,7 +1038,7 @@ func (e *Engine) cmdSealStageFP16Selective(cb *hsa.PM4Recorder, st *SessionState
 		StageCapP:       uint32(prefixCap),
 		NumWGs:          compactWGs,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcComp), uint64(uint32(unsafe.Sizeof(pcComp))), compactWGs, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcComp), uint64(uint32(unsafe.Sizeof(pcComp))), hsa.D3(compactWGs, 1, 1))
 	e.hsaCtx.RecordBarrierIndirect(cb)
 
 	// 2. Decode U unique selected prefix pages into Stage-1/Stage-2 (indirect dispatch!)
@@ -1067,7 +1067,7 @@ func (e *Engine) cmdSealStageFP16Selective(cb *hsa.PM4Recorder, st *SessionState
 		SealedEnd:       uint32(sl.sealedEnd),
 		Flags:           0,
 	}
-	_ = e.hsaCtx.RecordDispatchIndirect(cb, stagePipe, unsafe.Pointer(&pcPre), uint64(uint32(unsafe.Sizeof(pcPre))), e.kvSelIndirect, 0, uint32(pStart), 1, 1)
+	_ = e.hsaCtx.RecordDispatchIndirect(cb, stagePipe, unsafe.Pointer(&pcPre), uint64(uint32(unsafe.Sizeof(pcPre))), hsa.IndirectTarget{Buf: e.kvSelIndirect, Off: 0}, hsa.D3(uint32(pStart), 1, 1))
 
 	// 3. Concurrently decode current chunk pages [pStart..pEnd] into ws.Buf10K[prefixCap..prefixCap+nChunkP-1]
 	pcCur := pcPre
@@ -1077,7 +1077,7 @@ func (e *Engine) cmdSealStageFP16Selective(cb *hsa.PM4Recorder, st *SessionState
 	pcCur.StartPageOrDst = uint32(pStart)
 	pcCur.PageCount = uint32(nChunkP)
 	pcCur.Flags = uint32(prefixCap) << 1 // custom dstSlot = prefixCap + wgIdx
-	_ = e.hsaCtx.RecordDispatch(cb, stagePipe, unsafe.Pointer(&pcCur), uint64(uint32(unsafe.Sizeof(pcCur))), uint32(nChunkP), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, stagePipe, unsafe.Pointer(&pcCur), uint64(uint32(unsafe.Sizeof(pcCur))), hsa.D3(uint32(nChunkP), 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	e.kvPfStageLayer = l

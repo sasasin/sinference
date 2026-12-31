@@ -169,7 +169,7 @@ func TestHSARuntimeAndPM4Foundation(t *testing.T) {
 	kaRed.U64Slice()[0] = inBuf.Addr
 	kaRed.U64Slice()[1] = outBuf.Addr
 
-	tmRed, err := q.DispatchAQLSync(kReduce, 32, 1, 1, 32, 1, 1, 0, kaRed.Ptr, FenceSystem, FenceSystem)
+	tmRed, err := q.DispatchAQLSync(kReduce, D3(32, 1, 1), D3(uint32(32), uint32(1), uint32(1)), kaRed.Ptr, AQLDispatchOpts{Acq: FenceSystem, Rel: FenceSystem})
 	if err != nil {
 		t.Fatalf("DispatchAQLSync wave32_reduce: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestHSARuntimeAndPM4Foundation(t *testing.T) {
 	defer kaLock.Free()
 	kaLock.U64Slice()[0] = locked.Addr
 	kaLock.U32Slice()[2] = 0x13572468
-	if _, err := q.DispatchAQLSync(kMagic, 32, 1, 1, 32, 1, 1, 0, kaLock.Ptr, FenceSystem, FenceSystem); err != nil {
+	if _, err := q.DispatchAQLSync(kMagic, D3(32, 1, 1), D3(uint32(32), uint32(1), uint32(1)), kaLock.Ptr, AQLDispatchOpts{Acq: FenceSystem, Rel: FenceSystem}); err != nil {
 		t.Fatalf("DispatchAQLSync LockHostMemory: %v", err)
 	}
 	if got := *(*uint32)(pagePtr); got != 0x13572468 {
@@ -279,17 +279,17 @@ func TestHSARuntimeAndPM4Foundation(t *testing.T) {
 	rec.Reset()
 	rec.WriteData32(scratch.Addr+0, 0xCAFEBABE)
 	mArg1 := magicArgs{dst: scratch.Addr + 4, magic: 0xDEADBEEF}
-	if err := rec.DispatchDirectArgs(kMagic, 32, 1, 1, 1, 1, 1, unsafe.Pointer(&mArg1), 16); err != nil {
+	if err := rec.DispatchDirectArgs(kMagic, D3(32, 1, 1), D3(1, 1, 1), unsafe.Pointer(&mArg1), 16); err != nil {
 		t.Fatalf("DispatchDirectArgs magic: %v", err)
 	}
 	// Patch indirect args gridX = 12 on the GPU
 	mArgPatch := magicArgs{dst: scratch.Addr + 16, magic: 12}
-	if err := rec.DispatchDirectArgs(kMagic, 32, 1, 1, 1, 1, 1, unsafe.Pointer(&mArgPatch), 16); err != nil {
+	if err := rec.DispatchDirectArgs(kMagic, D3(32, 1, 1), D3(1, 1, 1), unsafe.Pointer(&mArgPatch), 16); err != nil {
 		t.Fatalf("DispatchDirectArgs patch: %v", err)
 	}
 	rec.BarrierCompute(true)
 	cArg := countArgs{counter: scratch.Addr + 8}
-	if err := rec.DispatchIndirectArgs(kCount, 32, 1, 1, scratch.Addr+16, unsafe.Pointer(&cArg), 16); err != nil {
+	if err := rec.DispatchIndirectArgs(kCount, D3(32, 1, 1), scratch.Addr+16, unsafe.Pointer(&cArg), 16); err != nil {
 		t.Fatalf("DispatchIndirectArgs: %v", err)
 	}
 	rec.BarrierCompute(true)
@@ -303,7 +303,7 @@ func TestHSARuntimeAndPM4Foundation(t *testing.T) {
 	}
 	const nNoop = 1000
 	for range nNoop {
-		rec.DispatchDirect(kNoop, 32, 1, 1, 1, 1, 1, dummyVA)
+		rec.DispatchDirect(kNoop, D3(32, 1, 1), D3(1, 1, 1), dummyVA)
 		rec.BarrierCompute(false)
 	}
 	rec.WriteTimestamp(scratch.Addr + 40) // U64[5]

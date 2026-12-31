@@ -302,7 +302,7 @@ func (u *StagingUploader) Upload(dstBuf *hsa.Buffer, dstOff uint64, src []byte) 
 			Stride:  512 * 256,
 		}
 		u.ctx.BeginCmd(u.cb)
-		if err := u.ctx.RecordDispatch(u.cb, u.copyKern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), 512, 1, 1); err != nil {
+		if err := u.ctx.RecordDispatch(u.cb, u.copyKern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(512, 1, 1)); err != nil {
 			return err
 		}
 		if err := u.ctx.EndCmd(u.cb); err != nil {

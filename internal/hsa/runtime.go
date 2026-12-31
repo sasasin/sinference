@@ -94,41 +94,41 @@ func (c *Context) EndCmd(rec *PM4Recorder) error {
 }
 
 // RecordDispatch records a direct compute dispatch (or indirect-gated dispatch when SetIndirectGate is active).
-func (c *Context) RecordDispatch(rec *PM4Recorder, k *Kernel, argsPtr unsafe.Pointer, argsSize uint64, gx, gy, gz uint32) error {
+func (c *Context) RecordDispatch(rec *PM4Recorder, k *Kernel, argsPtr unsafe.Pointer, argsSize uint64, grid Dim3) error {
 	if c.indirectGateBuf != nil && c.indirectGateAlloc != nil {
-		off := c.indirectGateAlloc(gx, gy, gz)
-		return c.RecordDispatchIndirect(rec, k, argsPtr, argsSize, c.indirectGateBuf, off, gx, gy, gz)
+		off := c.indirectGateAlloc(grid.X, grid.Y, grid.Z)
+		return c.RecordDispatchIndirect(rec, k, argsPtr, argsSize, IndirectTarget{Buf: c.indirectGateBuf, Off: off}, grid)
 	}
 	if c.Hook != nil {
-		c.Hook.OnPreDispatch(rec, k, gx, gy, gz)
+		c.Hook.OnPreDispatch(rec, k, grid.X, grid.Y, grid.Z)
 	}
 	lx := k.LocalX
 	if lx == 0 {
 		lx = 256
 	}
-	if err := rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, gz, argsPtr, argsSize); err != nil {
+	if err := rec.DispatchDirectArgs(k, D3(lx, 1, 1), grid, argsPtr, argsSize); err != nil {
 		return err
 	}
 	if c.Hook != nil {
-		c.Hook.OnPostDispatch(rec, k, gx, gy, gz)
+		c.Hook.OnPostDispatch(rec, k, grid.X, grid.Y, grid.Z)
 	}
 	return nil
 }
 
-// RecordDispatchIndirect records a GPU-driven PACKET3_DISPATCH_INDIRECT reading {gx, gy, gz} from indBuf+indOff.
-func (c *Context) RecordDispatchIndirect(rec *PM4Recorder, k *Kernel, argsPtr unsafe.Pointer, argsSize uint64, indBuf *Buffer, indOff uint64, estGX, estGY, estGZ uint32) error {
+// RecordDispatchIndirect records a GPU-driven PACKET3_DISPATCH_INDIRECT reading {gx, gy, gz} from ind.Buf+ind.Off.
+func (c *Context) RecordDispatchIndirect(rec *PM4Recorder, k *Kernel, argsPtr unsafe.Pointer, argsSize uint64, ind IndirectTarget, estGrid Dim3) error {
 	if c.Hook != nil {
-		c.Hook.OnPreDispatch(rec, k, estGX, estGY, estGZ)
+		c.Hook.OnPreDispatch(rec, k, estGrid.X, estGrid.Y, estGrid.Z)
 	}
 	lx := k.LocalX
 	if lx == 0 {
 		lx = 256
 	}
-	if err := rec.DispatchIndirectArgs(k, lx, 1, 1, indBuf.Addr+indOff, argsPtr, argsSize); err != nil {
+	if err := rec.DispatchIndirectArgs(k, D3(lx, 1, 1), ind.Buf.Addr+ind.Off, argsPtr, argsSize); err != nil {
 		return err
 	}
 	if c.Hook != nil {
-		c.Hook.OnPostDispatch(rec, k, estGX, estGY, estGZ)
+		c.Hook.OnPostDispatch(rec, k, estGrid.X, estGrid.Y, estGrid.Z)
 	}
 	return nil
 }
@@ -345,6 +345,84 @@ func (t *Timeline) Destroy() {
 	t.pool = nil
 }
 
+func pinCrossQueueWait(waitTL *Timeline, waitVal uint64, slot uint32) (*Timeline, *Signal) {
+	if waitTL == nil || waitVal == 0 {
+		return nil, nil
+	}
+	waitTL.mu.Lock()
+	defer waitTL.mu.Unlock()
+	ent, ok := waitTL.pending[waitVal]
+	if !ok || ent.sig == nil || ent.sig.LoadAcquire() == 0 || ent.qIdx == slot {
+		return nil, nil
+	}
+	// Cross-queue dependency: pin waitSig until THIS submission completes on the GPU
+	// (not just until EnqueueBarrierAND returns), so waitSig can never be recycled
+	// while the hardware BARRIER_AND packet is still in flight.
+	waitTL.waitRefs[ent.sig]++
+	return waitTL, ent.sig
+}
+
+func unpinCrossQueueWait(tl *Timeline, sig *Signal) {
+	if tl == nil || sig == nil {
+		return
+	}
+	tl.mu.Lock()
+	tl.releaseWaitRefLocked(sig)
+	tl.mu.Unlock()
+}
+
+func (c *Context) allocTimelineCompSig(sigTL *Timeline, sigVal uint64, hasWait bool) (*Signal, error) {
+	if sigTL != nil && sigVal > 0 {
+		sigTL.mu.Lock()
+		defer sigTL.mu.Unlock()
+		if existing, dup := sigTL.pending[sigVal]; dup && existing.sig != nil {
+			return nil, fmt.Errorf("hsa.SubmitTimeline: duplicate pending timeline value %d (existing q=%d, val=%d)",
+				sigVal, existing.qIdx, existing.sig.LoadAcquire())
+		}
+		return sigTL.allocSignalLocked()
+	}
+	if hasWait {
+		// Fire-and-forget submission with a cross-queue wait: track completion on waitTL so
+		// waitSig stays pinned until the GPU actually retires the BARRIER_AND packet.
+		return c.CreateSignal(1)
+	}
+	return nil, nil
+}
+
+type timelinePublish struct {
+	sigTL        *Timeline
+	sigVal       uint64
+	slot         uint32
+	compSig      *Signal
+	waitPinnedTL *Timeline
+	waitSig      *Signal
+}
+
+func publishTimelineCompletion(p timelinePublish) {
+	if p.sigTL != nil && p.sigVal > 0 {
+		p.sigTL.mu.Lock()
+		p.sigTL.pending[p.sigVal] = timelineEntry{
+			sig:     p.compSig,
+			qIdx:    p.slot,
+			waitTL:  p.waitPinnedTL,
+			waitSig: p.waitSig,
+		}
+		p.sigTL.maxIssued = max(p.sigTL.maxIssued, p.sigVal)
+		p.sigTL.mu.Unlock()
+		return
+	}
+	if p.compSig != nil {
+		// Fire-and-forget cross-queue barrier: track completion separately from caller-managed
+		// pending timeline values so we never collide with caller sigVal or maxIssued.
+		p.waitPinnedTL.mu.Lock()
+		p.waitPinnedTL.orphans = append(p.waitPinnedTL.orphans, orphanBarrier{
+			compSig: p.compSig,
+			waitSig: p.waitSig,
+		})
+		p.waitPinnedTL.mu.Unlock()
+	}
+}
+
 // SubmitTimeline submits rec on queue qIdx with optional GPU-side hardware wait on (waitTL, waitVal)
 // and hardware completion signal on (sigTL, sigVal).
 func (c *Context) SubmitTimeline(qIdx uint32, rec *PM4Recorder, waitTL *Timeline, waitVal uint64, sigTL *Timeline, sigVal uint64) error {
@@ -355,7 +433,6 @@ func (c *Context) SubmitTimeline(qIdx uint32, rec *PM4Recorder, waitTL *Timeline
 	if err != nil {
 		return err
 	}
-
 	slot := qIdx % uint32(len(c.queues))
 
 	// Hold the target queue mutex across waitSig lookup, hardware enqueue, and pending publication.
@@ -364,61 +441,18 @@ func (c *Context) SubmitTimeline(qIdx uint32, rec *PM4Recorder, waitTL *Timeline
 	c.queueMu[slot].Lock()
 	defer c.queueMu[slot].Unlock()
 
-	var waitSig *Signal
-	var waitPinnedTL *Timeline
-	if waitTL != nil && waitVal > 0 {
-		waitTL.mu.Lock()
-		if ent, ok := waitTL.pending[waitVal]; ok && ent.sig != nil && ent.sig.LoadAcquire() != 0 {
-			if ent.qIdx != slot {
-				// Cross-queue dependency: pin waitSig until THIS submission completes on the GPU
-				// (not just until EnqueueBarrierAND returns), so waitSig can never be recycled
-				// while the hardware BARRIER_AND packet is still in flight.
-				waitSig = ent.sig
-				waitPinnedTL = waitTL
-				waitTL.waitRefs[waitSig]++
-			}
-		}
-		waitTL.mu.Unlock()
+	waitPinnedTL, waitSig := pinCrossQueueWait(waitTL, waitVal, slot)
+	compSig, err := c.allocTimelineCompSig(sigTL, sigVal, waitSig != nil)
+	if err != nil {
+		unpinCrossQueueWait(waitPinnedTL, waitSig)
+		return err
 	}
-	unpinWait := func() {
-		if waitPinnedTL != nil && waitSig != nil {
-			waitPinnedTL.mu.Lock()
-			waitPinnedTL.releaseWaitRefLocked(waitSig)
-			waitPinnedTL.mu.Unlock()
-		}
-	}
-
-	var compSig *Signal
-	if sigTL != nil && sigVal > 0 {
-		sigTL.mu.Lock()
-		if existing, dup := sigTL.pending[sigVal]; dup && existing.sig != nil {
-			sigTL.mu.Unlock()
-			unpinWait()
-			return fmt.Errorf("hsa.SubmitTimeline: duplicate pending timeline value %d (existing q=%d, val=%d)",
-				sigVal, existing.qIdx, existing.sig.LoadAcquire())
-		}
-		compSig, err = sigTL.allocSignalLocked()
-		sigTL.mu.Unlock()
-		if err != nil {
-			unpinWait()
-			return err
-		}
-	} else if waitSig != nil {
-		// Fire-and-forget submission with a cross-queue wait: track completion on waitTL so
-		// waitSig stays pinned until the GPU actually retires the BARRIER_AND packet.
-		compSig, err = c.CreateSignal(1)
-		if err != nil {
-			unpinWait()
-			return err
-		}
-	}
-
 	if waitSig != nil {
 		if err := q.EnqueueBarrierAND([]*Signal{waitSig}, nil); err != nil {
 			if compSig != nil {
 				compSig.Destroy()
 			}
-			unpinWait()
+			unpinCrossQueueWait(waitPinnedTL, waitSig)
 			return err
 		}
 	}
@@ -426,32 +460,102 @@ func (c *Context) SubmitTimeline(qIdx uint32, rec *PM4Recorder, waitTL *Timeline
 		if compSig != nil {
 			compSig.Destroy()
 		}
-		unpinWait()
+		unpinCrossQueueWait(waitPinnedTL, waitSig)
 		return err
 	}
+	publishTimelineCompletion(timelinePublish{
+		sigTL: sigTL, sigVal: sigVal, slot: slot, compSig: compSig,
+		waitPinnedTL: waitPinnedTL, waitSig: waitSig,
+	})
+	return nil
+}
 
-	if sigTL != nil && sigVal > 0 {
-		sigTL.mu.Lock()
-		sigTL.pending[sigVal] = timelineEntry{
-			sig:     compSig,
-			qIdx:    slot,
-			waitTL:  waitPinnedTL,
-			waitSig: waitSig,
-		}
-		if sigVal > sigTL.maxIssued {
-			sigTL.maxIssued = sigVal
-		}
-		sigTL.mu.Unlock()
-	} else if compSig != nil {
-		// Fire-and-forget cross-queue barrier: track completion separately from caller-managed
-		// pending timeline values so we never collide with caller sigVal or maxIssued.
-		waitPinnedTL.mu.Lock()
-		waitPinnedTL.orphans = append(waitPinnedTL.orphans, orphanBarrier{
-			compSig: compSig,
-			waitSig: waitSig,
-		})
-		waitPinnedTL.mu.Unlock()
+type extWaitRelease struct {
+	tl  *Timeline
+	sig *Signal
+}
+
+func (c *Context) waitTimelineEntry(t *Timeline, value, timeoutNS uint64) error {
+	t.mu.Lock()
+	ent, ok := t.pending[value]
+	t.mu.Unlock()
+	if !ok || ent.sig == nil {
+		return nil
 	}
+	err := ent.sig.WaitZero(c.TimeoutTicksNS(timeoutNS), true)
+	if err == nil {
+		return nil
+	}
+	t.mu.Lock()
+	comp, maxIss, qLen := t.completed, t.maxIssued, len(t.quarantine)
+	pendKeys := make([]uint64, 0, len(t.pending))
+	for k := range t.pending {
+		pendKeys = append(pendKeys, k)
+	}
+	t.mu.Unlock()
+	return fmt.Errorf("hsa.WaitTimeline(val=%d, q=%d, completed=%d, maxIssued=%d, pending=%v, quarantine=%d): %w",
+		value, ent.qIdx, comp, maxIss, pendKeys, qLen, err)
+}
+
+func (t *Timeline) retireCompletedPendingLocked() []extWaitRelease {
+	var extReleases []extWaitRelease
+	for k, e := range t.pending {
+		if e.sig.LoadAcquire() != 0 {
+			continue
+		}
+		delete(t.pending, k)
+		if e.waitTL != nil && e.waitSig != nil {
+			if e.waitTL == t {
+				t.releaseWaitRefLocked(e.waitSig)
+			} else {
+				extReleases = append(extReleases, extWaitRelease{tl: e.waitTL, sig: e.waitSig})
+			}
+		}
+		// Quarantine until all submissions issued up to now have completed so no in-flight
+		// cross-queue BARRIER_AND packet can ever observe a recycled signal reset to 1.
+		t.quarantine = append(t.quarantine, retiredSignal{sig: e.sig, retireAfter: t.maxIssued})
+	}
+	return extReleases
+}
+
+func (t *Timeline) reclaimOrphansLocked() {
+	if len(t.orphans) == 0 {
+		return
+	}
+	keepOrph := t.orphans[:0]
+	for _, o := range t.orphans {
+		if o.compSig.LoadAcquire() == 0 {
+			t.releaseWaitRefLocked(o.waitSig)
+			o.compSig.Destroy()
+		} else {
+			keepOrph = append(keepOrph, o)
+		}
+	}
+	t.orphans = keepOrph
+}
+
+func (t *Timeline) recycleQuarantineLocked() error {
+	watermark := t.maxIssued
+	for k := range t.pending {
+		watermark = min(watermark, k-1)
+	}
+	t.completed = max(t.completed, watermark)
+	keep := t.quarantine[:0]
+	for _, r := range t.quarantine {
+		if t.completed < r.retireAfter || t.waitRefs[r.sig] != 0 {
+			keep = append(keep, r)
+			continue
+		}
+		if err := t.checkRecycleSafeLocked(r.sig); err != nil {
+			return err
+		}
+		if len(t.pool) < 64 {
+			t.pool = append(t.pool, r.sig)
+		} else {
+			r.sig.Destroy()
+		}
+	}
+	t.quarantine = keep
 	return nil
 }
 
@@ -461,95 +565,19 @@ func (c *Context) WaitTimeline(t *Timeline, value uint64, timeoutNS uint64) erro
 	if t == nil || value == 0 {
 		return nil
 	}
+	if err := c.waitTimelineEntry(t, value, timeoutNS); err != nil {
+		return err
+	}
 	t.mu.Lock()
-	ent, ok := t.pending[value]
+	extReleases := t.retireCompletedPendingLocked()
+	t.reclaimOrphansLocked()
+	err := t.recycleQuarantineLocked()
 	t.mu.Unlock()
-
-	if ok && ent.sig != nil {
-		if err := ent.sig.WaitZero(c.TimeoutTicksNS(timeoutNS), true); err != nil {
-			t.mu.Lock()
-			comp := t.completed
-			maxIss := t.maxIssued
-			qLen := len(t.quarantine)
-			pendKeys := make([]uint64, 0, len(t.pending))
-			for k := range t.pending {
-				pendKeys = append(pendKeys, k)
-			}
-			t.mu.Unlock()
-			return fmt.Errorf("hsa.WaitTimeline(val=%d, q=%d, completed=%d, maxIssued=%d, pending=%v, quarantine=%d): %w",
-				value, ent.qIdx, comp, maxIss, pendKeys, qLen, err)
-		}
+	if err != nil {
+		return err
 	}
-
-	type extRelease struct {
-		tl  *Timeline
-		sig *Signal
-	}
-	var extReleases []extRelease
-
-	t.mu.Lock()
-	for k, e := range t.pending {
-		if e.sig.LoadAcquire() == 0 {
-			delete(t.pending, k)
-			// Release cross-queue wait pin now that the GPU has completed this submission.
-			if e.waitTL != nil && e.waitSig != nil {
-				if e.waitTL == t {
-					t.releaseWaitRefLocked(e.waitSig)
-				} else {
-					extReleases = append(extReleases, extRelease{tl: e.waitTL, sig: e.waitSig})
-				}
-			}
-			// Quarantine until all submissions issued up to now have completed so no in-flight
-			// cross-queue BARRIER_AND packet can ever observe a recycled signal reset to 1.
-			t.quarantine = append(t.quarantine, retiredSignal{sig: e.sig, retireAfter: t.maxIssued})
-		}
-	}
-	// Reclaim any completed fire-and-forget cross-queue barrier pins.
-	if len(t.orphans) > 0 {
-		keepOrph := t.orphans[:0]
-		for _, o := range t.orphans {
-			if o.compSig.LoadAcquire() == 0 {
-				t.releaseWaitRefLocked(o.waitSig)
-				o.compSig.Destroy()
-			} else {
-				keepOrph = append(keepOrph, o)
-			}
-		}
-		t.orphans = keepOrph
-	}
-	// Advance watermark only up to the minimum still-pending signal (or maxIssued if none pending).
-	watermark := t.maxIssued
-	for k := range t.pending {
-		if k-1 < watermark {
-			watermark = k - 1
-		}
-	}
-	if watermark > t.completed {
-		t.completed = watermark
-	}
-	keep := t.quarantine[:0]
-	for _, r := range t.quarantine {
-		if t.completed >= r.retireAfter && t.waitRefs[r.sig] == 0 {
-			if err := t.checkRecycleSafeLocked(r.sig); err != nil {
-				t.mu.Unlock()
-				return err
-			}
-			if len(t.pool) < 64 {
-				t.pool = append(t.pool, r.sig)
-			} else {
-				r.sig.Destroy()
-			}
-		} else {
-			keep = append(keep, r)
-		}
-	}
-	t.quarantine = keep
-	t.mu.Unlock()
-
 	for _, er := range extReleases {
-		er.tl.mu.Lock()
-		er.tl.releaseWaitRefLocked(er.sig)
-		er.tl.mu.Unlock()
+		unpinCrossQueueWait(er.tl, er.sig)
 	}
 	return nil
 }
