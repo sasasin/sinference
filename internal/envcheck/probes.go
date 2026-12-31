@@ -26,6 +26,53 @@ const (
 	posixFadvDontNeed = 4
 )
 
+func parseSmapsRollupLine(line string) (key string, val uint64, ok bool) {
+	if !strings.HasPrefix(line, "Rss:") && !strings.HasPrefix(line, "AnonHugePages:") {
+		return "", 0, false
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return "", 0, false
+	}
+	v, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return fields[0], v, true
+}
+
+func probeTHPMadvise(hugeBefore uint64) string {
+	const (
+		thpRawBytes   = 6 << 20
+		hugeAlign     = 2 << 20
+		thpAlignedLen = 2 << 20
+	)
+	thpRaw, err := syscall.Mmap(-1, 0, thpRawBytes, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+	if err != nil {
+		return "thp=unknown"
+	}
+	defer func() { _ = syscall.Munmap(thpRaw) }()
+	baseAddr := uintptr(unsafe.Pointer(&thpRaw[0]))
+	alignedAddr := (baseAddr + hugeAlign - 1) &^ (hugeAlign - 1)
+	shift := int(alignedAddr - baseAddr)
+	if shift+thpAlignedLen > len(thpRaw) {
+		return "thp=unknown"
+	}
+	region := thpRaw[shift : shift+thpAlignedLen]
+	_ = syscall.Madvise(region, syscall.MADV_HUGEPAGE)
+	for off := 0; off < len(region); off += 4096 {
+		region[off] = 1
+	}
+	_, hugeAfter, err2 := ReadSelfSmapsRollup()
+	if err2 != nil {
+		return "thp=unknown"
+	}
+	if delta := int64(hugeAfter) - int64(hugeBefore); delta > 0 {
+		return fmt.Sprintf("AnonHugePages+%dKiB", delta)
+	}
+	return "AnonHugePages+0KiB(note)"
+}
+
 // ReadSelfSmapsRollup parses Rss and AnonHugePages (in KiB) from /proc/self/smaps_rollup.
 func ReadSelfSmapsRollup() (rssKB, anonHugeKB uint64, err error) {
 	b, err := os.ReadFile("/proc/self/smaps_rollup")
@@ -34,19 +81,16 @@ func ReadSelfSmapsRollup() (rssKB, anonHugeKB uint64, err error) {
 	}
 	var gotRSS bool
 	for _, line := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(line, "Rss:") {
-			if fields := strings.Fields(line); len(fields) >= 2 {
-				if v, err2 := strconv.ParseUint(fields[1], 10, 64); err2 == nil {
-					rssKB = v
-					gotRSS = true
-				}
-			}
-		} else if strings.HasPrefix(line, "AnonHugePages:") {
-			if fields := strings.Fields(line); len(fields) >= 2 {
-				if v, err2 := strconv.ParseUint(fields[1], 10, 64); err2 == nil {
-					anonHugeKB = v
-				}
-			}
+		k, v, ok := parseSmapsRollupLine(line)
+		if !ok {
+			continue
+		}
+		switch k {
+		case "Rss:":
+			rssKB = v
+			gotRSS = true
+		case "AnonHugePages:":
+			anonHugeKB = v
 		}
 	}
 	if !gotRSS {
@@ -100,28 +144,7 @@ func ProbeMadviseEffects() ProbeResult {
 	dropKB := int64(rssBefore) - int64(rssAfter)
 
 	// Measure MADV_HUGEPAGE allocation side effect (informational on fragmented/never hosts).
-	hugeNote := "thp=unknown"
-	if thpRaw, err := syscall.Mmap(-1, 0, thpRawBytes, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS); err == nil {
-		baseAddr := uintptr(unsafe.Pointer(&thpRaw[0]))
-		alignedAddr := (baseAddr + hugeAlign - 1) &^ (hugeAlign - 1)
-		shift := int(alignedAddr - baseAddr)
-		if shift+thpAlignedLen <= len(thpRaw) {
-			region := thpRaw[shift : shift+thpAlignedLen]
-			_ = syscall.Madvise(region, syscall.MADV_HUGEPAGE)
-			for off := 0; off < len(region); off += 4096 {
-				region[off] = 1
-			}
-			if _, hugeAfter, err2 := ReadSelfSmapsRollup(); err2 == nil {
-				delta := int64(hugeAfter) - int64(hugeBefore)
-				if delta > 0 {
-					hugeNote = fmt.Sprintf("AnonHugePages+%dKiB", delta)
-				} else {
-					hugeNote = "AnonHugePages+0KiB(note)"
-				}
-			}
-		}
-		_ = syscall.Munmap(thpRaw)
-	}
+	hugeNote := probeTHPMadvise(hugeBefore)
 
 	res.Duration = time.Since(t0)
 	if dropKB < minDropKB {

@@ -31,7 +31,7 @@
 
 | ティア | フラグ | 用途 | 対象 |
 |---|---|---|---|
-| **Tier 1** | `--fast` | 実装中の確認（モデル不要） | `vet`, `unit`（`go test -short -count=1 ./...`: 全パッケージの単体・`short_guard`・`hygiene`（`gofmt -s` 含む）・`quality` 構造ラチェット・Kernarg レイアウト）, `isa` |
+| **Tier 1** | `--fast` | 実装中の確認（モデル不要） | `vet`, `unit`（`go test -short -count=1 ./...`: 全パッケージの単体・`short_guard`・`hygiene`（`gofmt -s` 含む）・`quality` 構造品質ゲート・Kernarg レイアウト）, `isa` |
 | **Tier 2** | （既定） | 日常 PR マージ前の回帰ゲート | Tier 1 ＋ エンジン系 8 本（`Issue23`, `Issue24`, `Phase4`, `Phase5` `OPTIN=0/1`, `Phase6`, `Phase7`, `SealKV`） |
 | **Tier 3** | `--full` | リリース前・長文 / QSA 改修時 | Tier 2 ＋ `Issue39`（132K 5 ドメイン Needle+KL, `OPTIN=0`）＋ `Issue18` GPU Indexer 一致検証 |
 

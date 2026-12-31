@@ -26,19 +26,21 @@ type fusedHCReadArgs struct {
 	espLayer   int
 }
 
+func resolveFusedHCInj(a fusedHCReadArgs, prevInjAddr uint64) (wInjBDA, yInjBDA uint64, fallbackInj bool) {
+	if !a.withInj {
+		return 0, 0, false
+	}
+	if a.inj.typ == gguf.TypeBF16 {
+		return a.inj.bda, prevInjAddr, false
+	}
+	return 0, 0, true
+}
+
 func (e *Engine) recordFusedHCDown(cb *hsa.PM4Recorder, a fusedHCReadArgs, hp uint32, espAddr, cpuMissBDA uint64, espSc float32) {
 	ms := e.mega
 	cfg := &e.Cfg
 	if a.T >= 2 && a.T <= 16 && ms.pipeHCWriteNormDown != nil && ms.barBuf != nil && a.down.typ == gguf.TypeQ8_0 && cfg.D == 2560 && cfg.HCLR == 320 {
-		var wInjBDA, yInjBDA uint64
-		fallbackInj := false
-		if a.withInj {
-			if a.inj.typ == gguf.TypeBF16 {
-				wInjBDA, yInjBDA = a.inj.bda, e.scPrevInj.Addr
-			} else {
-				fallbackInj = true
-			}
-		}
+		wInjBDA, yInjBDA, fallbackInj := resolveFusedHCInj(a, e.scPrevInj.Addr)
 		pcF := isa.DecodeHCWriteNormDownDynPushConst{
 			RAddr: e.scR.Addr, XNAddr: e.scXN.Addr, NormWAddr: a.normBDA,
 			PrevOutAddr: e.scPrevOut.Addr, PrevInjAddr: e.scPrevInj.Addr,
@@ -525,25 +527,30 @@ func (e *Engine) runSparseCPUMissLoop(T int, winSeq uint32, prof *DecodeProfile)
 		}
 		lastLayer = l
 		if missCnt := int(atomic.LoadUint32(&ms.hWinSeq[17])); missCnt > 0 {
-			var tL time.Time
-			if prof != nil {
-				tL = time.Now()
-			}
-			e.runCPUMissesCore(l, T, missCnt, winSeq, prof)
-			e.publishCPUDoneAndAck(l, winSeq)
-			if prof != nil {
-				dtMS := float64(time.Since(tL).Microseconds()) / 1000.0
-				if e.layers[l].isQSA {
-					prof.QSAPart1MS += dtMS
-				} else {
-					prof.GDNPartAMS += dtMS
-				}
-			}
+			e.handleSparseLayerMisses(l, T, missCnt, winSeq, prof)
 		}
 		if l == e.Cfg.BlockCount-1 {
 			return
 		}
 	}
+}
+
+func (e *Engine) handleSparseLayerMisses(l, T, missCnt int, winSeq uint32, prof *DecodeProfile) {
+	var tL time.Time
+	if prof != nil {
+		tL = time.Now()
+	}
+	e.runCPUMissesCore(l, T, missCnt, winSeq, prof)
+	e.publishCPUDoneAndAck(l, winSeq)
+	if prof == nil {
+		return
+	}
+	dtMS := float64(time.Since(tL).Microseconds()) / 1000.0
+	if e.layers[l].isQSA {
+		prof.QSAPart1MS += dtMS
+		return
+	}
+	prof.GDNPartAMS += dtMS
 }
 
 func (e *Engine) countChosenTierStats(l, T int) (vramHits, nonVRAM int64) {

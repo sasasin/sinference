@@ -668,61 +668,74 @@ func (m *prefillMoERun) recordReduceOp(cb *hsa.PM4Recorder, r moePreparedReduce,
 	if r.uCount == 0 {
 		return
 	}
-	e := m.e
 	ps := m.ps
 	ws := ps.ws
-	cfg := &e.Cfg
 	copy(ws.HMoERedTokOff[*redTokBase*2:(*redTokBase+r.uCount)*2], r.tokOff)
 	if r.totTok > 0 {
 		copy(ws.HMoERedRow[*redEntBase:*redEntBase+r.totTok], r.row)
 		copy(ws.HMoERedWt[*redEntBase:*redEntBase+r.totTok], r.wt)
 	}
 	if r.writeQ16 && m.a.fusedHC != nil && r.uCount == m.a.T && ps.pWaveReduceHC != nil {
-		fhc := m.a.fusedHC
-		flHC := uint32(2 | 64)
-		if fhc.useQ16In {
-			flHC |= 4
-		}
-		if fhc.useQ16Out {
-			flHC |= 8
-		}
-		if fhc.espAddr != 0 {
-			flHC |= 32
-			if fhc.espAdd {
-				flHC |= 128
-			}
-		}
-		if m.a.shExpIsF16 {
-			flHC |= 512
-		}
-		pcHC := isa.MoEWaveReduceHCWriteNormPushConst{
-			SrcAddr: m.moeOutF16BDA, DstAddr: ws.PrevOut.Addr,
-			TokOffAddr: ws.MoERedTokOff.Addr + uint64(*redTokBase)*8, RowAddr: ws.MoERedRow.Addr + uint64(*redEntBase)*4, WtAddr: ws.MoERedWt.Addr + uint64(*redEntBase)*4,
-			RFullAddr: ws.RFull.Addr, RQ16Addr: ws.RQ16BDA, RQ16ScaleAddr: ws.RQ16ScaleBDA, PrevInjAddr: ws.PrevInj.Addr,
-			NormWAddr: fhc.normBDA, XNOutAddr: ws.Buf10K.Addr, ESPDirAddr: fhc.espAddr, ESPScale: fhc.espSc,
-			UCount: uint32(r.uCount), Flags: flHC,
-		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pWaveReduceHC, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), hsa.D3(uint32(r.uCount), 1, 1))
-		e.hsaCtx.RecordBarrierCompute(cb)
-		m.hcFusedDone = true
+		m.recordWaveReduceHC(cb, r, *redTokBase, *redEntBase)
 	} else {
-		var fl uint32
-		if r.writeQ16 {
-			fl = 1
-		}
-		if m.a.shExpIsF16 {
-			fl |= 2
-		}
-		pcRed := isa.MoEWaveReduceQ16PushConst{
-			SrcAddr: m.moeOutF16BDA, DstAddr: ws.PrevOut.Addr,
-			TokOffAddr: ws.MoERedTokOff.Addr + uint64(*redTokBase)*8, RowAddr: ws.MoERedRow.Addr + uint64(*redEntBase)*4, WtAddr: ws.MoERedWt.Addr + uint64(*redEntBase)*4,
-			DmQ16Addr: ws.DmQ16.Addr, DmQ16ScAddr: ws.DmQ16Scale.Addr, UCount: uint32(r.uCount), Cols: uint32(cfg.D), Flags: fl,
-		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pWaveReduce, unsafe.Pointer(&pcRed), uint64(uint32(unsafe.Sizeof(pcRed))), hsa.D3(uint32((cfg.D+1279)/1280), uint32(r.uCount), 1))
-		e.hsaCtx.RecordBarrierCompute(cb)
+		m.recordWaveReduceQ16(cb, r, *redTokBase, *redEntBase)
 	}
 	*redTokBase += r.uCount
 	*redEntBase += r.totTok
+}
+
+func (m *prefillMoERun) recordWaveReduceHC(cb *hsa.PM4Recorder, r moePreparedReduce, redTokBase, redEntBase int) {
+	e := m.e
+	ps := m.ps
+	ws := ps.ws
+	fhc := m.a.fusedHC
+	flHC := uint32(2 | 64)
+	if fhc.useQ16In {
+		flHC |= 4
+	}
+	if fhc.useQ16Out {
+		flHC |= 8
+	}
+	if fhc.espAddr != 0 {
+		flHC |= 32
+		if fhc.espAdd {
+			flHC |= 128
+		}
+	}
+	if m.a.shExpIsF16 {
+		flHC |= 512
+	}
+	pcHC := isa.MoEWaveReduceHCWriteNormPushConst{
+		SrcAddr: m.moeOutF16BDA, DstAddr: ws.PrevOut.Addr,
+		TokOffAddr: ws.MoERedTokOff.Addr + uint64(redTokBase)*8, RowAddr: ws.MoERedRow.Addr + uint64(redEntBase)*4, WtAddr: ws.MoERedWt.Addr + uint64(redEntBase)*4,
+		RFullAddr: ws.RFull.Addr, RQ16Addr: ws.RQ16BDA, RQ16ScaleAddr: ws.RQ16ScaleBDA, PrevInjAddr: ws.PrevInj.Addr,
+		NormWAddr: fhc.normBDA, XNOutAddr: ws.Buf10K.Addr, ESPDirAddr: fhc.espAddr, ESPScale: fhc.espSc,
+		UCount: uint32(r.uCount), Flags: flHC,
+	}
+	_ = e.hsaCtx.RecordDispatch(cb, ps.pWaveReduceHC, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), hsa.D3(uint32(r.uCount), 1, 1))
+	e.hsaCtx.RecordBarrierCompute(cb)
+	m.hcFusedDone = true
+}
+
+func (m *prefillMoERun) recordWaveReduceQ16(cb *hsa.PM4Recorder, r moePreparedReduce, redTokBase, redEntBase int) {
+	e := m.e
+	ps := m.ps
+	ws := ps.ws
+	cfg := &e.Cfg
+	var fl uint32
+	if r.writeQ16 {
+		fl = 1
+	}
+	if m.a.shExpIsF16 {
+		fl |= 2
+	}
+	pcRed := isa.MoEWaveReduceQ16PushConst{
+		SrcAddr: m.moeOutF16BDA, DstAddr: ws.PrevOut.Addr,
+		TokOffAddr: ws.MoERedTokOff.Addr + uint64(redTokBase)*8, RowAddr: ws.MoERedRow.Addr + uint64(redEntBase)*4, WtAddr: ws.MoERedWt.Addr + uint64(redEntBase)*4,
+		DmQ16Addr: ws.DmQ16.Addr, DmQ16ScAddr: ws.DmQ16Scale.Addr, UCount: uint32(r.uCount), Cols: uint32(cfg.D), Flags: fl,
+	}
+	_ = e.hsaCtx.RecordDispatch(cb, ps.pWaveReduce, unsafe.Pointer(&pcRed), uint64(uint32(unsafe.Sizeof(pcRed))), hsa.D3(uint32((cfg.D+1279)/1280), uint32(r.uCount), 1))
+	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
 func (m *prefillMoERun) recordPreparedOps(cb *hsa.PM4Recorder, ops []moePreparedOp, halfBuf int) {

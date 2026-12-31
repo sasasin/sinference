@@ -487,27 +487,36 @@ func (p *pleSlabPool) growOneLocked() bool {
 	}
 	curLookups := p.lookups.Load()
 	curHits := p.hits.Load()
-	if dL := curLookups - p.lookupsAtGrow; dL >= 32768 {
-		winRate := float64(curHits-p.hitsAtGrow) / float64(dL)
-		if p.hasPrevWindow {
-			if winRate-p.prevWindowHitRate < 0.005 {
-				p.flatGrowStreak++
-			} else {
-				p.flatGrowStreak = 0
-			}
-		}
-		p.prevWindowHitRate = winRate
-		p.hasPrevWindow = true
-		if p.flatGrowStreak >= 2 {
-			p.saturated = true
-			p.saturatedHitRate = winRate
-			return false
-		}
+	if !p.checkGrowSaturationLocked(curLookups, curHits) {
+		return false
 	}
 	p.limitSlabs++
 	p.evictionsAtGrow = p.evictions
 	p.lookupsAtGrow = curLookups
 	p.hitsAtGrow = curHits
+	return true
+}
+
+func (p *pleSlabPool) checkGrowSaturationLocked(curLookups, curHits int64) bool {
+	dL := curLookups - p.lookupsAtGrow
+	if dL < 32768 {
+		return true
+	}
+	winRate := float64(curHits-p.hitsAtGrow) / float64(dL)
+	if p.hasPrevWindow {
+		if winRate-p.prevWindowHitRate < 0.005 {
+			p.flatGrowStreak++
+		} else {
+			p.flatGrowStreak = 0
+		}
+	}
+	p.prevWindowHitRate = winRate
+	p.hasPrevWindow = true
+	if p.flatGrowStreak >= 2 {
+		p.saturated = true
+		p.saturatedHitRate = winRate
+		return false
+	}
 	return true
 }
 

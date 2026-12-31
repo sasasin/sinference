@@ -287,15 +287,15 @@ func validateSpecResources(spec KernelSpec) error {
 		if spec.LDSBytes > MaxLDSBytesCU {
 			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): CU mode LDSBytes=%d exceeds limit %d", spec.Name, spec.LDSBytes, MaxLDSBytesCU)
 		}
-	} else {
-		vgprPerSIMD := ((waves + 3) / 4) * spec.VGPRCount
-		if vgprPerSIMD > MaxVGPRPerSIMD {
-			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): WGP mode requires %d VGPR/SIMD (waves=%d, vgpr=%d) > %d",
-				spec.Name, vgprPerSIMD, waves, spec.VGPRCount, MaxVGPRPerSIMD)
-		}
-		if spec.LDSBytes > MaxLDSBytesWGP {
-			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): WGP mode LDSBytes=%d exceeds limit %d", spec.Name, spec.LDSBytes, MaxLDSBytesWGP)
-		}
+		return nil
+	}
+	vgprPerSIMD := ((waves + 3) / 4) * spec.VGPRCount
+	if vgprPerSIMD > MaxVGPRPerSIMD {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): WGP mode requires %d VGPR/SIMD (waves=%d, vgpr=%d) > %d",
+			spec.Name, vgprPerSIMD, waves, spec.VGPRCount, MaxVGPRPerSIMD)
+	}
+	if spec.LDSBytes > MaxLDSBytesWGP {
+		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): WGP mode LDSBytes=%d exceeds limit %d", spec.Name, spec.LDSBytes, MaxLDSBytesWGP)
 	}
 	return nil
 }

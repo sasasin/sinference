@@ -181,6 +181,51 @@ func newMoEGateUpRawCtx(gType gguf.TensorType, quantBlk, mTile int) *moeGateUpRa
 	}
 }
 
+func (c *moeGateUpRawCtx) emitLUTLoadIQ2S() {
+	a := c.a
+	a.VLshlrevB32(mgu_vT0, rdna4.SImm(4), mgu_vLid)
+	if c.isM256 {
+		a.GlobalLoadB128(mgu_vC0, mgu_vT0, mgu_sLutLo, 0)
+		a.SWaitLoadCnt(0)
+		a.DSStoreB128(mgu_vT0, mgu_vC0, c.ldsGrid)
+		return
+	}
+	a.SClause(1)
+	a.GlobalLoadB128(mgu_vC0, mgu_vT0, mgu_sLutLo, 0)
+	a.GlobalLoadB128(mgu_vC0+4, mgu_vT0, mgu_sLutLo, 4096)
+	a.SWaitLoadCnt(0)
+	a.SClause(1)
+	a.DSStoreB128(mgu_vT0, mgu_vC0, c.ldsGrid)
+	a.DSStoreB128(mgu_vT0, mgu_vC0+4, c.ldsGrid+4096)
+}
+
+func (c *moeGateUpRawCtx) emitLUTLoadIQ2XXS() {
+	a := c.a
+	if c.isM256 {
+		a.SMovB32Lit(mgu_sTmp0, 256)
+		a.VCmpGtU32(mgu_sTmp0, mgu_vLid)
+		a.SAndSaveExecB32(mgu_sSaveExec, rdna4.RegVccLo)
+		a.SCBranchExecZ("skip_xxs_grid")
+	}
+	a.VLshlrevB32(mgu_vT0, rdna4.SImm(3), mgu_vLid)
+	a.GlobalLoadB64(mgu_vC0, mgu_vT0, mgu_sLutLo, 0)
+	a.SWaitLoadCnt(0)
+	a.DSStoreB64(mgu_vT0, mgu_vC0, c.ldsGrid)
+	if c.isM256 {
+		a.Label("skip_xxs_grid")
+		a.SMovB32(rdna4.RegExecLo, mgu_sSaveExec)
+	}
+	a.VCmpGtU32(rdna4.SImm(32), mgu_vLid)
+	a.SAndSaveExecB32(mgu_sSaveExec, rdna4.RegVccLo)
+	a.SCBranchExecZ("skip_xxs_sgn")
+	a.VLshlrevB32(mgu_vT0, rdna4.SImm(2), mgu_vLid)
+	a.GlobalLoadB32(mgu_vC0, mgu_vT0, mgu_sLut2Lo, 0)
+	a.SWaitLoadCnt(0)
+	a.DSStoreB32(mgu_vT0, mgu_vC0, c.ldsSigns)
+	a.Label("skip_xxs_sgn")
+	a.SMovB32(rdna4.RegExecLo, mgu_sSaveExec)
+}
+
 func (c *moeGateUpRawCtx) emitPrologueAndLUT() {
 	a := c.a
 	a.VMovB32(mgu_vLid, rdna4.VReg(0))
@@ -203,44 +248,9 @@ func (c *moeGateUpRawCtx) emitPrologueAndLUT() {
 	a.SLoadB64(mgu_sJobIdx, mgu_sPtrLo, 0)
 
 	if c.isIQ2S {
-		a.VLshlrevB32(mgu_vT0, rdna4.SImm(4), mgu_vLid)
-		if c.isM256 {
-			a.GlobalLoadB128(mgu_vC0, mgu_vT0, mgu_sLutLo, 0)
-			a.SWaitLoadCnt(0)
-			a.DSStoreB128(mgu_vT0, mgu_vC0, c.ldsGrid)
-		} else {
-			a.SClause(1)
-			a.GlobalLoadB128(mgu_vC0, mgu_vT0, mgu_sLutLo, 0)
-			a.GlobalLoadB128(mgu_vC0+4, mgu_vT0, mgu_sLutLo, 4096)
-			a.SWaitLoadCnt(0)
-			a.SClause(1)
-			a.DSStoreB128(mgu_vT0, mgu_vC0, c.ldsGrid)
-			a.DSStoreB128(mgu_vT0, mgu_vC0+4, c.ldsGrid+4096)
-		}
+		c.emitLUTLoadIQ2S()
 	} else {
-		if c.isM256 {
-			a.SMovB32Lit(mgu_sTmp0, 256)
-			a.VCmpGtU32(mgu_sTmp0, mgu_vLid)
-			a.SAndSaveExecB32(mgu_sSaveExec, rdna4.RegVccLo)
-			a.SCBranchExecZ("skip_xxs_grid")
-		}
-		a.VLshlrevB32(mgu_vT0, rdna4.SImm(3), mgu_vLid)
-		a.GlobalLoadB64(mgu_vC0, mgu_vT0, mgu_sLutLo, 0)
-		a.SWaitLoadCnt(0)
-		a.DSStoreB64(mgu_vT0, mgu_vC0, c.ldsGrid)
-		if c.isM256 {
-			a.Label("skip_xxs_grid")
-			a.SMovB32(rdna4.RegExecLo, mgu_sSaveExec)
-		}
-		a.VCmpGtU32(rdna4.SImm(32), mgu_vLid)
-		a.SAndSaveExecB32(mgu_sSaveExec, rdna4.RegVccLo)
-		a.SCBranchExecZ("skip_xxs_sgn")
-		a.VLshlrevB32(mgu_vT0, rdna4.SImm(2), mgu_vLid)
-		a.GlobalLoadB32(mgu_vC0, mgu_vT0, mgu_sLut2Lo, 0)
-		a.SWaitLoadCnt(0)
-		a.DSStoreB32(mgu_vT0, mgu_vC0, c.ldsSigns)
-		a.Label("skip_xxs_sgn")
-		a.SMovB32(rdna4.RegExecLo, mgu_sSaveExec)
+		c.emitLUTLoadIQ2XXS()
 	}
 
 	a.SWaitKMCnt(0)

@@ -221,38 +221,50 @@ func (m *MTPDrafter) stepInternal(tokenID int32, rIn []float32, pos int, saveKV 
 	}
 	e.hESPFlag[0] = 0
 	if e.GPUProf == nil && !stochastic {
-		m.hPosU32[0] = uint32(pos)
-		cb := m.cbPre
-		if gpuResR {
-			cb = m.cbPreNext
-		}
-		if err := e.hsaCtx.SubmitAndWait(0, cb); err != nil {
+		if err := m.submitStepPreRec(pos, gpuResR); err != nil {
 			return 0, 0, nil, err
 		}
-	} else {
-		e.hsaCtx.BeginCmd(m.cb)
-		if e.GPUProf != nil {
-			e.GPUProf.BeginCB(m.cb, "Decode/MTP", -1)
-		}
-		hidInBDA := m.scHidIn.Addr
-		if gpuResR {
-			hidInBDA = m.scHidNormDev.Addr
-		}
-		m.recordStepCBGatedEx(m.cb, mtpStepCBArgs{basePos: uint32(pos), embInBDA: m.scEmbIn.Addr, hidInBDA: hidInBDA, runHidNorm: gpuResR, selBDA: e.scSel.Addr, stepIdx: stepIdx, isLast: true, stochastic: stochastic})
-		if e.GPUProf != nil {
-			e.GPUProf.EndCB(m.cb)
-		}
-		if err := e.hsaCtx.EndCmd(m.cb); err != nil {
-			return 0, 0, nil, err
-		}
-		if err := e.hsaCtx.SubmitAndWait(0, m.cb); err != nil {
-			return 0, 0, nil, err
-		}
-		if e.GPUProf != nil {
-			_ = e.GPUProf.Flush()
-		}
+		return m.mapDraftTok(int(m.hTop1U32[0])), m.hTop1F32[1], nil, nil
+	}
+	if err := m.submitStepDynamic(pos, gpuResR, stepIdx, stochastic); err != nil {
+		return 0, 0, nil, err
 	}
 	return m.mapDraftTok(int(m.hTop1U32[0])), m.hTop1F32[1], nil, nil
+}
+
+func (m *MTPDrafter) submitStepPreRec(pos int, gpuResR bool) error {
+	m.hPosU32[0] = uint32(pos)
+	cb := m.cbPre
+	if gpuResR {
+		cb = m.cbPreNext
+	}
+	return m.eng.hsaCtx.SubmitAndWait(0, cb)
+}
+
+func (m *MTPDrafter) submitStepDynamic(pos int, gpuResR bool, stepIdx uint32, stochastic bool) error {
+	e := m.eng
+	e.hsaCtx.BeginCmd(m.cb)
+	if e.GPUProf != nil {
+		e.GPUProf.BeginCB(m.cb, "Decode/MTP", -1)
+	}
+	hidInBDA := m.scHidIn.Addr
+	if gpuResR {
+		hidInBDA = m.scHidNormDev.Addr
+	}
+	m.recordStepCBGatedEx(m.cb, mtpStepCBArgs{basePos: uint32(pos), embInBDA: m.scEmbIn.Addr, hidInBDA: hidInBDA, runHidNorm: gpuResR, selBDA: e.scSel.Addr, stepIdx: stepIdx, isLast: true, stochastic: stochastic})
+	if e.GPUProf != nil {
+		e.GPUProf.EndCB(m.cb)
+	}
+	if err := e.hsaCtx.EndCmd(m.cb); err != nil {
+		return err
+	}
+	if err := e.hsaCtx.SubmitAndWait(0, m.cb); err != nil {
+		return err
+	}
+	if e.GPUProf != nil {
+		_ = e.GPUProf.Flush()
+	}
+	return nil
 }
 
 // PopulateKV populates MTP's 1-layer QSA KV cache at position pos.

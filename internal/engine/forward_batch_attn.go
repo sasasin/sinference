@@ -60,28 +60,42 @@ func (s *forwardBatchState) runPLELayerStep(gl *gpuLayer, l int) error {
 		return err
 	}
 	if s.useMega && e.GPUProf == nil {
-		e.semSeq++
-		pleSig := e.semSeq
-		var wSem *hsa.Timeline
-		if s.megaChainWait != 0 {
-			wSem = e.semGPU
-		}
-		if err := e.hsaCtx.SubmitTimeline(0, pleCB, wSem, s.megaChainWait, e.semGPU, pleSig); err != nil {
+		if err := s.submitPLEMegaCB(pleCB, pleSlot); err != nil {
 			return err
 		}
-		s.cbSig[pleSlot] = pleSig
-		s.megaChainWait = pleSig
-	} else {
-		if err := e.hsaCtx.SubmitAndWait(0, pleCB); err != nil {
-			return err
-		}
-		if e.GPUProf != nil {
-			_ = e.GPUProf.Flush()
-		}
+	} else if err := s.submitPLESyncCB(pleCB); err != nil {
+		return err
 	}
 	s.hasPrev = 0
 	if s.prof != nil {
 		s.prof.PLEMS += float64(time.Since(s.t0).Microseconds()) / 1000.0
+	}
+	return nil
+}
+
+func (s *forwardBatchState) submitPLEMegaCB(pleCB *hsa.PM4Recorder, pleSlot int) error {
+	e := s.e
+	e.semSeq++
+	pleSig := e.semSeq
+	var wSem *hsa.Timeline
+	if s.megaChainWait != 0 {
+		wSem = e.semGPU
+	}
+	if err := e.hsaCtx.SubmitTimeline(0, pleCB, wSem, s.megaChainWait, e.semGPU, pleSig); err != nil {
+		return err
+	}
+	s.cbSig[pleSlot] = pleSig
+	s.megaChainWait = pleSig
+	return nil
+}
+
+func (s *forwardBatchState) submitPLESyncCB(pleCB *hsa.PM4Recorder) error {
+	e := s.e
+	if err := e.hsaCtx.SubmitAndWait(0, pleCB); err != nil {
+		return err
+	}
+	if e.GPUProf != nil {
+		_ = e.GPUProf.Flush()
 	}
 	return nil
 }
@@ -120,24 +134,8 @@ func (s *forwardBatchState) submitGDNMegaCB(l int) (uint64, error) {
 		targetCB = e.mega.preRecFullGDN[s.T-1][wm][e.gdnLayerIdx[l]]
 	} else {
 		var err error
-		targetCB, dynSlot, err = s.acquireCB()
+		targetCB, dynSlot, err = s.recordDynGDNMegaCB(l, wm)
 		if err != nil {
-			return 0, err
-		}
-		e.hsaCtx.BeginCmd(targetCB)
-		if e.GPUProf != nil {
-			e.GPUProf.BeginCB(targetCB, "Decode/GDN_PartA", l)
-		}
-		e.cmdMegaGDNPartA(targetCB, s.st, l, s.T, s.args.commit, wm == 1)
-		e.hsaCtx.RecordBarrierCompute(targetCB)
-		if e.GPUProf != nil {
-			e.GPUProf.SetScope("Decode/GDN_MoE", l)
-		}
-		e.cmdGPURouterAndIndirectMoE(targetCB, l, s.T)
-		if e.GPUProf != nil {
-			e.GPUProf.EndCB(targetCB)
-		}
-		if err := e.hsaCtx.EndCmd(targetCB); err != nil {
 			return 0, err
 		}
 	}
@@ -156,6 +154,31 @@ func (s *forwardBatchState) submitGDNMegaCB(l int) (uint64, error) {
 		s.cbSig[dynSlot] = sigVal
 	}
 	return sigVal, nil
+}
+
+func (s *forwardBatchState) recordDynGDNMegaCB(l, wm int) (*hsa.PM4Recorder, int, error) {
+	e := s.e
+	targetCB, dynSlot, err := s.acquireCB()
+	if err != nil {
+		return nil, -1, err
+	}
+	e.hsaCtx.BeginCmd(targetCB)
+	if e.GPUProf != nil {
+		e.GPUProf.BeginCB(targetCB, "Decode/GDN_PartA", l)
+	}
+	e.cmdMegaGDNPartA(targetCB, s.st, l, s.T, s.args.commit, wm == 1)
+	e.hsaCtx.RecordBarrierCompute(targetCB)
+	if e.GPUProf != nil {
+		e.GPUProf.SetScope("Decode/GDN_MoE", l)
+	}
+	e.cmdGPURouterAndIndirectMoE(targetCB, l, s.T)
+	if e.GPUProf != nil {
+		e.GPUProf.EndCB(targetCB)
+	}
+	if err := e.hsaCtx.EndCmd(targetCB); err != nil {
+		return nil, -1, err
+	}
+	return targetCB, dynSlot, nil
 }
 
 func (s *forwardBatchState) runGDNMegaStep(l int) error {
@@ -203,28 +226,34 @@ func (s *forwardBatchState) runGDNClassicStep(l int) error {
 		if err := e.hsaCtx.SubmitAndWait(0, e.preRecGDN[s.T-1][wm][e.gdnLayerIdx[l]]); err != nil {
 			return err
 		}
-	} else {
-		e.hsaCtx.BeginCmd(e.cbA)
-		if e.GPUProf != nil {
-			e.GPUProf.BeginCB(e.cbA, "Decode/GDN_PartA", l)
-		}
-		e.recordGDNLayerPartA(e.cbA, s.st, l, s.T, s.args.commit, s.pendingCPUMiss)
-		s.pendingCPUMiss = false
-		if e.GPUProf != nil {
-			e.GPUProf.EndCB(e.cbA)
-		}
-		if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
-			return err
-		}
-		if err := e.hsaCtx.SubmitAndWait(0, e.cbA); err != nil {
-			return err
-		}
-		if e.GPUProf != nil {
-			_ = e.GPUProf.Flush()
-		}
+	} else if err := s.runGDNClassicDynCB(l); err != nil {
+		return err
 	}
 	if s.prof != nil {
 		s.prof.GDNPartAMS += float64(time.Since(s.t0).Microseconds()) / 1000.0
+	}
+	return nil
+}
+
+func (s *forwardBatchState) runGDNClassicDynCB(l int) error {
+	e := s.e
+	e.hsaCtx.BeginCmd(e.cbA)
+	if e.GPUProf != nil {
+		e.GPUProf.BeginCB(e.cbA, "Decode/GDN_PartA", l)
+	}
+	e.recordGDNLayerPartA(e.cbA, s.st, l, s.T, s.args.commit, s.pendingCPUMiss)
+	s.pendingCPUMiss = false
+	if e.GPUProf != nil {
+		e.GPUProf.EndCB(e.cbA)
+	}
+	if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
+		return err
+	}
+	if err := e.hsaCtx.SubmitAndWait(0, e.cbA); err != nil {
+		return err
+	}
+	if e.GPUProf != nil {
+		_ = e.GPUProf.Flush()
 	}
 	return nil
 }
@@ -412,40 +441,10 @@ func (s *forwardBatchState) recordQSAPart1FusedAttn(cb *hsa.PM4Recorder, q *qsaS
 }
 
 func (s *forwardBatchState) submitQSAPart1(qsaCB *hsa.PM4Recorder, qsaSlot int, q *qsaStepPlan) error {
-	e := s.e
 	if q.qsaDoorbell {
-		e.semSeq++
-		qsaSigVal := e.semSeq
-		var wSem *hsa.Timeline
-		wVal := s.megaChainWait
-		s.megaChainWait = 0
-		if wVal != 0 {
-			wSem = e.semGPU
-		}
-		if err := e.hsaCtx.SubmitTimeline(0, qsaCB, wSem, wVal, e.semGPU, qsaSigVal); err != nil {
-			return err
-		}
-		s.cbSig[qsaSlot] = qsaSigVal
-		s.pendingCPUMiss = e.waitDoorbellAndRunCPUMisses(q.l, s.T, s.prof)
-		if s.usePreRec && q.l+1 < e.Cfg.BlockCount && !e.layers[q.l+1].isQSA && q.l+1 != e.Cfg.PLELayer {
-			if err := s.chainNextGDN(qsaSigVal, q.l); err != nil {
-				return err
-			}
-		}
-		var tWait time.Time
-		if e.GPUProf != nil {
-			tWait = time.Now()
-		}
-		if err := e.hsaCtx.WaitTimeline(e.semGPU, qsaSigVal, math.MaxUint64); err != nil {
-			return err
-		}
-		s.cbSig[qsaSlot] = 0
-		if e.GPUProf != nil {
-			e.GPUProf.RecordCPU("Decode/QSA", "WaitGPU_AfterDoorbell", float64(time.Since(tWait).Microseconds()))
-			_ = e.GPUProf.Flush()
-		}
-		return nil
+		return s.submitQSAPart1Doorbell(qsaCB, qsaSlot, q)
 	}
+	e := s.e
 	if s.megaChainWait != 0 {
 		e.semSeq++
 		qsaSigVal := e.semSeq
@@ -461,6 +460,41 @@ func (s *forwardBatchState) submitQSAPart1(qsaCB *hsa.PM4Recorder, qsaSlot int, 
 		return err
 	}
 	if e.GPUProf != nil {
+		_ = e.GPUProf.Flush()
+	}
+	return nil
+}
+
+func (s *forwardBatchState) submitQSAPart1Doorbell(qsaCB *hsa.PM4Recorder, qsaSlot int, q *qsaStepPlan) error {
+	e := s.e
+	e.semSeq++
+	qsaSigVal := e.semSeq
+	var wSem *hsa.Timeline
+	wVal := s.megaChainWait
+	s.megaChainWait = 0
+	if wVal != 0 {
+		wSem = e.semGPU
+	}
+	if err := e.hsaCtx.SubmitTimeline(0, qsaCB, wSem, wVal, e.semGPU, qsaSigVal); err != nil {
+		return err
+	}
+	s.cbSig[qsaSlot] = qsaSigVal
+	s.pendingCPUMiss = e.waitDoorbellAndRunCPUMisses(q.l, s.T, s.prof)
+	if s.usePreRec && q.l+1 < e.Cfg.BlockCount && !e.layers[q.l+1].isQSA && q.l+1 != e.Cfg.PLELayer {
+		if err := s.chainNextGDN(qsaSigVal, q.l); err != nil {
+			return err
+		}
+	}
+	var tWait time.Time
+	if e.GPUProf != nil {
+		tWait = time.Now()
+	}
+	if err := e.hsaCtx.WaitTimeline(e.semGPU, qsaSigVal, math.MaxUint64); err != nil {
+		return err
+	}
+	s.cbSig[qsaSlot] = 0
+	if e.GPUProf != nil {
+		e.GPUProf.RecordCPU("Decode/QSA", "WaitGPU_AfterDoorbell", float64(time.Since(tWait).Microseconds()))
 		_ = e.GPUProf.Flush()
 	}
 	return nil

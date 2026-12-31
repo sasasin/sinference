@@ -589,19 +589,7 @@ func (e *Engine) choosePrefillTargetT(cfg prefillAllocCfg, availVRAM uint64) int
 		targetT = 16384
 	}
 	if !e.ownRegionShed && !cfg.didAutoSpill && targetT >= 2048 && targetT < prefill.DefaultChunkTokens {
-		preSnapTarget := prefill.DefaultChunkTokens
-		preSnapReserve := uint64(512 << 20)
-		if e.maxCtx >= 262144 {
-			if targetT >= 12288 && targetT < 18432 {
-				preSnapTarget = 18432
-				preSnapReserve = 1024 << 20
-			} else {
-				preSnapReserve = 1792 << 20
-			}
-		}
-		if availVRAM > estWS(preSnapTarget)+preSnapReserve {
-			targetT = preSnapTarget
-		}
+		targetT = e.snapPrefillTargetT(targetT, availVRAM, estWS)
 	}
 	if e.ownRegionShed && targetT > 256 {
 		targetT = 256
@@ -620,6 +608,22 @@ func (e *Engine) choosePrefillTargetT(cfg prefillAllocCfg, availVRAM uint64) int
 		targetT -= 256
 	}
 	return max(targetT, 256)
+}
+
+func (e *Engine) snapPrefillTargetT(targetT int, availVRAM uint64, estWS func(int) uint64) int {
+	preSnapTarget := prefill.DefaultChunkTokens
+	preSnapReserve := uint64(512 << 20)
+	if e.maxCtx >= 262144 {
+		preSnapReserve = 1792 << 20
+		if targetT >= 12288 && targetT < 18432 {
+			preSnapTarget = 18432
+			preSnapReserve = 1024 << 20
+		}
+	}
+	if availVRAM > estWS(preSnapTarget)+preSnapReserve {
+		return preSnapTarget
+	}
+	return targetT
 }
 
 func (e *Engine) allocPrefillWorkspace(ps *prefillState, cfg prefillAllocCfg, availVRAM uint64) error {

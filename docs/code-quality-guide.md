@@ -18,14 +18,13 @@
 
 - `gofmt -s` 差分ゼロ（[`tools/verify/hygiene_test.go`](../tools/verify/hygiene_test.go) の `TestHygieneGofmt`）
 - `go vet ./...`（Go 標準アナライザ）
-- 純 Go 構造品質・禁止事項検査（[`tools/verify/quality_test.go`](../tools/verify/quality_test.go)）: `//nolint` ゼロ、`internal/` 本番の `fmt.Print*` ゼロ、ファイル長・関数 5 指標の上限／ラチェット検査
+- 純 Go 構造品質・禁止事項検査（[`tools/verify/quality_test.go`](../tools/verify/quality_test.go)）: `//nolint` ゼロ、`internal/` 本番の `fmt.Print*` ゼロ、ファイル長・関数 5 指標の上限検査、`.golangci.yml` の構造 4 リンタ有効化および本番除外ゼロ検査
 
 ### 単体 CLI リンタ（`golangci-lint` v2）
 
 | 区分 | 対象 | 目的 |
 |---|---|---|
-| **有効化** | `gofmt`（simplify）, `goimports`, `govet`, `staticcheck`（`SA*`/`S1*`/`QF*`）, `errcheck`, `ineffassign`, `unused`, `errorlint`, `bodyclose`, `noctx`, `nilerr`, `unconvert`, `misspell`, `gocritic`, `revive`（バグ・保守性系） | 正確性・バグ予防・イディオム統一を除外ルールなしで通す |
-| **最終固定** | `funlen`, `gocyclo`, `gocognit`, `nestif` | 全パッケージのラチェット撤去後に `.golangci.yml` 側でもハードロック |
+| **有効化** | `gofmt`（simplify）, `goimports`, `govet`, `staticcheck`（`SA*`/`S1*`/`QF*`）, `errcheck`, `ineffassign`, `unused`, `errorlint`, `bodyclose`, `noctx`, `nilerr`, `unconvert`, `misspell`, `gocritic`, `revive`（バグ・保守性系）, `funlen`, `gocyclo`, `gocognit`, `nestif`（構造 4 リンタは本番コード対象） | 正確性・バグ予防・イディオム統一および構造複雑度上限を本番除外ルールなしで強制 |
 
 ### 意図的に採用しない検査と理由
 
@@ -59,16 +58,8 @@
 
 ### テストコード（`*_test.go`）
 
-- フォーマット（`gofmt -s`）・正確性系（`go vet`, `staticcheck`, `errcheck`, `ineffassign`）と `//nolint` 禁止は本番と同一基準で適用します。
-- 行数・複雑度の構造上限は本番コードを優先適用します。
-
-### 過渡期のラチェット運用
-
-既存の超過項目は [`tools/verify/quality_limits.go`](../tools/verify/quality_limits.go) の `fileLineBaselines` / `funcQualityBaselines` に現在値で記録し、以下の 3 ルールで段階的にゼロへ収束させます。
-
-1. **新規混入禁止**: ベースライン未登録のファイル・関数が目標上限を超えると FAIL。
-2. **悪化禁止**: 登録済み項目がいずれかの指標でベースラインを上回ると FAIL。
-3. **残置禁止**: 全指標が目標上限以下へ改善された項目、または削除された項目がベースラインに残っていると FAIL（撤去を強制）。
+- フォーマット（`gofmt -s`）・正確性系（`go vet`, `staticcheck`, `errcheck`, `ineffassign` 等 13 リンタ）と `//nolint` 禁止は本番と同一基準で適用します。
+- 構造 4 リンタ（`funlen`, `gocyclo`, `gocognit`, `nestif`）および純 Go 構造上限検査（`tools/verify/quality_test.go`）は本番コードへ例外ゼロで適用します。
 
 ---
 
@@ -90,7 +81,7 @@
 # フォーマット確認（差分 0 件であること）
 gofmt -s -l .
 
-# 標準静的解析・全パッケージ短時間検証（構造ラチェット・hygiene・short_guard 含む）
+# 標準静的解析・全パッケージ短時間検証（構造品質ゲート・hygiene・short_guard 含む）
 go vet ./...
 go test -short -count=1 ./...
 

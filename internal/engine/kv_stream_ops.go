@@ -166,34 +166,8 @@ func (e *Engine) bindKVPrefillStage(ws *prefill.Workspace, T, pStart int, selInB
 	if e.kvQuant.IsSealKV() {
 		lay = KVQuantINT8.pageLayout()
 	}
-	pageBytes := lay.kBytes + lay.vBytes + lay.kScBytes + lay.vScBytes
-	if (e.kvQuant == KVQuantINT8 || e.kvQuant.IsSealKV()) && ws != nil && ws.Buf10K != nil && e.kvSelPageToStage != nil && e.kvPfStageDesc != nil {
-		stageOff := uint64(0)
-		if !selInBuf6K {
-			stageOff = align64(uint64(T)*prefill.QSASelStride*4) + align64(uint64(T)*4)
-		}
-		if ws.Buf10K.Size > stageOff+256 {
-			capP := int((ws.Buf10K.Size - stageOff - 256) / pageBytes)
-			minCap := 16384
-			if e.kvQuant.IsSealKV() {
-				minCap = 4096
-			}
-			if capP >= minCap || capP >= pStart {
-				if capP > pStart {
-					capP = pStart
-				}
-				kBDA := ws.Buf10K.Addr + stageOff
-				vBDA := kBDA + align64(uint64(capP)*lay.kBytes)
-				kScBDA := vBDA + align64(uint64(capP)*lay.vBytes)
-				vScBDA := kScBDA + align64(uint64(capP)*lay.kScBytes)
-				e.kvPfStageKBDA = kBDA
-				e.kvPfStageVBDA = vBDA
-				e.kvPfStageKScBDA = kScBDA
-				e.kvPfStageVScBDA = vScBDA
-				e.kvPfStageActiveCapP = capP
-				return true
-			}
-		}
+	if e.tryBindKVPrefillStageBuf10K(ws, T, pStart, selInBuf6K, lay) {
+		return true
 	}
 	if e.kvQuant.IsSealKV() {
 		return false
@@ -206,6 +180,39 @@ func (e *Engine) bindKVPrefillStage(ws *prefill.Workspace, T, pStart int, selInB
 	e.kvPfStageKScBDA = e.kvPfStageKSc.Addr
 	e.kvPfStageVScBDA = e.kvPfStageVSc.Addr
 	e.kvPfStageActiveCapP = e.kvPfStageCapP
+	return true
+}
+
+func (e *Engine) tryBindKVPrefillStageBuf10K(ws *prefill.Workspace, T, pStart int, selInBuf6K bool, lay kvPageLayout) bool {
+	if (e.kvQuant != KVQuantINT8 && !e.kvQuant.IsSealKV()) || ws == nil || ws.Buf10K == nil || e.kvSelPageToStage == nil || e.kvPfStageDesc == nil {
+		return false
+	}
+	pageBytes := lay.kBytes + lay.vBytes + lay.kScBytes + lay.vScBytes
+	stageOff := uint64(0)
+	if !selInBuf6K {
+		stageOff = align64(uint64(T)*prefill.QSASelStride*4) + align64(uint64(T)*4)
+	}
+	if ws.Buf10K.Size <= stageOff+256 {
+		return false
+	}
+	capP := int((ws.Buf10K.Size - stageOff - 256) / pageBytes)
+	minCap := 16384
+	if e.kvQuant.IsSealKV() {
+		minCap = 4096
+	}
+	if capP < minCap && capP < pStart {
+		return false
+	}
+	capP = min(capP, pStart)
+	kBDA := ws.Buf10K.Addr + stageOff
+	vBDA := kBDA + align64(uint64(capP)*lay.kBytes)
+	kScBDA := vBDA + align64(uint64(capP)*lay.vBytes)
+	vScBDA := kScBDA + align64(uint64(capP)*lay.kScBytes)
+	e.kvPfStageKBDA = kBDA
+	e.kvPfStageVBDA = vBDA
+	e.kvPfStageKScBDA = kScBDA
+	e.kvPfStageVScBDA = vScBDA
+	e.kvPfStageActiveCapP = capP
 	return true
 }
 

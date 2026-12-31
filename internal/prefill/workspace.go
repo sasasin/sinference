@@ -281,12 +281,8 @@ func qsaScoreBufSizes(capB int) (scoreBatch int, scBytes, gmBytes uint64) {
 		// Coarse-to-Fine V5 (active at totalB > 24576) needs >= 76 MiB QSAScores (3072 tok x 12288 cand FP16 = 75.5 MiB)
 		// and >= 32 MiB QSAGroupMax (CandBlocks 14.1 MiB + CoarseQ 2 MiB + Fine GM/SG 10.6 MiB).
 		if capB > 24576 {
-			if scBytes < (76 << 20) {
-				scBytes = 76 << 20
-			}
-			if gmBytes < (32 << 20) {
-				gmBytes = 32 << 20
-			}
+			scBytes = max(scBytes, 76<<20)
+			gmBytes = max(gmBytes, 32<<20)
 		}
 		return
 	}

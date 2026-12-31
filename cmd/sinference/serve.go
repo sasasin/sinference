@@ -147,29 +147,36 @@ func validateServeFlags(f *serveFlags) (int, int, error) {
 	return cvecFirst, cvecLast, nil
 }
 
+func probeStartupHSA(f *serveFlags, envOpts *envcheck.InspectOptions, errOut io.Writer) (postFailed bool, err error) {
+	if *f.lazyLoad && !*f.strictEnv {
+		return false, nil
+	}
+	probeCtx, errCtx := hsa.NewContext()
+	if errCtx != nil {
+		_, _ = fmt.Fprintf(errOut, "HSA init failed during startup envcheck: %v\n", errCtx)
+		if *f.strictEnv {
+			return false, errors.New("HSA init failed under -strict-env")
+		}
+		return false, nil
+	}
+	defer probeCtx.Close()
+	info := probeCtx.Info
+	envOpts.HSAInfo = &info
+	if *f.skipGPUPost {
+		return false, nil
+	}
+	postRep := isa.RunGPUPOST(probeCtx, isa.GPUPOSTOptions{Full: false})
+	for _, line := range postRep.SummaryLines() {
+		log.Print(line)
+	}
+	return !postRep.Passed, nil
+}
+
 func runStartupEnvCheck(f *serveFlags, errOut io.Writer) error {
 	var envOpts envcheck.InspectOptions
-	var postFailed bool
-	if !*f.lazyLoad || *f.strictEnv {
-		if probeCtx, errCtx := hsa.NewContext(); errCtx == nil {
-			info := probeCtx.Info
-			envOpts.HSAInfo = &info
-			if !*f.skipGPUPost {
-				postRep := isa.RunGPUPOST(probeCtx, isa.GPUPOSTOptions{Full: false})
-				for _, line := range postRep.SummaryLines() {
-					log.Print(line)
-				}
-				if !postRep.Passed {
-					postFailed = true
-				}
-			}
-			probeCtx.Close()
-		} else {
-			_, _ = fmt.Fprintf(errOut, "HSA init failed during startup envcheck: %v\n", errCtx)
-			if *f.strictEnv {
-				return errors.New("HSA init failed under -strict-env")
-			}
-		}
+	postFailed, err := probeStartupHSA(f, &envOpts, errOut)
+	if err != nil {
+		return err
 	}
 	envRep := envcheck.Inspect(envOpts)
 	for _, line := range envRep.SummaryLines() {

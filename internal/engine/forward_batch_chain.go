@@ -171,7 +171,6 @@ func (s *forwardBatchState) submitChain47SingleCB(shortCtxAll bool, mode int, tC
 
 func (s *forwardBatchState) submitChain47MultiLoop(mode int) (uint64, error) {
 	e := s.e
-	ms := e.mega
 	cfg := &e.Cfg
 	var curSig uint64
 	for l := 1; l < cfg.BlockCount; l++ {
@@ -183,22 +182,12 @@ func (s *forwardBatchState) submitChain47MultiLoop(mode int) (uint64, error) {
 		if e.waitDoorbellAndRunCPUMisses(l, s.T, s.prof) {
 			wm = 1
 		}
-		if l+1 < cfg.BlockCount {
-			var nextCB *hsa.PM4Recorder
-			if e.layers[l+1].isQSA {
-				nextCB = ms.preRecFullQSA[s.T-1][wm][e.qsaLayerIdx[l+1]]
-			} else {
-				nextCB = ms.preRecFullGDN[s.T-1][wm][e.gdnLayerIdx[l+1]]
-			}
-			if err := e.hsaCtx.SubmitTimeline(0, nextCB, nil, 0, nil, 0); err != nil {
-				return 0, err
-			}
-		} else {
-			e.semSeq++
-			curSig = e.semSeq
-			if err := e.hsaCtx.SubmitTimeline(0, ms.preRecLMHead[s.T-1][wm][mode], nil, 0, e.semGPU, curSig); err != nil {
-				return 0, err
-			}
+		nextSig, err := s.submitChainNextCB(l, wm, mode)
+		if err != nil {
+			return 0, err
+		}
+		if nextSig != 0 {
+			curSig = nextSig
 		}
 		if s.prof != nil {
 			dtMS := float64(time.Since(tL).Microseconds()) / 1000.0
@@ -210,6 +199,26 @@ func (s *forwardBatchState) submitChain47MultiLoop(mode int) (uint64, error) {
 		}
 	}
 	return curSig, nil
+}
+
+func (s *forwardBatchState) submitChainNextCB(l, wm, mode int) (uint64, error) {
+	e := s.e
+	ms := e.mega
+	if l+1 < e.Cfg.BlockCount {
+		var nextCB *hsa.PM4Recorder
+		if e.layers[l+1].isQSA {
+			nextCB = ms.preRecFullQSA[s.T-1][wm][e.qsaLayerIdx[l+1]]
+		} else {
+			nextCB = ms.preRecFullGDN[s.T-1][wm][e.gdnLayerIdx[l+1]]
+		}
+		return 0, e.hsaCtx.SubmitTimeline(0, nextCB, nil, 0, nil, 0)
+	}
+	e.semSeq++
+	sig := e.semSeq
+	if err := e.hsaCtx.SubmitTimeline(0, ms.preRecLMHead[s.T-1][wm][mode], nil, 0, e.semGPU, sig); err != nil {
+		return 0, err
+	}
+	return sig, nil
 }
 
 func (s *forwardBatchState) submitChain47MultiCB(mode int, tChain time.Time) (uint64, error) {

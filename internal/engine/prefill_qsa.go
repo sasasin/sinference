@@ -56,25 +56,7 @@ func (r *prefillChunkRun) computeQSAScratchLayout(q *prefillQSAJob) {
 	q.selBDA = ws.Buf10K.Addr
 	q.widthsBDA = q.selBDA + align64(uint64(T)*prefill.QSASelStride*4)
 	if r.e.optInFast && ws.Buf6K != nil {
-		selOff6K := align64(uint64(T) * uint64(cfg.NHead*cfg.HeadDim) * 2)
-		if r.e.kvQuant.IsSealKV() {
-			if T <= 64 && r.e.pipeSealDecSplitS1 != nil && r.e.pipeSealDecSplitS2 != nil && r.e.scQSASplitPart != nil {
-				selOff6K = align64(uint64(T) * uint64(cfg.NHead*cfg.HeadDim) * 4)
-			} else if q.gl.attnOutput.typ == gguf.TypeQ8_0 || q.gl.attnOutput.typ == gguf.TypeQ6_K {
-				selOff6K = align64(uint64(T)*uint64(cfg.NHead*cfg.HeadDim)) + align64(uint64(T)*uint64(cfg.NHead)*4)
-			}
-		}
-		selNeed := align64(uint64(T)*prefill.QSASelStride*4) + align64(uint64(T)*4)
-		if ws.Buf6K.Size >= selOff6K+selNeed {
-			q.selInBuf6K = true
-			q.selBDA = ws.Buf6K.Addr + selOff6K
-			q.widthsBDA = q.selBDA + align64(uint64(T)*prefill.QSASelStride*4)
-			tailOff := selOff6K + selNeed
-			if ws.Buf6K.Size > tailOff+256 {
-				q.sealStage2BDA = ws.Buf6K.Addr + tailOff
-				q.sealStage2Bytes = ws.Buf6K.Size - tailOff
-			}
-		}
+		r.bindQSABuf6KSelection(q, ws)
 	}
 	if r.e.kvQuant.IsSealKV() && r.e.optInFast && ws.Buf12K != nil {
 		qFullEnd := align64(uint64(T) * uint64(cfg.NHead*2*cfg.HeadDim) * 4)
@@ -84,6 +66,31 @@ func (r *prefillChunkRun) computeQSAScratchLayout(q *prefillQSAJob) {
 				q.sealStage2Bytes = b12Bytes
 			}
 		}
+	}
+}
+
+func (r *prefillChunkRun) bindQSABuf6KSelection(q *prefillQSAJob, ws *prefill.Workspace) {
+	cfg := &r.e.Cfg
+	T := r.T
+	selOff6K := align64(uint64(T) * uint64(cfg.NHead*cfg.HeadDim) * 2)
+	if r.e.kvQuant.IsSealKV() {
+		if T <= 64 && r.e.pipeSealDecSplitS1 != nil && r.e.pipeSealDecSplitS2 != nil && r.e.scQSASplitPart != nil {
+			selOff6K = align64(uint64(T) * uint64(cfg.NHead*cfg.HeadDim) * 4)
+		} else if q.gl.attnOutput.typ == gguf.TypeQ8_0 || q.gl.attnOutput.typ == gguf.TypeQ6_K {
+			selOff6K = align64(uint64(T)*uint64(cfg.NHead*cfg.HeadDim)) + align64(uint64(T)*uint64(cfg.NHead)*4)
+		}
+	}
+	selNeed := align64(uint64(T)*prefill.QSASelStride*4) + align64(uint64(T)*4)
+	if ws.Buf6K.Size < selOff6K+selNeed {
+		return
+	}
+	q.selInBuf6K = true
+	q.selBDA = ws.Buf6K.Addr + selOff6K
+	q.widthsBDA = q.selBDA + align64(uint64(T)*prefill.QSASelStride*4)
+	tailOff := selOff6K + selNeed
+	if ws.Buf6K.Size > tailOff+256 {
+		q.sealStage2BDA = ws.Buf6K.Addr + tailOff
+		q.sealStage2Bytes = ws.Buf6K.Size - tailOff
 	}
 }
 
@@ -389,49 +396,62 @@ func (r *prefillChunkRun) recordQSAFineBatch(sc *qsaScoreCtx, segStart, segEnd i
 	}
 }
 
+func (r *prefillChunkRun) recordQSACoarseAndFine(sc *qsaScoreCtx) {
+	ws := r.ps.ws
+	totalTiles := (r.T + 63) / 64
+	if totalTiles <= qsaCoarseMaxTiles && uint64(totalTiles)*uint64(sc.nGroupsFull)*16 <= ws.QSAScores.Size {
+		sc.oneShotCoarse = true
+		r.recordQSACoarsePass(sc, 0, r.T)
+		r.recordQSAFineBatch(sc, 0, r.T)
+		return
+	}
+	maxTiles := max(min(int(ws.QSAScores.Size/(uint64(sc.nGroupsFull)*16)), qsaCoarseMaxTiles), 1)
+	segStep := maxTiles * 64
+	for segStart := 0; segStart < r.T; segStart += segStep {
+		segEnd := min(segStart+segStep, r.T)
+		r.recordQSACoarsePass(sc, segStart, segEnd-segStart)
+		r.recordQSAFineBatch(sc, segStart, segEnd)
+	}
+}
+
+func (r *prefillChunkRun) recordQSADirectBatch(sc *qsaScoreCtx) {
+	e := r.e
+	ps := r.ps
+	ws := ps.ws
+	cfg := &e.Cfg
+	for tOff := 0; tOff < r.T; tOff += sc.batchT {
+		bt := min(r.T-tOff, sc.batchT)
+		sgAddr := ws.QSAGroupMax.Addr + align64(uint64(bt)*uint64(sc.nSG*8)*4)
+		topFlags := uint32(2 | 4)
+		if sc.refCntBDA != 0 {
+			topFlags |= 8
+		}
+		pcSc := isa.QSAScorerPushConst{
+			IdxQAddr: sc.q.idxQF16BDA + uint64(tOff)*132*4, PooledKAddr: sc.pooledS8BDA,
+			ScoresAddr: ws.QSAScores.Addr, GroupMaxAddr: ws.QSAGroupMax.Addr,
+			SelAddr: sc.q.selBDA + uint64(tOff)*prefill.QSASelStride*4, WidthsAddr: sc.q.widthsBDA + uint64(tOff)*4,
+			BasePos: uint32(r.basePos + tOff), T: uint32(bt), NBlocks: uint32(sc.q.totalB),
+			SelStride: prefill.QSASelStride, TopKBlocks: uint32(cfg.IdxTopK / cfg.CompressRatio),
+			UsedBitsAddr: sc.usedBitsBDA, ChosenBlocksAddr: sc.refCntBDA, Flags: topFlags, SuperGroupMaxAddr: sgAddr,
+		}
+		if r.basePos+tOff+bt > cfg.IdxTopK+cfg.CompressRatio-1 && sc.q.totalB > 0 {
+			_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAScorerS8V4, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32(sc.nSG), uint32((bt+63)/64), 1))
+			e.hsaCtx.RecordBarrierCompute(e.cbA)
+		}
+		_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopKV3, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32(bt), 1, 1))
+		e.hsaCtx.RecordBarrierCompute(e.cbA)
+	}
+}
+
 func (r *prefillChunkRun) recordQSAScoreAndStage(sc *qsaScoreCtx) {
 	e := r.e
 	ps := r.ps
 	ws := ps.ws
 	cfg := &e.Cfg
 	if sc.useCoarse {
-		totalTiles := (r.T + 63) / 64
-		if totalTiles <= qsaCoarseMaxTiles && uint64(totalTiles)*uint64(sc.nGroupsFull)*16 <= ws.QSAScores.Size {
-			sc.oneShotCoarse = true
-			r.recordQSACoarsePass(sc, 0, r.T)
-			r.recordQSAFineBatch(sc, 0, r.T)
-		} else {
-			maxTiles := max(min(int(ws.QSAScores.Size/(uint64(sc.nGroupsFull)*16)), qsaCoarseMaxTiles), 1)
-			segStep := maxTiles * 64
-			for segStart := 0; segStart < r.T; segStart += segStep {
-				segEnd := min(segStart+segStep, r.T)
-				r.recordQSACoarsePass(sc, segStart, segEnd-segStart)
-				r.recordQSAFineBatch(sc, segStart, segEnd)
-			}
-		}
+		r.recordQSACoarseAndFine(sc)
 	} else {
-		for tOff := 0; tOff < r.T; tOff += sc.batchT {
-			bt := min(r.T-tOff, sc.batchT)
-			sgAddr := ws.QSAGroupMax.Addr + align64(uint64(bt)*uint64(sc.nSG*8)*4)
-			topFlags := uint32(2 | 4)
-			if sc.refCntBDA != 0 {
-				topFlags |= 8
-			}
-			pcSc := isa.QSAScorerPushConst{
-				IdxQAddr: sc.q.idxQF16BDA + uint64(tOff)*132*4, PooledKAddr: sc.pooledS8BDA,
-				ScoresAddr: ws.QSAScores.Addr, GroupMaxAddr: ws.QSAGroupMax.Addr,
-				SelAddr: sc.q.selBDA + uint64(tOff)*prefill.QSASelStride*4, WidthsAddr: sc.q.widthsBDA + uint64(tOff)*4,
-				BasePos: uint32(r.basePos + tOff), T: uint32(bt), NBlocks: uint32(sc.q.totalB),
-				SelStride: prefill.QSASelStride, TopKBlocks: uint32(cfg.IdxTopK / cfg.CompressRatio),
-				UsedBitsAddr: sc.usedBitsBDA, ChosenBlocksAddr: sc.refCntBDA, Flags: topFlags, SuperGroupMaxAddr: sgAddr,
-			}
-			if r.basePos+tOff+bt > cfg.IdxTopK+cfg.CompressRatio-1 && sc.q.totalB > 0 {
-				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAScorerS8V4, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32(sc.nSG), uint32((bt+63)/64), 1))
-				e.hsaCtx.RecordBarrierCompute(e.cbA)
-			}
-			_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopKV3, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32(bt), 1, 1))
-			e.hsaCtx.RecordBarrierCompute(e.cbA)
-		}
+		r.recordQSADirectBatch(sc)
 	}
 	if sc.useCoarse && r.computeLastLogits && r.T > 0 {
 		tailT := min(r.T, 128)
@@ -550,40 +570,56 @@ func (r *prefillChunkRun) runPrefillQSAGPUIdx(q *prefillQSAJob) (chan preStreamR
 		byteOff := uint64(tRem) * uint64(cfg.IdxKeyDim) * 4
 		e.cmdCopyBytes(e.cbA, q.idxKBDA+byteOff, ws.HostIdxK.Addr+byteOff, uint64(r.basePos+r.T-remIdxStart)*uint64(cfg.IdxKeyDim)*4)
 	}
-	if !q.shortCtx {
-		pcNQ := isa.QSAIdxPoolPushConst{
-			SrcAddr: q.idxQBDA, DstAddr: q.idxQF16BDA, NormWAddr: q.gl.idxQNormGPU,
-			BasePos: uint32(r.basePos), Count: uint32(r.T),
-			Eps: float32(cfg.RMSNormEps), NegTwoLnFB: neg2LnFB,
-			RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr, RoPEMScale: e.ropeMScale, Pos3DAddr: r.chunkPos3DAddr,
-		}
-		_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAIdxNormQ, unsafe.Pointer(&pcNQ), uint64(uint32(unsafe.Sizeof(pcNQ))), hsa.D3(1, uint32(r.T), 1))
-		e.hsaCtx.RecordBarrierCompute(e.cbA)
-		if q.newB > 0 && !q.deferPCIeUplink {
-			offB := uint64(q.firstB) * uint64(cfg.IdxKeyDim) * 4
-			e.cmdCopyBytes(e.cbA, ws.QSAPooledKDev.Addr, ws.QSAPooledK.Addr+offB, uint64(q.newB)*uint64(cfg.IdxKeyDim)*4)
-		}
-		pooledS8BDA := r.prepareQSAPooledS8(q)
-		sc := r.initQSAScoreCtx(q, pooledS8BDA)
-		r.recordQSAScoreAndStage(sc)
+	if q.shortCtx {
+		r.recordQSAShortCtx(q)
 	} else {
-		e.kvPfStageLayer, e.kvPfStageReadyP, e.sealPfStageMode = -1, 0, 0
-		if e.kvQuant.IsSealKV() && e.optInFast && r.T > 64 && e.pipeSealAttnF16Rot != nil && e.pipeSealStageFP16 != nil {
-			totalPagesShort := (r.basePos + r.T + 3) / 4
-			if e.bindKVPrefillStage(ws, r.T, totalPagesShort, q.selInBuf6K) && e.kvPfStageActiveCapP >= totalPagesShort {
-				e.cmdSealStageFP16Linear(e.cbA, r.st, q.l, totalPagesShort)
-			}
-		}
-		if q.newB > 0 {
-			e.hsaCtx.RecordBarrierCompute(e.cbA)
-			offB := uint64(q.firstB) * uint64(cfg.IdxKeyDim) * 4
-			e.cmdCopyBytes(e.cbA, ws.QSAPooledKDev.Addr, ws.QSAPooledK.Addr+offB, uint64(q.newB)*uint64(cfg.IdxKeyDim)*4)
-		}
-		pcSel := isa.QSAScorerPushConst{SelAddr: q.selBDA, WidthsAddr: q.widthsBDA, BasePos: uint32(r.basePos), T: uint32(r.T), SelStride: prefill.QSASelStride, TopKBlocks: uint32(cfg.IdxTopK / cfg.CompressRatio)}
-		_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSel), uint64(uint32(unsafe.Sizeof(pcSel))), hsa.D3(uint32(r.T), 1, 1))
-		e.hsaCtx.RecordBarrierCompute(e.cbA)
+		r.recordQSALongCtx(q, neg2LnFB)
 	}
 	return r.submitQSAGPUIdxAttn(q)
+}
+
+func (r *prefillChunkRun) recordQSALongCtx(q *prefillQSAJob, neg2LnFB float32) {
+	e := r.e
+	ps := r.ps
+	ws := ps.ws
+	cfg := &e.Cfg
+	pcNQ := isa.QSAIdxPoolPushConst{
+		SrcAddr: q.idxQBDA, DstAddr: q.idxQF16BDA, NormWAddr: q.gl.idxQNormGPU,
+		BasePos: uint32(r.basePos), Count: uint32(r.T),
+		Eps: float32(cfg.RMSNormEps), NegTwoLnFB: neg2LnFB,
+		RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr, RoPEMScale: e.ropeMScale, Pos3DAddr: r.chunkPos3DAddr,
+	}
+	_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAIdxNormQ, unsafe.Pointer(&pcNQ), uint64(uint32(unsafe.Sizeof(pcNQ))), hsa.D3(1, uint32(r.T), 1))
+	e.hsaCtx.RecordBarrierCompute(e.cbA)
+	if q.newB > 0 && !q.deferPCIeUplink {
+		offB := uint64(q.firstB) * uint64(cfg.IdxKeyDim) * 4
+		e.cmdCopyBytes(e.cbA, ws.QSAPooledKDev.Addr, ws.QSAPooledK.Addr+offB, uint64(q.newB)*uint64(cfg.IdxKeyDim)*4)
+	}
+	pooledS8BDA := r.prepareQSAPooledS8(q)
+	sc := r.initQSAScoreCtx(q, pooledS8BDA)
+	r.recordQSAScoreAndStage(sc)
+}
+
+func (r *prefillChunkRun) recordQSAShortCtx(q *prefillQSAJob) {
+	e := r.e
+	ps := r.ps
+	ws := ps.ws
+	cfg := &e.Cfg
+	e.kvPfStageLayer, e.kvPfStageReadyP, e.sealPfStageMode = -1, 0, 0
+	if e.kvQuant.IsSealKV() && e.optInFast && r.T > 64 && e.pipeSealAttnF16Rot != nil && e.pipeSealStageFP16 != nil {
+		totalPagesShort := (r.basePos + r.T + 3) / 4
+		if e.bindKVPrefillStage(ws, r.T, totalPagesShort, q.selInBuf6K) && e.kvPfStageActiveCapP >= totalPagesShort {
+			e.cmdSealStageFP16Linear(e.cbA, r.st, q.l, totalPagesShort)
+		}
+	}
+	if q.newB > 0 {
+		e.hsaCtx.RecordBarrierCompute(e.cbA)
+		offB := uint64(q.firstB) * uint64(cfg.IdxKeyDim) * 4
+		e.cmdCopyBytes(e.cbA, ws.QSAPooledKDev.Addr, ws.QSAPooledK.Addr+offB, uint64(q.newB)*uint64(cfg.IdxKeyDim)*4)
+	}
+	pcSel := isa.QSAScorerPushConst{SelAddr: q.selBDA, WidthsAddr: q.widthsBDA, BasePos: uint32(r.basePos), T: uint32(r.T), SelStride: prefill.QSASelStride, TopKBlocks: uint32(cfg.IdxTopK / cfg.CompressRatio)}
+	_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSel), uint64(uint32(unsafe.Sizeof(pcSel))), hsa.D3(uint32(r.T), 1, 1))
+	e.hsaCtx.RecordBarrierCompute(e.cbA)
 }
 
 func (r *prefillChunkRun) recordAsyncKVGatherCB(q *prefillQSAJob) (*hsa.PM4Recorder, error) {
@@ -811,22 +847,8 @@ func (r *prefillChunkRun) runPrefillQSALayer(l int, gl *gpuLayer, hc prefillHCRe
 		q.diffIdxWrote = true
 		r.idxPrePackedWrote[l] = false
 	}
-	if q.gpuIdxAligned && q.totalB > 0 {
-		if err := e.ensureQSAScoreBuffersWithBudget(r.st, r.ps.ws, q.totalB); err != nil {
-			return nil, 0, nil, err
-		}
-		if e.optInFast && !q.shortCtx && len(r.st.idxPoolS8Buf) > l {
-			prevSynced := r.st.idxPoolS8Synced[l]
-			if err := e.syncSessionIdxPoolS8(r.st, l, q.totalB); err == nil {
-				q.useDiffIdxS8 = true
-				if r.st.idxPoolS8Synced[l] != prevSynced {
-					q.diffIdxWrote = true
-				}
-			}
-		}
-		if !q.useDiffIdxS8 && q.firstB > 0 {
-			copy(r.ps.ws.HQSAPooledK[:q.firstB*cfg.IdxKeyDim], r.st.idxPooled[l][:q.firstB*cfg.IdxKeyDim])
-		}
+	if err := r.prepareQSAGPUIdxPool(q); err != nil {
+		return nil, 0, nil, err
 	}
 	if err := r.recordPrefillQSAProjAndKV(q); err != nil {
 		return nil, 0, nil, err
@@ -835,4 +857,28 @@ func (r *prefillChunkRun) runPrefillQSALayer(l int, gl *gpuLayer, hc prefillHCRe
 		return r.runPrefillQSAGPUIdx(q)
 	}
 	return nil, 0, nil, r.runPrefillQSACPUIdx(q)
+}
+
+func (r *prefillChunkRun) prepareQSAGPUIdxPool(q *prefillQSAJob) error {
+	if !q.gpuIdxAligned || q.totalB <= 0 {
+		return nil
+	}
+	e := r.e
+	cfg := &e.Cfg
+	if err := e.ensureQSAScoreBuffersWithBudget(r.st, r.ps.ws, q.totalB); err != nil {
+		return err
+	}
+	if e.optInFast && !q.shortCtx && len(r.st.idxPoolS8Buf) > q.l {
+		prevSynced := r.st.idxPoolS8Synced[q.l]
+		if err := e.syncSessionIdxPoolS8(r.st, q.l, q.totalB); err == nil {
+			q.useDiffIdxS8 = true
+			if r.st.idxPoolS8Synced[q.l] != prevSynced {
+				q.diffIdxWrote = true
+			}
+		}
+	}
+	if !q.useDiffIdxS8 && q.firstB > 0 {
+		copy(r.ps.ws.HQSAPooledK[:q.firstB*cfg.IdxKeyDim], r.st.idxPooled[q.l][:q.firstB*cfg.IdxKeyDim])
+	}
+	return nil
 }
