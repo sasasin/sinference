@@ -27,7 +27,7 @@ go run ./tools/rdna4audit all
 go run ./tools/rdna4audit diff verifylogs/rdna4audit/<base> verifylogs/rdna4audit/latest
 
 # サブコマンド単体実行
-go run ./tools/rdna4audit unused          # 本番呼び出し 0 回 / 1〜3 回の *Asm メソッド
+go run ./tools/rdna4audit unused          # 3 層デッドコード検知（*Asm・isa *Spec・未使用 Kernel・本番 os.Getenv）
 go run ./tools/rdna4audit unused --all    # 全 *Asm メソッド
 go run ./tools/rdna4audit rocm-diff       # hipBLASLt/rocBLAS .hsaco・HSA ヘッダ・nvd.h 差分
 go run ./tools/rdna4audit rocm-diff --all-hsaco --top 60
@@ -45,13 +45,16 @@ go run ./tools/rdna4audit check-isa "global_load_tr_b128 v[4:7], v1, s[4:5]" "ds
 
 ### 4 つの点検軸
 
-1. **`unused`（埋蔵資産の検出）**: `go/ast` で `internal/rdna4/asm.go` の公開 `*Asm` 命令メソッドと、`internal/isa/`（本番 / テスト分離）・`internal/rdna4/ir/` からの呼び出し回数を集計します。
+1. **`unused`（3 層デッドコード・棚卸し）**:
+   - 層 1: `go/ast` で `internal/rdna4/asm.go` の公開 `*Asm` 命令メソッドと、`internal/isa/`（本番 / テスト分離）・`internal/rdna4/ir/` からの呼び出し回数を集計し、本ガイドセクション C の待機登録済み（`parked`）と未分類（`unclassified`）を区別して表示します。
+   - 層 2: 外部本番パッケージからの推移的到達性で `internal/isa` の `*Spec` 関数（`prod` / `diff-ref` / `test-only` / `dead`）を分類し、`internal/engine` / `internal/vision` の未使用 `*hsa.Kernel` 構造体フィールドも検出します。
+   - 層 3: 本番 Go コードの `os.Getenv("<LITERAL>")` 参照一覧を集計します。
 2. **`rocm-diff`（AMD 公式バイナリ・ヘッダとの差分）**:
    - `<rocm>/lib/hipblaslt/library/gfx1201/*.hsaco` と `<rocm>/lib/rocblas/library/Kernels.so-000-gfx1201.hsaco`（ELF マジックを確認し、非 ELF バンドルはスキップ）を `llvm-objdump -d --mcpu=gfx1201` でストリーミング走査し、`asm.go`・`asm_test.go`・`vopd_test.go` の実装済み語彙と突合します。
    - `<rocm>/include/hsa/*.h` の `HSA_API` 関数一覧と `internal/hsa/hsa_loader.c` の `LOAD_SYM` / `dlsym` を突合します。
    - `/usr/src/amdgpu-*/amd/amdgpu/nvd.h`（`--nvd` で指定可）の `PACKET3_*` 定数と `internal/hsa/pm4.go` の `pkt3*` 定数を突合します。
 3. **`check-isa`（`gfx1201` 実在・エンコード検証）**: 候補命令を `llvm-mc -arch=amdgcn -mcpu=gfx1201 -show-encoding` に通し、別 SKU（`gfx1250` 等）専用命令の混入を除外して機械語エンコードを確認します。
-4. **`boundary`（外界接点カバレッジの 2 軸集計）**: HSA ABI・`dlsym` シンボル・PM4 / SH レジスタ・GPU Kernarg 構造体・OS/BIOS/sysfs/syscall・GPU POST（キャッシュ一貫性／時計／カナリア／回収）・CPU 0-ULP / Oracle / テレメトリの 7 カテゴリについて、「定義カバレッジ（`Used` / `Defined` / `Def%` / `Gaps`）」と「現環境検証状態（`verifylogs/last_verified_env.json` との照合: `MATCH` / `STALE` / `NO_BASELINE`）」を一覧化します（`--json` / `--stamp` 対応、`all` にも自動統合）。
+4. **`boundary`（外界接点カバレッジの 2 軸集計）**: HSA ABI・`dlsym` シンボル・PM4 / SH レジスタ・GPU Kernarg 構造体・OS/BIOS/sysfs/syscall・GPU POST（キャッシュ一貫性／時計／カナリア／回収）・CPU 0-ULP / Oracle / テレメトリの 7 カテゴリについて、「定義カバレッジ（`Used` / `Defined` / `Def%` / `Gaps`）」と「現環境検証状態（`verifylogs/last_verified_env.json` との照合: `MATCH` / `STALE` / `NO_BASELINE`、および `unit` が `./...` を通した場合の `GPU Kernarg structs` 連動）」を一覧化します（`--json` 対応、`all` にも自動統合）。
 
 ---
 

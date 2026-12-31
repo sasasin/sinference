@@ -1,6 +1,8 @@
 # 品質ゲート・ベンチマーク検証ガイド
 
-`sinference` の品質ゲートとベンチマークは、純 Go ランナー [`tools/verify`](../tools/verify/main.go) に統一されています。並列 GPU 実行の排他ロック、エンジン系ゲートのステップ別実行、`verifylogs/` へのログ保存、`summary.md` の自動生成・差分比較まで 1 コマンドで完結します。
+`sinference` の品質ゲートとベンチマークは、プロジェクト非依存の汎用検証工場 [`tools/verify`](../tools/verify/main.go) に統一されています。並列 GPU 実行の排他ロック、`.env` 自動読込（既存環境変数は非上書き）、衛生ゲート（[`hygiene_test.go`](../tools/verify/hygiene_test.go)・[`short_guard_test.go`](../tools/verify/short_guard_test.go)）、エンジン系ゲートのステップ別実行、`verifylogs/` へのログ保存、`summary.md` の自動生成・差分比較まで 1 コマンドで完結します。
+
+ハードウェア／ROCm 固有の監査（ABI 実ヘッダ突合、ISA 照合、3 層デッドコード検知、外界接点カバレッジ）は [`tools/rdna4audit`](../tools/rdna4audit/main.go) に責務分離しています。
 
 ---
 
@@ -29,11 +31,12 @@
 
 | ティア | フラグ | 用途 | 対象 |
 |---|---|---|---|
-| **Tier 1** | `--fast` | 実装中の確認（モデル不要） | `vet`, `unit`（`rdna4`/`quant`/`testutil`/`tools/verify`/`tools/rdna4audit`）, `isa` |
+| **Tier 1** | `--fast` | 実装中の確認（モデル不要） | `vet`, `unit`（`go test -short -count=1 ./...`: 全パッケージの単体・`short_guard`・`hygiene`・Kernarg レイアウト）, `isa` |
 | **Tier 2** | （既定） | 日常 PR マージ前の回帰ゲート | Tier 1 ＋ エンジン系 8 本（`Issue23`, `Issue24`, `Phase4`, `Phase5` `OPTIN=0/1`, `Phase6`, `Phase7`, `SealKV`） |
 | **Tier 3** | `--full` | リリース前・長文 / QSA 改修時 | Tier 2 ＋ `Issue39`（132K 5 ドメイン Needle+KL, `OPTIN=0`）＋ `Issue18` GPU Indexer 一致検証 |
 
-※ モデル読込または GPU 実行を伴うテストには `testing.Short()` ガードが入っているため、`go test -short -count=1 ./...` は純 CPU・モデル不要のテストだけを高速実行します（ガード漏れは `tools/verify` の静的テストで検知）。
+※ モデル読込または GPU 実行を伴うテストには `testing.Short()` ガードが入っているため、`go test -short -count=1 ./...` は純 CPU・モデル不要のテストだけを高速実行します（`testutil.*` 経由のモデル参照を含めガード漏れを [`short_guard_test.go`](../tools/verify/short_guard_test.go) で検知）。
+※ リポジトリ直下に `.env`（`.gitignore` 対象）を置くと `tools/verify` 起動時に自動読込します（既に環境変数に設定済みの項目は上書きしません）。
 
 ---
 
@@ -172,3 +175,32 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 2. 単発の調査・再現ならティアに入れず、継続監視する契約なら上記基準で配置先を選ぶ。
 3. `tools/verify` へ登録するときは [`suites.go`](../tools/verify/suites.go)（定義）、[`report.go`](../tools/verify/report.go)＋[`report_test.go`](../tools/verify/report_test.go)（指標抽出と単体テスト）、本ドキュメント（目安表）の 3 点セットで更新する。
 4. 時間予算（Tier 2 が 8 分超、または `bench` が 35 分超）を超えたら、重複ケースの統合や Tier 3 への移設で棚卸しする。
+
+---
+
+## 6. 最適化サイクル後の引き算・衛生チェック手順
+
+高速化フェーズで死蔵カーネル・未使用パイプライン・実験用環境変数が堆積しないよう、最適化の区切りで以下を順に確認します。
+
+1. **3 層デッドコード棚卸し**: `go run ./tools/rdna4audit unused`
+   - 層 1（`*Asm`）: 本番 0 回のうち [rdna4-hardware-guide.md](rdna4-hardware-guide.md) の待機登録済み（`parked`）以外（`unclassified`）を点検する。
+   - 層 2（`internal/isa` `*Spec` / `*hsa.Kernel`）: `dead` / `test-only` の `*Spec` と未使用 `*hsa.Kernel` フィールドが `0` 件であることを確認する（差分テスト用リファレンス `diff-ref` は維持）。
+   - 層 3（本番 `os.Getenv`）: 未登録の実験ノブが残っていないか確認し、勝敗確定済みのものは既定挙動を保ったまま撤去する。
+2. **衛生・ガード・全パッケージ単体テスト**: `go run ./tools/verify gate --fast`
+   - `TestShortGuardCoverage`（`testing.Short()` 漏れゼロ）、`TestHygieneNoLocalPaths`、`TestHygieneNoLegacyTerms`、`TestHygieneDocCLISync`、`TestHygieneProdEnvVarsRegistered`、`TestPushConstLayoutAllKernels` を一括検証する。
+3. **外界接点カバレッジ確認**: 環境更新後や ABI/PM4 変更時は `go run ./tools/verify gate --env-check` に続けて `go run ./tools/rdna4audit boundary` を実行し、全 7 カテゴリで定義 `100.0%`・`MATCH / PASS` を確認する。
+
+---
+
+## 7. `internal/engine` テストファイル分類一覧（40 本）
+
+ファイル名が開発単位のままのものも含め、契約・用途別に整理しています。ゲート・ベンチマーク・ガイドから参照される `Test*` 名は維持しています。
+
+| 分類 | ファイル |
+|---|---|
+| **Tier 2 品質ゲート（`gate`）** | `mtp_early_stop_test.go` (`gate-issue23`), `zero_miss_sync_test.go` (`gate-issue24`), `phase4_test.go` (`gate-phase4`), `phase5_test.go` (`gate-phase5-optin0/1`), `phase6_test.go` (`gate-phase6`), `phase7_test.go` (`gate-phase7`), `sealkv_quality_eval_test.go` (`gate-sealkv`) |
+| **Tier 3 品質ゲート（`gate --full`）** | `issue39_quality_test.go` (`gate-issue39`), `issue18_longctx_decode_bench_test.go` (`gate-issue18-idx`) |
+| **統一ベンチマーク（`bench`）** | `phase8_profile_test.go`, `prefill_startup_bench_test.go`, `pi_workload_bench_test.go`, `issue17_longctx_prefill_bench_test.go`, `issue18_longctx_decode_bench_test.go` |
+| **純 CPU / `-short` 単体・テストデータ** | `elastic_budget_test.go`, `idx_raw_tail_test.go`, `phase17_sampler_stop_test.go`, `ple_tasks_data_test.go`, `qsa_topk_test.go`, `phase14_kv_stream_test.go`（一部）, `phase15_checkpoint_qsa_test.go`（一部）, `phase16_vision_mrope_test.go`（一部）, `ple_quant_test.go`（一部） |
+| **個別統合・品質・回帰テスト** | `adapt_swap_test.go`, `dgc_commit_test.go`, `elastic_sdma_test.go`, `engine_test.go`, `gpu_sampling_test.go`, `phase14_kv_stream_test.go`, `phase15_checkpoint_qsa_test.go`, `phase16_vision_mrope_test.go`, `phase18_esp_fastload_test.go`, `phase19_final_test.go`, `prefill_head_align_test.go`, `ple_quant_test.go` |
+| **調査プローブ・再現・オフライン評価** | `gtt_miss_probe_test.go`, `issue128_repro_test.go`, `longctx_bench_test.go`, `mtp_quant_bench_test.go`, `phase4_bench_test.go`, `phase13_longctx_test.go`, `pi_session_bench_test.go`, `ple_eval_test.go`, `ple_hot_cache_bench_test.go`, `ple_tasks_eval_test.go` |

@@ -15,6 +15,11 @@ func main() {
 	}
 	sub := os.Args[1]
 	args := os.Args[2:]
+	if root, rootErr := findRepoRoot(); rootErr == nil {
+		if err := loadDotEnv(filepath.Join(root, ".env")); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not load .env: %v\n", err)
+		}
+	}
 
 	var (
 		code int
