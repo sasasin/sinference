@@ -22,6 +22,7 @@
 - `tools/verify`: 汎用検証工場（品質ゲート・ベンチマーク実行・ログ集計・差分比較・`.env` 自動読込・`short_guard_test.go` / `hygiene_test.go` 衛生ゲート）
 - `tools/rdna4audit`: RDNA 4 (`gfx1201`) 固有監査ツール（3 層デッドコード検知・ROCm バイナリ差分・ABI 突合・外界接点カバレッジ、GPU 不要）
 - `docs/verification-guide.md`: 検証ポリシー・所要時間内訳・分析手順・ティア追加基準
+- `docs/code-quality-guide.md`: Go 静的監査・フォーマッタ・リンタ選定・構造複雑度基準と分割指針
 - `docs/rdna4-hardware-guide.md`: `gfx1201` 機能判定台帳・待機中プリミティブ・ROCm 更新時の再点検手順
 
 ## 3. 検証・ベンチマークコマンド
@@ -30,9 +31,12 @@
 
 ```bash
 # 実装中（モデル不要・高速）
+gofmt -s -l .
 go vet ./...
 go test -short -count=1 ./...
 go run ./tools/verify gate --fast
+# 単体 CLI 導入環境での静的リンタ監査
+golangci-lint run ./...
 
 # PR マージ前（Tier 1〜2） / 長文・QSA 改修時（Tier 1〜3） / 環境更新後スモーク
 go run ./tools/verify gate
@@ -54,7 +58,7 @@ go run ./tools/rdna4audit all
 go run ./tools/rdna4audit diff verifylogs/rdna4audit/<base> verifylogs/rdna4audit/latest
 ```
 
-詳細・ティア定義・環境変数・分析手順は [docs/verification-guide.md](docs/verification-guide.md)、`gfx1201` 機能台帳と ROCm 更新時の再点検手順は [docs/rdna4-hardware-guide.md](docs/rdna4-hardware-guide.md) を参照してください。
+詳細・ティア定義・環境変数・分析手順は [docs/verification-guide.md](docs/verification-guide.md)、静的品質・構造基準は [docs/code-quality-guide.md](docs/code-quality-guide.md)、`gfx1201` 機能台帳と ROCm 更新時の再点検手順は [docs/rdna4-hardware-guide.md](docs/rdna4-hardware-guide.md) を参照してください。
 
 ## 4. GPU・計測・テストの厳守ルール
 
@@ -64,7 +68,9 @@ go run ./tools/rdna4audit diff verifylogs/rdna4audit/<base> verifylogs/rdna4audi
 - 性能比較は **同一 `power1_cap`・同一 `kvQuant`・クリーン条件（`SINFERENCE_GPUPROF=0`）** の結果同士で行う。
 - 既存ベンチマークのワークロード（プロンプト・トークン数・採点条件）を勝手に改変しない。
 - モデル読込または GPU 実行を伴うテストには冒頭に `if testing.Short() { t.Skip(...) }` を必ず入れる（`go test -short -count=1 ./...` の並列 GPU 競合を防止し、`tools/verify/short_guard_test.go` で `testutil.*` 経由のモデル参照を含め漏れを検知する）。
-- 衛生ルール（ローカル絶対パス禁止・退職済み用語禁止・CLI サブコマンドと `README.md` / `AGENTS.md` の同期・本番 `os.Getenv` 登録制）は `tools/verify/hygiene_test.go` で自動検査される。
+- 衛生ルール（`gofmt -s` 準拠・ローカル絶対パス禁止・退職済み用語禁止・CLI サブコマンドと `README.md` / `AGENTS.md` の同期・本番 `os.Getenv` 登録制）は `tools/verify/hygiene_test.go` で自動検査される。
+- 静的品質ルール（`//nolint` 禁止・`internal/` 本番 `fmt.Print*` 禁止・関数／ファイルの構造複雑度基準とラチェット）は `tools/verify/quality_test.go` と [docs/code-quality-guide.md](docs/code-quality-guide.md) に従う。指摘を `//nolint` や除外ルール追加で回避せず、コード・構造修正で解消する。
+- `internal/isa` / `internal/rdna4/ir` の構造分割では `.hsaco` バイナリ一致検証で機械語不変を確認する。
 - 最適化サイクルの区切りでは `docs/verification-guide.md` セクション 6 の引き算・衛生チェック（`rdna4audit unused`・`hygiene_test.go`・`rdna4audit boundary`）を実施する。
 - 新規ベンチマークは [`internal/testutil/bench_config.go`](internal/testutil/bench_config.go) の統一環境変数（`SINFERENCE_KV_QUANT` / `SINFERENCE_GPUPROF` / `SINFERENCE_BENCH_DEPTHS`）に従う。ティア追加の判断基準は [docs/verification-guide.md](docs/verification-guide.md) セクション 5 を参照。
 
