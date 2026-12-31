@@ -145,14 +145,22 @@ func (p *Pool) RunExpertsBatch(experts []MissExpert, x []float32, out []float32,
 	)
 }
 
+// QSAIndexDims holds the shared shape dimensions for QSA block indexer scoring.
+type QSAIndexDims struct {
+	BatchT  int
+	NHeads  int
+	KeyDim  int
+	NBlocks int
+}
+
 // ScoreQSABlocks computes ReLU-summed multi-head block indexer scores across all batchT tokens
 // and nBlocks contiguous pooled keys in parallel across all physical cores using AVX2+FMA.
 //
 //	q:         [batchT * nHeads * keyDim]
 //	kPooled:   [nBlocks * keyDim]
 //	outScores: [batchT * nBlocks]
-func (p *Pool) ScoreQSABlocks(q, kPooled, outScores []float32, batchT, nHeads, keyDim, nBlocks int) {
-	if p == nil || p.c == nil || batchT <= 0 || nHeads <= 0 || keyDim <= 0 || nBlocks <= 0 {
+func (p *Pool) ScoreQSABlocks(q, kPooled, outScores []float32, d QSAIndexDims) {
+	if p == nil || p.c == nil || d.BatchT <= 0 || d.NHeads <= 0 || d.KeyDim <= 0 || d.NBlocks <= 0 {
 		return
 	}
 	C.sinf_cpu_pool_score_qsa_blocks(
@@ -160,10 +168,10 @@ func (p *Pool) ScoreQSABlocks(q, kPooled, outScores []float32, batchT, nHeads, k
 		(*C.float)(unsafe.Pointer(&q[0])),
 		(*C.float)(unsafe.Pointer(&kPooled[0])),
 		(*C.float)(unsafe.Pointer(&outScores[0])),
-		C.int(batchT),
-		C.int(nHeads),
-		C.int(keyDim),
-		C.int(nBlocks),
+		C.int(d.BatchT),
+		C.int(d.NHeads),
+		C.int(d.KeyDim),
+		C.int(d.NBlocks),
 	)
 }
 
@@ -174,8 +182,8 @@ func (p *Pool) ScoreQSABlocks(q, kPooled, outScores []float32, batchT, nHeads, k
 //	kS8:       [nBlocks * keyDim]
 //	kScales:   [nBlocks]
 //	outScores: [batchT * nBlocks]
-func (p *Pool) ScoreQSABlocksS8(q []float32, kS8 []int8, kScales []float32, outScores []float32, batchT, nHeads, keyDim, nBlocks int) {
-	if p == nil || p.c == nil || batchT <= 0 || nHeads <= 0 || keyDim <= 0 || nBlocks <= 0 {
+func (p *Pool) ScoreQSABlocksS8(q []float32, kS8 []int8, kScales []float32, outScores []float32, d QSAIndexDims) {
+	if p == nil || p.c == nil || d.BatchT <= 0 || d.NHeads <= 0 || d.KeyDim <= 0 || d.NBlocks <= 0 {
 		return
 	}
 	C.sinf_cpu_pool_score_qsa_blocks_s8(
@@ -184,10 +192,10 @@ func (p *Pool) ScoreQSABlocksS8(q []float32, kS8 []int8, kScales []float32, outS
 		(*C.int8_t)(unsafe.Pointer(&kS8[0])),
 		(*C.float)(unsafe.Pointer(&kScales[0])),
 		(*C.float)(unsafe.Pointer(&outScores[0])),
-		C.int(batchT),
-		C.int(nHeads),
-		C.int(keyDim),
-		C.int(nBlocks),
+		C.int(d.BatchT),
+		C.int(d.NHeads),
+		C.int(d.KeyDim),
+		C.int(d.NBlocks),
 	)
 }
 
@@ -205,20 +213,28 @@ func QuantizeBlocksS8(src []float32, dstS8 []int8, dstSc []float32, nBlocks, key
 	)
 }
 
+// TopKBatchArgs configures parallel C O(N) Top-K block selection.
+type TopKBatchArgs struct {
+	ScoreStride int
+	BlockOffset int
+	TopK        int
+	BatchT      int
+}
+
 // SelectTopKBatch runs parallel C O(N) Top-K block selection across all batchT tokens
 // (1 pinned physical core per token), returning ascending block IDs in outChosen[t*topK : t*topK+outCounts[t]].
-func (p *Pool) SelectTopKBatch(scores []float32, scoreStride int, nBlocksPerTok []int32, blockOffset, topK, batchT int, outChosen, outCounts []int32) {
-	if p == nil || p.c == nil || batchT <= 0 || topK <= 0 || len(scores) == 0 {
+func (p *Pool) SelectTopKBatch(scores []float32, nBlocksPerTok []int32, outChosen, outCounts []int32, a TopKBatchArgs) {
+	if p == nil || p.c == nil || a.BatchT <= 0 || a.TopK <= 0 || len(scores) == 0 {
 		return
 	}
 	C.sinf_cpu_pool_select_topk_batch(
 		p.c,
 		(*C.float)(unsafe.Pointer(&scores[0])),
-		C.int(scoreStride),
+		C.int(a.ScoreStride),
 		(*C.int32_t)(unsafe.Pointer(&nBlocksPerTok[0])),
-		C.int(blockOffset),
-		C.int(topK),
-		C.int(batchT),
+		C.int(a.BlockOffset),
+		C.int(a.TopK),
+		C.int(a.BatchT),
 		(*C.int32_t)(unsafe.Pointer(&outChosen[0])),
 		(*C.int32_t)(unsafe.Pointer(&outCounts[0])),
 	)

@@ -25,155 +25,136 @@ import (
 	"github.com/sasasin/sinference/internal/server"
 )
 
-func runServe(args []string, errOut io.Writer) int {
-	fs := flag.NewFlagSet("sinference serve", flag.ContinueOnError)
-	fs.SetOutput(errOut)
-	fs.Usage = func() {
-		_, _ = fmt.Fprintf(errOut, "Usage: sinference serve [flags]\n\n")
-		_, _ = fmt.Fprintf(errOut, "Starts the 3-tier Raw HSA / RDNA4 LLM inference server (OpenAI / Anthropic compatible HTTP API).\n\n")
-		printFlagGroup(errOut, fs, "Model & server flags:", []string{
-			"listen", "shard1", "shard2", "ple", "mmproj", "mtp",
-			"profile", "draft-vocab", "lazy-load", "idle-unload",
-			"max-queue", "queue-timeout", "diag", "strict-env", "skip-gpu-post",
-		})
-		printFlagGroup(errOut, fs, "Memory budget flags (all GPU/SysRAM tiers self-arbitrate inside these headrooms):", []string{
-			"elastic-vram-keep-mib", "elastic-sysram-keep-mib", "elastic-pressure-unload-s", "max-ctx",
-			"ple-cache-max-mib", "ple-cache-file",
-		})
-		printFlagGroup(errOut, fs, "Control vector / steering flags:", []string{
-			"esp", "control-vector-scaled", "control-vector-layer-range", "cvec-dir", "cvec-mode",
-		})
-		printFlagGroup(errOut, fs, "Advanced override flags (fixed defaults; override manually only when needed):", []string{
-			"max-vram-segs", "kv-resident", "kv-quant", "copy-ram-experts",
-			"optin", "cpu-workers", "aux-cpus",
-			"mtp-spec", "mtp-cum", "adapt-swaps", "adapt-decay", "adapt-every", "adapt-profile-save",
-			"disable-speculative",
-		})
-	}
+type serveFlags struct {
+	addr                  *string
+	shard1                *string
+	shard2                *string
+	ple                   *string
+	profile               *string
+	esp                   *string
+	cvecScaled            cvecScaledFlag
+	cvecRange             *string
+	cvecDir               *string
+	cvecMode              *string
+	mmproj                *string
+	mtp                   *string
+	mtpSpec               *int
+	mtpCum                *float64
+	draftVocab            *string
+	adaptSwaps            *int
+	adaptDecay            *float64
+	adaptEvery            *int
+	adaptProfileSave      *string
+	disableSpec           *bool
+	elasticVRAMKeep       *uint64
+	elasticSysRAMKeep     *uint64
+	elasticPressureUnload *int
+	pleCacheMaxMiB        *int
+	pleCacheFile          *string
+	maxCtx                *int
+	maxVRAMSegs           *int
+	copyRAM               *bool
+	kvCells               *int
+	kvQuant               *string
+	optIn                 *int
+	cpuWorkers            *int
+	auxCPUs               *string
+	lazyLoad              *bool
+	idleUnload            *int
+	maxQueue              *int
+	queueTimeout          *int
+	strictEnv             *bool
+	skipGPUPost           *bool
+	diagCats              diagFlag
+}
 
-	addr := fs.String("listen", "127.0.0.1:8080", "HTTP listen address")
-	shard1 := fs.String("shard1", "", "path to GGUF shard 1 (required)")
-	shard2 := fs.String("shard2", "", "path to GGUF shard 2 (required)")
-	ple := fs.String("ple", "", "path to PLE (n-gram table) GGUF: IQ4_NL, Q8_0, or BF16 (required)")
-	profile := fs.String("profile", "", "optional path to expert-profile.bin (STRP format)")
-	esp := fs.String("esp", "", "optional path to ESP controlvector GGUF (empty to disable)")
-	var cvecScaled cvecScaledFlag
-	fs.Var(&cvecScaled, "control-vector-scaled", "repeatable scaled control vector <path:scale> (summed per layer; overrides -esp)")
-	cvecRange := fs.String("control-vector-layer-range", "4:44", "control vector layer range <first:last> (inclusive)")
-	cvecDir := fs.String("cvec-dir", "per-layer", "control vector direction mode: per-layer or single:L")
-	cvecMode := fs.String("cvec-mode", "project", "control vector application mode: project or add")
-	mmproj := fs.String("mmproj", "", "path to Vision mmproj GGUF (required)")
-	mtp := fs.String("mtp", "", "path to MTP drafter GGUF (required)")
-	mtpSpec := fs.Int("mtp-spec", 0, "optional MTP speculative draft depth (0 = default 4)")
-	mtpCum := fs.Float64("mtp-cum", 0.0, "optional MTP cumulative probability cutoff (0 = default 0.10)")
-	draftVocab := fs.String("draft-vocab", "", "optional path to narrowed draft vocab binary")
-	adaptSwaps := fs.Int("adapt-swaps", 4, "max adaptive VRAM/RAM expert swaps per window (0 = disable adaptive cache)")
-	adaptDecay := fs.Float64("adapt-decay", 0.99, "adaptive cache exponential decay per window")
-	adaptEvery := fs.Int("adapt-every", 16, "adaptive cache evaluation interval in decode windows")
-	adaptProfileSave := fs.String("adapt-profile-save", "", "optional path to periodically persist live expert hotness profile (STRP format)")
-	disableSpec := fs.Bool("disable-speculative", false, "disable speculative decoding (MTP + Suffix + Shadow Automaton)")
-	elasticVRAMKeep := fs.Uint64("elastic-vram-keep-mib", 1280, "target free VRAM headroom reserved for OS/other apps in MiB (0 = disable elastic VRAM arbitration)")
-	elasticSysRAMKeep := fs.Uint64("elastic-sysram-keep-mib", 4096, "target MemAvailable SysRAM headroom reserved for OS/other apps in MiB (0 = disable elastic SysRAM arbitration)")
-	elasticPressureUnload := fs.Int("elastic-pressure-unload-s", 30, "early idle-unload after N seconds of extreme pressure at floor (0 = disabled)")
-	pleCacheMaxMiB := fs.Int("ple-cache-max-mib", -1, "upper cap for elastic 128 MiB PLE hot cache data slabs in MiB (-1 = auto sweet spot, 0 = disable)")
-	pleCacheFile := fs.String("ple-cache-file", "", "optional path to persist/preload hot PLE n-gram sets sequentially after Phase 2 (empty = disabled)")
-	maxCtx := fs.Int("max-ctx", 262144, "maximum context length (262144 native, 1048576 enables 1M YaRN factor=4)")
-	maxVRAMSegs := fs.Int("max-vram-segs", 0, "[advanced] manual upper cap on 512 MiB Tier-1 VRAM expert segments (0 = uncapped within VRAM keep)")
-	copyRAM := fs.Bool("copy-ram-experts", true, "[advanced] Phase 2 background O_DIRECT copy of complement experts into off-heap mmap segments")
-	kvCells := fs.Int("kv-resident", 32768, "[advanced] fixed VRAM resident KV cells per QSA layer (manual override)")
-	kvQuant := fs.String("kv-quant", "int8", "[advanced] KV cache quantization mode: int8 (default), k8v4 (-22.3% mem), q4_0 (-44.6% mem), sealkv4 (-46.0% mem), sealkv42 (-58.3% mem), sealkv2 (-70.6% mem)")
-	optIn := fs.Int("optin", 1, "[advanced] Prefill quality/speed mode: 1 = fast INT8/Q16 OPTIN (default), 0 = strict deterministic FP32/FP16 Prefill")
-	cpuWorkers := fs.Int("cpu-workers", 0, "[advanced] physical-core AVX2 miss workers (0 = auto)")
-	auxCPUs := fs.String("aux-cpus", "auto", "[advanced] auxiliary logical CPU set for background threads (auto, off, or list like 12-23)")
-	lazyLoad := fs.Bool("lazy-load", false, "start HTTP server immediately and load model on first request or POST /v1/load")
-	idleUnload := fs.Int("idle-unload", 0, "automatically unload model after N idle seconds (0 = disabled)")
-	maxQueue := fs.Int("max-queue", 0, "maximum queued inference requests behind the active request (0 = reject immediately with 503)")
-	queueTimeout := fs.Int("queue-timeout", 30, "maximum seconds a queued request may wait before returning 503 (0 = wait until disconnect; used when -max-queue > 0)")
-	strictEnv := fs.Bool("strict-env", false, "abort startup if environment health check reports any error or degraded state")
-	skipGPUPost := fs.Bool("skip-gpu-post", false, "skip lightweight startup GPU POST self-tests")
-	var diagCats diagFlag
-	fs.Var(&diagCats, "diag", "enable diagnostic logs: all, off, or comma-separated subset of req,elastic,lifecycle (repeatable)")
+func registerServeFlags(fs *flag.FlagSet) *serveFlags {
+	f := &serveFlags{
+		addr:                  fs.String("listen", "127.0.0.1:8080", "HTTP listen address"),
+		shard1:                fs.String("shard1", "", "path to GGUF shard 1 (required)"),
+		shard2:                fs.String("shard2", "", "path to GGUF shard 2 (required)"),
+		ple:                   fs.String("ple", "", "path to PLE (n-gram table) GGUF: IQ4_NL, Q8_0, or BF16 (required)"),
+		profile:               fs.String("profile", "", "optional path to expert-profile.bin (STRP format)"),
+		esp:                   fs.String("esp", "", "optional path to ESP controlvector GGUF (empty to disable)"),
+		cvecRange:             fs.String("control-vector-layer-range", "4:44", "control vector layer range <first:last> (inclusive)"),
+		cvecDir:               fs.String("cvec-dir", "per-layer", "control vector direction mode: per-layer or single:L"),
+		cvecMode:              fs.String("cvec-mode", "project", "control vector application mode: project or add"),
+		mmproj:                fs.String("mmproj", "", "path to Vision mmproj GGUF (required)"),
+		mtp:                   fs.String("mtp", "", "path to MTP drafter GGUF (required)"),
+		mtpSpec:               fs.Int("mtp-spec", 0, "optional MTP speculative draft depth (0 = default 4)"),
+		mtpCum:                fs.Float64("mtp-cum", 0.0, "optional MTP cumulative probability cutoff (0 = default 0.10)"),
+		draftVocab:            fs.String("draft-vocab", "", "optional path to narrowed draft vocab binary"),
+		adaptSwaps:            fs.Int("adapt-swaps", 4, "max adaptive VRAM/RAM expert swaps per window (0 = disable adaptive cache)"),
+		adaptDecay:            fs.Float64("adapt-decay", 0.99, "adaptive cache exponential decay per window"),
+		adaptEvery:            fs.Int("adapt-every", 16, "adaptive cache evaluation interval in decode windows"),
+		adaptProfileSave:      fs.String("adapt-profile-save", "", "optional path to periodically persist live expert hotness profile (STRP format)"),
+		disableSpec:           fs.Bool("disable-speculative", false, "disable speculative decoding (MTP + Suffix + Shadow Automaton)"),
+		elasticVRAMKeep:       fs.Uint64("elastic-vram-keep-mib", 1280, "target free VRAM headroom reserved for OS/other apps in MiB (0 = disable elastic VRAM arbitration)"),
+		elasticSysRAMKeep:     fs.Uint64("elastic-sysram-keep-mib", 4096, "target MemAvailable SysRAM headroom reserved for OS/other apps in MiB (0 = disable elastic SysRAM arbitration)"),
+		elasticPressureUnload: fs.Int("elastic-pressure-unload-s", 30, "early idle-unload after N seconds of extreme pressure at floor (0 = disabled)"),
+		pleCacheMaxMiB:        fs.Int("ple-cache-max-mib", -1, "upper cap for elastic 128 MiB PLE hot cache data slabs in MiB (-1 = auto sweet spot, 0 = disable)"),
+		pleCacheFile:          fs.String("ple-cache-file", "", "optional path to persist/preload hot PLE n-gram sets sequentially after Phase 2 (empty = disabled)"),
+		maxCtx:                fs.Int("max-ctx", 262144, "maximum context length (262144 native, 1048576 enables 1M YaRN factor=4)"),
+		maxVRAMSegs:           fs.Int("max-vram-segs", 0, "[advanced] manual upper cap on 512 MiB Tier-1 VRAM expert segments (0 = uncapped within VRAM keep)"),
+		copyRAM:               fs.Bool("copy-ram-experts", true, "[advanced] Phase 2 background O_DIRECT copy of complement experts into off-heap mmap segments"),
+		kvCells:               fs.Int("kv-resident", 32768, "[advanced] fixed VRAM resident KV cells per QSA layer (manual override)"),
+		kvQuant:               fs.String("kv-quant", "int8", "[advanced] KV cache quantization mode: int8 (default), k8v4 (-22.3% mem), q4_0 (-44.6% mem), sealkv4 (-46.0% mem), sealkv42 (-58.3% mem), sealkv2 (-70.6% mem)"),
+		optIn:                 fs.Int("optin", 1, "[advanced] Prefill quality/speed mode: 1 = fast INT8/Q16 OPTIN (default), 0 = strict deterministic FP32/FP16 Prefill"),
+		cpuWorkers:            fs.Int("cpu-workers", 0, "[advanced] physical-core AVX2 miss workers (0 = auto)"),
+		auxCPUs:               fs.String("aux-cpus", "auto", "[advanced] auxiliary logical CPU set for background threads (auto, off, or list like 12-23)"),
+		lazyLoad:              fs.Bool("lazy-load", false, "start HTTP server immediately and load model on first request or POST /v1/load"),
+		idleUnload:            fs.Int("idle-unload", 0, "automatically unload model after N idle seconds (0 = disabled)"),
+		maxQueue:              fs.Int("max-queue", 0, "maximum queued inference requests behind the active request (0 = reject immediately with 503)"),
+		queueTimeout:          fs.Int("queue-timeout", 30, "maximum seconds a queued request may wait before returning 503 (0 = wait until disconnect; used when -max-queue > 0)"),
+		strictEnv:             fs.Bool("strict-env", false, "abort startup if environment health check reports any error or degraded state"),
+		skipGPUPost:           fs.Bool("skip-gpu-post", false, "skip lightweight startup GPU POST self-tests"),
+	}
+	fs.Var(&f.cvecScaled, "control-vector-scaled", "repeatable scaled control vector <path:scale> (summed per layer; overrides -esp)")
+	fs.Var(&f.diagCats, "diag", "enable diagnostic logs: all, off, or comma-separated subset of req,elastic,lifecycle (repeatable)")
+	return f
+}
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+func validateServeFlags(f *serveFlags) (int, int, error) {
+	if err := validateMemoryFlags(*f.elasticPressureUnload, *f.maxVRAMSegs, *f.kvCells, *f.maxCtx, *f.kvQuant); err != nil {
+		return 0, 0, fmt.Errorf("flag error: %w", err)
 	}
-	if fs.NArg() > 0 {
-		_, _ = fmt.Fprintf(errOut, "flag error: unexpected positional arguments %v (for boolean flags, use -flag or -flag=true)\n", fs.Args())
-		return 2
+	if *f.pleCacheMaxMiB < -1 {
+		return 0, 0, fmt.Errorf("flag error: -ple-cache-max-mib must be >= -1 (got %d)", *f.pleCacheMaxMiB)
 	}
-
-	if err := validateMemoryFlags(*elasticPressureUnload, *maxVRAMSegs, *kvCells, *maxCtx, *kvQuant); err != nil {
-		_, _ = fmt.Fprintf(errOut, "flag error: %v\n", err)
-		return 2
-	}
-	if *pleCacheMaxMiB < -1 {
-		_, _ = fmt.Fprintf(errOut, "flag error: -ple-cache-max-mib must be >= -1 (got %d)\n", *pleCacheMaxMiB)
-		return 2
-	}
-	if err := validateServerFlags(*maxQueue, *queueTimeout); err != nil {
-		_, _ = fmt.Fprintf(errOut, "flag error: %v\n", err)
-		return 2
+	if err := validateServerFlags(*f.maxQueue, *f.queueTimeout); err != nil {
+		return 0, 0, fmt.Errorf("flag error: %w", err)
 	}
 	if err := validateModelFiles(modelFileArgs{
-		Shard1:         *shard1,
-		Shard2:         *shard2,
-		PLE:            *ple,
-		MTP:            *mtp,
-		MMProj:         *mmproj,
-		ESP:            *esp,
-		ControlVectors: []engine.ControlVectorSpec(cvecScaled),
-		DraftVocab:     *draftVocab,
-		Profile:        *profile,
+		Shard1:         *f.shard1,
+		Shard2:         *f.shard2,
+		PLE:            *f.ple,
+		MTP:            *f.mtp,
+		MMProj:         *f.mmproj,
+		ESP:            *f.esp,
+		ControlVectors: []engine.ControlVectorSpec(f.cvecScaled),
+		DraftVocab:     *f.draftVocab,
+		Profile:        *f.profile,
 	}); err != nil {
-		_, _ = fmt.Fprintf(errOut, "model file error: %v\n", err)
-		return 2
+		return 0, 0, fmt.Errorf("model file error: %w", err)
 	}
-
-	effKeepVRAM := *elasticVRAMKeep
-	if effKeepVRAM == 0 {
-		// When elastic VRAM arbitration is explicitly disabled (-elastic-vram-keep-mib 0),
-		// still reserve safe startup OS headroom (2048 MiB) during initial Tier-1 fill.
-		effKeepVRAM = 2048
-	}
-
-	cvecFirst, cvecLast, err := parseLayerRange(*cvecRange)
+	cvecFirst, cvecLast, err := parseLayerRange(*f.cvecRange)
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "flag error: %v\n", err)
-		return 2
+		return 0, 0, fmt.Errorf("flag error: %w", err)
 	}
-	if _, err := cpuexec.ParseAuxCPUs(*auxCPUs, *cpuWorkers); err != nil {
-		_, _ = fmt.Fprintf(errOut, "flag error: %v\n", err)
-		return 2
+	if _, err := cpuexec.ParseAuxCPUs(*f.auxCPUs, *f.cpuWorkers); err != nil {
+		return 0, 0, fmt.Errorf("flag error: %w", err)
 	}
+	return cvecFirst, cvecLast, nil
+}
 
-	adaptCfg := engine.DefaultAdaptConfig()
-	if *adaptSwaps <= 0 {
-		adaptCfg.Enabled = false
-	} else {
-		adaptCfg.MaxSwaps = *adaptSwaps
-		adaptCfg.Decay = float32(*adaptDecay)
-		adaptCfg.Every = *adaptEvery
-		adaptCfg.ProfileSavePath = *adaptProfileSave
-	}
-
-	elasticCfg := elastic.Config{
-		VRAMKeepMiB:       *elasticVRAMKeep,
-		SysRAMKeepMiB:     *elasticSysRAMKeep,
-		PressureUnloadSec: *elasticPressureUnload,
-	}
-
-	diag.Set(diagCats.mask)
-
+func runStartupEnvCheck(f *serveFlags, errOut io.Writer) error {
 	var envOpts envcheck.InspectOptions
 	var postFailed bool
-	if !*lazyLoad || *strictEnv {
+	if !*f.lazyLoad || *f.strictEnv {
 		if probeCtx, errCtx := hsa.NewContext(); errCtx == nil {
 			info := probeCtx.Info
 			envOpts.HSAInfo = &info
-			if !*skipGPUPost {
+			if !*f.skipGPUPost {
 				postRep := isa.RunGPUPOST(probeCtx, isa.GPUPOSTOptions{Full: false})
 				for _, line := range postRep.SummaryLines() {
 					log.Print(line)
@@ -185,8 +166,8 @@ func runServe(args []string, errOut io.Writer) int {
 			probeCtx.Close()
 		} else {
 			_, _ = fmt.Fprintf(errOut, "HSA init failed during startup envcheck: %v\n", errCtx)
-			if *strictEnv {
-				return 1
+			if *f.strictEnv {
+				return errors.New("HSA init failed under -strict-env")
 			}
 		}
 	}
@@ -206,53 +187,105 @@ func runServe(args []string, errOut io.Writer) int {
 	}
 	if postFailed {
 		_, _ = fmt.Fprintf(errOut, "startup aborted: GPU POST failed (use -skip-gpu-post only for emergency diagnostics)\n")
-		return 1
+		return errors.New("GPU POST failed")
 	}
-	if *strictEnv && envRep.Degraded() {
+	if *f.strictEnv && envRep.Degraded() {
 		_, _ = fmt.Fprintf(errOut, "startup aborted by -strict-env (%d error(s), %d warning(s))\n", len(envRep.Errors), len(envRep.Warnings))
-		return 1
+		return errors.New("strict-env check failed")
 	}
+	return nil
+}
 
-	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, max-queue=%d, queue-timeout=%ds, diag=%s, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, max-ctx=%d, kv-resident=%d, kv-quant=%s, vision=%v, mtp=%v, spec=%v, adapt=%v)",
-		*addr, *lazyLoad, *idleUnload, *maxQueue, *queueTimeout, diagCats.mask.String(), *elasticVRAMKeep, *elasticSysRAMKeep, *elasticPressureUnload, *maxCtx, *kvCells, *kvQuant, *mmproj != "", *mtp != "", !*disableSpec, adaptCfg.Enabled)
-
-	mgr, err := lifecycle.NewManager(lifecycle.Config{
+func buildLifecycleConfig(f *serveFlags, cvecFirst, cvecLast int) lifecycle.Config {
+	effKeepVRAM := *f.elasticVRAMKeep
+	if effKeepVRAM == 0 {
+		// When elastic VRAM arbitration is explicitly disabled (-elastic-vram-keep-mib 0),
+		// still reserve safe startup OS headroom (2048 MiB) during initial Tier-1 fill.
+		effKeepVRAM = 2048
+	}
+	adaptCfg := engine.DefaultAdaptConfig()
+	if *f.adaptSwaps <= 0 {
+		adaptCfg.Enabled = false
+	} else {
+		adaptCfg.MaxSwaps = *f.adaptSwaps
+		adaptCfg.Decay = float32(*f.adaptDecay)
+		adaptCfg.Every = *f.adaptEvery
+		adaptCfg.ProfileSavePath = *f.adaptProfileSave
+	}
+	return lifecycle.Config{
 		EngineOpts: engine.Options{
-			Shard1Path:           *shard1,
-			Shard2Path:           *shard2,
-			PLEPath:              *ple,
-			ProfilePath:          *profile,
-			ESPPath:              *esp,
-			ControlVectors:       []engine.ControlVectorSpec(cvecScaled),
+			Shard1Path:           *f.shard1,
+			Shard2Path:           *f.shard2,
+			PLEPath:              *f.ple,
+			ProfilePath:          *f.profile,
+			ESPPath:              *f.esp,
+			ControlVectors:       []engine.ControlVectorSpec(f.cvecScaled),
 			CVecLayerFirst:       cvecFirst,
 			CVecLayerLast:        cvecLast,
-			CVecDir:              *cvecDir,
-			CVecMode:             *cvecMode,
-			MTPPath:              *mtp,
-			MTPSpec:              *mtpSpec,
-			MTPCum:               *mtpCum,
-			DraftVocabPath:       *draftVocab,
+			CVecDir:              *f.cvecDir,
+			CVecMode:             *f.cvecMode,
+			MTPPath:              *f.mtp,
+			MTPSpec:              *f.mtpSpec,
+			MTPCum:               *f.mtpCum,
+			DraftVocabPath:       *f.draftVocab,
 			KeepVRAMMiB:          effKeepVRAM,
-			ElasticSysRAMKeepMiB: *elasticSysRAMKeep,
-			MaxVRAMSegments:      *maxVRAMSegs,
-			CopyRAMExperts:       *copyRAM,
-			KVResidentCells:      *kvCells,
-			MaxContextLength:     *maxCtx,
-			KVQuant:              *kvQuant,
-			DeterministicPrefill: *optIn == 0,
-			CPUWorkers:           *cpuWorkers,
-			AuxCPUs:              *auxCPUs,
-			DisableSpeculative:   *disableSpec,
+			ElasticSysRAMKeepMiB: *f.elasticSysRAMKeep,
+			MaxVRAMSegments:      *f.maxVRAMSegs,
+			CopyRAMExperts:       *f.copyRAM,
+			KVResidentCells:      *f.kvCells,
+			MaxContextLength:     *f.maxCtx,
+			KVQuant:              *f.kvQuant,
+			DeterministicPrefill: *f.optIn == 0,
+			CPUWorkers:           *f.cpuWorkers,
+			AuxCPUs:              *f.auxCPUs,
+			DisableSpeculative:   *f.disableSpec,
 			Adapt:                adaptCfg,
-			DisablePLECache:      *pleCacheMaxMiB == 0,
-			PLECacheMaxMiB:       max(0, *pleCacheMaxMiB),
-			PLECacheFile:         strings.TrimSpace(*pleCacheFile),
+			DisablePLECache:      *f.pleCacheMaxMiB == 0,
+			PLECacheMaxMiB:       max(0, *f.pleCacheMaxMiB),
+			PLECacheFile:         strings.TrimSpace(*f.pleCacheFile),
 		},
-		MMProjPath:    *mmproj,
-		LazyLoad:      *lazyLoad,
-		IdleUnloadSec: *idleUnload,
-		Elastic:       elasticCfg,
-	})
+		MMProjPath:    *f.mmproj,
+		LazyLoad:      *f.lazyLoad,
+		IdleUnloadSec: *f.idleUnload,
+		Elastic: elastic.Config{
+			VRAMKeepMiB:       *f.elasticVRAMKeep,
+			SysRAMKeepMiB:     *f.elasticSysRAMKeep,
+			PressureUnloadSec: *f.elasticPressureUnload,
+		},
+	}
+}
+
+func runServe(args []string, errOut io.Writer) int {
+	fs := flag.NewFlagSet("sinference serve", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fs.Usage = func() { printServeUsage(errOut, fs) }
+	f := registerServeFlags(fs)
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(errOut, "flag error: unexpected positional arguments %v (for boolean flags, use -flag or -flag=true)\n", fs.Args())
+		return 2
+	}
+
+	cvecFirst, cvecLast, err := validateServeFlags(f)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "%v\n", err)
+		return 2
+	}
+	diag.Set(f.diagCats.mask)
+	if err := runStartupEnvCheck(f, errOut); err != nil {
+		return 1
+	}
+	lcCfg := buildLifecycleConfig(f, cvecFirst, cvecLast)
+	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, max-queue=%d, queue-timeout=%ds, diag=%s, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, max-ctx=%d, kv-resident=%d, kv-quant=%s, vision=%v, mtp=%v, spec=%v, adapt=%v)",
+		*f.addr, *f.lazyLoad, *f.idleUnload, *f.maxQueue, *f.queueTimeout, f.diagCats.mask.String(), *f.elasticVRAMKeep, *f.elasticSysRAMKeep, *f.elasticPressureUnload, *f.maxCtx, *f.kvCells, *f.kvQuant, *f.mmproj != "", *f.mtp != "", !*f.disableSpec, lcCfg.EngineOpts.Adapt.Enabled)
+
+	mgr, err := lifecycle.NewManager(lcCfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "lifecycle init failed: %v\n", err)
 		return 1
@@ -269,13 +302,12 @@ func runServe(args []string, errOut io.Writer) int {
 	}
 
 	srv := &http.Server{
-		Addr: *addr,
+		Addr: *f.addr,
 		Handler: server.NewWithManagerOptions(mgr, server.Options{
-			MaxQueue:     *maxQueue,
-			QueueTimeout: time.Duration(*queueTimeout) * time.Second,
+			MaxQueue:     *f.maxQueue,
+			QueueTimeout: time.Duration(*f.queueTimeout) * time.Second,
 		}),
 	}
-
 	go func() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -283,13 +315,35 @@ func runServe(args []string, errOut io.Writer) int {
 		log.Printf("shutting down...")
 		_ = srv.Close()
 	}()
-
-	fmt.Printf("Listening on http://%s\n", *addr)
+	fmt.Printf("Listening on http://%s\n", *f.addr)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		_, _ = fmt.Fprintf(errOut, "server error: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func printServeUsage(errOut io.Writer, fs *flag.FlagSet) {
+	_, _ = fmt.Fprintf(errOut, "Usage: sinference serve [flags]\n\n")
+	_, _ = fmt.Fprintf(errOut, "Starts the 3-tier Raw HSA / RDNA4 LLM inference server (OpenAI / Anthropic compatible HTTP API).\n\n")
+	printFlagGroup(errOut, fs, "Model & server flags:", []string{
+		"listen", "shard1", "shard2", "ple", "mmproj", "mtp",
+		"profile", "draft-vocab", "lazy-load", "idle-unload",
+		"max-queue", "queue-timeout", "diag", "strict-env", "skip-gpu-post",
+	})
+	printFlagGroup(errOut, fs, "Memory budget flags (all GPU/SysRAM tiers self-arbitrate inside these headrooms):", []string{
+		"elastic-vram-keep-mib", "elastic-sysram-keep-mib", "elastic-pressure-unload-s", "max-ctx",
+		"ple-cache-max-mib", "ple-cache-file",
+	})
+	printFlagGroup(errOut, fs, "Control vector / steering flags:", []string{
+		"esp", "control-vector-scaled", "control-vector-layer-range", "cvec-dir", "cvec-mode",
+	})
+	printFlagGroup(errOut, fs, "Advanced override flags (fixed defaults; override manually only when needed):", []string{
+		"max-vram-segs", "kv-resident", "kv-quant", "copy-ram-experts",
+		"optin", "cpu-workers", "aux-cpus",
+		"mtp-spec", "mtp-cum", "adapt-swaps", "adapt-decay", "adapt-every", "adapt-profile-save",
+		"disable-speculative",
+	})
 }
 
 func printFlagGroup(w io.Writer, fs *flag.FlagSet, header string, names []string) {

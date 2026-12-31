@@ -1779,9 +1779,9 @@ func (m *MTPDrafter) stepInternal(tokenID int32, rIn []float32, pos int, saveKV 
 		if winBlocks > 0 {
 			if e.optInFast {
 				m.syncIdxPoolS8(kd)
-				e.cpuPool.ScoreQSABlocksS8(idxQ, m.idxPoolS8[minBlk*kd:nBlocks*kd], m.idxPoolSc[minBlk:nBlocks], scoreBuf, 1, cfg.IdxHeads, kd, winBlocks)
+				e.cpuPool.ScoreQSABlocksS8(idxQ, m.idxPoolS8[minBlk*kd:nBlocks*kd], m.idxPoolSc[minBlk:nBlocks], scoreBuf, cpuexec.QSAIndexDims{BatchT: 1, NHeads: cfg.IdxHeads, KeyDim: kd, NBlocks: winBlocks})
 			} else {
-				e.cpuPool.ScoreQSABlocks(idxQ, m.idxPool[minBlk*kd:nBlocks*kd], scoreBuf, 1, cfg.IdxHeads, kd, winBlocks)
+				e.cpuPool.ScoreQSABlocks(idxQ, m.idxPool[minBlk*kd:nBlocks*kd], scoreBuf, cpuexec.QSAIndexDims{BatchT: 1, NHeads: cfg.IdxHeads, KeyDim: kd, NBlocks: winBlocks})
 			}
 		}
 		topB := min(cfg.IdxTopK/cfg.CompressRatio, winBlocks)

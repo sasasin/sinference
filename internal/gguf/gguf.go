@@ -197,6 +197,84 @@ type OpenOptions struct {
 	Mmap            bool // if true, maps the file read-only via syscall.Mmap (zero Go heap copy)
 }
 
+func mmapFileReadOnly(f *os.File, path string, size int64) ([]byte, error) {
+	if size <= 0 {
+		return nil, nil
+	}
+	mm, err := syscall.Mmap(int(f.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		return nil, fmt.Errorf("gguf %s: mmap(%d): %w", path, size, err)
+	}
+	return mm, nil
+}
+
+func readGGUFHeader(r *countingReader, path string) (version uint32, tensorCount, kvCount uint64, err error) {
+	magic, err := r.u32()
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("gguf %s: read magic: %w", path, err)
+	}
+	if magic != MagicGGUF {
+		return 0, 0, 0, fmt.Errorf("gguf %s: invalid magic 0x%08x", path, magic)
+	}
+	version, err = r.u32()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if version < 2 || version > 3 {
+		return 0, 0, 0, fmt.Errorf("gguf %s: unsupported version %d", path, version)
+	}
+	tensorCount, err = r.u64()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	kvCount, err = r.u64()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return version, tensorCount, kvCount, nil
+}
+
+func readTensorInfo(r *countingReader, gf *File, idx uint64) (*TensorInfo, error) {
+	name, err := r.str()
+	if err != nil {
+		return nil, fmt.Errorf("gguf %s: tensor[%d] name: %w", gf.Path, idx, err)
+	}
+	ndims, err := r.u32()
+	if err != nil {
+		return nil, err
+	}
+	dims := make([]uint64, ndims)
+	for d := range ndims {
+		dims[d], err = r.u64()
+		if err != nil {
+			return nil, err
+		}
+	}
+	tt, err := r.u32()
+	if err != nil {
+		return nil, err
+	}
+	off, err := r.u64()
+	if err != nil {
+		return nil, err
+	}
+	ti := &TensorInfo{
+		Name:   name,
+		Dims:   dims,
+		Type:   TensorType(tt),
+		Offset: off,
+		File:   gf,
+	}
+	if qk, bb, ok := ti.Type.BlockSpec(); ok && len(dims) > 0 && dims[0]%qk == 0 {
+		rows := uint64(1)
+		for _, d := range dims[1:] {
+			rows *= d
+		}
+		ti.SizeBytes = (dims[0] / qk) * bb * rows
+	}
+	return ti, nil
+}
+
 func Open(path string, opts OpenOptions) (*File, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -210,11 +288,11 @@ func Open(path string, opts OpenOptions) (*File, error) {
 
 	// Fast-path persistent metadata cache keyed by (absPath, size, mtime, inode, ctime, SkipLargeArrays) (Spec §4.2 #6).
 	if gf, ok := tryLoadCachedHeader(path, st, f, opts); ok {
-		if opts.Mmap && gf.FileSize > 0 {
-			mm, err := syscall.Mmap(int(f.Fd()), 0, int(gf.FileSize), syscall.PROT_READ, syscall.MAP_SHARED)
+		if opts.Mmap {
+			mm, err := mmapFileReadOnly(f, path, gf.FileSize)
 			if err != nil {
 				_ = f.Close()
-				return nil, fmt.Errorf("gguf %s: mmap(%d): %w", path, gf.FileSize, err)
+				return nil, err
 			}
 			gf.mmap = mm
 		}
@@ -222,30 +300,7 @@ func Open(path string, opts OpenOptions) (*File, error) {
 	}
 
 	r := &countingReader{br: bufio.NewReaderSize(f, 1<<20)}
-	magic, err := r.u32()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("gguf %s: read magic: %w", path, err)
-	}
-	if magic != MagicGGUF {
-		_ = f.Close()
-		return nil, fmt.Errorf("gguf %s: invalid magic 0x%08x", path, magic)
-	}
-	version, err := r.u32()
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	if version < 2 || version > 3 {
-		_ = f.Close()
-		return nil, fmt.Errorf("gguf %s: unsupported version %d", path, version)
-	}
-	tensorCount, err := r.u64()
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	kvCount, err := r.u64()
+	version, tensorCount, kvCount, err := readGGUFHeader(r, path)
 	if err != nil {
 		_ = f.Close()
 		return nil, err
@@ -261,80 +316,25 @@ func Open(path string, opts OpenOptions) (*File, error) {
 		TensorMap: make(map[string]*TensorInfo, tensorCount),
 		f:         f,
 	}
-
-	for i := range kvCount {
-		key, err := r.str()
-		if err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("gguf %s: kv[%d] key: %w", path, i, err)
-		}
-		vtype, err := r.u32()
-		if err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("gguf %s: kv %q type: %w", path, key, err)
-		}
-		val, err := r.val(ValueType(vtype), opts.SkipLargeArrays)
-		if err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("gguf %s: kv %q val: %w", path, key, err)
-		}
-		gf.Metadata[key] = val
+	if err := readMetadataKVs(r, gf, kvCount, opts.SkipLargeArrays); err != nil {
+		_ = f.Close()
+		return nil, err
 	}
-
 	if a, ok := gf.Uint64("general.alignment"); ok && a > 0 {
 		gf.Alignment = a
 	}
-
 	for i := range tensorCount {
-		name, err := r.str()
-		if err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("gguf %s: tensor[%d] name: %w", path, i, err)
-		}
-		ndims, err := r.u32()
+		ti, err := readTensorInfo(r, gf, i)
 		if err != nil {
 			_ = f.Close()
 			return nil, err
-		}
-		dims := make([]uint64, ndims)
-		for d := range ndims {
-			dims[d], err = r.u64()
-			if err != nil {
-				_ = f.Close()
-				return nil, err
-			}
-		}
-		tt, err := r.u32()
-		if err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		off, err := r.u64()
-		if err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		ti := &TensorInfo{
-			Name:   name,
-			Dims:   dims,
-			Type:   TensorType(tt),
-			Offset: off,
-			File:   gf,
-		}
-		if qk, bb, ok := ti.Type.BlockSpec(); ok && len(dims) > 0 && dims[0]%qk == 0 {
-			rows := uint64(1)
-			for _, d := range dims[1:] {
-				rows *= d
-			}
-			ti.SizeBytes = (dims[0] / qk) * bb * rows
 		}
 		gf.Tensors = append(gf.Tensors, ti)
-		gf.TensorMap[name] = ti
+		gf.TensorMap[ti.Name] = ti
 	}
 
 	pos := r.n
-	rem := pos % gf.Alignment
-	if rem != 0 {
+	if rem := pos % gf.Alignment; rem != 0 {
 		pos += gf.Alignment - rem
 	}
 	gf.DataOffset = pos
@@ -343,16 +343,34 @@ func Open(path string, opts OpenOptions) (*File, error) {
 	}
 	saveCachedHeader(gf, st, opts)
 
-	if opts.Mmap && gf.FileSize > 0 {
-		mm, err := syscall.Mmap(int(f.Fd()), 0, int(gf.FileSize), syscall.PROT_READ, syscall.MAP_SHARED)
+	if opts.Mmap {
+		mm, err := mmapFileReadOnly(f, path, gf.FileSize)
 		if err != nil {
 			_ = f.Close()
-			return nil, fmt.Errorf("gguf %s: mmap(%d): %w", path, gf.FileSize, err)
+			return nil, err
 		}
 		gf.mmap = mm
 	}
-
 	return gf, nil
+}
+
+func readMetadataKVs(r *countingReader, gf *File, kvCount uint64, skipLarge bool) error {
+	for i := range kvCount {
+		key, err := r.str()
+		if err != nil {
+			return fmt.Errorf("gguf %s: kv[%d] key: %w", gf.Path, i, err)
+		}
+		vtype, err := r.u32()
+		if err != nil {
+			return fmt.Errorf("gguf %s: kv %q type: %w", gf.Path, key, err)
+		}
+		val, err := r.val(ValueType(vtype), skipLarge)
+		if err != nil {
+			return fmt.Errorf("gguf %s: kv %q val: %w", gf.Path, key, err)
+		}
+		gf.Metadata[key] = val
+	}
+	return nil
 }
 
 func (gf *File) Close() error {
@@ -600,99 +618,83 @@ func (r *countingReader) val(vt ValueType, skipLarge bool) (any, error) {
 		v, err := r.u64()
 		return math.Float64frombits(v), err
 	case ValArray:
-		et, err := r.u32()
-		if err != nil {
-			return nil, err
-		}
-		cnt, err := r.u64()
-		if err != nil {
-			return nil, err
-		}
-		elemType := ValueType(et)
-		if skipLarge && cnt > 1024 {
-			switch elemType {
-			case ValUint8, ValInt8, ValBool:
-				return fmt.Sprintf("<skipped array[%d] of %d>", cnt, elemType), r.skip(cnt)
-			case ValUint16, ValInt16:
-				return fmt.Sprintf("<skipped array[%d] of %d>", cnt, elemType), r.skip(cnt * 2)
-			case ValUint32, ValInt32, ValFloat32:
-				return fmt.Sprintf("<skipped array[%d] of %d>", cnt, elemType), r.skip(cnt * 4)
-			case ValUint64, ValInt64, ValFloat64:
-				return fmt.Sprintf("<skipped array[%d] of %d>", cnt, elemType), r.skip(cnt * 8)
-			case ValString:
-				for range cnt {
-					if err := r.skipStr(); err != nil {
-						return nil, err
-					}
-				}
-				return fmt.Sprintf("<skipped string[%d]>", cnt), nil
-			}
-		}
-		switch elemType {
-		case ValUint32:
-			out := make([]uint32, cnt)
-			for i := range cnt {
-				if out[i], err = r.u32(); err != nil {
-					return nil, err
-				}
-			}
-			return out, nil
-		case ValInt32:
-			out := make([]int32, cnt)
-			for i := range cnt {
-				v, err := r.u32()
-				if err != nil {
-					return nil, err
-				}
-				out[i] = int32(v)
-			}
-			return out, nil
-		case ValUint64:
-			out := make([]uint64, cnt)
-			for i := range cnt {
-				if out[i], err = r.u64(); err != nil {
-					return nil, err
-				}
-			}
-			return out, nil
-		case ValInt64:
-			out := make([]int64, cnt)
-			for i := range cnt {
-				v, err := r.u64()
-				if err != nil {
-					return nil, err
-				}
-				out[i] = int64(v)
-			}
-			return out, nil
-		case ValFloat32:
-			out := make([]float32, cnt)
-			for i := range cnt {
-				v, err := r.u32()
-				if err != nil {
-					return nil, err
-				}
-				out[i] = math.Float32frombits(v)
-			}
-			return out, nil
-		case ValString:
-			out := make([]string, cnt)
-			for i := range cnt {
-				if out[i], err = r.str(); err != nil {
-					return nil, err
-				}
-			}
-			return out, nil
-		default:
-			out := make([]any, cnt)
-			for i := range cnt {
-				if out[i], err = r.val(elemType, skipLarge); err != nil {
-					return nil, err
-				}
-			}
-			return out, nil
-		}
+		return r.readArray(skipLarge)
 	default:
 		return nil, fmt.Errorf("unknown GGUF value type %d", vt)
 	}
+}
+
+func (r *countingReader) skipArray(elemType ValueType, cnt uint64) (any, bool, error) {
+	switch elemType {
+	case ValUint8, ValInt8, ValBool:
+		return fmt.Sprintf("<skipped array[%d] of %d>", cnt, elemType), true, r.skip(cnt)
+	case ValUint16, ValInt16:
+		return fmt.Sprintf("<skipped array[%d] of %d>", cnt, elemType), true, r.skip(cnt * 2)
+	case ValUint32, ValInt32, ValFloat32:
+		return fmt.Sprintf("<skipped array[%d] of %d>", cnt, elemType), true, r.skip(cnt * 4)
+	case ValUint64, ValInt64, ValFloat64:
+		return fmt.Sprintf("<skipped array[%d] of %d>", cnt, elemType), true, r.skip(cnt * 8)
+	case ValString:
+		for range cnt {
+			if err := r.skipStr(); err != nil {
+				return nil, true, err
+			}
+		}
+		return fmt.Sprintf("<skipped string[%d]>", cnt), true, nil
+	default:
+		return nil, false, nil
+	}
+}
+
+func (r *countingReader) readArray(skipLarge bool) (any, error) {
+	et, err := r.u32()
+	if err != nil {
+		return nil, err
+	}
+	cnt, err := r.u64()
+	if err != nil {
+		return nil, err
+	}
+	elemType := ValueType(et)
+	if skipLarge && cnt > 1024 {
+		if skipped, ok, err := r.skipArray(elemType, cnt); ok {
+			return skipped, err
+		}
+	}
+	switch elemType {
+	case ValUint32:
+		return readSlice(cnt, r.u32)
+	case ValInt32:
+		return readSlice(cnt, func() (int32, error) {
+			v, err := r.u32()
+			return int32(v), err
+		})
+	case ValUint64:
+		return readSlice(cnt, r.u64)
+	case ValInt64:
+		return readSlice(cnt, func() (int64, error) {
+			v, err := r.u64()
+			return int64(v), err
+		})
+	case ValFloat32:
+		return readSlice(cnt, func() (float32, error) {
+			v, err := r.u32()
+			return math.Float32frombits(v), err
+		})
+	case ValString:
+		return readSlice(cnt, r.str)
+	default:
+		return readSlice(cnt, func() (any, error) { return r.val(elemType, skipLarge) })
+	}
+}
+
+func readSlice[T any](cnt uint64, readFn func() (T, error)) ([]T, error) {
+	out := make([]T, cnt)
+	var err error
+	for i := range cnt {
+		if out[i], err = readFn(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

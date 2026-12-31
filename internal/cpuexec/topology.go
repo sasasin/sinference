@@ -32,6 +32,22 @@ func DetectCPUTopology() CPUTopology {
 	return cachedTopo
 }
 
+func parseCPUListPart(part string) (int, int, bool) {
+	if dash := strings.IndexByte(part, '-'); dash >= 0 {
+		a, err1 := strconv.Atoi(strings.TrimSpace(part[:dash]))
+		b, err2 := strconv.Atoi(strings.TrimSpace(part[dash+1:]))
+		if err1 != nil || err2 != nil || a < 0 || b < a {
+			return 0, 0, false
+		}
+		return a, b, true
+	}
+	c, err := strconv.Atoi(part)
+	if err != nil || c < 0 {
+		return 0, 0, false
+	}
+	return c, c, true
+}
+
 func parseCPUList(s string) ([]int, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -44,24 +60,12 @@ func parseCPUList(s string) ([]int, bool) {
 		if part == "" {
 			continue
 		}
-		if dash := strings.IndexByte(part, '-'); dash >= 0 {
-			a, err1 := strconv.Atoi(strings.TrimSpace(part[:dash]))
-			b, err2 := strconv.Atoi(strings.TrimSpace(part[dash+1:]))
-			if err1 != nil || err2 != nil || a < 0 || b < a {
-				return nil, false
-			}
-			for c := a; c <= b; c++ {
-				if _, ok := seen[c]; !ok {
-					seen[c] = struct{}{}
-					out = append(out, c)
-				}
-			}
-		} else {
-			c, err := strconv.Atoi(part)
-			if err != nil || c < 0 {
-				return nil, false
-			}
-			if _, ok := seen[c]; !ok {
+		lo, hi, ok := parseCPUListPart(part)
+		if !ok {
+			return nil, false
+		}
+		for c := lo; c <= hi; c++ {
+			if _, dup := seen[c]; !dup {
 				seen[c] = struct{}{}
 				out = append(out, c)
 			}
@@ -97,12 +101,8 @@ func fallbackCPUTopology(numCPU int) CPUTopology {
 	}
 }
 
-func detectCPUTopologyFromSysfs(sysfsCPURoot string, numCPU int) CPUTopology {
-	if numCPU <= 0 {
-		return CPUTopology{}
-	}
+func collectSysfsSiblingGroups(sysfsCPURoot string, numCPU int) map[int]map[int]struct{} {
 	groups := make(map[int]map[int]struct{})
-	parsedAny := false
 	for cpu := range numCPU {
 		p := filepath.Join(sysfsCPURoot, fmt.Sprintf("cpu%d", cpu), "topology", "thread_siblings_list")
 		data, err := os.ReadFile(p)
@@ -113,7 +113,6 @@ func detectCPUTopologyFromSysfs(sysfsCPURoot string, numCPU int) CPUTopology {
 		if !ok {
 			continue
 		}
-		parsedAny = true
 		rep := sibs[0]
 		g := groups[rep]
 		if g == nil {
@@ -127,7 +126,15 @@ func detectCPUTopologyFromSysfs(sysfsCPURoot string, numCPU int) CPUTopology {
 		}
 		g[cpu] = struct{}{}
 	}
-	if !parsedAny {
+	return groups
+}
+
+func detectCPUTopologyFromSysfs(sysfsCPURoot string, numCPU int) CPUTopology {
+	if numCPU <= 0 {
+		return CPUTopology{}
+	}
+	groups := collectSysfsSiblingGroups(sysfsCPURoot, numCPU)
+	if len(groups) == 0 {
 		return fallbackCPUTopology(numCPU)
 	}
 

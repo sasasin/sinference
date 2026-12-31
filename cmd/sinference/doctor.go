@@ -103,39 +103,45 @@ func runDoctor(args []string, errOut io.Writer) int {
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(out)
 	} else {
-		for _, line := range rep.SummaryLines() {
-			fmt.Println(line)
-		}
-		switch verStatus {
-		case "STALE":
-			fmt.Printf("[envfp] STALE | changes: %s (last verified: %s, commit=%s; recommend: go run ./tools/verify gate --env-check)\n",
-				envcheck.FormatDiffs(verDiffs), verStamp.VerifiedAt, verStamp.GitCommit)
-		case "MATCH":
-			fmt.Printf("[envfp] MATCH | last verified: %s (mode=%s, commit=%s)\n",
-				verStamp.VerifiedAt, verStamp.Mode, verStamp.GitCommit)
-		default:
-			fmt.Printf("[envfp] NO_BASELINE | run `go run ./tools/verify gate --env-check` to record baseline\n")
-		}
-		for _, p := range probes {
-			st := "PASS"
-			if p.Skipped {
-				st = "SKIP"
-			} else if !p.Passed {
-				st = "FAIL"
-			}
-			fmt.Printf("[doctor] %-22s %s | %s\n", p.Name, st, p.Detail)
-		}
-		for _, line := range postRep.SummaryLines() {
-			fmt.Println(line)
-		}
-		if ok {
-			fmt.Println("DOCTOR PASS")
-		} else {
-			fmt.Println("DOCTOR FAIL")
-		}
+		printDoctorSummary(out, verStamp)
 	}
 	if !ok {
 		return 1
 	}
 	return 0
+}
+
+func printDoctorSummary(out doctorOutput, verStamp envcheck.VerifiedEnvStamp) {
+	for _, line := range out.Env.SummaryLines() {
+		fmt.Println(line)
+	}
+	switch out.VerifiedStatus {
+	case "STALE":
+		fmt.Printf("[envfp] STALE | changes: %s (last verified: %s, commit=%s; recommend: go run ./tools/verify gate --env-check)\n",
+			envcheck.FormatDiffs(out.VerifiedDiffs), verStamp.VerifiedAt, verStamp.GitCommit)
+	case "MATCH":
+		fmt.Printf("[envfp] MATCH | last verified: %s (mode=%s, commit=%s)\n",
+			verStamp.VerifiedAt, verStamp.Mode, verStamp.GitCommit)
+	default:
+		fmt.Printf("[envfp] NO_BASELINE | run `go run ./tools/verify gate --env-check` to record baseline\n")
+	}
+	for _, p := range out.Probes {
+		st := "PASS"
+		if p.Skipped {
+			st = "SKIP"
+		} else if !p.Passed {
+			st = "FAIL"
+		}
+		fmt.Printf("[doctor] %-22s %s | %s\n", p.Name, st, p.Detail)
+	}
+	if out.GPUPost != nil {
+		for _, line := range out.GPUPost.SummaryLines() {
+			fmt.Println(line)
+		}
+	}
+	if out.OK {
+		fmt.Println("DOCTOR PASS")
+	} else {
+		fmt.Println("DOCTOR FAIL")
+	}
 }

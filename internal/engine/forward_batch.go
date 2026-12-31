@@ -1562,9 +1562,9 @@ func (e *Engine) forwardBatchCore(
 					if totalBlocks > 0 {
 						if e.optInFast {
 							st.syncIdxPooledS8(l, kd)
-							e.cpuPool.ScoreQSABlocksS8(qSlice, st.idxPooledS8[l][:totalBlocks*kd], st.idxPooledSc[l][:totalBlocks], scoreBuf, T, cfg.IdxHeads, kd, totalBlocks)
+							e.cpuPool.ScoreQSABlocksS8(qSlice, st.idxPooledS8[l][:totalBlocks*kd], st.idxPooledSc[l][:totalBlocks], scoreBuf, cpuexec.QSAIndexDims{BatchT: T, NHeads: cfg.IdxHeads, KeyDim: kd, NBlocks: totalBlocks})
 						} else {
-							e.cpuPool.ScoreQSABlocks(qSlice, st.idxPooled[l][:totalBlocks*kd], scoreBuf, T, cfg.IdxHeads, kd, totalBlocks)
+							e.cpuPool.ScoreQSABlocks(qSlice, st.idxPooled[l][:totalBlocks*kd], scoreBuf, cpuexec.QSAIndexDims{BatchT: T, NHeads: cfg.IdxHeads, KeyDim: kd, NBlocks: totalBlocks})
 						}
 					}
 					if prof != nil {
@@ -1591,7 +1591,7 @@ func (e *Engine) forwardBatchCore(
 						if prof != nil {
 							tTK = time.Now()
 						}
-						e.cpuPool.SelectTopKBatch(scoreBuf, totalBlocks, nBlocksTok[:T], 0, topBMax, T, chosenFlat[:T*topBMax], chosenCnt[:T])
+						e.cpuPool.SelectTopKBatch(scoreBuf, nBlocksTok[:T], chosenFlat[:T*topBMax], chosenCnt[:T], cpuexec.TopKBatchArgs{ScoreStride: totalBlocks, TopK: topBMax, BatchT: T})
 						if prof != nil {
 							prof.QSAIdxTopKMS += float64(time.Since(tTK).Microseconds()) / 1000.0
 						}

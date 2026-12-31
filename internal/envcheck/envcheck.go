@@ -170,6 +170,13 @@ func Inspect(opts InspectOptions) Report {
 	}
 
 	// Evaluate findings
+	evaluateFindings(&rep, opts)
+
+	rep.Duration = time.Since(t0)
+	return rep
+}
+
+func evaluateFindings(rep *Report, opts InspectOptions) {
 	addErr := func(code, msg string) {
 		rep.Errors = append(rep.Errors, Finding{Code: code, Severity: "ERROR", Message: msg})
 	}
@@ -216,9 +223,6 @@ func Inspect(opts InspectOptions) Report {
 	if !rep.CPUTopo.FromSysfs {
 		addWarn("CPU_TOPO_FALLBACK", "sysfs thread_siblings_list unavailable; using half-split CPU topology fallback")
 	}
-
-	rep.Duration = time.Since(t0)
-	return rep
 }
 
 // SummaryLines returns a concise one-line status summary followed by any DEGRADED/ERROR findings.
