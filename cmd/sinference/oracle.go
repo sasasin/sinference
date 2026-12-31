@@ -16,8 +16,8 @@ func runOracle(args []string, errOut io.Writer) int {
 	fs := flag.NewFlagSet("sinference oracle", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.Usage = func() {
-		fmt.Fprintf(errOut, "Usage: sinference oracle -shard1 <s1.gguf> -shard2 <s2.gguf> -ple <ple.gguf> [flags]\n\n")
-		fmt.Fprintf(errOut, "Runs the CPU FP32/FP64 reference forward oracle.\n\n")
+		_, _ = fmt.Fprintf(errOut, "Usage: sinference oracle -shard1 <s1.gguf> -shard2 <s2.gguf> -ple <ple.gguf> [flags]\n\n")
+		_, _ = fmt.Fprintf(errOut, "Runs the CPU FP32/FP64 reference forward oracle.\n\n")
 		fs.PrintDefaults()
 	}
 
@@ -42,18 +42,18 @@ func runOracle(args []string, errOut io.Writer) int {
 		{"-ple", *ple},
 	} {
 		if strings.TrimSpace(r.path) == "" {
-			fmt.Fprintf(errOut, "model file error: %s is required\n", r.flag)
+			_, _ = fmt.Fprintf(errOut, "model file error: %s is required\n", r.flag)
 			return 2
 		}
 		if err := checkRegularFile(r.flag, r.path); err != nil {
-			fmt.Fprintf(errOut, "model file error: %v\n", err)
+			_, _ = fmt.Fprintf(errOut, "model file error: %v\n", err)
 			return 2
 		}
 	}
 	useESP := strings.TrimSpace(*espPath) != ""
 	if useESP {
 		if err := checkRegularFile("-esp", *espPath); err != nil {
-			fmt.Fprintf(errOut, "model file error: %v\n", err)
+			_, _ = fmt.Fprintf(errOut, "model file error: %v\n", err)
 			return 2
 		}
 	}
@@ -67,7 +67,7 @@ func runOracle(args []string, errOut io.Writer) int {
 	}
 	m, err := oracle.LoadModel(paths)
 	if err != nil {
-		fmt.Fprintf(errOut, "LoadModel error: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "LoadModel error: %v\n", err)
 		return 1
 	}
 	defer m.Close()
@@ -83,7 +83,7 @@ func runOracle(args []string, errOut io.Writer) int {
 	for i, tid := range promptIDs {
 		logits, err = m.ForwardToken(st, tid, i == len(promptIDs)-1, useESP)
 		if err != nil {
-			fmt.Fprintf(errOut, "prefill token %d error: %v\n", i, err)
+			_, _ = fmt.Fprintf(errOut, "prefill token %d error: %v\n", i, err)
 			return 1
 		}
 	}
@@ -103,7 +103,7 @@ func runOracle(args []string, errOut io.Writer) int {
 		fmt.Print(string(m.Tokenizer.DecodeTokenBytes(nextID)))
 		logits, err = m.ForwardToken(st, nextID, true, useESP)
 		if err != nil {
-			fmt.Fprintf(errOut, "\ndecode step %d error: %v\n", step, err)
+			_, _ = fmt.Fprintf(errOut, "\ndecode step %d error: %v\n", step, err)
 			return 1
 		}
 	}

@@ -143,7 +143,9 @@ func TestKVStreamRawBitExactAndBench(t *testing.T) {
 	run := func(k *hsa.Kernel, pc KVPageTransferPushConst) {
 		t.Logf("running %s (stK=%#x caK=%#x caV=%#x caKSc=%#x caVSc=%#x)", k.Name, pc.StageKAddr, pc.CacheKAddr, pc.CacheVAddr, pc.CacheKScAddr, pc.CacheVScAddr)
 		rec.Reset()
-		rec.DispatchDirectArgs(k, 256, 1, 1, nPages, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+		if err := rec.DispatchDirectArgs(k, 256, 1, 1, nPages, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("%s: %v", k.Name, err)
 		}
@@ -230,7 +232,9 @@ func TestKVStreamRawBitExactAndBench(t *testing.T) {
 		var tot time.Duration
 		for range iters {
 			rec.Reset()
-			rec.DispatchDirectArgs(k, 256, 1, 1, nPages, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+			if err := rec.DispatchDirectArgs(k, 256, 1, 1, nPages, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+				t.Fatal(err)
+			}
 			t0 := time.Now()
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatalf("%s: %v", label, err)

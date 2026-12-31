@@ -247,7 +247,7 @@ func checkABIWithHeader(abiHeaderPath, rocmOverride string) (ABICheckReport, err
 	if err != nil {
 		return ABICheckReport{}, err
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	absHeader, err := filepath.Abs(abiHeaderPath)
 	if err != nil {

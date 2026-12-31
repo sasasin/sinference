@@ -31,8 +31,8 @@ func runDoctor(args []string, errOut io.Writer) int {
 	strict := fs.Bool("strict", false, "exit non-zero on warnings/degraded states as well as errors")
 	odirectDir := fs.String("odirect-dir", ".", "directory for temporary O_DIRECT mincore probe file")
 	fs.Usage = func() {
-		fmt.Fprintf(errOut, "Usage: sinference doctor [flags]\n\n")
-		fmt.Fprintf(errOut, "Inspect OS, BIOS, firmware, io_uring, THP, ReBAR, and side-effect health.\n\n")
+		_, _ = fmt.Fprintf(errOut, "Usage: sinference doctor [flags]\n\n")
+		_, _ = fmt.Fprintf(errOut, "Inspect OS, BIOS, firmware, io_uring, THP, ReBAR, and side-effect health.\n\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -44,7 +44,7 @@ func runDoctor(args []string, errOut io.Writer) int {
 
 	ctx, err := hsa.NewContext()
 	if err != nil {
-		fmt.Fprintf(errOut, "HSA init failed: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "HSA init failed: %v\n", err)
 		return 1
 	}
 	defer ctx.Close()

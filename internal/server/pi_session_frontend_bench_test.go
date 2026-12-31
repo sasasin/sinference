@@ -140,7 +140,7 @@ func TestPiSessionFrontendBench(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var entries []piSessionEntry
 	sc := bufio.NewScanner(f)

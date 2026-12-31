@@ -29,8 +29,8 @@ func runServe(args []string, errOut io.Writer) int {
 	fs := flag.NewFlagSet("sinference serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.Usage = func() {
-		fmt.Fprintf(errOut, "Usage: sinference serve [flags]\n\n")
-		fmt.Fprintf(errOut, "Starts the 3-tier Raw HSA / RDNA4 LLM inference server (OpenAI / Anthropic compatible HTTP API).\n\n")
+		_, _ = fmt.Fprintf(errOut, "Usage: sinference serve [flags]\n\n")
+		_, _ = fmt.Fprintf(errOut, "Starts the 3-tier Raw HSA / RDNA4 LLM inference server (OpenAI / Anthropic compatible HTTP API).\n\n")
 		printFlagGroup(errOut, fs, "Model & server flags:", []string{
 			"listen", "shard1", "shard2", "ple", "mmproj", "mtp",
 			"profile", "draft-vocab", "lazy-load", "idle-unload",
@@ -101,20 +101,20 @@ func runServe(args []string, errOut io.Writer) int {
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(errOut, "flag error: unexpected positional arguments %v (for boolean flags, use -flag or -flag=true)\n", fs.Args())
+		_, _ = fmt.Fprintf(errOut, "flag error: unexpected positional arguments %v (for boolean flags, use -flag or -flag=true)\n", fs.Args())
 		return 2
 	}
 
 	if err := validateMemoryFlags(*elasticPressureUnload, *maxVRAMSegs, *kvCells, *maxCtx, *kvQuant); err != nil {
-		fmt.Fprintf(errOut, "flag error: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "flag error: %v\n", err)
 		return 2
 	}
 	if *pleCacheMaxMiB < -1 {
-		fmt.Fprintf(errOut, "flag error: -ple-cache-max-mib must be >= -1 (got %d)\n", *pleCacheMaxMiB)
+		_, _ = fmt.Fprintf(errOut, "flag error: -ple-cache-max-mib must be >= -1 (got %d)\n", *pleCacheMaxMiB)
 		return 2
 	}
 	if err := validateServerFlags(*maxQueue, *queueTimeout); err != nil {
-		fmt.Fprintf(errOut, "flag error: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "flag error: %v\n", err)
 		return 2
 	}
 	if err := validateModelFiles(modelFileArgs{
@@ -128,7 +128,7 @@ func runServe(args []string, errOut io.Writer) int {
 		DraftVocab:     *draftVocab,
 		Profile:        *profile,
 	}); err != nil {
-		fmt.Fprintf(errOut, "model file error: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "model file error: %v\n", err)
 		return 2
 	}
 
@@ -141,11 +141,11 @@ func runServe(args []string, errOut io.Writer) int {
 
 	cvecFirst, cvecLast, err := parseLayerRange(*cvecRange)
 	if err != nil {
-		fmt.Fprintf(errOut, "flag error: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "flag error: %v\n", err)
 		return 2
 	}
 	if _, err := cpuexec.ParseAuxCPUs(*auxCPUs, *cpuWorkers); err != nil {
-		fmt.Fprintf(errOut, "flag error: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "flag error: %v\n", err)
 		return 2
 	}
 
@@ -184,7 +184,7 @@ func runServe(args []string, errOut io.Writer) int {
 			}
 			probeCtx.Close()
 		} else {
-			fmt.Fprintf(errOut, "HSA init failed during startup envcheck: %v\n", errCtx)
+			_, _ = fmt.Fprintf(errOut, "HSA init failed during startup envcheck: %v\n", errCtx)
 			if *strictEnv {
 				return 1
 			}
@@ -205,11 +205,11 @@ func runServe(args []string, errOut io.Writer) int {
 		log.Printf("[envcheck] WARN unverified environment change detected: %s (recommend: go run ./tools/verify gate --env-check)", envcheck.FormatDiffs(verDiffs))
 	}
 	if postFailed {
-		fmt.Fprintf(errOut, "startup aborted: GPU POST failed (use -skip-gpu-post only for emergency diagnostics)\n")
+		_, _ = fmt.Fprintf(errOut, "startup aborted: GPU POST failed (use -skip-gpu-post only for emergency diagnostics)\n")
 		return 1
 	}
 	if *strictEnv && envRep.Degraded() {
-		fmt.Fprintf(errOut, "startup aborted by -strict-env (%d error(s), %d warning(s))\n", len(envRep.Errors), len(envRep.Warnings))
+		_, _ = fmt.Fprintf(errOut, "startup aborted by -strict-env (%d error(s), %d warning(s))\n", len(envRep.Errors), len(envRep.Warnings))
 		return 1
 	}
 
@@ -254,7 +254,7 @@ func runServe(args []string, errOut io.Writer) int {
 		Elastic:       elasticCfg,
 	})
 	if err != nil {
-		fmt.Fprintf(errOut, "lifecycle init failed: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "lifecycle init failed: %v\n", err)
 		return 1
 	}
 	defer mgr.Close()
@@ -286,14 +286,14 @@ func runServe(args []string, errOut io.Writer) int {
 
 	fmt.Printf("Listening on http://%s\n", *addr)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		fmt.Fprintf(errOut, "server error: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "server error: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
 func printFlagGroup(w io.Writer, fs *flag.FlagSet, header string, names []string) {
-	fmt.Fprintf(w, "%s\n", header)
+	_, _ = fmt.Fprintf(w, "%s\n", header)
 	for _, name := range names {
 		f := fs.Lookup(name)
 		if f == nil {
@@ -301,17 +301,17 @@ func printFlagGroup(w io.Writer, fs *flag.FlagSet, header string, names []string
 		}
 		typeName, usage := flag.UnquoteUsage(f)
 		if typeName != "" {
-			fmt.Fprintf(w, "  -%s %s\n", f.Name, typeName)
+			_, _ = fmt.Fprintf(w, "  -%s %s\n", f.Name, typeName)
 		} else {
-			fmt.Fprintf(w, "  -%s\n", f.Name)
+			_, _ = fmt.Fprintf(w, "  -%s\n", f.Name)
 		}
 		if f.DefValue != "" && f.DefValue != "false" {
-			fmt.Fprintf(w, "    \t%s (default %s)\n", usage, f.DefValue)
+			_, _ = fmt.Fprintf(w, "    \t%s (default %s)\n", usage, f.DefValue)
 		} else {
-			fmt.Fprintf(w, "    \t%s\n", usage)
+			_, _ = fmt.Fprintf(w, "    \t%s\n", usage)
 		}
 	}
-	fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w)
 }
 
 func validateMemoryFlags(pressureUnloadSec, maxVRAMSegs, kvResident, maxCtx int, kvQuant string) error {

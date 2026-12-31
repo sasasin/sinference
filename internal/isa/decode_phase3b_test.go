@@ -166,7 +166,9 @@ func TestPhase3BVisionKernelsR9700(t *testing.T) {
 		}
 		pc := ViTLayerNormPushConst{SrcAddr: src.Addr, DstAddr: dst.Addr, WAddr: w.Addr, BAddr: b.Addr, N: N, D: D, Eps: eps}
 		rec.Reset()
-		rec.DispatchDirectArgs(k, 256, 1, 1, N, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+		if err := rec.DispatchDirectArgs(k, 256, 1, 1, N, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("ViTLayerNorm submit: %v", err)
 		}
@@ -229,7 +231,9 @@ func TestPhase3BVisionKernelsR9700(t *testing.T) {
 			M: M, N: N, K: K, Flags: 7, // bias + GELU + residual
 		}
 		rec.Reset()
-		rec.DispatchDirectArgs(k, 256, 1, 1, (N+63)/64, (M+63)/64, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+		if err := rec.DispatchDirectArgs(k, 256, 1, 1, (N+63)/64, (M+63)/64, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("ViTBF16Gemm submit: %v", err)
 		}
@@ -289,11 +293,17 @@ func TestPhase3BVisionKernelsR9700(t *testing.T) {
 			GridW: gridW, MergedW: gridW / SM, MergedN: N / (SM * SM), D: D, SM: SM,
 		}
 		rec.Reset()
-		rec.DispatchDirectArgs(kRope, 64, 1, 1, N, D/headDim, 1, unsafe.Pointer(&pcRope), uint64(unsafe.Sizeof(pcRope)))
+		if err := rec.DispatchDirectArgs(kRope, 64, 1, 1, N, D/headDim, 1, unsafe.Pointer(&pcRope), uint64(unsafe.Sizeof(pcRope))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kAttn, 32, 1, 1, N, D/headDim, 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn)))
+		if err := rec.DispatchDirectArgs(kAttn, 32, 1, 1, N, D/headDim, 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn))); err != nil {
+			t.Fatal(err)
+		}
 		rec.BarrierCompute(false)
-		rec.DispatchDirectArgs(kMerge, 256, 1, 1, N/(SM*SM), 1, 1, unsafe.Pointer(&pcMerge), uint64(unsafe.Sizeof(pcMerge)))
+		if err := rec.DispatchDirectArgs(kMerge, 256, 1, 1, N/(SM*SM), 1, 1, unsafe.Pointer(&pcMerge), uint64(unsafe.Sizeof(pcMerge))); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("ViT pipeline submit: %v", err)
 		}
@@ -449,11 +459,17 @@ func TestPhase3BGPUSamplingR9700(t *testing.T) {
 		ParamAddr: paramBuf.Addr, PenaltyAddr: penBuf.Addr, OutAddr: outBuf.Addr,
 	}
 	rec.Reset()
-	rec.DispatchDirectArgs(kPen, 64, 1, 1, 64, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+	if err := rec.DispatchDirectArgs(kPen, 64, 1, 1, 64, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+		t.Fatal(err)
+	}
 	rec.BarrierCompute(false)
-	rec.DispatchDirectArgs(kS1, 256, 1, 1, GPUSampleStage1WGs, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+	if err := rec.DispatchDirectArgs(kS1, 256, 1, 1, GPUSampleStage1WGs, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+		t.Fatal(err)
+	}
 	rec.BarrierCompute(false)
-	rec.DispatchDirectArgs(kS2, 256, 1, 1, 1, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+	if err := rec.DispatchDirectArgs(kS2, 256, 1, 1, 1, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("GPU sampling submit: %v", err)
 	}
@@ -587,12 +603,20 @@ func TestPhase3BDecodeQSAAttnAndSplitKVR9700(t *testing.T) {
 	}
 
 	rec.Reset()
-	rec.DispatchDirectArgs(kPrep, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcPrep), uint64(unsafe.Sizeof(pcPrep)))
+	if err := rec.DispatchDirectArgs(kPrep, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcPrep), uint64(unsafe.Sizeof(pcPrep))); err != nil {
+		t.Fatal(err)
+	}
 	rec.BarrierCompute(false)
-	rec.DispatchDirectArgs(kAttnV2, 256, 1, 1, 24, T, 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn)))
-	rec.DispatchDirectArgs(kSplitS1, 384, 1, 1, 2, T, numSplits, unsafe.Pointer(&pcS1), uint64(unsafe.Sizeof(pcS1)))
+	if err := rec.DispatchDirectArgs(kAttnV2, 256, 1, 1, 24, T, 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn))); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.DispatchDirectArgs(kSplitS1, 384, 1, 1, 2, T, numSplits, unsafe.Pointer(&pcS1), uint64(unsafe.Sizeof(pcS1))); err != nil {
+		t.Fatal(err)
+	}
 	rec.BarrierCompute(false)
-	rec.DispatchDirectArgs(kSplitS2, 32, 1, 1, 24, T, 1, unsafe.Pointer(&pcS2), uint64(unsafe.Sizeof(pcS2)))
+	if err := rec.DispatchDirectArgs(kSplitS2, 32, 1, 1, 24, T, 1, unsafe.Pointer(&pcS2), uint64(unsafe.Sizeof(pcS2))); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("DecodeQSA submit: %v", err)
 	}
@@ -825,22 +849,44 @@ func TestPhase3BSealKVEndToEndR9700(t *testing.T) {
 	}
 
 	rec.Reset()
-	rec.DispatchDirectArgs(kPrep, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcPrep), uint64(unsafe.Sizeof(pcPrep)))
-	rec.DispatchDirectArgs(kPrep, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcPrepRot), uint64(unsafe.Sizeof(pcPrepRot)))
+	if err := rec.DispatchDirectArgs(kPrep, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcPrep), uint64(unsafe.Sizeof(pcPrep))); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.DispatchDirectArgs(kPrep, 256, 1, 1, 4, T, 1, unsafe.Pointer(&pcPrepRot), uint64(unsafe.Sizeof(pcPrepRot))); err != nil {
+		t.Fatal(err)
+	}
 	rec.BarrierCompute(false)
-	rec.DispatchDirectArgs(kBMS, 256, 1, 1, numBlocks, 2, 2, unsafe.Pointer(&pcBMS), uint64(unsafe.Sizeof(pcBMS)))
+	if err := rec.DispatchDirectArgs(kBMS, 256, 1, 1, numBlocks, 2, 2, unsafe.Pointer(&pcBMS), uint64(unsafe.Sizeof(pcBMS))); err != nil {
+		t.Fatal(err)
+	}
 	rec.BarrierCompute(false)
-	rec.DispatchDirectArgs(kVit4, 64, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcVitK), uint64(unsafe.Sizeof(pcVitK)))
-	rec.DispatchDirectArgs(kVit4, 64, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcVitV), uint64(unsafe.Sizeof(pcVitV)))
+	if err := rec.DispatchDirectArgs(kVit4, 64, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcVitK), uint64(unsafe.Sizeof(pcVitK))); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.DispatchDirectArgs(kVit4, 64, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcVitV), uint64(unsafe.Sizeof(pcVitV))); err != nil {
+		t.Fatal(err)
+	}
 	rec.BarrierCompute(false)
-	rec.DispatchDirectArgs(kAttn, 256, 1, 1, 24, T, 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn)))
-	rec.DispatchDirectArgs(kV5, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcV5), uint64(unsafe.Sizeof(pcV5)))
-	rec.DispatchDirectArgs(kStg, 256, 1, 1, maxPages, 1, 1, unsafe.Pointer(&pcStg), uint64(unsafe.Sizeof(pcStg)))
+	if err := rec.DispatchDirectArgs(kAttn, 256, 1, 1, 24, T, 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn))); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.DispatchDirectArgs(kV5, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcV5), uint64(unsafe.Sizeof(pcV5))); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.DispatchDirectArgs(kStg, 256, 1, 1, maxPages, 1, 1, unsafe.Pointer(&pcStg), uint64(unsafe.Sizeof(pcStg))); err != nil {
+		t.Fatal(err)
+	}
 	rec.BarrierCompute(false)
-	rec.DispatchDirectArgs(kF16, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcF16), uint64(unsafe.Sizeof(pcF16)))
-	rec.DispatchDirectArgs(kSpl1, 384, 1, 1, 2, T, numSplits, unsafe.Pointer(&pcSpl1), uint64(unsafe.Sizeof(pcSpl1)))
+	if err := rec.DispatchDirectArgs(kF16, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pcF16), uint64(unsafe.Sizeof(pcF16))); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.DispatchDirectArgs(kSpl1, 384, 1, 1, 2, T, numSplits, unsafe.Pointer(&pcSpl1), uint64(unsafe.Sizeof(pcSpl1))); err != nil {
+		t.Fatal(err)
+	}
 	rec.BarrierCompute(false)
-	rec.DispatchDirectArgs(kSpl2, 32, 1, 1, 24, T, 1, unsafe.Pointer(&pcSpl2), uint64(unsafe.Sizeof(pcSpl2)))
+	if err := rec.DispatchDirectArgs(kSpl2, 32, 1, 1, 24, T, 1, unsafe.Pointer(&pcSpl2), uint64(unsafe.Sizeof(pcSpl2))); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("SealKV E2E submit: %v", err)
 	}

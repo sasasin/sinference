@@ -21,7 +21,7 @@ func TestFastBPEBitExactAgainstSlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gguf.Open: %v", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	tok, err := LoadFromGGUF(f)
 	if err != nil {
 		t.Fatalf("LoadFromGGUF: %v", err)

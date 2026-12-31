@@ -158,7 +158,7 @@ func TestConvertSyntheticEndToEnd(t *testing.T) {
 	if err := gw.Finish(); err != nil {
 		t.Fatalf("Finish: %v", err)
 	}
-	inFile.Close()
+	_ = inFile.Close()
 
 	// Run Convert
 	stats, err := Convert(Options{
@@ -178,7 +178,7 @@ func TestConvertSyntheticEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open output: %v", err)
 	}
-	defer outGF.Close()
+	defer func() { _ = outGF.Close() }()
 	if len(outGF.Tensors) != 31 {
 		t.Fatalf("output tensors=%d, want 31", len(outGF.Tensors))
 	}
@@ -217,7 +217,7 @@ func TestConvertSyntheticEndToEnd(t *testing.T) {
 
 	// 3. Verify indexer Q+K concat
 	inGF, _ := gguf.Open(inPath, gguf.OpenOptions{Mmap: true})
-	defer inGF.Close()
+	defer func() { _ = inGF.Close() }()
 	qRaw, _ := inGF.RawBytes(inGF.TensorMap["blk.48.indexer.q_proj.weight"])
 	kRaw, _ := inGF.RawBytes(inGF.TensorMap["blk.48.indexer.k_proj.weight"])
 	qkRaw, _ := outGF.RawBytes(outGF.TensorMap["mtp.layers.0.self_attn.indexer.index_qk_proj.weight"])
@@ -279,12 +279,12 @@ func TestConvertVerifyRealModelTensors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open bf16: %v", err)
 	}
-	defer bfF.Close()
+	defer func() { _ = bfF.Close() }()
 	newF, err := gguf.Open(newPath, gguf.OpenOptions{SkipLargeArrays: true, Mmap: true})
 	if err != nil {
 		t.Fatalf("open new: %v", err)
 	}
-	defer newF.Close()
+	defer func() { _ = newF.Close() }()
 
 	if len(newF.Tensors) != 31 {
 		t.Fatalf("new tensor count=%d, want 31", len(newF.Tensors))
@@ -335,7 +335,7 @@ func TestConvertVerifyRealModelTensors(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open ref: %v", err)
 		}
-		defer oldF.Close()
+		defer func() { _ = oldF.Close() }()
 
 		exact := 0
 		for _, ot := range oldF.Tensors {

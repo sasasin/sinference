@@ -26,7 +26,7 @@ func TestGGUFMetadataCacheHitAndSpeed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cold Open: %v", err)
 	}
-	defer gf1.Close()
+	defer func() { _ = gf1.Close() }()
 
 	// 2. Warm open (loads from persistent stat-keyed metadata cache!)
 	t1 := time.Now()
@@ -35,7 +35,7 @@ func TestGGUFMetadataCacheHitAndSpeed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("warm Open: %v", err)
 	}
-	defer gf2.Close()
+	defer func() { _ = gf2.Close() }()
 
 	if gf1.DataOffset != gf2.DataOffset || len(gf1.Metadata) != len(gf2.Metadata) || len(gf1.Tensors) != len(gf2.Tensors) {
 		t.Fatalf("cache mismatch: off %d vs %d, meta %d vs %d, tensors %d vs %d",

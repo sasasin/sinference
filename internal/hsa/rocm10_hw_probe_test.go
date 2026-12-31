@@ -216,7 +216,7 @@ func TestProbeROCm10_AISFileRead(t *testing.T) {
 	}
 	for off := 0; off < testSize; off += len(chunk) {
 		if _, err := fWrite.Write(chunk); err != nil {
-			fWrite.Close()
+			_ = fWrite.Close()
 			t.Fatalf("write temp file: %v", err)
 		}
 	}
@@ -275,7 +275,7 @@ func TestProbeROCm10_AISFileRead(t *testing.T) {
 	// Baseline: pread (O_DIRECT) into pinned HostFine + SDMA H2D -> VRAM for 64 MiB
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECT, 0)
 	if err == nil {
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		hostBuf, err := ctx.AllocHostFine(testSize)
 		if err != nil {
 			t.Fatalf("AllocHostFine: %v", err)

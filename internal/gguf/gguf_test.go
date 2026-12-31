@@ -29,7 +29,7 @@ func TestInspectLocalModelFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open shard1: %v", err)
 	}
-	defer s1.Close()
+	defer func() { _ = s1.Close() }()
 
 	keys := make([]string, 0, len(s1.Metadata))
 	for k := range s1.Metadata {
@@ -49,7 +49,7 @@ func TestInspectLocalModelFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open shard2: %v", err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	if len(s2.Tensors) != 1223 {
 		t.Fatalf("shard2 tensor count = %d, want 1223", len(s2.Tensors))
 	}
@@ -75,7 +75,7 @@ func TestInspectLocalModelFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open ple: %v", err)
 	}
-	defer ple.Close()
+	defer func() { _ = ple.Close() }()
 	t.Logf("=== PLE (%d tensors, dataOffset=%d) ===", len(ple.Tensors), ple.DataOffset)
 	for _, ti := range ple.Tensors {
 		t.Logf("  tensor %-42s dims=%v type=%s bytes=%d fileOff=%d", ti.Name, ti.Dims, ti.Type, ti.SizeBytes, ti.FileOffset)
@@ -86,7 +86,7 @@ func TestInspectLocalModelFiles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open esp: %v", err)
 		}
-		defer esp.Close()
+		defer func() { _ = esp.Close() }()
 		t.Logf("=== ESP (%d tensors) ===", len(esp.Tensors))
 		for k, v := range esp.Metadata {
 			t.Logf("  %s = %v", k, v)
@@ -98,7 +98,7 @@ func TestInspectLocalModelFiles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open mtp: %v", err)
 		}
-		defer mtp.Close()
+		defer func() { _ = mtp.Close() }()
 		t.Logf("=== MTP (%d tensors, dataOffset=%d) ===", len(mtp.Tensors), mtp.DataOffset)
 		for _, ti := range mtp.Tensors {
 			if _, _, ok := ti.Type.BlockSpec(); !ok {
@@ -113,7 +113,7 @@ func TestInspectLocalModelFiles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open mmproj: %v", err)
 		}
-		defer mm.Close()
+		defer func() { _ = mm.Close() }()
 		t.Logf("=== Vision mmproj (%d tensors, dataOffset=%d) ===", len(mm.Tensors), mm.DataOffset)
 		for _, ti := range mm.Tensors {
 			if _, _, ok := ti.Type.BlockSpec(); !ok {

@@ -531,13 +531,13 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		fmt.Fprintln(w, "sinference_loaded 0")
-		fmt.Fprintf(w, "# TYPE sinference_queued_requests gauge\nsinference_queued_requests %d\n", gs.Waiting)
-		fmt.Fprintf(w, "# TYPE sinference_max_queue gauge\nsinference_max_queue %d\n", gs.MaxQueue)
-		fmt.Fprintf(w, "# TYPE sinference_rejected_requests_total counter\nsinference_rejected_requests_total %d\n", gs.Rejected)
-		fmt.Fprintf(w, "# TYPE sinference_queue_timeout_requests_total counter\nsinference_queue_timeout_requests_total %d\n", gs.TimedOut)
-		fmt.Fprintf(w, "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running{model_name=%q} %d\n", ModelID, gs.Active)
-		fmt.Fprintf(w, "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{model_name=%q} %d\n", ModelID, gs.Waiting)
+		_, _ = fmt.Fprintln(w, "sinference_loaded 0")
+		_, _ = fmt.Fprintf(w, "# TYPE sinference_queued_requests gauge\nsinference_queued_requests %d\n", gs.Waiting)
+		_, _ = fmt.Fprintf(w, "# TYPE sinference_max_queue gauge\nsinference_max_queue %d\n", gs.MaxQueue)
+		_, _ = fmt.Fprintf(w, "# TYPE sinference_rejected_requests_total counter\nsinference_rejected_requests_total %d\n", gs.Rejected)
+		_, _ = fmt.Fprintf(w, "# TYPE sinference_queue_timeout_requests_total counter\nsinference_queue_timeout_requests_total %d\n", gs.TimedOut)
+		_, _ = fmt.Fprintf(w, "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running{model_name=%q} %d\n", ModelID, gs.Active)
+		_, _ = fmt.Fprintf(w, "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{model_name=%q} %d\n", ModelID, gs.Waiting)
 		return
 	}
 	m := &eng.Metrics
@@ -601,36 +601,36 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	fmt.Fprintln(w, "sinference_loaded 1")
-	fmt.Fprintf(w, "# TYPE sinference_queued_requests gauge\nsinference_queued_requests %d\n", gs.Waiting)
-	fmt.Fprintf(w, "# TYPE sinference_max_queue gauge\nsinference_max_queue %d\n", gs.MaxQueue)
-	fmt.Fprintf(w, "# TYPE sinference_rejected_requests_total counter\nsinference_rejected_requests_total %d\n", gs.Rejected)
-	fmt.Fprintf(w, "# TYPE sinference_queue_timeout_requests_total counter\nsinference_queue_timeout_requests_total %d\n", gs.TimedOut)
-	fmt.Fprintf(w, "# TYPE sinference_prompt_tokens_total counter\nsinference_prompt_tokens_total %d\n", m.TotalPromptTokens.Load())
-	fmt.Fprintf(w, "# TYPE sinference_generation_tokens_total counter\nsinference_generation_tokens_total %d\n", m.TotalGenTokens.Load())
-	fmt.Fprintf(w, "# TYPE sinference_expert_vram_hits_total counter\nsinference_expert_vram_hits_total %d\n", hits)
-	fmt.Fprintf(w, "# TYPE sinference_expert_ram_misses_total counter\nsinference_expert_ram_misses_total %d\n", misses)
-	fmt.Fprintf(w, "# TYPE sinference_expert_vram_hit_ratio gauge\nsinference_expert_vram_hit_ratio %.6f\n", hitRate)
-	fmt.Fprintf(w, "# TYPE sinference_tier_experts gauge\nsinference_tier_experts{tier=\"vram\"} %d\nsinference_tier_experts{tier=\"ram\"} %d\nsinference_tier_experts{tier=\"spill\"} %d\nsinference_tier_experts{tier=\"ssd\"} %d\n",
+	_, _ = fmt.Fprintln(w, "sinference_loaded 1")
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_queued_requests gauge\nsinference_queued_requests %d\n", gs.Waiting)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_max_queue gauge\nsinference_max_queue %d\n", gs.MaxQueue)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_rejected_requests_total counter\nsinference_rejected_requests_total %d\n", gs.Rejected)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_queue_timeout_requests_total counter\nsinference_queue_timeout_requests_total %d\n", gs.TimedOut)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_prompt_tokens_total counter\nsinference_prompt_tokens_total %d\n", m.TotalPromptTokens.Load())
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_generation_tokens_total counter\nsinference_generation_tokens_total %d\n", m.TotalGenTokens.Load())
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_expert_vram_hits_total counter\nsinference_expert_vram_hits_total %d\n", hits)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_expert_ram_misses_total counter\nsinference_expert_ram_misses_total %d\n", misses)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_expert_vram_hit_ratio gauge\nsinference_expert_vram_hit_ratio %.6f\n", hitRate)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_tier_experts gauge\nsinference_tier_experts{tier=\"vram\"} %d\nsinference_tier_experts{tier=\"ram\"} %d\nsinference_tier_experts{tier=\"spill\"} %d\nsinference_tier_experts{tier=\"ssd\"} %d\n",
 		es.VRAMExperts, es.RAMExperts, es.SpillExperts, es.SSDExperts)
-	fmt.Fprintf(w, "# TYPE sinference_last_prefill_ms gauge\nsinference_last_prefill_ms %.2f\n", lastPrefillMS)
-	fmt.Fprintf(w, "# TYPE sinference_last_decode_ms gauge\nsinference_last_decode_ms %.2f\n", lastDecodeMS)
-	fmt.Fprintf(w, "# TYPE sinference_last_prefill_tok_per_sec gauge\nsinference_last_prefill_tok_per_sec %.2f\n", lastPrefillTPS)
-	fmt.Fprintf(w, "# TYPE sinference_last_decode_tok_per_sec gauge\nsinference_last_decode_tok_per_sec %.2f\n", lastDecodeTPS)
-	fmt.Fprintf(w, "# TYPE sinference_spec_windows_total counter\nsinference_spec_windows_total %d\n", specWins)
-	fmt.Fprintf(w, "# TYPE sinference_spec_draft_tokens_total counter\nsinference_spec_draft_tokens_total %d\n", specDraft)
-	fmt.Fprintf(w, "# TYPE sinference_spec_accepted_tokens_total counter\nsinference_spec_accepted_tokens_total %d\n", specAcc)
-	fmt.Fprintf(w, "# TYPE sinference_spec_acceptance_ratio gauge\nsinference_spec_acceptance_ratio %.6f\n", specAccRate)
-	fmt.Fprintf(w, "# TYPE sinference_suffix_hits_total counter\nsinference_suffix_hits_total %d\n", suffixHits)
-	fmt.Fprintf(w, "# TYPE sinference_adapt_swaps_total counter\nsinference_adapt_swaps_total %d\n", adaptSwaps)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_last_prefill_ms gauge\nsinference_last_prefill_ms %.2f\n", lastPrefillMS)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_last_decode_ms gauge\nsinference_last_decode_ms %.2f\n", lastDecodeMS)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_last_prefill_tok_per_sec gauge\nsinference_last_prefill_tok_per_sec %.2f\n", lastPrefillTPS)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_last_decode_tok_per_sec gauge\nsinference_last_decode_tok_per_sec %.2f\n", lastDecodeTPS)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_spec_windows_total counter\nsinference_spec_windows_total %d\n", specWins)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_spec_draft_tokens_total counter\nsinference_spec_draft_tokens_total %d\n", specDraft)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_spec_accepted_tokens_total counter\nsinference_spec_accepted_tokens_total %d\n", specAcc)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_spec_acceptance_ratio gauge\nsinference_spec_acceptance_ratio %.6f\n", specAccRate)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_suffix_hits_total counter\nsinference_suffix_hits_total %d\n", suffixHits)
+	_, _ = fmt.Fprintf(w, "# TYPE sinference_adapt_swaps_total counter\nsinference_adapt_swaps_total %d\n", adaptSwaps)
 	// vLLM-compatible Prometheus metrics (Spec §8 / observability parity)
-	fmt.Fprintf(w, "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running{model_name=%q} %d\n", ModelID, activeReqs)
-	fmt.Fprintf(w, "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{model_name=%q} %d\n", ModelID, gs.Waiting)
-	fmt.Fprintf(w, "# TYPE vllm:prompt_tokens_total counter\nvllm:prompt_tokens_total{model_name=%q} %d\n", ModelID, m.TotalPromptTokens.Load())
-	fmt.Fprintf(w, "# TYPE vllm:generation_tokens_total counter\nvllm:generation_tokens_total{model_name=%q} %d\n", ModelID, m.TotalGenTokens.Load())
-	fmt.Fprintf(w, "# TYPE vllm:time_to_first_token_seconds gauge\nvllm:time_to_first_token_seconds{model_name=%q} %.6f\n", ModelID, ttftSec)
-	fmt.Fprintf(w, "# TYPE vllm:time_per_output_token_seconds gauge\nvllm:time_per_output_token_seconds{model_name=%q} %.6f\n", ModelID, tpotSec)
-	fmt.Fprintf(w, "# TYPE vllm:gpu_cache_usage_perc gauge\nvllm:gpu_cache_usage_perc{model_name=%q} %.6f\n", ModelID, hitRate)
+	_, _ = fmt.Fprintf(w, "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running{model_name=%q} %d\n", ModelID, activeReqs)
+	_, _ = fmt.Fprintf(w, "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{model_name=%q} %d\n", ModelID, gs.Waiting)
+	_, _ = fmt.Fprintf(w, "# TYPE vllm:prompt_tokens_total counter\nvllm:prompt_tokens_total{model_name=%q} %d\n", ModelID, m.TotalPromptTokens.Load())
+	_, _ = fmt.Fprintf(w, "# TYPE vllm:generation_tokens_total counter\nvllm:generation_tokens_total{model_name=%q} %d\n", ModelID, m.TotalGenTokens.Load())
+	_, _ = fmt.Fprintf(w, "# TYPE vllm:time_to_first_token_seconds gauge\nvllm:time_to_first_token_seconds{model_name=%q} %.6f\n", ModelID, ttftSec)
+	_, _ = fmt.Fprintf(w, "# TYPE vllm:time_per_output_token_seconds gauge\nvllm:time_per_output_token_seconds{model_name=%q} %.6f\n", ModelID, tpotSec)
+	_, _ = fmt.Fprintf(w, "# TYPE vllm:gpu_cache_usage_perc gauge\nvllm:gpu_cache_usage_perc{model_name=%q} %.6f\n", ModelID, hitRate)
 }
 
 func parseStopField(raw any) []string {
@@ -916,7 +916,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	flusher, _ := w.(http.Flusher)
 	sendRaw := func(payload map[string]any) {
 		b, _ := json.Marshal(payload)
-		fmt.Fprintf(w, "data: %s\n\n", b)
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -1002,7 +1002,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		s.logRequestCompletion("/v1/chat/completions", reqID, true, eng, sp, res, fin)
 	}
-	fmt.Fprint(w, "data: [DONE]\n\n")
+	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	if flusher != nil {
 		flusher.Flush()
 	}
@@ -1222,7 +1222,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	flusher, _ := w.(http.Flusher)
 	sendEvt := func(evt string, data any) {
 		b, _ := json.Marshal(data)
-		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt, b)
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt, b)
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -1550,7 +1550,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	flusher, _ := w.(http.Flusher)
 	sendEvt := func(evt string, data any) {
 		b, _ := json.Marshal(data)
-		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt, b)
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt, b)
 		if flusher != nil {
 			flusher.Flush()
 		}

@@ -76,7 +76,7 @@ func Load(mmprojPath string) (*Encoder, error) {
 
 	hsaCtx, err := hsa.NewContext()
 	if err != nil {
-		gf.Close()
+		_ = gf.Close()
 		return nil, fmt.Errorf("vision hsa init: %w", err)
 	}
 

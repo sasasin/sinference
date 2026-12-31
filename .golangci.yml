@@ -1,0 +1,59 @@
+version: "2"
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    gofmt:
+      simplify: true
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+    - ineffassign
+    - unused
+    - errorlint
+    - bodyclose
+    - noctx
+    - nilerr
+    - unconvert
+    - misspell
+    - gocritic
+    - revive
+  settings:
+    staticcheck:
+      checks:
+        - "SA*"
+        - "S1*"
+        - "QF*"
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: dot-imports
+        - name: empty-block
+        - name: error-return
+        - name: error-strings
+        - name: error-naming
+        - name: increment-decrement
+        - name: var-declaration
+        - name: range
+        - name: receiver-naming
+        - name: time-naming
+        - name: unexported-return
+        - name: indent-error-flow
+        - name: errorf
+        - name: superfluous-else
+        - name: unreachable-code
+    gocritic:
+      enabled-tags:
+        - diagnostic
+      disabled-checks:
+        - commentedOutCode
+        - captLocal
+        - dupSubExpr
+        - uncheckedInlineErr

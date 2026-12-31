@@ -21,7 +21,7 @@ func TestTokenizerRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	tok, err := LoadFromGGUF(f)
 	if err != nil {

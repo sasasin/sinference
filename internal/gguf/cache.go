@@ -98,7 +98,7 @@ func tryLoadCachedHeader(path string, st os.FileInfo, f *os.File, opts OpenOptio
 	if err != nil {
 		return nil, false
 	}
-	defer cf.Close()
+	defer func() { _ = cf.Close() }()
 
 	var hdr cachedHeader
 	if err := gob.NewDecoder(bufio.NewReaderSize(cf, 256<<10)).Decode(&hdr); err != nil {

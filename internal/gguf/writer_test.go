@@ -76,7 +76,7 @@ func TestWriterRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer gf.Close()
+	defer func() { _ = gf.Close() }()
 
 	if arch, ok := gf.String("general.architecture"); !ok || arch != "qwen4exp_mtp" {
 		t.Fatalf("metadata arch=%q ok=%v", arch, ok)

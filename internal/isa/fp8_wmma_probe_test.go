@@ -550,7 +550,7 @@ func TestProbeROCm10_FP8WMMA(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gguf.Open: %v", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var ti *gguf.TensorInfo
 	for _, cand := range f.TensorMap {
 		if len(cand.Dims) >= 2 && cand.Dims[0] >= 2560 && cand.Dims[0]%256 == 0 && (cand.Type == gguf.TypeQ8_0 || cand.Type == gguf.TypeQ6_K) {

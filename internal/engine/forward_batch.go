@@ -450,7 +450,8 @@ func (e *Engine) forwardBatchCore(
 	// completely eliminating goroutine spawn, heap allocs, and Layer-0 VkEvent wait overhead.
 	// Only cache-missed unique sets launch an asynchronous O_DIRECT io_uring read overlapped with emb & Layer 0.
 	var pleMisses iouring.PLESetMisses
-	var pleDone chan error
+	var pleDone chan struct{}
+	var pleErr error
 	if cfg.PLELayer < cfg.BlockCount && e.layers[cfg.PLELayer].hasPLE {
 		var tPLESync time.Time
 		if prof != nil {
@@ -472,9 +473,10 @@ func (e *Engine) forwardBatchCore(
 				e.pleMissScratch = make([]byte, MaxBatchT*16*int(e.pleRowBytes))
 			}
 			missArg := pleMisses
-			pleDone = make(chan error, 1)
+			pleDone = make(chan struct{})
 			go func() {
-				pleDone <- e.pleReader.ReadMissedSets(&missArg, cfg.PLEHeadSizes, cfg.PLEHeadOffsets, e.pleMissScratch)
+				pleErr = e.pleReader.ReadMissedSets(&missArg, cfg.PLEHeadSizes, cfg.PLEHeadOffsets, e.pleMissScratch)
+				close(pleDone)
 			}()
 			defer func() {
 				if pleDone != nil {
@@ -494,10 +496,10 @@ func (e *Engine) forwardBatchCore(
 		if prof != nil {
 			tJoin = time.Now()
 		}
-		errPLE := <-pleDone
+		<-pleDone
 		pleDone = nil
-		if errPLE != nil {
-			return errPLE
+		if pleErr != nil {
+			return pleErr
 		}
 		errDQ := e.dequantPLEMissedSets(&pleMisses, e.pleMissScratch)
 		if prof != nil {
