@@ -21,7 +21,6 @@ type funcBaseline struct {
 // fileLineBaselines records existing production files exceeding MaxFileLines.
 // Entries may not grow and must be removed once the file is brought within MaxFileLines.
 var fileLineBaselines = map[string]int{
-	"internal/engine/engine.go":                       3570,
 	"internal/engine/forward_batch.go":                2444,
 	"internal/engine/prefill_chunk.go":                5248,
 	"internal/isa/decode_fused_raw.go":                1169,
@@ -52,15 +51,6 @@ var fileLineBaselines = map[string]int{
 // funcQualityBaselines records existing production functions exceeding any target limit.
 // Key format: "<slash-relative-path>::<FuncName>" or "<slash-relative-path>::(<Recv>).<Method>".
 var funcQualityBaselines = map[string]funcBaseline{
-	"internal/engine/engine.go::(*Engine).Close":                                                   {Lines: 160, Cyclo: 29, Cognit: 43, Depth: 3, Params: 0},
-	"internal/engine/engine.go::(*Engine).Generate":                                                {Lines: 721, Cyclo: 207, Cognit: 542, Depth: 8, Params: 1},
-	"internal/engine/engine.go::(*Engine).NewSession":                                              {Lines: 122, Cyclo: 21, Cognit: 49, Depth: 4, Params: 0},
-	"internal/engine/engine.go::(*Engine).ResetSession":                                            {Lines: 80, Cyclo: 22, Cognit: 37, Depth: 4, Params: 2},
-	"internal/engine/engine.go::(*Engine).allocScratch":                                            {Lines: 291, Cyclo: 68, Cognit: 80, Depth: 3, Params: 0},
-	"internal/engine/engine.go::(*Engine).compilePipelines":                                        {Lines: 304, Cyclo: 69, Cognit: 82, Depth: 2, Params: 0},
-	"internal/engine/engine.go::(*Engine).uploadDenseAndLUTs":                                      {Lines: 452, Cyclo: 124, Cognit: 288, Depth: 5, Params: 2},
-	"internal/engine/engine.go::BuildMRoPEPositions":                                               {Lines: 36, Cyclo: 9, Cognit: 20, Depth: 5, Params: 2},
-	"internal/engine/engine.go::Load":                                                              {Lines: 366, Cyclo: 57, Cognit: 92, Depth: 6, Params: 1},
 	"internal/engine/forward_batch.go::(*Engine).CommitBatch":                                      {Lines: 105, Cyclo: 19, Cognit: 32, Depth: 3, Params: 2},
 	"internal/engine/forward_batch.go::(*Engine).cmdMatVecBatch":                                   {Lines: 125, Cyclo: 44, Cognit: 64, Depth: 4, Params: 7},
 	"internal/engine/forward_batch.go::(*Engine).forwardBatchCore":                                 {Lines: 1890, Cyclo: 488, Cognit: 1732, Depth: 9, Params: 9},
