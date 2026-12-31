@@ -19,8 +19,8 @@
 - `internal/engine`, `internal/prefill`, `internal/elastic`, `internal/speculative`: 推論本体、3 階層メモリ（VRAM / SysRAM / SSD）、SealKV、MTP+Suffix
 - `internal/server`, `internal/lifecycle`: OpenAI 互換 HTTP サーバ・ライフサイクル管理
 - `internal/testutil`: テスト用モデルパス解決・ベンチマーク統一環境変数（[`bench_config.go`](internal/testutil/bench_config.go)）
-- `tools/verify`: 品質ゲート・ベンチマーク実行・ログ集計・差分比較ツール
-- `tools/rdna4audit`: RDNA 4 (`gfx1201`) 仕様・ROCm バイナリ差分・埋蔵資産の棚卸しツール（GPU 不要）
+- `tools/verify`: 汎用検証工場（品質ゲート・ベンチマーク実行・ログ集計・差分比較・`.env` 自動読込・`short_guard_test.go` / `hygiene_test.go` 衛生ゲート）
+- `tools/rdna4audit`: RDNA 4 (`gfx1201`) 固有監査ツール（3 層デッドコード検知・ROCm バイナリ差分・ABI 突合・外界接点カバレッジ、GPU 不要）
 - `docs/verification-guide.md`: 検証ポリシー・所要時間内訳・分析手順・ティア追加基準
 - `docs/rdna4-hardware-guide.md`: `gfx1201` 機能判定台帳・待機中プリミティブ・ROCm 更新時の再点検手順
 
@@ -63,7 +63,9 @@ go run ./tools/rdna4audit diff verifylogs/rdna4audit/<base> verifylogs/rdna4audi
 - `power1_cap`（基準計測 `275 W`）を明示指示なく変更しない。
 - 性能比較は **同一 `power1_cap`・同一 `kvQuant`・クリーン条件（`SINFERENCE_GPUPROF=0`）** の結果同士で行う。
 - 既存ベンチマークのワークロード（プロンプト・トークン数・採点条件）を勝手に改変しない。
-- モデル読込または GPU 実行を伴うテストには冒頭に `if testing.Short() { t.Skip(...) }` を必ず入れる（`go test -short -count=1 ./...` の並列 GPU 競合を防止し、`tools/verify` の静的テストで漏れを検知する）。
+- モデル読込または GPU 実行を伴うテストには冒頭に `if testing.Short() { t.Skip(...) }` を必ず入れる（`go test -short -count=1 ./...` の並列 GPU 競合を防止し、`tools/verify/short_guard_test.go` で `testutil.*` 経由のモデル参照を含め漏れを検知する）。
+- 衛生ルール（ローカル絶対パス禁止・退職済み用語禁止・CLI サブコマンドと `README.md` / `AGENTS.md` の同期・本番 `os.Getenv` 登録制）は `tools/verify/hygiene_test.go` で自動検査される。
+- 最適化サイクルの区切りでは `docs/verification-guide.md` セクション 6 の引き算・衛生チェック（`rdna4audit unused`・`hygiene_test.go`・`rdna4audit boundary`）を実施する。
 - 新規ベンチマークは [`internal/testutil/bench_config.go`](internal/testutil/bench_config.go) の統一環境変数（`SINFERENCE_KV_QUANT` / `SINFERENCE_GPUPROF` / `SINFERENCE_BENCH_DEPTHS`）に従う。ティア追加の判断基準は [docs/verification-guide.md](docs/verification-guide.md) セクション 5 を参照。
 
 ## 5. 品質の不変条件
