@@ -114,16 +114,24 @@ type PM4Recorder struct {
 
 // NewPM4Recorder allocates an executable PM4 IB buffer and an associated KernargArena.
 func (c *Context) NewPM4Recorder(ibCapacityBytes, kernargCapacityBytes uint64) (*PM4Recorder, error) {
+	arena, err := c.NewKernargArena(kernargCapacityBytes)
+	if err != nil {
+		return nil, err
+	}
+	r, err := c.newPM4RecorderWithArena(ibCapacityBytes, arena)
+	if err != nil {
+		arena.Free()
+		return nil, err
+	}
+	return r, nil
+}
+
+func (c *Context) newPM4RecorderWithArena(ibCapacityBytes uint64, arena *KernargArena) (*PM4Recorder, error) {
 	if ibCapacityBytes < 4096 {
 		ibCapacityBytes = 4096
 	}
 	ibBuf, err := c.AllocVRAMExec(ibCapacityBytes)
 	if err != nil {
-		return nil, err
-	}
-	arena, err := c.NewKernargArena(kernargCapacityBytes)
-	if err != nil {
-		ibBuf.Free()
 		return nil, err
 	}
 	return &PM4Recorder{

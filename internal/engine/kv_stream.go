@@ -260,18 +260,30 @@ func newKVLayerStore(hsaCtx *hsa.Context, maxPages, resPages int, mode KVQuantMo
 	return ks, nil
 }
 
-func (ks *kvLayerStore) freeSysBufs(hsaCtx *hsa.Context) {
-	for i := 0; i < ks.sysSegCount; i++ {
+func (ks *kvLayerStore) freeSysBufsFrom(hsaCtx *hsa.Context, keepSegs int) {
+	if keepSegs < 0 {
+		keepSegs = 0
+	}
+	for i := keepSegs; i < ks.sysSegCount; i++ {
 		if ks.sysSegs[i].buf != nil && hsaCtx != nil {
 			ks.sysSegs[i].buf.Free()
 		}
 		ks.sysSegs[i] = kvSysSegment{}
+		if ks.hSysDir != nil && i*4+3 < len(ks.hSysDir) {
+			ks.hSysDir[i*4+0] = 0
+			ks.hSysDir[i*4+1] = 0
+			ks.hSysDir[i*4+2] = 0
+			ks.hSysDir[i*4+3] = 0
+		}
 	}
-	if ks.hSysDir != nil {
-		clear(ks.hSysDir)
+	if keepSegs < ks.sysSegCount {
+		ks.sysSegCount = keepSegs
+		ks.sysCapPages = keepSegs * isa.KVSysSegPages
 	}
-	ks.sysSegCount = 0
-	ks.sysCapPages = 0
+}
+
+func (ks *kvLayerStore) freeSysBufs(hsaCtx *hsa.Context) {
+	ks.freeSysBufsFrom(hsaCtx, 0)
 }
 
 func (ks *kvLayerStore) Close(hsaCtx *hsa.Context) {
@@ -388,8 +400,9 @@ func (ks *kvLayerStore) Reset(hsaCtx *hsa.Context) {
 	if ks == nil {
 		return
 	}
-	if ks.sysCapPages > ks.resPages*2 {
-		ks.freeSysBufs(hsaCtx)
+	keepSegs := max((ks.resPages*2+isa.KVSysSegPages-1)/isa.KVSysSegPages, 1)
+	if ks.sysSegCount > keepSegs {
+		ks.freeSysBufsFrom(hsaCtx, keepSegs)
 	}
 	ks.touchedPages = 0
 	for i := range ks.pageToSlot {
