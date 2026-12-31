@@ -685,21 +685,52 @@ func (c *Context) RecordWriteTimestamp(rec *PM4Recorder, pool *TimestampPool, qu
 // Command Pool (Tracks PM4Recorders for Bulk Cleanup)
 // =========================================================================
 
-// CmdPool tracks allocated PM4Recorders so subsystem teardown frees all recorders cleanly.
+const (
+	cmdPoolKernargSlabBytes     uint64 = 2 * 1024 * 1024
+	cmdPoolRecorderKernargBytes uint64 = 32 * 1024
+)
+
+// CmdPool tracks allocated PM4Recorders and shared kernarg slabs so subsystem teardown frees all resources cleanly.
 type CmdPool struct {
-	ctx  *Context
-	mu   sync.Mutex
-	recs []*PM4Recorder
+	ctx     *Context
+	mu      sync.Mutex
+	recs    []*PM4Recorder
+	kaSlabs []*Buffer
+	kaOff   uint64
 }
 
 func (c *Context) NewCmdPool() *CmdPool {
 	return &CmdPool{ctx: c}
 }
 
-// Alloc allocates a PM4Recorder (64 KiB IB, 32 KiB kernarg arena; both auto-grow on demand)
+func (p *CmdPool) allocKernargSliceLocked(size uint64) (unsafe.Pointer, uint64, error) {
+	if len(p.kaSlabs) == 0 || p.kaOff+size > p.kaSlabs[len(p.kaSlabs)-1].Size {
+		slab, err := p.ctx.AllocKernarg(cmdPoolKernargSlabBytes)
+		if err != nil {
+			return nil, 0, err
+		}
+		p.kaSlabs = append(p.kaSlabs, slab)
+		p.kaOff = 0
+	}
+	cur := p.kaSlabs[len(p.kaSlabs)-1]
+	ptr := unsafe.Add(cur.Ptr, p.kaOff)
+	addr := cur.Addr + p.kaOff
+	p.kaOff += size
+	return ptr, addr, nil
+}
+
+// Alloc allocates a PM4Recorder (64 KiB IB, 32 KiB kernarg arena carved from shared 2 MiB slabs; both auto-grow on demand)
 // tracked by this pool.
 func (p *CmdPool) Alloc() (*PM4Recorder, error) {
-	r, err := p.ctx.NewPM4Recorder(64*1024, 32*1024)
+	p.mu.Lock()
+	ptr, addr, err := p.allocKernargSliceLocked(cmdPoolRecorderKernargBytes)
+	if err != nil {
+		p.mu.Unlock()
+		return nil, err
+	}
+	p.mu.Unlock()
+	arena := newKernargArenaBorrowed(p.ctx, ptr, addr, cmdPoolRecorderKernargBytes, cmdPoolRecorderKernargBytes)
+	r, err := p.ctx.newPM4RecorderWithArena(64*1024, arena)
 	if err != nil {
 		return nil, err
 	}
@@ -715,9 +746,15 @@ func (p *CmdPool) Destroy() {
 	}
 	p.mu.Lock()
 	recs := p.recs
+	slabs := p.kaSlabs
 	p.recs = nil
+	p.kaSlabs = nil
+	p.kaOff = 0
 	p.mu.Unlock()
 	for _, r := range recs {
 		r.Free()
+	}
+	for _, s := range slabs {
+		s.Free()
 	}
 }

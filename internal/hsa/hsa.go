@@ -211,11 +211,13 @@ const (
 
 // Buffer represents a GPU-accessible memory allocation with a flat 64-bit VA.
 type Buffer struct {
-	Ptr      unsafe.Pointer
-	Addr     uint64
-	Size     uint64
-	Kind     BufferKind
-	hostOrig unsafe.Pointer // non-nil only for BufLockedHost
+	Ptr       unsafe.Pointer
+	Addr      uint64
+	Size      uint64
+	Kind      BufferKind
+	allocSize uint64         // page-rounded backing size for pooled host buffers
+	uncached  bool           // bypass globalHostPool on Free (for diagnostic probes)
+	hostOrig  unsafe.Pointer // non-nil only for BufLockedHost
 }
 
 func (c *Context) AllocVRAM(bytes uint64) (*Buffer, error) {
@@ -240,20 +242,46 @@ func (c *Context) AllocVRAMExec(bytes uint64) (*Buffer, error) {
 	return &Buffer{Ptr: p, Addr: uint64(uintptr(p)), Size: bytes, Kind: BufVRAMExec}, nil
 }
 
-func (c *Context) AllocHostFine(bytes uint64) (*Buffer, error) {
-	p := C.hsa_rt_alloc_host_fine(C.size_t(bytes))
-	if p == nil {
-		return nil, fmt.Errorf("hsa.AllocHostFine(%d): allocation failed", bytes)
+func (c *Context) allocHostBuffer(kind BufferKind, bytes uint64, uncached bool) (*Buffer, error) {
+	allocSz := alignHostPoolPage(bytes)
+	if !uncached {
+		if p, ok := globalHostPool.take(kind, allocSz); ok {
+			if bytes > 0 {
+				clear(unsafe.Slice((*byte)(p), bytes))
+			}
+			return &Buffer{Ptr: p, Addr: uint64(uintptr(p)), Size: bytes, Kind: kind, allocSize: allocSz}, nil
+		}
 	}
-	return &Buffer{Ptr: p, Addr: uint64(uintptr(p)), Size: bytes, Kind: BufHostFine}, nil
+	var p unsafe.Pointer
+	if kind == BufKernarg {
+		p = C.hsa_rt_alloc_kernarg(C.size_t(allocSz))
+	} else {
+		p = C.hsa_rt_alloc_host_fine(C.size_t(allocSz))
+	}
+	if p == nil {
+		name := "AllocHostFine"
+		if kind == BufKernarg {
+			name = "AllocKernarg"
+		}
+		return nil, fmt.Errorf("hsa.%s(%d): allocation failed", name, bytes)
+	}
+	return &Buffer{Ptr: p, Addr: uint64(uintptr(p)), Size: bytes, Kind: kind, allocSize: allocSz, uncached: uncached}, nil
+}
+
+func (c *Context) AllocHostFine(bytes uint64) (*Buffer, error) {
+	return c.allocHostBuffer(BufHostFine, bytes, false)
 }
 
 func (c *Context) AllocKernarg(bytes uint64) (*Buffer, error) {
-	p := C.hsa_rt_alloc_kernarg(C.size_t(bytes))
-	if p == nil {
-		return nil, fmt.Errorf("hsa.AllocKernarg(%d): allocation failed", bytes)
-	}
-	return &Buffer{Ptr: p, Addr: uint64(uintptr(p)), Size: bytes, Kind: BufKernarg}, nil
+	return c.allocHostBuffer(BufKernarg, bytes, false)
+}
+
+func (c *Context) allocHostFineUncached(bytes uint64) (*Buffer, error) {
+	return c.allocHostBuffer(BufHostFine, bytes, true)
+}
+
+func (c *Context) allocKernargUncached(bytes uint64) (*Buffer, error) {
+	return c.allocHostBuffer(BufKernarg, bytes, true)
 }
 
 // LockHostMemory pins an existing host memory range (e.g. mmap HugePage) for zero-copy GPU DMA/access.
@@ -300,9 +328,18 @@ func (b *Buffer) FreeErr() error {
 		return nil
 	}
 	var rc C.int
-	if b.Kind == BufLockedHost {
+	switch {
+	case b.Kind == BufLockedHost:
 		rc = C.hsa_rt_memory_unlock(b.hostOrig)
-	} else {
+	case isPooledHostKind(b.Kind) && !b.uncached:
+		allocSz := b.allocSize
+		if allocSz == 0 {
+			allocSz = alignHostPoolPage(b.Size)
+		}
+		if !globalHostPool.put(b.Kind, b.Ptr, allocSz) {
+			rc = C.hsa_rt_free(b.Ptr)
+		}
+	default:
 		rc = C.hsa_rt_free(b.Ptr)
 	}
 	b.Ptr = nil
@@ -318,6 +355,7 @@ func (b *Buffer) FreeErr() error {
 type KernargArena struct {
 	ctx       *Context
 	chunks    []*Buffer
+	owned     []*Buffer
 	curIdx    int
 	off       uint64
 	chunkSize uint64
@@ -331,7 +369,15 @@ func (c *Context) NewKernargArena(capacityBytes uint64) (*KernargArena, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &KernargArena{ctx: c, chunks: []*Buffer{b}, chunkSize: capacityBytes}, nil
+	return &KernargArena{ctx: c, chunks: []*Buffer{b}, owned: []*Buffer{b}, chunkSize: capacityBytes}, nil
+}
+
+func newKernargArenaBorrowed(ctx *Context, ptr unsafe.Pointer, addr, size, growChunkSize uint64) *KernargArena {
+	if growChunkSize < 4096 {
+		growChunkSize = 4096
+	}
+	initial := &Buffer{Ptr: ptr, Addr: addr, Size: size, Kind: BufKernarg}
+	return &KernargArena{ctx: ctx, chunks: []*Buffer{initial}, chunkSize: growChunkSize}
 }
 
 func (a *KernargArena) Reset() {
@@ -343,10 +389,11 @@ func (a *KernargArena) Free() {
 	if a == nil {
 		return
 	}
-	for _, b := range a.chunks {
+	for _, b := range a.owned {
 		b.Free()
 	}
 	a.chunks = nil
+	a.owned = nil
 	a.curIdx = 0
 	a.off = 0
 }
@@ -382,6 +429,7 @@ func (a *KernargArena) Alloc(n uint64) (unsafe.Pointer, uint64, error) {
 			return nil, 0, fmt.Errorf("hsa.KernargArena: grow(%d): %w", nextCap, err)
 		}
 		a.chunks = append(a.chunks, nb)
+		a.owned = append(a.owned, nb)
 		a.curIdx = len(a.chunks) - 1
 		a.off = 0
 	}
