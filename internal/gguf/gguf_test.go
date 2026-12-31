@@ -18,6 +18,9 @@ var (
 )
 
 func TestInspectLocalModelFiles(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-dependent test in -short mode")
+	}
 	if _, err := os.Stat(shard1Path); err != nil {
 		t.Skipf("local model not present: %v", err)
 	}

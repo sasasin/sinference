@@ -101,6 +101,9 @@ func TestSyntheticAll10Formats(t *testing.T) {
 }
 
 func TestRealModelAll10QuantTypes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-dependent test in -short mode")
+	}
 	shard2Path := testutil.Shard2()
 	if _, err := os.Stat(shard2Path); err != nil {
 		t.Skipf("model shard2 not present: %v", err)

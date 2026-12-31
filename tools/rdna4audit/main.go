@@ -131,15 +131,56 @@ func cmdUnused(args []string) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(report)
 	}
-	fmt.Printf("Exported *Asm ISA methods: %d (0 prod calls: %d, 1-3 prod calls: %d)\n\n",
-		report.TotalMethods, report.ZeroProdCount, report.LowProdCount)
-	fmt.Printf("%-34s %6s %6s %6s %6s\n", "Method", "Total", "ISA", "IR", "Test")
-	fmt.Printf("%s\n", strings.Repeat("-", 64))
+	fmt.Printf("Exported *Asm ISA methods: %d (0 prod calls: %d [parked: %d], 1-3 prod calls: %d)\n\n",
+		report.TotalMethods, report.ZeroProdCount, report.ParkedCount, report.LowProdCount)
+	fmt.Printf("%-34s %6s %6s %6s %6s  %s\n", "Method", "Total", "ISA", "IR", "Test", "Status")
+	fmt.Printf("%s\n", strings.Repeat("-", 76))
 	for _, m := range report.Methods {
 		if !*showAll && m.ProdTotal > 3 {
 			continue
 		}
-		fmt.Printf("%-34s %6d %6d %6d %6d\n", m.Name, m.ProdTotal, m.ISAProdCalls, m.IRProdCalls, m.ISATestCalls)
+		status := ""
+		if m.ProdTotal == 0 {
+			if m.Parked {
+				status = "parked"
+			} else {
+				status = "unclassified"
+			}
+		}
+		fmt.Printf("%-34s %6d %6d %6d %6d  %s\n", m.Name, m.ProdTotal, m.ISAProdCalls, m.IRProdCalls, m.ISATestCalls, status)
+	}
+
+	// Layer 2a: ISA *Spec reachability
+	fmt.Printf("\n[Layer 2a] internal/isa *Spec reachability: total=%d (dead=%d, test-only=%d, diff-ref=%d)\n",
+		report.TotalISASpecs, report.DeadISASpecCount, report.TestOnlyISASpecs, report.DiffRefISASpecs)
+	for _, s := range report.ISASpecs {
+		if !*showAll && s.Classification == "prod" {
+			continue
+		}
+		fmt.Printf("  %-10s %-46s %s:%d (ext=%d isa=%d test=%d)\n",
+			s.Classification, s.Name, s.File, s.Line, s.ExtProdCalls, s.ISACalls, s.TestCalls)
+	}
+
+	// Layer 2b: Unused *hsa.Kernel fields
+	fmt.Printf("\n[Layer 2b] Unused *hsa.Kernel fields: %d\n", len(report.UnusedKernelFields))
+	for _, kf := range report.UnusedKernelFields {
+		fmt.Printf("  %-22s %-30s %s:%d (refs=%d)\n",
+			kf.Struct, kf.Field, kf.File, kf.Line, kf.TotalProdRefs)
+	}
+
+	// Layer 3: Production os.Getenv inventory
+	fmt.Printf("\n[Layer 3] Production os.Getenv calls: %d (%d unique keys)\n",
+		len(report.ProdEnvVars), report.UniqueProdEnvCount)
+	seenEnv := make(map[string]int)
+	for _, e := range report.ProdEnvVars {
+		seenEnv[e.Name]++
+	}
+	for _, e := range report.ProdEnvVars {
+		if seenEnv[e.Name] < 0 {
+			continue
+		}
+		fmt.Printf("  %-32s (%d refs, e.g. %s:%d)\n", e.Name, seenEnv[e.Name], e.File, e.Line)
+		seenEnv[e.Name] = -1
 	}
 	return nil
 }

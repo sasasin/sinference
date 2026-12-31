@@ -243,6 +243,9 @@ func TestPLESlabCachePersistenceAndMismatchSafety(t *testing.T) {
 }
 
 func TestPLEReaderReadSetsAndReadSetsCompactBitExact(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-dependent test in -short mode")
+	}
 	variants := []string{"IQ4_NL", "Q8_0", "BF16"}
 	tested := 0
 	for _, v := range variants {

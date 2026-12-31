@@ -130,17 +130,29 @@ func renderReportMD(s Snapshot, top int) string {
 	}
 	fmt.Fprintln(&b)
 
-	fmt.Fprintln(&b, "## 1. `asm.go` 埋蔵資産（本番呼び出し 0 回 / 1〜3 回）")
+	fmt.Fprintln(&b, "## 1. 3 層デッドコード・棚卸し (`unused`)")
 	fmt.Fprintln(&b)
-	fmt.Fprintf(&b, "- 公開 ISA メソッド総数: `%d`（本番 0 回: `%d`, 本番 1〜3 回: `%d`）\n\n",
-		s.Unused.TotalMethods, s.Unused.ZeroProdCount, s.Unused.LowProdCount)
-	fmt.Fprintln(&b, "| メソッド | 本番合計 | `isa/` | `ir/` | テスト |")
-	fmt.Fprintln(&b, "|---|---:|---:|---:|---:|")
+	fmt.Fprintf(&b, "- 公開 `*Asm` メソッド総数: `%d`（本番 0 回: `%d` [待機登録: `%d`], 本番 1〜3 回: `%d`）\n",
+		s.Unused.TotalMethods, s.Unused.ZeroProdCount, s.Unused.ParkedCount, s.Unused.LowProdCount)
+	fmt.Fprintf(&b, "- `internal/isa` `*Spec`: 総数 `%d`（dead: `%d`, test-only: `%d`, diff-ref: `%d`）\n",
+		s.Unused.TotalISASpecs, s.Unused.DeadISASpecCount, s.Unused.TestOnlyISASpecs, s.Unused.DiffRefISASpecs)
+	fmt.Fprintf(&b, "- 未使用 `*hsa.Kernel` フィールド: `%d`\n", len(s.Unused.UnusedKernelFields))
+	fmt.Fprintf(&b, "- 本番 `os.Getenv`: `%d` 箇所（ユニーク `%d` 種）\n\n", len(s.Unused.ProdEnvVars), s.Unused.UniqueProdEnvCount)
+	fmt.Fprintln(&b, "| メソッド | 本番合計 | `isa/` | `ir/` | テスト | 状態 |")
+	fmt.Fprintln(&b, "|---|---:|---:|---:|---:|---|")
 	for _, m := range s.Unused.Methods {
 		if m.ProdTotal > 3 {
 			continue
 		}
-		fmt.Fprintf(&b, "| `%s` | %d | %d | %d | %d |\n", m.Name, m.ProdTotal, m.ISAProdCalls, m.IRProdCalls, m.ISATestCalls)
+		st := ""
+		if m.ProdTotal == 0 {
+			if m.Parked {
+				st = "parked"
+			} else {
+				st = "unclassified"
+			}
+		}
+		fmt.Fprintf(&b, "| `%s` | %d | %d | %d | %d | %s |\n", m.Name, m.ProdTotal, m.ISAProdCalls, m.IRProdCalls, m.ISATestCalls, st)
 	}
 	fmt.Fprintln(&b)
 	fmt.Fprint(&b, renderROCmDiffMD(s.ROCm, top))

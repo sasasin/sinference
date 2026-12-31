@@ -31,6 +31,38 @@ func TestScanUnusedRealRepo(t *testing.T) {
 			t.Fatalf("bookkeeping helper %q should be excluded", m.Name)
 		}
 	}
+	if rep.TotalISASpecs < 100 {
+		t.Fatalf("expected >= 100 internal/isa *Spec funcs, got %d", rep.TotalISASpecs)
+	}
+	if rep.ParkedCount == 0 {
+		t.Fatalf("expected >= 1 parked primitive matched from docs/rdna4-hardware-guide.md")
+	}
+	if rep.UniqueProdEnvCount == 0 {
+		t.Fatalf("expected >= 1 production os.Getenv key")
+	}
+}
+
+func TestParseParkedPrimitives(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "guide.md")
+	doc := `### C. 実装済み・待機中プリミティブ
+| プリミティブ | 実装箇所 | 補足 |
+|---|---|---|
+| ` + "`BufferLoadB32` / `B64` / `B128`" + ` | asm.go | ok |
+| ` + "`VPk*F16` / `SALU Float`" + ` | asm.go | ok |
+### D. Next
+`
+	if err := os.WriteFile(tmp, []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pats := parseParkedPrimitives(tmp)
+	for _, m := range []string{"BufferLoadB32", "BufferLoadB64", "BufferLoadB128", "VPkFmaF16", "VPkAddF16"} {
+		if !isParkedMethod(m, pats) {
+			t.Errorf("expected %q to match parked patterns %v", m, pats)
+		}
+	}
+	if isParkedMethod("GlobalLoadB128", pats) {
+		t.Errorf("did not expect GlobalLoadB128 to match parked patterns %v", pats)
+	}
 }
 
 func TestParseObjdumpAndNormalize(t *testing.T) {
