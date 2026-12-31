@@ -184,9 +184,11 @@ func (s *forwardBatchState) submitChain47MultiLoop(mode int) (uint64, error) {
 			wm = 1
 		}
 		if l+1 < cfg.BlockCount {
-			nextCB := ms.preRecFullGDN[s.T-1][wm][e.gdnLayerIdx[l+1]]
+			var nextCB *hsa.PM4Recorder
 			if e.layers[l+1].isQSA {
 				nextCB = ms.preRecFullQSA[s.T-1][wm][e.qsaLayerIdx[l+1]]
+			} else {
+				nextCB = ms.preRecFullGDN[s.T-1][wm][e.gdnLayerIdx[l+1]]
 			}
 			if err := e.hsaCtx.SubmitTimeline(0, nextCB, nil, 0, nil, 0); err != nil {
 				return 0, err

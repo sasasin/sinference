@@ -21,7 +21,6 @@ type funcBaseline struct {
 // fileLineBaselines records existing production files exceeding MaxFileLines.
 // Entries may not grow and must be removed once the file is brought within MaxFileLines.
 var fileLineBaselines = map[string]int{
-	"internal/engine/prefill_chunk.go":                5248,
 	"internal/isa/decode_fused_raw.go":                1169,
 	"internal/isa/decode_gdn_hc_raw.go":               1500,
 	"internal/isa/decode_issue123_raw.go":             1301,
@@ -50,23 +49,6 @@ var fileLineBaselines = map[string]int{
 // funcQualityBaselines records existing production functions exceeding any target limit.
 // Key format: "<slash-relative-path>::<FuncName>" or "<slash-relative-path>::(<Recv>).<Method>".
 var funcQualityBaselines = map[string]funcBaseline{
-	"internal/engine/prefill_chunk.go::(*Engine).PrefillChunk":                                     {Lines: 268, Cyclo: 100, Cognit: 171, Depth: 5, Params: 4},
-	"internal/engine/prefill_chunk.go::(*Engine).closePrefill":                                     {Lines: 70, Cyclo: 23, Cognit: 49, Depth: 3, Params: 0},
-	"internal/engine/prefill_chunk.go::(*Engine).cmdPrefillDenseFP16":                              {Lines: 30, Cyclo: 5, Cognit: 8, Depth: 3, Params: 7},
-	"internal/engine/prefill_chunk.go::(*Engine).cmdPrefillDenseFP16F16X":                          {Lines: 24, Cyclo: 4, Cognit: 1, Depth: 1, Params: 8},
-	"internal/engine/prefill_chunk.go::(*Engine).cmdPrefillDenseS8":                                {Lines: 76, Cyclo: 7, Cognit: 6, Depth: 2, Params: 10},
-	"internal/engine/prefill_chunk.go::(*Engine).cmdPrefillHCRead":                                 {Lines: 134, Cyclo: 27, Cognit: 44, Depth: 3, Params: 16},
-	"internal/engine/prefill_chunk.go::(*Engine).cmdQuantBlk256F16ToS8":                            {Lines: 13, Cyclo: 2, Cognit: 1, Depth: 1, Params: 7},
-	"internal/engine/prefill_chunk.go::(*Engine).cmdQuantBlk256S8":                                 {Lines: 13, Cyclo: 2, Cognit: 1, Depth: 1, Params: 7},
-	"internal/engine/prefill_chunk.go::(*Engine).ensurePrefillReady":                               {Lines: 696, Cyclo: 181, Cognit: 322, Depth: 5, Params: 1},
-	"internal/engine/prefill_chunk.go::(*Engine).populateMTPKVPrefill":                             {Lines: 90, Cyclo: 23, Cognit: 49, Depth: 6, Params: 3},
-	"internal/engine/prefill_chunk.go::(*Engine).prefillSingleChunk":                               {Lines: 1844, Cyclo: 480, Cognit: 1225, Depth: 9, Params: 7},
-	"internal/engine/prefill_chunk.go::(*Engine).recordMTPKVPrefillBody":                           {Lines: 152, Cyclo: 19, Cognit: 17, Depth: 3, Params: 7},
-	"internal/engine/prefill_chunk.go::(*Engine).recordPrefillQSAAttnOnly":                         {Lines: 166, Cyclo: 48, Cognit: 47, Depth: 4, Params: 10},
-	"internal/engine/prefill_chunk.go::(*Engine).recordPrefillQSAPart2":                            {Lines: 4, Cyclo: 1, Cognit: 0, Depth: 0, Params: 9},
-	"internal/engine/prefill_chunk.go::(*Engine).recordPrefillQSAPart2Router":                      {Lines: 4, Cyclo: 1, Cognit: 0, Depth: 0, Params: 9},
-	"internal/engine/prefill_chunk.go::(*Engine).runPrefillMoELayer":                               {Lines: 1105, Cyclo: 189, Cognit: 566, Depth: 6, Params: 10},
-	"internal/engine/prefill_chunk.go::(*Engine).updateQSAIndexerChunk":                            {Lines: 101, Cyclo: 21, Cognit: 55, Depth: 6, Params: 7},
 	"internal/isa/decode_fused_dyn_raw.go::BuildDecodeHCUpMixWMMADynRawSpec":                       {Lines: 431, Cyclo: 19, Cognit: 32, Depth: 4, Params: 1},
 	"internal/isa/decode_fused_dyn_raw.go::BuildDecodeRouterShDotDynRawSpec":                       {Lines: 343, Cyclo: 23, Cognit: 38, Depth: 3, Params: 0},
 	"internal/isa/decode_fused_raw.go::BuildDecodeHCDownSiLURawSpec":                               {Lines: 417, Cyclo: 38, Cognit: 82, Depth: 4, Params: 1},
