@@ -468,27 +468,9 @@ func scanBoundaryKernargs(repoRoot string) (BoundaryCategory, error) {
 		}
 	}
 
-	layoutPath := filepath.Join(repoRoot, "internal", "isa", "layout_verify_test.go")
-	lf, err := parser.ParseFile(fset, layoutPath, nil, 0)
+	tested, err := scanTestedLayoutSpecs(fset, filepath.Join(repoRoot, "internal", "isa", "layout_verify_test.go"))
 	if err != nil {
 		return BoundaryCategory{}, err
-	}
-	tested := make(map[string]bool)
-	for _, decl := range lf.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || (fn.Name.Name != "allProdKernelEntries" && fn.Name.Name != "TestPushConstLayoutAllKernels") || fn.Body == nil {
-			continue
-		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			if id, ok := call.Fun.(*ast.Ident); ok && strings.HasSuffix(id.Name, "Spec") {
-				tested[id.Name] = true
-			}
-			return true
-		})
 	}
 
 	var gaps []string
@@ -512,6 +494,31 @@ func scanBoundaryKernargs(repoRoot string) (BoundaryCategory, error) {
 		DefPct:  calcPct(defined, len(names)),
 		Gaps:    gaps,
 	}, nil
+}
+
+func scanTestedLayoutSpecs(fset *token.FileSet, layoutPath string) (map[string]bool, error) {
+	lf, err := parser.ParseFile(fset, layoutPath, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	tested := make(map[string]bool)
+	for _, decl := range lf.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || (fn.Name.Name != "allProdKernelEntries" && fn.Name.Name != "TestPushConstLayoutAllKernels") || fn.Body == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok && strings.HasSuffix(id.Name, "Spec") {
+				tested[id.Name] = true
+			}
+			return true
+		})
+	}
+	return tested, nil
 }
 
 func scanBoundaryOSProbes(repoRoot string) BoundaryCategory {
