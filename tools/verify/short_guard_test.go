@@ -13,6 +13,32 @@ import (
 	"testing"
 )
 
+var testutilModelFuncs = map[string]bool{
+	"Shard1":      true,
+	"Shard2":      true,
+	"PLE":         true,
+	"PLEForQuant": true,
+	"MTP":         true,
+	"MMProj":      true,
+	"ESP":         true,
+	"Profile":     true,
+	"DraftVocab":  true,
+	"ModelPath":   true,
+}
+
+func isTestutilModelCall(expr ast.Expr) bool {
+	ce, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := ce.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == "testutil" && testutilModelFuncs[sel.Sel.Name]
+}
+
 func findMissingShortGuards(root string) ([]string, error) {
 	fset := token.NewFileSet()
 	var violations []string
@@ -36,6 +62,26 @@ func findMissingShortGuards(root string) ([]string, error) {
 			return fmt.Errorf("parse %s: %w", path, err)
 		}
 		pkgName := file.Name.Name
+
+		// Collect package-level var names initialized from testutil model path helpers.
+		modelPathVars := make(map[string]bool)
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, name := range vs.Names {
+					if i < len(vs.Values) && isTestutilModelCall(vs.Values[i]) {
+						modelPathVars[name.Name] = true
+					}
+				}
+			}
+		}
 
 		type fnInfo struct {
 			decl     *ast.FuncDecl
@@ -65,6 +111,9 @@ func findMissingShortGuards(root string) ([]string, error) {
 							case "hsa.NewContext", "engine.Load", "vision.Load":
 								info.isHeavy = true
 							}
+							if id.Name == "testutil" && testutilModelFuncs[fun.Sel.Name] {
+								info.isHeavy = true
+							}
 						}
 					case *ast.Ident:
 						info.calls = append(info.calls, fun.Name)
@@ -84,6 +133,10 @@ func findMissingShortGuards(root string) ([]string, error) {
 						if id, ok := sel.X.(*ast.Ident); ok && id.Name == "engine" && sel.Sel.Name == "Options" {
 							info.isHeavy = true
 						}
+					}
+				case *ast.Ident:
+					if modelPathVars[node.Name] {
+						info.isHeavy = true
 					}
 				}
 				return true
@@ -140,17 +193,21 @@ func findMissingShortGuards(root string) ([]string, error) {
 }
 
 func TestShortGuardCoverage(t *testing.T) {
-	// 1. Verify detector catches a synthetic unguarded GPU test.
+	// 1. Verify detector catches synthetic unguarded GPU and model-path tests.
 	tmp := t.TempDir()
 	sample := `package sample_test
 import "testing"
+var modelVar = testutil.Shard1()
 func helper() { _, _ = hsa.NewContext() }
-func TestUnguarded(t *testing.T) { helper() }
+func TestUnguardedGPU(t *testing.T) { helper() }
+func TestUnguardedDirectModel(t *testing.T) { _ = testutil.Shard2() }
+func TestUnguardedVarModel(t *testing.T) { _ = modelVar }
 func TestGuarded(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skip")
 	}
 	helper()
+	_ = modelVar
 }
 `
 	if err := os.WriteFile(filepath.Join(tmp, "sample_test.go"), []byte(sample), 0o644); err != nil {
@@ -160,8 +217,14 @@ func TestGuarded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("synthetic scan failed: %v", err)
 	}
-	if len(found) != 1 || !strings.Contains(found[0], "TestUnguarded") {
-		t.Fatalf("synthetic detector mismatch: got %v, want only TestUnguarded", found)
+	wantNames := []string{"TestUnguardedGPU", "TestUnguardedDirectModel", "TestUnguardedVarModel"}
+	if len(found) != len(wantNames) {
+		t.Fatalf("synthetic detector count mismatch: got %v, want %v", found, wantNames)
+	}
+	for i, want := range wantNames {
+		if !strings.Contains(found[i], want) {
+			t.Errorf("synthetic violation[%d] = %q, want substring %q", i, found[i], want)
+		}
 	}
 
 	// 2. Verify entire repository has zero unguarded GPU/model-loading tests.

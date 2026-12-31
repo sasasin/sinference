@@ -9,6 +9,9 @@ import (
 )
 
 func TestGGUFMetadataCacheHitAndSpeed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-dependent test in -short mode")
+	}
 	shard1 := testutil.Shard1()
 	if _, err := os.Stat(shard1); err != nil {
 		t.Skipf("shard1 not present: %v", err)

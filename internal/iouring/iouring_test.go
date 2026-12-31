@@ -11,6 +11,9 @@ import (
 )
 
 func TestPLEReaderDirectIO(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-dependent test in -short mode")
+	}
 	cases := []struct {
 		name string
 		path string
@@ -96,6 +99,9 @@ func TestPLEReaderDirectIO(t *testing.T) {
 }
 
 func TestPLEReaderCompactLargeBatchAccuracyAndSpeed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-dependent test in -short mode")
+	}
 	p := testutil.PLEForQuant("BF16")
 	if _, err := os.Stat(p); err != nil {
 		p = testutil.PLE()

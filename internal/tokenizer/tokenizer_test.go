@@ -11,6 +11,9 @@ import (
 var shard1Path = testutil.Shard1()
 
 func TestTokenizerRoundTrip(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping model-dependent test in -short mode")
+	}
 	if _, err := os.Stat(shard1Path); err != nil {
 		t.Skipf("shard1 not present: %v", err)
 	}
