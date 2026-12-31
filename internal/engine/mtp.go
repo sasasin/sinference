@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	MTPDefaultSpec = 3    // Optimal balanced draft depth for both Greedy & Non-Greedy (use SINFERENCE_MTP_SPEC=5 for max Greedy tok/s)
+	MTPDefaultSpec = 3    // Optimal balanced draft depth for both Greedy & Non-Greedy (override via -mtp-spec)
 	MTPDefaultCum  = 0.15 // GPU 0-WG indirect early-stop threshold (trims low-confidence tail steps with zero CPU sync)
 )
 
@@ -534,44 +534,26 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 			if err == nil {
 				rb, _ := outTi.RowBytes()
 				cols := int(outTi.Dims[0])
-				// Keep full Q6_K precision on narrowed draft head (3.06 tok/win vs 2.88 tok/win with Q4_0!).
-				// Optional Q4_0 mode via SINFERENCE_MTP_Q4_HEAD=1 saves 39 MiB VRAM when needed.
-				if os.Getenv("SINFERENCE_MTP_Q4_HEAD") == "1" {
-					if q4Data, qErr := quant.QuantizeRowsToQ4_0SoA(outTi.Type, outRaw, rb, ids, cols); qErr == nil {
-						if hb, hErr := uploader.UploadNewBuffer(q4Data); hErr == nil {
-							m.weightBufs = append(m.weightBufs, hb)
-							m.draftVocabIDs = ids
-							m.draftHeadQ4 = true
-							m.draftHead = gpuTensor{
-								bda:  hb.Addr,
-								typ:  gguf.TypeQ4_0,
-								rows: uint32(nVocab),
-								cols: uint32(cols),
-							}
-						}
+				// Keep full Q6_K precision on narrowed draft head (3.06 tok/win vs 2.88 tok/win with Q4_0).
+				packed := make([]byte, uint64(nVocab)*rb)
+				for i, tid := range ids {
+					srcOff := uint64(tid) * rb
+					copy(packed[uint64(i)*rb:uint64(i+1)*rb], outRaw[srcOff:srcOff+rb])
+				}
+				if outTi.Type == gguf.TypeQ6_K {
+					if repacked, rErr := quant.RepackQ6_KToSoA(packed, nVocab, cols); rErr == nil {
+						packed = repacked
 					}
 				}
-				if m.draftHead.bda == 0 {
-					packed := make([]byte, uint64(nVocab)*rb)
-					for i, tid := range ids {
-						srcOff := uint64(tid) * rb
-						copy(packed[uint64(i)*rb:uint64(i+1)*rb], outRaw[srcOff:srcOff+rb])
-					}
-					if outTi.Type == gguf.TypeQ6_K {
-						if repacked, rErr := quant.RepackQ6_KToSoA(packed, nVocab, cols); rErr == nil {
-							packed = repacked
-						}
-					}
-					hb, err := uploader.UploadNewBuffer(packed)
-					if err == nil {
-						m.weightBufs = append(m.weightBufs, hb)
-						m.draftVocabIDs = ids
-						m.draftHead = gpuTensor{
-							bda:  hb.Addr,
-							typ:  outTi.Type,
-							rows: uint32(nVocab),
-							cols: uint32(cols),
-						}
+				hb, err := uploader.UploadNewBuffer(packed)
+				if err == nil {
+					m.weightBufs = append(m.weightBufs, hb)
+					m.draftVocabIDs = ids
+					m.draftHead = gpuTensor{
+						bda:  hb.Addr,
+						typ:  outTi.Type,
+						rows: uint32(nVocab),
+						cols: uint32(cols),
 					}
 				}
 			}

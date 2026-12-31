@@ -192,7 +192,7 @@ type spillExpertItem struct {
 }
 
 // SpillSegment is one unpinned 4 KiB anonymous mmap segment holding D2H-evicted hot VRAM experts
-// (Phase 0 Lock #3: NO MADV_HUGEPAGE and NO Vulkan host import -> 0 ms AMDGPU/KFD eviction stall).
+// (no MADV_HUGEPAGE and no GPU host import -> 0 ms AMDGPU/KFD eviction stall).
 type SpillSegment struct {
 	ID         int
 	Mem        []byte

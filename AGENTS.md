@@ -12,7 +12,7 @@
 
 ## 2. リポジトリの地図
 
-- `cmd/sinference`: 単一バイナリ CLI（`serve` / `mtpconvert` / `oracle` / `hsaprobe`）
+- `cmd/sinference`: 単一バイナリ CLI（`serve` / `mtpconvert` / `oracle` / `hsaprobe` / `doctor`）
 - `internal/rdna4`, `internal/rdna4/ir`: 純 Go RDNA4 アセンブラ・SSA IR・`.hsaco` 生成・物理資源バリデータ
 - `internal/isa`: 推論カーネル群と静的 / 差分検証
 - `internal/hsa`: `libhsa-runtime64.so.1` 動的ローダ、AQL / `PM4_IB` / SDMA

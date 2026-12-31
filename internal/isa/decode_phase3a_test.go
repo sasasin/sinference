@@ -198,7 +198,6 @@ func TestPhase3A_DecodeCoreCompileAndLoadAll(t *testing.T) {
 		isa.NoopComputeSpec(64),
 		isa.FillU32Spec(256),
 		isa.CopyVec4Spec(256),
-		isa.DGCPatchCommitKSpec(),
 		isa.HCWriteNormSpec(),
 		isa.SiLUDiv4Spec(),
 		isa.HCMixUpSpec(),
@@ -256,7 +255,6 @@ func TestPhase3A_DecodeCoreCompileAndLoadAll(t *testing.T) {
 		isa.MatVecQ6_K_BatchSpec(4),
 		isa.MatVecQ4_0_SoA_T1Spec(),
 		// Coop MMVQ
-		isa.MatVecQ6_K_CoopFP16V2Spec(),
 		isa.MatVecQ6_K_CoopFP16V2_32RSpec(),
 		isa.MatVecQ6_K_CoopWMMA16Spec(),
 		isa.MatVecQ6_K_CoopWMMA64Spec(),
@@ -339,7 +337,6 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 		isa.MatVecQ8_0_SoA_SmallRowsBatchSpec(4),
 		isa.MatVecQ6_K_BatchSpec(4),
 		isa.MatVecQ4_0_SoA_T1Spec(),
-		isa.MatVecQ6_K_CoopFP16V2Spec(),
 		isa.MatVecQ6_K_CoopFP16V2_32RSpec(),
 		isa.MatVecQ6_K_CoopWMMA16Spec(),
 		isa.MatVecQ6_K_CoopWMMA64Spec(),
@@ -482,7 +479,6 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 	checkErr("MatVecQ6K_B4", runMV("MatVecQ6K_B4", rows/4, 128, pcMV), wantQ6T4, 2e-3)
 	pcCoop.WAddr = wQ6.Addr
 	pcCoop.Scale = 1.0
-	checkErr("MatVecQ6K_CoopV2_4W_16R", runCoop("MatVecQ6K_CoopV2_4W_16R", rows/64, 128, pcCoop), wantQ6T4, 0.15)
 	checkErr("MatVecQ6K_CoopV2_4W_2R", runCoop("MatVecQ6K_CoopV2_4W_2R", rows/8, 128, pcCoop), wantQ6T4, 0.15)
 	checkErr("MatVecQ6K_T1_16R", runMV("MatVecQ6K_T1_16R", rows/16, 128, pcMV)[:rows], wantQ6T1, 2e-3)
 	checkErr("MatVecQ6K_T1_32R", runMV("MatVecQ6K_T1_32R", rows/32, 128, pcMV)[:rows], wantQ6T1, 2e-3)
@@ -518,7 +514,6 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 	checkErr("MatVecQ6K_T1_16R_odd65", runMV("MatVecQ6K_T1_16R", (oddRows+15)/16, 128, pcMVOdd)[:oddRows], wantOddT1, 2e-3)
 	checkErr("MatVecQ6K_T1_32R_odd65", runMV("MatVecQ6K_T1_32R", (oddRows+31)/32, 128, pcMVOdd)[:oddRows], wantOddT1, 2e-3)
 	checkErr("MatVecQ6K_CoopV2_2R_odd65", runCoop("MatVecQ6K_CoopV2_4W_2R", (oddRows+7)/8, 128, pcCoopOdd)[:batchT*oddRows], wantOddT4, 0.15)
-	checkErr("MatVecQ6K_CoopV2_16R_odd65", runCoop("MatVecQ6K_CoopV2_4W_16R", (oddRows+63)/64, 128, pcCoopOdd)[:batchT*oddRows], wantOddT4, 0.15)
 	checkErr("MatVecQ6K_CoopWMMA16_odd65", runCoop("MatVecQ6K_CoopWMMA_16R", (oddRows+15)/16, 128, pcCoopOdd)[:batchT*oddRows], wantOddT4, 0.15)
 	checkErr("MatVecQ6K_CoopWMMA64_odd65", runCoop("MatVecQ6K_CoopWMMA_64R", (oddRows+63)/64, 128, pcCoopOdd)[:batchT*oddRows], wantOddT4, 0.15)
 
@@ -886,7 +881,6 @@ func TestFront4AQ6KRealisticAccuracy(t *testing.T) {
 		isa.BuildMatVecQ6KT1FastSpec(4),
 		isa.BuildMatVecQ6KT1FastSpec(8),
 		isa.MatVecQ6_K_CoopFP16V2_32RSpec(),
-		isa.MatVecQ6_K_CoopFP16V2Spec(),
 		isa.MatVecQ6_K_CoopWMMA16Spec(),
 		isa.MatVecQ6_K_CoopWMMA64Spec(),
 	}
@@ -1052,7 +1046,6 @@ func TestFront4AQ6KRealisticAccuracy(t *testing.T) {
 		check("T1_16R"+sfx, runMV("MatVecQ6K_T1_16R", (rows+15)/16), wantT1, 5e-3)
 		check("T1_32R"+sfx, runMV("MatVecQ6K_T1_32R", (rows+31)/32), wantT1, 5e-3)
 		check("CoopV2_2R_T4"+sfx, runCoop("MatVecQ6K_CoopV2_4W_2R", (rows+7)/8, 4), wantT4, 0.25)
-		check("CoopV2_16R_T4"+sfx, runCoop("MatVecQ6K_CoopV2_4W_16R", (rows+63)/64, 4), wantT4, 0.25)
 		check("CoopWMMA_16R_T12"+sfx, runCoop("MatVecQ6K_CoopWMMA_16R", (rows+15)/16, 12), wantT12, 0.25)
 		check("CoopWMMA_64R_T12"+sfx, runCoop("MatVecQ6K_CoopWMMA_64R", (rows+63)/64, 12), wantT12, 0.25)
 	}

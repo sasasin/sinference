@@ -127,12 +127,6 @@ func DecodeRouterShDotDynSpec() rdna4.KernelSpec {
 	return BuildDecodeRouterShDotDynRawSpec()
 }
 
-// DecodeHCDownSiLUInjDynSpec returns the single-dispatch dynamic-T (T=1..16) HCDownSiLU + optional HCInject kernel.
-// Grid = (64, 1, 1), local_size_x = 320.
-func DecodeHCDownSiLUInjDynSpec() rdna4.KernelSpec {
-	return BuildDecodeHCWriteNormDownSiLUDynRawSpec(false)
-}
-
 // DecodeHCWriteNormDownInjDynSpec returns the single-dispatch fused HCWriteNorm + HCDownSiLU + optional HCInject kernel.
 // Grid = (64, 1, 1), local_size_x = 320 (uses GlobalBarrier on BarAddr).
 func DecodeHCWriteNormDownInjDynSpec() rdna4.KernelSpec {

@@ -358,7 +358,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		for _, qt := range gateTypes {
 			specs = append(specs, BatchUniqueExpertGateUpSwiGLUV2Spec(qt), BatchMultiExpertGateUpSwiGLUV2Spec(qt))
 		}
-		specs = append(specs, BuildMoEUniqGateUpV2IQ2S16RRawSpec(), BuildMoEUniqGateUpV2IQ2SVDotRawSpec(4))
+		specs = append(specs, BuildMoEUniqGateUpV2IQ2SVDotRawSpec(4))
 		for _, qt := range downTypes {
 			specs = append(specs, BatchUniqueExpertDownV2Spec(qt), BatchMultiExpertDownAccumV2Spec(qt))
 		}
@@ -455,24 +455,6 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			}
 			var vxOut []float32
 			if qt == gguf.TypeIQ2_S {
-				for i := range bHid.F32Slice() {
-					bHid.F32Slice()[i] = 0
-				}
-				k16, err := exe.ResolveKernel(fmt.Sprintf("MoE_UniqGateUpV2_%d_16R", qt))
-				if err != nil {
-					t.Fatal(err)
-				}
-				rec.Reset()
-				if err := rec.DispatchDirectArgs(k16, 128, 1, 1, I/16, 1, 1, unsafe.Pointer(&pcU), uint64(unsafe.Sizeof(pcU))); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := rec.SubmitAndWait(q); err != nil {
-					t.Fatal(err)
-				}
-				if d := maxAbsDiff(bHid.F32Slice(), want); d > 5e-3 {
-					t.Errorf("MoE_UniqGateUpV2_%v_16R: maxDiff=%g > 5e-3", qt, d)
-				}
-
 				// Production IQ2_S VDot2F32F16 kernel uses FP16-RTZ input truncation (matching MultiGateUpV2_22).
 				for i := range bHid.F32Slice() {
 					bHid.F32Slice()[i] = 0
@@ -625,24 +607,14 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 	// -------------------------------------------------------------------------
 	// 3. Prefill GEMM ALL Flags (0, 1, 2, 4, 6) + Hand-assembled Raw ISA GEMM
 	// -------------------------------------------------------------------------
-	t.Run("PrefillGemm_AllFlags_And_RawISA", func(t *testing.T) {
+	t.Run("PrefillGemm_AllFlags", func(t *testing.T) {
 		rng := rand.New(rand.NewSource(1003))
-		rawF32, err := BuildGemmS8RowSpec("gemm_s8_raw_f32", GemmS8ISAOpts{VGPRCount: 120, SchedMode: SchedSplit120, OutFP16: false})
-		if err != nil {
-			t.Fatal(err)
-		}
-		rawF16, err := BuildGemmS8RowSpec("gemm_s8_raw_f16", GemmS8ISAOpts{VGPRCount: 144, SchedMode: SchedSplit144, OutFP16: true})
-		if err != nil {
-			t.Fatal(err)
-		}
 		specs := []rdna4.KernelSpec{
 			GemmS8Coop128x128Spec(false),
 			GemmS8Coop128x128Spec(true),
 			GemmFP16Coop128x128Spec(false),
 			GemmFP16Coop128x128Spec(true),
 			GemmFP16F16XF32OutSpec(),
-			rawF32,
-			rawF16,
 		}
 		exe, err := ctx.LoadExecutable(rdna4.BuildMultiHSACO(specs))
 		if err != nil {
@@ -882,78 +854,6 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 
 		// Hand-assembled raw ISA GEMM (F32 & F16 output) on aligned 64x64
 		const rM, rN = 64, 64
-		bRX := allocHost(t, rM*K)
-		bRW := allocHost(t, rN*K)
-		bRXSc := allocHost(t, rM*4)
-		bRWSc := allocHost(t, rN*4)
-		bRY := allocHost(t, rM*rN*4)
-		rxS8 := unsafe.Slice((*int8)(bRX.Ptr), rM*K)
-		rwS8 := unsafe.Slice((*int8)(bRW.Ptr), rN*K)
-		for m := 0; m < rM; m++ {
-			bRXSc.F32Slice()[m] = float32(0.01 + 0.01*rng.Float64())
-			for kk := 0; kk < K; kk++ {
-				rxS8[m*K+kk] = int8(rng.Intn(255) - 127)
-			}
-		}
-		for n := 0; n < rN; n++ {
-			bRWSc.F32Slice()[n] = float32(0.01 + 0.01*rng.Float64())
-			for kk := 0; kk < K; kk++ {
-				rwS8[n*K+kk] = int8(rng.Intn(255) - 127)
-			}
-		}
-		for _, rc := range []struct {
-			name   string
-			isF16  bool
-			absTol float32
-			relTol float32
-		}{
-			{"gemm_s8_raw_f32", false, 2e-3, 1e-4},
-			{"gemm_s8_raw_f16", true, 5e-3, 2e-3},
-		} {
-			k, err := exe.ResolveKernel(rc.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i := range bRY.F32Slice() {
-				bRY.F32Slice()[i] = 0
-			}
-			ka := GemmS8Kernarg{
-				XAddr: bRX.Addr, WAddr: bRW.Addr, YAddr: bRY.Addr,
-				XScaleAddr: bRXSc.Addr, WScaleAddr: bRWSc.Addr,
-				M: rM, N: rN, K: K, Scale: gScale, GridN: 1, GridM: 1,
-			}
-			rec.Reset()
-			if err := rec.DispatchDirectArgs(k, 256, 1, 1, 1, 1, 1, unsafe.Pointer(&ka), uint64(unsafe.Sizeof(ka))); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := rec.SubmitAndWait(q); err != nil {
-				t.Fatal(err)
-			}
-			var maxD float32
-			for m := 0; m < rM; m++ {
-				for n := 0; n < rN; n++ {
-					var got float32
-					if rc.isF16 {
-						got = f16BitsToF32(unsafe.Slice((*uint16)(bRY.Ptr), rM*rN)[m*rN+n])
-					} else {
-						got = bRY.F32Slice()[m*rN+n]
-					}
-					var acc int64
-					for kk := 0; kk < K; kk++ {
-						acc += int64(rxS8[m*K+kk]) * int64(rwS8[n*K+kk])
-					}
-					want := float32(acc) * bRXSc.F32Slice()[m] * bRWSc.F32Slice()[n] * gScale
-					if d := float32(math.Abs(float64(got - want))); d > rc.absTol+rc.relTol*float32(math.Abs(float64(want))) {
-						if d > maxD {
-							maxD = d
-						}
-					}
-				}
-			}
-			if maxD > 0 {
-				t.Errorf("%s: maxDiff=%g exceeds tol", rc.name, maxD)
-			}
-		}
 	})
 
 	// -------------------------------------------------------------------------
@@ -967,7 +867,6 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			PrefillHCWriteNormQ16Spec(),
 			CompressQ16Spec(),
 			MoEWaveReduceF16Q16Spec(),
-			FusedHCUpMixQuant256Spec(),
 			FusedHCUpMixQuant256F16XSpec(),
 			PLEDecodeIQ4NLSpec(),
 			PLEDecodeQ8_0Spec(),
@@ -1242,7 +1141,6 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			name  string
 			isF16 bool
 		}{
-			{"FusedHCUpMixQuant256", false},
 			{"FusedHCUpMixQuant256F16X", true},
 		} {
 			k, _ := exe.ResolveKernel(tc.name)
@@ -1703,9 +1601,7 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 		specs := []rdna4.KernelSpec{
 			QSANormRoPEKVSealPrepSpec(),
 			SealKVBlockMeanSpec(),
-			SealKVViterbiEncodeV2Spec(2),
 			SealKVViterbiEncodeV3FastSpec(2),
-			SealKVViterbiEncodeV2Spec(4),
 			SealKVViterbiEncodeV3FastSpec(4),
 			QSAPrefillAttnF16RotSpec(),
 			QSAAttentionSealKVSplitKVReduceSpec(),
@@ -1797,22 +1693,16 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Encode both 2-bit and 4-bit K/V with V2 and V3Fast, verifying valid scales
+		// Encode both 2-bit and 4-bit K/V with V3Fast, verifying valid scales
 		kCodeByBits := map[int]*hsa.Buffer{}
 		kScByBits := map[int]*hsa.Buffer{}
 		vCodeByBits := map[int]*hsa.Buffer{}
 		vScByBits := map[int]*hsa.Buffer{}
 		for _, bits := range []int{2, 4} {
-			kcV2 := allocHost(t, maxPages*2*4*32*4)
-			ksV2 := allocHost(t, maxPages*2*4*4)
 			kc := allocHost(t, maxPages*2*4*32*4)
 			ks := allocHost(t, maxPages*2*4*4)
 			vc := allocHost(t, maxPages*2*4*32*4)
 			vs := allocHost(t, maxPages*2*4*4)
-			kV2, err := exe.ResolveKernel(fmt.Sprintf("sealkv_viterbi_v2_mw_%db", bits))
-			if err != nil {
-				t.Fatal(err)
-			}
 			kV3, err := exe.ResolveKernel(fmt.Sprintf("sealkv_viterbi_v3fast_mw_%db", bits))
 			if err != nil {
 				t.Fatal(err)
@@ -1821,31 +1711,27 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			if bits == 2 {
 				vitLocalX = 128
 			}
-			pcV2K := SealKVViterbiPushConst{
+			pcV3K := SealKVViterbiPushConst{
 				ResNormAddr: bResNorm.Addr, ResScaleAddr: bResSc.Addr, CodebookAddr: bCB.Addr,
-				CacheCodeAddr: kcV2.Addr, CacheScaleAddr: ksV2.Addr, PageToSlotAddr: bP2S.Addr,
+				CacheCodeAddr: kc.Addr, CacheScaleAddr: ks.Addr, PageToSlotAddr: bP2S.Addr,
 				StartTok: sealedBeg, Side: 0,
 			}
-			pcV3K := pcV2K
-			pcV3K.CacheCodeAddr = kc.Addr
-			pcV3K.CacheScaleAddr = ks.Addr
-			pcV3V := pcV2K
+			pcV3V := pcV3K
 			pcV3V.CacheCodeAddr = vc.Addr
 			pcV3V.CacheScaleAddr = vs.Addr
 			pcV3V.Side = 1
 			rec.Reset()
-			rec.DispatchDirectArgs(kV2, vitLocalX, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV2K), uint64(unsafe.Sizeof(pcV2K)))
 			rec.DispatchDirectArgs(kV3, vitLocalX, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3K), uint64(unsafe.Sizeof(pcV3K)))
 			rec.DispatchDirectArgs(kV3, vitLocalX, 1, 1, (sealedEnd-sealedBeg)*4, 1, 1, unsafe.Pointer(&pcV3V), uint64(unsafe.Sizeof(pcV3V)))
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)
 			}
-			// Verify V2 and V3Fast produced matching packed scale words for sealed tokens
+			// Verify V3Fast produced valid non-zero packed scale words for sealed tokens
 			for tok := sealedBeg; tok < sealedEnd; tok++ {
 				pg, off := tok/4, tok%4
 				for h := 0; h < 2; h++ {
 					idx := (pg*2+h)*4 + off
-					if ksV2.U32Slice()[idx] == 0 || ks.U32Slice()[idx] == 0 {
+					if ks.U32Slice()[idx] == 0 {
 						t.Fatalf("SealKV Viterbi %db zero scale at tok=%d h=%d", bits, tok, h)
 					}
 				}

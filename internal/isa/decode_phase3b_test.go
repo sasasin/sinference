@@ -53,8 +53,6 @@ func phase3BSpecs() []rdna4.KernelSpec {
 		// SealKV
 		QSANormRoPEKVSealPrepSpec(),
 		SealKVBlockMeanSpec(),
-		SealKVViterbiEncodeV2Spec(4),
-		SealKVViterbiEncodeV2Spec(2),
 		SealKVViterbiEncodeV3FastSpec(4),
 		SealKVViterbiEncodeV3FastSpec(2),
 		QSAAttentionSealKVSpec(4, 4),
@@ -626,7 +624,7 @@ func TestPhase3BSealKVEndToEndR9700(t *testing.T) {
 	specs := []rdna4.KernelSpec{
 		QSANormRoPEKVSealPrepSpec(),
 		SealKVBlockMeanSpec(),
-		SealKVViterbiEncodeV2Spec(4),
+		SealKVViterbiEncodeV3FastSpec(4),
 		QSAAttentionSealKVSpec(4, 4),
 		QSAPrefillAttnSealKV_V5Spec(4, 4),
 		SealStageToFP16RotSpec(4, 4),
@@ -751,7 +749,7 @@ func TestPhase3BSealKVEndToEndR9700(t *testing.T) {
 
 	kPrep, _ := exe.ResolveKernel("qsa_norm_rope_kv_seal_prep")
 	kBMS, _ := exe.ResolveKernel("sealkv_block_mean")
-	kVit4, err := exe.ResolveKernel("sealkv_viterbi_v2_mw_4b")
+	kVit4, err := exe.ResolveKernel("sealkv_viterbi_v3fast_mw_4b")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -484,7 +484,7 @@ func (r *PM4Recorder) curDispatchInitiator() uint32 {
 }
 
 // DispatchDirect records a compute dispatch with explicit workgroup counts (gridWGX/Y/Z).
-// Note: unlike HSA AQL, PM4 DISPATCH_DIRECT takes WORKGROUP counts directly (matching Vulkan vkCmdDispatch).
+// Note: unlike HSA AQL, PM4 DISPATCH_DIRECT takes WORKGROUP counts directly.
 func (r *PM4Recorder) DispatchDirect(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ uint32, kernargVA uint64) {
 	r.bindKernel(k, wgX, wgY, wgZ, kernargVA)
 	r.emit(pm4Pkt3Compute(pkt3DispatchDirect, 4), gridWGX, gridWGY, gridWGZ, r.curDispatchInitiator())

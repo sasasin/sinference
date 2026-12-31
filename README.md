@@ -37,7 +37,7 @@ cd sinference
 go install ./cmd/sinference
 ```
 
-単一バイナリ `sinference`（`serve` / `mtpconvert` / `oracle` / `hsaprobe` サブコマンド同梱）がインストールされます（リモートから直接入れる場合は `go install github.com/sasasin/sinference/cmd/sinference@latest`、インストールせず実行する場合は `sinference ...` を `go run ./cmd/sinference ...` に読み替えてください）。
+単一バイナリ `sinference`（`serve` / `mtpconvert` / `oracle` / `hsaprobe` / `doctor` サブコマンド同梱）がインストールされます（リモートから直接入れる場合は `go install github.com/sasasin/sinference/cmd/sinference@latest`、インストールせず実行する場合は `sinference ...` を `go run ./cmd/sinference ...` に読み替えてください）。
 
 以降の例では、モデルファイルをすべて `./models` ディレクトリに配置するものとして記述します（`/models/` は `.gitignore` 対象です）。なお `sinference serve` や `sinference mtpconvert` 自体は任意のパスにあるモデルファイルをコマンドラインフラグで指定できます。
 

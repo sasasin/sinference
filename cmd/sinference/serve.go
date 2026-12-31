@@ -30,7 +30,7 @@ func runServe(args []string, errOut io.Writer) int {
 	fs.SetOutput(errOut)
 	fs.Usage = func() {
 		fmt.Fprintf(errOut, "Usage: sinference serve [flags]\n\n")
-		fmt.Fprintf(errOut, "Starts the 3-tier Vulkan 1.4 LLM inference server (OpenAI / Anthropic compatible HTTP API).\n\n")
+		fmt.Fprintf(errOut, "Starts the 3-tier Raw HSA / RDNA4 LLM inference server (OpenAI / Anthropic compatible HTTP API).\n\n")
 		printFlagGroup(errOut, fs, "Model & server flags:", []string{
 			"listen", "shard1", "shard2", "ple", "mmproj", "mtp",
 			"profile", "draft-vocab", "lazy-load", "idle-unload",
@@ -92,7 +92,7 @@ func runServe(args []string, errOut io.Writer) int {
 	strictEnv := fs.Bool("strict-env", false, "abort startup if environment health check reports any error or degraded state")
 	skipGPUPost := fs.Bool("skip-gpu-post", false, "skip lightweight startup GPU POST self-tests")
 	var diagCats diagFlag
-	fs.Var(&diagCats, "diag", "enable diagnostic logs: all, off, or comma-separated subset of req,elastic,lifecycle,vulkan (repeatable; vulkan shows Mesa conformance warnings)")
+	fs.Var(&diagCats, "diag", "enable diagnostic logs: all, off, or comma-separated subset of req,elastic,lifecycle (repeatable)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -166,7 +166,6 @@ func runServe(args []string, errOut io.Writer) int {
 	}
 
 	diag.Set(diagCats.mask)
-	applyVulkanDiagEnv(diagCats.mask)
 
 	var envOpts envcheck.InspectOptions
 	var postFailed bool
@@ -415,22 +414,7 @@ func validateModelFiles(args modelFileArgs) error {
 	return nil
 }
 
-const mesaIgnoreConformanceEnv = "MESA_VK_IGNORE_CONFORMANCE_WARNING"
-
-// applyVulkanDiagEnv configures Mesa's Vulkan conformance warning env var from -diag before Vulkan dlopen:
-//   - when vulkan (or all) is enabled: explicitly sets MESA_VK_IGNORE_CONFORMANCE_WARNING=0 so warnings are shown.
-//   - otherwise: sets =1 only if the user did not already set the env var explicitly.
-func applyVulkanDiagEnv(mask diag.Category) {
-	if mask&diag.Vulkan != 0 {
-		_ = os.Setenv(mesaIgnoreConformanceEnv, "0")
-		return
-	}
-	if _, exists := os.LookupEnv(mesaIgnoreConformanceEnv); !exists {
-		_ = os.Setenv(mesaIgnoreConformanceEnv, "1")
-	}
-}
-
-// diagFlag parses -diag values (all, off, or comma-separated subset of req,elastic,lifecycle,vulkan; repeatable).
+// diagFlag parses -diag values (all, off, or comma-separated subset of req,elastic,lifecycle; repeatable).
 type diagFlag struct {
 	mask diag.Category
 }

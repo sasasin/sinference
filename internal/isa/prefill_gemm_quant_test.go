@@ -54,30 +54,13 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU test in -short")
 	}
-	// 1. Build ALL 17 Phase-2 kernels into ONE multi-kernel .hsaco!
-	rawGemmF32, err := BuildGemmS8RowSpec("GemmS8_Raw_F32", GemmS8ISAOpts{
-		VGPRCount: 144, SchedMode: SchedSplit144, UseClause: true, UseL2Swiz: true, WGPModeZero: true, SkipWaitDS0: true,
-	})
-	if err != nil {
-		t.Fatalf("BuildGemmS8RowSpec F32: %v", err)
-	}
-	rawGemmF16, err := BuildGemmS8RowSpec("GemmS8_Raw_F16", GemmS8ISAOpts{
-		VGPRCount: 144, SchedMode: SchedSplit144, OutFP16: true, UseClause: true, UseL2Swiz: true, WGPModeZero: true, SkipWaitDS0: true,
-	})
-	if err != nil {
-		t.Fatalf("BuildGemmS8RowSpec F16: %v", err)
-	}
-
 	specs := []rdna4.KernelSpec{
-		rawGemmF32,
-		rawGemmF16,
 		ConvertF32ToFP16Spec(),
 		QuantizePerRowFP16ToS8Spec(),
 		QuantizePerBlock256S8Spec(),
 		QuantizePerBlock256FP16ToS8Spec(),
 		DequantBF16ToFP16Spec(),
 		DequantBF16ToInt8Spec(),
-		DequantBF16ToInt8Block256Spec(),
 		DequantQ8_0SoAToFP16Spec(),
 		DequantQ8_0SoAToInt8Spec(false),
 		DequantQ8_0SoAToInt8Spec(true),
@@ -241,27 +224,8 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 		}
 	}
 
-	pcQ = QuantPushConst{SrcAddr: bBF16.Addr, DstAddr: bS8.Addr, ScaleAddr: bSc.Addr, Rows: qRows, Cols: qCols}
-	rec.Reset()
-	_ = rec.DispatchDirectArgs(resolve("DequantBF16S8256"), 32, 1, 1, qCols/256, qRows, 1, unsafe.Pointer(&pcQ), uint64(unsafe.Sizeof(pcQ)))
-	if _, err := rec.SubmitAndWait(q); err != nil {
-		t.Fatalf("DequantBF16S8256: %v", err)
-	}
-	for r := uint32(0); r < qRows; r++ {
-		for blk := uint32(0); blk < nBlk; blk++ {
-			sc := gotSc[r*nBlk+blk]
-			for c := uint32(0); c < 256; c++ {
-				want := math.Float32frombits(uint32(srcBF[r*qCols+blk*256+c]) << 16)
-				recon := float32(gotS8[r*qCols+blk*256+c]) * sc
-				if d := math.Abs(float64(recon - want)); d > float64(sc)*0.55+1e-4 {
-					t.Fatalf("DequantBF16S8256 r=%d blk=%d c=%d err=%f sc=%f", r, blk, c, d, sc)
-				}
-			}
-		}
-	}
-
 	// =========================================================================
-	// B. Verify GemmS8 (Raw + IR Row + IR Block256 + Flags=accum/SiLU/FP16) & GemmFP16 (F32X + F16X + F32W)
+	// B. Verify GemmS8 (IR Row + IR Block256 + Flags=accum/SiLU/FP16) & GemmFP16 (F32X + F16X + F32W)
 	// =========================================================================
 	const gM, gN, gK = uint32(150), uint32(144), uint32(512)
 	const gBlk = gK / 256
@@ -310,37 +274,13 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 	gridN := (gN + 127) / 128
 	gridM := (gM + 127) / 128
 
-	// B1: Hand-tuned GemmS8_Raw_F32 (with PrefillGemmPushConst!)
+	gotY := bY.F32Slice()
+	// B2: IR GemmS8_128x128_256 (per-256-block S8 WMMA, Flags=2 SiLU(out*0.25))
 	pcG := PrefillGemmPushConst{
 		XAddr: bXS8.Addr, WAddr: bWS8.Addr, YAddr: bY.Addr,
 		XScaleAddr: bXSc.Addr, WScaleAddr: bWSc.Addr,
-		M: gM, N: gN, K: gK, Scale: 0.75, Flags: 0,
+		M: gM, N: gN, K: gK, Scale: 0.75, Flags: 2,
 	}
-	rec.Reset()
-	_ = rec.DispatchDirectArgs(resolve("GemmS8_Raw_F32"), 256, 1, 1, 8*gridN, (gridM+7)/8, 1, unsafe.Pointer(&pcG), uint64(unsafe.Sizeof(pcG)))
-	if _, err := rec.SubmitAndWait(q); err != nil {
-		t.Fatalf("GemmS8_Raw_F32: %v", err)
-	}
-	gotY := bY.F32Slice()
-	var maxDiffRaw float64
-	for m := uint32(0); m < gM; m++ {
-		for n := uint32(0); n < gN; n++ {
-			var acc int32
-			for k := uint32(0); k < gK; k++ {
-				acc += int32(xs8[m*gK+k]) * int32(ws8[n*gK+k])
-			}
-			ref := float32(acc) * (xsc[m] * 0.75 * wsc[n])
-			if d := math.Abs(float64(gotY[m*gN+n] - ref)); d > maxDiffRaw {
-				maxDiffRaw = d
-			}
-		}
-	}
-	if maxDiffRaw > 1e-4 {
-		t.Fatalf("GemmS8_Raw_F32 maxDiff=%f", maxDiffRaw)
-	}
-
-	// B2: IR GemmS8_128x128_256 (per-256-block S8 WMMA, Flags=2 SiLU(out*0.25))
-	pcG.Flags = 2
 	rec.Reset()
 	_ = rec.DispatchDirectArgs(resolve("GemmS8_128x128_256"), 256, 1, 1, gridN, gridM, 1, unsafe.Pointer(&pcG), uint64(unsafe.Sizeof(pcG)))
 	if _, err := rec.SubmitAndWait(q); err != nil {
@@ -454,6 +394,6 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 		t.Logf("CPU-ref DequantQ6_KToInt8(per256): PASS (maxReconErr=%.6f)", maxReconErr)
 	}
 
-	t.Logf("ALL Phase-2 Prefill GEMM/Quant kernels PASSED (rawS8Diff=%.7f blk256Diff=%.7f f16Diff=%.7f)",
-		maxDiffRaw, maxDiff256, maxDiffF16)
+	t.Logf("ALL Phase-2 Prefill GEMM/Quant kernels PASSED (blk256Diff=%.7f f16Diff=%.7f)",
+		maxDiff256, maxDiffF16)
 }

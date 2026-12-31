@@ -75,122 +75,115 @@ func TestSealKVViterbiMWBitExactAndBenchR9700(t *testing.T) {
 	defer rec.Free()
 
 	for _, bits := range []int{4, 2} {
-		for _, fast := range []bool{false, true} {
-			mode := "V2"
-			spec1W := BuildSealKVViterbiEncodeV2RawSpec(bits)
-			specMW := BuildSealKVViterbiEncodeV2MWRawSpec(bits)
-			if fast {
-				mode = "V3Fast"
-				spec1W = BuildSealKVViterbiEncodeV3FastRawSpec(bits)
-				specMW = BuildSealKVViterbiEncodeV3FastMWRawSpec(bits)
-			}
-			t.Logf("[bits=%d %s] 1W: VGPR=%d SGPR=%d LDS=%dB LocalX=%d Code=%dB", bits, mode, spec1W.VGPRCount, spec1W.SGPRCount, spec1W.LDSBytes, spec1W.MaxWGSize, len(spec1W.Code)*4)
-			t.Logf("[bits=%d %s] MW: VGPR=%d SGPR=%d LDS=%dB LocalX=%d Code=%dB", bits, mode, specMW.VGPRCount, specMW.SGPRCount, specMW.LDSBytes, specMW.MaxWGSize, len(specMW.Code)*4)
+		mode := "V3Fast"
+		specIR := sealKVViterbiEncodeV2(bits, true)
+		specMW := BuildSealKVViterbiEncodeV3FastMWRawSpec(bits)
+		t.Logf("[bits=%d %s] IR: VGPR=%d SGPR=%d LDS=%dB LocalX=%d Code=%dB", bits, mode, specIR.VGPRCount, specIR.SGPRCount, specIR.LDSBytes, specIR.MaxWGSize, len(specIR.Code)*4)
+		t.Logf("[bits=%d %s] MW: VGPR=%d SGPR=%d LDS=%dB LocalX=%d Code=%dB", bits, mode, specMW.VGPRCount, specMW.SGPRCount, specMW.LDSBytes, specMW.MaxWGSize, len(specMW.Code)*4)
 
-			k1W, err := ctx.LoadSpec(spec1W)
-			if err != nil {
-				t.Fatalf("LoadSpec 1W(%d,%s): %v", bits, mode, err)
-			}
-			kMW, err := ctx.LoadSpec(specMW)
-			if err != nil {
-				t.Fatalf("LoadSpec MW(%d,%s): %v", bits, mode, err)
-			}
-
-			wordsPerCell := uint64(8 * bits)
-			codeBytes := uint64(nTok*2) * wordsPerCell * 4
-			scBytes := uint64(nTok*2) * 4
-
-			bCode1W, _ := ctx.AllocVRAM(codeBytes)
-			defer bCode1W.Free()
-			bSc1W, _ := ctx.AllocVRAM(scBytes)
-			defer bSc1W.Free()
-			bCodeMW, _ := ctx.AllocVRAM(codeBytes)
-			defer bCodeMW.Free()
-			bScMW, _ := ctx.AllocVRAM(scBytes)
-			defer bScMW.Free()
-
-			runOne := func(k *hsa.Kernel, bCode, bSc *hsa.Buffer, side, totJobs, stride uint32) time.Duration {
-				grid := uint32(nTok * 4)
-				if totJobs > 0 {
-					grid = stride
-				}
-				pc := SealKVViterbiPushConst{
-					ResNormAddr:    bResNorm.Addr,
-					ResScaleAddr:   bResSc.Addr,
-					CodebookAddr:   cbBuf.Addr,
-					CacheCodeAddr:  bCode.Addr,
-					CacheScaleAddr: bSc.Addr,
-					PageToSlotAddr: bP2S.Addr,
-					SysDirAddr:     0,
-					StartTok:       0,
-					Side:           side,
-					TotalJobs:      totJobs,
-					GridStride:     stride,
-				}
-				rec.Reset()
-				ctx.RecordBarrierHostToCompute(rec)
-				if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), grid, 1, 1); err != nil {
-					t.Fatal(err)
-				}
-				ctx.RecordBarrierCompute(rec)
-				t0 := time.Now()
-				if _, err := rec.SubmitAndWait(q); err != nil {
-					t.Fatal(err)
-				}
-				return time.Since(t0)
-			}
-
-			for _, pers := range []struct {
-				name   string
-				tot    uint32
-				stride uint32
-			}{
-				{"direct", 0, 0},
-				{"persistent256", uint32(nTok * 4), 256},
-			} {
-				side := uint32(0)
-				if bits == 2 {
-					side = 1
-				}
-				clear(bCode1W.Bytes())
-				clear(bSc1W.Bytes())
-				clear(bCodeMW.Bytes())
-				clear(bScMW.Bytes())
-				runOne(k1W, bCode1W, bSc1W, side, pers.tot, pers.stride)
-				runOne(kMW, bCodeMW, bScMW, side, pers.tot, pers.stride)
-				if !bytes.Equal(bCode1W.Bytes(), bCodeMW.Bytes()) {
-					g1, g2 := bCode1W.Bytes(), bCodeMW.Bytes()
-					diffCnt, first := 0, -1
-					for i := range g1 {
-						if g1[i] != g2[i] {
-							if first < 0 {
-								first = i
-							}
-							diffCnt++
-						}
-					}
-					t.Fatalf("bits=%d %s (%s) MW CODE MISMATCH: %d/%d bytes (first=%d: 1W=0x%02x MW=0x%02x)",
-						bits, mode, pers.name, diffCnt, len(g1), first, g1[first], g2[first])
-				}
-				if !bytes.Equal(bSc1W.Bytes(), bScMW.Bytes()) {
-					t.Fatalf("bits=%d %s (%s) MW SCALE MISMATCH", bits, mode, pers.name)
-				}
-				t.Logf("[bits=%d %s %s] MW BIT-EXACT PASS (0 bit diffs!)", bits, mode, pers.name)
-			}
-
-			// Warmup + 8 reps
-			runOne(k1W, bCode1W, bSc1W, 0, 0, 0)
-			runOne(kMW, bCodeMW, bScMW, 0, 0, 0)
-			const reps = 8
-			var sum1W, sumMW time.Duration
-			for r := 0; r < reps; r++ {
-				sum1W += runOne(k1W, bCode1W, bSc1W, 0, 0, 0)
-				sumMW += runOne(kMW, bCodeMW, bScMW, 0, 0, 0)
-			}
-			avg1W := float64(sum1W.Microseconds()) / float64(reps) / 1000.0
-			avgMW := float64(sumMW.Microseconds()) / float64(reps) / 1000.0
-			t.Logf("[BENCH bits=%d %s, 4096 tok] 1W=%.3f ms -> MW=%.3f ms (%.2fx!)", bits, mode, avg1W, avgMW, avg1W/avgMW)
+		k1W, err := ctx.LoadSpec(specIR)
+		if err != nil {
+			t.Fatalf("LoadSpec IR(%d,%s): %v", bits, mode, err)
 		}
+		kMW, err := ctx.LoadSpec(specMW)
+		if err != nil {
+			t.Fatalf("LoadSpec MW(%d,%s): %v", bits, mode, err)
+		}
+
+		wordsPerCell := uint64(8 * bits)
+		codeBytes := uint64(nTok*2) * wordsPerCell * 4
+		scBytes := uint64(nTok*2) * 4
+
+		bCode1W, _ := ctx.AllocVRAM(codeBytes)
+		defer bCode1W.Free()
+		bSc1W, _ := ctx.AllocVRAM(scBytes)
+		defer bSc1W.Free()
+		bCodeMW, _ := ctx.AllocVRAM(codeBytes)
+		defer bCodeMW.Free()
+		bScMW, _ := ctx.AllocVRAM(scBytes)
+		defer bScMW.Free()
+
+		runOne := func(k *hsa.Kernel, bCode, bSc *hsa.Buffer, side, totJobs, stride uint32) time.Duration {
+			grid := uint32(nTok * 4)
+			if totJobs > 0 {
+				grid = stride
+			}
+			pc := SealKVViterbiPushConst{
+				ResNormAddr:    bResNorm.Addr,
+				ResScaleAddr:   bResSc.Addr,
+				CodebookAddr:   cbBuf.Addr,
+				CacheCodeAddr:  bCode.Addr,
+				CacheScaleAddr: bSc.Addr,
+				PageToSlotAddr: bP2S.Addr,
+				SysDirAddr:     0,
+				StartTok:       0,
+				Side:           side,
+				TotalJobs:      totJobs,
+				GridStride:     stride,
+			}
+			rec.Reset()
+			ctx.RecordBarrierHostToCompute(rec)
+			if err := ctx.RecordDispatch(rec, k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), grid, 1, 1); err != nil {
+				t.Fatal(err)
+			}
+			ctx.RecordBarrierCompute(rec)
+			t0 := time.Now()
+			if _, err := rec.SubmitAndWait(q); err != nil {
+				t.Fatal(err)
+			}
+			return time.Since(t0)
+		}
+
+		for _, pers := range []struct {
+			name   string
+			tot    uint32
+			stride uint32
+		}{
+			{"direct", 0, 0},
+			{"persistent256", uint32(nTok * 4), 256},
+		} {
+			side := uint32(0)
+			if bits == 2 {
+				side = 1
+			}
+			clear(bCode1W.Bytes())
+			clear(bSc1W.Bytes())
+			clear(bCodeMW.Bytes())
+			clear(bScMW.Bytes())
+			runOne(k1W, bCode1W, bSc1W, side, pers.tot, pers.stride)
+			runOne(kMW, bCodeMW, bScMW, side, pers.tot, pers.stride)
+			if !bytes.Equal(bCode1W.Bytes(), bCodeMW.Bytes()) {
+				g1, g2 := bCode1W.Bytes(), bCodeMW.Bytes()
+				diffCnt, first := 0, -1
+				for i := range g1 {
+					if g1[i] != g2[i] {
+						if first < 0 {
+							first = i
+						}
+						diffCnt++
+					}
+				}
+				t.Fatalf("bits=%d %s (%s) MW CODE MISMATCH: %d/%d bytes (first=%d: IR=0x%02x MW=0x%02x)",
+					bits, mode, pers.name, diffCnt, len(g1), first, g1[first], g2[first])
+			}
+			if !bytes.Equal(bSc1W.Bytes(), bScMW.Bytes()) {
+				t.Fatalf("bits=%d %s (%s) MW SCALE MISMATCH", bits, mode, pers.name)
+			}
+			t.Logf("[bits=%d %s %s] MW BIT-EXACT PASS (0 bit diffs!)", bits, mode, pers.name)
+		}
+
+		// Warmup + 8 reps
+		runOne(k1W, bCode1W, bSc1W, 0, 0, 0)
+		runOne(kMW, bCodeMW, bScMW, 0, 0, 0)
+		const reps = 8
+		var sumIR, sumMW time.Duration
+		for r := 0; r < reps; r++ {
+			sumIR += runOne(k1W, bCode1W, bSc1W, 0, 0, 0)
+			sumMW += runOne(kMW, bCodeMW, bScMW, 0, 0, 0)
+		}
+		avgIR := float64(sumIR.Microseconds()) / float64(reps) / 1000.0
+		avgMW := float64(sumMW.Microseconds()) / float64(reps) / 1000.0
+		t.Logf("[BENCH bits=%d %s, 4096 tok] IR=%.3f ms -> MW=%.3f ms (%.2fx!)", bits, mode, avgIR, avgMW, avgIR/avgMW)
 	}
 }
 

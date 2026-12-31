@@ -22,12 +22,9 @@ func TestParseAndString(t *testing.T) {
 		{"req", Req, "req"},
 		{"elastic", Elastic, "elastic"},
 		{"lifecycle", Lifecycle, "lifecycle"},
-		{"vulkan", Vulkan, "vulkan"},
 		{"req,elastic", Req | Elastic, "req,elastic"},
 		{"lifecycle, req", Req | Lifecycle, "req,lifecycle"},
-		{"vulkan,req", Req | Vulkan, "req,vulkan"},
-		{"req,elastic,lifecycle", Req | Elastic | Lifecycle, "req,elastic,lifecycle"},
-		{"req,elastic,lifecycle,vulkan", All, "all"},
+		{"req,elastic,lifecycle", All, "all"},
 		{"req,req", Req, "req"},
 		{"all,req", All, "all"},
 	}

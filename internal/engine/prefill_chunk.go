@@ -53,7 +53,6 @@ type prefillState struct {
 	pQuantRowF16S8    *hsa.Kernel
 	pDequantBF16F16   *hsa.Kernel
 	pDequantBF16S8    *hsa.Kernel
-	pDequantBF16S8256 *hsa.Kernel
 	pDequantQ8FP16    *hsa.Kernel
 	pDequantQ6FP16    *hsa.Kernel
 	pDequantQ8S8Row   *hsa.Kernel
@@ -108,7 +107,6 @@ type prefillState struct {
 	pQSAQuantPoolK     *hsa.Kernel
 	pPrefillQSANorm    *hsa.Kernel
 	pQSAScorer         *hsa.Kernel
-	pQSAScorerS8       *hsa.Kernel
 	pQSAScorerS8V4     *hsa.Kernel
 	pQSAIdxPoolCoarseQ *hsa.Kernel
 	pQSACoarseScorer   *hsa.Kernel
@@ -155,12 +153,12 @@ func (e *Engine) closePrefill() {
 	if e.hsaCtx != nil {
 		for _, p := range []*hsa.Kernel{
 			ps.pConvF16, ps.pQuantBlk256S8, ps.pQuantBlk256F16S8, ps.pQuantRowF16S8,
-			ps.pDequantBF16F16, ps.pDequantBF16S8, ps.pDequantBF16S8256, ps.pDequantQ8FP16, ps.pDequantQ6FP16, ps.pDequantQ8S8Row, ps.pDequantQ8S8256, ps.pDequantQ6S8256,
+			ps.pDequantBF16F16, ps.pDequantBF16S8, ps.pDequantQ8FP16, ps.pDequantQ6FP16, ps.pDequantQ8S8Row, ps.pDequantQ8S8256, ps.pDequantQ6S8256,
 			ps.pGemmS8Row, ps.pGemmS8256, ps.pGemmFP16F16X, ps.pGemmFP16F16XFast, ps.pGemmFP16F32W, ps.pHCDownInj, ps.pHCDownInjSmall, ps.pHCUpMixQ256,
 			ps.pSwiGLUF16, ps.pWaveReduce, ps.pWaveReduceHC, ps.pRouterTop10, ps.pDotRowF32,
 			ps.pPLEDecodeIQ4NL, ps.pPLEDecodeQ8_0, ps.pPLEDecodeBF16, ps.pPLEPrep, ps.pPLEConvAdd, ps.pBroadcastEmb, ps.pBroadcastEmbIQ4XS, ps.pMTPEmbNormF16, ps.pCompressQ16, ps.pHCWriteNormQ16,
 			ps.pGDNConv, ps.pGDNConvF16, ps.pGDNConvHist, ps.pGDNChunkPrep, ps.pGDNChunkPrepF16, ps.pGDNChunkState, ps.pGDNChunkStateF16, ps.pGDNChunkOut, ps.pGDNChunkOutF16, ps.pGDNChunkOutS8,
-			ps.pQSAIdxPoolK, ps.pQSAIdxNormQ, ps.pQSAQuantPoolK, ps.pPrefillQSANorm, ps.pQSAScorer, ps.pQSAScorerS8, ps.pQSAScorerS8V4, ps.pQSAIdxPoolCoarseQ, ps.pQSACoarseScorer, ps.pQSACoarseTopC, ps.pQSAScorerS8IndV4, ps.pQSATopK, ps.pQSATopKV3, ps.pQSAAttn,
+			ps.pQSAIdxPoolK, ps.pQSAIdxNormQ, ps.pQSAQuantPoolK, ps.pPrefillQSANorm, ps.pQSAScorer, ps.pQSAScorerS8V4, ps.pQSAIdxPoolCoarseQ, ps.pQSACoarseScorer, ps.pQSACoarseTopC, ps.pQSAScorerS8IndV4, ps.pQSATopK, ps.pQSATopKV3, ps.pQSAAttn,
 		} {
 			if p != nil {
 				p.Destroy()
@@ -312,11 +310,6 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 			return nil, err
 		}
 		if ps.pDequantBF16S8, err = mk(isa.DequantBF16ToInt8Spec(), qSz, "DequantBF16S8"); err != nil {
-			e.pf = ps
-			e.closePrefill()
-			return nil, err
-		}
-		if ps.pDequantBF16S8256, err = mk(isa.DequantBF16ToInt8Block256Spec(), qSz, "DequantBF16S8256"); err != nil {
 			e.pf = ps
 			e.closePrefill()
 			return nil, err
@@ -601,11 +594,6 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 			e.closePrefill()
 			return nil, err
 		}
-		if ps.pQSAScorerS8, err = mk(isa.QSABlockScorerS8CoopV3Spec(), uint32(unsafe.Sizeof(isa.QSAScorerPushConst{})), "QSAScorerS8CoopV3"); err != nil {
-			e.pf = ps
-			e.closePrefill()
-			return nil, err
-		}
 		if ps.pQSAScorerS8V4, err = mk(isa.QSABlockScorerS8CoopV4Spec(), uint32(unsafe.Sizeof(isa.QSAScorerPushConst{})), "QSAScorerS8CoopV4"); err != nil {
 			e.pf = ps
 			e.closePrefill()
@@ -651,7 +639,7 @@ func (e *Engine) ensurePrefillReady(needTokens int) (*prefillState, error) {
 		e.elasticMu.Unlock()
 	}
 
-	// Size Workspace + ReBARExpertRing safely from live Vulkan memory budget!
+	// Size Workspace + ReBARExpertRing safely from live GPU memory budget!
 	queryAvailVRAM := func() uint64 {
 		av := uint64(0)
 		if b, err := e.hsaCtx.QueryVRAMBudget(); err == nil {
@@ -1895,7 +1883,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 	totalBChunk := (basePos + T) / cfg.CompressRatio
 	if e.optInFast && !shortCtxChunk && basePos%cfg.CompressRatio == 0 && totalBChunk > 0 {
 		// Pre-allocate QSA score buffers ONCE, then ensure per-layer S8 indexer buffers are allocated/grown
-		// before the layer loop so QSA GPU-wait windows can pack the next QSA layer with pure CPU writes (0 Vulkan calls)!
+		// before the layer loop so QSA GPU-wait windows can pack the next QSA layer with pure CPU writes (0 GPU API calls)!
 		if err := e.ensureQSAScoreBuffersWithBudget(st, ws, totalBChunk); err != nil {
 			return nil, err
 		}
@@ -2435,7 +2423,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			var sealStage2BDA, sealStage2Bytes uint64
 			if e.optInFast && ws.Buf6K != nil {
 				selOff6K := align64(uint64(T) * uint64(cfg.NHead*cfg.HeadDim) * 2)
-				if e.kvQuant.IsSealKV() && os.Getenv("SINFERENCE_SEAL_ATTN_MODE") != "ref" {
+				if e.kvQuant.IsSealKV() {
 					if T <= 64 && e.pipeSealDecSplitS1 != nil && e.pipeSealDecSplitS2 != nil && e.scQSASplitPart != nil {
 						selOff6K = align64(uint64(T) * uint64(cfg.NHead*cfg.HeadDim) * 4)
 					} else if gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K {
@@ -3173,26 +3161,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						if errRec != nil {
 							return nil, errRec
 						}
-						launchDuringMoE := (os.Getenv("SINFERENCE_SEAL_Q2_LAUNCH") == "during_moe")
-						if !launchDuringMoE {
-							// Defer ALL QSA layers (including Layer 47!) until after the layer's MoE
-							// completes (pendingSem), so Queue-2 Viterbi never contends with 41.5 KiB-LDS
-							// FusedMoEGuS8V2M256. Layer 47 overlaps with LMHead/MTPKV and waits at chunk end.
-							deferredSealQ2CB = sealQ2CB
-						} else {
-							e.kvSemSeq++
-							kvGathSig := e.kvSemSeq
-							waitSemQ2 := e.semGPU
-							waitValQ2 := shExpSig
-							if waitValQ2 == 0 {
-								waitSemQ2 = nil
-							}
-							if err := e.hsaCtx.SubmitTimeline(e.kvQueue, sealQ2CB, waitSemQ2, waitValQ2, e.kvSem, kvGathSig); err != nil {
-								return nil, err
-							}
-							e.kvPrefetchSig = kvGathSig
-							e.kvPrefetchLayer = -2
-						}
+						// Defer ALL QSA layers (including Layer 47!) until after the layer's MoE
+						// completes (pendingSem), so Queue-2 Viterbi never contends with 41.5 KiB-LDS
+						// FusedMoEGuS8V2M256. Layer 47 overlaps with LMHead/MTPKV and waits at chunk end.
+						deferredSealQ2CB = sealQ2CB
 					}
 				}
 				if useDiffIdxS8 {
@@ -3904,9 +3876,8 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 			attnKVFlags = e.kvFlags
 		}
 	}
-	sealRefMode := e.kvQuant.IsSealKV() && os.Getenv("SINFERENCE_SEAL_ATTN_MODE") == "ref"
-	useExactShortSeal := e.kvQuant.IsSealKV() && !sealRefMode && e.optInFast && totalT <= 64 && e.pipeSealDecSplitS1 != nil && e.pipeSealDecSplitS2 != nil && e.scQSASplitPart != nil
-	useFusedS8 := e.optInFast && !useExactShortSeal && (e.kvQuant == KVQuantINT8 || (e.kvQuant.IsSealKV() && !sealRefMode)) && (gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K)
+	useExactShortSeal := e.kvQuant.IsSealKV() && e.optInFast && totalT <= 64 && e.pipeSealDecSplitS1 != nil && e.pipeSealDecSplitS2 != nil && e.scQSASplitPart != nil
+	useFusedS8 := e.optInFast && !useExactShortSeal && (e.kvQuant == KVQuantINT8 || e.kvQuant.IsSealKV()) && (gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K)
 	outStrideElem := uint64(cfg.NHead * cfg.HeadDim)
 	outAddr := ws.Buf6K.Addr + uint64(tOff)*outStrideElem*2 // Pad=1 packed FP16!
 	outScAddr := uint64(0)
@@ -3939,13 +3910,7 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 		OutScaleAddr:   outScAddr,
 	}
 	if e.kvQuant.IsSealKV() {
-		sealMode := os.Getenv("SINFERENCE_SEAL_ATTN_MODE")
-		if sealMode == "ref" {
-			qAddr := ws.Buf12K.Addr + uint64(tOff)*uint64(cfg.NHead*2*cfg.HeadDim)*4
-			sAddr := selBDA + uint64(tOff)*prefill.QSASelStride*4
-			wAddr := widthsBDA + uint64(tOff)*4
-			e.cmdSealKVAttention(cb, st, l, qAddr, sAddr, wAddr, outAddr, prefill.QSASelStride, uint32(subT), padFlag)
-		} else if useExactShortSeal {
+		if useExactShortSeal {
 			// Short query turns (T <= 64): run exact FP32 SplitKV attention (identical kernel & precision to Decode!)
 			for off := 0; off < subT; off += MaxBatchT {
 				bt := subT - off
@@ -3961,7 +3926,7 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 					e.hsaCtx.RecordBarrierCompute(cb)
 				}
 			}
-		} else if sealMode != "v5" && e.sealUseINT8Rot() && e.kvPfStageLayer == l && (e.sealPfStageMode == 1 || e.sealPfStageMode == 2) && e.pipeSealAttnV5Rot != nil {
+		} else if e.sealUseINT8Rot() && e.kvPfStageLayer == l && (e.sealPfStageMode == 1 || e.sealPfStageMode == 2) && e.pipeSealAttnV5Rot != nil {
 			pcAttn.KCacheAddr = e.kvPfStageKBDA
 			pcAttn.VCacheAddr = e.kvPfStageVBDA
 			pcAttn.KScaleAddr = e.kvPfStageKScBDA
@@ -3977,7 +3942,7 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 			pcAttn.SysKScaleAddr = e.kvPfStage2KScBDA
 			pcAttn.SysVScaleAddr = e.kvPfStage2VScBDA
 			_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealAttnV5Rot, unsafe.Pointer(&pcAttn), uint64(uint32(unsafe.Sizeof(pcAttn))), uint32(cfg.NHeadKV), uint32(subT), 1)
-		} else if sealMode != "v5" && e.kvPfStageLayer == l && (e.sealPfStageMode == 1 || e.sealPfStageMode == 2) && e.pipeSealAttnF16Rot != nil {
+		} else if e.sealUseINT8Rot() && e.kvPfStageLayer == l && (e.sealPfStageMode == 1 || e.sealPfStageMode == 2) && e.pipeSealAttnF16Rot != nil {
 			// Lossless fast path (0K..350K): 100% of referenced pages staged as exact rotated FP16 in ws.Buf10K -> pure QSAPrefillAttnF16Rot!
 			p2StageAddr := uint64(0)
 			if e.sealPfStageMode == 2 {
@@ -4054,7 +4019,7 @@ func (e *Engine) recordPrefillQSAPostAttn(cb *hsa.PM4Recorder, ps *prefillState,
 		// OPTIN=0: ws.Buf6K holds exact FP32 QSAOut -> FP16 CoopMatrix without S8 quantization!
 		e.cmdPrefillDenseFP16(cb, ps, gl.attnOutput, ws.Buf6K.Addr, ws.PrevOut.Addr, T, 0)
 	} else if gl.attnOutput.typ == gguf.TypeQ8_0 || gl.attnOutput.typ == gguf.TypeQ6_K {
-		useExactShortSeal := e.kvQuant.IsSealKV() && e.optInFast && T <= 64 && e.pipeSealDecSplitS1 != nil && e.pipeSealDecSplitS2 != nil && e.scQSASplitPart != nil && os.Getenv("SINFERENCE_SEAL_ATTN_MODE") != "ref"
+		useExactShortSeal := e.kvQuant.IsSealKV() && e.optInFast && T <= 64 && e.pipeSealDecSplitS1 != nil && e.pipeSealDecSplitS2 != nil && e.scQSASplitPart != nil
 		var outFlags uint32
 		if useExactShortSeal {
 			outS8BDA := ws.Buf10K.Addr
@@ -4062,7 +4027,7 @@ func (e *Engine) recordPrefillQSAPostAttn(cb *hsa.PM4Recorder, ps *prefillState,
 			e.cmdQuantBlk256S8(cb, ps, ws.Buf6K.Addr, outS8BDA, outScBDA, T, int(gl.attnOutput.cols))
 			e.hsaCtx.RecordBarrierCompute(cb)
 			e.cmdPrefillDenseS8(cb, ps, gl.attnOutput, 0, outS8BDA, outScBDA, ws.PrevOut.Addr, T, outFlags, 256)
-		} else if e.optInFast && (e.kvQuant == KVQuantINT8 || (e.kvQuant.IsSealKV() && os.Getenv("SINFERENCE_SEAL_ATTN_MODE") != "ref")) {
+		} else if e.optInFast && (e.kvQuant == KVQuantINT8 || e.kvQuant.IsSealKV()) {
 			// Fused S8 + scales already written directly into ws.Buf6K by QSAPrefillAttnV5 (Pad=2)!
 			outS8BDA := ws.Buf6K.Addr
 			outScBDA := outS8BDA + align64(uint64(T)*uint64(gl.attnOutput.cols))

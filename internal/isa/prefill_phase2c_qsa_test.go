@@ -20,7 +20,6 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		PrefillQSANormRoPEKVSpec(),
 		QSAQuantPoolKS8Spec(),
 		QSABlockScorerCoopV2Spec(),
-		QSABlockScorerS8CoopV3Spec(),
 		QSATopKSelectV2Spec(),
 		QSAPrefillAttnV5Spec(),
 		QSAPrefillAttnV5RotSpec(),
@@ -281,16 +280,15 @@ func TestPrefillPhase2CQSAKernelsOnR9700(t *testing.T) {
 		pcScV3.GroupMaxAddr = gmV3.Addr
 		pcScV3.SelAddr = selV2.Addr
 		pcScV3.WidthsAddr = widthsV2.Addr
-		pcScV3.SuperGroupMaxAddr = 0
 		pcScV3.UsedBitsAddr = 0
 		pcScV3.ChosenBlocksAddr = 0
 
 		rec.Reset()
-		rec.DispatchDirectArgs(kernels["qsa_block_scorer_s8_coop_v3"], 256, 1, 1, (nBlocks+127)/128, (T+63)/64, 1, unsafe.Pointer(&pcScV3), uint64(unsafe.Sizeof(pcScV3)))
+		rec.DispatchDirectArgs(kernels["qsa_block_scorer_s8_coop_v4"], 256, 1, 1, (nBlocks+127)/128, (T+63)/64, 1, unsafe.Pointer(&pcScV3), uint64(unsafe.Sizeof(pcScV3)))
 		rec.BarrierCompute(false)
 		rec.DispatchDirectArgs(kernels["qsa_topk_select_v2"], 256, 1, 1, T, 1, 1, unsafe.Pointer(&pcScV3), uint64(unsafe.Sizeof(pcScV3)))
 		if _, err := rec.SubmitAndWait(q); err != nil {
-			t.Fatalf("SubmitAndWait V3+TopKV2: %v", err)
+			t.Fatalf("SubmitAndWait V4+TopKV2: %v", err)
 		}
 		if widthsV2.U32Slice()[0] != wantW0 {
 			t.Fatalf("TopKV2 widths[0]=%d want %d", widthsV2.U32Slice()[0], wantW0)

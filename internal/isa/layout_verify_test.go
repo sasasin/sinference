@@ -157,11 +157,6 @@ type reduceExpertDownPC struct {
 }
 
 func TestPushConstLayoutAllKernels(t *testing.T) {
-	gemmRawSpec, err := BuildGemmS8RowSpec("gemm_s8_raw_test", GemmS8ISAOpts{VGPRCount: 120, SchedMode: SchedSplit120})
-	if err != nil {
-		t.Fatalf("BuildGemmS8RowSpec: %v", err)
-	}
-
 	type entry struct {
 		spec rdna4.KernelSpec
 		pc   any
@@ -172,17 +167,13 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 		entries = append(entries, entry{spec: spec, pc: pc})
 	}
 
-	// 1. Hand-assembled raw ISA GEMM
-	add(gemmRawSpec, GemmS8Kernarg{})
-
-	// 2. Prefill GEMM & Quantization (kernels_prefill_gemm.go)
+	// 1. Prefill GEMM & Quantization (kernels_prefill_gemm.go)
 	add(ConvertF32ToFP16Spec(), QuantPushConst{})
 	add(QuantizePerRowFP16ToS8Spec(), QuantPushConst{})
 	add(QuantizePerBlock256S8Spec(), QuantPushConst{})
 	add(QuantizePerBlock256FP16ToS8Spec(), QuantPushConst{})
 	add(DequantBF16ToFP16Spec(), QuantPushConst{})
 	add(DequantBF16ToInt8Spec(), QuantPushConst{})
-	add(DequantBF16ToInt8Block256Spec(), QuantPushConst{})
 	add(DequantQ8_0SoAToFP16Spec(), QuantPushConst{})
 	add(DequantQ8_0SoAToInt8Spec(false), QuantPushConst{})
 	add(DequantQ8_0SoAToInt8Spec(true), QuantPushConst{})
@@ -198,7 +189,6 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 	// 3. Prefill HC Fused & Ops (kernels_prefill_hc_fused.go, kernels_prefill_ops.go)
 	add(FusedHCDownInjectSingleReadSpec(), PrefillGemmF16XPushConst{})
 	add(FusedHCDownInjectSmallTSpec(), PrefillGemmF16XPushConst{})
-	add(FusedHCUpMixQuant256Spec(), FusedHCUpMixQuant256PushConst{})
 	add(FusedHCUpMixQuant256F16XSpec(), FusedHCUpMixQuant256PushConst{})
 	add(PLEDecodeIQ4NLSpec(), PLEDecodePushConst{})
 	add(PLEDecodeQ8_0Spec(), PLEDecodePushConst{})
@@ -249,7 +239,6 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 	add(QSAPrefillAttnV5Spec(), QSAAttentionBatchPushConst{})
 	add(QSAPrefillAttnV5RotSpec(), QSAAttentionBatchPushConst{})
 	add(QSABlockScorerCoopV2Spec(), QSAScorerPushConst{})
-	add(QSABlockScorerS8CoopV3Spec(), QSAScorerPushConst{})
 	add(QSATopKSelectV2Spec(), QSAScorerPushConst{})
 	add(QSABlockScorerS8CoopV4Spec(), QSAScorerPushConst{})
 	add(QSATopKSelectV3Spec(), QSAScorerPushConst{})
@@ -262,7 +251,6 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 	add(NoopComputeSpec(64), nil)
 	add(FillU32Spec(256), FillU32PushConst{})
 	add(CopyVec4Spec(256), CopyVec4PushConst{})
-	add(DGCPatchCommitKSpec(), DGCPatchCommitKPushConst{})
 	add(HCWriteNormSpec(), HCWriteNormPushConst{})
 	add(SiLUDiv4Spec(), ElemPushConst{})
 	add(HCMixUpSpec(), ElemPushConst{})
@@ -307,7 +295,6 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 	add(DecodeHCUpMixWMMADynSpec(false), DecodeHCUpMixDynPushConst{})
 	add(DecodeHCUpMixWMMADynSpec(true), DecodeHCUpMixDynPushConst{})
 	add(DecodeRouterShDotDynSpec(), DecodeRouterShDotDynPushConst{})
-	add(DecodeHCDownSiLUInjDynSpec(), DecodeHCWriteNormDownDynPushConst{})
 	add(DecodeHCWriteNormDownInjDynSpec(), DecodeHCWriteNormDownDynPushConst{})
 	add(DecodeSharedGateUpSwiGLUDynSpec(), DecodeSharedGateUpDynPushConst{})
 	add(WaitCPUMissSpec(), WaitCPUMissPushConst{})
@@ -333,7 +320,6 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 	add(BuildMatVecQ6KT1FastSpec(4), MatVecPushConst{})
 	add(BuildMatVecQ6KT1FastSpec(8), MatVecPushConst{})
 	add(MatVecQ6_K_CoopFP16V2_16RSpec(), MatVecCoopPushConst{})
-	add(MatVecQ6_K_CoopFP16V2Spec(), MatVecCoopPushConst{})
 	add(MatVecQ6_K_CoopFP16V2_32RSpec(), MatVecCoopPushConst{})
 	add(MatVecQ6_K_CoopWMMA64Spec(), MatVecCoopPushConst{})
 	add(MatVecQ6_K_CoopWMMA16Spec(), MatVecCoopPushConst{})
@@ -380,7 +366,6 @@ func TestPushConstLayoutAllKernels(t *testing.T) {
 	add(QSANormRoPEKVSealPrepSpec(), SealKVPrepPushConst{})
 	add(SealKVBlockMeanSpec(), SealKVBlockMeanPushConst{})
 	for _, bits := range []int{2, 4} {
-		add(SealKVViterbiEncodeV2Spec(bits), SealKVViterbiPushConst{})
 		add(SealKVViterbiEncodeV3FastSpec(bits), SealKVViterbiPushConst{})
 	}
 	for _, kb := range []int{2, 4} {

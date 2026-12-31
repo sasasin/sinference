@@ -358,8 +358,8 @@ func (e *Engine) recordGDNLayerPartA(cb *hsa.PM4Recorder, st *SessionState, l in
 	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint64(uint32(unsafe.Sizeof(pcShSwi))), uint32((T*cfg.SharedFFNDim+63)/64), 1, 1)
 }
 
-// preRecordGDNBuffers pre-records SIMULTANEOUS_USE VkCommandBuffers for all 36 GDN layers across T=1..4 & withMiss=0..1!
-// Eliminates ~850 CGO/Vulkan recording calls per decode step while still supporting dynamic ESP toggle via scESPFlag.
+// preRecordGDNBuffers pre-records PM4_IB command buffers for all 36 GDN layers across T=1..4 & withMiss=0..1.
+// Eliminates per-step recording overhead while still supporting dynamic ESP toggle via scESPFlag.
 func (e *Engine) preRecordGDNBuffers(st *SessionState) error {
 	for bt := 1; bt <= 5; bt++ {
 		commit := (bt == 1)

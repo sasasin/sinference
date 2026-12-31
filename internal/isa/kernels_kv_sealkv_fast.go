@@ -15,17 +15,11 @@ func SealKVViterbiEncodeV2WavesPerWG(bits int) uint32 {
 	return 1
 }
 
-// SealKVViterbiEncodeV2Spec implements bit-exact two-pass tail-biting L=10 CPTC Viterbi encoding
-// using cooperative multi-wave workgroups:
+// SealKVViterbiEncodeV3FastSpec implements bit-exact two-pass tail-biting L=10 CPTC Viterbi encoding
+// using VOPD dual-issue + packed v_min_u32 argmin on cooperative multi-wave workgroups:
 //   - 4-bit (S=64, P=16): 2 cooperative Wave32s/job (64 threads, 1 state/lane)
 //   - 2-bit (S=256, P=4): 4 cooperative Wave32s/job (128 threads, 2 states/lane)
 // Grid = (numTokens*4, 1, 1), local_size_x = 64 (4-bit) or 128 (2-bit).
-func SealKVViterbiEncodeV2Spec(bits int) rdna4.KernelSpec {
-	return BuildSealKVViterbiEncodeV2MWRawSpec(bits)
-}
-
-// SealKVViterbiEncodeV3FastSpec accelerates SealKVViterbiEncodeV2Spec using VOPD dual-issue
-// + packed v_min_u32 argmin on cooperative multi-wave workgroups (0 bit diff vs V2/1W).
 func SealKVViterbiEncodeV3FastSpec(bits int) rdna4.KernelSpec {
 	return BuildSealKVViterbiEncodeV3FastMWRawSpec(bits)
 }

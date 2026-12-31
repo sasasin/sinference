@@ -395,3 +395,36 @@ func TestHygieneNoLocalPaths(t *testing.T) {
 		t.Errorf("%s", v)
 	}
 }
+
+func TestHygieneNoLegacyTerms(t *testing.T) {
+	root := filepath.Join("..", "..")
+	violations, err := findBannedLegacyTerms(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range violations {
+		t.Errorf("%s", v)
+	}
+}
+
+func TestHygieneDocCLISync(t *testing.T) {
+	root := filepath.Join("..", "..")
+	violations, err := findDocCLIDrift(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range violations {
+		t.Errorf("%s", v)
+	}
+}
+
+func TestHygieneProdEnvVarsRegistered(t *testing.T) {
+	root := filepath.Join("..", "..")
+	violations, err := findUnregisteredProdEnvVars(root, allowedProdEnvVars)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range violations {
+		t.Errorf("%s", v)
+	}
+}

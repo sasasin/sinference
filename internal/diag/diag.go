@@ -19,10 +19,8 @@ const (
 	Elastic
 	// Lifecycle enables [lifecycle] model load/ready/failed and idle-unload logs.
 	Lifecycle
-	// Vulkan enables Vulkan driver diagnostic warnings (e.g. Mesa conformance warnings).
-	Vulkan
 
-	All Category = Req | Elastic | Lifecycle | Vulkan
+	All Category = Req | Elastic | Lifecycle
 )
 
 var enabledMask atomic.Uint32
@@ -54,7 +52,7 @@ func Printf(cat Category, format string, args ...any) {
 }
 
 // Parse parses a comma-separated -diag value:
-// "", "off", "none", "all", or any combination of "req", "elastic", "lifecycle", "vulkan".
+// "", "off", "none", "all", or any combination of "req", "elastic", "lifecycle".
 func Parse(spec string) (Category, error) {
 	s := strings.TrimSpace(spec)
 	if s == "" {
@@ -66,7 +64,7 @@ func Parse(spec string) (Category, error) {
 	for _, raw := range parts {
 		tok := strings.ToLower(strings.TrimSpace(raw))
 		if tok == "" {
-			return None, fmt.Errorf("empty category in -diag %q (valid: all, req, elastic, lifecycle, vulkan, off)", spec)
+			return None, fmt.Errorf("empty category in -diag %q (valid: all, req, elastic, lifecycle, off)", spec)
 		}
 		switch tok {
 		case "off", "none":
@@ -83,11 +81,8 @@ func Parse(spec string) (Category, error) {
 		case "lifecycle":
 			mask |= Lifecycle
 			sawOn = true
-		case "vulkan":
-			mask |= Vulkan
-			sawOn = true
 		default:
-			return None, fmt.Errorf("unknown -diag category %q (valid: all, req, elastic, lifecycle, vulkan, off)", tok)
+			return None, fmt.Errorf("unknown -diag category %q (valid: all, req, elastic, lifecycle, off)", tok)
 		}
 	}
 	if sawOff && sawOn {
@@ -117,9 +112,6 @@ func (c Category) String() string {
 	}
 	if c&Lifecycle != 0 {
 		names = append(names, "lifecycle")
-	}
-	if c&Vulkan != 0 {
-		names = append(names, "vulkan")
 	}
 	return strings.Join(names, ",")
 }
