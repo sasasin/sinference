@@ -563,85 +563,113 @@ func DequantQ6_KToInt8Spec(per256 bool) rdna4.KernelSpec {
 	return dequantQ6_KToInt8IRSpec(false)
 }
 
+type dequantQ6RowCtx struct {
+	b       *ir.Builder
+	rowPtr  ir.Val
+	qhPlane ir.Val
+	scPlane ir.Val
+	dPlane  ir.Val
+	qlSub   ir.Val
+	qhSub   ir.Val
+	scSub   ir.Val
+	isHiNib ir.Val
+	qhShift ir.Val
+}
+
+func (c dequantQ6RowCtx) decodeElem(blk ir.Val) ir.Val {
+	b := c.b
+	blk64 := b.U32ToU64(blk)
+	d := b.UnpackFP16Low(b.LoadUnalignedU16(b.IAddU64(c.dPlane, b.ShlU64(blk64, b.ConstU32(1))), b.ConstU32(0)))
+	qlB := b.LoadU8(b.IAddU64(c.rowPtr, b.ShlU64(blk64, b.ConstU32(7))), c.qlSub)
+	loNib := b.Select(c.isHiNib, b.Shr(qlB, b.ConstU32(4)), b.BitAnd(qlB, b.ConstU32(0x0F)))
+	qhB := b.LoadU8(b.IAddU64(c.qhPlane, b.ShlU64(blk64, b.ConstU32(6))), c.qhSub)
+	qhBits := b.BitAnd(b.Shr(qhB, c.qhShift), b.ConstU32(3))
+	qVal := b.FSub(b.U32ToF32(b.BitOr(loNib, b.Shl(qhBits, b.ConstU32(4)))), b.ConstF32(32.0))
+	sc := b.S32ToF32(b.LoadS8(b.IAddU64(c.scPlane, b.ShlU64(blk64, b.ConstU32(4))), c.scSub))
+	return b.FMul(b.FMul(d, sc), qVal)
+}
+
+func emitDequantQ6Per256(b *ir.Builder) {
+	blk := b.WGIdX()
+	row := b.WGIdY()
+	lane := b.SubLane()
+	rows := b.ArgU32(24)
+	cols := b.ArgU32(28)
+
+	nb256 := b.Shr(cols, b.ConstU32(8))
+	rowBase := b.IMulU64(b.IMulU64(b.U32ToU64(row), b.U32ToU64(nb256)), b.ConstU64(210))
+	blk64 := b.U32ToU64(blk)
+	nb64 := b.U32ToU64(nb256)
+
+	b.If(b.ULt(row, rows), func() {
+		rowPtr := b.IAddU64(b.ArgU64(0), rowBase)
+		dst := b.ArgU64(8)
+		scAddr := b.ArgU64(16)
+		qlBase := b.IAddU64(rowPtr, b.ShlU64(blk64, b.ConstU32(7)))
+		qhBase := b.IAddU64(rowPtr, b.IAddU64(b.ShlU64(nb64, b.ConstU32(7)), b.ShlU64(blk64, b.ConstU32(6))))
+		scBase := b.IAddU64(rowPtr, b.IAddU64(b.IMulU64(nb64, b.ConstU64(192)), b.ShlU64(blk64, b.ConstU32(4))))
+		dBase := b.IAddU64(rowPtr, b.IAddU64(b.IMulU64(nb64, b.ConstU64(208)), b.ShlU64(blk64, b.ConstU32(1))))
+
+		d := b.UnpackFP16Low(b.LoadUnalignedU16(dBase, b.ConstU32(0)))
+		is := b.Shr(lane, b.ConstU32(4))
+		qlOff := b.BitOr(b.Shl(b.BitAnd(lane, b.ConstU32(28)), b.ConstU32(2)), b.BitAnd(lane, b.ConstU32(3)))
+		qhOff := b.BitOr(b.Shl(b.BitAnd(lane, b.ConstU32(28)), b.ConstU32(1)), b.BitAnd(lane, b.ConstU32(3)))
+
+		var vf [8]ir.Val
+		for half := range uint32(2) {
+			ql0 := b.LoadU8(qlBase, b.IAdd(b.ConstU32(half*8), qlOff))
+			ql1 := b.LoadU8(qlBase, b.IAdd(b.ConstU32(half*8+4), qlOff))
+			qhB := b.LoadU8(qhBase, b.IAdd(b.ConstU32(half*4), qhOff))
+			for q := range uint32(4) {
+				qlB := ql0
+				if (q & 1) == 1 {
+					qlB = ql1
+				}
+				loNib := b.BitAnd(qlB, b.ConstU32(0x0F))
+				if q >= 2 {
+					loNib = b.Shr(qlB, b.ConstU32(4))
+				}
+				qhBits := b.BitAnd(b.Shr(qhB, b.ConstU32(q*2)), b.ConstU32(3))
+				qVal := b.FSub(b.U32ToF32(b.BitOr(loNib, b.Shl(qhBits, b.ConstU32(4)))), b.ConstF32(32.0))
+				scOff := b.IAdd(b.ConstU32(half*8+q), b.Shl(is, b.ConstU32(2)))
+				sc := b.S32ToF32(b.LoadS8(scBase, scOff))
+				vf[half*4+q] = b.FMul(b.FMul(d, sc), qVal)
+			}
+		}
+
+		m0 := b.FMax(b.FMax(b.FAbs(vf[0]), b.FAbs(vf[1])), b.FMax(b.FAbs(vf[2]), b.FAbs(vf[3])))
+		m1 := b.FMax(b.FMax(b.FAbs(vf[4]), b.FAbs(vf[5])), b.FMax(b.FAbs(vf[6]), b.FAbs(vf[7])))
+		maxAbs := b.SubgroupFMax(b.FMax(m0, m1))
+
+		cf127 := b.ConstF32(127.0)
+		cfNeg127 := b.ConstF32(-127.0)
+		scOut := b.FMul(maxAbs, b.ConstF32(1.0/127.0))
+		invSc := b.Select(b.FGt(maxAbs, b.ConstF32(1e-30)), b.FDiv(cf127, maxAbs), b.ConstF32(0))
+		b.If(b.IEq(lane, b.ConstU32(0)), func() {
+			b.StoreF32(scAddr, b.IAdd(b.IMul(row, nb256), blk), scOut)
+		})
+
+		dstBase := b.IAdd(b.IMul(row, b.Shr(cols, b.ConstU32(2))), b.Shl(blk, b.ConstU32(6)))
+		isPackLeader := b.IEq(b.BitAnd(lane, b.ConstU32(3)), b.ConstU32(0))
+		packCol := b.Shr(lane, b.ConstU32(2))
+		cFF := b.ConstU32(0xFF)
+		for idx := range uint32(8) {
+			q0 := b.BitAnd(b.BitcastU32(f32ToClampedS8(b, b.FMul(vf[idx], invSc), cfNeg127, cf127)), cFF)
+			pk := b.BitOr(
+				b.BitOr(q0, b.Shl(b.SubgroupShuffleXor(q0, b.ConstU32(1)), b.ConstU32(8))),
+				b.BitOr(b.Shl(b.SubgroupShuffleXor(q0, b.ConstU32(2)), b.ConstU32(16)), b.Shl(b.SubgroupShuffleXor(q0, b.ConstU32(3)), b.ConstU32(24))),
+			)
+			b.If(isPackLeader, func() {
+				b.StoreU32(dst, b.IAdd(dstBase, b.IAdd(b.ConstU32(idx*8), packCol)), pk)
+			})
+		}
+	})
+}
+
 func dequantQ6_KToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 	if per256 {
 		b := ir.NewBuilder("DequantQ6S8256", 32, 32)
-		blk := b.WGIdX()
-		row := b.WGIdY()
-		lane := b.SubLane()
-		rows := b.ArgU32(24)
-		cols := b.ArgU32(28)
-
-		nb256 := b.Shr(cols, b.ConstU32(8))
-		rowBase := b.IMulU64(b.IMulU64(b.U32ToU64(row), b.U32ToU64(nb256)), b.ConstU64(210))
-		blk64 := b.U32ToU64(blk)
-		nb64 := b.U32ToU64(nb256)
-
-		b.If(b.ULt(row, rows), func() {
-			rowPtr := b.IAddU64(b.ArgU64(0), rowBase)
-			dst := b.ArgU64(8)
-			scAddr := b.ArgU64(16)
-			qlBase := b.IAddU64(rowPtr, b.ShlU64(blk64, b.ConstU32(7)))
-			qhBase := b.IAddU64(rowPtr, b.IAddU64(b.ShlU64(nb64, b.ConstU32(7)), b.ShlU64(blk64, b.ConstU32(6))))
-			scBase := b.IAddU64(rowPtr, b.IAddU64(b.IMulU64(nb64, b.ConstU64(192)), b.ShlU64(blk64, b.ConstU32(4))))
-			dBase := b.IAddU64(rowPtr, b.IAddU64(b.IMulU64(nb64, b.ConstU64(208)), b.ShlU64(blk64, b.ConstU32(1))))
-
-			d := b.UnpackFP16Low(b.LoadUnalignedU16(dBase, b.ConstU32(0)))
-			is := b.Shr(lane, b.ConstU32(4))
-			qlOff := b.BitOr(b.Shl(b.BitAnd(lane, b.ConstU32(28)), b.ConstU32(2)), b.BitAnd(lane, b.ConstU32(3)))
-			qhOff := b.BitOr(b.Shl(b.BitAnd(lane, b.ConstU32(28)), b.ConstU32(1)), b.BitAnd(lane, b.ConstU32(3)))
-
-			var vf [8]ir.Val
-			for half := range uint32(2) {
-				ql0 := b.LoadU8(qlBase, b.IAdd(b.ConstU32(half*8), qlOff))
-				ql1 := b.LoadU8(qlBase, b.IAdd(b.ConstU32(half*8+4), qlOff))
-				qhB := b.LoadU8(qhBase, b.IAdd(b.ConstU32(half*4), qhOff))
-				for q := range uint32(4) {
-					qlB := ql0
-					if (q & 1) == 1 {
-						qlB = ql1
-					}
-					var loNib ir.Val
-					if q >= 2 {
-						loNib = b.Shr(qlB, b.ConstU32(4))
-					} else {
-						loNib = b.BitAnd(qlB, b.ConstU32(0x0F))
-					}
-					qhBits := b.BitAnd(b.Shr(qhB, b.ConstU32(q*2)), b.ConstU32(3))
-					qVal := b.FSub(b.U32ToF32(b.BitOr(loNib, b.Shl(qhBits, b.ConstU32(4)))), b.ConstF32(32.0))
-					scOff := b.IAdd(b.ConstU32(half*8+q), b.Shl(is, b.ConstU32(2)))
-					sc := b.S32ToF32(b.LoadS8(scBase, scOff))
-					vf[half*4+q] = b.FMul(b.FMul(d, sc), qVal)
-				}
-			}
-
-			m0 := b.FMax(b.FMax(b.FAbs(vf[0]), b.FAbs(vf[1])), b.FMax(b.FAbs(vf[2]), b.FAbs(vf[3])))
-			m1 := b.FMax(b.FMax(b.FAbs(vf[4]), b.FAbs(vf[5])), b.FMax(b.FAbs(vf[6]), b.FAbs(vf[7])))
-			maxAbs := b.SubgroupFMax(b.FMax(m0, m1))
-
-			cf127 := b.ConstF32(127.0)
-			cfNeg127 := b.ConstF32(-127.0)
-			scOut := b.FMul(maxAbs, b.ConstF32(1.0/127.0))
-			invSc := b.Select(b.FGt(maxAbs, b.ConstF32(1e-30)), b.FDiv(cf127, maxAbs), b.ConstF32(0))
-			b.If(b.IEq(lane, b.ConstU32(0)), func() {
-				b.StoreF32(scAddr, b.IAdd(b.IMul(row, nb256), blk), scOut)
-			})
-
-			dstBase := b.IAdd(b.IMul(row, b.Shr(cols, b.ConstU32(2))), b.Shl(blk, b.ConstU32(6)))
-			isPackLeader := b.IEq(b.BitAnd(lane, b.ConstU32(3)), b.ConstU32(0))
-			packCol := b.Shr(lane, b.ConstU32(2))
-			cFF := b.ConstU32(0xFF)
-			for idx := range uint32(8) {
-				q0 := b.BitAnd(b.BitcastU32(f32ToClampedS8(b, b.FMul(vf[idx], invSc), cfNeg127, cf127)), cFF)
-				pk := b.BitOr(
-					b.BitOr(q0, b.Shl(b.SubgroupShuffleXor(q0, b.ConstU32(1)), b.ConstU32(8))),
-					b.BitOr(b.Shl(b.SubgroupShuffleXor(q0, b.ConstU32(2)), b.ConstU32(16)), b.Shl(b.SubgroupShuffleXor(q0, b.ConstU32(3)), b.ConstU32(24))),
-				)
-				b.If(isPackLeader, func() {
-					b.StoreU32(dst, b.IAdd(dstBase, b.IAdd(b.ConstU32(idx*8), packCol)), pk)
-				})
-			}
-		})
+		emitDequantQ6Per256(b)
 		return mustCompile(b)
 	}
 
@@ -678,17 +706,11 @@ func dequantQ6_KToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 		scAddr := b.ArgU64(16)
 		dstRowOff := b.IMul(row, cols)
 
-		decodeElem := func(blk ir.Val) ir.Val {
-			blk64 := b.U32ToU64(blk)
-			d := b.UnpackFP16Low(b.LoadUnalignedU16(b.IAddU64(dPlane, b.ShlU64(blk64, b.ConstU32(1))), b.ConstU32(0)))
-			qlB := b.LoadU8(b.IAddU64(rowPtr, b.ShlU64(blk64, b.ConstU32(7))), qlSub)
-			loNib := b.Select(isHiNib, b.Shr(qlB, b.ConstU32(4)), b.BitAnd(qlB, b.ConstU32(0x0F)))
-			qhB := b.LoadU8(b.IAddU64(qhPlane, b.ShlU64(blk64, b.ConstU32(6))), qhSub)
-			qhBits := b.BitAnd(b.Shr(qhB, qhShift), b.ConstU32(3))
-			qVal := b.FSub(b.U32ToF32(b.BitOr(loNib, b.Shl(qhBits, b.ConstU32(4)))), b.ConstF32(32.0))
-			sc := b.S32ToF32(b.LoadS8(b.IAddU64(scPlane, b.ShlU64(blk64, b.ConstU32(4))), scSub))
-			return b.FMul(b.FMul(d, sc), qVal)
+		rc := dequantQ6RowCtx{
+			b: b, rowPtr: rowPtr, qhPlane: qhPlane, scPlane: scPlane, dPlane: dPlane,
+			qlSub: qlSub, qhSub: qhSub, scSub: scSub, isHiNib: isHiNib, qhShift: qhShift,
 		}
+		decodeElem := rc.decodeElem
 
 		maxPart := b.ForU32Accum(b.ConstU32(0), nb256, b.ConstU32(1), b.ConstF32(0), func(blk, curMax ir.Val) ir.Val {
 			return b.FMax(curMax, b.FAbs(decodeElem(blk)))
@@ -724,310 +746,4 @@ func dequantQ6_KToInt8IRSpec(per256 bool) rdna4.KernelSpec {
 // =========================================================================
 func GemmS8Coop128x128Spec(per256 bool) rdna4.KernelSpec {
 	return BuildGemmS8ProdSpec(per256)
-}
-
-// =========================================================================
-// 13. GemmFP16Coop128x128Spec (F32 X x FP16/F32 W -> F32 Y, 128x128x32 WMMA FP16)
-// Grid = (ceil(N/128), ceil(M/128), 1), localX = 256.
-// =========================================================================
-func GemmFP16Coop128x128Spec(wIsF32 bool) rdna4.KernelSpec {
-	name := "GemmFP16_128x128"
-	if wIsF32 {
-		name = "GemmFP16_128x128_F32W"
-	}
-	b := ir.NewBuilder(name, 256, 64)
-	// LDS: 128 rows x 20 u32 (= 40 FP16 = 80 B/row, bank-conflict free!) = 10,240 B each
-	smemA := b.DeclareShared(ir.TU32, 128*20)
-	smemB := b.DeclareShared(ir.TU32, 128*20)
-
-	xAddr := b.ArgU64(0)
-	wAddr := b.ArgU64(8)
-	yAddr := b.ArgU64(16)
-	M := b.ArgU32(40)
-	N := b.ArgU32(44)
-	K := b.ArgU32(48)
-	gScale := b.ArgF32(52)
-	flags := b.ArgU32(56)
-
-	gridN := b.Shr(b.IAdd(N, b.ConstU32(127)), b.ConstU32(7))
-	gridM := b.Shr(b.IAdd(M, b.ConstU32(127)), b.ConstU32(7))
-	pid := b.IAdd(b.IMul(b.WGIdY(), gridN), b.WGIdX())
-	numInGrp := b.Shl(gridN, b.ConstU32(3))
-	grpID := b.UDiv(pid, numInGrp)
-	firstM := b.Shl(grpID, b.ConstU32(3))
-	remM := b.ISub(gridM, firstM)
-	grpSizeM := b.Select(b.ULt(remM, b.ConstU32(8)), remM, b.ConstU32(8))
-	inGrp := b.ISub(pid, b.IMul(grpID, numInGrp))
-	wgM := b.IAdd(firstM, b.UMod(inGrp, grpSizeM))
-	wgN := b.UDiv(inGrp, grpSizeM)
-
-	lid := b.LocalIdx()
-	lane := b.SubLane()
-	subID := b.WaveId()
-	subM := b.Shr(subID, b.ConstU32(2))
-	subN := b.BitAnd(subID, b.ConstU32(3))
-	subMInWG := b.Shl(subM, b.ConstU32(6))
-	subNInWG := b.Shl(subN, b.ConstU32(5))
-	tileMBase := b.Shl(wgM, b.ConstU32(7))
-	tileNBase := b.Shl(wgN, b.ConstU32(7))
-
-	var vC [8]ir.LocalVar
-	for i := range 8 {
-		vC[i] = b.DeclareLocal(ir.TMatC_F32, b.WMMAZero(ir.TMatC_F32))
-	}
-
-	// Each of 256 threads loads 8 rows x 2 FP16s = 16 FP16s -> 128 x 32 tile = 4096 FP16s!
-	// Better: 128 rows x 16 pairs (u32) = 2048 u32s -> 8 u32s per thread (256 * 8 = 2048)!
-	// Map: ldColPair = lid & 15 (0..15 -> 32 FP16s), ldRowBase = lid >> 4 (0..15), step +16 (8 iters)
-	ldColPair := b.BitAnd(lid, b.ConstU32(15)) // 0..15 (pair index within 32 K-elems)
-	ldRowBase := b.Shr(lid, b.ConstU32(4))     // 0..15
-	lo := b.ConstF32(-65000.0)
-	hi := b.ConstF32(65000.0)
-	s40 := b.ConstU32(40) // 40 FP16s per LDS row
-
-	b.ForU32(b.ConstU32(0), K, b.ConstU32(32), func(kBase ir.Val) {
-		kCol0 := b.IAdd(kBase, b.Shl(ldColPair, b.ConstU32(1)))
-		kInBounds := b.ULt(kCol0, K)
-		for ri := range uint32(8) {
-			lr := b.IAdd(ldRowBase, b.ConstU32(ri*16))
-			smIdx := b.IAdd(b.IMul(lr, b.ConstU32(20)), ldColPair)
-
-			// Load X[tileMBase+lr, kCol0..kCol0+1] F32 -> packed FP16
-			mg := b.IAdd(tileMBase, lr)
-			xPack := b.DeclareLocal(ir.TU32, b.ConstU32(0))
-			b.If(b.LogAnd(b.ULt(mg, M), kInBounds), func() {
-				idx0 := b.IAdd(b.IMul(mg, K), kCol0)
-				f0 := b.FClamp(b.LoadF32(xAddr, idx0), lo, hi)
-				f1 := b.FClamp(b.LoadF32(xAddr, b.IAdd(idx0, b.ConstU32(1))), lo, hi)
-				b.StoreLocal(xPack, b.PackHalf2x16(f0, f1))
-			})
-			b.StoreShared(smemA, smIdx, b.LoadLocal(xPack))
-
-			// Load W[tileNBase+lr, kCol0..kCol0+1] (FP16 or F32) -> packed FP16
-			ng := b.IAdd(tileNBase, lr)
-			wPack := b.DeclareLocal(ir.TU32, b.ConstU32(0))
-			b.If(b.LogAnd(b.ULt(ng, N), kInBounds), func() {
-				if wIsF32 {
-					idx0 := b.IAdd(b.IMul(ng, K), kCol0)
-					f0 := b.FClamp(b.LoadF32(wAddr, idx0), lo, hi)
-					f1 := b.FClamp(b.LoadF32(wAddr, b.IAdd(idx0, b.ConstU32(1))), lo, hi)
-					b.StoreLocal(wPack, b.PackHalf2x16(f0, f1))
-				} else {
-					pairIdx := b.IAdd(b.IMul(ng, b.Shr(K, b.ConstU32(1))), b.Shr(kCol0, b.ConstU32(1)))
-					b.StoreLocal(wPack, b.LoadU32(wAddr, pairIdx))
-				}
-			})
-			b.StoreShared(smemB, smIdx, b.LoadLocal(wPack))
-		}
-		b.WorkgroupBarrier()
-
-		for ks := range uint32(2) {
-			kElemOff := b.ConstU32(ks * 16)
-			var mB [2]ir.Val
-			for hn := range uint32(2) {
-				bRow := b.IAdd(subNInWG, b.ConstU32(hn*16))
-				mB[hn] = b.WMMALoadShared(ir.TMatB_F16, smemB, b.IAdd(b.IMul(bRow, s40), kElemOff), s40, ir.WMMAColMajor)
-			}
-			for hm := range uint32(4) {
-				aRow := b.IAdd(subMInWG, b.ConstU32(hm*16))
-				mA := b.WMMALoadShared(ir.TMatA_F16, smemA, b.IAdd(b.IMul(aRow, s40), kElemOff), s40, ir.WMMARowMajor)
-				for hn := range uint32(2) {
-					ci := hm*2 + hn
-					b.StoreLocal(vC[ci], b.WMMAMulAdd(mA, mB[hn], b.LoadLocal(vC[ci])))
-				}
-			}
-		}
-		b.WorkgroupBarrier()
-	})
-
-	rnLane := b.BitAnd(lane, b.ConstU32(15))
-	rmBase := b.Shl(b.Shr(lane, b.ConstU32(4)), b.ConstU32(3))
-	isAccum := b.INe(b.BitAnd(flags, b.ConstU32(1)), b.ConstU32(0))
-	isSiLU := b.INe(b.BitAnd(flags, b.ConstU32(2)), b.ConstU32(0))
-	isOutF16 := b.INe(b.BitAnd(flags, b.ConstU32(4)), b.ConstU32(0))
-
-	for hm := range uint32(4) {
-		for hn := range uint32(2) {
-			ci := hm*2 + hn
-			gCol := b.IAdd(tileNBase, b.IAdd(subNInWG, b.IAdd(b.ConstU32(hn*16), rnLane)))
-			mat := b.LoadLocal(vC[ci])
-			b.If(b.ULt(gCol, N), func() {
-				for e := range uint32(8) {
-					gRow := b.IAdd(tileMBase, b.IAdd(subMInWG, b.IAdd(b.ConstU32(hm*16+e), rmBase)))
-					b.If(b.ULt(gRow, M), func() {
-						val := b.FMul(b.WMMAExtract(mat, e), gScale)
-						val = b.Select(isSiLU, b.SiLU(b.FMul(val, b.ConstF32(0.25))), val)
-						yIdx := b.IAdd(b.IMul(gRow, N), gCol)
-						b.IfElse(isOutF16, func() {
-							b.StoreU16(yAddr, yIdx, b.PackHalf2x16(val, b.ConstF32(0)))
-						}, func() {
-							b.IfElse(isAccum, func() {
-								b.StoreF32(yAddr, yIdx, b.FAdd(b.LoadF32(yAddr, yIdx), val))
-							}, func() {
-								b.StoreF32(yAddr, yIdx, val, ir.MemNT)
-							})
-						})
-					})
-				}
-			})
-		}
-	}
-	return mustCompile(b)
-}
-
-// =========================================================================
-// 14. GemmFP16F16XF32OutSpec (FP16 X x FP16 W -> F32 Y, PrefillGemmF16XPushConst)
-// Grid = (ceil(N/128), ceil(M/128), 1), localX = 256.
-// =========================================================================
-func GemmFP16F16XF32OutSpec() rdna4.KernelSpec {
-	return BuildGemmFP16F16X128x128RawSpec()
-}
-
-func gemmFP16F16XF32OutIRSpec() rdna4.KernelSpec {
-	b := ir.NewBuilder("GemmFP16_F16X_128x128", 256, 64)
-	smemA := b.DeclareShared(ir.TU32, 128*20)
-	smemB := b.DeclareShared(ir.TU32, 128*20)
-
-	xAddr := b.ArgU64(0)
-	wAddr := b.ArgU64(8)
-	yAddr := b.ArgU64(16)
-	y2Addr := b.ArgU64(24)
-	M := b.ArgU32(32)
-	N := b.ArgU32(36)
-	K := b.ArgU32(40)
-	gScale := b.ArgF32(44)
-	flags := b.ArgU32(48)
-
-	gridN := b.Shr(b.IAdd(N, b.ConstU32(127)), b.ConstU32(7))
-	gridM := b.Shr(b.IAdd(M, b.ConstU32(127)), b.ConstU32(7))
-	pid := b.IAdd(b.IMul(b.WGIdY(), gridN), b.WGIdX())
-	numInGrp := b.Shl(gridN, b.ConstU32(3))
-	grpID := b.UDiv(pid, numInGrp)
-	firstM := b.Shl(grpID, b.ConstU32(3))
-	remM := b.ISub(gridM, firstM)
-	grpSizeM := b.Select(b.ULt(remM, b.ConstU32(8)), remM, b.ConstU32(8))
-	inGrp := b.ISub(pid, b.IMul(grpID, numInGrp))
-	wgM := b.IAdd(firstM, b.UMod(inGrp, grpSizeM))
-	wgN := b.UDiv(inGrp, grpSizeM)
-
-	lid := b.LocalIdx()
-	lane := b.SubLane()
-	subID := b.WaveId()
-	subM := b.Shr(subID, b.ConstU32(2))
-	subN := b.BitAnd(subID, b.ConstU32(3))
-	subMInWG := b.Shl(subM, b.ConstU32(6))
-	subNInWG := b.Shl(subN, b.ConstU32(5))
-	tileMBase := b.Shl(wgM, b.ConstU32(7))
-	tileNBase := b.Shl(wgN, b.ConstU32(7))
-
-	var vC [8]ir.LocalVar
-	for i := range 8 {
-		vC[i] = b.DeclareLocal(ir.TMatC_F32, b.WMMAZero(ir.TMatC_F32))
-	}
-
-	// 128 rows x 32 FP16s = 128 x 4 uvec4 = 512 uvec4 -> 2 uvec4 per thread (256 threads)!
-	ldRow0 := b.Shr(lid, b.ConstU32(2))       // 0..63
-	ldColV4 := b.BitAnd(lid, b.ConstU32(3))   // 0..3 (each uvec4 = 8 FP16s = 4 u32)
-	ldColU32 := b.Shl(ldColV4, b.ConstU32(2)) // 0, 4, 8, 12
-	kV8 := b.Shr(K, b.ConstU32(3))
-	s40 := b.ConstU32(40)
-
-	storeV4 := func(arr ir.SharedArray, u32Off, v4 ir.Val) {
-		for wi := range uint32(4) {
-			b.StoreShared(arr, b.IAdd(u32Off, b.ConstU32(wi)), b.Extract(v4, wi))
-		}
-	}
-
-	b.ForU32(b.ConstU32(0), K, b.ConstU32(32), func(kBase ir.Val) {
-		kOffV8 := b.IAdd(b.Shr(kBase, b.ConstU32(3)), ldColV4)
-		for r := range uint32(2) {
-			lr := ldRow0
-			if r == 1 {
-				lr = b.IAdd(ldRow0, b.ConstU32(64))
-			}
-			smOff := b.IAdd(b.IMul(lr, b.ConstU32(20)), ldColU32)
-			mg := b.IAdd(tileMBase, lr)
-			ng := b.IAdd(tileNBase, lr)
-			xv := b.DeclareLocal(ir.TVec4U32, b.ConstructVec4U32(b.ConstU32(0), b.ConstU32(0), b.ConstU32(0), b.ConstU32(0)))
-			wv := b.DeclareLocal(ir.TVec4U32, b.ConstructVec4U32(b.ConstU32(0), b.ConstU32(0), b.ConstU32(0), b.ConstU32(0)))
-			b.If(b.ULt(mg, M), func() {
-				b.StoreLocal(xv, b.LoadVec4U32(xAddr, b.IAdd(b.IMul(mg, kV8), kOffV8)))
-			})
-			b.If(b.ULt(ng, N), func() {
-				b.StoreLocal(wv, b.LoadVec4U32(wAddr, b.IAdd(b.IMul(ng, kV8), kOffV8)))
-			})
-			storeV4(smemA, smOff, b.LoadLocal(xv))
-			storeV4(smemB, smOff, b.LoadLocal(wv))
-		}
-		b.WorkgroupBarrier()
-
-		for ks := range uint32(2) {
-			kElemOff := b.ConstU32(ks * 16)
-			var mB [2]ir.Val
-			for hn := range uint32(2) {
-				bRow := b.IAdd(subNInWG, b.ConstU32(hn*16))
-				mB[hn] = b.WMMALoadShared(ir.TMatB_F16, smemB, b.IAdd(b.IMul(bRow, s40), kElemOff), s40, ir.WMMAColMajor)
-			}
-			for hm := range uint32(4) {
-				aRow := b.IAdd(subMInWG, b.ConstU32(hm*16))
-				mA := b.WMMALoadShared(ir.TMatA_F16, smemA, b.IAdd(b.IMul(aRow, s40), kElemOff), s40, ir.WMMARowMajor)
-				for hn := range uint32(2) {
-					ci := hm*2 + hn
-					b.StoreLocal(vC[ci], b.WMMAMulAdd(mA, mB[hn], b.LoadLocal(vC[ci])))
-				}
-			}
-		}
-		b.WorkgroupBarrier()
-	})
-
-	rnLane := b.BitAnd(lane, b.ConstU32(15))
-	rmBase := b.Shl(b.Shr(lane, b.ConstU32(4)), b.ConstU32(3))
-	isAccum := b.INe(b.BitAnd(flags, b.ConstU32(1)), b.ConstU32(0))
-	isSiLU := b.INe(b.BitAnd(flags, b.ConstU32(2)), b.ConstU32(0))
-	isOutF16 := b.INe(b.BitAnd(flags, b.ConstU32(4)), b.ConstU32(0))
-	hasRowSc := b.INe(b.BitAnd(flags, b.ConstU32(16)), b.ConstU32(0))
-	isSplit48 := b.INe(b.BitAnd(flags, b.ConstU32(32)), b.ConstU32(0))
-	c48 := b.ConstU32(48)
-
-	for hm := range uint32(4) {
-		for hn := range uint32(2) {
-			ci := hm*2 + hn
-			gCol := b.IAdd(tileNBase, b.IAdd(subNInWG, b.IAdd(b.ConstU32(hn*16), rnLane)))
-			mat := b.LoadLocal(vC[ci])
-			b.If(b.ULt(gCol, N), func() {
-				isHi48 := b.UGe(gCol, c48)
-				nHi := b.ISub(gCol, c48)
-				for e := range uint32(8) {
-					gRow := b.IAdd(tileMBase, b.IAdd(subMInWG, b.IAdd(b.ConstU32(hm*16+e), rmBase)))
-					b.If(b.ULt(gRow, M), func() {
-						val := b.FMul(b.WMMAExtract(mat, e), gScale)
-						val = b.Select(isSiLU, b.SiLU(b.FMul(val, b.ConstF32(0.25))), val)
-						b.IfElse(isSplit48, func() {
-							b.IfElse(isHi48, func() {
-								b.StoreF32(y2Addr, b.IAdd(b.IMul(gRow, c48), nHi), val)
-							}, func() {
-								b.StoreF32(yAddr, b.IAdd(b.IMul(gRow, c48), gCol), val)
-							})
-						}, func() {
-							yIdx := b.IAdd(b.IMul(gRow, N), gCol)
-							b.IfElse(isOutF16, func() {
-								b.StoreU16(yAddr, yIdx, b.PackHalf2x16(val, b.ConstF32(0)))
-							}, func() {
-								b.IfElse(hasRowSc, func() {
-									b.StoreF32(yAddr, yIdx, b.FMul(val, b.LoadF32(y2Addr, gRow)), ir.MemNT)
-								}, func() {
-									b.IfElse(isAccum, func() {
-										b.StoreF32(yAddr, yIdx, b.FAdd(b.LoadF32(yAddr, yIdx), val))
-									}, func() {
-										b.StoreF32(yAddr, yIdx, val, ir.MemNT)
-									})
-								})
-							})
-						})
-					})
-				}
-			})
-		}
-	}
-	return mustCompile(b)
 }
