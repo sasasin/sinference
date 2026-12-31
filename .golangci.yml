@@ -24,7 +24,28 @@ linters:
     - misspell
     - gocritic
     - revive
+    - funlen
+    - gocyclo
+    - gocognit
+    - nestif
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - funlen
+          - gocyclo
+          - gocognit
+          - nestif
   settings:
+    funlen:
+      lines: 120
+      statements: -1
+    gocyclo:
+      min-complexity: 26
+    gocognit:
+      min-complexity: 26
+    nestif:
+      min-complexity: 5
     staticcheck:
       checks:
         - "SA*"

@@ -383,18 +383,21 @@ func (ac *AdaptiveCache) batchReadyLocked(b *pendingAdaptBatch) bool {
 			return false
 		}
 	}
-	if !b.subErr {
-		if b.sdmaSig != nil {
-			if b.sdmaSig.LoadAcquire() != 0 {
-				return false
-			}
-			b.sdmaSig = nil
-		} else if b.sigVal != 0 {
-			if err := ac.hsaCtx.WaitTimeline(ac.sem, b.sigVal, 0); err != nil {
-				return false
-			}
-			b.sigVal = 0
+	if b.subErr {
+		return true
+	}
+	if b.sdmaSig != nil {
+		if b.sdmaSig.LoadAcquire() != 0 {
+			return false
 		}
+		b.sdmaSig = nil
+		return true
+	}
+	if b.sigVal != 0 {
+		if err := ac.hsaCtx.WaitTimeline(ac.sem, b.sigVal, 0); err != nil {
+			return false
+		}
+		b.sigVal = 0
 	}
 	return true
 }

@@ -309,82 +309,162 @@ func exceedsFuncLimits(fm funcMetrics) bool {
 		fm.Params > MaxParams
 }
 
-func checkStructuralLimits(root string, fileBaselines map[string]int, funcBaselines map[string]funcBaseline) ([]string, error) {
+func checkStructuralLimits(root string) ([]string, error) {
 	snap, err := collectQualitySnapshot(root)
 	if err != nil {
 		return nil, err
 	}
-	violations := checkFileLineLimits(snap.FileLines, fileBaselines)
-	violations = append(violations, checkFuncQualityLimits(snap.Funcs, funcBaselines)...)
+	violations := checkFileLineLimits(snap.FileLines)
+	violations = append(violations, checkFuncQualityLimits(snap.Funcs)...)
 	sort.Strings(violations)
 	return violations, nil
 }
 
-func checkFileLineLimits(fileLines, fileBaselines map[string]int) []string {
+func checkFileLineLimits(fileLines map[string]int) []string {
 	var violations []string
 	for rel, lines := range fileLines {
-		base, hasBase := fileBaselines[rel]
-		if !hasBase {
-			if lines > MaxFileLines {
-				violations = append(violations, fmt.Sprintf("%s: file lines %d > %d", rel, lines, MaxFileLines))
-			}
-			continue
-		}
-		if lines > base {
-			violations = append(violations, fmt.Sprintf("%s: file lines %d > baseline %d", rel, lines, base))
-		}
-		if lines <= MaxFileLines {
-			violations = append(violations, fmt.Sprintf("%s: file lines %d <= %d (remove stale baseline %d)", rel, lines, MaxFileLines, base))
-		}
-	}
-	for rel, base := range fileBaselines {
-		if _, exists := fileLines[rel]; !exists {
-			violations = append(violations, fmt.Sprintf("%s: stale file baseline %d (file missing)", rel, base))
+		if lines > MaxFileLines {
+			violations = append(violations, fmt.Sprintf("%s: file lines %d > %d", rel, lines, MaxFileLines))
 		}
 	}
 	return violations
 }
 
-func checkFuncQualityLimits(funcs map[string]funcMetrics, funcBaselines map[string]funcBaseline) []string {
+func checkFuncQualityLimits(funcs map[string]funcMetrics) []string {
 	var violations []string
 	for key, fm := range funcs {
-		base, hasBase := funcBaselines[key]
-		if !hasBase {
-			if exceedsFuncLimits(fm) {
-				violations = append(violations, fmt.Sprintf(
-					"%s:%d: %s exceeds target (L=%d/%d C=%d/%d Co=%d/%d D=%d/%d P=%d/%d)",
-					fm.File, fm.Line, key,
-					fm.Lines, MaxFuncLines, fm.Cyclo, MaxCyclo, fm.Cognit, MaxCognit, fm.Depth, MaxNestDepth, fm.Params, MaxParams,
-				))
-			}
-			continue
-		}
-		if !exceedsFuncLimits(fm) {
-			violations = append(violations, fmt.Sprintf("%s: now within all target limits (remove stale baseline)", key))
-			continue
-		}
-		if fm.Lines > max(base.Lines, MaxFuncLines) ||
-			fm.Cyclo > max(base.Cyclo, MaxCyclo) ||
-			fm.Cognit > max(base.Cognit, MaxCognit) ||
-			fm.Depth > max(base.Depth, MaxNestDepth) ||
-			fm.Params > max(base.Params, MaxParams) {
+		if exceedsFuncLimits(fm) {
 			violations = append(violations, fmt.Sprintf(
-				"%s:%d: regressed above baseline (L=%d/%d C=%d/%d Co=%d/%d D=%d/%d P=%d/%d)",
-				fm.File, fm.Line,
-				fm.Lines, max(base.Lines, MaxFuncLines),
-				fm.Cyclo, max(base.Cyclo, MaxCyclo),
-				fm.Cognit, max(base.Cognit, MaxCognit),
-				fm.Depth, max(base.Depth, MaxNestDepth),
-				fm.Params, max(base.Params, MaxParams),
+				"%s:%d: %s exceeds target (L=%d/%d C=%d/%d Co=%d/%d D=%d/%d P=%d/%d)",
+				fm.File, fm.Line, key,
+				fm.Lines, MaxFuncLines, fm.Cyclo, MaxCyclo, fm.Cognit, MaxCognit, fm.Depth, MaxNestDepth, fm.Params, MaxParams,
 			))
 		}
 	}
-	for key := range funcBaselines {
-		if _, exists := funcs[key]; !exists {
-			violations = append(violations, fmt.Sprintf("%s: stale func baseline (function missing)", key))
+	return violations
+}
+
+type golangciExclRule struct {
+	path    string
+	linters []string
+}
+
+type golangciConfigSummary struct {
+	enabled map[string]bool
+	rules   []golangciExclRule
+	errors  []string
+}
+
+func parseGolangciConfig(raw string) golangciConfigSummary {
+	sum := golangciConfigSummary{enabled: make(map[string]bool)}
+	section, sub, exclSub := "", "", ""
+	inRuleLinters := false
+	for _, rawLine := range strings.Split(raw, "\n") {
+		line := strings.Split(rawLine, "#")[0]
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if indent == 0 {
+			section, sub, exclSub, inRuleLinters = strings.TrimSuffix(trimmed, ":"), "", "", false
+			continue
+		}
+		if section != "linters" {
+			continue
+		}
+		if indent == 2 {
+			sub, exclSub, inRuleLinters = strings.TrimSuffix(trimmed, ":"), "", false
+			continue
+		}
+		parseGolangciLintersItem(trimmed, indent, sub, &exclSub, &inRuleLinters, &sum)
+	}
+	return sum
+}
+
+func parseGolangciLintersItem(trimmed string, indent int, sub string, exclSub *string, inRuleLinters *bool, sum *golangciConfigSummary) {
+	if sub == "enable" {
+		if strings.HasPrefix(trimmed, "- ") {
+			sum.enabled[strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))] = true
+		}
+		return
+	}
+	if sub != "exclusions" {
+		return
+	}
+	if indent == 4 {
+		key := strings.TrimSuffix(trimmed, ":")
+		*exclSub = key
+		*inRuleLinters = false
+		if key == "presets" || key == "paths" || key == "paths-except" || strings.HasPrefix(trimmed, "presets:") || strings.HasPrefix(trimmed, "paths:") || strings.HasPrefix(trimmed, "paths-except:") {
+			sum.errors = append(sum.errors, fmt.Sprintf(".golangci.yml: disallowed exclusions key %q", key))
+		}
+		return
+	}
+	if *exclSub != "rules" {
+		return
+	}
+	parseGolangciExclRuleLine(trimmed, inRuleLinters, sum)
+}
+
+func parseGolangciExclRuleLine(trimmed string, inRuleLinters *bool, sum *golangciConfigSummary) {
+	if strings.HasPrefix(trimmed, "- ") {
+		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+		if *inRuleLinters && !strings.HasPrefix(rest, "path:") && !strings.HasPrefix(rest, "linters:") {
+			idx := len(sum.rules) - 1
+			sum.rules[idx].linters = append(sum.rules[idx].linters, strings.Trim(rest, `"'`))
+			return
+		}
+		sum.rules = append(sum.rules, golangciExclRule{})
+		*inRuleLinters = false
+		trimmed = rest
+	}
+	if len(sum.rules) == 0 {
+		sum.errors = append(sum.errors, fmt.Sprintf(".golangci.yml: unexpected exclusion entry %q", trimmed))
+		return
+	}
+	cur := &sum.rules[len(sum.rules)-1]
+	if strings.HasPrefix(trimmed, "path:") {
+		cur.path = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "path:")), `"'`)
+		*inRuleLinters = false
+		return
+	}
+	if trimmed == "linters:" {
+		*inRuleLinters = true
+		return
+	}
+	sum.errors = append(sum.errors, fmt.Sprintf(".golangci.yml: disallowed exclusion rule clause %q", trimmed))
+}
+
+func checkGolangciConfig(root string) ([]string, error) {
+	raw, err := os.ReadFile(filepath.Join(root, ".golangci.yml"))
+	if err != nil {
+		return nil, err
+	}
+	sum := parseGolangciConfig(string(raw))
+	violations := append([]string(nil), sum.errors...)
+	reqStructural := []string{"funlen", "gocyclo", "gocognit", "nestif"}
+	allowedTestOnly := map[string]bool{"funlen": true, "gocyclo": true, "gocognit": true, "nestif": true}
+	for _, name := range reqStructural {
+		if !sum.enabled[name] {
+			violations = append(violations, fmt.Sprintf(".golangci.yml: missing required structural linter %q", name))
 		}
 	}
-	return violations
+	for i, rule := range sum.rules {
+		if rule.path != `_test\.go` {
+			violations = append(violations, fmt.Sprintf(".golangci.yml: exclusion rule #%d targets %q (only _test\\.go allowed)", i+1, rule.path))
+		}
+		if len(rule.linters) == 0 {
+			violations = append(violations, fmt.Sprintf(".golangci.yml: exclusion rule #%d has empty linters list", i+1))
+		}
+		for _, l := range rule.linters {
+			if !allowedTestOnly[l] {
+				violations = append(violations, fmt.Sprintf(".golangci.yml: exclusion rule #%d excludes disallowed linter %q", i+1, l))
+			}
+		}
+	}
+	sort.Strings(violations)
+	return violations, nil
 }
 
 func findNolintViolations(root string) ([]string, error) {

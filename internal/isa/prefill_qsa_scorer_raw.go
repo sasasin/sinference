@@ -328,22 +328,22 @@ func emitQSIndirectCandAndLoadK(a *rdna4.Asm, mode int) {
 	a.SMovB32(rdna4.RegExecLo, qs_sSaveExec)
 }
 
+func emitQSAddRStep(a *rdna4.Asm, dst, rStep uint32) {
+	if rStep <= 64 {
+		a.VAddNcU32(dst, rdna4.SImm(rStep), qs_vT0)
+		return
+	}
+	a.VAddNcU32Lit(dst, rStep, qs_vT0)
+}
+
 func emitQSLoadKRow(a *rdna4.Asm, mode int, rStep uint32) {
 	if mode == QSAScorerModeIndirect {
-		if rStep <= 64 {
-			a.VAddNcU32(qs_vT3, rdna4.SImm(rStep), qs_vT0)
-		} else {
-			a.VAddNcU32Lit(qs_vT3, rStep, qs_vT0)
-		}
+		emitQSAddRStep(a, qs_vT3, rStep)
 		a.VLshlrevB32(qs_vT3, rdna4.SImm(2), qs_vT3)
 		a.DSLoadB32(qs_vT4, qs_vT3, qsLdsCand)
 		a.SWaitDSCnt(0)
 	} else {
-		if rStep <= 64 {
-			a.VAddNcU32(qs_vT4, rdna4.SImm(rStep), qs_vT0)
-		} else {
-			a.VAddNcU32Lit(qs_vT4, rStep, qs_vT0)
-		}
+		emitQSAddRStep(a, qs_vT4, rStep)
 		a.VAddNcU32(qs_vT4, qs_sB0, qs_vT4)
 	}
 	a.VMovB32(qs_vNextQ0+0, rdna4.SImm(0))

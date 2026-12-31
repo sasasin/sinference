@@ -91,28 +91,36 @@ func safeUTF8PrefixLen(b []byte, lim int) int {
 	return lim
 }
 
+func (em *tokenStreamEmitter) checkStopPrefix(tok int32) bool {
+	if len(em.stops) == 0 {
+		return false
+	}
+	bestIdx, bestStop := -1, ""
+	pStr := string(em.pending)
+	for _, s := range em.stops {
+		if idx := strings.Index(pStr, s); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+			bestIdx, bestStop = idx, s
+		}
+	}
+	if bestIdx < 0 {
+		return false
+	}
+	em.stoppedStr = bestStop
+	if bestIdx > 0 {
+		chunk := string(em.pending[:bestIdx])
+		em.emitted.WriteString(chunk)
+		if em.onToken != nil {
+			em.onToken(tok, chunk)
+		}
+	}
+	em.pending = em.pending[:0]
+	return true
+}
+
 func (em *tokenStreamEmitter) Push(tok int32, raw []byte) bool {
 	em.pending = append(em.pending, raw...)
-	if len(em.stops) > 0 {
-		bestIdx, bestStop := -1, ""
-		pStr := string(em.pending)
-		for _, s := range em.stops {
-			if idx := strings.Index(pStr, s); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
-				bestIdx, bestStop = idx, s
-			}
-		}
-		if bestIdx >= 0 {
-			em.stoppedStr = bestStop
-			if bestIdx > 0 {
-				chunk := string(em.pending[:bestIdx])
-				em.emitted.WriteString(chunk)
-				if em.onToken != nil {
-					em.onToken(tok, chunk)
-				}
-			}
-			em.pending = em.pending[:0]
-			return false
-		}
+	if em.checkStopPrefix(tok) {
+		return false
 	}
 	holdBack := max(em.maxStopLen-1, 0)
 	if len(em.pending) > holdBack {
@@ -430,20 +438,7 @@ func (r *generateRun) proposeMTPDraft(maxD int) (drafts []int32, draftDistSteps 
 	r.gpuRValid = false
 	if errMTP == nil {
 		usedMTP = true
-		if len(md) > 0 {
-			drafts = md
-			if e.mtp.lastDraftDistSteps > 0 && e.mtp.scDraftDist != nil {
-				draftDistSteps, draftDistBDA = e.mtp.lastDraftDistSteps, e.mtp.scDraftDist.Addr
-			}
-			if capExtra := min(7-len(drafts), maxD-len(drafts)); capExtra > 0 {
-				var pend [24]int32
-				pend[0] = r.baseTok
-				nP := 1 + copy(pend[1:], drafts)
-				if ext := r.suffix.DraftAfter(pend[:nP], 6, capExtra); len(ext) > 0 {
-					drafts = append(drafts, ext...)
-				}
-			}
-		}
+		drafts, draftDistSteps, draftDistBDA = r.finalizeMTPDraft(md, maxD)
 	}
 	if e.ProfileDecode != nil {
 		e.ProfileDecode.MTPDraftMS += float64(time.Since(tMTP).Microseconds()) / 1000.0
@@ -452,6 +447,26 @@ func (r *generateRun) proposeMTPDraft(maxD int) (drafts []int32, draftDistSteps 
 		e.ProfileDecode.MTPGPUExecSteps += e.mtp.lastGPUExecSteps
 	}
 	return drafts, draftDistSteps, draftDistBDA, usedMTP
+}
+
+func (r *generateRun) finalizeMTPDraft(md []int32, maxD int) (drafts []int32, draftDistSteps int, draftDistBDA uint64) {
+	if len(md) == 0 {
+		return nil, 0, 0
+	}
+	e := r.e
+	drafts = md
+	if e.mtp.lastDraftDistSteps > 0 && e.mtp.scDraftDist != nil {
+		draftDistSteps, draftDistBDA = e.mtp.lastDraftDistSteps, e.mtp.scDraftDist.Addr
+	}
+	if capExtra := min(7-len(drafts), maxD-len(drafts)); capExtra > 0 {
+		var pend [24]int32
+		pend[0] = r.baseTok
+		nP := 1 + copy(pend[1:], drafts)
+		if ext := r.suffix.DraftAfter(pend[:nP], 6, capExtra); len(ext) > 0 {
+			drafts = append(drafts, ext...)
+		}
+	}
+	return drafts, draftDistSteps, draftDistBDA
 }
 
 func (r *generateRun) proposeDrafts(rem int) (drafts []int32, usedSuffix bool, distSteps int, distBDA uint64) {

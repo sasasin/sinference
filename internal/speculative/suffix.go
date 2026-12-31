@@ -67,17 +67,14 @@ func (sd *SuffixDrafter) LogicalLen() int {
 // trailing SuffixMaxColdWindow tokens to eliminate 1M-context startup stalls & GC pressure.
 func (sd *SuffixDrafter) SyncTokens(promptTokens []int32, knownMatch int) {
 	curLen := sd.baseOff + len(sd.tokens)
-	if knownMatch >= curLen && curLen > 0 && len(promptTokens) >= curLen {
-		// Verify last token matches as a fast safety guard before incremental append
-		if promptTokens[curLen-1] == sd.tokens[len(sd.tokens)-1] {
-			delta := len(promptTokens) - curLen
-			if delta == 0 {
-				return
-			}
-			if delta <= SuffixMaxColdWindow {
-				sd.Append(promptTokens[curLen:])
-				return
-			}
+	if knownMatch >= curLen && curLen > 0 && len(promptTokens) >= curLen && promptTokens[curLen-1] == sd.tokens[len(sd.tokens)-1] {
+		delta := len(promptTokens) - curLen
+		if delta == 0 {
+			return
+		}
+		if delta <= SuffixMaxColdWindow {
+			sd.Append(promptTokens[curLen:])
+			return
 		}
 	}
 	sd.Reset()
