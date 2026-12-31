@@ -926,7 +926,7 @@ func buildGemmS8ProdSpecTH(per256 bool, thX, thW uint32) rdna4.KernelSpec {
 		KernargSize: 64,
 		MaxWGSize:   256,
 		EnableWGIdY: true,
-		WGPModeZero: true, // CU mode (single-CU LDS & zero cross-CU barriers, matches RADV ACO)
+		WGPModeZero: true, // CU mode (single-CU LDS & zero cross-CU barriers)
 		Code:        words,
 		KernargFields: []rdna4.KernargField{
 			{Offset: 0x00, Size: 8, Kind: 1}, // XAddr

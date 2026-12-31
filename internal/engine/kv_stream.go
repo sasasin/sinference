@@ -193,7 +193,7 @@ func (st *SessionState) ropePos3D(logicalPos int) [3]uint32 {
 }
 
 // kvSysSegment holds a single fixed-size (KVSysSegPages = 8192 pages = 32K cells)
-// packed HOST_CACHED SysRAM GTT backing segment (1 Vulkan allocation = K+V+KSc+VSc).
+// packed HOST_CACHED SysRAM GTT backing segment (1 allocation = K+V+KSc+VSc).
 type kvSysSegment struct {
 	buf    *hsa.Buffer
 	hK     []byte
@@ -216,7 +216,7 @@ type kvLayerStore struct {
 	resPages int
 	layout   kvPageLayout
 
-	// Zero-copy segmented Vulkan HOST_CACHED GTT backing store (0 bytes at startup; appends 32K-cell segments on demand)
+	// Zero-copy segmented HOST_CACHED GTT backing store (0 bytes at startup; appends 32K-cell segments on demand)
 	sysCapPages  int
 	sysSegCount  int
 	sysSegs      [isa.KVSysMaxSegs]kvSysSegment
@@ -702,12 +702,7 @@ func (e *Engine) bindKVPrefillStage(ws *prefill.Workspace, T, pStart int, selInB
 	}
 	lay := e.kvQuant.pageLayout()
 	if e.kvQuant.IsSealKV() {
-		if e.sealUseINT8Rot() {
-			lay = KVQuantINT8.pageLayout()
-		} else {
-			// SealKV Prefill stages decoded pages into ws.Buf10K as lossless rotated FP16 (4,096 B/page K + 4,096 B/page V)!
-			lay = kvPageLayout{kBytes: 4096, vBytes: 4096, kScBytes: 0, vScBytes: 0}
-		}
+		lay = KVQuantINT8.pageLayout()
 	}
 	pageBytes := lay.kBytes + lay.vBytes + lay.kScBytes + lay.vScBytes
 	if (e.kvQuant == KVQuantINT8 || e.kvQuant.IsSealKV()) && ws != nil && ws.Buf10K != nil && e.kvSelPageToStage != nil && e.kvPfStageDesc != nil {
@@ -787,8 +782,8 @@ func (e *Engine) ensureKVPrefillStage(needPages int) bool {
 	lay := e.kvQuant.pageLayout()
 	pageBytes := lay.kBytes + lay.vBytes + lay.kScBytes + lay.vScBytes
 	oldBytes := uint64(e.kvPfStageCapP) * pageBytes
-	// Use live sysfs free VRAM (matching ensurePrefillReady / ensureQSAScoreBuffersWithBudget) so RADV's
-	// conservative Vulkan heap budget doesn't artificially cap kvPfStage below available physical GDDR6!
+	// Use live sysfs free VRAM (matching ensurePrefillReady / ensureQSAScoreBuffersWithBudget) so
+	// kvPfStage tracks available physical GDDR6 directly.
 	_, freeVRAM := e.QueryVRAMFreeBytes()
 	if _, _, sysFree, hasSys := ReadSysfsVRAM(); hasSys && sysFree > freeVRAM {
 		freeVRAM = sysFree
@@ -1102,7 +1097,7 @@ func (e *Engine) cmdScatterCompactedKVPassLinear(cb *hsa.PM4Recorder, st *Sessio
 }
 
 // cmdScatterCompactedKVPass scatters the compacted evicted pages prepared by cmdCompactEvictedKVPass
-// from segmented SysRAM GTT directly into compact (INT8) or logical (K8V4/Q4_0) e.kvPfStage via vkCmdDispatchIndirect.
+// from segmented SysRAM GTT directly into compact (INT8) or logical (K8V4/Q4_0) e.kvPfStage via indirect dispatch.
 func (e *Engine) cmdScatterCompactedKVPass(cb *hsa.PM4Recorder, st *SessionState, l, pStart int, logPagesBuf, indBuf *hsa.Buffer, maxWGs uint32, recordProf bool) {
 	ks := st.kvLayers[l]
 	lay := ks.layout

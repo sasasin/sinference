@@ -16,7 +16,7 @@ const (
 )
 
 // KB is a pure-Go RDNA4 (gfx1201) ergonomic kernel builder wrapping internal/rdna4/ir.
-// Zero SPIR-V, zero Vulkan — compiles directly to RDNA4 machine code (rdna4.KernelSpec).
+// Compiles directly to RDNA4 machine code (rdna4.KernelSpec) without external shader compilers.
 type KB struct {
 	B       *ir.Builder
 	pcTypes []uint32

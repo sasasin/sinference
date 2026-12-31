@@ -2,7 +2,6 @@ package engine
 
 import (
 	"math"
-	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -181,7 +180,7 @@ func NewAdaptiveCache(hsaCtx *hsa.Context, totalExperts int, cfg AdaptConfig) (*
 		return ac, nil
 	}
 	mask := hsaCtx.Info.SDMAEngineMask
-	if mask != 0 && os.Getenv("SINFERENCE_ADAPT_SDMA") != "0" {
+	if mask != 0 {
 		ac.sdmaEng0 = mask & -mask
 		rem := mask &^ ac.sdmaEng0
 		ac.sdmaEng1 = rem & -rem

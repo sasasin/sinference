@@ -20,7 +20,6 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 	specs := []rdna4.KernelSpec{
 		FusedHCDownInjectSingleReadSpec(),
 		FusedHCDownInjectSmallTSpec(),
-		FusedHCUpMixQuant256Spec(),
 		FusedHCUpMixQuant256F16XSpec(),
 		PLEDecodeIQ4NLSpec(),
 		PLEDecodeQ8_0Spec(),

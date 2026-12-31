@@ -37,14 +37,6 @@ func BuildMoEGateUpV2IQ2SRawSpec(uniqueMode bool) rdna4.KernelSpec {
 	return buildMoEGateUpV2IQ2SRawCore(uniqueMode, 1)
 }
 
-// BuildMoEUniqGateUpV2IQ2S16RRawSpec emits a 16-row/WG (4 groups of 4 rows) pure-Go RDNA4
-// Unique MoE GateUp+SwiGLU kernel for IQ2_S weights, Grid = (ceil(Rows/16), NumUnique, 1).
-// Amortizes the 16 KB LDS iq2s_grid_f16 preload 4x (640 KB vs 2,560 KB L2 traffic per expert!),
-// cuts indirect WGs 4x, and prefetches group g+1 weights during group g's Wave32Reduce+SwiGLU!
-func BuildMoEUniqGateUpV2IQ2S16RRawSpec() rdna4.KernelSpec {
-	return buildMoEGateUpV2IQ2SRawCore(true, 4)
-}
-
 func buildMoEGateUpV2IQ2SRawCore(uniqueMode bool, rowGroups uint32) rdna4.KernelSpec {
 	maxK := 1
 	modeName := "Multi"

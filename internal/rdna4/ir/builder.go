@@ -28,7 +28,7 @@ type Builder struct {
 }
 
 // NewBuilder creates a new RDNA4 kernel IR builder.
-// Defaults to WGPModeZero=true (CU mode, matching RADV ACO for single-CU LDS speed).
+// Defaults to WGPModeZero=true (CU mode for single-CU LDS speed).
 func NewBuilder(name string, localX, kernargSize uint32) *Builder {
 	b := &Builder{
 		Name:        name,

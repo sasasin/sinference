@@ -16,7 +16,7 @@ type KernelSpec struct {
 	MaxWGSize     uint32 // max flat workgroup size (defaults to 256 if 0)
 	EnableWGIdY   bool   // enables hardware workgroup_id_y (ttmp7 on gfx1201)
 	EnableWGIdZ    bool   // enables hardware workgroup_id_z (ttmp7 high 16 bits on gfx1201)
-	WGPModeZero    bool   // clears WGP_MODE (CU mode: single-CU LDS, matches RADV ACO)
+	WGPModeZero    bool   // clears WGP_MODE (CU mode: single-CU LDS, zero cross-CU barriers)
 	DirectUserSGPR uint32 // 0 = kernarg ptr in s[0:1]; 1..16 = args passed directly in s[0..N-1] via COMPUTE_USER_DATA_0..15 (PM4_IB only)
 	Code           []uint32
 	KernargFields  []KernargField // optional field metadata for static PushConst verification

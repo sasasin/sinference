@@ -17,13 +17,6 @@ type MatVecCoopPushConst struct {
 	Pad      uint32  // off 60
 }
 
-// MatVecQ6_K_CoopFP16V2Spec computes Y[0..BatchT-1, 0..Rows-1] = scale * (W_q6k @ X^T) for T=1..16
-// using hand-scheduled pure-Go RDNA4 zero-barrier linear Pair420 + VDot2F32F16 (optimal for T=2..8).
-// Grid = (ceil(Rows/64), 1, 1), localX = 128.
-func MatVecQ6_K_CoopFP16V2Spec() rdna4.KernelSpec {
-	return BuildMatVecQ6KCoopV2RawSpec(4, 16)
-}
-
 // MatVecQ6_K_CoopFP16V2_16RSpec is the 16-row/WG (4 rows/wave) Row-SoA + VDot2F32F16 variant
 // optimal for large Q6_K matrices (LMHead 248320 x 2560, T=2..8).
 // Grid = (ceil(Rows/16), 1, 1), localX = 128.

@@ -337,59 +337,6 @@ func DequantBF16ToInt8Spec() rdna4.KernelSpec {
 }
 
 // =========================================================================
-// 7. DequantBF16ToInt8Block256 (zero-LDS Wave32)
-// Grid = (Cols/256, Rows, 1), localX = 32.
-// =========================================================================
-func DequantBF16ToInt8Block256Spec() rdna4.KernelSpec {
-	b := ir.NewBuilder("DequantBF16S8256", 32, 32)
-	blk := b.WGIdX()
-	row := b.WGIdY()
-	lane := b.SubLane()
-	rows := b.ArgU32(24)
-	cols := b.ArgU32(28)
-
-	b.If(b.ULt(row, rows), func() {
-		src := b.ArgU64(0)
-		dst := b.ArgU64(8)
-		scAddr := b.ArgU64(16)
-
-		colsV8 := b.Shr(cols, b.ConstU32(3))
-		colsV4 := b.Shr(cols, b.ConstU32(2))
-		nBlk := b.Shr(cols, b.ConstU32(8))
-		v8Off := b.IAdd(b.Shl(blk, b.ConstU32(5)), lane)
-		xv := b.LoadVec4U32(src, b.IAdd(b.IMul(row, colsV8), v8Off))
-
-		var f [8]ir.Val
-		for wi := uint32(0); wi < 4; wi++ {
-			w := b.Extract(xv, wi)
-			f[wi*2+0] = b.UnpackBF16Low(w)
-			f[wi*2+1] = b.UnpackBF16High(w)
-		}
-		m0 := b.FMax(b.FMax(b.FAbs(f[0]), b.FAbs(f[1])), b.FMax(b.FAbs(f[2]), b.FAbs(f[3])))
-		m1 := b.FMax(b.FMax(b.FAbs(f[4]), b.FAbs(f[5])), b.FMax(b.FAbs(f[6]), b.FAbs(f[7])))
-		maxAbs := b.SubgroupFMax(b.FMax(m0, m1))
-
-		cf127 := b.ConstF32(127.0)
-		cfNeg127 := b.ConstF32(-127.0)
-		sc := b.FMul(maxAbs, b.ConstF32(1.0/127.0))
-		invSc := b.Select(b.FGt(maxAbs, b.ConstF32(1e-30)), b.FDiv(cf127, maxAbs), b.ConstF32(0))
-		b.If(b.IEq(lane, b.ConstU32(0)), func() { b.StoreF32(scAddr, b.IAdd(b.IMul(row, nBlk), blk), sc) })
-
-		dstBase := b.IAdd(b.IMul(row, colsV4), b.Shl(v8Off, b.ConstU32(1)))
-		for h := uint32(0); h < 2; h++ {
-			pk := pack4S32ToS8U32(b,
-				f32ToClampedS8(b, b.FMul(f[h*4+0], invSc), cfNeg127, cf127),
-				f32ToClampedS8(b, b.FMul(f[h*4+1], invSc), cfNeg127, cf127),
-				f32ToClampedS8(b, b.FMul(f[h*4+2], invSc), cfNeg127, cf127),
-				f32ToClampedS8(b, b.FMul(f[h*4+3], invSc), cfNeg127, cf127),
-			)
-			b.StoreU32(dst, b.IAdd(dstBase, b.ConstU32(h)), pk)
-		}
-	})
-	return mustCompile(b)
-}
-
-// =========================================================================
 // 8. DequantQ8_0SoAToFP16
 // Grid = (Rows, 1, 1), localX = 256.
 // =========================================================================

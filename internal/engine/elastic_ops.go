@@ -104,7 +104,7 @@ func ReadMemAvailableBytes() uint64 {
 }
 
 // ReadSysfsVRAM queries Linux AMDGPU sysfs mem_info_vram_{total,used} across DRM cards,
-// selecting the discrete GPU with the largest VRAM capacity. Safe even when Vulkan is unloaded.
+// selecting the discrete GPU with the largest VRAM capacity. Safe even when HSA is unloaded.
 func ReadSysfsVRAM() (totalBytes, usedBytes, freeBytes uint64, ok bool) {
 	matches, err := filepath.Glob("/sys/class/drm/card*/device/mem_info_vram_total")
 	if err != nil || len(matches) == 0 {
@@ -691,7 +691,7 @@ func (e *Engine) SetVRAMFloorMiB(floorMiB uint64) {
 }
 
 // ShedPrefillWorkspace performs Stage-2 VRAM liberation (Spec 7.2): releases Prefill own_region Workspace + ReBAR ring
-// while keeping compiled SPIR-V pipelines intact, and caps Prefill own_region until Tier 1 VRAM Expert Cache fully recovers.
+// while keeping compiled .hsaco pipelines intact, and caps Prefill own_region until Tier 1 VRAM Expert Cache fully recovers.
 func (e *Engine) ShedPrefillWorkspace() uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1111,7 +1111,7 @@ func (e *Engine) GrowVRAMOneSegment() (restored int, compactedSegs int, reclaime
 // reclaimAutoSpilledPrefillVRAM releases transient long-context Prefill buffers (kvPfStage, and large
 // bulk-prefill ws >2K / ring >128 or heavy >=4-segment auto-spills) and restores auto-spilled hot experts
 // back into Tier-1 VRAM before Decode, while keeping lightweight resident <=2K ws + <=128 ring warm on
-// multi-turn incremental prefills (eliminating per-turn Vulkan buffer destroy/reallocate thrash!).
+// multi-turn incremental prefills (eliminating per-turn buffer destroy/reallocate thrash!).
 func (e *Engine) reclaimAutoSpilledPrefillVRAM(stPos int) {
 	e.reclaimAutoSpilledPrefillVRAMForSession(e.activeSession, stPos)
 }

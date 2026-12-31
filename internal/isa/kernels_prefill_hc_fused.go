@@ -369,12 +369,6 @@ func FusedHCDownInjectSmallTSpec() rdna4.KernelSpec {
 	return kb.Build()
 }
 
-// FusedHCUpMixQuant256Spec fuses hc_up + HCMixUp + per-256-block S8 quantization (F32 XOut).
-// Grid = (D/256 = 10, ceil(T/32), 1), localX = 256.
-func FusedHCUpMixQuant256Spec() rdna4.KernelSpec {
-	return BuildFusedHCUpMixQuant256RawSpec("FusedHCUpMixQuant256", false)
-}
-
 // FusedHCUpMixQuant256F16XSpec is the FP16-X output variant + per-256-block S8 quantization.
 // Grid = (D/256 = 10, ceil(T/32), 1), localX = 256.
 func FusedHCUpMixQuant256F16XSpec() rdna4.KernelSpec {

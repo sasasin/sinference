@@ -40,7 +40,7 @@ type ControlVectorSpec struct {
 	Scale float64
 }
 
-// Options configures loading and memory budgets for the 3-tier Vulkan engine.
+// Options configures loading and memory budgets for the 3-tier Raw HSA / RDNA4 engine.
 type Options struct {
 	Shard1Path           string
 	Shard2Path           string
@@ -352,7 +352,7 @@ func (st *SessionState) syncIdxPooledS8(l, kd int) {
 	wg.Wait()
 }
 
-// Engine is the 3-tier Vulkan + AVX2 + io_uring inference engine for Qwen3.8-Flash-Next UD-IQ2_XS.
+// Engine is the 3-tier Raw HSA + AVX2 + io_uring inference engine for Qwen3.8-Flash-Next UD-IQ2_XS.
 type Engine struct {
 	mu        sync.Mutex
 	Cfg       oracle.Config
@@ -3584,16 +3584,12 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					specK := MTPDefaultSpec
 					if e.mtpSpecOverride > 0 {
 						specK = e.mtpSpecOverride
-					} else if v := os.Getenv("SINFERENCE_MTP_SPEC"); v != "" {
-						if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 7 {
-							specK = n
-						}
 					}
 					if specK > maxD {
 						specK = maxD
 					}
 					var mtpSamp *MTPDraftSampling
-					if !isPureGreedy && effectiveTemperature(req.Sampling, inThinking) > 0 && os.Getenv("SINFERENCE_MTP_DIRAC") != "1" {
+					if !isPureGreedy && effectiveTemperature(req.Sampling, inThinking) > 0 {
 						mtpSamp = &MTPDraftSampling{
 							Params:     req.Sampling,
 							InThinking: inThinking,
@@ -3608,10 +3604,6 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 					}
 					if e.mtpCumOverride > 0 {
 						minCum = e.mtpCumOverride
-					} else if v := os.Getenv("SINFERENCE_MTP_CUM"); v != "" {
-						if f, err := strconv.ParseFloat(v, 32); err == nil && f >= 0 {
-							minCum = float32(f)
-						}
 					}
 					var md []int32
 					var errMTP error

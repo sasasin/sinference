@@ -7,22 +7,11 @@ import (
 	"github.com/sasasin/sinference/internal/rdna4"
 )
 
-// BuildSealKVViterbiEncodeV2MWRawSpec emits a high-occupancy cooperative multi-wave pure-Go RDNA4
-// (gfx1201) kernel for 100% SHA-256 bit-exact two-pass tail-biting L=10 CPTC Viterbi encoding:
+// BuildSealKVViterbiEncodeV3FastMWRawSpec emits a high-occupancy cooperative multi-wave pure-Go RDNA4
+// (gfx1201) kernel for 100% SHA-256 bit-exact two-pass tail-biting L=10 CPTC Viterbi encoding
+// using packed VAndOrB32 + VMinU32:
 //   - 4-bit (S=64, P=16): localX=64 (2 Wave32/WG, 1 state/lane, VGPR=48, LDS=4,672 B -> 26 waves/CU)
-//     Transposed smemCost[(s&3)*16 + (s>>2)] turns predecessor gathers into 4x half-wave-uniform
-//     bank-conflict-free DSLoadB128 broadcasts!
-//   - 2-bit (S=256, P=4): localX=128 (4 Wave32/WG, 2 states/lane s0=2*lid, s1=2*lid+1, VGPR=32,
-//     LDS=10,304 B -> 24 waves/CU vs 7 waves/CU single-wave)
-//     Transposed smemCost[(s&63)*4 + (s>>6)] turns predecessor gathers into a SINGLE DSLoadB128!
-//
-// Pass-0 runs the full 128 steps (pass0Q=32) for 100% bit-exact parity with sealKVViterbiEncodeV2.
-func BuildSealKVViterbiEncodeV2MWRawSpec(bits int) rdna4.KernelSpec {
-	return buildSealKVViterbiMWRawSpec(bits, false)
-}
-
-// BuildSealKVViterbiEncodeV3FastMWRawSpec emits the packed VAndOrB32 + VMinU32 cooperative
-// multi-wave Viterbi kernel, 100% SHA-256 bit-exact with sealKVViterbiEncodeV2(bits, true).
+//   - 2-bit (S=256, P=4): localX=128 (4 Wave32/WG, 2 states/lane s0=2*lid, s1=2*lid+1, VGPR=32, LDS=10,304 B)
 func BuildSealKVViterbiEncodeV3FastMWRawSpec(bits int) rdna4.KernelSpec {
 	return buildSealKVViterbiMWRawSpec(bits, true)
 }

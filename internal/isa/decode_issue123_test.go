@@ -386,7 +386,6 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 		DecodeHCDownSiLUSpec(1),
 		DecodeHCDownSiLUSpec(4),
 		DecodeHCDownSiLUSpec(6),
-		DecodeHCDownSiLUInjDynSpec(),
 		DecodeHCWriteNormDownInjDynSpec(),
 	}
 	for _, s := range specs {
@@ -402,7 +401,6 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 	kDn1, _ := exe.ResolveKernel("decode_hc_down_silu_t1")
 	kDn4, _ := exe.ResolveKernel("decode_hc_down_silu_t4")
 	kDn6, _ := exe.ResolveKernel("decode_hc_down_silu_t6")
-	kSep, _ := exe.ResolveKernel("decode_hc_down_silu_inj_dyn")
 	kFus, _ := exe.ResolveKernel("decode_hc_writenorm_down_inj_dyn")
 
 	const (
@@ -540,17 +538,6 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 			t.Fatalf("ref failed T=%d: %v", tc.T, err)
 		}
 
-		// Separate new kernel (64 WGs x 320 threads)
-		pcSep := DecodeHCWriteNormDownDynPushConst{
-			XNAddr: bXN0.Addr, WDownAddr: bWDown.Addr, YDownAddr: bYDown1.Addr,
-			WInjAddr: bWInj.Addr, YInjAddr: bYInj1.Addr, BatchT: tc.T,
-		}
-		rec.Reset()
-		_ = rec.DispatchDirectArgs(kSep, 320, 1, 1, 64, 1, 1, unsafe.Pointer(&pcSep), uint64(unsafe.Sizeof(pcSep)))
-		if _, err := rec.SubmitAndWait(q); err != nil {
-			t.Fatalf("sep failed T=%d: %v", tc.T, err)
-		}
-
 		// Fused new kernel (64 WGs x 320 threads)
 		pcFus := DecodeHCWriteNormDownDynPushConst{
 			RAddr: bR1.Addr, XNAddr: bXN1.Addr, NormWAddr: bNW.Addr,
@@ -569,7 +556,7 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 		}
 
 		// CPU reference for HCInject
-		var maxR, maxXN, maxSepD, maxFusD, maxSepI, maxFusI float64
+		var maxR, maxXN, maxFusD, maxFusI float64
 		for i := 0; i < int(tc.T)*HCD; i++ {
 			if d := math.Abs(float64(bR0.F32Slice()[i] - bR1.F32Slice()[i])); d > maxR {
 				maxR = d
@@ -579,9 +566,6 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 			}
 		}
 		for i := 0; i < int(tc.T)*HCLR; i++ {
-			if d := math.Abs(float64(bYDown0.F32Slice()[i] - bYDown1.F32Slice()[i])); d > maxSepD {
-				maxSepD = d
-			}
 			if d := math.Abs(float64(bYDown0.F32Slice()[i] - bYDown2.F32Slice()[i])); d > maxFusD {
 				maxFusD = d
 			}
@@ -592,17 +576,14 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 				for c := 0; c < HCD; c++ {
 					sum += float64(wInjF32[r*HCD+c]) * float64(bXN0.F32Slice()[tok*HCD+c])
 				}
-				if d := math.Abs(sum - float64(bYInj1.F32Slice()[tok*4+r])); d > maxSepI {
-					maxSepI = d
-				}
 				if d := math.Abs(sum - float64(bYInj2.F32Slice()[tok*4+r])); d > maxFusI {
 					maxFusI = d
 				}
 			}
 		}
-		t.Logf("HC T=%2d hp=%d esp=%d: maxR=%g maxXN=%g sepD=%g fusD=%g sepI=%g fusI=%g",
-			tc.T, tc.hasPrev, tc.espFlag, maxR, maxXN, maxSepD, maxFusD, maxSepI, maxFusI)
-		if maxR > 1e-5 || maxXN > 1e-5 || maxSepD > 1e-4 || maxFusD > 1e-4 || maxSepI > 1e-4 || maxFusI > 1e-4 {
+		t.Logf("HC T=%2d hp=%d esp=%d: maxR=%g maxXN=%g fusD=%g fusI=%g",
+			tc.T, tc.hasPrev, tc.espFlag, maxR, maxXN, maxFusD, maxFusI)
+		if maxR > 1e-5 || maxXN > 1e-5 || maxFusD > 1e-4 || maxFusI > 1e-4 {
 			t.Fatalf("mismatch T=%d hp=%d esp=%d", tc.T, tc.hasPrev, tc.espFlag)
 		}
 	}
@@ -628,10 +609,6 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 			ESPDirAddr: vEspDir.Addr, ESPFlagAddr: vEspFlg.Addr,
 			D: D, HasPrev: 1, DoNorm: 1, ESPScale: 0,
 			CPUMissAddr: vMiss.Addr, MoEHdrAddr: vHdr.Addr,
-		}
-		pcSep := DecodeHCWriteNormDownDynPushConst{
-			XNAddr: vXN.Addr, WDownAddr: bWDown.Addr, YDownAddr: vYDown.Addr,
-			WInjAddr: bWInj.Addr, YInjAddr: vYInj.Addr, BatchT: bt,
 		}
 		pcFus := DecodeHCWriteNormDownDynPushConst{
 			RAddr: vR.Addr, XNAddr: vXN.Addr, NormWAddr: vNW.Addr,
@@ -675,8 +652,6 @@ func TestIssue123HCWriteNormDownDiffAndBench(t *testing.T) {
 			rec.Reset()
 			for i := 0; i < n; i++ {
 				_ = rec.DispatchDirectArgs(kHC, 256, 1, 1, 4, bt, 1, unsafe.Pointer(&pcHC), uint64(unsafe.Sizeof(pcHC)))
-				rec.BarrierCompute(true)
-				_ = rec.DispatchDirectArgs(kSep, 320, 1, 1, 64, 1, 1, unsafe.Pointer(&pcSep), uint64(unsafe.Sizeof(pcSep)))
 				rec.BarrierCompute(true)
 			}
 			t0 := time.Now()

@@ -124,30 +124,6 @@ func TestProbeIssue135Sub1_Interleave(t *testing.T) {
 	}
 	defer kProd256.Destroy()
 
-	rowNoSwizSpec, err := BuildGemmS8RowSpec("GemmS8_Row_NoSwiz", GemmS8ISAOpts{
-		VGPRCount: 144, SchedMode: SchedSplit144, UseClause: true, UseL2Swiz: false, WGPModeZero: true, SkipWaitDS0: true,
-	})
-	if err != nil {
-		t.Fatalf("BuildGemmS8RowSpec noSwiz: %v", err)
-	}
-	kRowNoSwiz, err := ctx.LoadSpec(rowNoSwizSpec)
-	if err != nil {
-		t.Fatalf("LoadSpec kRowNoSwiz: %v", err)
-	}
-	defer kRowNoSwiz.Destroy()
-
-	rowSwizSpec, err := BuildGemmS8RowSpec("GemmS8_Row_Swiz8", GemmS8ISAOpts{
-		VGPRCount: 144, SchedMode: SchedSplit144, UseClause: true, UseL2Swiz: true, WGPModeZero: true, SkipWaitDS0: true,
-	})
-	if err != nil {
-		t.Fatalf("BuildGemmS8RowSpec swiz8: %v", err)
-	}
-	kRowSwiz, err := ctx.LoadSpec(rowSwizSpec)
-	if err != nil {
-		t.Fatalf("LoadSpec kRowSwiz: %v", err)
-	}
-	defer kRowSwiz.Destroy()
-
 	type ilvCfg struct {
 		name  string
 		set   bool
@@ -311,42 +287,6 @@ func TestProbeIssue135Sub1_Interleave(t *testing.T) {
 	}
 
 	// Compare SW swizzle vs HW 2D interleave on Row GEMM (18432x10240x2560)
-	{
-		const M, N, K = uint32(18432), uint32(10240), uint32(2560)
-		gx, gy := (N+127)/128, (M+127)/128
-		ops := 2.0 * float64(M) * float64(N) * float64(K)
-		pc := GemmS8Kernarg{
-			XAddr: xBuf.Addr, WAddr: wBuf.Addr, YAddr: yBig.Addr,
-			XScaleAddr: xsBuf.Addr, WScaleAddr: wsBuf.Addr,
-			M: M, N: N, K: K, Scale: 1.0, GridN: gx, GridM: gy,
-		}
-		t.Logf("=== [Probe 1A SW-Swiz vs HW-2D] Row GEMM 18432x10240x2560 ===")
-		for _, k := range []struct {
-			label  string
-			kern   *hsa.Kernel
-			lgx, lgy uint32
-		}{
-			{"SW_Swiz8", kRowSwiz, gx * 8, (gy + 7) / 8},
-			{"SW_NoSwiz", kRowNoSwiz, gx, gy},
-		} {
-			for _, c := range []ilvCfg{
-				cfgs[0], cfgs[1], cfgs[8], cfgs[9], cfgs[10], cfgs[11], cfgs[12], cfgs[15],
-			} {
-				minUS, medUS := benchPM4(t, ctx, q, rec, tsPool, func() {
-					if c.set {
-						rec.SetDispatchInterleave(c.ilv, c.is2D, c.order)
-					}
-					_ = ctx.RecordDispatch(rec, k.kern, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), k.lgx, k.lgy, 1)
-					if c.set {
-						rec.ResetDispatchInterleave()
-					}
-				}, 2, 7)
-				tops := (ops / 1e12) / (medUS / 1e6)
-				t.Logf("  %-9s %-14s | min=%8.1f us med=%8.1f us | %6.1f TOPS",
-					k.label, c.name, minUS, medUS, tops)
-			}
-		}
-	}
 }
 
 func TestProbeIssue135Sub1_ResourceLimits(t *testing.T) {

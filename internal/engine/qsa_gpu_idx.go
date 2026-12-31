@@ -448,7 +448,7 @@ func (e *Engine) promoteSessionIdxPoolS8ToVRAM(st *SessionState) {
 }
 
 // syncSessionIdxPoolS8PackOnly quantizes & packs [cur..totalB-1] into an ALREADY-ALLOCATED st.idxPoolS8Buf[l]
-// using pure CPU + mapped memory writes (zero Vulkan API calls -> safe to overlap asynchronously behind GDN layers!).
+// using pure CPU + mapped memory writes (zero GPU API calls -> safe to overlap asynchronously behind GDN layers!).
 func (e *Engine) syncSessionIdxPoolS8PackOnly(st *SessionState, l int, maxWorkers int) bool {
 	kd := e.Cfg.IdxKeyDim
 	totalB := len(st.idxPooled[l]) / kd

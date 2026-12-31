@@ -34,7 +34,6 @@ func TestFront4BDecodeMicrobench(t *testing.T) {
 	defer rec.Free()
 
 	specs := []rdna4.KernelSpec{
-		BuildMoEUniqGateUpV2IQ2S16RRawSpec(),
 		BuildMoEUniqGateUpV2IQ2SVDotRawSpec(4),
 		BuildMoEUniqDownV2IQ4NLRawSpec(),
 		BuildMoEUniqDownV2IQ4NLFastRawSpec(8),
@@ -316,7 +315,6 @@ func TestFront4BDecodeMicrobench(t *testing.T) {
 		wbIQ2S := uint64(numUniq) * 2 * uint64(ffnDim) * uint64(modelD/256) * 82
 		wbIQ4 := uint64(numUniq) * uint64(modelD) * uint64(ffnDim/32) * 18
 		wbQ20 := uint64(numUniq) * uint64(modelD) * uint64(ffnDim/64) * 18
-		bench(fmtLabelCnt("UniqGU_IQ2_S_16R (old)", cnt), "MoE_UniqGateUpV2_22_16R", ffnDim/16, numUniq, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), wbIQ2S, 40)
 		bench(fmtLabelCnt("UniqGU_IQ2_S_VX_16R (new)", cnt), "MoE_UniqGateUpV2_22_VX_16R", ffnDim/16, numUniq, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), wbIQ2S, 40)
 		bench(fmtLabelCnt("UniqDn_IQ4_NL_16R (old)", cnt), "MoE_UniqDownV2_20", modelD/16, numUniq, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), wbIQ4, 40)
 		bench(fmtLabelCnt("UniqDn_IQ4_NL_64R (new)", cnt), "MoE_UniqDownV2_20_64R", modelD/64, numUniq, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), wbIQ4, 40)
@@ -413,7 +411,6 @@ func TestFront4BMoEAB(t *testing.T) {
 	defer rec.Free()
 
 	specs := []rdna4.KernelSpec{
-		BuildMoEUniqGateUpV2IQ2S16RRawSpec(),
 		BuildMoEUniqGateUpV2IQ2SVDotRawSpec(4),
 		BuildMoEUniqGateUpV2IQ2SVDotRawSpec(8),
 		BuildMoEUniqDownV2IQ4NLRawSpec(),
@@ -564,7 +561,6 @@ func TestFront4BMoEAB(t *testing.T) {
 		pcGU := BatchMultiExpertPushConst{PlanAddr: hPlan.Addr, RangesAddr: hHdr.Addr, XAddr: bX.Addr, OutAddr: bY.Addr, LutAddr: bLut1.Addr, Lut2Addr: bLut2.Addr, TotalHits: 0xFFFFFFFF, Rows: ffnDim, Cols: modelD}
 		pcDn := BatchMultiExpertPushConst{PlanAddr: hPlan.Addr, RangesAddr: hHdr.Addr, XAddr: bX.Addr, OutAddr: bY.Addr, LutAddr: bLut1.Addr, Lut2Addr: bLut2.Addr, TotalHits: 0xFFFFFFFF, Rows: modelD, Cols: ffnDim}
 		t.Logf("--- cnt=%d (numUniq=%d) ---", cnt, numUniq)
-		bench("IQ2_S_16R (cur LDS)", "MoE_UniqGateUpV2_22_16R", ffnDim/16, numUniq, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), wbIQ2S)
 		bench("IQ2_S_VX_16R (smemX+VDot2)", "MoE_UniqGateUpV2_22_VX_16R", ffnDim/16, numUniq, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), wbIQ2S)
 		bench("IQ2_S_VX_32R (smemX+VDot2)", "MoE_UniqGateUpV2_22_VX_32R", ffnDim/32, numUniq, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), wbIQ2S)
 		_ = wbIQ2X

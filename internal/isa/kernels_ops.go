@@ -60,59 +60,6 @@ func CopyVec4Spec(localX uint32) rdna4.KernelSpec {
 	return kb.Build()
 }
 
-// DGCCommitStride / DGCCommit* define the indirect commit record layout (also usable for GPU-driven CommitBatch patching).
-const (
-	DGCCommitStride    = 96 // 24 uint32s
-	DGCCommitMaxSeqs   = 73 // 1 PLE + 36 GDNConv + 36 GDNState
-	DGCCommitPipePLE   = 0
-	DGCCommitPipeConv  = 1
-	DGCCommitPipeState = 2
-	DGCCommitOffPLEK   = 19 // (4 + 72) / 4 -> PLEBatchPushConst.BatchT
-	DGCCommitOffConvK  = 10 // (4 + 36) / 4 -> GDNConvBatchPushConst.BatchT
-	DGCCommitOffStateK = 5  // (4 + 16) / 4 -> GDNStateCommit.AcceptedK
-)
-
-// DGCPatchCommitKPushConst is the 32-byte kernarg for DGCPatchCommitKSpec.
-type DGCPatchCommitKPushConst struct {
-	CmdBufAddr uint64
-	SeqCntAddr uint64
-	KAddr      uint64
-	NumSeqs    uint32
-	Pad        uint32
-}
-
-// DGCPatchCommitKSpec patches the BatchT / AcceptedK field inside NumSeqs commit records on GPU.
-// Grid = (1, 1, 1), local_size_x = 128.
-func DGCPatchCommitKSpec() rdna4.KernelSpec {
-	kb := NewKB("dgc_patch_commit_k", 128,
-		[]uint32{ArgTypeU64, ArgTypeU64, ArgTypeU64, ArgTypeU32, ArgTypeU32}, []uint32{0, 8, 16, 24, 28})
-	kb.EnableDirectUserSGPR()
-	lid := kb.LocalIdx()
-	cmdU32 := kb.ArgU64(0)
-	cntU32 := kb.ArgU64(1)
-	kU32 := kb.ArgU64(2)
-	numSeqs := kb.ArgU32(3)
-
-	kVal := kb.LoadU32(kU32, kb.C0)
-	kb.If(kb.IEq(lid, kb.C0), func() {
-		outCnt := kb.Select(kb.UGt(kVal, kb.C0), numSeqs, kb.C0)
-		kb.StoreU32(cntU32, kb.C0, outCnt)
-	})
-	kb.If(kb.ULt(lid, numSeqs), func() {
-		c24 := kb.U32(DGCCommitStride / 4)
-		cOffPLE := kb.U32(DGCCommitOffPLEK)
-		cOffConv := kb.U32(DGCCommitOffConvK)
-		cOffState := kb.U32(DGCCommitOffStateK)
-		base := kb.IMul(lid, c24)
-		pipeIdx := kb.LoadU32(cmdU32, base)
-		isPLE := kb.IEq(pipeIdx, kb.C0)
-		isConv := kb.IEq(pipeIdx, kb.C1)
-		kOff := kb.Select(isPLE, cOffPLE, kb.Select(isConv, cOffConv, cOffState))
-		kb.StoreU32(cmdU32, kb.IAdd(base, kOff), kVal)
-	})
-	return kb.Build()
-}
-
 // HCWriteNormPushConst is the kernarg struct for HCWriteNormSpec (64 bytes).
 type HCWriteNormPushConst struct {
 	RAddr       uint64 // [4, 2560] F32 (read-write)

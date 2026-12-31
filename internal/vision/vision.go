@@ -470,7 +470,7 @@ func (e *Encoder) EncodeImageBytes(data []byte) ([][]float32, int, int, error) {
 }
 
 // EncodeImage runs the 27-layer ViT + 2D Vision RoPE + 2x2 qwen3vl_merger on an RGB image (CHW float32 normalized to [-1,1], w & h multiples of 32)
-// using Vulkan GPU compute, and returns [numMergedTokens][2560] visual embeddings ready for <|image_pad|> injection.
+// using GPU compute (Raw HSA / RDNA4), and returns [numMergedTokens][2560] visual embeddings ready for <|image_pad|> injection.
 func (e *Encoder) EncodeImage(rgbCHW []float32, w, h int) ([][]float32, error) {
 	cfg := &e.Cfg
 	p := cfg.PatchSize

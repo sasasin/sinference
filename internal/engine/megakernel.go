@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"strconv"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -41,21 +40,12 @@ func (e *Engine) currentSyncMode() int {
 }
 
 // gttMaxExpertsForLayer returns the max unique GTT-pinned TierRAM experts promoted to GPU for layer l.
-// Override with SINFERENCE_GTT_MAX_EXPERTS (0 disables GTT promotion; 1..255 sets a uniform per-layer cap).
 func (e *Engine) gttMaxExpertsForLayer(l, T int) uint32 {
-	if s := os.Getenv("SINFERENCE_GTT_MAX_EXPERTS"); s != "" {
-		if v, err := strconv.Atoi(s); err == nil && v >= 0 {
-			if v > 255 {
-				v = 255
-			}
-			return uint32(v)
-		}
-	}
 	return 0
 }
 
 func (e *Engine) gttConfigKey() string {
-	return os.Getenv("SINFERENCE_GTT_MAX_EXPERTS")
+	return ""
 }
 
 func (e *Engine) hasAnyGTTEnabled(T int) bool {
@@ -518,8 +508,8 @@ func (e *Engine) sessSysBDASig(sess *SessionState) uint64 {
 	return sig
 }
 
-// ensurePreRecChain47 lazily pre-records ONE SINGLE SIMULTANEOUS_USE command buffer containing
-// PLE + ALL 47 layers (Layers 1..47: 35 GDN + 12 QSA, using Vulkan 1.4 VkEvent hardware CP WAIT_REG_MEM) + LMHead [+ Argmax]!
+// ensurePreRecChain47 lazily pre-records ONE SINGLE PM4_IB command buffer containing
+// PLE + ALL 47 layers (Layers 1..47: 35 GDN + 12 QSA, using hardware CP WAIT_REG_MEM) + LMHead [+ Argmax]!
 func (e *Engine) ensurePreRecChain47(sess *SessionState, bt int, mode int) error {
 	return e.ensurePreRecChain47Impl(sess, bt, mode, false)
 }
@@ -1521,7 +1511,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoEEx(cb *hsa.PM4Recorder, l int, T int,
 	_ = e.hsaCtx.RecordDispatch(cb, rtrPipe, unsafe.Pointer(&pcRtr), uint64(uint32(unsafe.Sizeof(pcRtr))), 1, 1, 1)
 	e.hsaCtx.RecordBarrierIndirect(cb)
 
-	// Shared Expert Down + True Hardware vkCmdDispatchIndirect VRAM Routed Experts (ZERO wasted empty WGs!)
+	// Shared Expert Down + hardware indirect dispatch VRAM Routed Experts (zero wasted empty WGs!)
 	e.cmdMatVecBatch(cb, gl.ffnDownShexp, e.scShHid.Addr, e.scPrevOut.Addr, T, 1.0, 0)
 	gU1, gU2 := e.lutForUniqGateUp(layerGateType)
 	dL1, dL2 := e.lutFor(layerDownType)
