@@ -476,7 +476,7 @@ func scanBoundaryKernargs(repoRoot string) (BoundaryCategory, error) {
 	tested := make(map[string]bool)
 	for _, decl := range lf.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "TestPushConstLayoutAllKernels" || fn.Body == nil {
+		if !ok || (fn.Name.Name != "allProdKernelEntries" && fn.Name.Name != "TestPushConstLayoutAllKernels") || fn.Body == nil {
 			continue
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
