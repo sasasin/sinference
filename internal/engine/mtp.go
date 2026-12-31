@@ -1063,7 +1063,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 				}
 				e.hsaCtx.RecordBarrierCompute(cb)
 				if e.mega != nil {
-					e.cmdFusedHCRead(cb, btAll, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+					e.cmdFusedHCRead(cb, fusedHCReadArgs{T: btAll, normBDA: m.hcAttnNorm, down: m.hcAttnDown, up: m.hcAttnUp, inj: m.hcAttnInject, withInj: true, espLayer: -1})
 				} else {
 					e.recordHCReadBatch(cb, btAll, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
 				}
@@ -1178,7 +1178,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 					}
 					e.hsaCtx.RecordBarrierCompute(cb)
 					if e.mega != nil {
-						e.cmdFusedHCRead(cb, btAll, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+						e.cmdFusedHCRead(cb, fusedHCReadArgs{T: btAll, normBDA: m.hcAttnNorm, down: m.hcAttnDown, up: m.hcAttnUp, inj: m.hcAttnInject, withInj: true, espLayer: -1})
 					} else {
 						e.recordHCReadBatch(cb, btAll, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
 					}
@@ -1690,7 +1690,7 @@ func (m *MTPDrafter) stepInternal(tokenID int32, rIn []float32, pos int, saveKV 
 		_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), hsa.D3(uint32((cfg.HCD+127)/128), 1, 1))
 		e.hsaCtx.RecordBarrierCompute(m.cb)
 		if e.mega != nil {
-			e.cmdFusedHCRead(m.cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+			e.cmdFusedHCRead(m.cb, fusedHCReadArgs{T: 1, normBDA: m.hcAttnNorm, down: m.hcAttnDown, up: m.hcAttnUp, inj: m.hcAttnInject, withInj: true, espLayer: -1})
 		} else {
 			e.recordHCReadBatch(m.cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
 		}
@@ -1944,7 +1944,7 @@ func (m *MTPDrafter) recordStepCBGatedEx(cb *hsa.PM4Recorder, basePos uint32, ba
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if e.mega != nil {
-		e.cmdFusedHCRead(cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+		e.cmdFusedHCRead(cb, fusedHCReadArgs{T: 1, normBDA: m.hcAttnNorm, down: m.hcAttnDown, up: m.hcAttnUp, inj: m.hcAttnInject, withInj: true, espLayer: -1})
 	} else {
 		e.recordHCReadBatch(cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
 	}
@@ -2057,7 +2057,7 @@ func (m *MTPDrafter) recordStepCBGatedLongEx(cb *hsa.PM4Recorder, basePos uint32
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if e.mega != nil {
-		e.cmdFusedHCRead(cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+		e.cmdFusedHCRead(cb, fusedHCReadArgs{T: 1, normBDA: m.hcAttnNorm, down: m.hcAttnDown, up: m.hcAttnUp, inj: m.hcAttnInject, withInj: true, espLayer: -1})
 	} else {
 		e.recordHCReadBatch(cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
 	}
@@ -2098,7 +2098,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if e.mega != nil {
-		e.cmdFusedHCRead(cb, 1, m.hcFFNNorm, m.hcFFNDown, m.hcFFNUp, m.hcFFNInject, true, 1, false, false, false, -1)
+		e.cmdFusedHCRead(cb, fusedHCReadArgs{T: 1, normBDA: m.hcFFNNorm, down: m.hcFFNDown, up: m.hcFFNUp, inj: m.hcFFNInject, withInj: true, hasPrev: 1, espLayer: -1})
 	} else {
 		e.recordHCReadBatch(cb, 1, m.hcFFNNorm, m.hcFFNDown, m.hcFFNUp, m.hcFFNInject, true, 1, false, -1)
 	}
@@ -2159,7 +2159,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if e.mega != nil {
-		e.cmdFusedHCRead(cb, 1, m.outHCNorm, m.outHCDown, m.outHCUp, gpuTensor{}, false, 1, false, false, false, -1)
+		e.cmdFusedHCRead(cb, fusedHCReadArgs{T: 1, normBDA: m.outHCNorm, down: m.outHCDown, up: m.outHCUp, hasPrev: 1, espLayer: -1})
 	} else {
 		e.recordHCReadBatch(cb, 1, m.outHCNorm, m.outHCDown, m.outHCUp, gpuTensor{}, false, 1, false, -1)
 	}
@@ -2294,7 +2294,7 @@ func (m *MTPDrafter) PopulateKVBatch(tokens []int32, rFlat []float32, startPos i
 		}
 		e.hsaCtx.RecordBarrierCompute(m.cb)
 		if e.mega != nil {
-			e.cmdFusedHCRead(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+			e.cmdFusedHCRead(m.cb, fusedHCReadArgs{T: bt, normBDA: m.hcAttnNorm, down: m.hcAttnDown, up: m.hcAttnUp, inj: m.hcAttnInject, withInj: true, espLayer: -1})
 		} else {
 			e.recordHCReadBatch(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
 		}
@@ -2368,7 +2368,7 @@ func (m *MTPDrafter) recordPopulateKVCB(tokens []int32, rFlat []float32, startPo
 	}
 	e.hsaCtx.RecordBarrierCompute(m.cb)
 	if e.mega != nil {
-		e.cmdFusedHCRead(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
+		e.cmdFusedHCRead(m.cb, fusedHCReadArgs{T: bt, normBDA: m.hcAttnNorm, down: m.hcAttnDown, up: m.hcAttnUp, inj: m.hcAttnInject, withInj: true, espLayer: -1})
 	} else {
 		e.recordHCReadBatch(m.cb, bt, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, -1)
 	}
