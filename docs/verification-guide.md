@@ -31,7 +31,7 @@
 
 | ティア | フラグ | 用途 | 対象 |
 |---|---|---|---|
-| **Tier 1** | `--fast` | 実装中の確認（モデル不要） | `vet`, `unit`（`go test -short -count=1 ./...`: 全パッケージの単体・`short_guard`・`hygiene`・Kernarg レイアウト）, `isa` |
+| **Tier 1** | `--fast` | 実装中の確認（モデル不要） | `vet`, `unit`（`go test -short -count=1 ./...`: 全パッケージの単体・`short_guard`・`hygiene`（`gofmt -s` 含む）・`quality` 構造ラチェット・Kernarg レイアウト）, `isa` |
 | **Tier 2** | （既定） | 日常 PR マージ前の回帰ゲート | Tier 1 ＋ エンジン系 8 本（`Issue23`, `Issue24`, `Phase4`, `Phase5` `OPTIN=0/1`, `Phase6`, `Phase7`, `SealKV`） |
 | **Tier 3** | `--full` | リリース前・長文 / QSA 改修時 | Tier 2 ＋ `Issue39`（132K 5 ドメイン Needle+KL, `OPTIN=0`）＋ `Issue18` GPU Indexer 一致検証 |
 
@@ -186,8 +186,9 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
    - 層 1（`*Asm`）: 本番 0 回のうち [rdna4-hardware-guide.md](rdna4-hardware-guide.md) の待機登録済み（`parked`）以外（`unclassified`）を点検する。
    - 層 2（`internal/isa` `*Spec` / `*hsa.Kernel`）: `dead` / `test-only` の `*Spec` と未使用 `*hsa.Kernel` フィールドが `0` 件であることを確認する（差分テスト用リファレンス `diff-ref` は維持）。
    - 層 3（本番 `os.Getenv`）: 未登録の実験ノブが残っていないか確認し、勝敗確定済みのものは既定挙動を保ったまま撤去する。
-2. **衛生・ガード・全パッケージ単体テスト**: `go run ./tools/verify gate --fast`
-   - `TestShortGuardCoverage`（`testing.Short()` 漏れゼロ）、`TestHygieneNoLocalPaths`、`TestHygieneNoLegacyTerms`、`TestHygieneDocCLISync`、`TestHygieneProdEnvVarsRegistered`、`TestPushConstLayoutAllKernels` を一括検証する。
+2. **衛生・ガード・構造品質・全パッケージ単体テスト**: `go run ./tools/verify gate --fast`
+   - `TestShortGuardCoverage`（`testing.Short()` 漏れゼロ）、`TestHygieneGofmt`、`TestHygieneNoLocalPaths`、`TestHygieneNoLegacyTerms`、`TestHygieneDocCLISync`、`TestHygieneProdEnvVarsRegistered`、`TestQualityNoNolint`、`TestQualityNoInternalFmtPrint`、`TestQualityStructuralLimits`、`TestPushConstLayoutAllKernels` を一括検証する。
+   - 構造品質基準とリンタ選定の詳細は [code-quality-guide.md](code-quality-guide.md) を参照する。
 3. **外界接点カバレッジ確認**: 環境更新後や ABI/PM4 変更時は `go run ./tools/verify gate --env-check` に続けて `go run ./tools/rdna4audit boundary` を実行し、全 7 カテゴリで定義 `100.0%`・`MATCH / PASS` を確認する。
 
 ---
