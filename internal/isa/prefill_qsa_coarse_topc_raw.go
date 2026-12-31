@@ -7,814 +7,776 @@ import (
 	"github.com/sasasin/sinference/internal/rdna4"
 )
 
-// BuildQSACoarseTopCRawSpec emits a hand-scheduled pure-Go RDNA4 (gfx1201) Wave32
-// kernel for QSACoarseTopC (4-bank 512-bin FP16 histogram + SuperGroupMax skipping
-// + zero-barrier wave-aggregated compaction).
-// Grid = (NTiles, 1, 1), localX = 256. Uses QSACoarseTopCPushConst (48 bytes).
-//
-// Key optimizations vs IR:
-//   - CU mode (WGPModeZero: true), <= 48 VGPRs (max occupancy), 8,352 B LDS.
-//   - Vectorized 128-bit LDS zeroing (DSStoreB128) & 128-bit 4-bank histogram collapse (DSLoadB128).
-//   - Zero-LDS DPP + VPermLane16B32 + VPermLaneX16B32 Wave32 max reduction, sums, and prefix sums.
-//   - VOPD VDualMulF32/VDualMaxNumF32/VDualMinNumF32 for 8-FP16 scoreToBkt in Pass 1 & Pass 2.
-//   - Wave-uniform skip of GlobalLoadB128 when all 16 SuperGroups in a chunk are zero/pinned-skip.
-func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
-	const (
-		// Hardware IDs
-		sTI = 2 // wgIdX (tile index)
+const (
+	qctLdsHist   uint16 = 0    // 2048 * 4 = 8192 B
+	qctLdsCtrl   uint16 = 8192 // 32 * 4 = 128 B
+	qctLdsMaxRed uint16 = 8320 // 8 * 4 = 32 B
+	qctLdsBytes  uint32 = 8352
 
-		// Kernarg QSACoarseTopCPushConst (48 B, loaded into s4..s15)
-		sScLo, sScHi     = 4, 5 // 0x00: CoarseScoresAddr
-		sSgLo, sSgHi     = 6, 7 // 0x08: CoarseSGMaxAddr
-		sCandLo, sCandHi = 8, 9 // 0x10: CandBlocksAddr
-		sBasePos         = 10   // 0x18
-		sT               = 11   // 0x1C
-		sNTiles          = 12   // 0x20
-		sNBlocks         = 13   // 0x24
-		sCandCount       = 14   // 0x28
-		// 0x2C pad (s15)
+	// Hardware IDs & kernarg
+	qct_sTI        = 2
+	qct_sScLo      = 4
+	qct_sSgLo      = 6
+	qct_sCandLo    = 8
+	qct_sBasePos   = 10
+	qct_sT         = 11
+	qct_sNTiles    = 12
+	qct_sNBlocks   = 13
+	qct_sCandCount = 14
 
-		// Computed scalars (all 64-bit pairs strictly EVEN!)
-		sSubID                 = 16
-		sNValid                = 17
-		sNGroups               = 18
-		sNSuperGroups          = 19
-		sNValidGroups          = 20
-		sNValidSG              = 21
-		sScRowLo, sScRowHi     = 22, 23
-		sSgRowLo, sSgRowHi     = 24, 25
-		sCandRowLo, sCandRowHi = 26, 27
-		sBktScale              = 28
-		sThreshBkt             = 29
-		sEqLimit               = 30
-		sSurvOv                = 31
-		sNSurv                 = 32
-		sLoopI                 = 33
-		sSaveExec              = 34
-		sSaveExec2             = 35
-		sSaveExec3             = 36
-		sTmp0                  = 37
-		sTmp1                  = 38
-		sTmp2                  = 39
-		sTmp3                  = 40
-		sPermX4Lo              = 41
-		sPermX4Hi              = 42
-		sPermX8Lo              = 43
-		sPermX8Hi              = 44
-		sHi16Mask              = 45
-		sLo16Sum               = 46
-		sWaveTot               = 47
-		sFPinThresh            = 48 // 65000.0f
-		sF510                  = 49 // 510.0f
-		sFTiny                 = 50 // 1e-30f
-		sMaxU32                = 51 // 0xFFFFFFFF
-		sSaveExec4             = 52
-		sTotAll                = 53
-	)
+	// Computed scalars (all 64-bit pairs strictly EVEN!)
+	qct_sSubID        = 16
+	qct_sNValid       = 17
+	qct_sNGroups      = 18
+	qct_sNSuperGroups = 19
+	qct_sNValidGroups = 20
+	qct_sNValidSG     = 21
+	qct_sScRowLo      = 22
+	qct_sSgRowLo      = 24
+	qct_sCandRowLo    = 26
+	qct_sBktScale     = 28
+	qct_sThreshBkt    = 29
+	qct_sEqLimit      = 30
+	qct_sSurvOv       = 31
+	qct_sNSurv        = 32
+	qct_sLoopI        = 33
+	qct_sSaveExec     = 34
+	qct_sSaveExec2    = 35
+	qct_sSaveExec3    = 36
+	qct_sTmp0         = 37
+	qct_sTmp1         = 38
+	qct_sTmp2         = 39
+	qct_sTmp3         = 40
+	qct_sPermX4Lo     = 41
+	qct_sPermX4Hi     = 42
+	qct_sPermX8Lo     = 43
+	qct_sPermX8Hi     = 44
+	qct_sHi16Mask     = 45
+	qct_sLo16Sum      = 46
+	qct_sWaveTot      = 47
+	qct_sFPinThresh   = 48
+	qct_sF510         = 49
+	qct_sFTiny        = 50
+	qct_sMaxU32       = 51
+	qct_sSaveExec4    = 52
+	qct_sTotAll       = 53
 
-	const (
-		// Persistent thread constants
-		vLid       = 0
-		vLane      = 1
-		vSgInChunk = 2 // lid >> 4 (0..15)
-		vInSG      = 3 // lid & 15 (0..15)
-		vHistBank  = 4 // lid & 3
-		vZero      = 5
-		vOne       = 6
-		vSubID     = 7 // lid >> 5
+	// VGPR layout (48 VGPRs)
+	qct_vLid       = 0
+	qct_vLane      = 1
+	qct_vSgInChunk = 2
+	qct_vInSG      = 3
+	qct_vHistBank  = 4
+	qct_vZero      = 5
+	qct_vOne       = 6
+	qct_vSubID     = 7
+	qct_vW0        = 8
+	qct_vW1        = 9
+	qct_vW2        = 10
+	qct_vW3        = 11
+	qct_vF0        = 12
+	qct_vF1        = 13
+	qct_vF2        = 14
+	qct_vF3        = 15
+	qct_vF4        = 16
+	qct_vF5        = 17
+	qct_vF6        = 18
+	qct_vF7        = 19
+	qct_vBkt0      = 20
+	qct_vPinCnt    = 28
+	qct_vMaxPart   = 29
+	qct_vSG        = 30
+	qct_vG         = 31
+	qct_vBStart    = 32
+	qct_vSGVal     = 33
+	qct_vGtMask    = 34
+	qct_vGtCnt     = 35
+	qct_vEqMask    = 36
+	qct_vEqCnt     = 37
+	qct_vSlotPos   = 38
+	qct_vEqTake    = 39
+	qct_vTmp0      = 40
+	qct_vTmp1      = 41
+	qct_vTmp2      = 42
+	qct_vTmp3      = 43
+	qct_vInc       = 44
+	qct_vExcl      = 45
+	qct_vOutBase   = 46
+	qct_vEqBase    = 47
+)
 
-		// 128-bit load/store buffer (4-aligned)
-		vW0 = 8 // 8..11
-		vW1 = 9
-		vW2 = 10
-		vW3 = 11
+type qctBuilder struct {
+	a          *rdna4.Asm
+	lblCounter int
+}
 
-		// 8 decoded F32 scores / working temps (4-aligned)
-		vF0 = 12 // 12..19
-		vF1 = 13
-		vF2 = 14
-		vF3 = 15
-		vF4 = 16
-		vF5 = 17
-		vF6 = 18
-		vF7 = 19
+func (q *qctBuilder) uniq(prefix string) string {
+	q.lblCounter++
+	return fmt.Sprintf("%s_%d", prefix, q.lblCounter)
+}
 
-		// 8 histogram buckets (disjoint with vF) / Pass 2 state
-		vBkt0 = 20 // 20..27
-		vBkt1 = 21
-		vBkt2 = 22
-		vBkt3 = 23
-		vBkt4 = 24
-		vBkt5 = 25
-		vBkt6 = 26
-		vBkt7 = 27
-
-		vPinCnt  = 28
-		vMaxPart = 29
-		vSG      = 30
-		vG       = 31
-		vBStart  = 32
-		vSGVal   = 33
-		vGtMask  = 34
-		vGtCnt   = 35
-		vEqMask  = 36
-		vEqCnt   = 37
-		vSlotPos = 38
-		vEqTake  = 39
-		vTmp0    = 40
-		vTmp1    = 41
-		vTmp2    = 42
-		vTmp3    = 43
-		vInc     = 44
-		vExcl    = 45
-		vOutBase = 46
-		vEqBase  = 47
-	)
-
-	const (
-		ldsHist   uint16 = 0    // 2048 * 4 = 8192 B
-		ldsCtrl   uint16 = 8192 // 32 * 4 = 128 B
-		ldsMaxRed uint16 = 8320 // 8 * 4 = 32 B
-		ldsBytes  uint32 = 8352
-	)
-
-	a := rdna4.NewAsm()
-	lblCounter := 0
-	uniq := func(prefix string) string {
-		lblCounter++
-		return fmt.Sprintf("%s_%d", prefix, lblCounter)
+func (q *qctBuilder) emitRowBase64(sDstLo, sBaseLo, sRowIdx, sRowStride, elemShift uint32) {
+	a := q.a
+	a.SMulI32(qct_sTmp0, sRowIdx, sRowStride)
+	a.SMulHiU32(qct_sTmp1, sRowIdx, sRowStride)
+	if elemShift > 0 {
+		a.SLshrB32(qct_sTmp2, qct_sTmp0, rdna4.SImm(32-elemShift))
+		a.SLshlB32(qct_sTmp1, qct_sTmp1, rdna4.SImm(elemShift))
+		a.SOrB32(qct_sTmp1, qct_sTmp1, qct_sTmp2)
+		a.SLshlB32(qct_sTmp0, qct_sTmp0, rdna4.SImm(elemShift))
 	}
+	a.SAddCoU32(sDstLo, sBaseLo, qct_sTmp0)
+	a.SAddCoCiU32(sDstLo+1, sBaseLo+1, qct_sTmp1)
+}
 
-	// Helper: 64-bit row base = baseLo:Hi + uint64(rowIdx * rowStride) << elemShift
-	emitRowBase64 := func(sDstLo, sBaseLo, sRowIdx, sRowStride, elemShift uint32) {
-		a.SMulI32(sTmp0, sRowIdx, sRowStride)
-		a.SMulHiU32(sTmp1, sRowIdx, sRowStride)
-		if elemShift > 0 {
-			a.SLshrB32(sTmp2, sTmp0, rdna4.SImm(32-elemShift))
-			a.SLshlB32(sTmp1, sTmp1, rdna4.SImm(elemShift))
-			a.SOrB32(sTmp1, sTmp1, sTmp2)
-			a.SLshlB32(sTmp0, sTmp0, rdna4.SImm(elemShift))
-		}
-		a.SAddCoU32(sDstLo, sBaseLo, sTmp0)
-		a.SAddCoCiU32(sDstLo+1, sBaseLo+1, sTmp1)
+func (q *qctBuilder) emitUnpackAndScoreToBkt8() {
+	a := q.a
+	for wi := range uint32(4) {
+		a.VCvtF32F16E64(qct_vF0+wi*2, rdna4.VReg(qct_vW0+wi), false)
+		a.VCvtF32F16E64(qct_vF0+wi*2+1, rdna4.VReg(qct_vW0+wi), true)
 	}
-
-	// Helper: convert packed 4x U32 (vW0..vW3) into 8x bucket IDs (vBkt0..vBkt7) using VOPD!
-	// Matches IR scoreToBkt exactly:
-	//   cl = clamp(max(vF32, 0.0) * sBktScale, 0.0, 510.0)
-	//   u = uint32(cl)
-	//   bkt = (vF32 >= 65000.0) ? 511 : u
-	emitUnpackAndScoreToBkt8 := func() {
-		for wi := range uint32(4) {
-			a.VCvtF32F16E64(vF0+wi*2, rdna4.VReg(vW0+wi), false)
-			a.VCvtF32F16E64(vF0+wi*2+1, rdna4.VReg(vW0+wi), true)
-		}
-		// VOPD: vTmp = max(vF, 0) * sBktScale (check mod-4 banks: vF0+k and vF0+k+1 differ mod 4!)
-		for k := uint32(0); k < 8; k += 2 {
-			a.VDualMaxNumF32(vBkt0+k, rdna4.SImm(0), vF0+k, vBkt0+k+1, rdna4.SImm(0), vF0+k+1)
-		}
-		for k := uint32(0); k < 8; k += 2 {
-			a.VDualMulF32(vBkt0+k, sBktScale, vBkt0+k, vBkt0+k+1, sBktScale, vBkt0+k+1)
-		}
-		for k := uint32(0); k < 8; k += 2 {
-			a.VDualMinNumF32(vBkt0+k, sF510, vBkt0+k, vBkt0+k+1, sF510, vBkt0+k+1)
-		}
-		for k := range uint32(8) {
-			a.VCvtU32F32(vBkt0+k, rdna4.VReg(vBkt0+k))
-		}
-		// Pin check: (vF[k] >= 65000.0) ? 511 : vBkt[k]
-		a.SMovB32Lit(sTmp0, 511)
-		for k := range uint32(8) {
-			a.VCmpLeF32(sFPinThresh, vF0+k) // vcc = (65000.0 <= vF[k])
-			a.VCndMaskB32E64(vBkt0+k, rdna4.VReg(vBkt0+k), sTmp0, rdna4.RegVccLo)
-		}
+	for k := uint32(0); k < 8; k += 2 {
+		a.VDualMaxNumF32(qct_vBkt0+k, rdna4.SImm(0), qct_vF0+k, qct_vBkt0+k+1, rdna4.SImm(0), qct_vF0+k+1)
 	}
-
-	// Helper: scalar scoreToBkt for a single VGPR -> vDstBkt (clobbers vTmp0, sTmp0)
-	emitScoreToBkt1 := func(vDstBkt, vSrcF32 uint32) {
-		a.VMaxNumF32(vTmp0, rdna4.SImm(0), vSrcF32)
-		a.VMulF32(vTmp0, sBktScale, vTmp0)
-		a.VMed3NumF32(vTmp0, rdna4.VReg(vTmp0), rdna4.SImm(0), sF510)
-		a.VCvtU32F32(vDstBkt, rdna4.VReg(vTmp0))
-		a.SMovB32Lit(sTmp0, 511)
-		a.VCmpLeF32(sFPinThresh, vSrcF32)
-		a.VCndMaskB32E64(vDstBkt, rdna4.VReg(vDstBkt), sTmp0, rdna4.RegVccLo)
+	for k := uint32(0); k < 8; k += 2 {
+		a.VDualMulF32(qct_vBkt0+k, qct_sBktScale, qct_vBkt0+k, qct_vBkt0+k+1, qct_sBktScale, qct_vBkt0+k+1)
 	}
+	for k := uint32(0); k < 8; k += 2 {
+		a.VDualMinNumF32(qct_vBkt0+k, qct_sF510, qct_vBkt0+k, qct_vBkt0+k+1, qct_sF510, qct_vBkt0+k+1)
+	}
+	for k := range uint32(8) {
+		a.VCvtU32F32(qct_vBkt0+k, rdna4.VReg(qct_vBkt0+k))
+	}
+	a.SMovB32Lit(qct_sTmp0, 511)
+	for k := range uint32(8) {
+		a.VCmpLeF32(qct_sFPinThresh, qct_vF0+k)
+		a.VCndMaskB32E64(qct_vBkt0+k, rdna4.VReg(qct_vBkt0+k), qct_sTmp0, rdna4.RegVccLo)
+	}
+}
 
-	// =========================================================================
-	// 0. Prologue & bounds
-	// =========================================================================
-	a.VMovB32(vLid, rdna4.VReg(0))
-	a.SMovB32(sTI, rdna4.RegTTmp9)
+func (q *qctBuilder) emitScoreToBkt1(vDstBkt, vSrcF32 uint32) {
+	a := q.a
+	a.VMaxNumF32(qct_vTmp0, rdna4.SImm(0), vSrcF32)
+	a.VMulF32(qct_vTmp0, qct_sBktScale, qct_vTmp0)
+	a.VMed3NumF32(qct_vTmp0, rdna4.VReg(qct_vTmp0), rdna4.SImm(0), qct_sF510)
+	a.VCvtU32F32(vDstBkt, rdna4.VReg(qct_vTmp0))
+	a.SMovB32Lit(qct_sTmp0, 511)
+	a.VCmpLeF32(qct_sFPinThresh, vSrcF32)
+	a.VCndMaskB32E64(vDstBkt, rdna4.VReg(vDstBkt), qct_sTmp0, rdna4.RegVccLo)
+}
 
-	a.SLoadB256(sScLo, 0, 0x00)   // sc(4:5), sg(6:7), cand(8:9), basePos(10), T(11)
-	a.SLoadB128(sNTiles, 0, 0x20) // nTiles(12), nBlocks(13), candCount(14), pad(15)
+func (q *qctBuilder) emitPrologueAndShortPath() {
+	a := q.a
+	a.VMovB32(qct_vLid, rdna4.VReg(0))
+	a.SMovB32(qct_sTI, rdna4.RegTTmp9)
+
+	a.SLoadB256(qct_sScLo, 0, 0x00)
+	a.SLoadB128(qct_sNTiles, 0, 0x20)
 	a.SWaitKMCnt(0)
 
-	a.SCmpLtU32(sTI, sNTiles)
+	a.SCmpLtU32(qct_sTI, qct_sNTiles)
 	a.SCBranchSCC0("done")
 
-	// Thread constants
-	a.VAndB32(vLane, rdna4.SImm(31), vLid)
-	a.VLshrrevB32(vSubID, rdna4.SImm(5), vLid)
-	a.VReadFirstLaneB32(sSubID, vSubID)
-	a.VLshrrevB32(vSgInChunk, rdna4.SImm(4), vLid)
-	a.VAndB32(vInSG, rdna4.SImm(15), vLid)
-	a.VAndB32(vHistBank, rdna4.SImm(3), vLid)
-	a.VMovB32(vZero, rdna4.SImm(0))
-	a.VMovB32(vOne, rdna4.SImm(1))
+	a.VAndB32(qct_vLane, rdna4.SImm(31), qct_vLid)
+	a.VLshrrevB32(qct_vSubID, rdna4.SImm(5), qct_vLid)
+	a.VReadFirstLaneB32(qct_sSubID, qct_vSubID)
+	a.VLshrrevB32(qct_vSgInChunk, rdna4.SImm(4), qct_vLid)
+	a.VAndB32(qct_vInSG, rdna4.SImm(15), qct_vLid)
+	a.VAndB32(qct_vHistBank, rdna4.SImm(3), qct_vLid)
+	a.VMovB32(qct_vZero, rdna4.SImm(0))
+	a.VMovB32(qct_vOne, rdna4.SImm(1))
 
-	// Constants
-	a.SMovB32Lit(sPermX4Lo, 0x32107654)
-	a.SMovB32Lit(sPermX4Hi, 0xBA98FEDC)
-	a.SMovB32Lit(sPermX8Lo, 0xFEDCBA98)
-	a.SMovB32Lit(sPermX8Hi, 0x76543210)
-	a.SMovB32Lit(sHi16Mask, 0xFFFF0000)
-	a.SMovB32Lit(sFPinThresh, math.Float32bits(65000.0))
-	a.SMovB32Lit(sF510, math.Float32bits(510.0))
-	a.SMovB32Lit(sFTiny, math.Float32bits(1e-30))
-	a.SMovB32Lit(sMaxU32, 0xFFFFFFFF)
+	a.SMovB32Lit(qct_sPermX4Lo, 0x32107654)
+	a.SMovB32Lit(qct_sPermX4Hi, 0xBA98FEDC)
+	a.SMovB32Lit(qct_sPermX8Lo, 0xFEDCBA98)
+	a.SMovB32Lit(qct_sPermX8Hi, 0x76543210)
+	a.SMovB32Lit(qct_sHi16Mask, 0xFFFF0000)
+	a.SMovB32Lit(qct_sFPinThresh, math.Float32bits(65000.0))
+	a.SMovB32Lit(qct_sF510, math.Float32bits(510.0))
+	a.SMovB32Lit(qct_sFTiny, math.Float32bits(1e-30))
+	a.SMovB32Lit(qct_sMaxU32, 0xFFFFFFFF)
 
-	// tokEnd = min((ti + 1) * 64, T); nValid = min((basePos + tokEnd) >> 2, nBlocks)
-	a.SAddCoU32(sTmp0, sTI, rdna4.SImm(1))
-	a.SLshlB32(sTmp0, sTmp0, rdna4.SImm(6))
-	a.SMinU32(sTmp0, sTmp0, sT)
-	a.SAddCoU32(sTmp0, sBasePos, sTmp0)
-	a.SLshrB32(sTmp0, sTmp0, rdna4.SImm(2))
-	a.SMinU32(sNValid, sTmp0, sNBlocks)
+	a.SAddCoU32(qct_sTmp0, qct_sTI, rdna4.SImm(1))
+	a.SLshlB32(qct_sTmp0, qct_sTmp0, rdna4.SImm(6))
+	a.SMinU32(qct_sTmp0, qct_sTmp0, qct_sT)
+	a.SAddCoU32(qct_sTmp0, qct_sBasePos, qct_sTmp0)
+	a.SLshrB32(qct_sTmp0, qct_sTmp0, rdna4.SImm(2))
+	a.SMinU32(qct_sNValid, qct_sTmp0, qct_sNBlocks)
 
-	// candRowBase = candBuf + ti * candCount * 4
-	emitRowBase64(sCandRowLo, sCandLo, sTI, sCandCount, 2)
+	q.emitRowBase64(qct_sCandRowLo, qct_sCandLo, qct_sTI, qct_sCandCount, 2)
 
-	// Short path: if nValid <= candCount, fill [0..nValid-1] and pad 0xFFFFFFFF
-	a.SCmpGtU32(sNValid, sCandCount)
+	a.SCmpGtU32(qct_sNValid, qct_sCandCount)
 	a.SCBranchSCC1("main_path")
-	a.SMovB32(sLoopI, rdna4.SImm(0))
+	a.SMovB32(qct_sLoopI, rdna4.SImm(0))
 	a.Label("short_loop")
-	a.VAddNcU32(vTmp0, sLoopI, vLid)
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpGtU32(sCandCount, vTmp0)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+	a.VAddNcU32(qct_vTmp0, qct_sLoopI, qct_vLid)
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpGtU32(qct_sCandCount, qct_vTmp0)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
 	a.SCBranchExecZ("short_skip")
-	a.VCmpGtU32(sNValid, vTmp0)
-	a.VCndMaskB32E64(vTmp1, sMaxU32, rdna4.VReg(vTmp0), rdna4.RegVccLo)
-	a.VLshlrevB32(vTmp0, rdna4.SImm(2), vTmp0)
-	a.GlobalStoreB32NT(vTmp0, vTmp1, sCandRowLo, 0)
+	a.VCmpGtU32(qct_sNValid, qct_vTmp0)
+	a.VCndMaskB32E64(qct_vTmp1, qct_sMaxU32, rdna4.VReg(qct_vTmp0), rdna4.RegVccLo)
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(2), qct_vTmp0)
+	a.GlobalStoreB32NT(qct_vTmp0, qct_vTmp1, qct_sCandRowLo, 0)
 	a.Label("short_skip")
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
-	a.SAddCoU32Lit(sLoopI, sLoopI, 256)
-	a.SCmpLtU32(sLoopI, sCandCount)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
+	a.SAddCoU32Lit(qct_sLoopI, qct_sLoopI, 256)
+	a.SCmpLtU32(qct_sLoopI, qct_sCandCount)
 	a.SCBranchSCC1("short_loop")
 	a.SBranch("done")
+}
 
-	// =========================================================================
-	// 1. Main path setup & maxScore over non-pinned (< 65000) SuperGroupMax
-	// =========================================================================
+func (q *qctBuilder) emitMaxScore() {
+	a := q.a
 	a.Label("main_path")
-	a.SAddCoU32(sNGroups, sNBlocks, rdna4.SImm(7))
-	a.SLshrB32(sNGroups, sNGroups, rdna4.SImm(3))
-	a.SAddCoU32Lit(sNSuperGroups, sNBlocks, 127)
-	a.SLshrB32(sNSuperGroups, sNSuperGroups, rdna4.SImm(7))
-	a.SAddCoU32(sNValidGroups, sNValid, rdna4.SImm(7))
-	a.SLshrB32(sNValidGroups, sNValidGroups, rdna4.SImm(3))
-	a.SAddCoU32Lit(sNValidSG, sNValid, 127)
-	a.SLshrB32(sNValidSG, sNValidSG, rdna4.SImm(7))
+	a.SAddCoU32(qct_sNGroups, qct_sNBlocks, rdna4.SImm(7))
+	a.SLshrB32(qct_sNGroups, qct_sNGroups, rdna4.SImm(3))
+	a.SAddCoU32Lit(qct_sNSuperGroups, qct_sNBlocks, 127)
+	a.SLshrB32(qct_sNSuperGroups, qct_sNSuperGroups, rdna4.SImm(7))
+	a.SAddCoU32(qct_sNValidGroups, qct_sNValid, rdna4.SImm(7))
+	a.SLshrB32(qct_sNValidGroups, qct_sNValidGroups, rdna4.SImm(3))
+	a.SAddCoU32Lit(qct_sNValidSG, qct_sNValid, 127)
+	a.SLshrB32(qct_sNValidSG, qct_sNValidSG, rdna4.SImm(7))
 
-	emitRowBase64(sScRowLo, sScLo, sTI, sNGroups, 4)
-	emitRowBase64(sSgRowLo, sSgLo, sTI, sNSuperGroups, 2)
+	q.emitRowBase64(qct_sScRowLo, qct_sScLo, qct_sTI, qct_sNGroups, 4)
+	q.emitRowBase64(qct_sSgRowLo, qct_sSgLo, qct_sTI, qct_sNSuperGroups, 2)
 
-	// Zero 4-bank smemHist[0..2047] (8192 B = 2x DSStoreB128/thread) + smemCtrl[0..31]
-	// OVERLAPPED with maxScore global loads!
 	for i := range uint32(4) {
-		a.VMovB32(vW0+i, rdna4.SImm(0))
+		a.VMovB32(qct_vW0+i, rdna4.SImm(0))
 	}
-	a.VLshlrevB32(vTmp0, rdna4.SImm(4), vLid)
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(4), qct_vLid)
 	a.SClause(1)
-	a.DSStoreB128(vTmp0, vW0, ldsHist)
-	a.DSStoreB128(vTmp0, vW0, ldsHist+4096)
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpGtU32(rdna4.SImm(32), vLid)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+	a.DSStoreB128(qct_vTmp0, qct_vW0, qctLdsHist)
+	a.DSStoreB128(qct_vTmp0, qct_vW0, qctLdsHist+4096)
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpGtU32(rdna4.SImm(32), qct_vLid)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
 	a.SCBranchExecZ("zero_ctrl_skip")
-	a.VLshlrevB32(vTmp0, rdna4.SImm(2), vLid)
-	a.DSStoreB32(vTmp0, vZero, ldsCtrl)
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(2), qct_vLid)
+	a.DSStoreB32(qct_vTmp0, qct_vZero, qctLdsCtrl)
 	a.Label("zero_ctrl_skip")
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
 
-	// maxPart loop
-	a.VMovB32(vMaxPart, rdna4.SImm(0))
-	a.SMovB32(sLoopI, rdna4.SImm(0))
+	a.VMovB32(qct_vMaxPart, rdna4.SImm(0))
+	a.SMovB32(qct_sLoopI, rdna4.SImm(0))
 	a.Label("max_loop")
-	a.VAddNcU32(vSG, sLoopI, vLid)
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpGtU32(sNValidSG, vSG)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+	a.VAddNcU32(qct_vSG, qct_sLoopI, qct_vLid)
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpGtU32(qct_sNValidSG, qct_vSG)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
 	a.SCBranchExecZ("max_skip")
-	a.VLshlrevB32(vTmp0, rdna4.SImm(2), vSG)
-	a.GlobalLoadB32(vSGVal, vTmp0, sSgRowLo, 0)
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(2), qct_vSG)
+	a.GlobalLoadB32(qct_vSGVal, qct_vTmp0, qct_sSgRowLo, 0)
 	a.SWaitLoadCnt(0)
-	a.VCmpGtF32(sFPinThresh, vSGVal) // vSGVal < 65000.0
-	a.VCndMaskB32E64(vTmp0, rdna4.SImm(0), rdna4.VReg(vSGVal), rdna4.RegVccLo)
-	a.VMaxNumF32(vMaxPart, rdna4.VReg(vMaxPart), vTmp0)
+	a.VCmpGtF32(qct_sFPinThresh, qct_vSGVal)
+	a.VCndMaskB32E64(qct_vTmp0, rdna4.SImm(0), rdna4.VReg(qct_vSGVal), rdna4.RegVccLo)
+	a.VMaxNumF32(qct_vMaxPart, rdna4.VReg(qct_vMaxPart), qct_vTmp0)
 	a.Label("max_skip")
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
-	a.SAddCoU32Lit(sLoopI, sLoopI, 256)
-	a.SCmpLtU32(sLoopI, sNValidSG)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
+	a.SAddCoU32Lit(qct_sLoopI, qct_sLoopI, 256)
+	a.SCmpLtU32(qct_sLoopI, qct_sNValidSG)
 	a.SCBranchSCC1("max_loop")
 
-	emitWave32MaxF32(a, vMaxPart, vTmp0, wave32PermRegs{sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi})
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpEqU32(rdna4.SImm(0), vLane)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
-	a.VLshlrevB32(vTmp0, rdna4.SImm(2), vSubID)
-	a.DSStoreB32(vTmp0, vMaxPart, ldsMaxRed)
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	emitWave32MaxF32(a, qct_vMaxPart, qct_vTmp0, wave32PermRegs{qct_sPermX4Lo, qct_sPermX4Hi, qct_sPermX8Lo, qct_sPermX8Hi})
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpEqU32(rdna4.SImm(0), qct_vLane)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(2), qct_vSubID)
+	a.DSStoreB32(qct_vTmp0, qct_vMaxPart, qctLdsMaxRed)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
 	a.SClause(7)
 	for w := range uint32(8) {
-		a.DSLoadB32(vF0+w, vZero, ldsMaxRed+uint16(w*4))
+		a.DSLoadB32(qct_vF0+w, qct_vZero, qctLdsMaxRed+uint16(w*4))
 	}
 	a.SWaitDSCnt(0)
-	a.VDualMaxNumF32(vF0, rdna4.VReg(vF0), vF1, vF1, rdna4.VReg(vF2), vF3)
-	a.VDualMaxNumF32(vF2, rdna4.VReg(vF4), vF5, vF3, rdna4.VReg(vF6), vF7)
-	a.VDualMaxNumF32(vF0, rdna4.VReg(vF0), vF1, vF1, rdna4.VReg(vF2), vF3)
-	a.VMaxNumF32(vMaxPart, rdna4.VReg(vF0), vF1)
+	a.VDualMaxNumF32(qct_vF0, rdna4.VReg(qct_vF0), qct_vF1, qct_vF1, rdna4.VReg(qct_vF2), qct_vF3)
+	a.VDualMaxNumF32(qct_vF2, rdna4.VReg(qct_vF4), qct_vF5, qct_vF3, rdna4.VReg(qct_vF6), qct_vF7)
+	a.VDualMaxNumF32(qct_vF0, rdna4.VReg(qct_vF0), qct_vF1, qct_vF1, rdna4.VReg(qct_vF2), qct_vF3)
+	a.VMaxNumF32(qct_vMaxPart, rdna4.VReg(qct_vF0), qct_vF1)
 
-	// bktScale = (maxSc > 1e-30) ? (510.0 / maxSc) : 0.0 (exact 2-step NR FDiv!)
-	a.VRcpF32(vTmp0, rdna4.VReg(vMaxPart))
-	a.VFmaF32Mod(vTmp1, rdna4.VReg(vMaxPart), rdna4.VReg(vTmp0), rdna4.SFltPos1, rdna4.NegSrc0)
-	a.VFmaF32(vTmp0, rdna4.VReg(vTmp1), rdna4.VReg(vTmp0), rdna4.VReg(vTmp0))
-	a.VMulF32(vTmp2, sF510, vTmp0)
-	a.VFmaF32Mod(vTmp1, rdna4.VReg(vMaxPart), rdna4.VReg(vTmp2), sF510, rdna4.NegSrc0)
-	a.VFmaF32(vTmp2, rdna4.VReg(vTmp1), rdna4.VReg(vTmp0), rdna4.VReg(vTmp2))
-	a.VCmpLtF32(sFTiny, vMaxPart)
-	a.VCndMaskB32E64(vTmp2, rdna4.SImm(0), rdna4.VReg(vTmp2), rdna4.RegVccLo)
-	a.VReadFirstLaneB32(sBktScale, vTmp2)
+	a.VRcpF32(qct_vTmp0, rdna4.VReg(qct_vMaxPart))
+	a.VFmaF32Mod(qct_vTmp1, rdna4.VReg(qct_vMaxPart), rdna4.VReg(qct_vTmp0), rdna4.SFltPos1, rdna4.NegSrc0)
+	a.VFmaF32(qct_vTmp0, rdna4.VReg(qct_vTmp1), rdna4.VReg(qct_vTmp0), rdna4.VReg(qct_vTmp0))
+	a.VMulF32(qct_vTmp2, qct_sF510, qct_vTmp0)
+	a.VFmaF32Mod(qct_vTmp1, rdna4.VReg(qct_vMaxPart), rdna4.VReg(qct_vTmp2), qct_sF510, rdna4.NegSrc0)
+	a.VFmaF32(qct_vTmp2, rdna4.VReg(qct_vTmp1), rdna4.VReg(qct_vTmp0), rdna4.VReg(qct_vTmp2))
+	a.VCmpLtF32(qct_sFTiny, qct_vMaxPart)
+	a.VCndMaskB32E64(qct_vTmp2, rdna4.SImm(0), rdna4.VReg(qct_vTmp2), rdna4.RegVccLo)
+	a.VReadFirstLaneB32(qct_sBktScale, qct_vTmp2)
+}
 
-	// =========================================================================
-	// 2. Pass 1: 4-bank 512-bin histogram
-	// =========================================================================
-	a.VMovB32(vPinCnt, rdna4.SImm(0))
-	a.SMovB32(sLoopI, rdna4.SImm(0))
+func (q *qctBuilder) emitPass1Hist() {
+	a := q.a
+	a.VMovB32(qct_vPinCnt, rdna4.SImm(0))
+	a.SMovB32(qct_sLoopI, rdna4.SImm(0))
 	a.Label("p1_loop")
-	a.VAddNcU32(vSG, sLoopI, vSgInChunk)
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpGtU32(sNValidSG, vSG)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+	a.VAddNcU32(qct_vSG, qct_sLoopI, qct_vSgInChunk)
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpGtU32(qct_sNValidSG, qct_vSG)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
 	a.SCBranchExecZ("p1_skip")
-	a.VLshlrevB32(vTmp0, rdna4.SImm(2), vSG)
-	a.GlobalLoadB32(vSGVal, vTmp0, sSgRowLo, 0)
-	a.VLshlrevB32(vG, rdna4.SImm(4), vSG)
-	a.VAddNcU32(vG, rdna4.VReg(vG), vInSG)
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(2), qct_vSG)
+	a.GlobalLoadB32(qct_vSGVal, qct_vTmp0, qct_sSgRowLo, 0)
+	a.VLshlrevB32(qct_vG, rdna4.SImm(4), qct_vSG)
+	a.VAddNcU32(qct_vG, rdna4.VReg(qct_vG), qct_vInSG)
 	a.SWaitLoadCnt(0)
-	a.VCmpLtF32(rdna4.SImm(0), vSGVal) // sgVal > 0.0
-	a.SAndSaveExecB32(sTmp0, rdna4.RegVccLo)
-	a.VCmpGtU32(sNValidGroups, vG) // g < nValidGroups
-	a.SAndSaveExecB32(sTmp0, rdna4.RegVccLo)
+	a.VCmpLtF32(rdna4.SImm(0), qct_vSGVal)
+	a.SAndSaveExecB32(qct_sTmp0, rdna4.RegVccLo)
+	a.VCmpGtU32(qct_sNValidGroups, qct_vG)
+	a.SAndSaveExecB32(qct_sTmp0, rdna4.RegVccLo)
 	a.SCBranchExecZ("p1_skip")
 
-	a.VLshlrevB32(vTmp0, rdna4.SImm(4), vG)
-	a.GlobalLoadB128Ex(vW0, vTmp0, sScRowLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
-	a.VLshlrevB32(vBStart, rdna4.SImm(3), vG)
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(4), qct_vG)
+	a.GlobalLoadB128Ex(qct_vW0, qct_vTmp0, qct_sScRowLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.VLshlrevB32(qct_vBStart, rdna4.SImm(3), qct_vG)
 	a.SWaitLoadCnt(0)
 
-	emitUnpackAndScoreToBkt8()
+	q.emitUnpackAndScoreToBkt8()
 
-	// Accumulate 8 buckets (fast: bkt==511 -> vPinCnt++, 0 < bkt < 511 -> DSAddU32!)
-	a.SMovB32Lit(sTmp1, 511)
+	a.SMovB32Lit(qct_sTmp1, 511)
 	for k := range uint32(8) {
-		lblBEnd := uniq("p1_be")
-		lblBPin := uniq("p1_bp")
-		a.VAddNcU32(vTmp0, rdna4.SImm(k), vBStart)
-		a.SMovB32(sSaveExec2, rdna4.RegExecLo)
-		a.VCmpGtU32(sNValid, vTmp0)
-		a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
-		a.VCmpLtU32(rdna4.SImm(0), vBkt0+k)
-		a.SAndSaveExecB32(sTmp0, rdna4.RegVccLo)
+		lblBEnd := q.uniq("p1_be")
+		lblBPin := q.uniq("p1_bp")
+		a.VAddNcU32(qct_vTmp0, rdna4.SImm(k), qct_vBStart)
+		a.SMovB32(qct_sSaveExec2, rdna4.RegExecLo)
+		a.VCmpGtU32(qct_sNValid, qct_vTmp0)
+		a.SAndSaveExecB32(qct_sSaveExec2, rdna4.RegVccLo)
+		a.VCmpLtU32(rdna4.SImm(0), qct_vBkt0+k)
+		a.SAndSaveExecB32(qct_sTmp0, rdna4.RegVccLo)
 		a.SCBranchExecZ(lblBEnd)
-		a.VCmpEqU32(sTmp1, vBkt0+k)
-		a.SAndSaveExecB32(sSaveExec3, rdna4.RegVccLo)
+		a.VCmpEqU32(qct_sTmp1, qct_vBkt0+k)
+		a.SAndSaveExecB32(qct_sSaveExec3, rdna4.RegVccLo)
 		a.SCBranchExecZ(lblBPin)
-		a.VAddNcU32(vPinCnt, rdna4.SImm(1), vPinCnt)
+		a.VAddNcU32(qct_vPinCnt, rdna4.SImm(1), qct_vPinCnt)
 		a.Label(lblBPin)
-		a.SNotB32(sTmp0, rdna4.RegVccLo)
-		a.SAndB32(rdna4.RegExecLo, sSaveExec3, sTmp0)
+		a.SNotB32(qct_sTmp0, rdna4.RegVccLo)
+		a.SAndB32(rdna4.RegExecLo, qct_sSaveExec3, qct_sTmp0)
 		a.SCBranchExecZ(lblBEnd)
-		// histAddr = ((bkt << 2) | histBank) << 2
-		a.VLshlrevB32(vTmp1, rdna4.SImm(2), vBkt0+k)
-		a.VOrB32(vTmp1, rdna4.VReg(vTmp1), vHistBank)
-		a.VLshlrevB32(vTmp1, rdna4.SImm(2), vTmp1)
-		a.DSAddU32(vTmp1, vOne, ldsHist)
+		a.VLshlrevB32(qct_vTmp1, rdna4.SImm(2), qct_vBkt0+k)
+		a.VOrB32(qct_vTmp1, rdna4.VReg(qct_vTmp1), qct_vHistBank)
+		a.VLshlrevB32(qct_vTmp1, rdna4.SImm(2), qct_vTmp1)
+		a.DSAddU32(qct_vTmp1, qct_vOne, qctLdsHist)
 		a.Label(lblBEnd)
-		a.SMovB32(rdna4.RegExecLo, sSaveExec2)
+		a.SMovB32(rdna4.RegExecLo, qct_sSaveExec2)
 	}
 	a.Label("p1_skip")
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
-	a.SAddCoU32Lit(sLoopI, sLoopI, 16)
-	a.SCmpLtU32(sLoopI, sNValidSG)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
+	a.SAddCoU32Lit(qct_sLoopI, qct_sLoopI, 16)
+	a.SCmpLtU32(qct_sLoopI, qct_sNValidSG)
 	a.SCBranchSCC1("p1_loop")
 
-	// Flush wave-aggregated pinCnt -> smemHist[511*4]
-	emitWave32SumU32(a, vPinCnt, vTmp0, wave32PermRegs{sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi})
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpEqU32(rdna4.SImm(0), vLane)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
-	a.VCmpLtU32(rdna4.SImm(0), vPinCnt)
-	a.SAndSaveExecB32(sTmp0, rdna4.RegVccLo)
+	emitWave32SumU32(a, qct_vPinCnt, qct_vTmp0, wave32PermRegs{qct_sPermX4Lo, qct_sPermX4Hi, qct_sPermX8Lo, qct_sPermX8Hi})
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpEqU32(rdna4.SImm(0), qct_vLane)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
+	a.VCmpLtU32(rdna4.SImm(0), qct_vPinCnt)
+	a.SAndSaveExecB32(qct_sTmp0, rdna4.RegVccLo)
 	a.SCBranchExecZ("pin_flush_skip")
-	a.DSAddU32(vZero, vPinCnt, ldsHist+uint16(511*4*4))
+	a.DSAddU32(qct_vZero, qct_vPinCnt, qctLdsHist+uint16(511*4*4))
 	a.Label("pin_flush_skip")
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
-	// Collapse 4-bank histogram[512*4] -> histogram[512] via 2x DSLoadB128!
-	a.VLshlrevB32(vTmp0, rdna4.SImm(4), vLid) // lid * 16 B
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(4), qct_vLid)
 	a.SClause(1)
-	a.DSLoadB128(vW0, vTmp0, ldsHist)
-	a.DSLoadB128(vF0, vTmp0, ldsHist+uint16(256*16))
+	a.DSLoadB128(qct_vW0, qct_vTmp0, qctLdsHist)
+	a.DSLoadB128(qct_vF0, qct_vTmp0, qctLdsHist+uint16(256*16))
 	a.SWaitDSCnt(0)
-	a.VAddNcU32(vTmp1, rdna4.VReg(vW0), vW1)
-	a.VAddNcU32(vTmp2, rdna4.VReg(vW2), vW3)
-	a.VAddNcU32(vTmp1, rdna4.VReg(vTmp1), vTmp2) // s0
-	a.VAddNcU32(vTmp2, rdna4.VReg(vF0), vF1)
-	a.VAddNcU32(vTmp3, rdna4.VReg(vF2), vF3)
-	a.VAddNcU32(vTmp2, rdna4.VReg(vTmp2), vTmp3) // s1
+	a.VAddNcU32(qct_vTmp1, rdna4.VReg(qct_vW0), qct_vW1)
+	a.VAddNcU32(qct_vTmp2, rdna4.VReg(qct_vW2), qct_vW3)
+	a.VAddNcU32(qct_vTmp1, rdna4.VReg(qct_vTmp1), qct_vTmp2)
+	a.VAddNcU32(qct_vTmp2, rdna4.VReg(qct_vF0), qct_vF1)
+	a.VAddNcU32(qct_vTmp3, rdna4.VReg(qct_vF2), qct_vF3)
+	a.VAddNcU32(qct_vTmp2, rdna4.VReg(qct_vTmp2), qct_vTmp3)
 	a.SBarrier()
-	a.VLshlrevB32(vTmp0, rdna4.SImm(2), vLid)
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(2), qct_vLid)
 	a.SClause(1)
-	a.DSStoreB32(vTmp0, vTmp1, ldsHist)
-	a.DSStoreB32(vTmp0, vTmp2, ldsHist+uint16(256*4))
+	a.DSStoreB32(qct_vTmp0, qct_vTmp1, qctLdsHist)
+	a.DSStoreB32(qct_vTmp0, qct_vTmp2, qctLdsHist+uint16(256*4))
+	a.SWaitDSCnt(0)
+	a.SBarrier()
+}
+
+func (q *qctBuilder) emitFindThreshWaveTotals() {
+	a := q.a
+	a.SLshlB32(qct_sTmp0, qct_sSubID, rdna4.SImm(6))
+	a.VAddNcU32(qct_vTmp0, qct_sTmp0, qct_vLane)
+	a.SMovB32Lit(qct_sTmp0, 511)
+	a.VSubNcU32(qct_vTmp1, qct_sTmp0, qct_vTmp0)
+	a.VSubRevNcU32(qct_vTmp2, rdna4.SImm(32), qct_vTmp1)
+	a.VMaxU32(qct_vTmp3, rdna4.SImm(0), qct_vTmp1)
+	a.VLshlrevB32(qct_vTmp3, rdna4.SImm(2), qct_vTmp3)
+	a.DSLoadB32(qct_vF0, qct_vTmp3, qctLdsHist)
+	a.SMovB32Lit(qct_sTmp0, 479)
+	a.VSubNcU32(qct_vTmp3, qct_sTmp0, qct_vTmp0)
+	a.VLshlrevB32(qct_vTmp3, rdna4.SImm(2), qct_vTmp3)
+	a.DSLoadB32(qct_vF1, qct_vTmp3, qctLdsHist)
+	a.SWaitDSCnt(0)
+	a.VCmpLtU32(rdna4.SImm(0), qct_vTmp1)
+	a.VCndMaskB32E64(qct_vF0, rdna4.SImm(0), rdna4.VReg(qct_vF0), rdna4.RegVccLo)
+	a.VCmpLtU32(rdna4.SImm(0), qct_vTmp2)
+	a.VCndMaskB32E64(qct_vF1, rdna4.SImm(0), rdna4.VReg(qct_vF1), rdna4.RegVccLo)
+	a.VAddNcU32(qct_vTmp0, rdna4.VReg(qct_vF0), qct_vF1)
+	emitWave32SumU32(a, qct_vTmp0, qct_vTmp1, wave32PermRegs{qct_sPermX4Lo, qct_sPermX4Hi, qct_sPermX8Lo, qct_sPermX8Hi})
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpEqU32(rdna4.SImm(0), qct_vLane)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
+	a.VLshlrevB32(qct_vTmp1, rdna4.SImm(2), qct_vSubID)
+	a.DSStoreB32(qct_vTmp1, qct_vTmp0, qctLdsCtrl+8*4)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
-	// =========================================================================
-	// 3. Find threshold bucket for CandCount (descending 511 -> 1)
-	// =========================================================================
-	// revBase = 511 - (subID*64 + lane) for j=0, -32 for j=1
-	a.SLshlB32(sTmp0, sSubID, rdna4.SImm(6)) // subID * 64
-	a.VAddNcU32(vTmp0, sTmp0, vLane)
-	a.SMovB32Lit(sTmp0, 511)
-	a.VSubNcU32(vTmp1, sTmp0, vTmp0)             // bkt0 = 511 - (subID*64 + lane)
-	a.VSubRevNcU32(vTmp2, rdna4.SImm(32), vTmp1) // bkt1 = bkt0 - 32
-	a.VMaxU32(vTmp3, rdna4.SImm(0), vTmp1)       // safe load addr (>=0)
-	a.VLshlrevB32(vTmp3, rdna4.SImm(2), vTmp3)
-	a.DSLoadB32(vF0, vTmp3, ldsHist)
-	a.SMovB32Lit(sTmp0, 479)
-	a.VSubNcU32(vTmp3, sTmp0, vTmp0) // 511 - 32 - (subID*64 + lane)
-	a.VLshlrevB32(vTmp3, rdna4.SImm(2), vTmp3)
-	a.DSLoadB32(vF1, vTmp3, ldsHist)
-	a.SWaitDSCnt(0)
-	// Zero out bucket 0 (match IR: Select(bkt > 0, hist[bkt], 0))
-	a.VCmpLtU32(rdna4.SImm(0), vTmp1)
-	a.VCndMaskB32E64(vF0, rdna4.SImm(0), rdna4.VReg(vF0), rdna4.RegVccLo)
-	a.VCmpLtU32(rdna4.SImm(0), vTmp2)
-	a.VCndMaskB32E64(vF1, rdna4.SImm(0), rdna4.VReg(vF1), rdna4.RegVccLo)
-	a.VAddNcU32(vTmp0, rdna4.VReg(vF0), vF1)
-	emitWave32SumU32(a, vTmp0, vTmp1, wave32PermRegs{sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi})
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpEqU32(rdna4.SImm(0), vLane)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
-	a.VLshlrevB32(vTmp1, rdna4.SImm(2), vSubID)
-	a.DSStoreB32(vTmp1, vTmp0, ldsCtrl+8*4)
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
-	a.SWaitDSCnt(0)
-	a.SBarrier()
-
-	// Load all 8 wave totals & find winning wave (uniform scalar loop!)
 	a.SClause(7)
 	for w := range uint32(8) {
-		a.DSLoadB32(vF0+w, vZero, ldsCtrl+uint16((8+w)*4))
+		a.DSLoadB32(qct_vF0+w, qct_vZero, qctLdsCtrl+uint16((8+w)*4))
 	}
 	a.SWaitDSCnt(0)
-	a.VMovB32(vTmp0, rdna4.SImm(0)) // prefBefore
-	a.VMovB32(vTmp1, rdna4.SImm(0)) // totAll
-	a.VMovB32(vTmp2, rdna4.SImm(0)) // wTot
+	a.VMovB32(qct_vTmp0, rdna4.SImm(0))
+	a.VMovB32(qct_vTmp1, rdna4.SImm(0))
+	a.VMovB32(qct_vTmp2, rdna4.SImm(0))
 	for w := range uint32(8) {
-		a.VAddNcU32(vTmp1, rdna4.VReg(vTmp1), vF0+w)
-		a.SCmpGtU32(sSubID, rdna4.SImm(w))
+		a.VAddNcU32(qct_vTmp1, rdna4.VReg(qct_vTmp1), qct_vF0+w)
+		a.SCmpGtU32(qct_sSubID, rdna4.SImm(w))
 		a.SCBranchSCC0("skip_pref_" + fmt.Sprint(w))
-		a.VAddNcU32(vTmp0, rdna4.VReg(vTmp0), vF0+w)
+		a.VAddNcU32(qct_vTmp0, rdna4.VReg(qct_vTmp0), qct_vF0+w)
 		a.Label("skip_pref_" + fmt.Sprint(w))
-		a.SCmpEqU32(sSubID, rdna4.SImm(w))
+		a.SCmpEqU32(qct_sSubID, rdna4.SImm(w))
 		a.SCBranchSCC0("skip_wtot_" + fmt.Sprint(w))
-		a.VMovB32(vTmp2, rdna4.VReg(vF0+w))
+		a.VMovB32(qct_vTmp2, rdna4.VReg(qct_vF0+w))
 		a.Label("skip_wtot_" + fmt.Sprint(w))
 	}
-	a.VReadFirstLaneB32(sTmp0, vTmp0)   // prefBefore
-	a.VReadFirstLaneB32(sTmp1, vTmp2)   // wTot
-	a.VReadFirstLaneB32(sTotAll, vTmp1) // totAll
+	a.VReadFirstLaneB32(qct_sTmp0, qct_vTmp0)
+	a.VReadFirstLaneB32(qct_sTmp1, qct_vTmp2)
+	a.VReadFirstLaneB32(qct_sTotAll, qct_vTmp1)
+}
 
-	a.SCmpLtU32(sTmp0, sCandCount)
+func (q *qctBuilder) emitFindThreshWalk() {
+	a := q.a
+	a.SCmpLtU32(qct_sTmp0, qct_sCandCount)
 	a.SCBranchSCC0("ft_not_win")
-	a.SAddCoU32(sTmp3, sTmp0, sTmp1)
-	a.SCmpGeU32(sTmp3, sCandCount)
+	a.SAddCoU32(qct_sTmp3, qct_sTmp0, qct_sTmp1)
+	a.SCmpGeU32(qct_sTmp3, qct_sCandCount)
 	a.SCBranchSCC0("ft_not_win")
-	// Winning wave: lane 0 walks 64 buckets descending
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpEqU32(rdna4.SImm(0), vLane)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
-	a.VMovB32(vTmp0, sTmp0) // cur
-	a.SLshlB32(sTmp3, sSubID, rdna4.SImm(6))
-	a.SMovB32(sLoopI, rdna4.SImm(0))
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpEqU32(rdna4.SImm(0), qct_vLane)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
+	a.VMovB32(qct_vTmp0, qct_sTmp0)
+	a.SLshlB32(qct_sTmp3, qct_sSubID, rdna4.SImm(6))
+	a.SMovB32(qct_sLoopI, rdna4.SImm(0))
 	a.Label("ft_walk")
-	a.SAddCoU32(sTmp1, sTmp3, sLoopI)
-	a.SMovB32Lit(sTmp2, 511)
-	a.SSubCoU32(sTmp1, sTmp2, sTmp1) // bkt = 511 - (revOff + k)
-	a.SCmpGtU32(sTmp1, rdna4.SImm(0))
+	a.SAddCoU32(qct_sTmp1, qct_sTmp3, qct_sLoopI)
+	a.SMovB32Lit(qct_sTmp2, 511)
+	a.SSubCoU32(qct_sTmp1, qct_sTmp2, qct_sTmp1)
+	a.SCmpGtU32(qct_sTmp1, rdna4.SImm(0))
 	a.SCBranchSCC0("ft_zero_cnt")
-	a.SLshlB32(sTmp2, sTmp1, rdna4.SImm(2))
-	a.VMovB32(vTmp1, sTmp2)
-	a.DSLoadB32(vTmp2, vTmp1, ldsHist)
+	a.SLshlB32(qct_sTmp2, qct_sTmp1, rdna4.SImm(2))
+	a.VMovB32(qct_vTmp1, qct_sTmp2)
+	a.DSLoadB32(qct_vTmp2, qct_vTmp1, qctLdsHist)
 	a.SWaitDSCnt(0)
 	a.SBranch("ft_have_cnt")
 	a.Label("ft_zero_cnt")
-	a.VMovB32(vTmp2, rdna4.SImm(0))
+	a.VMovB32(qct_vTmp2, rdna4.SImm(0))
 	a.Label("ft_have_cnt")
-	a.VAddNcU32(vTmp3, rdna4.VReg(vTmp0), vTmp2) // nxt = cur + cnt
-	a.VCmpLeU32(sCandCount, vTmp3)
+	a.VAddNcU32(qct_vTmp3, rdna4.VReg(qct_vTmp0), qct_vTmp2)
+	a.VCmpLeU32(qct_sCandCount, qct_vTmp3)
 	a.SCBranchVccZ("ft_next")
-	a.VMovB32(vTmp1, sTmp1)
-	a.DSStoreB32(vZero, vTmp1, ldsCtrl+0*4) // threshBkt
-	a.DSStoreB32(vZero, vTmp0, ldsCtrl+1*4)
-	a.VSubNcU32(vTmp2, sCandCount, vTmp0)   // candCount - cur
-	a.DSStoreB32(vZero, vTmp2, ldsCtrl+3*4) // eqLimit
+	a.VMovB32(qct_vTmp1, qct_sTmp1)
+	a.DSStoreB32(qct_vZero, qct_vTmp1, qctLdsCtrl+0*4)
+	a.DSStoreB32(qct_vZero, qct_vTmp0, qctLdsCtrl+1*4)
+	a.VSubNcU32(qct_vTmp2, qct_sCandCount, qct_vTmp0)
+	a.DSStoreB32(qct_vZero, qct_vTmp2, qctLdsCtrl+3*4)
 	a.SBranch("ft_found")
 	a.Label("ft_next")
-	a.VMovB32(vTmp0, rdna4.VReg(vTmp3))
-	a.SAddCoU32(sLoopI, sLoopI, rdna4.SImm(1))
-	a.SCmpLtU32(sLoopI, rdna4.SImm(64))
+	a.VMovB32(qct_vTmp0, rdna4.VReg(qct_vTmp3))
+	a.SAddCoU32(qct_sLoopI, qct_sLoopI, rdna4.SImm(1))
+	a.SCmpLtU32(qct_sLoopI, rdna4.SImm(64))
 	a.SCBranchSCC1("ft_walk")
 	a.Label("ft_found")
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
 	a.Label("ft_not_win")
 
-	// Wave 0 lane 0 handles totAll < candCount fallback and ensures ctrl[2,4,5,6]=0
-	a.SCmpEqU32(sSubID, rdna4.SImm(0))
+	a.SCmpEqU32(qct_sSubID, rdna4.SImm(0))
 	a.SCBranchSCC0("ft_after_fb")
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpEqU32(rdna4.SImm(0), vLane)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
-	a.SCmpLtU32(sTotAll, sCandCount)
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpEqU32(rdna4.SImm(0), qct_vLane)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
+	a.SCmpLtU32(qct_sTotAll, qct_sCandCount)
 	a.SCBranchSCC0("ft_skip_fb")
-	a.DSStoreB32(vZero, vZero, ldsCtrl+0*4)
-	a.VMovB32(vTmp3, sTotAll)
-	a.DSStoreB32(vZero, vTmp3, ldsCtrl+1*4)
-	a.VSubNcU32(vTmp3, sCandCount, vTmp3)
-	a.DSStoreB32(vZero, vTmp3, ldsCtrl+3*4)
+	a.DSStoreB32(qct_vZero, qct_vZero, qctLdsCtrl+0*4)
+	a.VMovB32(qct_vTmp3, qct_sTotAll)
+	a.DSStoreB32(qct_vZero, qct_vTmp3, qctLdsCtrl+1*4)
+	a.VSubNcU32(qct_vTmp3, qct_sCandCount, qct_vTmp3)
+	a.DSStoreB32(qct_vZero, qct_vTmp3, qctLdsCtrl+3*4)
 	a.Label("ft_skip_fb")
-	a.DSStoreB32(vZero, vZero, ldsCtrl+2*4)
-	a.DSStoreB32(vZero, vZero, ldsCtrl+4*4)
-	a.DSStoreB32(vZero, vZero, ldsCtrl+5*4)
-	a.DSStoreB32(vZero, vZero, ldsCtrl+6*4)
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	a.DSStoreB32(qct_vZero, qct_vZero, qctLdsCtrl+2*4)
+	a.DSStoreB32(qct_vZero, qct_vZero, qctLdsCtrl+4*4)
+	a.DSStoreB32(qct_vZero, qct_vZero, qctLdsCtrl+5*4)
+	a.DSStoreB32(qct_vZero, qct_vZero, qctLdsCtrl+6*4)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
 	a.Label("ft_after_fb")
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
 	a.SClause(1)
-	a.DSLoadB32(vTmp0, vZero, ldsCtrl+0*4)
-	a.DSLoadB32(vTmp1, vZero, ldsCtrl+3*4)
+	a.DSLoadB32(qct_vTmp0, qct_vZero, qctLdsCtrl+0*4)
+	a.DSLoadB32(qct_vTmp1, qct_vZero, qctLdsCtrl+3*4)
 	a.SWaitDSCnt(0)
-	a.VReadFirstLaneB32(sThreshBkt, vTmp0)
-	a.VReadFirstLaneB32(sEqLimit, vTmp1)
+	a.VReadFirstLaneB32(qct_sThreshBkt, qct_vTmp0)
+	a.VReadFirstLaneB32(qct_sEqLimit, qct_vTmp1)
+}
 
-	// =========================================================================
-	// 4a. Compact surviving SuperGroups (sgBkt >= threshBkt) into smemHist[0..2047]
-	// =========================================================================
-	a.SMovB32(sLoopI, rdna4.SImm(0))
+func (q *qctBuilder) emitCompactSG() {
+	a := q.a
+	a.SMovB32(qct_sLoopI, rdna4.SImm(0))
 	a.Label("csg_loop")
-	a.VAddNcU32(vSG, sLoopI, vLid)
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpGtU32(sNValidSG, vSG)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+	a.VAddNcU32(qct_vSG, qct_sLoopI, qct_vLid)
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpGtU32(qct_sNValidSG, qct_vSG)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
 	a.SCBranchExecZ("csg_skip")
-	a.VLshlrevB32(vTmp0, rdna4.SImm(2), vSG)
-	a.GlobalLoadB32(vSGVal, vTmp0, sSgRowLo, 0)
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(2), qct_vSG)
+	a.GlobalLoadB32(qct_vSGVal, qct_vTmp0, qct_sSgRowLo, 0)
 	a.SWaitLoadCnt(0)
-	emitScoreToBkt1(vTmp1, vSGVal)
-	a.VCmpLeU32(sThreshBkt, vTmp1)
-	a.SAndSaveExecB32(sTmp0, rdna4.RegVccLo)
+	q.emitScoreToBkt1(qct_vTmp1, qct_vSGVal)
+	a.VCmpLeU32(qct_sThreshBkt, qct_vTmp1)
+	a.SAndSaveExecB32(qct_sTmp0, rdna4.RegVccLo)
 	a.SCBranchExecZ("csg_skip")
-	a.DSAddRtnU32(vTmp2, vZero, vOne, ldsCtrl+5*4)
+	a.DSAddRtnU32(qct_vTmp2, qct_vZero, qct_vOne, qctLdsCtrl+5*4)
 	a.SWaitDSCnt(0)
-	a.SMovB32Lit(sTmp0, 2048)
-	a.VCmpGtU32(sTmp0, vTmp2) // slot < 2048
-	a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
+	a.SMovB32Lit(qct_sTmp0, 2048)
+	a.VCmpGtU32(qct_sTmp0, qct_vTmp2)
+	a.SAndSaveExecB32(qct_sSaveExec2, rdna4.RegVccLo)
 	a.SCBranchExecZ("csg_ov_chk")
-	a.VLshlrevB32(vTmp3, rdna4.SImm(2), vTmp2)
-	a.DSStoreB32(vTmp3, vSG, ldsHist)
+	a.VLshlrevB32(qct_vTmp3, rdna4.SImm(2), qct_vTmp2)
+	a.DSStoreB32(qct_vTmp3, qct_vSG, qctLdsHist)
 	a.Label("csg_ov_chk")
-	a.SNotB32(sTmp0, rdna4.RegVccLo)
-	a.SAndB32(rdna4.RegExecLo, sSaveExec2, sTmp0)
+	a.SNotB32(qct_sTmp0, rdna4.RegVccLo)
+	a.SAndB32(rdna4.RegExecLo, qct_sSaveExec2, qct_sTmp0)
 	a.SCBranchExecZ("csg_skip")
-	a.DSStoreB32(vZero, vOne, ldsCtrl+6*4)
+	a.DSStoreB32(qct_vZero, qct_vOne, qctLdsCtrl+6*4)
 	a.Label("csg_skip")
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
-	a.SAddCoU32Lit(sLoopI, sLoopI, 256)
-	a.SCmpLtU32(sLoopI, sNValidSG)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
+	a.SAddCoU32Lit(qct_sLoopI, qct_sLoopI, 256)
+	a.SCmpLtU32(qct_sLoopI, qct_sNValidSG)
 	a.SCBranchSCC1("csg_loop")
 	a.SWaitDSCnt(0)
 	a.SBarrier()
 
 	a.SClause(1)
-	a.DSLoadB32(vTmp0, vZero, ldsCtrl+6*4)
-	a.DSLoadB32(vTmp1, vZero, ldsCtrl+5*4)
+	a.DSLoadB32(qct_vTmp0, qct_vZero, qctLdsCtrl+6*4)
+	a.DSLoadB32(qct_vTmp1, qct_vZero, qctLdsCtrl+5*4)
 	a.SWaitDSCnt(0)
-	a.VReadFirstLaneB32(sSurvOv, vTmp0)
-	a.VReadFirstLaneB32(sNSurv, vTmp1)
-	a.SCmpEqU32(sSurvOv, rdna4.SImm(0))
-	a.SCSelectB32(sNSurv, sNSurv, sNValidSG)
+	a.VReadFirstLaneB32(qct_sSurvOv, qct_vTmp0)
+	a.VReadFirstLaneB32(qct_sNSurv, qct_vTmp1)
+	a.SCmpEqU32(qct_sSurvOv, rdna4.SImm(0))
+	a.SCSelectB32(qct_sNSurv, qct_sNSurv, qct_sNValidSG)
+}
 
-	// =========================================================================
-	// 4b. Zero-barrier wave-aggregated Pass 2 over nSurv surviving SuperGroups
-	// =========================================================================
-	a.SCmpEqU32(sNSurv, rdna4.SImm(0))
-	a.SCBranchSCC1("done")
-	a.SMovB32(sLoopI, rdna4.SImm(0))
-	a.Label("p2_loop")
-	a.VMovB32(vGtMask, rdna4.SImm(0))
-	a.VMovB32(vGtCnt, rdna4.SImm(0))
-	a.VMovB32(vEqMask, rdna4.SImm(0))
-	a.VMovB32(vEqCnt, rdna4.SImm(0))
+func (q *qctBuilder) emitPass2Eval() {
+	a := q.a
+	a.VMovB32(qct_vGtMask, rdna4.SImm(0))
+	a.VMovB32(qct_vGtCnt, rdna4.SImm(0))
+	a.VMovB32(qct_vEqMask, rdna4.SImm(0))
+	a.VMovB32(qct_vEqCnt, rdna4.SImm(0))
 
-	a.VAddNcU32(vTmp0, sLoopI, vSgInChunk) // sIdx
-	a.VCmpGtU32(sNSurv, vTmp0)
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+	a.VAddNcU32(qct_vTmp0, qct_sLoopI, qct_vSgInChunk)
+	a.VCmpGtU32(qct_sNSurv, qct_vTmp0)
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
 	a.SCBranchExecZ("p2_eval_done")
 
-	// sg = survOv ? sIdx : smemHist[sIdx]
-	a.SCmpEqU32(sSurvOv, rdna4.SImm(0))
+	a.SCmpEqU32(qct_sSurvOv, rdna4.SImm(0))
 	a.SCBranchSCC0("p2_sg_ov")
-	a.VLshlrevB32(vTmp1, rdna4.SImm(2), vTmp0)
-	a.DSLoadB32(vSG, vTmp1, ldsHist)
+	a.VLshlrevB32(qct_vTmp1, rdna4.SImm(2), qct_vTmp0)
+	a.DSLoadB32(qct_vSG, qct_vTmp1, qctLdsHist)
 	a.SWaitDSCnt(0)
 	a.SBranch("p2_sg_ready")
 	a.Label("p2_sg_ov")
-	a.VMovB32(vSG, rdna4.VReg(vTmp0))
+	a.VMovB32(qct_vSG, rdna4.VReg(qct_vTmp0))
 	a.Label("p2_sg_ready")
 
-	a.VLshlrevB32(vG, rdna4.SImm(4), vSG)
-	a.VAddNcU32(vG, rdna4.VReg(vG), vInSG)
-	a.VLshlrevB32(vBStart, rdna4.SImm(3), vG)
+	a.VLshlrevB32(qct_vG, rdna4.SImm(4), qct_vSG)
+	a.VAddNcU32(qct_vG, rdna4.VReg(qct_vG), qct_vInSG)
+	a.VLshlrevB32(qct_vBStart, rdna4.SImm(3), qct_vG)
 
-	a.VCmpGtU32(sNValidGroups, vG)
-	a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
+	a.VCmpGtU32(qct_sNValidGroups, qct_vG)
+	a.SAndSaveExecB32(qct_sSaveExec2, rdna4.RegVccLo)
 	a.SCBranchExecZ("p2_eval_done")
-	a.VLshlrevB32(vTmp0, rdna4.SImm(2), vSG)
-	a.GlobalLoadB32(vSGVal, vTmp0, sSgRowLo, 0)
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(2), qct_vSG)
+	a.GlobalLoadB32(qct_vSGVal, qct_vTmp0, qct_sSgRowLo, 0)
 	a.SWaitLoadCnt(0)
 
-	a.VCmpLtF32(rdna4.SImm(0), vSGVal) // sgVal > 0.0
-	a.SAndSaveExecB32(sSaveExec3, rdna4.RegVccLo)
+	a.VCmpLtF32(rdna4.SImm(0), qct_vSGVal)
+	a.SAndSaveExecB32(qct_sSaveExec3, rdna4.RegVccLo)
 	a.SCBranchExecZ("p2_zero_sg")
 
-	a.VLshlrevB32(vTmp0, rdna4.SImm(4), vG)
-	a.GlobalLoadB128Ex(vW0, vTmp0, sScRowLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
+	a.VLshlrevB32(qct_vTmp0, rdna4.SImm(4), qct_vG)
+	a.GlobalLoadB128Ex(qct_vW0, qct_vTmp0, qct_sScRowLo, 0, rdna4.THLoadNT, rdna4.ScopeCU)
 	a.SWaitLoadCnt(0)
-	emitUnpackAndScoreToBkt8()
+	q.emitUnpackAndScoreToBkt8()
 
 	for k := range uint32(8) {
-		a.VAddNcU32(vTmp0, rdna4.SImm(k), vBStart)
-		a.VCmpGtU32(sNValid, vTmp0)
-		a.SAndSaveExecB32(sSaveExec4, rdna4.RegVccLo)
-		a.VCmpLtU32(sThreshBkt, vBkt0+k) // bkt > threshBkt
-		a.SAndSaveExecB32(sTmp0, rdna4.RegVccLo)
-		a.VAddNcU32(vGtCnt, rdna4.SImm(1), vGtCnt)
-		a.VOrB32Lit(vGtMask, uint32(1<<k), vGtMask)
-		a.SMovB32(rdna4.RegExecLo, sSaveExec4)
-		a.VCmpEqU32(sThreshBkt, vBkt0+k) // bkt == threshBkt
-		a.SAndSaveExecB32(sTmp0, rdna4.RegVccLo)
-		a.VAddNcU32(vEqCnt, rdna4.SImm(1), vEqCnt)
-		a.VOrB32Lit(vEqMask, uint32(1<<k), vEqMask)
-		a.SMovB32(rdna4.RegExecLo, sSaveExec4)
+		a.VAddNcU32(qct_vTmp0, rdna4.SImm(k), qct_vBStart)
+		a.VCmpGtU32(qct_sNValid, qct_vTmp0)
+		a.SAndSaveExecB32(qct_sSaveExec4, rdna4.RegVccLo)
+		a.VCmpLtU32(qct_sThreshBkt, qct_vBkt0+k)
+		a.SAndSaveExecB32(qct_sTmp0, rdna4.RegVccLo)
+		a.VAddNcU32(qct_vGtCnt, rdna4.SImm(1), qct_vGtCnt)
+		a.VOrB32Lit(qct_vGtMask, uint32(1<<k), qct_vGtMask)
+		a.SMovB32(rdna4.RegExecLo, qct_sSaveExec4)
+		a.VCmpEqU32(qct_sThreshBkt, qct_vBkt0+k)
+		a.SAndSaveExecB32(qct_sTmp0, rdna4.RegVccLo)
+		a.VAddNcU32(qct_vEqCnt, rdna4.SImm(1), qct_vEqCnt)
+		a.VOrB32Lit(qct_vEqMask, uint32(1<<k), qct_vEqMask)
+		a.SMovB32(rdna4.RegExecLo, qct_sSaveExec4)
 	}
 
 	a.Label("p2_zero_sg")
-	a.SMovB32(rdna4.RegExecLo, sSaveExec3)
-	a.SCmpEqU32(sThreshBkt, rdna4.SImm(0))
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec3)
+	a.SCmpEqU32(qct_sThreshBkt, rdna4.SImm(0))
 	a.SCBranchSCC0("p2_eval_done")
-	a.VCmpLtF32(rdna4.SImm(0), vSGVal)
-	a.SNotB32(sTmp0, rdna4.RegVccLo)
-	a.SAndB32(rdna4.RegExecLo, sSaveExec3, sTmp0)
+	a.VCmpLtF32(rdna4.SImm(0), qct_vSGVal)
+	a.SNotB32(qct_sTmp0, rdna4.RegVccLo)
+	a.SAndB32(rdna4.RegExecLo, qct_sSaveExec3, qct_sTmp0)
 	a.SCBranchExecZ("p2_eval_done")
-	a.VSubNcU32(vTmp0, sNValid, vBStart) // remB = nValid - bStart
-	a.VMinU32(vEqCnt, rdna4.SImm(8), vTmp0)
-	a.VLshlrevB32(vTmp1, rdna4.VReg(vEqCnt), vOne)
-	a.VSubRevNcU32(vTmp1, rdna4.SImm(1), vTmp1)
-	a.SMovB32Lit(sTmp0, 255)
-	a.VCmpGtU32(rdna4.SImm(8), vEqCnt)
-	a.VCndMaskB32E64(vEqMask, sTmp0, rdna4.VReg(vTmp1), rdna4.RegVccLo)
+	a.VSubNcU32(qct_vTmp0, qct_sNValid, qct_vBStart)
+	a.VMinU32(qct_vEqCnt, rdna4.SImm(8), qct_vTmp0)
+	a.VLshlrevB32(qct_vTmp1, rdna4.VReg(qct_vEqCnt), qct_vOne)
+	a.VSubRevNcU32(qct_vTmp1, rdna4.SImm(1), qct_vTmp1)
+	a.SMovB32Lit(qct_sTmp0, 255)
+	a.VCmpGtU32(rdna4.SImm(8), qct_vEqCnt)
+	a.VCndMaskB32E64(qct_vEqMask, qct_sTmp0, rdna4.VReg(qct_vTmp1), rdna4.RegVccLo)
 	a.Label("p2_eval_done")
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
+}
 
-	// Wave-aggregated eq & out reservations (zero barrier!)
-	emitWave32PrefixSumU32(a, wave32PrefixArgs{vInc, vExcl, vEqCnt, vTmp0, sLo16Sum, sWaveTot, sHi16Mask})
-	a.VMovB32(vEqBase, rdna4.SImm(0))
-	a.SCmpGtU32(sWaveTot, rdna4.SImm(0))
+func (q *qctBuilder) emitPass2Store() {
+	a := q.a
+	emitWave32PrefixSumU32(a, wave32PrefixArgs{qct_vInc, qct_vExcl, qct_vEqCnt, qct_vTmp0, qct_sLo16Sum, qct_sWaveTot, qct_sHi16Mask})
+	a.VMovB32(qct_vEqBase, rdna4.SImm(0))
+	a.SCmpGtU32(qct_sWaveTot, rdna4.SImm(0))
 	a.SCBranchSCC0("p2_no_eq_res")
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpEqU32(rdna4.SImm(0), vLane)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
-	a.VMovB32(vTmp0, sWaveTot)
-	a.DSAddRtnU32(vEqBase, vZero, vTmp0, ldsCtrl+4*4)
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpEqU32(rdna4.SImm(0), qct_vLane)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
+	a.VMovB32(qct_vTmp0, qct_sWaveTot)
+	a.DSAddRtnU32(qct_vEqBase, qct_vZero, qct_vTmp0, qctLdsCtrl+4*4)
 	a.SWaitDSCnt(0)
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
 	a.Label("p2_no_eq_res")
-	a.VReadFirstLaneB32(sTmp0, vEqBase)
-	a.VAddNcU32(vTmp0, sTmp0, vExcl)    // eqStart
-	a.VSubNcU32(vTmp1, sEqLimit, vTmp0) // eqLimit - eqStart
-	a.VCmpGtU32(sEqLimit, vTmp0)
-	a.VCndMaskB32E64(vTmp1, rdna4.SImm(0), rdna4.VReg(vTmp1), rdna4.RegVccLo) // eqAvail
-	a.VMinU32(vEqTake, rdna4.VReg(vEqCnt), vTmp1)
+	a.VReadFirstLaneB32(qct_sTmp0, qct_vEqBase)
+	a.VAddNcU32(qct_vTmp0, qct_sTmp0, qct_vExcl)
+	a.VSubNcU32(qct_vTmp1, qct_sEqLimit, qct_vTmp0)
+	a.VCmpGtU32(qct_sEqLimit, qct_vTmp0)
+	a.VCndMaskB32E64(qct_vTmp1, rdna4.SImm(0), rdna4.VReg(qct_vTmp1), rdna4.RegVccLo)
+	a.VMinU32(qct_vEqTake, rdna4.VReg(qct_vEqCnt), qct_vTmp1)
 
-	a.VAddNcU32(vTmp2, rdna4.VReg(vGtCnt), vEqTake) // totLane
-	emitWave32PrefixSumU32(a, wave32PrefixArgs{vInc, vExcl, vTmp2, vTmp0, sLo16Sum, sWaveTot, sHi16Mask})
-	a.VMovB32(vOutBase, rdna4.SImm(0))
-	a.SCmpGtU32(sWaveTot, rdna4.SImm(0))
+	a.VAddNcU32(qct_vTmp2, rdna4.VReg(qct_vGtCnt), qct_vEqTake)
+	emitWave32PrefixSumU32(a, wave32PrefixArgs{qct_vInc, qct_vExcl, qct_vTmp2, qct_vTmp0, qct_sLo16Sum, qct_sWaveTot, qct_sHi16Mask})
+	a.VMovB32(qct_vOutBase, rdna4.SImm(0))
+	a.SCmpGtU32(qct_sWaveTot, rdna4.SImm(0))
 	a.SCBranchSCC0("p2_no_out_res")
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpEqU32(rdna4.SImm(0), vLane)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
-	a.VMovB32(vTmp0, sWaveTot)
-	a.DSAddRtnU32(vOutBase, vZero, vTmp0, ldsCtrl+2*4)
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpEqU32(rdna4.SImm(0), qct_vLane)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
+	a.VMovB32(qct_vTmp0, qct_sWaveTot)
+	a.DSAddRtnU32(qct_vOutBase, qct_vZero, qct_vTmp0, qctLdsCtrl+2*4)
 	a.SWaitDSCnt(0)
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
 	a.Label("p2_no_out_res")
-	a.VReadFirstLaneB32(sTmp0, vOutBase)
-	a.VAddNcU32(vSlotPos, sTmp0, vExcl)
+	a.VReadFirstLaneB32(qct_sTmp0, qct_vOutBase)
+	a.VAddNcU32(qct_vSlotPos, qct_sTmp0, qct_vExcl)
 
-	// Emit GT and EQ candidate block IDs
-	a.SMovB32(sSaveExec, rdna4.RegExecLo)
-	a.VCmpLtU32(rdna4.SImm(0), vTmp2)
-	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
+	a.SMovB32(qct_sSaveExec, rdna4.RegExecLo)
+	a.VCmpLtU32(rdna4.SImm(0), qct_vTmp2)
+	a.SAndSaveExecB32(qct_sSaveExec, rdna4.RegVccLo)
 	a.SCBranchExecZ("p2_store_done")
 
-	// GT bits
-	a.VCmpLtU32(rdna4.SImm(0), vGtCnt)
-	a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
+	a.VCmpLtU32(rdna4.SImm(0), qct_vGtCnt)
+	a.SAndSaveExecB32(qct_sSaveExec2, rdna4.RegVccLo)
 	a.SCBranchExecZ("p2_gt_done")
 	for k := range uint32(8) {
-		lblGSkip := uniq("p2_gs")
-		a.VAndB32Lit(vTmp0, uint32(1<<k), vGtMask)
-		a.VCmpNeU32(rdna4.SImm(0), vTmp0)
-		a.SAndSaveExecB32(sSaveExec3, rdna4.RegVccLo)
+		lblGSkip := q.uniq("p2_gs")
+		a.VAndB32Lit(qct_vTmp0, uint32(1<<k), qct_vGtMask)
+		a.VCmpNeU32(rdna4.SImm(0), qct_vTmp0)
+		a.SAndSaveExecB32(qct_sSaveExec3, rdna4.RegVccLo)
 		a.SCBranchExecZ(lblGSkip)
-		a.VCmpGtU32(sCandCount, vSlotPos)
-		a.SAndSaveExecB32(sSaveExec4, rdna4.RegVccLo)
+		a.VCmpGtU32(qct_sCandCount, qct_vSlotPos)
+		a.SAndSaveExecB32(qct_sSaveExec4, rdna4.RegVccLo)
 		a.SCBranchExecZ(lblGSkip + "_st")
-		a.VLshlrevB32(vTmp0, rdna4.SImm(2), vSlotPos)
-		a.VAddNcU32(vTmp1, rdna4.SImm(k), vBStart)
-		a.GlobalStoreB32NT(vTmp0, vTmp1, sCandRowLo, 0)
+		a.VLshlrevB32(qct_vTmp0, rdna4.SImm(2), qct_vSlotPos)
+		a.VAddNcU32(qct_vTmp1, rdna4.SImm(k), qct_vBStart)
+		a.GlobalStoreB32NT(qct_vTmp0, qct_vTmp1, qct_sCandRowLo, 0)
 		a.Label(lblGSkip + "_st")
-		a.SMovB32(rdna4.RegExecLo, sSaveExec4)
-		a.VAddNcU32(vSlotPos, rdna4.SImm(1), vSlotPos)
+		a.SMovB32(rdna4.RegExecLo, qct_sSaveExec4)
+		a.VAddNcU32(qct_vSlotPos, rdna4.SImm(1), qct_vSlotPos)
 		a.Label(lblGSkip)
-		a.SMovB32(rdna4.RegExecLo, sSaveExec3)
+		a.SMovB32(rdna4.RegExecLo, qct_sSaveExec3)
 	}
 	a.Label("p2_gt_done")
-	a.SMovB32(rdna4.RegExecLo, sSaveExec2)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec2)
 
-	// EQ bits (up to eqTake per lane)
-	a.VCmpLtU32(rdna4.SImm(0), vEqTake)
-	a.SAndSaveExecB32(sSaveExec2, rdna4.RegVccLo)
+	a.VCmpLtU32(rdna4.SImm(0), qct_vEqTake)
+	a.SAndSaveExecB32(qct_sSaveExec2, rdna4.RegVccLo)
 	a.SCBranchExecZ("p2_store_done")
-	a.VMovB32(vEqBase, rdna4.SImm(0)) // tk counter
+	a.VMovB32(qct_vEqBase, rdna4.SImm(0))
 	for k := range uint32(8) {
-		lblESkip := uniq("p2_es")
-		a.VAndB32Lit(vTmp0, uint32(1<<k), vEqMask)
-		a.VCmpNeU32(rdna4.SImm(0), vTmp0)
-		a.SAndSaveExecB32(sSaveExec3, rdna4.RegVccLo)
-		a.VCmpLtU32(rdna4.VReg(vEqBase), vEqTake)
-		a.SAndSaveExecB32(sTmp0, rdna4.RegVccLo)
+		lblESkip := q.uniq("p2_es")
+		a.VAndB32Lit(qct_vTmp0, uint32(1<<k), qct_vEqMask)
+		a.VCmpNeU32(rdna4.SImm(0), qct_vTmp0)
+		a.SAndSaveExecB32(qct_sSaveExec3, rdna4.RegVccLo)
+		a.VCmpLtU32(rdna4.VReg(qct_vEqBase), qct_vEqTake)
+		a.SAndSaveExecB32(qct_sTmp0, rdna4.RegVccLo)
 		a.SCBranchExecZ(lblESkip)
-		a.VCmpGtU32(sCandCount, vSlotPos)
-		a.SAndSaveExecB32(sSaveExec4, rdna4.RegVccLo)
+		a.VCmpGtU32(qct_sCandCount, qct_vSlotPos)
+		a.SAndSaveExecB32(qct_sSaveExec4, rdna4.RegVccLo)
 		a.SCBranchExecZ(lblESkip + "_st")
-		a.VLshlrevB32(vTmp0, rdna4.SImm(2), vSlotPos)
-		a.VAddNcU32(vTmp1, rdna4.SImm(k), vBStart)
-		a.GlobalStoreB32NT(vTmp0, vTmp1, sCandRowLo, 0)
+		a.VLshlrevB32(qct_vTmp0, rdna4.SImm(2), qct_vSlotPos)
+		a.VAddNcU32(qct_vTmp1, rdna4.SImm(k), qct_vBStart)
+		a.GlobalStoreB32NT(qct_vTmp0, qct_vTmp1, qct_sCandRowLo, 0)
 		a.Label(lblESkip + "_st")
-		a.SMovB32(rdna4.RegExecLo, sSaveExec4)
-		a.VAddNcU32(vSlotPos, rdna4.SImm(1), vSlotPos)
-		a.VAddNcU32(vEqBase, rdna4.SImm(1), vEqBase)
+		a.SMovB32(rdna4.RegExecLo, qct_sSaveExec4)
+		a.VAddNcU32(qct_vSlotPos, rdna4.SImm(1), qct_vSlotPos)
+		a.VAddNcU32(qct_vEqBase, rdna4.SImm(1), qct_vEqBase)
 		a.Label(lblESkip)
-		a.SMovB32(rdna4.RegExecLo, sSaveExec3)
+		a.SMovB32(rdna4.RegExecLo, qct_sSaveExec3)
 	}
 	a.Label("p2_store_done")
-	a.SMovB32(rdna4.RegExecLo, sSaveExec)
+	a.SMovB32(rdna4.RegExecLo, qct_sSaveExec)
+}
 
-	a.SAddCoU32Lit(sLoopI, sLoopI, 16)
-	a.SCmpLtU32(sLoopI, sNSurv)
-	a.SCBranchSCC1("p2_loop")
+// BuildQSACoarseTopCRawSpec emits a hand-scheduled pure-Go RDNA4 (gfx1201) Wave32
+// kernel for QSACoarseTopC (4-bank 512-bin FP16 histogram + SuperGroupMax skipping
+// + zero-barrier wave-aggregated compaction).
+// Grid = (NTiles, 1, 1), localX = 256. Uses QSACoarseTopCPushConst (48 bytes).
+func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
+	q := &qctBuilder{a: rdna4.NewAsm()}
+	q.emitPrologueAndShortPath()
+	q.emitMaxScore()
+	q.emitPass1Hist()
+	q.emitFindThreshWaveTotals()
+	q.emitFindThreshWalk()
+	q.emitCompactSG()
 
-	a.Label("done")
-	a.SEndPgm()
+	q.a.SCmpEqU32(qct_sNSurv, rdna4.SImm(0))
+	q.a.SCBranchSCC1("done")
+	q.a.SMovB32(qct_sLoopI, rdna4.SImm(0))
+	q.a.Label("p2_loop")
+	q.emitPass2Eval()
+	q.emitPass2Store()
+	q.a.SAddCoU32Lit(qct_sLoopI, qct_sLoopI, 16)
+	q.a.SCmpLtU32(qct_sLoopI, qct_sNSurv)
+	q.a.SCBranchSCC1("p2_loop")
 
-	code, err := a.Finalize()
+	q.a.Label("done")
+	q.a.SEndPgm()
+
+	code, err := q.a.Finalize()
 	if err != nil {
 		panic(fmt.Sprintf("BuildQSACoarseTopCRawSpec: %v", err))
 	}
@@ -823,7 +785,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 		Code:        code,
 		VGPRCount:   48,
 		SGPRCount:   64,
-		LDSBytes:    ldsBytes,
+		LDSBytes:    qctLdsBytes,
 		MaxWGSize:   256,
 		KernargSize: 48,
 		WGPModeZero: true,
