@@ -147,7 +147,7 @@ func (b *mtpRouterTop10Builder) emitSharedDot() {
 	a.SCBranchSCC1("dot_loop")
 
 	a.Label("dot_done")
-	emitWave32SumF32(a, mtprVDotAcc, mtprVT0, mtprSPermX4Lo, mtprSPermX4Hi, mtprSPermX8Lo, mtprSPermX8Hi)
+	emitWave32SumF32(a, mtprVDotAcc, mtprVT0, wave32PermRegs{mtprSPermX4Lo, mtprSPermX4Hi, mtprSPermX8Lo, mtprSPermX8Hi})
 	a.VCmpEqU32(rdna4.SImm(0), mtprVLane)
 	a.SAndSaveExecB32(mtprSSaveExec, rdna4.RegVccLo)
 	a.VMovB32(mtprVOff, mtprSSubID)
@@ -192,11 +192,11 @@ func (b *mtpRouterTop10Builder) emitTop10AndSoftmax() {
 	}
 
 	a.VMovB32(mtprVT1, rdna4.VReg(mtprVBestV))
-	emitWave32MaxF32(a, mtprVBestV, mtprVT0, mtprSPermX4Lo, mtprSPermX4Hi, mtprSPermX8Lo, mtprSPermX8Hi)
+	emitWave32MaxF32(a, mtprVBestV, mtprVT0, wave32PermRegs{mtprSPermX4Lo, mtprSPermX4Hi, mtprSPermX8Lo, mtprSPermX8Hi})
 	a.VCmpEqF32(rdna4.VReg(mtprVT1), mtprVBestV)
 	a.VMovB32Lit(mtprVT2, 512)
 	a.VCndMaskB32E64(mtprVT0, rdna4.VReg(mtprVT2), rdna4.VReg(mtprVBestID), rdna4.RegVccLo)
-	emitWave32MinU32(a, mtprVT0, mtprVT1, mtprSPermX4Lo, mtprSPermX4Hi, mtprSPermX8Lo, mtprSPermX8Hi)
+	emitWave32MinU32(a, mtprVT0, mtprVT1, wave32PermRegs{mtprSPermX4Lo, mtprSPermX4Hi, mtprSPermX8Lo, mtprSPermX8Hi})
 	a.VReadFirstLaneB32(mtprSWinID, mtprVT0)
 
 	a.VCmpEqU32(mtprSK, mtprVLane)
@@ -229,8 +229,8 @@ func (b *mtpRouterTop10Builder) emitTop10AndSoftmax() {
 	a.VCmpGtU32(rdna4.SImm(10), mtprVLane)
 	a.VCndMaskB32E64(mtprVT3, rdna4.SImm(0), rdna4.VReg(mtprVT0), rdna4.RegVccLo)
 	a.VMovB32(mtprVT1, rdna4.VReg(mtprVT3))
-	emitWave32SumF32(a, mtprVT1, mtprVT2, mtprSPermX4Lo, mtprSPermX4Hi, mtprSPermX8Lo, mtprSPermX8Hi)
-	emitExactFDiv32(a, mtprVT2, rdna4.SFltPos1, mtprVT1, mtprVT0, mtprVBestV, mtprVBestID)
+	emitWave32SumF32(a, mtprVT1, mtprVT2, wave32PermRegs{mtprSPermX4Lo, mtprSPermX4Hi, mtprSPermX8Lo, mtprSPermX8Hi})
+	emitExactFDiv32(a, exactFDivArgs{mtprVT2, rdna4.SFltPos1, mtprVT1, mtprVT0, mtprVBestV, mtprVBestID})
 	a.VMulF32(mtprVT3, rdna4.VReg(mtprVT3), mtprVT2)
 }
 

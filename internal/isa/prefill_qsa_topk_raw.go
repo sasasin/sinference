@@ -502,7 +502,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 		a.VAddNcU32(vT2, rdna4.VReg(vT2), vT3)
 		a.VAddNcU32(vCSum, rdna4.VReg(vT0), vT2)
 
-		emitWave32PrefixSumU32(a, vInc, vExcl, vCSum, vT0, sLo16Sum, sWaveTot, sHi16Mask)
+		emitWave32PrefixSumU32(a, wave32PrefixArgs{vInc, vExcl, vCSum, vT0, sLo16Sum, sWaveTot, sHi16Mask})
 
 		a.SMovB32(sSaveExec, rdna4.RegExecLo)
 		a.VCmpEqU32(rdna4.SImm(0), vLane)
@@ -884,7 +884,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 	a.SCBranchSCC1("tk_max_loop")
 
 	a.Label("tk_max_red")
-	emitWave32MaxF32(a, vMaxP, vT0, sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi)
+	emitWave32MaxF32(a, vMaxP, vT0, wave32PermRegs{sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi})
 	a.SMovB32(sSaveExec, rdna4.RegExecLo)
 	a.VCmpEqU32(rdna4.SImm(0), vLane)
 	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
@@ -906,7 +906,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 	a.VCmpLtF32E64(sTmp0, sFTiny, rdna4.VReg(vT0))
 	a.SCmpEqU32(sTmp0, rdna4.SImm(0))
 	a.SCBranchSCC1("tk_bkt_sc_done")
-	emitExactFDiv32(a, vT1, sF2047, vT0, vT2, vT3, vT4)
+	emitExactFDiv32(a, exactFDivArgs{vT1, sF2047, vT0, vT2, vT3, vT4})
 	a.VReadFirstLaneB32(sBktScale, vT1)
 	a.Label("tk_bkt_sc_done")
 
@@ -1411,7 +1411,7 @@ func BuildQSATopKSelectV3RawSpec() rdna4.KernelSpec {
 
 	a.Label("tk_fb_2b_red")
 	a.SMovB32(rdna4.RegExecLo, sSaveExec) // restore full wave!
-	emitWave32PrefixSumU32(a, vInc, vExcl, vEqCnt, vT0, sLo16Sum, sWaveTot, sHi16Mask)
+	emitWave32PrefixSumU32(a, wave32PrefixArgs{vInc, vExcl, vEqCnt, vT0, sLo16Sum, sWaveTot, sHi16Mask})
 	a.SMovB32(sSaveExec, rdna4.RegExecLo)
 	a.VCmpEqU32(rdna4.SImm(0), vLane)
 	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)

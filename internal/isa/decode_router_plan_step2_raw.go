@@ -58,14 +58,14 @@ func (b *gpuRouterPlanBuilder) emitStep2MultiPackAndPrefix() {
 	a.VCmpGtU32(grpSTotalSlots, grpVLid)
 	a.VCndMaskB32E64(grpVMyMiss, rdna4.SImm(0), rdna4.VReg(grpVT0), rdna4.RegVccLo)
 
-	emitWave32PrefixSumU32(a, grpVInc, grpVHEx, grpVMyHit, grpVT0, grpSLo16Sum, grpSWaveTot, grpSHi16Mask)
+	emitWave32PrefixSumU32(a, wave32PrefixArgs{grpVInc, grpVHEx, grpVMyHit, grpVT0, grpSLo16Sum, grpSWaveTot, grpSHi16Mask})
 	a.VCmpEqU32(rdna4.SImm(0), grpVLane)
 	a.SAndSaveExecB32(grpSSaveExec, rdna4.RegVccLo)
 	a.VMovB32(grpVT1, grpSWaveTot)
 	b.ldsStoreS(grpSSubID, grpVT1, grpVOff, b.ldsWaveTot)
 	a.SMovB32(rdna4.RegExecLo, grpSSaveExec)
 
-	emitWave32PrefixSumU32(a, grpVInc, grpVMEx, grpVMyMiss, grpVT0, grpSLo16Sum, grpSWaveTot, grpSHi16Mask)
+	emitWave32PrefixSumU32(a, wave32PrefixArgs{grpVInc, grpVMEx, grpVMyMiss, grpVT0, grpSLo16Sum, grpSWaveTot, grpSHi16Mask})
 	a.VCmpEqU32(rdna4.SImm(0), grpVLane)
 	a.SAndSaveExecB32(grpSSaveExec, rdna4.RegVccLo)
 	a.SAddCoU32(grpSTmp0, grpSSubID, rdna4.SImm(8))
@@ -75,7 +75,7 @@ func (b *gpuRouterPlanBuilder) emitStep2MultiPackAndPrefix() {
 
 	b.emitStep2MultiDedup()
 
-	emitWave32PrefixSumU32(a, grpVInc, grpVUEx, grpVIsNew, grpVT0, grpSLo16Sum, grpSWaveTot, grpSHi16Mask)
+	emitWave32PrefixSumU32(a, wave32PrefixArgs{grpVInc, grpVUEx, grpVIsNew, grpVT0, grpSLo16Sum, grpSWaveTot, grpSHi16Mask})
 	a.VCmpEqU32(rdna4.SImm(0), grpVLane)
 	a.SAndSaveExecB32(grpSSaveExec, rdna4.RegVccLo)
 	a.SAddCoU32(grpSTmp0, grpSSubID, rdna4.SImm(16))
@@ -720,7 +720,7 @@ func (b *gpuRouterPlanBuilder) emitStep3() {
 	a.SWaitStoreCnt(0)
 	a.SWaitLoadCntDSCnt(0, 0)
 	b.emitFenceRouteOutLines("s3_b2_fskip")
-	emitWave32SumU32(a, grpVFenceAcc, grpVT0, grpSPermX4Lo, grpSPermX4Hi, grpSPermX8Lo, grpSPermX8Hi)
+	emitWave32SumU32(a, grpVFenceAcc, grpVT0, wave32PermRegs{grpSPermX4Lo, grpSPermX4Hi, grpSPermX8Lo, grpSPermX8Hi})
 	a.VCmpEqU32(rdna4.SImm(0), grpVLane)
 	a.SAndSaveExecB32(grpSSaveExec, rdna4.RegVccLo)
 	a.VMovB32(grpVOff, rdna4.SImm(0))
@@ -755,7 +755,7 @@ func (b *gpuRouterPlanBuilder) emitStep3General() {
 	a.SMovB32(rdna4.RegExecLo, grpSSaveExec)
 	a.Label("s3_b3_no_xfence")
 
-	emitWave32SumU32(a, grpVFenceAcc, grpVT0, grpSPermX4Lo, grpSPermX4Hi, grpSPermX8Lo, grpSPermX8Hi)
+	emitWave32SumU32(a, grpVFenceAcc, grpVT0, wave32PermRegs{grpSPermX4Lo, grpSPermX4Hi, grpSPermX8Lo, grpSPermX8Hi})
 	a.VCmpEqU32(rdna4.SImm(0), grpVLane)
 	a.SAndSaveExecB32(grpSSaveExec, rdna4.RegVccLo)
 	b.ldsStoreS(grpSSubID, grpVFenceAcc, grpVOff, b.ldsTopID)
