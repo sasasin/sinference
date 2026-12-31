@@ -58,23 +58,11 @@ func ParseAuxCPUs(spec string, numWorkers int) ([]int, error) {
 		if part == "" {
 			continue
 		}
-		if dash := strings.IndexByte(part, '-'); dash >= 0 {
-			a, err1 := strconv.Atoi(strings.TrimSpace(part[:dash]))
-			b, err2 := strconv.Atoi(strings.TrimSpace(part[dash+1:]))
-			if err1 != nil || err2 != nil || a < 0 || b < a || b >= ncpu {
-				return nil, fmt.Errorf("invalid --aux-cpus range %q (available 0..%d)", part, ncpu-1)
-			}
-			for c := a; c <= b; c++ {
-				if !seen[c] {
-					seen[c] = true
-					out = append(out, c)
-				}
-			}
-		} else {
-			c, err := strconv.Atoi(part)
-			if err != nil || c < 0 || c >= ncpu {
-				return nil, fmt.Errorf("invalid --aux-cpus entry %q (available 0..%d)", part, ncpu-1)
-			}
+		lo, hi, err := parseAuxCPUPart(part, ncpu)
+		if err != nil {
+			return nil, err
+		}
+		for c := lo; c <= hi; c++ {
 			if !seen[c] {
 				seen[c] = true
 				out = append(out, c)
@@ -82,6 +70,22 @@ func ParseAuxCPUs(spec string, numWorkers int) ([]int, error) {
 		}
 	}
 	return out, nil
+}
+
+func parseAuxCPUPart(part string, ncpu int) (int, int, error) {
+	if dash := strings.IndexByte(part, '-'); dash >= 0 {
+		a, err1 := strconv.Atoi(strings.TrimSpace(part[:dash]))
+		b, err2 := strconv.Atoi(strings.TrimSpace(part[dash+1:]))
+		if err1 != nil || err2 != nil || a < 0 || b < a || b >= ncpu {
+			return 0, 0, fmt.Errorf("invalid --aux-cpus range %q (available 0..%d)", part, ncpu-1)
+		}
+		return a, b, nil
+	}
+	c, err := strconv.Atoi(part)
+	if err != nil || c < 0 || c >= ncpu {
+		return 0, 0, fmt.Errorf("invalid --aux-cpus entry %q (available 0..%d)", part, ncpu-1)
+	}
+	return c, c, nil
 }
 
 // PinCurrentThreadToCore locks the calling goroutine to its OS thread and pins it to a single physical core

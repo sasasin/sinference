@@ -142,23 +142,107 @@ func updateLatestSymlink(logsRoot, runDir string) error {
 	return os.Symlink(target, latest)
 }
 
+func printDryRunPlan(mode string, gpuProf bool, steps []Step) {
+	fmt.Printf("[dry-run] mode=%s gpu_prof=%v steps=%d\n", mode, gpuProf, len(steps))
+	for i, s := range steps {
+		envPrefix := ""
+		if len(s.Env) > 0 {
+			envPrefix = strings.Join(s.Env, " ") + " "
+		}
+		fmt.Printf("  %02d  %-28s  %s%s %s\n", i+1, s.ID, envPrefix, s.Cmd, strings.Join(s.Args, " "))
+		if s.Note != "" {
+			fmt.Printf("      # %s\n", s.Note)
+		}
+	}
+}
+
+func runSingleStep(repoRoot, outDir string, idx, total int, step Step) (StepMeta, error) {
+	logName := fmt.Sprintf("%02d_%s.log", idx+1, step.ID)
+	logFile, err := os.Create(filepath.Join(outDir, logName))
+	if err != nil {
+		return StepMeta{}, err
+	}
+
+	envPrefix := ""
+	if len(step.Env) > 0 {
+		envPrefix = strings.Join(step.Env, " ") + " "
+	}
+	fmt.Printf("\n[%02d/%02d] %s: %s%s %s\n", idx+1, total, step.ID, envPrefix, step.Cmd, strings.Join(step.Args, " "))
+	if step.Note != "" {
+		fmt.Printf("        # %s\n", step.Note)
+	}
+
+	t0 := time.Now()
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if step.TimeoutSec > 0 {
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(step.TimeoutSec)*time.Second)
+	}
+	cmd := exec.CommandContext(ctx, step.Cmd, step.Args...)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), step.Env...)
+	mw := io.MultiWriter(os.Stdout, logFile)
+	cmd.Stdout = mw
+	cmd.Stderr = mw
+	runErr := cmd.Run()
+	if cancel != nil {
+		cancel()
+	}
+	dur := time.Since(t0).Seconds()
+	_ = logFile.Close()
+
+	sm := StepMeta{
+		ID:          step.ID,
+		Kind:        step.Kind,
+		Tier:        step.Tier,
+		KVQuant:     step.KVQuant,
+		Cmd:         step.Cmd,
+		Args:        step.Args,
+		Env:         step.Env,
+		Note:        step.Note,
+		LogFile:     logName,
+		Status:      "PASS",
+		DurationSec: dur,
+	}
+	if runErr != nil {
+		sm.Status = "FAIL"
+		sm.Error = runErr.Error()
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			sm.ExitCode = exitErr.ExitCode()
+		} else {
+			sm.ExitCode = -1
+		}
+		fmt.Printf("==> %s FAIL (%.1fs): %v\n", step.ID, dur, runErr)
+	} else {
+		fmt.Printf("==> %s PASS (%.1fs)\n", step.ID, dur)
+	}
+	return sm, nil
+}
+
+func resolveRunOutDir(repoRoot, logsRoot, outDir, mode, commit string, start time.Time) (string, error) {
+	if outDir == "" {
+		dirName := fmt.Sprintf("%s_%s_%s", start.Format("20060102_150405"), commit, sanitizeMode(mode))
+		outDir = filepath.Join(logsRoot, dirName)
+	} else if !filepath.IsAbs(outDir) {
+		outDir = filepath.Join(repoRoot, outDir)
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return "", err
+	}
+	if err := updateLatestSymlink(logsRoot, outDir); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not update verifylogs/latest: %v\n", err)
+	}
+	return outDir, nil
+}
+
 func runPlan(mode string, gpuProf bool, steps []Step, outDir string, failFast, dryRun bool) (int, error) {
 	repoRoot, err := findRepoRoot()
 	if err != nil {
 		return 1, err
 	}
 	if dryRun {
-		fmt.Printf("[dry-run] mode=%s gpu_prof=%v steps=%d\n", mode, gpuProf, len(steps))
-		for i, s := range steps {
-			envPrefix := ""
-			if len(s.Env) > 0 {
-				envPrefix = strings.Join(s.Env, " ") + " "
-			}
-			fmt.Printf("  %02d  %-28s  %s%s %s\n", i+1, s.ID, envPrefix, s.Cmd, strings.Join(s.Args, " "))
-			if s.Note != "" {
-				fmt.Printf("      # %s\n", s.Note)
-			}
-		}
+		printDryRunPlan(mode, gpuProf, steps)
 		return 0, nil
 	}
 
@@ -171,17 +255,9 @@ func runPlan(mode string, gpuProf bool, steps []Step, outDir string, failFast, d
 
 	commit, branch, dirty, powerCap, powerDef, rocmVer := collectEnvMeta(repoRoot)
 	start := time.Now()
-	if outDir == "" {
-		dirName := fmt.Sprintf("%s_%s_%s", start.Format("20060102_150405"), commit, sanitizeMode(mode))
-		outDir = filepath.Join(logsRoot, dirName)
-	} else if !filepath.IsAbs(outDir) {
-		outDir = filepath.Join(repoRoot, outDir)
-	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	outDir, err = resolveRunOutDir(repoRoot, logsRoot, outDir, mode, commit, start)
+	if err != nil {
 		return 1, err
-	}
-	if err := updateLatestSymlink(logsRoot, outDir); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not update verifylogs/latest: %v\n", err)
 	}
 
 	meta := RunMeta{
@@ -203,68 +279,12 @@ func runPlan(mode string, gpuProf bool, steps []Step, outDir string, failFast, d
 
 	anyFail := false
 	for i, step := range steps {
-		logName := fmt.Sprintf("%02d_%s.log", i+1, step.ID)
-		logPath := filepath.Join(outDir, logName)
-		logFile, err := os.Create(logPath)
+		sm, err := runSingleStep(repoRoot, outDir, i, len(steps), step)
 		if err != nil {
 			return 1, err
 		}
-
-		envPrefix := ""
-		if len(step.Env) > 0 {
-			envPrefix = strings.Join(step.Env, " ") + " "
-		}
-		fmt.Printf("\n[%02d/%02d] %s: %s%s %s\n", i+1, len(steps), step.ID, envPrefix, step.Cmd, strings.Join(step.Args, " "))
-		if step.Note != "" {
-			fmt.Printf("        # %s\n", step.Note)
-		}
-
-		t0 := time.Now()
-		ctx := context.Background()
-		var cancel context.CancelFunc
-		if step.TimeoutSec > 0 {
-			ctx, cancel = context.WithTimeout(ctx, time.Duration(step.TimeoutSec)*time.Second)
-		}
-		cmd := exec.CommandContext(ctx, step.Cmd, step.Args...)
-		cmd.Dir = repoRoot
-		cmd.Env = append(os.Environ(), step.Env...)
-		mw := io.MultiWriter(os.Stdout, logFile)
-		cmd.Stdout = mw
-		cmd.Stderr = mw
-		runErr := cmd.Run()
-		if cancel != nil {
-			cancel()
-		}
-		dur := time.Since(t0).Seconds()
-		_ = logFile.Close()
-
-		sm := StepMeta{
-			ID:          step.ID,
-			Kind:        step.Kind,
-			Tier:        step.Tier,
-			KVQuant:     step.KVQuant,
-			Cmd:         step.Cmd,
-			Args:        step.Args,
-			Env:         step.Env,
-			Note:        step.Note,
-			LogFile:     logName,
-			Status:      "PASS",
-			ExitCode:    0,
-			DurationSec: dur,
-		}
-		if runErr != nil {
+		if sm.Status == "FAIL" {
 			anyFail = true
-			sm.Status = "FAIL"
-			sm.Error = runErr.Error()
-			var exitErr *exec.ExitError
-			if errors.As(runErr, &exitErr) {
-				sm.ExitCode = exitErr.ExitCode()
-			} else {
-				sm.ExitCode = -1
-			}
-			fmt.Printf("==> %s FAIL (%.1fs): %v\n", step.ID, dur, runErr)
-		} else {
-			fmt.Printf("==> %s PASS (%.1fs)\n", step.ID, dur)
 		}
 		meta.Steps = append(meta.Steps, sm)
 		if anyFail && failFast {

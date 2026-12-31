@@ -240,19 +240,19 @@ func TestCPUKernelsGolden0ULP(t *testing.T) {
 			k[i] = float32(((i*43+11)%67)-33) * 0.05
 		}
 		scF32 := make([]float32, qsaT*nBlocks)
-		pool.ScoreQSABlocks(q, k, scF32, qsaT, nHeads, keyDim, nBlocks)
+		pool.ScoreQSABlocks(q, k, scF32, QSAIndexDims{BatchT: qsaT, NHeads: nHeads, KeyDim: keyDim, NBlocks: nBlocks})
 
 		kS8 := make([]int8, nBlocks*keyDim)
 		kSc := make([]float32, nBlocks)
 		QuantizeBlocksS8(k, kS8, kSc, nBlocks, keyDim)
 
 		scS8 := make([]float32, qsaT*nBlocks)
-		pool.ScoreQSABlocksS8(q, kS8, kSc, scS8, qsaT, nHeads, keyDim, nBlocks)
+		pool.ScoreQSABlocksS8(q, kS8, kSc, scS8, QSAIndexDims{BatchT: qsaT, NHeads: nHeads, KeyDim: keyDim, NBlocks: nBlocks})
 
 		nBlocksTok := []int32{nBlocks - 2, nBlocks - 1, nBlocks}
 		chosen := make([]int32, qsaT*topK)
 		counts := make([]int32, qsaT)
-		pool.SelectTopKBatch(scS8, nBlocks, nBlocksTok, 3, topK, qsaT, chosen, counts)
+		pool.SelectTopKBatch(scS8, nBlocksTok, chosen, counts, TopKBatchArgs{ScoreStride: nBlocks, BlockOffset: 3, TopK: topK, BatchT: qsaT})
 
 		gotF32H := hashF32Slice(scF32)
 		gotQuantS8H := hashI8Slice(kS8)

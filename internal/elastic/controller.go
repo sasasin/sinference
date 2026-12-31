@@ -307,221 +307,231 @@ func (c *Controller) Step(now time.Time) Action {
 
 	snap := c.backend.Snapshot()
 	if !snap.Loaded {
-		c.vramLowSince = time.Time{}
-		c.vramHighSince = time.Time{}
-		c.ramLowSince = time.Time{}
-		c.ramHighSince = time.Time{}
-		c.pleHighSince = time.Time{}
-		c.pressureSince = time.Time{}
-		c.pressureReason = ""
+		c.resetTimersLocked()
 		return ActionNone
 	}
 
 	vLow, vTarget, vHigh := Thresholds(effVRAM)
 	rLow, rTarget, rHigh := Thresholds(sysKeep)
-	vFreeMiB := snap.VRAMFreeBytes >> 20
-	rAvailMiB := snap.RAMAvailBytes >> 20
 
-	// 1. Phase 4 Extreme-Pressure Early idle-unload safety valve (Spec 7.4)
-	vramExtreme := effVRAM > 0 && snap.AtVRAMFloor && vFreeMiB < effVRAM
-	ramExtreme := sysKeep > 0 && snap.AtRAMFloor && rAvailMiB < sysKeep
-	if vramExtreme || ramExtreme {
-		if c.pressureSince.IsZero() {
-			c.pressureSince = now
-		}
-		switch {
-		case vramExtreme && ramExtreme:
-			c.pressureReason = "vram+sysram"
-		case vramExtreme:
-			c.pressureReason = "vram"
-		default:
-			c.pressureReason = "sysram"
-		}
-		if c.cfg.PressureUnloadSec > 0 && now.Sub(c.pressureSince) >= time.Duration(c.cfg.PressureUnloadSec)*time.Second {
-			reason := c.pressureReason
-			elapsedSec := now.Sub(c.pressureSince).Seconds()
-			if err := c.backend.UnloadForPressure(reason); err == nil {
-				c.pressureUnloadCount++
-				c.lastUnloadReason = reason
-				c.pressureSince = time.Time{}
-				c.pressureReason = ""
-				c.vramLowSince = time.Time{}
-				c.vramHighSince = time.Time{}
-				c.ramLowSince = time.Time{}
-				c.ramHighSince = time.Time{}
-				if diag.Enabled(diag.Elastic) {
-					snapAfter := c.backend.Snapshot()
-					diag.Printf(diag.Elastic, "[elastic] event=pressure_unload reason=%s pressure_s=%.1f threshold_s=%d vram_free_mib=%d->%d vram_keep_mib=%d ram_avail_mib=%d->%d sysram_keep_mib=%d unload_count=%d",
-						reason, elapsedSec, c.cfg.PressureUnloadSec,
-						vFreeMiB, snapAfter.VRAMFreeBytes>>20, effVRAM,
-						rAvailMiB, snapAfter.RAMAvailBytes>>20, sysKeep,
-						c.pressureUnloadCount)
-				}
-				return ActionPressureUnload
-			}
-		}
-	} else {
-		c.pressureSince = time.Time{}
-		c.pressureReason = ""
+	if act := c.stepPressureUnloadLocked(now, snap, effVRAM, sysKeep); act != ActionNone {
+		return act
 	}
-
-	// 2. Shrink checks (dwell = 3s)
-	// 2a. Tier 1 VRAM shrink + Stage-2 own_region shed
-	if effVRAM > 0 && !snap.AtVRAMFloor && vFreeMiB < vLow {
-		c.vramHighSince = time.Time{}
-		if c.vramLowSince.IsZero() {
-			c.vramLowSince = now
-		}
-		if now.Sub(c.vramLowSince) >= c.cfg.DwellDuration {
-			action := ActionNone
-			shrunk := 0
-			if snap.VRAMMappedBytes > snap.VRAMFloorSegBytes {
-				deficitMiB := uint64(0)
-				if vTarget > vFreeMiB {
-					deficitMiB = vTarget - vFreeMiB
-				}
-				segs := max(int((deficitMiB+SegmentMiB-1)/SegmentMiB), 1)
-				shrunk, _ = c.backend.ShrinkVRAM(segs, sysKeep)
-				if shrunk > 0 {
-					c.vramShrinkCount++
-					c.lastShrinkAt = now
-					action = ActionShrinkVRAM
-				}
-			}
-			// Re-check for Stage-2 own_region shed ONLY if at VRAM expert floor AND still vram_free < keep
-			snapAfter := c.backend.Snapshot()
-			if shrunk > 0 {
-				logShrinkVRAM("auto", shrunk, effVRAM, snap, snapAfter)
-			}
-			if snapAfter.VRAMFreeBytes>>20 < effVRAM && snapAfter.VRAMMappedBytes <= snapAfter.VRAMFloorSegBytes && snapAfter.OwnRegionBytes > 0 {
-				if freed := c.backend.ShedOwnRegion(); freed > 0 {
-					c.ownRegionShedCount++
-					c.lastShrinkAt = now
-					if diag.Enabled(diag.Elastic) {
-						snapPostShed := c.backend.Snapshot()
-						logShedOwnRegion("auto", freed, effVRAM, snapAfter, snapPostShed)
-					}
-					action = ActionShedOwnRegion
-				}
-			}
-			c.vramLowSince = time.Time{}
-			c.vramHighSince = time.Time{}
-			c.ramHighSince = time.Time{}
-			if action != ActionNone {
-				return action
-			}
-		}
-		return ActionNone
+	if effVRAM > 0 && !snap.AtVRAMFloor && (snap.VRAMFreeBytes>>20) < vLow {
+		return c.stepShrinkVRAMLocked(now, snap, effVRAM, sysKeep, vTarget)
 	}
 	c.vramLowSince = time.Time{}
 
-	// 2b. Tier 2 SysRAM shrink (Tier 2c PLE hot cache FIRST before touching any Tier 2a MoE RAM segment!)
-	if sysKeep > 0 && !snap.AtRAMFloor && rAvailMiB < rLow {
-		c.ramHighSince = time.Time{}
-		c.pleHighSince = time.Time{}
-		if c.ramLowSince.IsZero() {
-			c.ramLowSince = now
-		}
-		if now.Sub(c.ramLowSince) >= c.cfg.DwellDuration {
-			deficitMiB := uint64(0)
-			if rTarget > rAvailMiB {
-				deficitMiB = rTarget - rAvailMiB
-			}
-			// Priority 1 on SysRAM shrink: shed 128 MiB PLE hot cache slabs first (zero cost, SSD is source of truth).
-			var pleShrunk int
-			if snap.PLEMappedBytes > 0 {
-				if pb, ok := c.backend.(PLEBackend); ok {
-					var freed uint64
-					pleShrunk, freed = pb.ShrinkPLE(deficitMiB)
-					if pleShrunk > 0 {
-						c.pleShrinkCount++
-						c.lastShrinkAt = now
-						snapAfterPLE := c.backend.Snapshot()
-						if diag.Enabled(diag.Elastic) {
-							diag.Printf(diag.Elastic, "[elastic] event=move dir=sysram->storage action=%s trigger=auto slabs=%d freed_mib=%d ram_avail_mib=%d->%d sysram_keep_mib=%d ple_slabs=%d->%d/%d",
-								ActionShrinkPLE, pleShrunk, freed>>20,
-								rAvailMiB, snapAfterPLE.RAMAvailBytes>>20, sysKeep,
-								snap.PLESlabs, snapAfterPLE.PLESlabs, snapAfterPLE.PLEMaxSlabs)
-						}
-						rAvailAfter := snapAfterPLE.RAMAvailBytes >> 20
-						// Account for Linux /proc/meminfo per-CPU vmstat refresh lag immediately after munmap.
-						if est := rAvailMiB + (freed >> 20); est > rAvailAfter {
-							rAvailAfter = est
-						}
-						if rAvailAfter >= rTarget || snapAfterPLE.AtRAMFloor {
-							c.ramLowSince = time.Time{}
-							c.vramHighSince = time.Time{}
-							c.ramHighSince = time.Time{}
-							c.pleHighSince = time.Time{}
-							return ActionShrinkPLE
-						}
-						// Still below rTarget after exhausting PLE slabs: fall through to MoE ShrinkRAM in the same tick.
-						snap = snapAfterPLE
-						rAvailMiB = rAvailAfter
-						if rTarget > rAvailMiB {
-							deficitMiB = rTarget - rAvailMiB
-						} else {
-							deficitMiB = 0
-						}
-					}
-				}
-			}
-			segs := max(int((deficitMiB+SegmentMiB-1)/SegmentMiB), 1)
-			if shrunk := c.backend.ShrinkRAM(segs); shrunk > 0 {
-				c.ramShrinkCount++
-				c.lastShrinkAt = now
-				c.ramLowSince = time.Time{}
-				c.vramHighSince = time.Time{}
-				c.ramHighSince = time.Time{}
-				c.pleHighSince = time.Time{}
-				if diag.Enabled(diag.Elastic) {
-					snapAfter := c.backend.Snapshot()
-					diag.Printf(diag.Elastic, "[elastic] event=move dir=sysram->storage action=%s trigger=auto segs=%d ram_avail_mib=%d->%d sysram_keep_mib=%d ram_segs=%d->%d/%d spill_segs=%d->%d experts=vram:%d/ram:%d/spill:%d/ssd:%d",
-						ActionShrinkRAM, shrunk,
-						rAvailMiB, snapAfter.RAMAvailBytes>>20, sysKeep,
-						snap.RAMLoadedSegs, snapAfter.RAMLoadedSegs, snapAfter.RAMTotalSegs,
-						snap.SpillSegs, snapAfter.SpillSegs,
-						snapAfter.VRAMExperts, snapAfter.RAMExperts, snapAfter.SpillExperts, snapAfter.SSDExperts)
-				}
-				return ActionShrinkRAM
-			}
-			c.ramLowSince = time.Time{}
-			if pleShrunk > 0 {
-				return ActionShrinkPLE
-			}
-		}
-		return ActionNone
+	if sysKeep > 0 && !snap.AtRAMFloor && (snap.RAMAvailBytes>>20) < rLow {
+		return c.stepShrinkRAMLocked(now, snap, sysKeep, rTarget)
 	}
 	c.ramLowSince = time.Time{}
 
-	// 3. Grow checks (quiet = 5s after any shrink, step_gap = 1s between grows, VRAM -> MoE RAM -> PLE Cache!)
+	return c.stepGrowLocked(now, snap, effVRAM, sysKeep, vHigh, rHigh)
+}
+
+func (c *Controller) resetTimersLocked() {
+	c.vramLowSince = time.Time{}
+	c.vramHighSince = time.Time{}
+	c.ramLowSince = time.Time{}
+	c.ramHighSince = time.Time{}
+	c.pleHighSince = time.Time{}
+	c.pressureSince = time.Time{}
+	c.pressureReason = ""
+}
+
+func (c *Controller) stepPressureUnloadLocked(now time.Time, snap Snapshot, effVRAM, sysKeep uint64) Action {
+	vFreeMiB := snap.VRAMFreeBytes >> 20
+	rAvailMiB := snap.RAMAvailBytes >> 20
+	vramExtreme := effVRAM > 0 && snap.AtVRAMFloor && vFreeMiB < effVRAM
+	ramExtreme := sysKeep > 0 && snap.AtRAMFloor && rAvailMiB < sysKeep
+	if !vramExtreme && !ramExtreme {
+		c.pressureSince = time.Time{}
+		c.pressureReason = ""
+		return ActionNone
+	}
+	if c.pressureSince.IsZero() {
+		c.pressureSince = now
+	}
+	switch {
+	case vramExtreme && ramExtreme:
+		c.pressureReason = "vram+sysram"
+	case vramExtreme:
+		c.pressureReason = "vram"
+	default:
+		c.pressureReason = "sysram"
+	}
+	if c.cfg.PressureUnloadSec <= 0 || now.Sub(c.pressureSince) < time.Duration(c.cfg.PressureUnloadSec)*time.Second {
+		return ActionNone
+	}
+	reason := c.pressureReason
+	elapsedSec := now.Sub(c.pressureSince).Seconds()
+	if err := c.backend.UnloadForPressure(reason); err != nil {
+		return ActionNone
+	}
+	c.pressureUnloadCount++
+	c.lastUnloadReason = reason
+	c.resetTimersLocked()
+	if diag.Enabled(diag.Elastic) {
+		snapAfter := c.backend.Snapshot()
+		diag.Printf(diag.Elastic, "[elastic] event=pressure_unload reason=%s pressure_s=%.1f threshold_s=%d vram_free_mib=%d->%d vram_keep_mib=%d ram_avail_mib=%d->%d sysram_keep_mib=%d unload_count=%d",
+			reason, elapsedSec, c.cfg.PressureUnloadSec,
+			vFreeMiB, snapAfter.VRAMFreeBytes>>20, effVRAM,
+			rAvailMiB, snapAfter.RAMAvailBytes>>20, sysKeep,
+			c.pressureUnloadCount)
+	}
+	return ActionPressureUnload
+}
+
+func (c *Controller) stepShrinkVRAMLocked(now time.Time, snap Snapshot, effVRAM, sysKeep, vTarget uint64) Action {
+	c.vramHighSince = time.Time{}
+	if c.vramLowSince.IsZero() {
+		c.vramLowSince = now
+	}
+	if now.Sub(c.vramLowSince) < c.cfg.DwellDuration {
+		return ActionNone
+	}
+	vFreeMiB := snap.VRAMFreeBytes >> 20
+	action := ActionNone
+	shrunk := 0
+	if snap.VRAMMappedBytes > snap.VRAMFloorSegBytes {
+		var deficitMiB uint64
+		if vTarget > vFreeMiB {
+			deficitMiB = vTarget - vFreeMiB
+		}
+		segs := max(int((deficitMiB+SegmentMiB-1)/SegmentMiB), 1)
+		shrunk, _ = c.backend.ShrinkVRAM(segs, sysKeep)
+		if shrunk > 0 {
+			c.vramShrinkCount++
+			c.lastShrinkAt = now
+			action = ActionShrinkVRAM
+		}
+	}
+	snapAfter := c.backend.Snapshot()
+	if shrunk > 0 {
+		logShrinkVRAM("auto", shrunk, effVRAM, snap, snapAfter)
+	}
+	if snapAfter.VRAMFreeBytes>>20 < effVRAM && snapAfter.VRAMMappedBytes <= snapAfter.VRAMFloorSegBytes && snapAfter.OwnRegionBytes > 0 {
+		if freed := c.backend.ShedOwnRegion(); freed > 0 {
+			c.ownRegionShedCount++
+			c.lastShrinkAt = now
+			if diag.Enabled(diag.Elastic) {
+				snapPostShed := c.backend.Snapshot()
+				logShedOwnRegion("auto", freed, effVRAM, snapAfter, snapPostShed)
+			}
+			action = ActionShedOwnRegion
+		}
+	}
+	c.vramLowSince = time.Time{}
+	c.vramHighSince = time.Time{}
+	c.ramHighSince = time.Time{}
+	return action
+}
+
+func (c *Controller) stepShrinkPLELocked(now time.Time, snap Snapshot, sysKeep, rTarget uint64) (int, bool, Snapshot, uint64) {
+	rAvailMiB := snap.RAMAvailBytes >> 20
+	if snap.PLEMappedBytes == 0 {
+		return 0, false, snap, rAvailMiB
+	}
+	pb, ok := c.backend.(PLEBackend)
+	if !ok {
+		return 0, false, snap, rAvailMiB
+	}
+	var deficitMiB uint64
+	if rTarget > rAvailMiB {
+		deficitMiB = rTarget - rAvailMiB
+	}
+	pleShrunk, freed := pb.ShrinkPLE(deficitMiB)
+	if pleShrunk <= 0 {
+		return 0, false, snap, rAvailMiB
+	}
+	c.pleShrinkCount++
+	c.lastShrinkAt = now
+	snapAfterPLE := c.backend.Snapshot()
+	if diag.Enabled(diag.Elastic) {
+		diag.Printf(diag.Elastic, "[elastic] event=move dir=sysram->storage action=%s trigger=auto slabs=%d freed_mib=%d ram_avail_mib=%d->%d sysram_keep_mib=%d ple_slabs=%d->%d/%d",
+			ActionShrinkPLE, pleShrunk, freed>>20,
+			rAvailMiB, snapAfterPLE.RAMAvailBytes>>20, sysKeep,
+			snap.PLESlabs, snapAfterPLE.PLESlabs, snapAfterPLE.PLEMaxSlabs)
+	}
+	rAvailAfter := snapAfterPLE.RAMAvailBytes >> 20
+	if est := rAvailMiB + (freed >> 20); est > rAvailAfter {
+		rAvailAfter = est
+	}
+	if rAvailAfter >= rTarget || snapAfterPLE.AtRAMFloor {
+		c.ramLowSince = time.Time{}
+		c.vramHighSince = time.Time{}
+		c.ramHighSince = time.Time{}
+		c.pleHighSince = time.Time{}
+		return pleShrunk, true, snapAfterPLE, rAvailAfter
+	}
+	return pleShrunk, false, snapAfterPLE, rAvailAfter
+}
+
+func (c *Controller) stepShrinkRAMLocked(now time.Time, snap Snapshot, sysKeep, rTarget uint64) Action {
+	c.ramHighSince = time.Time{}
+	c.pleHighSince = time.Time{}
+	if c.ramLowSince.IsZero() {
+		c.ramLowSince = now
+	}
+	if now.Sub(c.ramLowSince) < c.cfg.DwellDuration {
+		return ActionNone
+	}
+	pleShrunk, done, snap, rAvailMiB := c.stepShrinkPLELocked(now, snap, sysKeep, rTarget)
+	if done {
+		return ActionShrinkPLE
+	}
+	var deficitMiB uint64
+	if rTarget > rAvailMiB {
+		deficitMiB = rTarget - rAvailMiB
+	}
+	segs := max(int((deficitMiB+SegmentMiB-1)/SegmentMiB), 1)
+	if shrunk := c.backend.ShrinkRAM(segs); shrunk > 0 {
+		c.ramShrinkCount++
+		c.lastShrinkAt = now
+		c.ramLowSince = time.Time{}
+		c.vramHighSince = time.Time{}
+		c.ramHighSince = time.Time{}
+		c.pleHighSince = time.Time{}
+		if diag.Enabled(diag.Elastic) {
+			snapAfter := c.backend.Snapshot()
+			diag.Printf(diag.Elastic, "[elastic] event=move dir=sysram->storage action=%s trigger=auto segs=%d ram_avail_mib=%d->%d sysram_keep_mib=%d ram_segs=%d->%d/%d spill_segs=%d->%d experts=vram:%d/ram:%d/spill:%d/ssd:%d",
+				ActionShrinkRAM, shrunk,
+				rAvailMiB, snapAfter.RAMAvailBytes>>20, sysKeep,
+				snap.RAMLoadedSegs, snapAfter.RAMLoadedSegs, snapAfter.RAMTotalSegs,
+				snap.SpillSegs, snapAfter.SpillSegs,
+				snapAfter.VRAMExperts, snapAfter.RAMExperts, snapAfter.SpillExperts, snapAfter.SSDExperts)
+		}
+		return ActionShrinkRAM
+	}
+	c.ramLowSince = time.Time{}
+	if pleShrunk > 0 {
+		return ActionShrinkPLE
+	}
+	return ActionNone
+}
+
+func updateHighTimer(since *time.Time, cand bool, now time.Time) {
+	if cand {
+		if since.IsZero() {
+			*since = now
+		}
+		return
+	}
+	*since = time.Time{}
+}
+
+func (c *Controller) stepGrowLocked(now time.Time, snap Snapshot, effVRAM, sysKeep, vHigh, rHigh uint64) Action {
+	vFreeMiB := snap.VRAMFreeBytes >> 20
+	rAvailMiB := snap.RAMAvailBytes >> 20
 	vramGrowCand := effVRAM > 0 && snap.CanGrowVRAM && vFreeMiB >= vHigh
 	ramGrowCand := sysKeep > 0 && snap.CanGrowRAM && rAvailMiB >= rHigh
-	// PLE hot cache requires an extra +1024 MiB headroom above rHigh (SysRAMKeepMiB + 2048 MiB) to prevent flapping.
 	pleHigh := rHigh + 2*SegmentMiB
 	pleGrowCand := sysKeep > 0 && snap.CanGrowPLE && rAvailMiB >= pleHigh
 
-	if vramGrowCand {
-		if c.vramHighSince.IsZero() {
-			c.vramHighSince = now
-		}
-	} else {
-		c.vramHighSince = time.Time{}
-	}
-	if ramGrowCand {
-		if c.ramHighSince.IsZero() {
-			c.ramHighSince = now
-		}
-	} else {
-		c.ramHighSince = time.Time{}
-	}
-	if pleGrowCand {
-		if c.pleHighSince.IsZero() {
-			c.pleHighSince = now
-		}
-	} else {
-		c.pleHighSince = time.Time{}
-	}
+	updateHighTimer(&c.vramHighSince, vramGrowCand, now)
+	updateHighTimer(&c.ramHighSince, ramGrowCand, now)
+	updateHighTimer(&c.pleHighSince, pleGrowCand, now)
 
 	quietOK := c.lastShrinkAt.IsZero() || now.Sub(c.lastShrinkAt) >= c.cfg.QuietDuration
 	stepGapOK := c.lastGrowAt.IsZero() || now.Sub(c.lastGrowAt) >= c.cfg.StepGapDuration
@@ -529,69 +539,81 @@ func (c *Controller) Step(now time.Time) Action {
 		return ActionNone
 	}
 
-	// Priority 1: VRAM grow (1 segment = 512 MiB per step)
 	if vramGrowCand && now.Sub(c.vramHighSince) >= c.cfg.DwellDuration {
-		if restored, err := c.backend.GrowVRAMOne(); err == nil && restored > 0 {
-			c.vramGrowCount++
-			c.lastGrowAt = now
-			if diag.Enabled(diag.Elastic) {
-				snapAfter := c.backend.Snapshot()
-				movedSegs := snapAfter.VRAMSegs - snap.VRAMSegs
-				if movedSegs <= 0 {
-					movedSegs = 1
-				}
-				diag.Printf(diag.Elastic, "[elastic] event=move dir=%s action=%s trigger=auto segs=%d restored_experts=%d vram_free_mib=%d->%d vram_keep_mib=%d vram_segs=%d->%d/%d ram_avail_mib=%d->%d experts=vram:%d/ram:%d/spill:%d/ssd:%d",
-					growVRAMDir(snap, snapAfter), ActionGrowVRAM, movedSegs, restored,
-					vFreeMiB, snapAfter.VRAMFreeBytes>>20, effVRAM,
-					snap.VRAMSegs, snapAfter.VRAMSegs, snapAfter.VRAMMaxSegs,
-					rAvailMiB, snapAfter.RAMAvailBytes>>20,
-					snapAfter.VRAMExperts, snapAfter.RAMExperts, snapAfter.SpillExperts, snapAfter.SSDExperts)
-			}
-			return ActionGrowVRAM
+		if act := c.tryGrowVRAMLocked(now, snap, effVRAM); act != ActionNone {
+			return act
 		}
 	}
-
-	// Priority 2: SysRAM MoE grow (only after VRAM is satisfied/unable to grow further)
 	if !vramGrowCand && ramGrowCand && now.Sub(c.ramHighSince) >= c.cfg.DwellDuration {
-		if loaded, err := c.backend.GrowRAMOne(); err == nil && loaded > 0 {
-			c.ramGrowCount++
-			c.lastGrowAt = now
-			if diag.Enabled(diag.Elastic) {
-				snapAfter := c.backend.Snapshot()
-				movedSegs := snapAfter.RAMLoadedSegs - snap.RAMLoadedSegs
-				if movedSegs <= 0 {
-					movedSegs = 1
-				}
-				diag.Printf(diag.Elastic, "[elastic] event=move dir=storage->sysram action=%s trigger=auto segs=%d loaded_experts=%d ram_avail_mib=%d->%d sysram_keep_mib=%d ram_segs=%d->%d/%d experts=vram:%d/ram:%d/spill:%d/ssd:%d",
-					ActionGrowRAM, movedSegs, loaded,
-					rAvailMiB, snapAfter.RAMAvailBytes>>20, sysKeep,
-					snap.RAMLoadedSegs, snapAfter.RAMLoadedSegs, snapAfter.RAMTotalSegs,
-					snapAfter.VRAMExperts, snapAfter.RAMExperts, snapAfter.SpillExperts, snapAfter.SSDExperts)
-			}
-			return ActionGrowRAM
+		if act := c.tryGrowRAMLocked(now, snap, sysKeep); act != ActionNone {
+			return act
 		}
 	}
-
-	// Priority 3: SysRAM PLE hot cache grow (demand-driven, +128 MiB slab only after VRAM & MoE RAM are satisfied)
 	if !vramGrowCand && !ramGrowCand && pleGrowCand && now.Sub(c.pleHighSince) >= c.cfg.DwellDuration {
-		if pb, ok := c.backend.(PLEBackend); ok {
-			if grown, kind := pb.GrowPLEOne(); grown > 0 {
-				c.pleGrowCount++
-				c.lastGrowAt = now
-				if diag.Enabled(diag.Elastic) {
-					snapAfter := c.backend.Snapshot()
-					diag.Printf(diag.Elastic, "[elastic] event=move dir=storage->sysram action=%s trigger=auto pool=%s slabs=%d ram_avail_mib=%d->%d ple_slabs=%d->%d/%d hit_rate=%.2f%%",
-						ActionGrowPLE, kind, grown,
-						rAvailMiB, snapAfter.RAMAvailBytes>>20,
-						snap.PLESlabs, snapAfter.PLESlabs, snapAfter.PLEMaxSlabs,
-						snapAfter.PLEHitRate*100)
-				}
-				return ActionGrowPLE
-			}
-		}
+		return c.tryGrowPLELocked(now, snap)
 	}
-
 	return ActionNone
+}
+
+func (c *Controller) tryGrowVRAMLocked(now time.Time, snap Snapshot, effVRAM uint64) Action {
+	restored, err := c.backend.GrowVRAMOne()
+	if err != nil || restored <= 0 {
+		return ActionNone
+	}
+	c.vramGrowCount++
+	c.lastGrowAt = now
+	if diag.Enabled(diag.Elastic) {
+		snapAfter := c.backend.Snapshot()
+		movedSegs := max(snapAfter.VRAMSegs-snap.VRAMSegs, 1)
+		diag.Printf(diag.Elastic, "[elastic] event=move dir=%s action=%s trigger=auto segs=%d restored_experts=%d vram_free_mib=%d->%d vram_keep_mib=%d vram_segs=%d->%d/%d ram_avail_mib=%d->%d experts=vram:%d/ram:%d/spill:%d/ssd:%d",
+			growVRAMDir(snap, snapAfter), ActionGrowVRAM, movedSegs, restored,
+			snap.VRAMFreeBytes>>20, snapAfter.VRAMFreeBytes>>20, effVRAM,
+			snap.VRAMSegs, snapAfter.VRAMSegs, snapAfter.VRAMMaxSegs,
+			snap.RAMAvailBytes>>20, snapAfter.RAMAvailBytes>>20,
+			snapAfter.VRAMExperts, snapAfter.RAMExperts, snapAfter.SpillExperts, snapAfter.SSDExperts)
+	}
+	return ActionGrowVRAM
+}
+
+func (c *Controller) tryGrowRAMLocked(now time.Time, snap Snapshot, sysKeep uint64) Action {
+	loaded, err := c.backend.GrowRAMOne()
+	if err != nil || loaded <= 0 {
+		return ActionNone
+	}
+	c.ramGrowCount++
+	c.lastGrowAt = now
+	if diag.Enabled(diag.Elastic) {
+		snapAfter := c.backend.Snapshot()
+		movedSegs := max(snapAfter.RAMLoadedSegs-snap.RAMLoadedSegs, 1)
+		diag.Printf(diag.Elastic, "[elastic] event=move dir=storage->sysram action=%s trigger=auto segs=%d loaded_experts=%d ram_avail_mib=%d->%d sysram_keep_mib=%d ram_segs=%d->%d/%d experts=vram:%d/ram:%d/spill:%d/ssd:%d",
+			ActionGrowRAM, movedSegs, loaded,
+			snap.RAMAvailBytes>>20, snapAfter.RAMAvailBytes>>20, sysKeep,
+			snap.RAMLoadedSegs, snapAfter.RAMLoadedSegs, snapAfter.RAMTotalSegs,
+			snapAfter.VRAMExperts, snapAfter.RAMExperts, snapAfter.SpillExperts, snapAfter.SSDExperts)
+	}
+	return ActionGrowRAM
+}
+
+func (c *Controller) tryGrowPLELocked(now time.Time, snap Snapshot) Action {
+	pb, ok := c.backend.(PLEBackend)
+	if !ok {
+		return ActionNone
+	}
+	grown, kind := pb.GrowPLEOne()
+	if grown <= 0 {
+		return ActionNone
+	}
+	c.pleGrowCount++
+	c.lastGrowAt = now
+	if diag.Enabled(diag.Elastic) {
+		snapAfter := c.backend.Snapshot()
+		diag.Printf(diag.Elastic, "[elastic] event=move dir=storage->sysram action=%s trigger=auto pool=%s slabs=%d ram_avail_mib=%d->%d ple_slabs=%d->%d/%d hit_rate=%.2f%%",
+			ActionGrowPLE, kind, grown,
+			snap.RAMAvailBytes>>20, snapAfter.RAMAvailBytes>>20,
+			snap.PLESlabs, snapAfter.PLESlabs, snapAfter.PLEMaxSlabs,
+			snapAfter.PLEHitRate*100)
+	}
+	return ActionGrowPLE
 }
 
 // Status returns a JSON-ready snapshot of the elastic controller state (safe even when unloaded).

@@ -262,15 +262,7 @@ func scanBoundaryHSASymbols(repoRoot string) (BoundaryCategory, error) {
 	}, nil
 }
 
-func scanBoundaryPM4(repoRoot string) (BoundaryCategory, error) {
-	pm4Path := filepath.Join(repoRoot, "internal", "hsa", "pm4.go")
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, pm4Path, nil, 0)
-	if err != nil {
-		return BoundaryCategory{}, fmt.Errorf("parse %s: %w", pm4Path, err)
-	}
-
-	// Collect pkt3* and shCompute* const declarations.
+func collectPM4Consts(f *ast.File) map[string]bool {
 	consts := make(map[string]bool)
 	for _, decl := range f.Decls {
 		gd, ok := decl.(*ast.GenDecl)
@@ -289,8 +281,10 @@ func scanBoundaryPM4(repoRoot string) (BoundaryCategory, error) {
 			}
 		}
 	}
+	return consts
+}
 
-	// Map each PM4Recorder method -> referenced constants and called sibling methods.
+func collectPM4MethodGraph(f *ast.File, consts map[string]bool) (map[string]map[string]bool, map[string]map[string]bool) {
 	methodConsts := make(map[string]map[string]bool)
 	methodCalls := make(map[string]map[string]bool)
 	for _, decl := range f.Decls {
@@ -306,7 +300,6 @@ func scanBoundaryPM4(repoRoot string) (BoundaryCategory, error) {
 		if !ok || id.Name != "PM4Recorder" {
 			continue
 		}
-		mName := fd.Name.Name
 		mc := make(map[string]bool)
 		calls := make(map[string]bool)
 		ast.Inspect(fd.Body, func(n ast.Node) bool {
@@ -320,17 +313,14 @@ func scanBoundaryPM4(repoRoot string) (BoundaryCategory, error) {
 			}
 			return true
 		})
-		methodConsts[mName] = mc
-		methodCalls[mName] = calls
+		methodConsts[fd.Name.Name] = mc
+		methodCalls[fd.Name.Name] = calls
 	}
+	return methodConsts, methodCalls
+}
 
-	// Collect method names invoked in GPU POST and hsa/isa tests.
+func collectInvokedMethods(fset *token.FileSet, scanFiles []string) map[string]bool {
 	testMethods := make(map[string]bool)
-	scanFiles := globFiles(
-		filepath.Join(repoRoot, "internal", "isa", "gpupost.go"),
-		filepath.Join(repoRoot, "internal", "hsa", "*_test.go"),
-		filepath.Join(repoRoot, "internal", "isa", "*_test.go"),
-	)
 	for _, path := range scanFiles {
 		tf, err := parser.ParseFile(fset, path, nil, 0)
 		if err != nil {
@@ -341,42 +331,42 @@ func scanBoundaryPM4(repoRoot string) (BoundaryCategory, error) {
 			if !ok {
 				return true
 			}
-			sel, ok := ce.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
+			if sel, ok := ce.Fun.(*ast.SelectorExpr); ok {
+				testMethods[sel.Sel.Name] = true
 			}
-			testMethods[sel.Sel.Name] = true
 			return true
 		})
 	}
-	// Context wrapper methods in internal/hsa/runtime.go delegate to PM4Recorder methods.
-	wrapperMap := map[string][]string{
-		"RecordDispatch":              {"DispatchDirectArgs"},
-		"RecordDispatchIndirect":      {"DispatchIndirectArgs"},
-		"RecordBarrierCompute":        {"BarrierCompute"},
-		"RecordWriteTimestamp":        {"WriteTimestamp"},
-		"RecordCSPartialFlush":        {"CSPartialFlush"},
-		"RecordAcquireMem":            {"AcquireMem"},
-		"RecordCopyData64":            {"CopyData64"},
-		"RecordWriteData32":           {"WriteData32"},
-		"RecordWriteData64":           {"WriteData64"},
-		"RecordDMADataFill":           {"DMADataFill"},
-		"RecordDMADataCopy":           {"DMADataCopy"},
-		"RecordWaitRegMem":            {"WaitRegMem"},
-		"RecordCondExecBegin":         {"CondExecBegin"},
-		"RecordSetSEMask":             {"SetSEMask"},
-		"RecordSetResourceLimits":     {"SetResourceLimits"},
-		"RecordSetDispatchInterleave": {"SetDispatchInterleave"},
-	}
-	for wrapper, targets := range wrapperMap {
+	return testMethods
+}
+
+var pm4WrapperMap = map[string][]string{
+	"RecordDispatch":              {"DispatchDirectArgs"},
+	"RecordDispatchIndirect":      {"DispatchIndirectArgs"},
+	"RecordBarrierCompute":        {"BarrierCompute"},
+	"RecordWriteTimestamp":        {"WriteTimestamp"},
+	"RecordCSPartialFlush":        {"CSPartialFlush"},
+	"RecordAcquireMem":            {"AcquireMem"},
+	"RecordCopyData64":            {"CopyData64"},
+	"RecordWriteData32":           {"WriteData32"},
+	"RecordWriteData64":           {"WriteData64"},
+	"RecordDMADataFill":           {"DMADataFill"},
+	"RecordDMADataCopy":           {"DMADataCopy"},
+	"RecordWaitRegMem":            {"WaitRegMem"},
+	"RecordCondExecBegin":         {"CondExecBegin"},
+	"RecordSetSEMask":             {"SetSEMask"},
+	"RecordSetResourceLimits":     {"SetResourceLimits"},
+	"RecordSetDispatchInterleave": {"SetDispatchInterleave"},
+}
+
+func expandPM4Reachable(testMethods map[string]bool, methodConsts, methodCalls map[string]map[string]bool) map[string]bool {
+	for wrapper, targets := range pm4WrapperMap {
 		if testMethods[wrapper] {
 			for _, t := range targets {
 				testMethods[t] = true
 			}
 		}
 	}
-
-	// Propagate reachability across PM4Recorder helper calls.
 	reachable := make(map[string]bool)
 	var queue []string
 	for m := range testMethods {
@@ -395,16 +385,33 @@ func scanBoundaryPM4(repoRoot string) (BoundaryCategory, error) {
 			}
 		}
 	}
-
-	// Determine which pkt3*/shCompute* constants are actually referenced by reachable methods.
 	covered := make(map[string]bool)
 	for m := range reachable {
 		for c := range methodConsts[m] {
 			covered[c] = true
 		}
 	}
+	return covered
+}
 
-	var allConsts []string
+func scanBoundaryPM4(repoRoot string) (BoundaryCategory, error) {
+	pm4Path := filepath.Join(repoRoot, "internal", "hsa", "pm4.go")
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, pm4Path, nil, 0)
+	if err != nil {
+		return BoundaryCategory{}, fmt.Errorf("parse %s: %w", pm4Path, err)
+	}
+	consts := collectPM4Consts(f)
+	methodConsts, methodCalls := collectPM4MethodGraph(f, consts)
+	scanFiles := globFiles(
+		filepath.Join(repoRoot, "internal", "isa", "gpupost.go"),
+		filepath.Join(repoRoot, "internal", "hsa", "*_test.go"),
+		filepath.Join(repoRoot, "internal", "isa", "*_test.go"),
+	)
+	testMethods := collectInvokedMethods(fset, scanFiles)
+	covered := expandPM4Reachable(testMethods, methodConsts, methodCalls)
+
+	allConsts := make([]string, 0, len(consts))
 	for c := range consts {
 		allConsts = append(allConsts, c)
 	}
@@ -428,8 +435,29 @@ func scanBoundaryPM4(repoRoot string) (BoundaryCategory, error) {
 	}, nil
 }
 
-func scanBoundaryKernargs(repoRoot string) (BoundaryCategory, error) {
-	fset := token.NewFileSet()
+func scanISASpecCallsInFile(fset *token.FileSet, path string, used map[string]bool) error {
+	f, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return err
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "isa" && strings.HasSuffix(sel.Sel.Name, "Spec") {
+			used[sel.Sel.Name] = true
+		}
+		return true
+	})
+	return nil
+}
+
+func collectUsedISASpecs(repoRoot string, fset *token.FileSet) (map[string]bool, error) {
 	used := make(map[string]bool)
 	for _, dir := range []string{"internal/engine", "internal/prefill", "internal/vision", "cmd"} {
 		base := filepath.Join(repoRoot, dir)
@@ -443,43 +471,32 @@ func scanBoundaryKernargs(repoRoot string) (BoundaryCategory, error) {
 			if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return nil
 			}
-			f, parseErr := parser.ParseFile(fset, path, nil, 0)
-			if parseErr != nil {
-				return parseErr
-			}
-			ast.Inspect(f, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				sel, ok := call.Fun.(*ast.SelectorExpr)
-				if !ok {
-					return true
-				}
-				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "isa" && strings.HasSuffix(sel.Sel.Name, "Spec") {
-					used[sel.Sel.Name] = true
-				}
-				return true
-			})
-			return nil
+			return scanISASpecCallsInFile(fset, path, used)
 		})
 		if err != nil {
-			return BoundaryCategory{}, err
+			return nil, err
 		}
 	}
+	return used, nil
+}
 
+func scanBoundaryKernargs(repoRoot string) (BoundaryCategory, error) {
+	fset := token.NewFileSet()
+	used, err := collectUsedISASpecs(repoRoot, fset)
+	if err != nil {
+		return BoundaryCategory{}, err
+	}
 	tested, err := scanTestedLayoutSpecs(fset, filepath.Join(repoRoot, "internal", "isa", "layout_verify_test.go"))
 	if err != nil {
 		return BoundaryCategory{}, err
 	}
-
-	var gaps []string
-	defined := 0
-	var names []string
+	names := make([]string, 0, len(used))
 	for name := range used {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	var gaps []string
+	defined := 0
 	for _, name := range names {
 		if tested[name] {
 			defined++
@@ -666,118 +683,104 @@ func scanBoundaryQualityPerf(repoRoot string) BoundaryCategory {
 }
 
 func applyEnvVerification(rep *BoundaryReport, abiRep ABICheckReport, meta verifyRunMeta, hasMeta bool) {
-	status := rep.VerifiedStatus
 	for i := range rep.Categories {
 		cat := &rep.Categories[i]
-		switch cat.Name {
-		case "HSA ABI enums/structs":
-			if !abiRep.Skipped {
-				// Already computed live against installed ROCm headers.
-				continue
-			}
-			switch {
-			case status == "STALE":
-				cat.Verified = "STALE (" + rep.VerifiedDiffs + ")"
+		cat.Verified = verifyCategoryStatus(cat.Name, cat.Verified, rep, abiRep, meta, hasMeta)
+	}
+}
 
-			case status == "MATCH" && hasMeta && meta.stepPassed("abi-check"):
-				cat.Verified = "PASS (abi-check via " + meta.Mode + ")"
+func verifyCategoryStatus(name, current string, rep *BoundaryReport, abiRep ABICheckReport, meta verifyRunMeta, hasMeta bool) string {
+	status := rep.VerifiedStatus
+	if name == "HSA ABI enums/structs" {
+		if !abiRep.Skipped {
+			return current
+		}
+		if status == "STALE" {
+			return "STALE (" + rep.VerifiedDiffs + ")"
+		}
+		if status == "MATCH" && hasMeta && meta.stepPassed("abi-check") {
+			return "PASS (abi-check via " + meta.Mode + ")"
+		}
+		if status == "NO_BASELINE" {
+			return "SKIPPED (no ROCm headers)"
+		}
+		return current
+	}
+	if status == "STALE" {
+		return "STALE (" + rep.VerifiedDiffs + ")"
+	}
+	if status == "NO_BASELINE" {
+		if name == "GPU Kernarg structs" {
+			return "UNVERIFIED (run gate --fast)"
+		}
+		return "UNVERIFIED (run gate --env-check)"
+	}
+	if status != "MATCH" {
+		return current
+	}
+	return verifyMatchedCategory(name, rep.VerifiedMode, meta, hasMeta)
+}
 
-			case status == "NO_BASELINE":
-				cat.Verified = "SKIPPED (no ROCm headers)"
+func verifyMatchedCategory(name, verifiedMode string, meta verifyRunMeta, hasMeta bool) string {
+	switch name {
+	case "HSA dlsym symbols":
+		if hasMeta && (meta.stepPassed("doctor") || meta.stepPassed("gate-phase7")) {
+			return "PASS (" + meta.Mode + ")"
+		}
+		return "PASS (stamp " + verifiedMode + ")"
+	case "PM4 packets / SH regs":
+		return verifyPM4Matched(verifiedMode, meta, hasMeta)
+	case "GPU Kernarg structs":
+		return verifyKernargMatched(verifiedMode, meta, hasMeta)
+	case "OS / BIOS / sysfs / io", "GPU Cache/Clock/Canary/Reclaim":
+		if hasMeta && meta.stepPassed("doctor") {
+			return "PASS (doctor via " + meta.Mode + ")"
+		}
+		return "UNVERIFIED (run gate --env-check)"
+	case "CPU 0-ULP / Oracle / Telemetry":
+		return verifyQualityMatched(verifiedMode, meta, hasMeta)
+	default:
+		return ""
+	}
+}
 
-			}
-		case "HSA dlsym symbols":
-			switch status {
-			case "STALE":
-				cat.Verified = "STALE (" + rep.VerifiedDiffs + ")"
-			case "NO_BASELINE":
-				cat.Verified = "UNVERIFIED (run gate --env-check)"
-			case "MATCH":
-				if hasMeta && (meta.stepPassed("doctor") || meta.stepPassed("gate-phase7")) {
-					cat.Verified = "PASS (" + meta.Mode + ")"
-				} else {
-					cat.Verified = "PASS (stamp " + rep.VerifiedMode + ")"
-				}
-			}
-		case "PM4 packets / SH regs":
-			switch status {
-			case "STALE":
-				cat.Verified = "STALE (" + rep.VerifiedDiffs + ")"
-			case "NO_BASELINE":
-				cat.Verified = "UNVERIFIED (run gate --env-check)"
-			case "MATCH":
-				switch {
-				case hasMeta && meta.stepPassed("doctor"):
-					cat.Verified = "PASS (doctor via " + meta.Mode + ")"
+func verifyPM4Matched(verifiedMode string, meta verifyRunMeta, hasMeta bool) string {
+	if hasMeta && meta.stepPassed("doctor") {
+		return "PASS (doctor via " + meta.Mode + ")"
+	}
+	if hasMeta && meta.stepPassed("isa") {
+		return "PASS (isa via " + meta.Mode + ")"
+	}
+	return "PASS (stamp " + verifiedMode + ")"
+}
 
-				case hasMeta && meta.stepPassed("isa"):
-					cat.Verified = "PASS (isa via " + meta.Mode + ")"
+func verifyKernargMatched(verifiedMode string, meta verifyRunMeta, hasMeta bool) string {
+	if hasMeta && meta.stepPassed("isa") {
+		return "PASS (isa via " + meta.Mode + ")"
+	}
+	if hasMeta && meta.unitCoversISA() {
+		return "PASS (unit/layout via " + meta.Mode + ")"
+	}
+	if hasMeta && meta.stepPassed("unit") {
+		return "STATIC (run gate --fast for isa)"
+	}
+	return "PASS (stamp " + verifiedMode + ")"
+}
 
-				default:
-					cat.Verified = "PASS (stamp " + rep.VerifiedMode + ")"
-
-				}
-			}
-		case "GPU Kernarg structs":
-			switch status {
-			case "STALE":
-				cat.Verified = "STALE (" + rep.VerifiedDiffs + ")"
-			case "NO_BASELINE":
-				cat.Verified = "UNVERIFIED (run gate --fast)"
-			case "MATCH":
-				switch {
-				case hasMeta && meta.stepPassed("isa"):
-					cat.Verified = "PASS (isa via " + meta.Mode + ")"
-
-				case hasMeta && meta.unitCoversISA():
-					cat.Verified = "PASS (unit/layout via " + meta.Mode + ")"
-
-				case hasMeta && meta.stepPassed("unit"):
-					cat.Verified = "STATIC (run gate --fast for isa)"
-
-				default:
-					cat.Verified = "PASS (stamp " + rep.VerifiedMode + ")"
-
-				}
-			}
-		case "OS / BIOS / sysfs / io", "GPU Cache/Clock/Canary/Reclaim":
-			switch status {
-			case "STALE":
-				cat.Verified = "STALE (" + rep.VerifiedDiffs + ")"
-			case "NO_BASELINE":
-				cat.Verified = "UNVERIFIED (run gate --env-check)"
-			case "MATCH":
-				if hasMeta && meta.stepPassed("doctor") {
-					cat.Verified = "PASS (doctor via " + meta.Mode + ")"
-				} else {
-					cat.Verified = "UNVERIFIED (run gate --env-check)"
-				}
-			}
-		case "CPU 0-ULP / Oracle / Telemetry":
-			switch status {
-			case "STALE":
-				cat.Verified = "STALE (" + rep.VerifiedDiffs + ")"
-			case "NO_BASELINE":
-				cat.Verified = "UNVERIFIED (run gate --env-check)"
-			case "MATCH":
-				if hasMeta {
-					var passed []string
-					for _, id := range []string{"unit", "gate-phase7", "gate-issue39"} {
-						if meta.stepPassed(id) {
-							passed = append(passed, id)
-						}
-					}
-					if len(passed) > 0 {
-						cat.Verified = fmt.Sprintf("PASS (%s via %s)", strings.Join(passed, "+"), meta.Mode)
-					} else {
-						cat.Verified = "UNVERIFIED (run gate --env-check)"
-					}
-				} else {
-					cat.Verified = "PASS (stamp " + rep.VerifiedMode + ")"
-				}
-			}
+func verifyQualityMatched(verifiedMode string, meta verifyRunMeta, hasMeta bool) string {
+	if !hasMeta {
+		return "PASS (stamp " + verifiedMode + ")"
+	}
+	var passed []string
+	for _, id := range []string{"unit", "gate-phase7", "gate-issue39"} {
+		if meta.stepPassed(id) {
+			passed = append(passed, id)
 		}
 	}
+	if len(passed) > 0 {
+		return fmt.Sprintf("PASS (%s via %s)", strings.Join(passed, "+"), meta.Mode)
+	}
+	return "UNVERIFIED (run gate --env-check)"
 }
 
 // scanBoundary computes definition coverage across sinference's 7 external boundary categories

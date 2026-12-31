@@ -242,45 +242,56 @@ func (m *Manager) idleWatchdog() {
 		case <-m.stopCh:
 			return
 		case now := <-tick.C:
-			// Principle #1: NEVER shrink/grow/unload during inference!
-			// TryLock returns false immediately whenever any request holds opMu.RLock().
-			if !m.opMu.TryLock() {
-				continue
-			}
-			// 1. Standard idle-unload timeout check
-			m.mu.Lock()
-			idleDur := time.Since(m.lastActive)
-			shouldIdleUnload := m.cfg.IdleUnloadSec > 0 &&
-				m.state == StateReady &&
-				m.inFlight.Load() == 0 &&
-				idleDur >= time.Duration(m.cfg.IdleUnloadSec)*time.Second
-			m.mu.Unlock()
-			if shouldIdleUnload {
-				if err := m.unloadWithOpMuHeld(); err == nil {
-					m.mu.Lock()
-					unloadCount := m.unloadCount
-					m.mu.Unlock()
-					diag.Printf(diag.Lifecycle, "[lifecycle] event=idle_unload idle_s=%.1f timeout_s=%d unload_count=%d",
-						idleDur.Seconds(), m.cfg.IdleUnloadSec, unloadCount)
-				}
-				m.opMu.Unlock()
-				continue
-			}
-			// 2. Phase 6 Elastic hysteresis tick (idle-only!)
-			if m.elasticCtrl != nil {
-				_ = m.elasticCtrl.Step(now)
-			}
-			// 3. Periodic idle persistence of opt-in PLE cache file (at most once per 30m when >= 50K new sets)
-			if m.cfg.EngineOpts.PLECacheFile != "" && now.Sub(m.lastPLEPersist) >= 30*time.Minute {
-				if eng := m.EngineSnapshot(); eng != nil {
-					if saved, err := eng.SavePLECacheIfDirty(true); err == nil && saved > 0 {
-						m.lastPLEPersist = now
-					}
-				}
-			}
-			m.opMu.Unlock()
+			m.runIdleTick(now)
 		}
 	}
+}
+
+func (m *Manager) runIdleTick(now time.Time) {
+	// Principle #1: NEVER shrink/grow/unload during inference!
+	// TryLock returns false immediately whenever any request holds opMu.RLock().
+	if !m.opMu.TryLock() {
+		return
+	}
+	defer m.opMu.Unlock()
+
+	if m.tryIdleUnloadWithOpMuHeld() {
+		return
+	}
+	// Phase 6 Elastic hysteresis tick (idle-only!)
+	if m.elasticCtrl != nil {
+		_ = m.elasticCtrl.Step(now)
+	}
+	// Periodic idle persistence of opt-in PLE cache file (at most once per 30m when >= 50K new sets)
+	if m.cfg.EngineOpts.PLECacheFile == "" || now.Sub(m.lastPLEPersist) < 30*time.Minute {
+		return
+	}
+	if eng := m.EngineSnapshot(); eng != nil {
+		if saved, err := eng.SavePLECacheIfDirty(true); err == nil && saved > 0 {
+			m.lastPLEPersist = now
+		}
+	}
+}
+
+func (m *Manager) tryIdleUnloadWithOpMuHeld() bool {
+	m.mu.Lock()
+	idleDur := time.Since(m.lastActive)
+	shouldIdleUnload := m.cfg.IdleUnloadSec > 0 &&
+		m.state == StateReady &&
+		m.inFlight.Load() == 0 &&
+		idleDur >= time.Duration(m.cfg.IdleUnloadSec)*time.Second
+	m.mu.Unlock()
+	if !shouldIdleUnload {
+		return false
+	}
+	if err := m.unloadWithOpMuHeld(); err == nil {
+		m.mu.Lock()
+		unloadCount := m.unloadCount
+		m.mu.Unlock()
+		diag.Printf(diag.Lifecycle, "[lifecycle] event=idle_unload idle_s=%.1f timeout_s=%d unload_count=%d",
+			idleDur.Seconds(), m.cfg.IdleUnloadSec, unloadCount)
+	}
+	return true
 }
 
 // Load runs gated parallel startup of Engine + Vision (Section 4.2 #5).

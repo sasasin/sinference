@@ -46,24 +46,39 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 	}
 
 	// 1. PM4_IB dispatch latency probe (1000 Noop + BarrierCompute)
+	if err := probePM4Dispatch(ctx); err != nil {
+		_, _ = fmt.Fprintf(errOut, "%v\n", err)
+		return 1
+	}
+
+	// 2. SDMA H2D & D2H bandwidth probe (64 MiB)
+	if err := probeSDMABandwidth(ctx); err != nil {
+		_, _ = fmt.Fprintf(errOut, "%v\n", err)
+		return 1
+	}
+
+	// 3. Confirm pure-Go RDNA4 .hsaco bundle build
+	_ = rdna4.BuildHSACO(isa.NoopComputeSpec(32))
+	fmt.Printf("HSAPROBE PASS\n")
+	return 0
+}
+
+func probePM4Dispatch(ctx *hsa.Context) error {
 	noopK, err := ctx.LoadSpec(isa.NoopComputeSpec(32))
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "load NoopComputeSpec: %v\n", err)
-		return 1
+		return fmt.Errorf("load NoopComputeSpec: %w", err)
 	}
 	defer noopK.Destroy()
 
 	rec, err := ctx.NewPM4Recorder(256*1024, 64*1024)
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "NewPM4Recorder: %v\n", err)
-		return 1
+		return fmt.Errorf("NewPM4Recorder: %w", err)
 	}
 	defer rec.Free()
 
 	ts, err := ctx.NewTimestampPool(2)
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "NewTimestampPool: %v\n", err)
-		return 1
+		return fmt.Errorf("NewTimestampPool: %w", err)
 	}
 	defer ts.Destroy()
 
@@ -73,41 +88,37 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 	var dummy uint64
 	for i := range nDisps {
 		if err := ctx.RecordDispatch(rec, noopK, unsafe.Pointer(&dummy), 8, 1, 1, 1); err != nil {
-			_, _ = fmt.Fprintf(errOut, "dispatch %d: %v\n", i, err)
-			return 1
+			return fmt.Errorf("dispatch %d: %w", i, err)
 		}
 		ctx.RecordBarrierCompute(rec)
 	}
 	ctx.RecordWriteTimestamp(rec, ts, 1)
 	if err := ctx.EndCmd(rec); err != nil {
-		_, _ = fmt.Fprintf(errOut, "EndCmd: %v\n", err)
-		return 1
+		return fmt.Errorf("EndCmd: %w", err)
 	}
 	// Warmup + measure
 	if err := ctx.SubmitAndWait(0, rec); err != nil {
-		_, _ = fmt.Fprintf(errOut, "warmup submit: %v\n", err)
-		return 1
+		return fmt.Errorf("warmup submit: %w", err)
 	}
 	if err := ctx.SubmitAndWait(0, rec); err != nil {
-		_, _ = fmt.Fprintf(errOut, "measure submit: %v\n", err)
-		return 1
+		return fmt.Errorf("measure submit: %w", err)
 	}
 	tvals := ts.Read(0, 2)
 	us := hsa.PM4TicksToUS(tvals[1] - tvals[0])
 	fmt.Printf("PM4_IB %d Noop+Barrier dispatches: %.2f us total (%.4f us/disp)\n", nDisps, us, us/nDisps)
+	return nil
+}
 
-	// 2. SDMA H2D & D2H bandwidth probe (64 MiB)
+func probeSDMABandwidth(ctx *hsa.Context) error {
 	const copyBytes = 64 << 20
 	hostBuf, err := ctx.AllocHostFine(copyBytes)
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "AllocHostFine: %v\n", err)
-		return 1
+		return fmt.Errorf("AllocHostFine: %w", err)
 	}
 	defer hostBuf.Free()
 	devBuf, err := ctx.AllocVRAM(copyBytes)
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "AllocVRAM: %v\n", err)
-		return 1
+		return fmt.Errorf("AllocVRAM: %w", err)
 	}
 	defer devBuf.Free()
 
@@ -115,24 +126,18 @@ func runHSAProbe(args []string, errOut io.Writer) int {
 	t0 := time.Now()
 	for range 4 {
 		if err := ctx.SDMACopySync(devBuf.Ptr, true, hostBuf.Ptr, false, copyBytes, 0); err != nil {
-			_, _ = fmt.Fprintf(errOut, "SDMA H2D: %v\n", err)
-			return 1
+			return fmt.Errorf("SDMA H2D: %w", err)
 		}
 	}
 	dtH2D := time.Since(t0).Seconds()
 	t0 = time.Now()
 	for range 4 {
 		if err := ctx.SDMACopySync(hostBuf.Ptr, false, devBuf.Ptr, true, copyBytes, 0); err != nil {
-			_, _ = fmt.Fprintf(errOut, "SDMA D2H: %v\n", err)
-			return 1
+			return fmt.Errorf("SDMA D2H: %w", err)
 		}
 	}
 	dtD2H := time.Since(t0).Seconds()
 	fmt.Printf("SDMA 64 MiB: H2D=%.2f GB/s | D2H=%.2f GB/s\n",
 		(4.0*float64(copyBytes)/1e9)/dtH2D, (4.0*float64(copyBytes)/1e9)/dtD2H)
-
-	// 3. Confirm pure-Go RDNA4 .hsaco bundle build
-	_ = rdna4.BuildHSACO(isa.NoopComputeSpec(32))
-	fmt.Printf("HSAPROBE PASS\n")
-	return 0
+	return nil
 }

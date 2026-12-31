@@ -32,7 +32,7 @@ func TestScoreQSABlocksAVX2(t *testing.T) {
 		}
 
 		got := make([]float32, batchT*nBlocks)
-		pool.ScoreQSABlocks(q, k, got, batchT, nHeads, keyDim, nBlocks)
+		pool.ScoreQSABlocks(q, k, got, QSAIndexDims{BatchT: batchT, NHeads: nHeads, KeyDim: keyDim, NBlocks: nBlocks})
 
 		// Verify exact numerical parity against scalar reference
 		var maxDiff float64
@@ -65,7 +65,7 @@ func TestScoreQSABlocksAVX2(t *testing.T) {
 		t0 := time.Now()
 		for range iters {
 			for range 12 {
-				pool.ScoreQSABlocks(q, k, got, batchT, nHeads, keyDim, nBlocks)
+				pool.ScoreQSABlocks(q, k, got, QSAIndexDims{BatchT: batchT, NHeads: nHeads, KeyDim: keyDim, NBlocks: nBlocks})
 			}
 		}
 		perStepMS := float64(time.Since(t0).Microseconds()) / (1000.0 * iters)
@@ -77,7 +77,7 @@ func TestScoreQSABlocksAVX2(t *testing.T) {
 		nBlocksTok := []int32{7996, 7997, 7998, 7999, 8000}
 		chosen := make([]int32, batchT*topK)
 		counts := make([]int32, batchT)
-		pool.SelectTopKBatch(got, nBlocks, nBlocksTok, 0, topK, batchT, chosen, counts)
+		pool.SelectTopKBatch(got, nBlocksTok, chosen, counts, TopKBatchArgs{ScoreStride: nBlocks, TopK: topK, BatchT: batchT})
 
 		type pair struct {
 			b int32
@@ -113,7 +113,7 @@ func TestScoreQSABlocksAVX2(t *testing.T) {
 		t1 := time.Now()
 		for range iters {
 			for range 12 {
-				pool.SelectTopKBatch(got, nBlocks, nBlocksTok, 0, topK, batchT, chosen, counts)
+				pool.SelectTopKBatch(got, nBlocksTok, chosen, counts, TopKBatchArgs{ScoreStride: nBlocks, TopK: topK, BatchT: batchT})
 			}
 		}
 		topKStepMS := float64(time.Since(t1).Microseconds()) / (1000.0 * iters)
@@ -158,8 +158,8 @@ func TestScoreQSABlocksS8AndParallelTopK192K(t *testing.T) {
 
 	scF32 := make([]float32, batchT*nBlocks)
 	scS8 := make([]float32, batchT*nBlocks)
-	pool.ScoreQSABlocks(q, kF32[0], scF32, batchT, nHeads, keyDim, nBlocks)
-	pool.ScoreQSABlocksS8(q, kS8[0], kSc[0], scS8, batchT, nHeads, keyDim, nBlocks)
+	pool.ScoreQSABlocks(q, kF32[0], scF32, QSAIndexDims{BatchT: batchT, NHeads: nHeads, KeyDim: keyDim, NBlocks: nBlocks})
+	pool.ScoreQSABlocksS8(q, kS8[0], kSc[0], scS8, QSAIndexDims{BatchT: batchT, NHeads: nHeads, KeyDim: keyDim, NBlocks: nBlocks})
 
 	// Verify cosine similarity > 0.9998 between S8 and F32 scores
 	var dot, nA, nB float64
@@ -178,7 +178,7 @@ func TestScoreQSABlocksS8AndParallelTopK192K(t *testing.T) {
 	nBlocksTok := []int32{nBlocks - 3, nBlocks - 2, nBlocks - 1, nBlocks}
 	chosenF32 := make([]int32, batchT*topK)
 	countsF32 := make([]int32, batchT)
-	pool.SelectTopKBatch(scF32, nBlocks, nBlocksTok, 7, topK, batchT, chosenF32, countsF32)
+	pool.SelectTopKBatch(scF32, nBlocksTok, chosenF32, countsF32, TopKBatchArgs{ScoreStride: nBlocks, BlockOffset: 7, TopK: topK, BatchT: batchT})
 
 	type pair struct {
 		b int32
@@ -214,7 +214,7 @@ func TestScoreQSABlocksS8AndParallelTopK192K(t *testing.T) {
 	// Check Top-512 overlap between S8 and F32
 	chosenS8 := make([]int32, batchT*topK)
 	countsS8 := make([]int32, batchT)
-	pool.SelectTopKBatch(scS8, nBlocks, nBlocksTok, 7, topK, batchT, chosenS8, countsS8)
+	pool.SelectTopKBatch(scS8, nBlocksTok, chosenS8, countsS8, TopKBatchArgs{ScoreStride: nBlocks, BlockOffset: 7, TopK: topK, BatchT: batchT})
 	overlap := 0
 	for tok := range batchT {
 		set := make(map[int32]struct{}, topK)
@@ -237,7 +237,7 @@ func TestScoreQSABlocksS8AndParallelTopK192K(t *testing.T) {
 	t0 := time.Now()
 	for range iters {
 		for l := range nLayers {
-			pool.ScoreQSABlocks(q, kF32[l], scF32, batchT, nHeads, keyDim, nBlocks)
+			pool.ScoreQSABlocks(q, kF32[l], scF32, QSAIndexDims{BatchT: batchT, NHeads: nHeads, KeyDim: keyDim, NBlocks: nBlocks})
 		}
 	}
 	f32MS := float64(time.Since(t0).Microseconds()) / (1000.0 * iters)
@@ -245,7 +245,7 @@ func TestScoreQSABlocksS8AndParallelTopK192K(t *testing.T) {
 	t1 := time.Now()
 	for range iters {
 		for l := range nLayers {
-			pool.ScoreQSABlocksS8(q, kS8[l], kSc[l], scS8, batchT, nHeads, keyDim, nBlocks)
+			pool.ScoreQSABlocksS8(q, kS8[l], kSc[l], scS8, QSAIndexDims{BatchT: batchT, NHeads: nHeads, KeyDim: keyDim, NBlocks: nBlocks})
 		}
 	}
 	s8MS := float64(time.Since(t1).Microseconds()) / (1000.0 * iters)
@@ -253,7 +253,7 @@ func TestScoreQSABlocksS8AndParallelTopK192K(t *testing.T) {
 	t2 := time.Now()
 	for range iters {
 		for range nLayers {
-			pool.SelectTopKBatch(scS8, nBlocks, nBlocksTok, 0, topK, batchT, chosenS8, countsS8)
+			pool.SelectTopKBatch(scS8, nBlocksTok, chosenS8, countsS8, TopKBatchArgs{ScoreStride: nBlocks, TopK: topK, BatchT: batchT})
 		}
 	}
 	tkMS := float64(time.Since(t2).Microseconds()) / (1000.0 * iters)

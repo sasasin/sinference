@@ -214,60 +214,13 @@ func checkABI(repoRoot, rocmOverride string) (ABICheckReport, error) {
 	return checkABIWithHeader(filepath.Join(repoRoot, "internal", "hsa", "hsa_abi.h"), rocmOverride)
 }
 
-func checkABIWithHeader(abiHeaderPath, rocmOverride string) (ABICheckReport, error) {
-	incDir, err := detectROCmIncludeDir(rocmOverride)
-	if err != nil {
-		return ABICheckReport{}, err
-	}
-	if incDir == "" {
-		return ABICheckReport{
-			Skipped:    true,
-			SkipReason: "ROCm HSA headers not found under /opt/rocm/include/hsa/hsa.h",
-		}, nil
-	}
-	cc, err := findCCompiler()
-	if err != nil {
-		return ABICheckReport{
-			ROCmIncludeDir: incDir,
-			Skipped:        true,
-			SkipReason:     err.Error(),
-		}, nil
-	}
+type rocmABIValues struct {
+	Defines map[string]int64 `json:"defines"`
+	Sizes   map[string]int64 `json:"sizes"`
+	Offsets map[string]int64 `json:"offsets"`
+}
 
-	abiBytes, err := os.ReadFile(abiHeaderPath)
-	if err != nil {
-		return ABICheckReport{}, err
-	}
-	defines, err := parseHSAAbiDefines(string(abiBytes))
-	if err != nil {
-		return ABICheckReport{}, err
-	}
-
-	tmpDir, err := os.MkdirTemp("", "sinference-abi-check-*")
-	if err != nil {
-		return ABICheckReport{}, err
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	absHeader, err := filepath.Abs(abiHeaderPath)
-	if err != nil {
-		return ABICheckReport{}, err
-	}
-	localSizes, localOffsets, err := dumpLocalStructLayout(cc, absHeader, tmpDir)
-	if err != nil {
-		return ABICheckReport{}, err
-	}
-
-	var sizeChecks []abiSizeCheck
-	for k, v := range localSizes {
-		sizeChecks = append(sizeChecks, abiSizeCheck{TypeName: k, LocalSize: v, Label: k})
-	}
-	var offsetChecks []abiOffsetCheck
-	for k, v := range localOffsets {
-		parts := strings.SplitN(k, ".", 2)
-		offsetChecks = append(offsetChecks, abiOffsetCheck{TypeName: parts[0], FieldName: parts[1], LocalOffset: v, Label: k})
-	}
-
+func generateROCmABIProbeSource(defines []abiDefine, sizeChecks []abiSizeCheck, offsetChecks []abiOffsetCheck) string {
 	var b strings.Builder
 	b.WriteString(`#include <stdio.h>
 #include <stddef.h>
@@ -305,40 +258,10 @@ int main(void) {
 		fmt.Fprintf(&b, "    printf(\"    \\\"%s\\\": %%zu%s\\n\", offsetof(%s, %s));\n", o.Label, comma, o.TypeName, o.FieldName)
 	}
 	b.WriteString("    printf(\"  }\\n}\\n\");\n    return 0;\n}\n")
+	return b.String()
+}
 
-	cPath := filepath.Join(tmpDir, "rocm_abi.c")
-	binPath := filepath.Join(tmpDir, "rocm_abi")
-	if err := os.WriteFile(cPath, []byte(b.String()), 0o600); err != nil {
-		return ABICheckReport{}, err
-	}
-	var stderr bytes.Buffer
-	compileCmd := exec.CommandContext(context.Background(), cc, "-O0", "-I"+incDir, "-o", binPath, cPath)
-	compileCmd.Stderr = &stderr
-	if err := compileCmd.Run(); err != nil {
-		return ABICheckReport{
-			ROCmIncludeDir: incDir,
-			TotalChecks:    len(defines) + len(sizeChecks) + len(offsetChecks),
-			Mismatches: []ABIMismatch{{
-				Name:   "rocm_abi_compile",
-				Kind:   "compile",
-				Detail: strings.TrimSpace(stderr.String()),
-			}},
-		}, nil
-	}
-
-	out, err := exec.CommandContext(context.Background(), binPath).Output()
-	if err != nil {
-		return ABICheckReport{}, fmt.Errorf("run ROCm ABI probe failed: %w", err)
-	}
-	var rocm struct {
-		Defines map[string]int64 `json:"defines"`
-		Sizes   map[string]int64 `json:"sizes"`
-		Offsets map[string]int64 `json:"offsets"`
-	}
-	if err := json.Unmarshal(out, &rocm); err != nil {
-		return ABICheckReport{}, fmt.Errorf("parse ROCm ABI probe JSON: %w\n%s", err, string(out))
-	}
-
+func compareABIValues(incDir string, defines []abiDefine, sizeChecks []abiSizeCheck, offsetChecks []abiOffsetCheck, rocm rocmABIValues) ABICheckReport {
 	rep := ABICheckReport{ROCmIncludeDir: incDir}
 	for _, d := range defines {
 		rep.TotalChecks++
@@ -382,7 +305,81 @@ int main(void) {
 		}
 		rep.PassedChecks++
 	}
-	return rep, nil
+	return rep
+}
+
+func checkABIWithHeader(abiHeaderPath, rocmOverride string) (ABICheckReport, error) {
+	incDir, err := detectROCmIncludeDir(rocmOverride)
+	if err != nil {
+		return ABICheckReport{}, err
+	}
+	if incDir == "" {
+		return ABICheckReport{Skipped: true, SkipReason: "ROCm HSA headers not found under /opt/rocm/include/hsa/hsa.h"}, nil
+	}
+	cc, err := findCCompiler()
+	if err != nil {
+		return ABICheckReport{ROCmIncludeDir: incDir, Skipped: true, SkipReason: err.Error()}, nil
+	}
+	abiBytes, err := os.ReadFile(abiHeaderPath)
+	if err != nil {
+		return ABICheckReport{}, err
+	}
+	defines, err := parseHSAAbiDefines(string(abiBytes))
+	if err != nil {
+		return ABICheckReport{}, err
+	}
+	tmpDir, err := os.MkdirTemp("", "sinference-abi-check-*")
+	if err != nil {
+		return ABICheckReport{}, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	absHeader, err := filepath.Abs(abiHeaderPath)
+	if err != nil {
+		return ABICheckReport{}, err
+	}
+	localSizes, localOffsets, err := dumpLocalStructLayout(cc, absHeader, tmpDir)
+	if err != nil {
+		return ABICheckReport{}, err
+	}
+	sizeChecks := make([]abiSizeCheck, 0, len(localSizes))
+	for k, v := range localSizes {
+		sizeChecks = append(sizeChecks, abiSizeCheck{TypeName: k, LocalSize: v, Label: k})
+	}
+	offsetChecks := make([]abiOffsetCheck, 0, len(localOffsets))
+	for k, v := range localOffsets {
+		parts := strings.SplitN(k, ".", 2)
+		offsetChecks = append(offsetChecks, abiOffsetCheck{TypeName: parts[0], FieldName: parts[1], LocalOffset: v, Label: k})
+	}
+
+	cPath := filepath.Join(tmpDir, "rocm_abi.c")
+	binPath := filepath.Join(tmpDir, "rocm_abi")
+	if err := os.WriteFile(cPath, []byte(generateROCmABIProbeSource(defines, sizeChecks, offsetChecks)), 0o600); err != nil {
+		return ABICheckReport{}, err
+	}
+	var stderr bytes.Buffer
+	compileCmd := exec.CommandContext(context.Background(), cc, "-O0", "-I"+incDir, "-o", binPath, cPath)
+	compileCmd.Stderr = &stderr
+	if err := compileCmd.Run(); err != nil {
+		return ABICheckReport{
+			ROCmIncludeDir: incDir,
+			TotalChecks:    len(defines) + len(sizeChecks) + len(offsetChecks),
+			Mismatches: []ABIMismatch{{
+				Name:   "rocm_abi_compile",
+				Kind:   "compile",
+				Detail: strings.TrimSpace(stderr.String()),
+			}},
+		}, nil
+	}
+	out, err := exec.CommandContext(context.Background(), binPath).Output()
+	if err != nil {
+		return ABICheckReport{}, fmt.Errorf("run ROCm ABI probe failed: %w", err)
+	}
+	var rocm rocmABIValues
+	if err := json.Unmarshal(out, &rocm); err != nil {
+		return ABICheckReport{}, fmt.Errorf("parse ROCm ABI probe JSON: %w\n%s", err, string(out))
+	}
+	return compareABIValues(incDir, defines, sizeChecks, offsetChecks, rocm), nil
 }
 
 func renderABICheckMD(r ABICheckReport) string {

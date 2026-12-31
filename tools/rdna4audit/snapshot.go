@@ -268,38 +268,53 @@ func diffSnapshots(base, target Snapshot) string {
 	fmt.Fprintf(&b, "- 環境フィンガープリント差分: `%s`\n", envcheck.FormatDiffs(envDiffs))
 	fmt.Fprintln(&b)
 
-	// Zero-prod asm.go diff
-	var bZero, tZero []string
-	for _, m := range base.Unused.Methods {
-		if m.ProdTotal == 0 {
-			bZero = append(bZero, m.Name)
-		}
-	}
-	for _, m := range target.Unused.Methods {
-		if m.ProdTotal == 0 {
-			tZero = append(tZero, m.Name)
-		}
-	}
-	zAdd, zRem := diffStringSlices(bZero, tZero)
-	fmt.Fprintf(&b, "## 本番 0 回メソッド差分（追加 %d / 解消 %d）\n\n", len(zAdd), len(zRem))
-	if len(zAdd) > 0 {
-		fmt.Fprintf(&b, "- 新規に本番 0 回: `%s`\n", strings.Join(zAdd, "`, `"))
-	}
-	if len(zRem) > 0 {
-		fmt.Fprintf(&b, "- 解消または削除: `%s`\n", strings.Join(zRem, "`, `"))
-	}
-	if len(zAdd) == 0 && len(zRem) == 0 {
-		fmt.Fprintln(&b, "- 差分なし")
-	}
-	fmt.Fprintln(&b)
+	writeDiffSection(&b, "本番 0 回メソッド差分", "新規に本番 0 回", "解消または削除", zeroProdMethods(base), zeroProdMethods(target))
+	writeMnemonicDiffSection(&b, base.ROCm.UnmatchedMnemonics, target.ROCm.UnmatchedMnemonics)
+	writeDiffSection(&b, "未ロード HSA API 差分", "追加", "解消/削除", base.ROCm.HSAUnusedSymbols, target.ROCm.HSAUnusedSymbols)
+	writeDiffSection(&b, "未使用 PM4 パケット差分", "追加", "解消/削除", pm4PacketKeys(base.ROCm.PM4UnusedPackets), pm4PacketKeys(target.ROCm.PM4UnusedPackets))
+	return b.String()
+}
 
-	// Unmatched AMD mnemonics diff
-	bMn := make(map[string]int, len(base.ROCm.UnmatchedMnemonics))
-	tMn := make(map[string]int, len(target.ROCm.UnmatchedMnemonics))
-	for _, mc := range base.ROCm.UnmatchedMnemonics {
+func zeroProdMethods(s Snapshot) []string {
+	var out []string
+	for _, m := range s.Unused.Methods {
+		if m.ProdTotal == 0 {
+			out = append(out, m.Name)
+		}
+	}
+	return out
+}
+
+func pm4PacketKeys(pkts []PM4Packet) []string {
+	out := make([]string, 0, len(pkts))
+	for _, p := range pkts {
+		out = append(out, p.Name+"("+p.Opcode+")")
+	}
+	return out
+}
+
+func writeDiffSection(b *strings.Builder, title, addLabel, remLabel string, baseList, targetList []string) {
+	added, removed := diffStringSlices(baseList, targetList)
+	fmt.Fprintf(b, "## %s（追加 %d / 解消 %d）\n\n", title, len(added), len(removed))
+	if len(added) > 0 {
+		fmt.Fprintf(b, "- %s: `%s`\n", addLabel, strings.Join(added, "`, `"))
+	}
+	if len(removed) > 0 {
+		fmt.Fprintf(b, "- %s: `%s`\n", remLabel, strings.Join(removed, "`, `"))
+	}
+	if len(added) == 0 && len(removed) == 0 {
+		fmt.Fprintln(b, "- 差分なし")
+	}
+	fmt.Fprintln(b)
+}
+
+func writeMnemonicDiffSection(b *strings.Builder, baseList, targetList []MnemonicCount) {
+	bMn := make(map[string]int, len(baseList))
+	tMn := make(map[string]int, len(targetList))
+	for _, mc := range baseList {
 		bMn[mc.Mnemonic] = mc.Count
 	}
-	for _, mc := range target.ROCm.UnmatchedMnemonics {
+	for _, mc := range targetList {
 		tMn[mc.Mnemonic] = mc.Count
 	}
 	var mnAdded, mnRemoved []MnemonicCount
@@ -315,60 +330,18 @@ func diffSnapshots(base, target Snapshot) string {
 	}
 	sort.Slice(mnAdded, func(i, j int) bool { return mnAdded[i].Count > mnAdded[j].Count })
 	sort.Slice(mnRemoved, func(i, j int) bool { return mnRemoved[i].Count > mnRemoved[j].Count })
-	fmt.Fprintf(&b, "## 未照合 AMD ニーモニック差分（追加 %d / 消滅 %d）\n\n", len(mnAdded), len(mnRemoved))
-	if len(mnAdded) > 0 {
-		fmt.Fprintln(&b, "| 区分 | ニーモニック | 出現回数 |")
-		fmt.Fprintln(&b, "|---|---|---:|")
+	fmt.Fprintf(b, "## 未照合 AMD ニーモニック差分（追加 %d / 消滅 %d）\n\n", len(mnAdded), len(mnRemoved))
+	if len(mnAdded) > 0 || len(mnRemoved) > 0 {
+		fmt.Fprintln(b, "| 区分 | ニーモニック | 出現回数 |")
+		fmt.Fprintln(b, "|---|---|---:|")
 		for _, mc := range mnAdded {
-			fmt.Fprintf(&b, "| 追加 | `%s` | %d |\n", mc.Mnemonic, mc.Count)
-		}
-	}
-	if len(mnRemoved) > 0 {
-		if len(mnAdded) == 0 {
-			fmt.Fprintln(&b, "| 区分 | ニーモニック | 出現回数 |")
-			fmt.Fprintln(&b, "|---|---|---:|")
+			fmt.Fprintf(b, "| 追加 | `%s` | %d |\n", mc.Mnemonic, mc.Count)
 		}
 		for _, mc := range mnRemoved {
-			fmt.Fprintf(&b, "| 消滅 | `%s` | %d |\n", mc.Mnemonic, mc.Count)
+			fmt.Fprintf(b, "| 消滅 | `%s` | %d |\n", mc.Mnemonic, mc.Count)
 		}
+	} else {
+		fmt.Fprintln(b, "- 差分なし")
 	}
-	if len(mnAdded) == 0 && len(mnRemoved) == 0 {
-		fmt.Fprintln(&b, "- 差分なし")
-	}
-	fmt.Fprintln(&b)
-
-	// HSA unused API diff
-	hAdd, hRem := diffStringSlices(base.ROCm.HSAUnusedSymbols, target.ROCm.HSAUnusedSymbols)
-	fmt.Fprintf(&b, "## 未ロード HSA API 差分（追加 %d / 解消 %d）\n\n", len(hAdd), len(hRem))
-	if len(hAdd) > 0 {
-		fmt.Fprintf(&b, "- 追加: `%s`\n", strings.Join(hAdd, "`, `"))
-	}
-	if len(hRem) > 0 {
-		fmt.Fprintf(&b, "- 解消/削除: `%s`\n", strings.Join(hRem, "`, `"))
-	}
-	if len(hAdd) == 0 && len(hRem) == 0 {
-		fmt.Fprintln(&b, "- 差分なし")
-	}
-	fmt.Fprintln(&b)
-
-	// PM4 unused packet diff
-	var bPM4, tPM4 []string
-	for _, p := range base.ROCm.PM4UnusedPackets {
-		bPM4 = append(bPM4, p.Name+"("+p.Opcode+")")
-	}
-	for _, p := range target.ROCm.PM4UnusedPackets {
-		tPM4 = append(tPM4, p.Name+"("+p.Opcode+")")
-	}
-	pAdd, pRem := diffStringSlices(bPM4, tPM4)
-	fmt.Fprintf(&b, "## 未使用 PM4 パケット差分（追加 %d / 解消 %d）\n\n", len(pAdd), len(pRem))
-	if len(pAdd) > 0 {
-		fmt.Fprintf(&b, "- 追加: `%s`\n", strings.Join(pAdd, "`, `"))
-	}
-	if len(pRem) > 0 {
-		fmt.Fprintf(&b, "- 解消/削除: `%s`\n", strings.Join(pRem, "`, `"))
-	}
-	if len(pAdd) == 0 && len(pRem) == 0 {
-		fmt.Fprintln(&b, "- 差分なし")
-	}
-	return b.String()
+	fmt.Fprintln(b)
 }

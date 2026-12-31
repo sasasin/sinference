@@ -55,20 +55,17 @@ type Writer struct {
 
 // NewWriter writes the GGUF v3 header, metadata KVs, tensor info table, and alignment padding,
 // returning a Writer ready to receive tensor payloads in the exact order of specs.
-func NewWriter(w io.Writer, alignment uint64, kvs []KVEntry, specs []WriteTensorSpec) (*Writer, error) {
-	if alignment == 0 {
-		alignment = DefaultAlignment
-	}
+func resolveTensorLayout(specs []WriteTensorSpec, alignment uint64) ([]WriteTensorSpec, []uint64, error) {
 	resolved := make([]WriteTensorSpec, len(specs))
 	offsets := make([]uint64, len(specs))
 	var curOff uint64
 	for i, s := range specs {
 		sz, err := ComputeTensorSizeBytes(s.Type, s.Dims)
 		if err != nil {
-			return nil, fmt.Errorf("tensor %q: %w", s.Name, err)
+			return nil, nil, fmt.Errorf("tensor %q: %w", s.Name, err)
 		}
 		if s.SizeBytes != 0 && s.SizeBytes != sz {
-			return nil, fmt.Errorf("tensor %q: SizeBytes=%d != computed %d", s.Name, s.SizeBytes, sz)
+			return nil, nil, fmt.Errorf("tensor %q: SizeBytes=%d != computed %d", s.Name, s.SizeBytes, sz)
 		}
 		s.SizeBytes = sz
 		resolved[i] = s
@@ -78,62 +75,75 @@ func NewWriter(w io.Writer, alignment uint64, kvs []KVEntry, specs []WriteTensor
 			curOff += alignment - rem
 		}
 	}
+	return resolved, offsets, nil
+}
 
-	bw := bufio.NewWriterSize(w, 4*1024*1024)
-	cw := &countingWriter{w: bw}
-
+func writeHeader(cw *countingWriter, alignment uint64, kvs []KVEntry, resolved []WriteTensorSpec, offsets []uint64) error {
 	if err := writeU32(cw, MagicGGUF); err != nil {
-		return nil, err
+		return err
 	}
 	if err := writeU32(cw, 3); err != nil {
-		return nil, err
+		return err
 	}
 	if err := writeU64(cw, uint64(len(resolved))); err != nil {
-		return nil, err
+		return err
 	}
 	if err := writeU64(cw, uint64(len(kvs))); err != nil {
-		return nil, err
+		return err
 	}
-
 	for _, kv := range kvs {
 		if err := writeString(cw, kv.Key); err != nil {
-			return nil, err
+			return err
 		}
 		if err := writeU32(cw, uint32(kv.Type)); err != nil {
-			return nil, err
+			return err
 		}
 		if err := writeValue(cw, kv.Type, kv.Value); err != nil {
-			return nil, fmt.Errorf("kv %q: %w", kv.Key, err)
+			return fmt.Errorf("kv %q: %w", kv.Key, err)
 		}
 	}
-
 	for i, s := range resolved {
-		if err := writeString(cw, s.Name); err != nil {
-			return nil, err
-		}
-		if err := writeU32(cw, uint32(len(s.Dims))); err != nil {
-			return nil, err
-		}
-		for _, d := range s.Dims {
-			if err := writeU64(cw, d); err != nil {
-				return nil, err
-			}
-		}
-		if err := writeU32(cw, uint32(s.Type)); err != nil {
-			return nil, err
-		}
-		if err := writeU64(cw, offsets[i]); err != nil {
-			return nil, err
+		if err := writeTensorEntry(cw, s, offsets[i]); err != nil {
+			return err
 		}
 	}
-
-	// Pad header to alignment boundary (DataOffset).
 	if rem := cw.n % alignment; rem != 0 {
-		if err := writeZeros(cw, alignment-rem); err != nil {
-			return nil, err
+		return writeZeros(cw, alignment-rem)
+	}
+	return nil
+}
+
+func writeTensorEntry(cw *countingWriter, s WriteTensorSpec, offset uint64) error {
+	if err := writeString(cw, s.Name); err != nil {
+		return err
+	}
+	if err := writeU32(cw, uint32(len(s.Dims))); err != nil {
+		return err
+	}
+	for _, d := range s.Dims {
+		if err := writeU64(cw, d); err != nil {
+			return err
 		}
 	}
+	if err := writeU32(cw, uint32(s.Type)); err != nil {
+		return err
+	}
+	return writeU64(cw, offset)
+}
 
+func NewWriter(w io.Writer, alignment uint64, kvs []KVEntry, specs []WriteTensorSpec) (*Writer, error) {
+	if alignment == 0 {
+		alignment = DefaultAlignment
+	}
+	resolved, offsets, err := resolveTensorLayout(specs, alignment)
+	if err != nil {
+		return nil, err
+	}
+	bw := bufio.NewWriterSize(w, 4*1024*1024)
+	cw := &countingWriter{w: bw}
+	if err := writeHeader(cw, alignment, kvs, resolved, offsets); err != nil {
+		return nil, err
+	}
 	return &Writer{
 		bw:        bw,
 		alignment: alignment,
@@ -255,93 +265,58 @@ func writeZeros(w io.Writer, n uint64) error {
 	return nil
 }
 
+func writeTyped[T any](val any, fn func(T) error) error {
+	v, ok := val.(T)
+	if !ok {
+		var zero T
+		return fmt.Errorf("expected %T, got %T", zero, val)
+	}
+	return fn(v)
+}
+
 func writeValue(w io.Writer, vt ValueType, val any) error {
 	switch vt {
 	case ValUint8:
-		v, ok := val.(uint8)
-		if !ok {
-			return fmt.Errorf("expected uint8, got %T", val)
-		}
-		_, err := w.Write([]byte{v})
-		return err
+		return writeTyped(val, func(v uint8) error { _, err := w.Write([]byte{v}); return err })
 	case ValInt8:
-		v, ok := val.(int8)
-		if !ok {
-			return fmt.Errorf("expected int8, got %T", val)
-		}
-		_, err := w.Write([]byte{byte(v)})
-		return err
+		return writeTyped(val, func(v int8) error { _, err := w.Write([]byte{byte(v)}); return err })
 	case ValUint16:
-		v, ok := val.(uint16)
-		if !ok {
-			return fmt.Errorf("expected uint16, got %T", val)
-		}
-		var b [2]byte
-		binary.LittleEndian.PutUint16(b[:], v)
-		_, err := w.Write(b[:])
-		return err
-	case ValInt16:
-		v, ok := val.(int16)
-		if !ok {
-			return fmt.Errorf("expected int16, got %T", val)
-		}
-		var b [2]byte
-		binary.LittleEndian.PutUint16(b[:], uint16(v))
-		_, err := w.Write(b[:])
-		return err
-	case ValUint32:
-		v, ok := val.(uint32)
-		if !ok {
-			return fmt.Errorf("expected uint32, got %T", val)
-		}
-		return writeU32(w, v)
-	case ValInt32:
-		v, ok := val.(int32)
-		if !ok {
-			return fmt.Errorf("expected int32, got %T", val)
-		}
-		return writeU32(w, uint32(v))
-	case ValFloat32:
-		v, ok := val.(float32)
-		if !ok {
-			return fmt.Errorf("expected float32, got %T", val)
-		}
-		return writeU32(w, math.Float32bits(v))
-	case ValBool:
-		v, ok := val.(bool)
-		if !ok {
-			return fmt.Errorf("expected bool, got %T", val)
-		}
-		if v {
-			_, err := w.Write([]byte{1})
+		return writeTyped(val, func(v uint16) error {
+			var b [2]byte
+			binary.LittleEndian.PutUint16(b[:], v)
+			_, err := w.Write(b[:])
 			return err
-		}
-		_, err := w.Write([]byte{0})
-		return err
+		})
+	case ValInt16:
+		return writeTyped(val, func(v int16) error {
+			var b [2]byte
+			binary.LittleEndian.PutUint16(b[:], uint16(v))
+			_, err := w.Write(b[:])
+			return err
+		})
+	case ValUint32:
+		return writeTyped(val, func(v uint32) error { return writeU32(w, v) })
+	case ValInt32:
+		return writeTyped(val, func(v int32) error { return writeU32(w, uint32(v)) })
+	case ValFloat32:
+		return writeTyped(val, func(v float32) error { return writeU32(w, math.Float32bits(v)) })
+	case ValBool:
+		return writeTyped(val, func(v bool) error {
+			b := byte(0)
+			if v {
+				b = 1
+			}
+			_, err := w.Write([]byte{b})
+			return err
+		})
 	case ValString:
-		v, ok := val.(string)
-		if !ok {
-			return fmt.Errorf("expected string, got %T", val)
-		}
-		return writeString(w, v)
+		return writeTyped(val, func(v string) error { return writeString(w, v) })
 	case ValUint64:
-		v, ok := val.(uint64)
-		if !ok {
-			return fmt.Errorf("expected uint64, got %T", val)
-		}
-		return writeU64(w, v)
+		return writeTyped(val, func(v uint64) error { return writeU64(w, v) })
 	case ValInt64:
-		v, ok := val.(int64)
-		if !ok {
-			return fmt.Errorf("expected int64, got %T", val)
-		}
-		return writeU64(w, uint64(v))
+		return writeTyped(val, func(v int64) error { return writeU64(w, uint64(v)) })
 	case ValFloat64:
-		v, ok := val.(float64)
-		if !ok {
-			return fmt.Errorf("expected float64, got %T", val)
-		}
-		return writeU64(w, math.Float64bits(v))
+		return writeTyped(val, func(v float64) error { return writeU64(w, math.Float64bits(v)) })
 	default:
 		return fmt.Errorf("unsupported GGUF writer value type %d", vt)
 	}

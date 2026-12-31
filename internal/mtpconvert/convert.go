@@ -210,125 +210,143 @@ func Convert(opts Options) (Stats, error) {
 		return Stats{}, fmt.Errorf("init GGUF writer: %w", err)
 	}
 
+	job := &convertJob{
+		gw:         gw,
+		gf:         gf,
+		prefix:     prefix,
+		gateUpType: gateUpType,
+		downType:   downType,
+		workers:    workers,
+		logf:       logf,
+	}
 	var totalQBlocks int64
 	for i, spec := range ordered {
-		switch spec.kind {
-		case kindNormSub1:
-			ti := gf.TensorMap[prefix+spec.srcA]
-			data, err := convertNormSub1(gf, ti)
-			if err != nil {
-				return Stats{}, fmt.Errorf("%s: %w", spec.dstName, err)
-			}
-			if err := gw.WriteTensor(spec.dstName, data); err != nil {
-				return Stats{}, err
-			}
-
-		case kindCopyBF16:
-			ti := gf.TensorMap[prefix+spec.srcA]
-			data, err := convertToBF16(gf, ti)
-			if err != nil {
-				return Stats{}, fmt.Errorf("%s: %w", spec.dstName, err)
-			}
-			if err := gw.WriteTensor(spec.dstName, data); err != nil {
-				return Stats{}, err
-			}
-
-		case kindToBF16:
-			ti := gf.TensorMap[prefix+spec.srcA]
-			data, err := convertToBF16(gf, ti)
-			if err != nil {
-				return Stats{}, fmt.Errorf("%s: %w", spec.dstName, err)
-			}
-			if err := gw.WriteTensor(spec.dstName, data); err != nil {
-				return Stats{}, err
-			}
-
-		case kindSplitFirst, kindSplitSecond:
-			ti := gf.TensorMap[prefix+spec.srcA]
-			data, err := splitEHProjHalf(gf, ti, spec.kind == kindSplitSecond)
-			if err != nil {
-				return Stats{}, fmt.Errorf("%s: %w", spec.dstName, err)
-			}
-			if err := gw.WriteTensor(spec.dstName, data); err != nil {
-				return Stats{}, err
-			}
-
-		case kindConcatRows:
-			tiA := gf.TensorMap[prefix+spec.srcA]
-			tiB := gf.TensorMap[prefix+spec.srcB]
-			rawA, err := convertToBF16(gf, tiA)
-			if err != nil {
-				return Stats{}, fmt.Errorf("%s (A): %w", spec.dstName, err)
-			}
-			rawB, err := convertToBF16(gf, tiB)
-			if err != nil {
-				return Stats{}, fmt.Errorf("%s (B): %w", spec.dstName, err)
-			}
-			w, sz, err := gw.BeginTensor(spec.dstName)
-			if err != nil {
-				return Stats{}, err
-			}
-			if uint64(len(rawA)+len(rawB)) != sz {
-				return Stats{}, fmt.Errorf("%s: concat len %d != %d", spec.dstName, len(rawA)+len(rawB), sz)
-			}
-			if _, err := w.Write(rawA); err != nil {
-				return Stats{}, err
-			}
-			if _, err := w.Write(rawB); err != nil {
-				return Stats{}, err
-			}
-			if err := gw.EndTensor(sz); err != nil {
-				return Stats{}, err
-			}
-
-		case kindExpertsGateUpQ2:
-			tiGate := gf.TensorMap[prefix+spec.srcA]
-			tiUp := gf.TensorMap[prefix+spec.srcB]
-			tStart := time.Now()
-			nb, err := streamExpertsGateUpQuant(gw, spec.dstName, gf, tiGate, tiUp, gateUpType, workers)
-			if err != nil {
-				return Stats{}, fmt.Errorf("%s: %w", spec.dstName, err)
-			}
-			totalQBlocks += nb
-			logf("quantized %s (%s %v, %d blocks) in %.2fs", spec.dstName, gateUpType, writeSpecs[i].Dims, nb, time.Since(tStart).Seconds())
-
-		case kindExpertsDownQ2:
-			tiDown := gf.TensorMap[prefix+spec.srcA]
-			tStart := time.Now()
-			nb, err := streamExpertsDownQuant(gw, spec.dstName, gf, tiDown, downType, workers)
-			if err != nil {
-				return Stats{}, fmt.Errorf("%s: %w", spec.dstName, err)
-			}
-			totalQBlocks += nb
-			logf("quantized %s (%s %v, %d blocks) in %.2fs", spec.dstName, downType, writeSpecs[i].Dims, nb, time.Since(tStart).Seconds())
+		nb, err := job.writeTensor(spec, writeSpecs[i])
+		if err != nil {
+			return Stats{}, err
 		}
+		totalQBlocks += nb
 	}
 
-	if err := gw.Finish(); err != nil {
-		return Stats{}, fmt.Errorf("finish GGUF: %w", err)
-	}
-	if err := outFile.Sync(); err != nil {
-		return Stats{}, fmt.Errorf("sync output file: %w", err)
-	}
-	st, err := outFile.Stat()
+	outSize, err := finalizeOutputFile(gw, outFile, tmpPath, opts.OutputPath)
 	if err != nil {
-		return Stats{}, fmt.Errorf("stat output file: %w", err)
-	}
-	if err := outFile.Close(); err != nil {
-		return Stats{}, fmt.Errorf("close output file: %w", err)
-	}
-	if err := os.Rename(tmpPath, opts.OutputPath); err != nil {
-		return Stats{}, fmt.Errorf("rename %s -> %s: %w", tmpPath, opts.OutputPath, err)
+		return Stats{}, err
 	}
 	cleanup = false
 
 	return Stats{
 		InputBytes:      gf.FileSize,
-		OutputBytes:     st.Size(),
+		OutputBytes:     outSize,
 		TensorCount:     len(writeSpecs),
 		QuantizedBlocks: totalQBlocks,
 		Elapsed:         time.Since(t0),
 	}, nil
+}
+
+func finalizeOutputFile(gw *gguf.Writer, outFile *os.File, tmpPath, outPath string) (int64, error) {
+	if err := gw.Finish(); err != nil {
+		return 0, fmt.Errorf("finish GGUF: %w", err)
+	}
+	if err := outFile.Sync(); err != nil {
+		return 0, fmt.Errorf("sync output file: %w", err)
+	}
+	st, err := outFile.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("stat output file: %w", err)
+	}
+	if err := outFile.Close(); err != nil {
+		return 0, fmt.Errorf("close output file: %w", err)
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		return 0, fmt.Errorf("rename %s -> %s: %w", tmpPath, outPath, err)
+	}
+	return st.Size(), nil
+}
+
+type convertJob struct {
+	gw         *gguf.Writer
+	gf         *gguf.File
+	prefix     string
+	gateUpType gguf.TensorType
+	downType   gguf.TensorType
+	workers    int
+	logf       func(format string, args ...any)
+}
+
+func (j *convertJob) writeTensor(spec outSpec, ws gguf.WriteTensorSpec) (int64, error) {
+	switch spec.kind {
+	case kindNormSub1:
+		data, err := convertNormSub1(j.gf, j.gf.TensorMap[j.prefix+spec.srcA])
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", spec.dstName, err)
+		}
+		return 0, j.gw.WriteTensor(spec.dstName, data)
+	case kindCopyBF16, kindToBF16:
+		data, err := convertToBF16(j.gf, j.gf.TensorMap[j.prefix+spec.srcA])
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", spec.dstName, err)
+		}
+		return 0, j.gw.WriteTensor(spec.dstName, data)
+	case kindSplitFirst, kindSplitSecond:
+		data, err := splitEHProjHalf(j.gf, j.gf.TensorMap[j.prefix+spec.srcA], spec.kind == kindSplitSecond)
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", spec.dstName, err)
+		}
+		return 0, j.gw.WriteTensor(spec.dstName, data)
+	case kindConcatRows:
+		return 0, j.writeConcatRows(spec)
+	case kindExpertsGateUpQ2:
+		tStart := time.Now()
+		nb, err := streamExpertsGateUpQuant(gateUpQuantArgs{
+			gw:      j.gw,
+			dstName: spec.dstName,
+			gf:      j.gf,
+			tiGate:  j.gf.TensorMap[j.prefix+spec.srcA],
+			tiUp:    j.gf.TensorMap[j.prefix+spec.srcB],
+			dstType: j.gateUpType,
+			workers: j.workers,
+		})
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", spec.dstName, err)
+		}
+		j.logf("quantized %s (%s %v, %d blocks) in %.2fs", spec.dstName, j.gateUpType, ws.Dims, nb, time.Since(tStart).Seconds())
+		return nb, nil
+	case kindExpertsDownQ2:
+		tStart := time.Now()
+		nb, err := streamExpertsDownQuant(j.gw, spec.dstName, j.gf, j.gf.TensorMap[j.prefix+spec.srcA], j.downType, j.workers)
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", spec.dstName, err)
+		}
+		j.logf("quantized %s (%s %v, %d blocks) in %.2fs", spec.dstName, j.downType, ws.Dims, nb, time.Since(tStart).Seconds())
+		return nb, nil
+	default:
+		return 0, fmt.Errorf("unknown tensorKind %d", spec.kind)
+	}
+}
+
+func (j *convertJob) writeConcatRows(spec outSpec) error {
+	rawA, err := convertToBF16(j.gf, j.gf.TensorMap[j.prefix+spec.srcA])
+	if err != nil {
+		return fmt.Errorf("%s (A): %w", spec.dstName, err)
+	}
+	rawB, err := convertToBF16(j.gf, j.gf.TensorMap[j.prefix+spec.srcB])
+	if err != nil {
+		return fmt.Errorf("%s (B): %w", spec.dstName, err)
+	}
+	w, sz, err := j.gw.BeginTensor(spec.dstName)
+	if err != nil {
+		return err
+	}
+	if uint64(len(rawA)+len(rawB)) != sz {
+		return fmt.Errorf("%s: concat len %d != %d", spec.dstName, len(rawA)+len(rawB), sz)
+	}
+	if _, err := w.Write(rawA); err != nil {
+		return err
+	}
+	if _, err := w.Write(rawB); err != nil {
+		return err
+	}
+	return j.gw.EndTensor(sz)
 }
 
 func detectBlockPrefix(gf *gguf.File) (string, error) {
@@ -518,64 +536,58 @@ func quantizeSlice(srcType, dstType gguf.TensorType, src []byte, dst []byte, nEl
 	}
 }
 
-func streamExpertsGateUpQuant(
-	gw *gguf.Writer,
-	dstName string,
-	gf *gguf.File,
-	tiGate, tiUp *gguf.TensorInfo,
-	dstType gguf.TensorType,
-	workers int,
-) (int64, error) {
-	rawGate, err := gf.RawBytes(tiGate)
+type gateUpQuantArgs struct {
+	gw      *gguf.Writer
+	dstName string
+	gf      *gguf.File
+	tiGate  *gguf.TensorInfo
+	tiUp    *gguf.TensorInfo
+	dstType gguf.TensorType
+	workers int
+}
+
+func streamExpertsGateUpQuant(a gateUpQuantArgs) (int64, error) {
+	rawGate, err := a.gf.RawBytes(a.tiGate)
 	if err != nil {
 		return 0, err
 	}
-	rawUp, err := gf.RawBytes(tiUp)
+	rawUp, err := a.gf.RawBytes(a.tiUp)
 	if err != nil {
 		return 0, err
 	}
-	w, totalSz, err := gw.BeginTensor(dstName)
+	w, totalSz, err := a.gw.BeginTensor(a.dstName)
 	if err != nil {
 		return 0, err
 	}
 
-	qkU64, bbU64, _ := dstType.BlockSpec()
+	qkU64, bbU64, _ := a.dstType.BlockSpec()
 	qk, bb := int(qkU64), int(bbU64)
-	nExp := int(tiGate.Dims[2])
-	elemsPerHalf := int(tiGate.Dims[0] * tiGate.Dims[1])
+	nExp := int(a.tiGate.Dims[2])
+	elemsPerHalf := int(a.tiGate.Dims[0] * a.tiGate.Dims[1])
 	blocksPerHalf := elemsPerHalf / qk
 	qHalfBytes := blocksPerHalf * bb
 	qExpBytes := qHalfBytes * 2
 	srcGateStride := len(rawGate) / nExp
 	srcUpStride := len(rawUp) / nExp
 
-	batchExps := max(workers, 1)
-	if batchExps > 16 {
-		batchExps = 16
-	}
-	if batchExps > nExp {
-		batchExps = nExp
-	}
+	batchExps := min(max(a.workers, 1), 16, nExp)
 	buf := make([]byte, batchExps*qExpBytes)
 
 	var written uint64
 	for e0 := 0; e0 < nExp; e0 += batchExps {
-		cnt := batchExps
-		if e0+cnt > nExp {
-			cnt = nExp - e0
-		}
-		if err := parallelFor(cnt*2, workers, func(task int) error {
+		cnt := min(batchExps, nExp-e0)
+		if err := parallelFor(cnt*2, a.workers, func(task int) error {
 			localE := task / 2
 			isUp := (task % 2) == 1
 			e := e0 + localE
 			if !isUp {
 				src := rawGate[e*srcGateStride : (e+1)*srcGateStride]
 				dst := buf[localE*qExpBytes : localE*qExpBytes+qHalfBytes]
-				return quantizeSlice(tiGate.Type, dstType, src, dst, elemsPerHalf)
+				return quantizeSlice(a.tiGate.Type, a.dstType, src, dst, elemsPerHalf)
 			}
 			src := rawUp[e*srcUpStride : (e+1)*srcUpStride]
 			dst := buf[localE*qExpBytes+qHalfBytes : (localE+1)*qExpBytes]
-			return quantizeSlice(tiUp.Type, dstType, src, dst, elemsPerHalf)
+			return quantizeSlice(a.tiUp.Type, a.dstType, src, dst, elemsPerHalf)
 		}); err != nil {
 			return 0, err
 		}
@@ -588,7 +600,7 @@ func streamExpertsGateUpQuant(
 	if written != totalSz {
 		return 0, fmt.Errorf("wrote %d bytes != expected %d", written, totalSz)
 	}
-	if err := gw.EndTensor(written); err != nil {
+	if err := a.gw.EndTensor(written); err != nil {
 		return 0, err
 	}
 	return int64(nExp) * int64(blocksPerHalf) * 2, nil
@@ -666,40 +678,43 @@ func parallelFor(n int, workers int, fn func(i int) error) error {
 		}
 		return nil
 	}
-	if workers > n {
-		workers = n
-	}
-	var (
-		wg       sync.WaitGroup
-		mu       sync.Mutex
-		firstErr error
-		nextIdx  int
-	)
-	for w := 0; w < workers; w++ {
-		wg.Go(func() {
-			for {
-				mu.Lock()
-				if firstErr != nil || nextIdx >= n {
-					mu.Unlock()
-					return
-				}
-				i := nextIdx
-				nextIdx++
-				mu.Unlock()
-
-				if err := fn(i); err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					mu.Unlock()
-					return
-				}
-			}
-		})
+	workers = min(workers, n)
+	p := &parallelState{n: n, fn: fn}
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(p.runWorker)
 	}
 	wg.Wait()
-	return firstErr
+	return p.firstErr
+}
+
+type parallelState struct {
+	mu       sync.Mutex
+	n        int
+	nextIdx  int
+	firstErr error
+	fn       func(i int) error
+}
+
+func (p *parallelState) runWorker() {
+	for {
+		p.mu.Lock()
+		if p.firstErr != nil || p.nextIdx >= p.n {
+			p.mu.Unlock()
+			return
+		}
+		i := p.nextIdx
+		p.nextIdx++
+		p.mu.Unlock()
+		if err := p.fn(i); err != nil {
+			p.mu.Lock()
+			if p.firstErr == nil {
+				p.firstErr = err
+			}
+			p.mu.Unlock()
+			return
+		}
+	}
 }
 
 func writeAll(w io.Writer, p []byte) (int, error) {

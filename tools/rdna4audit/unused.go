@@ -174,15 +174,41 @@ var reBacktickToken = regexp.MustCompile("`([^`]+)`")
 
 // parseParkedPrimitives parses Section C ("実装済み・待機中プリミティブ") of docs/rdna4-hardware-guide.md
 // and returns exact/glob patterns matching parked *Asm method names.
+func parseParkedRow(line string) []string {
+	cols := strings.Split(line, "|")
+	if len(cols) < 3 {
+		return nil
+	}
+	matches := reBacktickToken.FindAllStringSubmatch(cols[1], -1)
+	var out []string
+	prefix := ""
+	for _, m := range matches {
+		tok := strings.TrimSpace(m[1])
+		if tok == "" || strings.Contains(tok, " ") || strings.HasPrefix(tok, "hsa_") || strings.HasPrefix(tok, "PACKET3_") || strings.HasPrefix(tok, "0x") {
+			continue
+		}
+		if len(tok) <= 4 && (strings.HasPrefix(tok, "B") || strings.HasPrefix(tok, "I") || strings.HasPrefix(tok, "U")) && prefix != "" {
+			out = append(out, prefix+tok)
+			continue
+		}
+		out = append(out, tok)
+		if idx := strings.LastIndex(tok, "B"); idx > 0 {
+			prefix = tok[:idx]
+		} else {
+			prefix = ""
+		}
+	}
+	return out
+}
+
 func parseParkedPrimitives(guidePath string) []string {
 	raw, err := os.ReadFile(guidePath)
 	if err != nil {
 		return nil
 	}
-	lines := strings.Split(string(raw), "\n")
 	inSecC := false
 	var patterns []string
-	for _, line := range lines {
+	for _, line := range strings.Split(string(raw), "\n") {
 		trim := strings.TrimSpace(line)
 		if strings.HasPrefix(trim, "### C.") {
 			inSecC = true
@@ -191,36 +217,10 @@ func parseParkedPrimitives(guidePath string) []string {
 		if inSecC && strings.HasPrefix(trim, "#") {
 			break
 		}
-		if !inSecC || !strings.HasPrefix(trim, "|") {
+		if !inSecC || !strings.HasPrefix(trim, "|") || strings.HasPrefix(trim, "|---") || strings.Contains(trim, "プリミティブ") {
 			continue
 		}
-		if strings.HasPrefix(trim, "|---") || strings.Contains(trim, "プリミティブ") {
-			continue
-		}
-		cols := strings.Split(trim, "|")
-		if len(cols) < 3 {
-			continue
-		}
-		firstCol := cols[1]
-		matches := reBacktickToken.FindAllStringSubmatch(firstCol, -1)
-		prefix := ""
-		for _, m := range matches {
-			tok := strings.TrimSpace(m[1])
-			if tok == "" || strings.Contains(tok, " ") || strings.HasPrefix(tok, "hsa_") || strings.HasPrefix(tok, "PACKET3_") || strings.HasPrefix(tok, "0x") {
-				continue
-			}
-			// Handle shorthand like `BufferLoadB32` / `B64` / `B128`.
-			if len(tok) <= 4 && (strings.HasPrefix(tok, "B") || strings.HasPrefix(tok, "I") || strings.HasPrefix(tok, "U")) && prefix != "" {
-				patterns = append(patterns, prefix+tok)
-				continue
-			}
-			patterns = append(patterns, tok)
-			if idx := strings.LastIndex(tok, "B"); idx > 0 {
-				prefix = tok[:idx]
-			} else {
-				prefix = ""
-			}
-		}
+		patterns = append(patterns, parseParkedRow(trim)...)
 	}
 	return patterns
 }
@@ -253,26 +253,32 @@ func returnsKernelSpec(fd *ast.FuncDecl) bool {
 	return false
 }
 
-// scanISASpecs computes transitive production reachability for all KernelSpec builders in internal/isa.
-func scanISASpecs(repoRoot string) (specs []ISASpecUsage, total, dead, testOnly, diffRef int, err error) {
-	isaDir := filepath.Join(repoRoot, "internal", "isa")
-	fset := token.NewFileSet()
+type isaFnDef struct {
+	name      string
+	file      string
+	line      int
+	isSpec    bool
+	body      *ast.BlockStmt
+	refs      map[string]bool
+	isGPUPost bool
+}
 
-	type fnDef struct {
-		name      string
-		file      string
-		line      int
-		isSpec    bool
-		body      *ast.BlockStmt
-		refs      map[string]bool
-		isGPUPost bool
+type isaScanIndex struct {
+	funcs      map[string]*isaFnDef
+	nonTestCnt map[string]int
+	testCnt    map[string]int
+	diffRefs   map[string]bool
+}
+
+func indexISAPackage(repoRoot string, fset *token.FileSet) (isaScanIndex, error) {
+	idx := isaScanIndex{
+		funcs:      make(map[string]*isaFnDef),
+		nonTestCnt: make(map[string]int),
+		testCnt:    make(map[string]int),
+		diffRefs:   make(map[string]bool),
 	}
-	funcs := make(map[string]*fnDef)
-	isaNonTestCallCounts := make(map[string]int)
-	isaTestCallCounts := make(map[string]int)
-	diffRefNames := make(map[string]bool)
-
-	err = filepath.WalkDir(isaDir, func(p string, d fs.DirEntry, walkErr error) error {
+	isaDir := filepath.Join(repoRoot, "internal", "isa")
+	err := filepath.WalkDir(isaDir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -284,79 +290,67 @@ func scanISASpecs(repoRoot string) (specs []ISASpecUsage, total, dead, testOnly,
 			return fmt.Errorf("parse %s: %w", p, parseErr)
 		}
 		rel, _ := filepath.Rel(repoRoot, p)
-		rel = filepath.ToSlash(rel)
-		isTest := strings.HasSuffix(d.Name(), "_test.go")
-		isDiffTest := isTest && strings.Contains(d.Name(), "_diff_test.go")
-		isGPUPost := d.Name() == "gpupost.go"
-
-		for _, decl := range f.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Recv != nil || fd.Body == nil {
-				continue
-			}
-			refs := make(map[string]bool)
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				id, ok := n.(*ast.Ident)
-				if !ok {
-					return true
-				}
-				refs[id.Name] = true
-				if isTest {
-					isaTestCallCounts[id.Name]++
-					if isDiffTest {
-						diffRefNames[id.Name] = true
-					}
-				} else {
-					isaNonTestCallCounts[id.Name]++
-				}
-				return true
-			})
-			if !isTest {
-				pos := fset.Position(fd.Pos())
-				spec := ast.IsExported(fd.Name.Name) && (strings.HasSuffix(fd.Name.Name, "Spec") || returnsKernelSpec(fd))
-				funcs[fd.Name.Name] = &fnDef{
-					name:      fd.Name.Name,
-					file:      rel,
-					line:      pos.Line,
-					isSpec:    spec,
-					body:      fd.Body,
-					refs:      refs,
-					isGPUPost: isGPUPost,
-				}
-			}
-		}
+		idx.recordFile(fset, f, filepath.ToSlash(rel), d.Name())
 		return nil
 	})
-	if err != nil {
-		return nil, 0, 0, 0, 0, err
-	}
+	return idx, err
+}
 
-	// Collect external production seeds referencing isa.<Name>.
-	extProdCounts := make(map[string]int)
-	reachable := make(map[string]bool)
-	var queue []string
-	enqueue := func(name string) {
-		if !reachable[name] {
-			if _, ok := funcs[name]; ok {
-				reachable[name] = true
-				queue = append(queue, name)
+func (idx *isaScanIndex) recordFile(fset *token.FileSet, f *ast.File, rel, base string) {
+	isTest := strings.HasSuffix(base, "_test.go")
+	isDiffTest := isTest && strings.Contains(base, "_diff_test.go")
+	isGPUPost := base == "gpupost.go"
+	for _, decl := range f.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Recv != nil || fd.Body == nil {
+			continue
+		}
+		refs := idx.collectRefs(fd.Body, isTest, isDiffTest)
+		if isTest {
+			continue
+		}
+		spec := ast.IsExported(fd.Name.Name) && (strings.HasSuffix(fd.Name.Name, "Spec") || returnsKernelSpec(fd))
+		idx.funcs[fd.Name.Name] = &isaFnDef{
+			name:      fd.Name.Name,
+			file:      rel,
+			line:      fset.Position(fd.Pos()).Line,
+			isSpec:    spec,
+			body:      fd.Body,
+			refs:      refs,
+			isGPUPost: isGPUPost,
+		}
+	}
+}
+
+func (idx *isaScanIndex) collectRefs(body *ast.BlockStmt, isTest, isDiffTest bool) map[string]bool {
+	refs := make(map[string]bool)
+	ast.Inspect(body, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		refs[id.Name] = true
+		if isTest {
+			idx.testCnt[id.Name]++
+			if isDiffTest {
+				idx.diffRefs[id.Name] = true
 			}
+			return true
 		}
-	}
+		idx.nonTestCnt[id.Name]++
+		return true
+	})
+	return refs
+}
 
-	// gpupost.go is executed directly from doctor / engine startup.
-	for _, fd := range funcs {
-		if fd.isGPUPost && ast.IsExported(fd.name) {
-			enqueue(fd.name)
-		}
-	}
-
+func collectExternalISACalls(repoRoot string, fset *token.FileSet) (map[string]int, error) {
+	extCounts := make(map[string]int)
 	for _, dir := range []string{"internal/engine", "internal/prefill", "internal/vision", "cmd"} {
 		absDir := filepath.Join(repoRoot, dir)
 		if _, statErr := os.Stat(absDir); statErr != nil {
 			continue
 		}
-		walkErr := filepath.WalkDir(absDir, func(p string, d fs.DirEntry, wErr error) error {
+		err := filepath.WalkDir(absDir, func(p string, d fs.DirEntry, wErr error) error {
 			if wErr != nil {
 				return wErr
 			}
@@ -372,84 +366,107 @@ func scanISASpecs(repoRoot string) (specs []ISASpecUsage, total, dead, testOnly,
 				if !ok {
 					return true
 				}
-				pkgID, ok := sel.X.(*ast.Ident)
-				if !ok || pkgID.Name != "isa" {
-					return true
+				if pkgID, ok := sel.X.(*ast.Ident); ok && pkgID.Name == "isa" {
+					extCounts[sel.Sel.Name]++
 				}
-				extProdCounts[sel.Sel.Name]++
-				enqueue(sel.Sel.Name)
 				return true
 			})
 			return nil
 		})
-		if walkErr != nil {
-			return nil, 0, 0, 0, 0, walkErr
+		if err != nil {
+			return nil, err
 		}
 	}
+	return extCounts, nil
+}
 
-	// BFS over intra-isa references.
+func computeISAReachable(funcs map[string]*isaFnDef, extCounts map[string]int) map[string]bool {
+	reachable := make(map[string]bool)
+	var queue []string
+	enqueue := func(name string) {
+		if !reachable[name] {
+			if _, ok := funcs[name]; ok {
+				reachable[name] = true
+				queue = append(queue, name)
+			}
+		}
+	}
+	for _, fd := range funcs {
+		if fd.isGPUPost && ast.IsExported(fd.name) {
+			enqueue(fd.name)
+		}
+	}
+	for name := range extCounts {
+		enqueue(name)
+	}
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		fd := funcs[cur]
-		if fd == nil {
-			continue
-		}
-		for ref := range fd.refs {
-			enqueue(ref)
+		if fd := funcs[cur]; fd != nil {
+			for ref := range fd.refs {
+				enqueue(ref)
+			}
 		}
 	}
+	return reachable
+}
 
-	for _, fd := range funcs {
+func specClassRank(c string) int {
+	switch c {
+	case "dead":
+		return 0
+	case "test-only":
+		return 1
+	case "diff-ref":
+		return 2
+	default:
+		return 3
+	}
+}
+
+// scanISASpecs computes transitive production reachability for all KernelSpec builders in internal/isa.
+func scanISASpecs(repoRoot string) (specs []ISASpecUsage, total, dead, testOnly, diffRef int, err error) {
+	fset := token.NewFileSet()
+	idx, err := indexISAPackage(repoRoot, fset)
+	if err != nil {
+		return nil, 0, 0, 0, 0, err
+	}
+	extCounts, err := collectExternalISACalls(repoRoot, fset)
+	if err != nil {
+		return nil, 0, 0, 0, 0, err
+	}
+	reachable := computeISAReachable(idx.funcs, extCounts)
+	for _, fd := range idx.funcs {
 		if !fd.isSpec {
 			continue
 		}
 		total++
 		prodReach := reachable[fd.name]
-		tc := isaTestCallCounts[fd.name]
+		tc := idx.testCnt[fd.name]
 		cls := "prod"
 		if !prodReach {
 			switch {
-			case strings.HasSuffix(fd.name, "IRSpec") && diffRefNames[fd.name]:
-				cls = "diff-ref"
-				diffRef++
-
+			case strings.HasSuffix(fd.name, "IRSpec") && idx.diffRefs[fd.name]:
+				cls, diffRef = "diff-ref", diffRef+1
 			case tc > 0:
-				cls = "test-only"
-				testOnly++
-
+				cls, testOnly = "test-only", testOnly+1
 			default:
-				cls = "dead"
-				dead++
-
+				cls, dead = "dead", dead+1
 			}
 		}
-		// Subtract self reference? ast.Inspect ran on Body only, so refs in Body are calls/self-refs.
 		specs = append(specs, ISASpecUsage{
 			Name:           fd.name,
 			File:           fd.file,
 			Line:           fd.line,
 			ProdReachable:  prodReach,
-			ExtProdCalls:   extProdCounts[fd.name],
-			ISACalls:       isaNonTestCallCounts[fd.name],
+			ExtProdCalls:   extCounts[fd.name],
+			ISACalls:       idx.nonTestCnt[fd.name],
 			TestCalls:      tc,
 			Classification: cls,
 		})
 	}
 	sort.Slice(specs, func(i, j int) bool {
-		rank := func(c string) int {
-			switch c {
-			case "dead":
-				return 0
-			case "test-only":
-				return 1
-			case "diff-ref":
-				return 2
-			default:
-				return 3
-			}
-		}
-		ri, rj := rank(specs[i].Classification), rank(specs[j].Classification)
+		ri, rj := specClassRank(specs[i].Classification), specClassRank(specs[j].Classification)
 		if ri != rj {
 			return ri < rj
 		}
@@ -469,6 +486,154 @@ func isPtrHSAKernel(expr ast.Expr) bool {
 	}
 	id, ok := sel.X.(*ast.Ident)
 	return ok && id.Name == "hsa" && sel.Sel.Name == "Kernel"
+}
+
+type kfieldRef struct {
+	st    string
+	name  string
+	file  string
+	line  int
+	total int
+	uses  int
+}
+
+func collectKernelFields(fset *token.FileSet, files []*ast.File, fileRels []string) map[string]*kfieldRef {
+	fields := make(map[string]*kfieldRef)
+	for fi, f := range files {
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				ts, ok := spec.(*ast.TypeSpec)
+				if !ok {
+					continue
+				}
+				st, ok := ts.Type.(*ast.StructType)
+				if !ok || st.Fields == nil {
+					continue
+				}
+				addStructKernelFields(fset, fields, ts.Name.Name, fileRels[fi], st)
+			}
+		}
+	}
+	return fields
+}
+
+func addStructKernelFields(fset *token.FileSet, fields map[string]*kfieldRef, stName, rel string, st *ast.StructType) {
+	for _, fl := range st.Fields.List {
+		if !isPtrHSAKernel(fl.Type) {
+			continue
+		}
+		for _, nm := range fl.Names {
+			fields[nm.Name] = &kfieldRef{
+				st:   stName,
+				name: nm.Name,
+				file: rel,
+				line: fset.Position(nm.Pos()).Line,
+			}
+		}
+	}
+}
+
+func countKernelFieldRefs(files []*ast.File, fields map[string]*kfieldRef) {
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			return visitKernelFieldNode(n, fields)
+		})
+	}
+}
+
+func visitKernelFieldNode(n ast.Node, fields map[string]*kfieldRef) bool {
+	switch node := n.(type) {
+	case *ast.AssignStmt:
+		markAssignKernelFields(node, fields)
+		return false
+	case *ast.BinaryExpr:
+		return !markNilCheckKernelField(node, fields)
+	case *ast.CompositeLit:
+		return !markDestroySliceKernelFields(node, fields)
+	case *ast.CallExpr:
+		return !markDestroyCallKernelFields(node, fields)
+	case *ast.SelectorExpr:
+		if kf, ok := fields[node.Sel.Name]; ok {
+			kf.total++
+			kf.uses++
+		}
+	}
+	return true
+}
+
+func markAssignKernelFields(node *ast.AssignStmt, fields map[string]*kfieldRef) {
+	for _, lhs := range node.Lhs {
+		if sel, ok := lhs.(*ast.SelectorExpr); ok {
+			if kf, ok := fields[sel.Sel.Name]; ok {
+				kf.total++
+			}
+		}
+	}
+	for _, rhs := range node.Rhs {
+		ast.Inspect(rhs, func(rn ast.Node) bool {
+			if sel, ok := rn.(*ast.SelectorExpr); ok {
+				if kf, ok := fields[sel.Sel.Name]; ok {
+					kf.total++
+					kf.uses++
+				}
+			}
+			return true
+		})
+	}
+}
+
+func isNilIdent(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	return ok && id.Name == "nil"
+}
+
+func markNilCheckKernelField(node *ast.BinaryExpr, fields map[string]*kfieldRef) bool {
+	if (node.Op != token.EQL && node.Op != token.NEQ) || (!isNilIdent(node.X) && !isNilIdent(node.Y)) {
+		return false
+	}
+	for _, side := range []ast.Expr{node.X, node.Y} {
+		if sel, ok := side.(*ast.SelectorExpr); ok {
+			if kf, ok := fields[sel.Sel.Name]; ok {
+				kf.total++
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func markDestroySliceKernelFields(node *ast.CompositeLit, fields map[string]*kfieldRef) bool {
+	arr, ok := node.Type.(*ast.ArrayType)
+	if !ok || !isPtrHSAKernel(arr.Elt) {
+		return false
+	}
+	for _, el := range node.Elts {
+		if sel, ok := el.(*ast.SelectorExpr); ok {
+			if kf, ok := fields[sel.Sel.Name]; ok {
+				kf.total++
+			}
+		}
+	}
+	return true
+}
+
+func markDestroyCallKernelFields(node *ast.CallExpr, fields map[string]*kfieldRef) bool {
+	fnSel, ok := node.Fun.(*ast.SelectorExpr)
+	if !ok || (fnSel.Sel.Name != "DestroyKernel" && fnSel.Sel.Name != "destroyKernel") {
+		return false
+	}
+	for _, arg := range node.Args {
+		if sel, ok := arg.(*ast.SelectorExpr); ok {
+			if kf, ok := fields[sel.Sel.Name]; ok {
+				kf.total++
+			}
+		}
+	}
+	return true
 }
 
 // scanUnusedKernelFields detects *hsa.Kernel struct fields in internal/engine and internal/vision
@@ -497,140 +662,11 @@ func scanUnusedKernelFields(repoRoot string) ([]UnusedKernelField, error) {
 			files = append(files, f)
 			fileRels = append(fileRels, filepath.ToSlash(filepath.Join(relDir, ent.Name())))
 		}
-
-		type kfield struct {
-			st    string
-			name  string
-			file  string
-			line  int
-			total int
-			uses  int
-		}
-		fields := make(map[string]*kfield)
-		for fi, f := range files {
-			for _, decl := range f.Decls {
-				gd, ok := decl.(*ast.GenDecl)
-				if !ok || gd.Tok != token.TYPE {
-					continue
-				}
-				for _, spec := range gd.Specs {
-					ts, ok := spec.(*ast.TypeSpec)
-					if !ok {
-						continue
-					}
-					st, ok := ts.Type.(*ast.StructType)
-					if !ok || st.Fields == nil {
-						continue
-					}
-					for _, fl := range st.Fields.List {
-						if !isPtrHSAKernel(fl.Type) {
-							continue
-						}
-						for _, nm := range fl.Names {
-							pos := fset.Position(nm.Pos())
-							fields[nm.Name] = &kfield{
-								st:   ts.Name.Name,
-								name: nm.Name,
-								file: fileRels[fi],
-								line: pos.Line,
-							}
-						}
-					}
-				}
-			}
-		}
-
+		fields := collectKernelFields(fset, files, fileRels)
 		if len(fields) == 0 {
 			continue
 		}
-
-		// Mark selector occurrences inside non-use contexts (LHS assignment, nil check, Destroy slice/arg).
-		for _, f := range files {
-			ast.Inspect(f, func(n ast.Node) bool {
-				switch node := n.(type) {
-				case *ast.AssignStmt:
-					for _, lhs := range node.Lhs {
-						if sel, ok := lhs.(*ast.SelectorExpr); ok {
-							if kf, ok := fields[sel.Sel.Name]; ok {
-								kf.total++
-								// Wait: do not count LHS as real use.
-								_ = kf
-							}
-						}
-					}
-					for _, rhs := range node.Rhs {
-						ast.Inspect(rhs, func(rn ast.Node) bool {
-							if sel, ok := rn.(*ast.SelectorExpr); ok {
-								if kf, ok := fields[sel.Sel.Name]; ok {
-									kf.total++
-									kf.uses++
-								}
-							}
-							return true
-						})
-					}
-					return false
-				case *ast.BinaryExpr:
-					if node.Op == token.EQL || node.Op == token.NEQ {
-						isNilX := false
-						isNilY := false
-						if id, ok := node.X.(*ast.Ident); ok && id.Name == "nil" {
-							isNilX = true
-						}
-						if id, ok := node.Y.(*ast.Ident); ok && id.Name == "nil" {
-							isNilY = true
-						}
-						if isNilX || isNilY {
-							if sel, ok := node.X.(*ast.SelectorExpr); ok {
-								if kf, ok := fields[sel.Sel.Name]; ok {
-									kf.total++
-									return false
-								}
-							}
-							if sel, ok := node.Y.(*ast.SelectorExpr); ok {
-								if kf, ok := fields[sel.Sel.Name]; ok {
-									kf.total++
-									return false
-								}
-							}
-						}
-					}
-				case *ast.CompositeLit:
-					if arr, ok := node.Type.(*ast.ArrayType); ok && isPtrHSAKernel(arr.Elt) {
-						// Slice literals of *hsa.Kernel are used for bulk DestroyKernel loops.
-						for _, el := range node.Elts {
-							if sel, ok := el.(*ast.SelectorExpr); ok {
-								if kf, ok := fields[sel.Sel.Name]; ok {
-									kf.total++
-								}
-							}
-						}
-						return false
-					}
-				case *ast.CallExpr:
-					if fnSel, ok := node.Fun.(*ast.SelectorExpr); ok {
-						fnName := fnSel.Sel.Name
-						if fnName == "DestroyKernel" || fnName == "destroyKernel" {
-							for _, arg := range node.Args {
-								if sel, ok := arg.(*ast.SelectorExpr); ok {
-									if kf, ok := fields[sel.Sel.Name]; ok {
-										kf.total++
-									}
-								}
-							}
-							return false
-						}
-					}
-				case *ast.SelectorExpr:
-					if kf, ok := fields[node.Sel.Name]; ok {
-						kf.total++
-						kf.uses++
-					}
-				}
-				return true
-			})
-		}
-
+		countKernelFieldRefs(files, fields)
 		for _, kf := range fields {
 			if kf.uses == 0 {
 				out = append(out, UnusedKernelField{
@@ -643,7 +679,6 @@ func scanUnusedKernelFields(repoRoot string) ([]UnusedKernelField, error) {
 			}
 		}
 	}
-
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].File != out[j].File {
 			return out[i].File < out[j].File
@@ -651,6 +686,26 @@ func scanUnusedKernelFields(repoRoot string) ([]UnusedKernelField, error) {
 		return out[i].Line < out[j].Line
 	})
 	return out, nil
+}
+
+func extractOSGetenvLiteral(n ast.Node) (string, bool) {
+	ce, ok := n.(*ast.CallExpr)
+	if !ok || len(ce.Args) != 1 {
+		return "", false
+	}
+	sel, ok := ce.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Getenv" {
+		return "", false
+	}
+	if id, ok := sel.X.(*ast.Ident); !ok || id.Name != "os" {
+		return "", false
+	}
+	lit, ok := ce.Args[0].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	key, err := strconv.Unquote(lit.Value)
+	return key, err == nil
 }
 
 // scanProdEnvVars collects all os.Getenv("<LITERAL>") calls across non-test Go files.
@@ -664,8 +719,7 @@ func scanProdEnvVars(repoRoot string) ([]ProdEnvUsage, int, error) {
 			return walkErr
 		}
 		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "verifylogs", "models":
+			if d.Name() == ".git" || d.Name() == "verifylogs" || d.Name() == "models" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -680,29 +734,10 @@ func scanProdEnvVars(repoRoot string) ([]ProdEnvUsage, int, error) {
 		rel, _ := filepath.Rel(repoRoot, p)
 		rel = filepath.ToSlash(rel)
 		ast.Inspect(f, func(n ast.Node) bool {
-			ce, ok := n.(*ast.CallExpr)
-			if !ok || len(ce.Args) != 1 {
-				return true
+			if key, ok := extractOSGetenvLiteral(n); ok {
+				uniq[key] = true
+				list = append(list, ProdEnvUsage{Name: key, File: rel, Line: fset.Position(n.Pos()).Line})
 			}
-			sel, ok := ce.Fun.(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != "Getenv" {
-				return true
-			}
-			id, ok := sel.X.(*ast.Ident)
-			if !ok || id.Name != "os" {
-				return true
-			}
-			lit, ok := ce.Args[0].(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				return true
-			}
-			key, unqErr := strconv.Unquote(lit.Value)
-			if unqErr != nil {
-				return true
-			}
-			pos := fset.Position(ce.Pos())
-			uniq[key] = true
-			list = append(list, ProdEnvUsage{Name: key, File: rel, Line: pos.Line})
 			return true
 		})
 		return nil

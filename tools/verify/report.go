@@ -213,127 +213,88 @@ func (pr *ParsedRun) parseBenchLog(sm StepMeta, text string) {
 	}
 	curAIPerf := ""
 	for _, line := range strings.Split(text, "\n") {
-		if m := rePhase8Prefill.FindStringSubmatch(line); m != nil {
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("phase8_prefill/%s/%stok", kv, m[1]),
-				Value:          parseFloat(m[3]),
-				Unit:           "tok/s",
-				HigherIsBetter: true,
-			})
-			continue
-		}
-		if m := rePhase8Decode.FindStringSubmatch(line); m != nil {
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("phase8_decode/%s/%s", kv, strings.TrimSpace(m[1])),
-				Value:          parseFloat(m[2]),
-				Unit:           "tok/s",
-				HigherIsBetter: true,
-			})
-			continue
-		}
-		if m := reStartup.FindStringSubmatch(line); m != nil {
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("startup/%s/%stok_pf", kv, m[1]),
-				Value:          parseFloat(m[2]),
-				Unit:           "tok/s",
-				HigherIsBetter: true,
-			})
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("startup/%s/%stok_ttft", kv, m[1]),
-				Value:          parseFloat(m[3]),
-				Unit:           "ms",
-				HigherIsBetter: false,
-			})
-			continue
-		}
-		if m := rePiSuite1.FindStringSubmatch(line); m != nil {
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("pi/%s/suite1/%s", kv, strings.TrimSpace(m[1])),
-				Value:          parseFloat(m[2]),
-				Unit:           "tok/s",
-				HigherIsBetter: true,
-			})
-			continue
-		}
-		if m := rePiSuite2.FindStringSubmatch(line); m != nil {
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("pi/%s/suite2/pf_%stok", kv, m[1]),
-				Value:          parseFloat(m[2]),
-				Unit:           "tok/s",
-				HigherIsBetter: true,
-			})
-			continue
-		}
-		if m := rePiSummary.FindStringSubmatch(line); m != nil {
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("pi/%s/suite3/pf_avg", kv),
-				Value:          parseFloat(m[1]),
-				Unit:           "tok/s",
-				HigherIsBetter: true,
-			})
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("pi/%s/suite3/dec_avg", kv),
-				Value:          parseFloat(m[2]),
-				Unit:           "tok/s",
-				HigherIsBetter: true,
-			})
-			continue
-		}
-		if m := reIssue17.FindStringSubmatch(line); m != nil {
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("issue17/%s/%s", kv, m[1]),
-				Value:          parseFloat(m[2]),
-				Unit:           "tok/s",
-				HigherIsBetter: true,
-			})
-			continue
-		}
-		if m := reIssue18T1.FindStringSubmatch(line); m != nil {
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("issue18/%s/t1_%s", kv, m[1]),
-				Value:          parseFloat(m[2]),
-				Unit:           "tok/s",
-				HigherIsBetter: true,
-			})
-			continue
-		}
-		if m := reIssue18Spec.FindStringSubmatch(line); m != nil {
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("issue18/%s/spec_%s", kv, m[1]),
-				Value:          parseFloat(m[2]),
-				Unit:           "tok/s",
-				HigherIsBetter: true,
-			})
-			continue
-		}
-		if m := reBenchyRow.FindStringSubmatch(line); m != nil {
-			label := strings.Join(strings.Fields(m[1]), " ")
-			pr.addMetric(Metric{
-				Key:            fmt.Sprintf("issue63_benchy/%s/%s", kv, label),
-				Value:          parseFloat(m[2]),
-				Unit:           "tok/s",
-				HigherIsBetter: true,
-			})
-			continue
-		}
 		if m := reAIPerfExec.FindStringSubmatch(line); m != nil {
 			curAIPerf = m[1]
 			continue
 		}
-		if curAIPerf != "" {
-			if m := reAIPerfMetric.FindStringSubmatch(line); m != nil {
-				name := m[1]
-				val := parseFloat(strings.ReplaceAll(m[2], ",", ""))
-				short, unit, hib := normalizeAIPerfName(name)
-				pr.addMetric(Metric{
-					Key:            fmt.Sprintf("issue63_aiperf/%s/%s/%s", kv, curAIPerf, short),
-					Value:          val,
-					Unit:           unit,
-					HigherIsBetter: hib,
-				})
-			}
+		if pr.parseBenchLine(kv, curAIPerf, line) {
+			continue
 		}
 	}
+}
+
+func (pr *ParsedRun) parseBenchLine(kv, curAIPerf, line string) bool {
+	if pr.parseCoreBenchLine(kv, line) {
+		return true
+	}
+	if pr.parseIssueBenchLine(kv, line) {
+		return true
+	}
+	if curAIPerf != "" {
+		if m := reAIPerfMetric.FindStringSubmatch(line); m != nil {
+			val := parseFloat(strings.ReplaceAll(m[2], ",", ""))
+			short, unit, hib := normalizeAIPerfName(m[1])
+			pr.addMetric(Metric{
+				Key:            fmt.Sprintf("issue63_aiperf/%s/%s/%s", kv, curAIPerf, short),
+				Value:          val,
+				Unit:           unit,
+				HigherIsBetter: hib,
+			})
+			return true
+		}
+	}
+	return false
+}
+
+func (pr *ParsedRun) parseCoreBenchLine(kv, line string) bool {
+	if m := rePhase8Prefill.FindStringSubmatch(line); m != nil {
+		pr.addMetric(Metric{Key: fmt.Sprintf("phase8_prefill/%s/%stok", kv, m[1]), Value: parseFloat(m[3]), Unit: "tok/s", HigherIsBetter: true})
+		return true
+	}
+	if m := rePhase8Decode.FindStringSubmatch(line); m != nil {
+		pr.addMetric(Metric{Key: fmt.Sprintf("phase8_decode/%s/%s", kv, strings.TrimSpace(m[1])), Value: parseFloat(m[2]), Unit: "tok/s", HigherIsBetter: true})
+		return true
+	}
+	if m := reStartup.FindStringSubmatch(line); m != nil {
+		pr.addMetric(Metric{Key: fmt.Sprintf("startup/%s/%stok_pf", kv, m[1]), Value: parseFloat(m[2]), Unit: "tok/s", HigherIsBetter: true})
+		pr.addMetric(Metric{Key: fmt.Sprintf("startup/%s/%stok_ttft", kv, m[1]), Value: parseFloat(m[3]), Unit: "ms", HigherIsBetter: false})
+		return true
+	}
+	if m := rePiSuite1.FindStringSubmatch(line); m != nil {
+		pr.addMetric(Metric{Key: fmt.Sprintf("pi/%s/suite1/%s", kv, strings.TrimSpace(m[1])), Value: parseFloat(m[2]), Unit: "tok/s", HigherIsBetter: true})
+		return true
+	}
+	if m := rePiSuite2.FindStringSubmatch(line); m != nil {
+		pr.addMetric(Metric{Key: fmt.Sprintf("pi/%s/suite2/pf_%stok", kv, m[1]), Value: parseFloat(m[2]), Unit: "tok/s", HigherIsBetter: true})
+		return true
+	}
+	if m := rePiSummary.FindStringSubmatch(line); m != nil {
+		pr.addMetric(Metric{Key: fmt.Sprintf("pi/%s/suite3/pf_avg", kv), Value: parseFloat(m[1]), Unit: "tok/s", HigherIsBetter: true})
+		pr.addMetric(Metric{Key: fmt.Sprintf("pi/%s/suite3/dec_avg", kv), Value: parseFloat(m[2]), Unit: "tok/s", HigherIsBetter: true})
+		return true
+	}
+	return false
+}
+
+func (pr *ParsedRun) parseIssueBenchLine(kv, line string) bool {
+	if m := reIssue17.FindStringSubmatch(line); m != nil {
+		pr.addMetric(Metric{Key: fmt.Sprintf("issue17/%s/%s", kv, m[1]), Value: parseFloat(m[2]), Unit: "tok/s", HigherIsBetter: true})
+		return true
+	}
+	if m := reIssue18T1.FindStringSubmatch(line); m != nil {
+		pr.addMetric(Metric{Key: fmt.Sprintf("issue18/%s/t1_%s", kv, m[1]), Value: parseFloat(m[2]), Unit: "tok/s", HigherIsBetter: true})
+		return true
+	}
+	if m := reIssue18Spec.FindStringSubmatch(line); m != nil {
+		pr.addMetric(Metric{Key: fmt.Sprintf("issue18/%s/spec_%s", kv, m[1]), Value: parseFloat(m[2]), Unit: "tok/s", HigherIsBetter: true})
+		return true
+	}
+	if m := reBenchyRow.FindStringSubmatch(line); m != nil {
+		label := strings.Join(strings.Fields(m[1]), " ")
+		pr.addMetric(Metric{Key: fmt.Sprintf("issue63_benchy/%s/%s", kv, label), Value: parseFloat(m[2]), Unit: "tok/s", HigherIsBetter: true})
+		return true
+	}
+	return false
 }
 
 func normalizeAIPerfName(name string) (short, unit string, higherIsBetter bool) {
@@ -349,6 +310,23 @@ func normalizeAIPerfName(name string) (short, unit string, higherIsBetter bool) 
 	default:
 		return name, "", true
 	}
+}
+
+func parseGPUKernelRow(line string) (GPUKernelRow, bool) {
+	m := reGPUKernelRow.FindStringSubmatch(line)
+	if m == nil {
+		return GPUKernelRow{}, false
+	}
+	calls, _ := strconv.Atoi(m[2])
+	wgs, _ := strconv.Atoi(m[6])
+	return GPUKernelRow{
+		Name:   m[1],
+		Calls:  calls,
+		GPUMS:  parseFloat(m[3]),
+		Share:  m[4],
+		AvgUS:  parseFloat(m[5]),
+		AvgWGs: wgs,
+	}, true
 }
 
 func parseGPUProfBlocks(stepID, text string) []GPUProfBlock {
@@ -385,22 +363,11 @@ func parseGPUProfBlocks(stepID, text string) []GPUProfBlock {
 			inTopK = false
 			continue
 		}
-		if inTopK && len(cur.TopKernels) < 5 {
-			if strings.HasPrefix(line, "Kernel ") || line == "" {
-				continue
-			}
-			if m := reGPUKernelRow.FindStringSubmatch(line); m != nil {
-				calls, _ := strconv.Atoi(m[2])
-				wgs, _ := strconv.Atoi(m[6])
-				cur.TopKernels = append(cur.TopKernels, GPUKernelRow{
-					Name:   m[1],
-					Calls:  calls,
-					GPUMS:  parseFloat(m[3]),
-					Share:  m[4],
-					AvgUS:  parseFloat(m[5]),
-					AvgWGs: wgs,
-				})
-			}
+		if !inTopK || len(cur.TopKernels) >= 5 || strings.HasPrefix(line, "Kernel ") || line == "" {
+			continue
+		}
+		if row, ok := parseGPUKernelRow(line); ok {
+			cur.TopKernels = append(cur.TopKernels, row)
 		}
 	}
 	if cur != nil {
@@ -428,68 +395,87 @@ func RenderSummary(pr *ParsedRun) string {
 		fmt.Fprintf(&b, "- ROCm: `%s`\n", m.ROCmVersion)
 	}
 	fmt.Fprintf(&b, "- Duration: `%.1f s` (`%.1f min`)\n\n", m.DurationSec, m.DurationSec/60.0)
-
-	fmt.Fprintf(&b, "## Health Check\n\n")
-	fmt.Fprintf(&b, "| Check | Value |\n|---|---|\n")
-	fmt.Fprintf(&b, "| Steps PASS / FAIL | `%d / %d` |\n", pr.Health.PassSteps, pr.Health.FailSteps)
-	if pr.Health.CoherencePass > 0 || pr.Health.CoherenceFail > 0 {
-		fmt.Fprintf(&b, "| Coherence PASSED / FAILED | `%d / %d` |\n", pr.Health.CoherencePass, pr.Health.CoherenceFail)
-	}
-	fmt.Fprintf(&b, "| Max `worker_errors` | `%d` |\n", pr.Health.WorkerErrorsMax)
-	fmt.Fprintf(&b, "| GPUProfiler `Overflow=true` | `%d` |\n", pr.Health.OverflowCount)
-	if pr.Health.HasMinFreeVRAM {
-		fmt.Fprintf(&b, "| Min observed `freeVRAM` | `%d MiB` |\n", pr.Health.MinFreeVRAMMiB)
-	}
-	fmt.Fprintf(&b, "\n")
-
-	if len(m.Steps) > 0 {
-		fmt.Fprintf(&b, "## Steps\n\n")
-		fmt.Fprintf(&b, "| Step | Status | Time (s) | Log | Note |\n|---|---|---:|---|---|\n")
-		for _, sm := range m.Steps {
-			note := sm.Note
-			if note == "" {
-				note = "-"
-			}
-			fmt.Fprintf(&b, "| `%s` | %s | %.1f | `%s` | %s |\n", sm.ID, sm.Status, sm.DurationSec, sm.LogFile, note)
-		}
-		fmt.Fprintf(&b, "\n")
-	}
-
-	if len(pr.Gates) > 0 {
-		fmt.Fprintf(&b, "## Quality Gates\n\n")
-		fmt.Fprintf(&b, "| Gate | Status | Time (s) | Evidence |\n|---|---|---:|---|\n")
-		for _, g := range pr.Gates {
-			fmt.Fprintf(&b, "| `%s` | %s | %.1f | %s |\n", g.ID, g.Status, g.DurationSec, g.Detail)
-		}
-		fmt.Fprintf(&b, "\n")
-	}
-
-	if len(pr.Metrics) > 0 {
-		fmt.Fprintf(&b, "## Benchmark Metrics\n\n")
-		fmt.Fprintf(&b, "| Metric | Value | Unit |\n|---|---:|---|\n")
-		for _, mt := range pr.Metrics {
-			fmt.Fprintf(&b, "| `%s` | %.2f | %s |\n", mt.Key, mt.Value, mt.Unit)
-		}
-		fmt.Fprintf(&b, "\n")
-	}
-
-	if len(pr.GPUProfs) > 0 {
-		fmt.Fprintf(&b, "## GPU Profiler Summaries\n\n")
-		for _, gp := range pr.GPUProfs {
-			fmt.Fprintf(&b, "### %s (`%s`)\n\n", gp.Title, gp.StepID)
-			fmt.Fprintf(&b, "- Wall: `%.2f ms` | GPU_DispatchSum: `%.2f ms` | GPU/Wall: `%.1f%%` | CBs: `%d` | Barriers: `%d` | Overflow: `%v`\n\n",
-				gp.WallMS, gp.GPUSumMS, gp.GPUWallPct, gp.CBs, gp.Barriers, gp.Overflow)
-			if len(gp.TopKernels) > 0 {
-				fmt.Fprintf(&b, "| Kernel | Calls | GPU ms | Share | Avg us | AvgWGs |\n|---|---:|---:|---:|---:|---:|\n")
-				for _, k := range gp.TopKernels {
-					fmt.Fprintf(&b, "| `%s` | %d | %.2f | %s | %.1f | %d |\n", k.Name, k.Calls, k.GPUMS, k.Share, k.AvgUS, k.AvgWGs)
-				}
-				fmt.Fprintf(&b, "\n")
-			}
-		}
-	}
-
+	writeSummaryHealth(&b, pr.Health)
+	writeSummarySteps(&b, m.Steps)
+	writeSummaryGates(&b, pr.Gates)
+	writeSummaryMetrics(&b, pr.Metrics)
+	writeSummaryGPUProfs(&b, pr.GPUProfs)
 	return b.String()
+}
+
+func writeSummaryHealth(b *strings.Builder, h HealthSummary) {
+	fmt.Fprintf(b, "## Health Check\n\n")
+	fmt.Fprintf(b, "| Check | Value |\n|---|---|\n")
+	fmt.Fprintf(b, "| Steps PASS / FAIL | `%d / %d` |\n", h.PassSteps, h.FailSteps)
+	if h.CoherencePass > 0 || h.CoherenceFail > 0 {
+		fmt.Fprintf(b, "| Coherence PASSED / FAILED | `%d / %d` |\n", h.CoherencePass, h.CoherenceFail)
+	}
+	fmt.Fprintf(b, "| Max `worker_errors` | `%d` |\n", h.WorkerErrorsMax)
+	fmt.Fprintf(b, "| GPUProfiler `Overflow=true` | `%d` |\n", h.OverflowCount)
+	if h.HasMinFreeVRAM {
+		fmt.Fprintf(b, "| Min observed `freeVRAM` | `%d MiB` |\n", h.MinFreeVRAMMiB)
+	}
+	fmt.Fprintf(b, "\n")
+}
+
+func writeSummarySteps(b *strings.Builder, steps []StepMeta) {
+	if len(steps) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "## Steps\n\n")
+	fmt.Fprintf(b, "| Step | Status | Time (s) | Log | Note |\n|---|---|---:|---|---|\n")
+	for _, sm := range steps {
+		note := sm.Note
+		if note == "" {
+			note = "-"
+		}
+		fmt.Fprintf(b, "| `%s` | %s | %.1f | `%s` | %s |\n", sm.ID, sm.Status, sm.DurationSec, sm.LogFile, note)
+	}
+	fmt.Fprintf(b, "\n")
+}
+
+func writeSummaryGates(b *strings.Builder, gates []GateHighlight) {
+	if len(gates) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "## Quality Gates\n\n")
+	fmt.Fprintf(b, "| Gate | Status | Time (s) | Evidence |\n|---|---|---:|---|\n")
+	for _, g := range gates {
+		fmt.Fprintf(b, "| `%s` | %s | %.1f | %s |\n", g.ID, g.Status, g.DurationSec, g.Detail)
+	}
+	fmt.Fprintf(b, "\n")
+}
+
+func writeSummaryMetrics(b *strings.Builder, metrics []Metric) {
+	if len(metrics) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "## Benchmark Metrics\n\n")
+	fmt.Fprintf(b, "| Metric | Value | Unit |\n|---|---:|---|\n")
+	for _, mt := range metrics {
+		fmt.Fprintf(b, "| `%s` | %.2f | %s |\n", mt.Key, mt.Value, mt.Unit)
+	}
+	fmt.Fprintf(b, "\n")
+}
+
+func writeSummaryGPUProfs(b *strings.Builder, profs []GPUProfBlock) {
+	if len(profs) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "## GPU Profiler Summaries\n\n")
+	for _, gp := range profs {
+		fmt.Fprintf(b, "### %s (`%s`)\n\n", gp.Title, gp.StepID)
+		fmt.Fprintf(b, "- Wall: `%.2f ms` | GPU_DispatchSum: `%.2f ms` | GPU/Wall: `%.1f%%` | CBs: `%d` | Barriers: `%d` | Overflow: `%v`\n\n",
+			gp.WallMS, gp.GPUSumMS, gp.GPUWallPct, gp.CBs, gp.Barriers, gp.Overflow)
+		if len(gp.TopKernels) == 0 {
+			continue
+		}
+		fmt.Fprintf(b, "| Kernel | Calls | GPU ms | Share | Avg us | AvgWGs |\n|---|---:|---:|---:|---:|---:|\n")
+		for _, k := range gp.TopKernels {
+			fmt.Fprintf(b, "| `%s` | %d | %.2f | %s | %.1f | %d |\n", k.Name, k.Calls, k.GPUMS, k.Share, k.AvgUS, k.AvgWGs)
+		}
+		fmt.Fprintf(b, "\n")
+	}
 }
 
 // GenerateSummary parses runDir, writes summary.md, and returns the rendered Markdown.
