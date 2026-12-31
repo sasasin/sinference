@@ -322,7 +322,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.SCmpLtU32(sLoopI, sNValidSG)
 	a.SCBranchSCC1("max_loop")
 
-	emitWave32MaxF32(a, vMaxPart, vTmp0, sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi)
+	emitWave32MaxF32(a, vMaxPart, vTmp0, wave32PermRegs{sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi})
 	a.SMovB32(sSaveExec, rdna4.RegExecLo)
 	a.VCmpEqU32(rdna4.SImm(0), vLane)
 	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
@@ -417,7 +417,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.SCBranchSCC1("p1_loop")
 
 	// Flush wave-aggregated pinCnt -> smemHist[511*4]
-	emitWave32SumU32(a, vPinCnt, vTmp0, sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi)
+	emitWave32SumU32(a, vPinCnt, vTmp0, wave32PermRegs{sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi})
 	a.SMovB32(sSaveExec, rdna4.RegExecLo)
 	a.VCmpEqU32(rdna4.SImm(0), vLane)
 	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
@@ -473,7 +473,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.VCmpLtU32(rdna4.SImm(0), vTmp2)
 	a.VCndMaskB32E64(vF1, rdna4.SImm(0), rdna4.VReg(vF1), rdna4.RegVccLo)
 	a.VAddNcU32(vTmp0, rdna4.VReg(vF0), vF1)
-	emitWave32SumU32(a, vTmp0, vTmp1, sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi)
+	emitWave32SumU32(a, vTmp0, vTmp1, wave32PermRegs{sPermX4Lo, sPermX4Hi, sPermX8Lo, sPermX8Hi})
 	a.SMovB32(sSaveExec, rdna4.RegExecLo)
 	a.VCmpEqU32(rdna4.SImm(0), vLane)
 	a.SAndSaveExecB32(sSaveExec, rdna4.RegVccLo)
@@ -712,7 +712,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
 	// Wave-aggregated eq & out reservations (zero barrier!)
-	emitWave32PrefixSumU32(a, vInc, vExcl, vEqCnt, vTmp0, sLo16Sum, sWaveTot, sHi16Mask)
+	emitWave32PrefixSumU32(a, wave32PrefixArgs{vInc, vExcl, vEqCnt, vTmp0, sLo16Sum, sWaveTot, sHi16Mask})
 	a.VMovB32(vEqBase, rdna4.SImm(0))
 	a.SCmpGtU32(sWaveTot, rdna4.SImm(0))
 	a.SCBranchSCC0("p2_no_eq_res")
@@ -732,7 +732,7 @@ func BuildQSACoarseTopCRawSpec() rdna4.KernelSpec {
 	a.VMinU32(vEqTake, rdna4.VReg(vEqCnt), vTmp1)
 
 	a.VAddNcU32(vTmp2, rdna4.VReg(vGtCnt), vEqTake) // totLane
-	emitWave32PrefixSumU32(a, vInc, vExcl, vTmp2, vTmp0, sLo16Sum, sWaveTot, sHi16Mask)
+	emitWave32PrefixSumU32(a, wave32PrefixArgs{vInc, vExcl, vTmp2, vTmp0, sLo16Sum, sWaveTot, sHi16Mask})
 	a.VMovB32(vOutBase, rdna4.SImm(0))
 	a.SCmpGtU32(sWaveTot, rdna4.SImm(0))
 	a.SCBranchSCC0("p2_no_out_res")

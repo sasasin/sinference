@@ -99,7 +99,7 @@ func (b *sealStageINT8RawBuilder) emitQuant8Store(sDstRowPair, sDstScPair uint32
 	a.VMaxNumF32(ss_vT0, rdna4.VReg(ss_vT0), ss_vT1)
 	a.VMaxNumF32(ss_vT2, rdna4.VReg(ss_vT2), ss_vT3)
 	a.VMaxNumF32(ss_vMaxA, rdna4.VReg(ss_vT0), ss_vT2)
-	emitWave32MaxF32(a, ss_vMaxA, ss_vT0, ss_sPermX4Lo, ss_sPermX4Hi, ss_sPermX8Lo, ss_sPermX8Hi)
+	emitWave32MaxF32(a, ss_vMaxA, ss_vT0, wave32PermRegs{ss_sPermX4Lo, ss_sPermX4Hi, ss_sPermX8Lo, ss_sPermX8Hi})
 
 	a.VMulF32(ss_vT0, ss_sFInv127, ss_vMaxA)
 	a.SMovB32(ss_sSaveExec, rdna4.RegExecLo)
@@ -117,7 +117,7 @@ func (b *sealStageINT8RawBuilder) emitQuant8Store(sDstRowPair, sDstScPair uint32
 	a.VCmpLtF32E64(ss_sTmp1, ss_sFTiny, rdna4.VReg(ss_vMaxA))
 	a.SCmpEqU32(ss_sTmp1, rdna4.SImm(0))
 	a.SCBranchSCC1(lblInvZero)
-	emitExactFDiv32(a, ss_vInvSc, ss_sF127, ss_vMaxA, ss_vT0, ss_vT1, ss_vT2)
+	emitExactFDiv32(a, exactFDivArgs{ss_vInvSc, ss_sF127, ss_vMaxA, ss_vT0, ss_vT1, ss_vT2})
 	a.SBranch(lblInvDone)
 	a.Label(lblInvZero)
 	a.VMovB32(ss_vInvSc, rdna4.SImm(0))

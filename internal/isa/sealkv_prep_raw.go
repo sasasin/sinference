@@ -173,7 +173,7 @@ func emitSealPrepNormRoPE(a *rdna4.Asm) {
 	rdna4.EmitWave32ReduceSumF32(a, sp_vT0, sp_vT1)
 	a.VFmaF32(sp_vT0, rdna4.VReg(sp_vT0), sp_sInv256, sp_sEps)
 	a.VSqrtF32(sp_vT0, rdna4.VReg(sp_vT0))
-	emitExactFDiv32(a, sp_vInvRMS, sp_sF1, sp_vT0, sp_vT1, sp_vT2, sp_vT3)
+	emitExactFDiv32(a, exactFDivArgs{sp_vInvRMS, sp_sF1, sp_vT0, sp_vT1, sp_vT2, sp_vT3})
 	for j := uint32(0); j < 8; j += 2 {
 		a.VDualMulF32(sp_vVBase+j, rdna4.VReg(sp_vVBase+j), sp_vWBase+j, sp_vVBase+j+1, rdna4.VReg(sp_vVBase+j+1), sp_vWBase+j+1)
 	}
