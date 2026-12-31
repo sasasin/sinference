@@ -20,7 +20,6 @@ func pm4Pkt3Compute(op, payloadDwords uint32) uint32 {
 }
 
 const (
-	pkt3Nop              uint32 = 0x10
 	pkt3DispatchDirect   uint32 = 0x15
 	pkt3DispatchIndirect uint32 = 0x16
 	pkt3CondExec         uint32 = 0x22

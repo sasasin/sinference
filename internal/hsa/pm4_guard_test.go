@@ -202,3 +202,29 @@ func TestPM4DirectUserSGPR(t *testing.T) {
 		}
 	}
 }
+
+func TestPM4RecorderCopyData64(t *testing.T) {
+	rec := &PM4Recorder{}
+	const (
+		src uint64 = 0x0000_0001_2345_6780
+		dst uint64 = 0x0000_0009_8765_4320
+	)
+	rec.CopyData64(dst, src)
+	if len(rec.dw) != 6 {
+		t.Fatalf("CopyData64 emitted %d dwords, want 6", len(rec.dw))
+	}
+	wantHdr := pm4Pkt3(pkt3CopyData, 5)
+	wantCtrl := uint32(2<<0) | uint32(2<<8) | uint32(1<<16) | uint32(1<<20)
+	if rec.dw[0] != wantHdr {
+		t.Errorf("header = 0x%08x, want 0x%08x", rec.dw[0], wantHdr)
+	}
+	if rec.dw[1] != wantCtrl {
+		t.Errorf("ctrl = 0x%08x, want 0x%08x", rec.dw[1], wantCtrl)
+	}
+	if rec.dw[2] != uint32(src&0xFFFFFFFF) || rec.dw[3] != uint32(src>>32) {
+		t.Errorf("src = 0x%08x%08x, want 0x%016x", rec.dw[3], rec.dw[2], src)
+	}
+	if rec.dw[4] != uint32(dst&0xFFFFFFFF) || rec.dw[5] != uint32(dst>>32) {
+		t.Errorf("dst = 0x%08x%08x, want 0x%016x", rec.dw[5], rec.dw[4], dst)
+	}
+}

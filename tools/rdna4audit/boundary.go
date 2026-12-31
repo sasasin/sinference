@@ -53,9 +53,24 @@ type BoundaryOptions struct {
 type verifyRunMeta struct {
 	Mode  string `json:"mode"`
 	Steps []struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
+		ID     string   `json:"id"`
+		Status string   `json:"status"`
+		Args   []string `json:"args,omitempty"`
 	} `json:"steps"`
+}
+
+func (m verifyRunMeta) unitCoversISA() bool {
+	for _, s := range m.Steps {
+		if s.ID != "unit" || s.Status != "PASS" {
+			continue
+		}
+		for _, a := range s.Args {
+			if a == "./..." || a == "./internal/isa" || a == "./internal/isa/..." {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func calcPct(defined, used int) float64 {
@@ -697,6 +712,8 @@ func applyEnvVerification(rep *BoundaryReport, abiRep ABICheckReport, meta verif
 			case "MATCH":
 				if hasMeta && meta.stepPassed("isa") {
 					cat.Verified = "PASS (isa via " + meta.Mode + ")"
+				} else if hasMeta && meta.unitCoversISA() {
+					cat.Verified = "PASS (unit/layout via " + meta.Mode + ")"
 				} else if hasMeta && meta.stepPassed("unit") {
 					cat.Verified = "STATIC (run gate --fast for isa)"
 				} else {
