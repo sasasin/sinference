@@ -143,11 +143,11 @@ func TestGDNChunkPrepF16FusedConvVDiffAndBenchR9700(t *testing.T) {
 		// Reference: Conv(80) -> Prep(Pad0=3)
 		rec.Reset()
 		ctx.RecordBarrierHostToCompute(rec)
-		if err := ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), 80, nChunks, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), hsa.D3(80, nChunks, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
-		if err := ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcPrepRef), uint64(unsafe.Sizeof(pcPrepRef)), 48, nChunks, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcPrepRef), uint64(unsafe.Sizeof(pcPrepRef)), hsa.D3(48, nChunks, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
@@ -159,11 +159,11 @@ func TestGDNChunkPrepF16FusedConvVDiffAndBenchR9700(t *testing.T) {
 		clear(bOut.Bytes())
 		rec.Reset()
 		ctx.RecordBarrierHostToCompute(rec)
-		if err := ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), 32, nChunks, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), hsa.D3(32, nChunks, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
-		if err := ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcPrepFused), uint64(unsafe.Sizeof(pcPrepFused)), 48, nChunks, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcPrepFused), uint64(unsafe.Sizeof(pcPrepFused)), hsa.D3(48, nChunks, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
@@ -226,11 +226,11 @@ func TestGDNChunkPrepF16FusedConvVDiffAndBenchR9700(t *testing.T) {
 
 	bench := func(convWGs uint32, pcP GDNChunkPushConst) float64 {
 		rec.Reset()
-		if err := ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), convWGs, nChunks, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kConv, unsafe.Pointer(&pcConv), uint64(unsafe.Sizeof(pcConv)), hsa.D3(convWGs, nChunks, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)
-		if err := ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcP), uint64(unsafe.Sizeof(pcP)), 48, nChunks, 1); err != nil {
+		if err := ctx.RecordDispatch(rec, kPrep, unsafe.Pointer(&pcP), uint64(unsafe.Sizeof(pcP)), hsa.D3(48, nChunks, 1)); err != nil {
 			t.Fatal(err)
 		}
 		ctx.RecordBarrierCompute(rec)

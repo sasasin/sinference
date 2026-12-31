@@ -129,7 +129,7 @@ func TestFront4BDecodeDiff(t *testing.T) {
 				}
 				pc := DecodeHCUpMixDynPushConst{WUpAddr: bW.Addr, LoAddr: bLo.Addr, XNAddr: bXN.Addr, XAddr: bX.Addr, XHostAddr: bXHost.Addr, BatchT: bt}
 				rec.Reset()
-				_ = rec.DispatchDirectArgs(kMap[kName], 128, 1, 1, D/16, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+				_ = rec.DispatchDirectArgs(kMap[kName], hsa.D3(128, 1, 1), hsa.D3(D/16, 1, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
 				if _, err := rec.SubmitAndWait(q); err != nil {
 					t.Fatalf("%s T=%d: %v", kName, bt, err)
 				}
@@ -200,7 +200,7 @@ func TestFront4BDecodeDiff(t *testing.T) {
 			}
 			pc := DecodeRouterShDotDynPushConst{XAddr: bX.Addr, WRouterAddr: bWR.Addr, RouterOutAddr: bOutR.Addr, WShDotAddr: bWSh.Addr, ShDotOutAddr: bOutSh.Addr, BatchT: bt}
 			rec.Reset()
-			_ = rec.DispatchDirectArgs(kMap["decode_router_shdot_dyn"], 256, 1, 1, rows/4, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+			_ = rec.DispatchDirectArgs(kMap["decode_router_shdot_dyn"], hsa.D3(256, 1, 1), hsa.D3(rows/4, 1, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatalf("RouterShDotDyn T=%d: %v", bt, err)
 			}
@@ -265,7 +265,7 @@ func TestFront4BDecodeDiff(t *testing.T) {
 			}
 			pc := MatVecCoopPushConst{WAddr: bW.Addr, XAddr: bX.Addr, YAddr: bY.Addr, Rows: rows, Cols: cols, Scale: 0.75, BatchT: bt}
 			rec.Reset()
-			_ = rec.DispatchDirectArgs(kMap["MatVecQ8SoA_CoopV4"], 128, 1, 1, rows/16, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+			_ = rec.DispatchDirectArgs(kMap["MatVecQ8SoA_CoopV4"], hsa.D3(128, 1, 1), hsa.D3(rows/16, 1, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatalf("CoopV4 T=%d: %v", bt, err)
 			}
@@ -347,7 +347,7 @@ func TestFront4BDecodeDiff(t *testing.T) {
 		up[0] = uniqPlan{G: bG.Addr, U: bU.Addr, D: bD4.Addr, Count: 4, Tok: [4]uint32{0, 1, 2, 3}, Hid: [4]uint32{0, 1, 2, 3}}
 		pcGU := BatchMultiExpertPushConst{PlanAddr: bPlan.Addr, RangesAddr: bHdr.Addr, XAddr: bX.Addr, OutAddr: bOutA.Addr, LutAddr: bLut1.Addr, TotalHits: 0xFFFFFFFF, Rows: ffnDim, Cols: modelD}
 		rec.Reset()
-		_ = rec.DispatchDirectArgs(kMap["MoE_UniqGateUpV2_22_VX_16R"], 128, 1, 1, ffnDim/16, 1, 1, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)))
+		_ = rec.DispatchDirectArgs(kMap["MoE_UniqGateUpV2_22_VX_16R"], hsa.D3(128, 1, 1), hsa.D3(ffnDim/16, 1, 1), unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -357,7 +357,7 @@ func TestFront4BDecodeDiff(t *testing.T) {
 			bHdr.U32Slice()[0] = 1
 			pcM := BatchMultiExpertPushConst{PlanAddr: bPlan.Addr, RangesAddr: bHdr.Addr, XAddr: bX.Addr, OutAddr: bOutB.Addr + uint64(tok*ffnDim*4), LutAddr: bLut1.Addr, TotalHits: 0xFFFFFFFF, Rows: ffnDim, Cols: modelD}
 			rec.Reset()
-			_ = rec.DispatchDirectArgs(kMap["MoE_MultiGateUpV2_22"], 128, 1, 1, ffnDim/4, 1, 1, unsafe.Pointer(&pcM), uint64(unsafe.Sizeof(pcM)))
+			_ = rec.DispatchDirectArgs(kMap["MoE_MultiGateUpV2_22"], hsa.D3(128, 1, 1), hsa.D3(ffnDim/4, 1, 1), unsafe.Pointer(&pcM), uint64(unsafe.Sizeof(pcM)))
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatal(err)
 			}
@@ -376,8 +376,8 @@ func TestFront4BDecodeDiff(t *testing.T) {
 		pcDnB := pcDnA
 		pcDnB.OutAddr = bOutB.Addr
 		rec.Reset()
-		_ = rec.DispatchDirectArgs(kMap["MoE_UniqDownV2_20"], 128, 1, 1, modelD/16, 1, 1, unsafe.Pointer(&pcDnA), uint64(unsafe.Sizeof(pcDnA)))
-		_ = rec.DispatchDirectArgs(kMap["MoE_UniqDownV2_20_64R"], 128, 1, 1, modelD/64, 1, 1, unsafe.Pointer(&pcDnB), uint64(unsafe.Sizeof(pcDnB)))
+		_ = rec.DispatchDirectArgs(kMap["MoE_UniqDownV2_20"], hsa.D3(128, 1, 1), hsa.D3(modelD/16, 1, 1), unsafe.Pointer(&pcDnA), uint64(unsafe.Sizeof(pcDnA)))
+		_ = rec.DispatchDirectArgs(kMap["MoE_UniqDownV2_20_64R"], hsa.D3(128, 1, 1), hsa.D3(modelD/64, 1, 1), unsafe.Pointer(&pcDnB), uint64(unsafe.Sizeof(pcDnB)))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -391,8 +391,8 @@ func TestFront4BDecodeDiff(t *testing.T) {
 		// 5c. Q2_0_64R_VU vs Q2_0_16R (bit-exact!)
 		up[0].D = bD2.Addr
 		rec.Reset()
-		_ = rec.DispatchDirectArgs(kMap["MoE_UniqDownV2_42"], 128, 1, 1, modelD/16, 1, 1, unsafe.Pointer(&pcDnA), uint64(unsafe.Sizeof(pcDnA)))
-		_ = rec.DispatchDirectArgs(kMap["MoE_UniqDownV2_42_64R_VU"], 128, 1, 1, modelD/64, 1, 1, unsafe.Pointer(&pcDnB), uint64(unsafe.Sizeof(pcDnB)))
+		_ = rec.DispatchDirectArgs(kMap["MoE_UniqDownV2_42"], hsa.D3(128, 1, 1), hsa.D3(modelD/16, 1, 1), unsafe.Pointer(&pcDnA), uint64(unsafe.Sizeof(pcDnA)))
+		_ = rec.DispatchDirectArgs(kMap["MoE_UniqDownV2_42_64R_VU"], hsa.D3(128, 1, 1), hsa.D3(modelD/64, 1, 1), unsafe.Pointer(&pcDnB), uint64(unsafe.Sizeof(pcDnB)))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}

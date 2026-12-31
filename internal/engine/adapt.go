@@ -501,7 +501,7 @@ func (ac *AdaptiveCache) advanceD2HToH2DLocked(e *Engine, sl int, b *pendingAdap
 				if ac.sdmaEng1 != 0 && (i&1) == 1 {
 					eng = ac.sdmaEng1
 				}
-				if err := ac.hsaCtx.SDMACopyAsync(it.vramPtr, true, srcPtr, false, it.blobSz, eng, nil, sdmaSig); err != nil {
+				if err := ac.hsaCtx.SDMACopyAsync(it.vramPtr, srcPtr, it.blobSz, hsa.SDMACopyOpts{DstIsGPU: true, EngineMask: eng, CompSig: sdmaSig}); err != nil {
 					if issued > 0 {
 						// Drain already-launched copies so sdmaSig never hangs.
 						rem := int64(len(batchItems) - issued)
@@ -527,7 +527,7 @@ func (ac *AdaptiveCache) advanceD2HToH2DLocked(e *Engine, sl int, b *pendingAdap
 				Count:   uint32(it.blobSz / 16),
 				Stride:  128 * 256,
 			}
-			_ = ac.hsaCtx.RecordDispatch(cb, ac.copyPipe, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), 128, 1, 1)
+			_ = ac.hsaCtx.RecordDispatch(cb, ac.copyPipe, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(128, 1, 1))
 		}
 		if err := ac.hsaCtx.EndCmd(cb); err != nil {
 			ac.pending[slot].subErr = true
@@ -1210,7 +1210,7 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 					eng = ac.sdmaEng1
 				}
 				idx++
-				if err := ac.hsaCtx.SDMACopyAsync(unsafe.Add(ac.d2hBuf[sl].Ptr, it.stageOff), false, it.vramPtr, true, it.blobSz, eng, nil, sdmaSig); err != nil {
+				if err := ac.hsaCtx.SDMACopyAsync(unsafe.Add(ac.d2hBuf[sl].Ptr, it.stageOff), it.vramPtr, it.blobSz, hsa.SDMACopyOpts{SrcIsGPU: true, EngineMask: eng, CompSig: sdmaSig}); err != nil {
 					sdmaSig.StoreRelease(0)
 					ac.pending[sl].subErr = true
 					return
@@ -1233,7 +1233,7 @@ func (ac *AdaptiveCache) scheduleSwapsLocked(e *Engine, effMaxSwaps int, lagWind
 				Count:   uint32(it.blobSz / 16),
 				Stride:  128 * 256,
 			}
-			_ = ac.hsaCtx.RecordDispatch(cb, ac.copyPipe, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), 128, 1, 1)
+			_ = ac.hsaCtx.RecordDispatch(cb, ac.copyPipe, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(128, 1, 1))
 		}
 		if err := ac.hsaCtx.EndCmd(cb); err != nil {
 			ac.pending[sl].subErr = true

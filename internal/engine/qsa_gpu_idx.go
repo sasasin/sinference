@@ -640,7 +640,7 @@ func (e *Engine) cmdGPUDecodeIdx(cb *hsa.PM4Recorder, st *SessionState, l int, T
 		Eps:             float32(cfg.RMSNormEps),
 		RoPEMScale:      e.ropeMScale,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxPoolTail, unsafe.Pointer(&pcTail), uint64(uint32(unsafe.Sizeof(pcTail))), uint32((T+3)/4+1), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxPoolTail, unsafe.Pointer(&pcTail), uint64(uint32(unsafe.Sizeof(pcTail))), hsa.D3(uint32((T+3)/4+1), 1, 1))
 
 	qs8BDA := uint64(0)
 	scorerQAddr := e.scDecIdxQDev.Addr
@@ -661,7 +661,7 @@ func (e *Engine) cmdGPUDecodeIdx(cb *hsa.PM4Recorder, st *SessionState, l int, T
 		QS8Addr:         qs8BDA,
 		HistZeroAddr:    e.scDecIdxHist.Addr,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint64(uint32(unsafe.Sizeof(pcNQ))), 1, uint32(T), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint64(uint32(unsafe.Sizeof(pcNQ))), hsa.D3(1, uint32(T), 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	pcSc := isa.QSADecodeScorerS8PushConst{
@@ -675,7 +675,7 @@ func (e *Engine) cmdGPUDecodeIdx(cb *hsa.PM4Recorder, st *SessionState, l int, T
 		NBlocks:         uint32(nBlocks),
 		GridStride:      512,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxScorer, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), 512, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxScorer, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(512, 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	pcMTK := isa.QSADecodeTopKPushConst{
@@ -696,11 +696,11 @@ func (e *Engine) cmdGPUDecodeIdx(cb *hsa.PM4Recorder, st *SessionState, l int, T
 		NumPartWGs:       64,
 		CandCap:          decIdxCandCap,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKHist, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), 64, uint32(T), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKHist, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), hsa.D3(64, uint32(T), 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKFilter, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), 64, uint32(T), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKFilter, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), hsa.D3(64, uint32(T), 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKFinish, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), uint32(T), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKFinish, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), hsa.D3(uint32(T), 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
@@ -711,7 +711,7 @@ func (e *Engine) cmdGPUDecodeIdx(cb *hsa.PM4Recorder, st *SessionState, l int, T
 func (e *Engine) cmdQSAAttentionDecode(cb *hsa.PM4Recorder, pc *isa.QSAAttentionBatchPushConst, T int) {
 	cfg := &e.Cfg
 	if (pc.KVFlags & 6) != 0 {
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnQuant, unsafe.Pointer(pc), uint64(uint32(unsafe.Sizeof(*pc))), uint32(cfg.NHead), uint32(T), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnQuant, unsafe.Pointer(pc), uint64(uint32(unsafe.Sizeof(*pc))), hsa.D3(uint32(cfg.NHead), uint32(T), 1))
 		return
 	}
 	if e.pipeQSAAttnSplitS1 != nil && e.pipeQSAAttnSplitS2 != nil && e.scQSASplitPart != nil && T >= 1 && T <= MaxBatchT && cfg.NHead == 24 && cfg.NHeadKV == 2 && cfg.HeadDim == 256 {
@@ -722,7 +722,7 @@ func (e *Engine) cmdQSAAttentionDecode(cb *hsa.PM4Recorder, pc *isa.QSAAttention
 		pcS1 := *pc
 		pcS1.OutAddr = e.scQSASplitPart.Addr
 		pcS1.Pad = numSplits
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnSplitS1, unsafe.Pointer(&pcS1), uint64(uint32(unsafe.Sizeof(pcS1))), uint32(cfg.NHeadKV), uint32(T), numSplits)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnSplitS1, unsafe.Pointer(&pcS1), uint64(uint32(unsafe.Sizeof(pcS1))), hsa.D3(uint32(cfg.NHeadKV), uint32(T), numSplits))
 		e.hsaCtx.RecordBarrierCompute(cb)
 		pcS2 := isa.QSAAttentionSplitReducePushConst{
 			PartAddr:  e.scQSASplitPart.Addr,
@@ -730,10 +730,10 @@ func (e *Engine) cmdQSAAttentionDecode(cb *hsa.PM4Recorder, pc *isa.QSAAttention
 			OutAddr:   pc.OutAddr,
 			NumSplits: numSplits,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnSplitS2, unsafe.Pointer(&pcS2), uint64(uint32(unsafe.Sizeof(pcS2))), uint32(cfg.NHead), uint32(T), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnSplitS2, unsafe.Pointer(&pcS2), uint64(uint32(unsafe.Sizeof(pcS2))), hsa.D3(uint32(cfg.NHead), uint32(T), 1))
 		return
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(pc), uint64(uint32(unsafe.Sizeof(*pc))), uint32(cfg.NHead), uint32(T), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(pc), uint64(uint32(unsafe.Sizeof(*pc))), hsa.D3(uint32(cfg.NHead), uint32(T), 1))
 }
 
 // scheduleAsyncKVPromote inspects the GPU-selected chosenBlocks across all 12 QSA layers after a >32K forward step,
@@ -895,7 +895,7 @@ func (e *Engine) scheduleAsyncKVPromote(st *SessionState, basePos, T int, prof *
 		sp := spans[si]
 		offBytes := uint64(sp.off) * 4
 		pc := e.kvDirectTransferPC(st, sp.layer, e.kvSlotMapBuf.Addr+offBytes, e.kvLogMapBuf.Addr+offBytes, 0, sp.cnt)
-		_ = e.hsaCtx.RecordDispatch(e.kvCB, e.pipeKVScatter, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), uint32(sp.cnt), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(e.kvCB, e.pipeKVScatter, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(uint32(sp.cnt), 1, 1))
 	}
 	if err := e.hsaCtx.EndCmd(e.kvCB); err != nil {
 		return

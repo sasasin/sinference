@@ -422,7 +422,7 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 			t.Fatalf("Kernel(%s): %v", kName, err)
 		}
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(k, localX, 1, 1, gx, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+		if err := rec.DispatchDirectArgs(k, hsa.D3(localX, 1, 1), hsa.D3(gx, 1, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
@@ -443,7 +443,7 @@ func TestPhase3A_MatVecAndCoopAccuracy(t *testing.T) {
 			t.Fatalf("Kernel(%s): %v", kName, err)
 		}
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(k, localX, 1, 1, gx, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+		if err := rec.DispatchDirectArgs(k, hsa.D3(localX, 1, 1), hsa.D3(gx, 1, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
@@ -617,14 +617,14 @@ func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
 	pcAS1 := isa.ArgmaxTop1ProbPushConst{LogitsAddr: bLog.Addr, OutAddr: bTmp.Addr, Count: V}
 	pcAS2 := isa.ArgmaxTop1ProbPushConst{LogitsAddr: bTmp.Addr, OutAddr: bOut2.Addr, Count: 64}
 	rec.Reset()
-	if err := rec.DispatchDirectArgs(kArg, 256, 1, 1, 1, 1, 1, unsafe.Pointer(&pcA1), uint64(unsafe.Sizeof(pcA1))); err != nil {
+	if err := rec.DispatchDirectArgs(kArg, hsa.D3(256, 1, 1), hsa.D3(1, 1, 1), unsafe.Pointer(&pcA1), uint64(unsafe.Sizeof(pcA1))); err != nil {
 		t.Fatal(err)
 	}
-	if err := rec.DispatchDirectArgs(kS1, 256, 1, 1, 64, 1, 1, unsafe.Pointer(&pcAS1), uint64(unsafe.Sizeof(pcAS1))); err != nil {
+	if err := rec.DispatchDirectArgs(kS1, hsa.D3(256, 1, 1), hsa.D3(64, 1, 1), unsafe.Pointer(&pcAS1), uint64(unsafe.Sizeof(pcAS1))); err != nil {
 		t.Fatal(err)
 	}
 	rec.BarrierCompute(false)
-	if err := rec.DispatchDirectArgs(kS2, 64, 1, 1, 1, 1, 1, unsafe.Pointer(&pcAS2), uint64(unsafe.Sizeof(pcAS2))); err != nil {
+	if err := rec.DispatchDirectArgs(kS2, hsa.D3(64, 1, 1), hsa.D3(1, 1, 1), unsafe.Pointer(&pcAS2), uint64(unsafe.Sizeof(pcAS2))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
@@ -671,14 +671,14 @@ func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
 	}{Buf: bOutA.Addr}
 	pcCL2 := isa.GDNConvBatchPushConst{QKVInAddr: bIn.Addr, QKVOutAddr: bOutB.Addr, HistAddr: bHist2.Addr, WeightAddr: bCW.Addr, Channels: convCh, BatchT: convT, UpdateHist: 1}
 	rec.Reset()
-	if err := rec.DispatchDirectArgs(kConv, 128, 1, 1, convCh/128, 1, 1, unsafe.Pointer(&pcC), uint64(unsafe.Sizeof(pcC))); err != nil {
+	if err := rec.DispatchDirectArgs(kConv, hsa.D3(128, 1, 1), hsa.D3(convCh/128, 1, 1), unsafe.Pointer(&pcC), uint64(unsafe.Sizeof(pcC))); err != nil {
 		t.Fatal(err)
 	}
 	rec.BarrierCompute(false)
-	if err := rec.DispatchDirectArgs(kL2, 128, 1, 1, 32, convT, 1, unsafe.Pointer(&pcL2), uint64(unsafe.Sizeof(pcL2))); err != nil {
+	if err := rec.DispatchDirectArgs(kL2, hsa.D3(128, 1, 1), hsa.D3(32, convT, 1), unsafe.Pointer(&pcL2), uint64(unsafe.Sizeof(pcL2))); err != nil {
 		t.Fatal(err)
 	}
-	if err := rec.DispatchDirectArgs(kConvL2, 128, 1, 1, convCh/128, 1, 1, unsafe.Pointer(&pcCL2), uint64(unsafe.Sizeof(pcCL2))); err != nil {
+	if err := rec.DispatchDirectArgs(kConvL2, hsa.D3(128, 1, 1), hsa.D3(convCh/128, 1, 1), unsafe.Pointer(&pcCL2), uint64(unsafe.Sizeof(pcCL2))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
@@ -741,11 +741,11 @@ func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
 	}
 	pcW := isa.WaitCPUMissPushConst{DoneSeqAddr: bDoneSeq.Addr, MoEHdrAddr: bHdr.Addr}
 	rec.Reset()
-	if err := rec.DispatchDirectArgs(kRouter, 128, 1, 1, 1, 1, 1, unsafe.Pointer(&pcR), uint64(unsafe.Sizeof(pcR))); err != nil {
+	if err := rec.DispatchDirectArgs(kRouter, hsa.D3(128, 1, 1), hsa.D3(1, 1, 1), unsafe.Pointer(&pcR), uint64(unsafe.Sizeof(pcR))); err != nil {
 		t.Fatal(err)
 	}
 	rec.BarrierCompute(false)
-	if err := rec.DispatchDirectArgs(kWait, 1, 1, 1, 1, 1, 1, unsafe.Pointer(&pcW), uint64(unsafe.Sizeof(pcW))); err != nil {
+	if err := rec.DispatchDirectArgs(kWait, hsa.D3(1, 1, 1), hsa.D3(1, 1, 1), unsafe.Pointer(&pcW), uint64(unsafe.Sizeof(pcW))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
@@ -766,7 +766,7 @@ func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
 	bDoneSeq.U32Slice()[0] = 0
 	bDoneSeq.U32Slice()[16] = 0
 	rec.Reset()
-	if err := rec.DispatchDirectArgs(kWait, 1, 1, 1, 1, 1, 1, unsafe.Pointer(&pcW), uint64(unsafe.Sizeof(pcW))); err != nil {
+	if err := rec.DispatchDirectArgs(kWait, hsa.D3(1, 1, 1), hsa.D3(1, 1, 1), unsafe.Pointer(&pcW), uint64(unsafe.Sizeof(pcW))); err != nil {
 		t.Fatal(err)
 	}
 	if err := rec.Upload(); err != nil {
@@ -849,15 +849,15 @@ func TestPhase3A_OpsGDNArgmaxRouterMoE(t *testing.T) {
 	pcDn := isa.BatchMultiExpertPushConst{PlanAddr: bPlan.Addr, XAddr: bHid.Addr, OutAddr: bDnTmp.Addr, TotalHits: 1, Rows: D, Cols: I}
 	pcRd := isa.BatchMultiExpertPushConst{PlanAddr: bRed.Addr, RangesAddr: bRange.Addr, XAddr: bDnTmp.Addr, OutAddr: bOutMoE.Addr, TotalHits: 2, Rows: D}
 	rec.Reset()
-	if err := rec.DispatchDirectArgs(kGU, 128, 1, 1, I/4, 1, 1, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU))); err != nil {
+	if err := rec.DispatchDirectArgs(kGU, hsa.D3(128, 1, 1), hsa.D3(I/4, 1, 1), unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU))); err != nil {
 		t.Fatal(err)
 	}
 	rec.BarrierCompute(false)
-	if err := rec.DispatchDirectArgs(kDn, 128, 1, 1, D/16, 1, 1, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn))); err != nil {
+	if err := rec.DispatchDirectArgs(kDn, hsa.D3(128, 1, 1), hsa.D3(D/16, 1, 1), unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn))); err != nil {
 		t.Fatal(err)
 	}
 	rec.BarrierCompute(false)
-	if err := rec.DispatchDirectArgs(kRed, 128, 1, 1, D/128, 2, 1, unsafe.Pointer(&pcRd), uint64(unsafe.Sizeof(pcRd))); err != nil {
+	if err := rec.DispatchDirectArgs(kRed, hsa.D3(128, 1, 1), hsa.D3(D/128, 2, 1), unsafe.Pointer(&pcRd), uint64(unsafe.Sizeof(pcRd))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
@@ -960,7 +960,7 @@ func TestFront4AQ6KRealisticAccuracy(t *testing.T) {
 		t.Fatalf("ResolveKernel(DequantQ6FP16): %v", err)
 	}
 	rec.Reset()
-	if err := rec.DispatchDirectArgs(kDQ, 256, 1, 1, cols/256, rows, 1, unsafe.Pointer(&pcDQ), uint64(unsafe.Sizeof(pcDQ))); err != nil {
+	if err := rec.DispatchDirectArgs(kDQ, hsa.D3(256, 1, 1), hsa.D3(cols/256, rows, 1), unsafe.Pointer(&pcDQ), uint64(unsafe.Sizeof(pcDQ))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rec.SubmitAndWait(q); err != nil {
@@ -1041,7 +1041,7 @@ func TestFront4AQ6KRealisticAccuracy(t *testing.T) {
 				t.Fatalf("ResolveKernel(%s): %v", kName, err)
 			}
 			rec.Reset()
-			if err := rec.DispatchDirectArgs(k, 128, 1, 1, gx, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+			if err := rec.DispatchDirectArgs(k, hsa.D3(128, 1, 1), hsa.D3(gx, 1, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := rec.SubmitAndWait(q); err != nil {
@@ -1059,7 +1059,7 @@ func TestFront4AQ6KRealisticAccuracy(t *testing.T) {
 				t.Fatalf("ResolveKernel(%s): %v", kName, err)
 			}
 			rec.Reset()
-			if err := rec.DispatchDirectArgs(k, 128, 1, 1, gx, 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
+			if err := rec.DispatchDirectArgs(k, hsa.D3(128, 1, 1), hsa.D3(gx, 1, 1), unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc))); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := rec.SubmitAndWait(q); err != nil {

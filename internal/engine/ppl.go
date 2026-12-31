@@ -7,6 +7,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/prefill"
 )
@@ -129,7 +130,7 @@ func (e *Engine) evalChunkNLL(ps *prefillState, T int, nextTargets []int32, espO
 		RFullAddr: ws.RFull.Addr, PrevOutAddr: ws.PrevOut.Addr, PrevInjAddr: ws.PrevInj.Addr,
 		ESPDirAddr: espAddr, ESPScale: espSc, T: uint32(T), Flags: fl,
 	}
-	_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFl), uint64(uint32(unsafe.Sizeof(pcFl))), uint32(T), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFl), uint64(uint32(unsafe.Sizeof(pcFl))), hsa.D3(uint32(T), 1, 1))
 	if err := e.hsaCtx.EndCmd(e.cbA); err != nil {
 		return 0, 0, err
 	}

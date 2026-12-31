@@ -936,7 +936,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 				D:            uint32(cfg.D),
 				ResCells:     uint32(m.resCells),
 			}
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPEmbNorm, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), 1, 1, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPEmbNorm, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), hsa.D3(1, 1, 1))
 			e.hsaCtx.RecordBarrierCompute(cb)
 		}
 		for _, stoch := range []bool{false, true} {
@@ -1007,7 +1007,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 				D:            uint32(cfg.D),
 				ResCells:     uint32(m.resCells),
 			}
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPEmbNorm, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), 1, 1, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPEmbNorm, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), hsa.D3(1, 1, 1))
 			e.hsaCtx.RecordBarrierCompute(cb)
 		}
 		for _, stoch := range []bool{false, true} {
@@ -1031,7 +1031,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 					ESPFlagAddr: e.scESPFlag.Addr,
 					D:           uint32(cfg.D), HasPrev: 0, DoNorm: 1,
 				}
-				_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), 4, uint32(btAll), 1)
+				_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), hsa.D3(4, uint32(btAll), 1))
 				// 2. Concurrently dequant+RMSNorm popToks[0..popBT-1] and baseTok (slot popBT) into m.scEmbDev[0..popBT]
 				for i := range btAll {
 					pcEmb := isa.MTPEmbLookupNormPushConst{
@@ -1044,7 +1044,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 						D:            uint32(cfg.D),
 						ResCells:     uint32(m.resCells),
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPEmbNorm, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), 1, 1, 1)
+					_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPEmbNorm, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), hsa.D3(1, 1, 1))
 				}
 				e.hsaCtx.RecordBarrierCompute(cb)
 
@@ -1059,7 +1059,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 						CAddr: e.scR.Addr + uint64(t*cfg.HCD*4),
 						Count: uint32(cfg.D),
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), uint32((cfg.HCD+127)/128), 1, 1)
+					_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), hsa.D3(uint32((cfg.HCD+127)/128), 1, 1))
 				}
 				e.hsaCtx.RecordBarrierCompute(cb)
 				if e.mega != nil {
@@ -1086,7 +1086,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 					BasePos: 0xFFFFFFFF, ResidentCells: uint32(m.resCells), BasePosPtr: m.scPopPosBuf.Addr,
 					RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr, RoPEMScale: e.ropeMScale,
 				}
-				_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), uint32(cfg.NHead+cfg.NHeadKV), uint32(btAll), 1)
+				_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), hsa.D3(uint32(cfg.NHead+cfg.NHeadKV), uint32(btAll), 1))
 				e.hsaCtx.RecordBarrierCompute(cb)
 
 				// 4. Step 0 QSA Attention on baseTok (slot popBT) + concurrent copy of scR[popBT]->scR[0] & scPrevInj[popBT]->[0]!
@@ -1148,7 +1148,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 						ESPFlagAddr: e.scESPFlag.Addr,
 						D:           uint32(cfg.D), HasPrev: 0, DoNorm: 1,
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), 4, uint32(btAll), 1)
+					_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), hsa.D3(4, uint32(btAll), 1))
 					for i := range btAll {
 						pcEmb := isa.MTPEmbLookupNormPushConst{
 							EmbRawAddr:   m.embTableBuf.Addr,
@@ -1160,7 +1160,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 							D:            uint32(cfg.D),
 							ResCells:     uint32(m.resCells),
 						}
-						_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPEmbNorm, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), 1, 1, 1)
+						_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPEmbNorm, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), hsa.D3(1, 1, 1))
 					}
 					e.hsaCtx.RecordBarrierCompute(cb)
 
@@ -1174,7 +1174,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 							CAddr: e.scR.Addr + uint64(t*cfg.HCD*4),
 							Count: uint32(cfg.D),
 						}
-						_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), uint32((cfg.HCD+127)/128), 1, 1)
+						_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), hsa.D3(uint32((cfg.HCD+127)/128), 1, 1))
 					}
 					e.hsaCtx.RecordBarrierCompute(cb)
 					if e.mega != nil {
@@ -1200,7 +1200,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 						BasePos: 0xFFFFFFFF, ResidentCells: uint32(m.resCells), BasePosPtr: m.scPopPosBuf.Addr,
 						RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr, RoPEMScale: e.ropeMScale,
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), uint32(cfg.NHead+cfg.NHeadKV), uint32(btAll), 1)
+					_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), hsa.D3(uint32(cfg.NHead+cfg.NHeadKV), uint32(btAll), 1))
 					// Concurrently copy baseTok's 512 IdxQ floats into e.scDecIdxQDev, pack btAll IdxK rows -> scIdxCurK, and scR[popBT]->scR[0]!
 					qkRowBytes := uint64((cfg.IdxHeads + 1) * cfg.IdxKeyDim * 4)
 					kOffInRow := uint64(cfg.IdxHeads * cfg.IdxKeyDim * 4)
@@ -1227,7 +1227,7 @@ func (m *MTPDrafter) RebuildPreRecCB() error {
 						RoPEMScale:      e.ropeMScale,
 						RingBlocks:      ringB,
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxPoolTail, unsafe.Pointer(&pcTail), uint64(uint32(unsafe.Sizeof(pcTail))), uint32((btAll+3)/4+1), 1, 1)
+					_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxPoolTail, unsafe.Pointer(&pcTail), uint64(uint32(unsafe.Sizeof(pcTail))), hsa.D3(uint32((btAll+3)/4+1), 1, 1))
 					m.cmdMTPGPUIdx(cb, 0, m.scPosBuf.Addr)
 					m.recordStepPostQNormCBGatedEx(cb, baseQFullBDA, e.scSel.Addr, 0, useGate, 0, false, stoch)
 					if err := e.hsaCtx.EndCmd(cb); err != nil {
@@ -1679,7 +1679,7 @@ func (m *MTPDrafter) stepInternal(tokenID int32, rIn []float32, pos int, saveKV 
 				ESPFlagAddr: e.scESPFlag.Addr,
 				D:           uint32(cfg.D), HasPrev: 0, DoNorm: 1,
 			}
-			_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), 4, 1, 1)
+			_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), hsa.D3(4, 1, 1))
 			e.hsaCtx.RecordBarrierCompute(m.cb)
 			hidInBDA = m.scHidNormDev.Addr
 		}
@@ -1687,7 +1687,7 @@ func (m *MTPDrafter) stepInternal(tokenID int32, rIn []float32, pos int, saveKV 
 		e.cmdMatVecBatch(m.cb, m.fcHid, hidInBDA, m.scHidProj.Addr, 4, 1.0, 0)
 		e.hsaCtx.RecordBarrierCompute(m.cb)
 		pcFuse := isa.ElemPushConst{AAddr: m.scEmbProj.Addr, BAddr: m.scHidProj.Addr, CAddr: e.scR.Addr, Count: uint32(cfg.D)}
-		_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), uint32((cfg.HCD+127)/128), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), hsa.D3(uint32((cfg.HCD+127)/128), 1, 1))
 		e.hsaCtx.RecordBarrierCompute(m.cb)
 		if e.mega != nil {
 			e.cmdFusedHCRead(m.cb, 1, m.hcAttnNorm, m.hcAttnDown, m.hcAttnUp, m.hcAttnInject, true, 0, false, false, false, -1)
@@ -1707,7 +1707,7 @@ func (m *MTPDrafter) stepInternal(tokenID int32, rIn []float32, pos int, saveKV 
 			BasePos: uint32(pos), ResidentCells: uint32(m.resCells),
 			RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr, RoPEMScale: e.ropeMScale,
 		}
-		_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), hsa.D3(uint32(cfg.NHead+cfg.NHeadKV), 1, 1))
 
 		// Issue #18 & #35 Fast Path: Fuse GPU Block Indexer (OpSDot Scorer + Multi-WG 0-ULP Top-K over 32K ring!)
 		// directly into ONE CB for ALL 2K..1M contexts!
@@ -1899,7 +1899,7 @@ func (m *MTPDrafter) cmdMatVecT1(cb *hsa.PM4Recorder, gt gpuTensor, xBDA, yBDA u
 			WAddr: gt.bda, XAddr: xBDA, YAddr: yBDA,
 			Rows: gt.rows, Cols: gt.cols, Scale: 1.0, Accum: 0,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeMatVecQ4SoAT1, unsafe.Pointer(&pcQ4), uint64(uint32(unsafe.Sizeof(pcQ4))), (gt.rows+7)/8, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeMatVecQ4SoAT1, unsafe.Pointer(&pcQ4), uint64(uint32(unsafe.Sizeof(pcQ4))), hsa.D3((gt.rows+7)/8, 1, 1))
 		return
 	}
 	e.cmdMatVecBatch(cb, gt, xBDA, yBDA, 1, 1.0, 0)
@@ -1932,7 +1932,7 @@ func (m *MTPDrafter) recordStepCBGatedEx(cb *hsa.PM4Recorder, basePos uint32, ba
 			ESPFlagAddr: e.scESPFlag.Addr,
 			D:           uint32(cfg.D), HasPrev: 0, DoNorm: 1,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), 4, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), hsa.D3(4, 1, 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 		hidInBDA = m.scHidNormDev.Addr
 	}
@@ -1940,7 +1940,7 @@ func (m *MTPDrafter) recordStepCBGatedEx(cb *hsa.PM4Recorder, basePos uint32, ba
 	e.cmdMatVecBatch(cb, m.fcHid, hidInBDA, m.scHidProj.Addr, 4, 1.0, 0)
 	e.hsaCtx.RecordBarrierCompute(cb)
 	pcFuse := isa.ElemPushConst{AAddr: m.scEmbProj.Addr, BAddr: m.scHidProj.Addr, CAddr: e.scR.Addr, Count: uint32(cfg.D)}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), uint32((cfg.HCD+127)/128), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), hsa.D3(uint32((cfg.HCD+127)/128), 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if e.mega != nil {
@@ -1961,7 +1961,7 @@ func (m *MTPDrafter) recordStepCBGatedEx(cb *hsa.PM4Recorder, basePos uint32, ba
 		BasePos: basePos, ResidentCells: uint32(m.resCells), BasePosPtr: basePosPtr,
 		RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr, RoPEMScale: e.ropeMScale,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), hsa.D3(uint32(cfg.NHead+cfg.NHeadKV), 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 	m.recordStepPostQNormCBGatedEx(cb, e.scQFull.Addr, selBDA, top1Off, gated, stepIdx, isLast, stochastic)
 }
@@ -1992,7 +1992,7 @@ func (m *MTPDrafter) cmdMTPGPUIdx(cb *hsa.PM4Recorder, pos int, liveBasePosBDA u
 		QS8Addr:         qs8BDA,
 		HistZeroAddr:    e.scDecIdxHist.Addr,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint64(uint32(unsafe.Sizeof(pcNQ))), 1, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxNormQ, unsafe.Pointer(&pcNQ), uint64(uint32(unsafe.Sizeof(pcNQ))), hsa.D3(1, 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	pcSc := isa.QSADecodeScorerS8PushConst{
@@ -2007,7 +2007,7 @@ func (m *MTPDrafter) cmdMTPGPUIdx(cb *hsa.PM4Recorder, pos int, liveBasePosBDA u
 		GridStride:      64,
 		RingBlocks:      ringB,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxScorer, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), 64, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxScorer, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(64, 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	pcMTK := isa.QSADecodeTopKPushConst{
@@ -2027,11 +2027,11 @@ func (m *MTPDrafter) cmdMTPGPUIdx(cb *hsa.PM4Recorder, pos int, liveBasePosBDA u
 		NumPartWGs:      16,
 		CandCap:         decIdxCandCap,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKHist, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), 16, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKHist, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), hsa.D3(16, 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKFilter, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), 16, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKFilter, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), hsa.D3(16, 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKFinish, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), 1, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeDecIdxTopKFinish, unsafe.Pointer(&pcMTK), uint64(uint32(unsafe.Sizeof(pcMTK))), hsa.D3(1, 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
@@ -2045,7 +2045,7 @@ func (m *MTPDrafter) recordStepCBGatedLongEx(cb *hsa.PM4Recorder, basePos uint32
 			ESPFlagAddr: e.scESPFlag.Addr,
 			D:           uint32(cfg.D), HasPrev: 0, DoNorm: 1,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), 4, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcRN), uint64(uint32(unsafe.Sizeof(pcRN))), hsa.D3(4, 1, 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 		hidInBDA = m.scHidNormDev.Addr
 	}
@@ -2053,7 +2053,7 @@ func (m *MTPDrafter) recordStepCBGatedLongEx(cb *hsa.PM4Recorder, basePos uint32
 	e.cmdMatVecBatch(cb, m.fcHid, hidInBDA, m.scHidProj.Addr, 4, 1.0, 0)
 	e.hsaCtx.RecordBarrierCompute(cb)
 	pcFuse := isa.ElemPushConst{AAddr: m.scEmbProj.Addr, BAddr: m.scHidProj.Addr, CAddr: e.scR.Addr, Count: uint32(cfg.D)}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), uint32((cfg.HCD+127)/128), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), hsa.D3(uint32((cfg.HCD+127)/128), 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if e.mega != nil {
@@ -2076,7 +2076,7 @@ func (m *MTPDrafter) recordStepCBGatedLongEx(cb *hsa.PM4Recorder, basePos uint32
 		BasePos: basePos, ResidentCells: uint32(m.resCells), BasePosPtr: basePosPtr,
 		RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr, RoPEMScale: e.ropeMScale,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), uint32(cfg.NHead+cfg.NHeadKV), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), hsa.D3(uint32(cfg.NHead+cfg.NHeadKV), 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 	m.cmdMTPGPUIdx(cb, 0, basePosPtr)
 	m.recordStepPostQNormCBGatedEx(cb, e.scQFull.Addr, e.scSel.Addr, top1Off, gated, stepIdx, isLast, stochastic)
@@ -2110,7 +2110,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 			WShUpAddr:    m.ffnUpShexp.bda,
 			ShHidOutAddr: e.scShHid.Addr,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.mega.pipeShGateUp[0], unsafe.Pointer(&pcSh), uint64(uint32(unsafe.Sizeof(pcSh))), uint32(cfg.SharedFFNDim/4), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.mega.pipeShGateUp[0], unsafe.Pointer(&pcSh), uint64(uint32(unsafe.Sizeof(pcSh))), hsa.D3(uint32(cfg.SharedFFNDim/4), 1, 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 	} else {
 		e.cmdMatVecBatch(cb, m.ffnGateShexp, e.scX.Addr, e.scShGate.Addr, 1, 1.0, 0)
@@ -2118,7 +2118,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 		e.hsaCtx.RecordBarrierCompute(cb)
 
 		pcShSwi := isa.ElemPushConst{AAddr: e.scShGate.Addr, BAddr: e.scShUp.Addr, CAddr: e.scShHid.Addr, Count: uint32(cfg.SharedFFNDim)}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint64(uint32(unsafe.Sizeof(pcShSwi))), uint32((cfg.SharedFFNDim+63)/64), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSwiGLU, unsafe.Pointer(&pcShSwi), uint64(uint32(unsafe.Sizeof(pcShSwi))), hsa.D3(uint32((cfg.SharedFFNDim+63)/64), 1, 1))
 	}
 
 	// GPU Top-10 Router + SharedGate sigmoid -> populates e.scHitPlan & e.scHitRange directly in VRAM!
@@ -2129,7 +2129,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 		ExpGUStride: m.expGUStride, ExpUpOff: m.expUpOff, ExpDnStride: m.expDnStride,
 		D: uint32(cfg.D),
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPRouter, unsafe.Pointer(&pcRoute), uint64(uint32(unsafe.Sizeof(pcRoute))), 1, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPRouter, unsafe.Pointer(&pcRoute), uint64(uint32(unsafe.Sizeof(pcRoute))), hsa.D3(1, 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	// MoE Experts (Q2_0 / IQ4_NL / Q8_0) + Shared Down + Output HC + Narrowed Q6_K Draft Head + Parallel 64-WG ArgmaxTop1Prob!
@@ -2147,7 +2147,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 		LutAddr:   guLut,
 		TotalHits: 10, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.batchGateUpPipes[m.expGateUpType], unsafe.Pointer(&pcGU), uint64(uint32(unsafe.Sizeof(pcGU))), uint32(cfg.ExpertFFNDim/4), 10, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.batchGateUpPipes[m.expGateUpType], unsafe.Pointer(&pcGU), uint64(uint32(unsafe.Sizeof(pcGU))), hsa.D3(uint32(cfg.ExpertFFNDim/4), 10, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 	pcDn := isa.BatchMultiExpertPushConst{
 		PlanAddr: e.scHitPlan.Addr, RangesAddr: e.scHitRange.Addr,
@@ -2155,7 +2155,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 		LutAddr:   dnLut,
 		TotalHits: 1, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.batchDownPipes[m.expDownType], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), uint32(cfg.D/16), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.batchDownPipes[m.expDownType], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), hsa.D3(uint32(cfg.D/16), 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if e.mega != nil {
@@ -2169,7 +2169,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 			WAddr: m.draftHead.bda, XAddr: e.scX.Addr, YAddr: m.scLogits.Addr,
 			Rows: m.draftHead.rows, Cols: m.draftHead.cols, Scale: 1.0, Accum: 0,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeMatVecQ4SoAT1, unsafe.Pointer(&pcQ4), uint64(uint32(unsafe.Sizeof(pcQ4))), (m.draftHead.rows+7)/8, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeMatVecQ4SoAT1, unsafe.Pointer(&pcQ4), uint64(uint32(unsafe.Sizeof(pcQ4))), hsa.D3((m.draftHead.rows+7)/8, 1, 1))
 	} else {
 		e.cmdMatVecBatch(cb, m.draftHead, e.scX.Addr, m.scLogits.Addr, 1, 1.0, 0)
 	}
@@ -2181,7 +2181,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 			PartAddr:   m.scTopKPart.Addr,
 			ParamAddr:  m.scMTPSampParam.Addr,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSampleTopKS1, unsafe.Pointer(&pcS1), uint64(uint32(unsafe.Sizeof(pcS1))), isa.GPUSampleStage1WGs, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeSampleTopKS1, unsafe.Pointer(&pcS1), uint64(uint32(unsafe.Sizeof(pcS1))), hsa.D3(isa.GPUSampleStage1WGs, 1, 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 
 		var vmapBDA, ctrlBDA, cfgBDA, hdrBDA uint64
@@ -2209,7 +2209,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 			StepIdx:      stepIdx,
 			IsLast:       isLastU32,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPSampleS2Gate, unsafe.Pointer(&pcS2), uint64(uint32(unsafe.Sizeof(pcS2))), 1, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPSampleS2Gate, unsafe.Pointer(&pcS2), uint64(uint32(unsafe.Sizeof(pcS2))), hsa.D3(1, 1, 1))
 		return
 	}
 
@@ -2218,7 +2218,7 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 		OutAddr:    m.scArgmaxPart.Addr,
 		Count:      m.draftHead.rows,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeArgmaxTop1S1, unsafe.Pointer(&pcArg1), uint64(uint32(unsafe.Sizeof(pcArg1))), 64, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeArgmaxTop1S1, unsafe.Pointer(&pcArg1), uint64(uint32(unsafe.Sizeof(pcArg1))), hsa.D3(64, 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 	if gated && m.scDraftCtrl != nil && m.scDraftCfg != nil && e.pipeArgmaxTop1S2Gate != nil {
 		var isLastU32 uint32
@@ -2234,14 +2234,14 @@ func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA,
 			StepIdx:    stepIdx,
 			IsLast:     isLastU32,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeArgmaxTop1S2Gate, unsafe.Pointer(&pcGate), uint64(uint32(unsafe.Sizeof(pcGate))), 1, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeArgmaxTop1S2Gate, unsafe.Pointer(&pcGate), uint64(uint32(unsafe.Sizeof(pcGate))), hsa.D3(1, 1, 1))
 	} else {
 		pcArg2 := isa.ArgmaxTop1ProbPushConst{
 			LogitsAddr: m.scArgmaxPart.Addr,
 			OutAddr:    m.scTop1Out.Addr + top1Off,
 			Count:      64,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeArgmaxTop1S2, unsafe.Pointer(&pcArg2), uint64(uint32(unsafe.Sizeof(pcArg2))), 1, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeArgmaxTop1S2, unsafe.Pointer(&pcArg2), uint64(uint32(unsafe.Sizeof(pcArg2))), hsa.D3(1, 1, 1))
 	}
 }
 
@@ -2290,7 +2290,7 @@ func (m *MTPDrafter) PopulateKVBatch(tokens []int32, rFlat []float32, startPos i
 				CAddr: e.scR.Addr + uint64(t*cfg.HCD*4),
 				Count: uint32(cfg.D),
 			}
-			_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), uint32((cfg.HCD+127)/128), 1, 1)
+			_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), hsa.D3(uint32((cfg.HCD+127)/128), 1, 1))
 		}
 		e.hsaCtx.RecordBarrierCompute(m.cb)
 		if e.mega != nil {
@@ -2313,7 +2313,7 @@ func (m *MTPDrafter) PopulateKVBatch(tokens []int32, rFlat []float32, startPos i
 			BasePos: uint32(startPos + off), ResidentCells: uint32(m.resCells),
 			RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr, RoPEMScale: e.ropeMScale,
 		}
-		_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1)
+		_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), hsa.D3(uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1))
 		if err := e.hsaCtx.EndCmd(m.cb); err != nil {
 			return err
 		}
@@ -2364,7 +2364,7 @@ func (m *MTPDrafter) recordPopulateKVCB(tokens []int32, rFlat []float32, startPo
 			CAddr: e.scR.Addr + uint64(t*cfg.HCD*4),
 			Count: uint32(cfg.D),
 		}
-		_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), uint32((cfg.HCD+127)/128), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), hsa.D3(uint32((cfg.HCD+127)/128), 1, 1))
 	}
 	e.hsaCtx.RecordBarrierCompute(m.cb)
 	if e.mega != nil {
@@ -2386,7 +2386,7 @@ func (m *MTPDrafter) recordPopulateKVCB(tokens []int32, rFlat []float32, startPo
 		BasePos: uint32(startPos), ResidentCells: uint32(m.resCells),
 		RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr, RoPEMScale: e.ropeMScale,
 	}
-	_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1)
+	_ = e.hsaCtx.RecordDispatch(m.cb, e.pipeQSANormBatch, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), hsa.D3(uint32(cfg.NHead+cfg.NHeadKV), uint32(bt), 1))
 	if addEndBarrier {
 		e.hsaCtx.RecordBarrierCompute(m.cb)
 	}

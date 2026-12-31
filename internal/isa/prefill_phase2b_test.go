@@ -102,7 +102,7 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 	dispatch := func(name string, lx, gx, gy, gz uint32, pc unsafe.Pointer, pcSize int) {
 		k := kernels[name]
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, gz, pc, uint64(pcSize)); err != nil {
+		if err := rec.DispatchDirectArgs(k, hsa.D3(lx, 1, 1), hsa.D3(gx, gy, gz), pc, uint64(pcSize)); err != nil {
 			t.Fatalf("DispatchDirectArgs(%s): %v", name, err)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {

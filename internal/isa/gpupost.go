@@ -249,7 +249,7 @@ func postCheckPM4DirectSGPR(ctx *hsa.Context, rec *hsa.PM4Recorder, kFill64 *hsa
 	const seed uint32 = 0x5A3C961E
 	pc := FillU32PushConst{DstAddr: outBuf.Addr, Seed: seed, Count: n}
 	ctx.BeginCmd(rec)
-	if err := ctx.RecordDispatch(rec, kFill64, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), 1, 1, 1); err != nil {
+	if err := ctx.RecordDispatch(rec, kFill64, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(1, 1, 1)); err != nil {
 		return GPUPOSTCheck{Name: "pm4_direct_sgpr", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
 	}
 	if err := ctx.EndCmd(rec); err != nil {
@@ -310,13 +310,13 @@ func postCheckAcquireMemCoherence(ctx *hsa.Context, rec *hsa.PM4Recorder, kFill2
 	pcC := CopyVec4PushConst{SrcAddr: bufA.Addr, DstAddr: bufB.Addr, Count: nVec4, Stride: wgs * 256}
 
 	ctx.BeginCmd(rec)
-	_ = ctx.RecordDispatch(rec, kFill256, unsafe.Pointer(&pcF1), uint64(unsafe.Sizeof(pcF1)), wgs, 1, 1)
+	_ = ctx.RecordDispatch(rec, kFill256, unsafe.Pointer(&pcF1), uint64(unsafe.Sizeof(pcF1)), hsa.D3(wgs, 1, 1))
 	ctx.RecordBarrierCompute(rec)
-	_ = ctx.RecordDispatch(rec, kCopy256, unsafe.Pointer(&pcC), uint64(unsafe.Sizeof(pcC)), wgs, 1, 1)
+	_ = ctx.RecordDispatch(rec, kCopy256, unsafe.Pointer(&pcC), uint64(unsafe.Sizeof(pcC)), hsa.D3(wgs, 1, 1))
 	ctx.RecordBarrierCompute(rec)
-	_ = ctx.RecordDispatch(rec, kFill256, unsafe.Pointer(&pcF2), uint64(unsafe.Sizeof(pcF2)), wgs, 1, 1)
+	_ = ctx.RecordDispatch(rec, kFill256, unsafe.Pointer(&pcF2), uint64(unsafe.Sizeof(pcF2)), hsa.D3(wgs, 1, 1))
 	ctx.RecordBarrierCompute(rec)
-	_ = ctx.RecordDispatch(rec, kCopy256, unsafe.Pointer(&pcC), uint64(unsafe.Sizeof(pcC)), wgs, 1, 1)
+	_ = ctx.RecordDispatch(rec, kCopy256, unsafe.Pointer(&pcC), uint64(unsafe.Sizeof(pcC)), hsa.D3(wgs, 1, 1))
 	ctx.RecordBarrierCompute(rec)
 	if err := ctx.EndCmd(rec); err != nil {
 		return GPUPOSTCheck{Name: "acquire_mem_coherence", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
@@ -370,12 +370,12 @@ func postCheckPM4TimestampFreq(ctx *hsa.Context, rec *hsa.PM4Recorder, kNoop *hs
 
 	var dummy uint64
 	ctx.BeginCmd(rec1)
-	_ = ctx.RecordDispatch(rec1, kNoop, unsafe.Pointer(&dummy), 8, 1, 1, 1)
+	_ = ctx.RecordDispatch(rec1, kNoop, unsafe.Pointer(&dummy), 8, hsa.D3(1, 1, 1))
 	ctx.RecordWriteTimestamp(rec1, ts, 0)
 	_ = ctx.EndCmd(rec1)
 
 	ctx.BeginCmd(rec2)
-	_ = ctx.RecordDispatch(rec2, kNoop, unsafe.Pointer(&dummy), 8, 1, 1, 1)
+	_ = ctx.RecordDispatch(rec2, kNoop, unsafe.Pointer(&dummy), 8, hsa.D3(1, 1, 1))
 	ctx.RecordWriteTimestamp(rec2, ts, 1)
 	_ = ctx.EndCmd(rec2)
 
@@ -443,7 +443,7 @@ func postCheckQueueRingWrap(ctx *hsa.Context, kNoop, kFill64 *hsa.Kernel, inject
 
 	var dummy uint64
 	ctx.BeginCmd(recNoop)
-	_ = ctx.RecordDispatch(recNoop, kNoop, unsafe.Pointer(&dummy), 8, 1, 1, 1)
+	_ = ctx.RecordDispatch(recNoop, kNoop, unsafe.Pointer(&dummy), 8, hsa.D3(1, 1, 1))
 	if err := ctx.EndCmd(recNoop); err != nil {
 		return GPUPOSTCheck{Name: "queue_ring_wrap", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
 	}
@@ -474,7 +474,7 @@ func postCheckQueueRingWrap(ctx *hsa.Context, kNoop, kFill64 *hsa.Kernel, inject
 	const seed uint32 = 0x2468ACE1
 	pc := FillU32PushConst{DstAddr: outBuf.Addr, Seed: seed, Count: 64}
 	ctx.BeginCmd(recFill)
-	_ = ctx.RecordDispatch(recFill, kFill64, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), 1, 1, 1)
+	_ = ctx.RecordDispatch(recFill, kFill64, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(1, 1, 1))
 	if err := ctx.EndCmd(recFill); err != nil {
 		return GPUPOSTCheck{Name: "queue_ring_wrap", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
 	}
@@ -566,7 +566,7 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 			LutAddr: tc.lut, Rows: mvRows, Cols: mvCols, Scale: 1.0,
 		}
 		ctx.BeginCmd(rec)
-		_ = ctx.RecordDispatch(rec, tc.k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), mvRows/4, 1, 1)
+		_ = ctx.RecordDispatch(rec, tc.k, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(mvRows/4, 1, 1))
 		_ = ctx.EndCmd(rec)
 		err = ctx.SubmitAndWait(0, rec)
 		bW.Free()
@@ -641,7 +641,7 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 		M: gM, N: gN, K: gK, Scale: 0.5, Flags: 0,
 	}
 	ctx.BeginCmd(rec)
-	_ = ctx.RecordDispatch(rec, kGemmS8, unsafe.Pointer(&pcG), uint64(unsafe.Sizeof(pcG)), 1, 1, 1)
+	_ = ctx.RecordDispatch(rec, kGemmS8, unsafe.Pointer(&pcG), uint64(unsafe.Sizeof(pcG)), hsa.D3(1, 1, 1))
 	_ = ctx.EndCmd(rec)
 	if err := ctx.SubmitAndWait(0, rec); err != nil {
 		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: fmt.Sprintf("GemmS8 submit: %v", err), Duration: time.Since(t0)}
@@ -706,7 +706,7 @@ func postCheckCanaryKernels(ctx *hsa.Context, rec *hsa.PM4Recorder, kIQ2S, kIQ4N
 		StartBlock: 0,
 	}
 	ctx.BeginCmd(rec)
-	_ = ctx.RecordDispatch(rec, kSealMean, unsafe.Pointer(&pcBMS), uint64(unsafe.Sizeof(pcBMS)), 1, 2, 2)
+	_ = ctx.RecordDispatch(rec, kSealMean, unsafe.Pointer(&pcBMS), uint64(unsafe.Sizeof(pcBMS)), hsa.D3(1, 2, 2))
 	_ = ctx.EndCmd(rec)
 	if err := ctx.SubmitAndWait(0, rec); err != nil {
 		return GPUPOSTCheck{Name: "canary_kernels", Passed: false, Detail: fmt.Sprintf("SealKVBlockMean submit: %v", err), Duration: time.Since(t0)}
@@ -782,7 +782,7 @@ func postCheckComputeSDMAOverlap(ctx *hsa.Context, kCopy256 *hsa.Kernel, injectF
 	pc := CopyVec4PushConst{SrcAddr: compA.Addr, DstAddr: compB.Addr, Count: vec4Count, Stride: compWGs * 256}
 	ctx.BeginCmd(rec)
 	for range compReps {
-		_ = ctx.RecordDispatch(rec, kCopy256, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), compWGs, 1, 1)
+		_ = ctx.RecordDispatch(rec, kCopy256, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(compWGs, 1, 1))
 		ctx.RecordBarrierCompute(rec)
 	}
 	if err := ctx.EndCmd(rec); err != nil {
@@ -827,7 +827,7 @@ func postCheckComputeSDMAOverlap(ctx *hsa.Context, kCopy256 *hsa.Kernel, injectF
 	if err := rec.SubmitAsync(q, false, hsa.FenceNone, hsa.FenceSystem, sigC); err != nil {
 		return GPUPOSTCheck{Name: "compute_sdma_overlap", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
 	}
-	if err := ctx.SDMACopyAsync(dstSDMA.Ptr, true, hostBuf.Ptr, false, sdmaBytes, 0, nil, sigS); err != nil {
+	if err := ctx.SDMACopyAsync(dstSDMA.Ptr, hostBuf.Ptr, sdmaBytes, hsa.SDMACopyOpts{DstIsGPU: true, CompSig: sigS}); err != nil {
 		return GPUPOSTCheck{Name: "compute_sdma_overlap", Passed: false, Detail: err.Error(), Duration: time.Since(t0)}
 	}
 	if err := sigC.WaitZero(ctx.TimeoutTicks(5), true); err != nil {
@@ -876,7 +876,7 @@ func postCheckVRAMFreeReclaim(ctx *hsa.Context, rec *hsa.PM4Recorder, kFill256 *
 		seenAddrs[buf.Addr] = true
 		pc := FillU32PushConst{DstAddr: buf.Addr, Seed: 0xDEADBEEF ^ uint32(i), Count: 256}
 		ctx.BeginCmd(rec)
-		_ = ctx.RecordDispatch(rec, kFill256, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), 1, 1, 1)
+		_ = ctx.RecordDispatch(rec, kFill256, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)), hsa.D3(1, 1, 1))
 		_ = ctx.EndCmd(rec)
 		_ = ctx.SubmitAndWait(0, rec)
 		if bi, err := ctx.QueryVRAMBudget(); err == nil && bi.UsedBytes > peakUsed {

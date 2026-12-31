@@ -99,7 +99,7 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 
 	run3D := func(k *hsa.Kernel, lx, gx, gy, gz uint32, pc unsafe.Pointer, pcSize uint64) {
 		rec.Reset()
-		if err := rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, gz, pc, pcSize); err != nil {
+		if err := rec.DispatchDirectArgs(k, hsa.D3(lx, 1, 1), hsa.D3(gx, gy, gz), pc, pcSize); err != nil {
 			t.Fatalf("DispatchDirectArgs(%s): %v", k.Name, err)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
@@ -111,7 +111,7 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 		t0 := time.Now()
 		for range iters {
 			rec.Reset()
-			_ = rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, gz, pc, pcSize)
+			_ = rec.DispatchDirectArgs(k, hsa.D3(lx, 1, 1), hsa.D3(gx, gy, gz), pc, pcSize)
 			_, _ = rec.SubmitAndWait(q)
 		}
 		return float64(time.Since(t0).Nanoseconds()) / float64(iters) / 1000.0
@@ -121,7 +121,7 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 		run3D(k, lx, gx, gy, gz, pc, pcSize)
 		rec.Reset()
 		for range iters {
-			_ = rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, gz, pc, pcSize)
+			_ = rec.DispatchDirectArgs(k, hsa.D3(lx, 1, 1), hsa.D3(gx, gy, gz), pc, pcSize)
 			rec.BarrierCompute(false)
 		}
 		t0 := time.Now()

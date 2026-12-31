@@ -154,9 +154,9 @@ func (e *Engine) cmdGPUSampleVerify(cb *hsa.PM4Recorder, bt int) {
 		OutAddr:     e.scSampleOut.Addr,
 	}
 	pcSz := uint32(unsafe.Sizeof(pc))
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSamplePenalty, unsafe.Pointer(&pc), uint64(pcSz), isa.GPUSampleStage1WGs, uint32(bt), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSamplePenalty, unsafe.Pointer(&pc), uint64(pcSz), hsa.D3(isa.GPUSampleStage1WGs, uint32(bt), 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSampleTopKS1, unsafe.Pointer(&pc), uint64(pcSz), isa.GPUSampleStage1WGs, uint32(bt), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSampleTopKS1, unsafe.Pointer(&pc), uint64(pcSz), hsa.D3(isa.GPUSampleStage1WGs, uint32(bt), 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSampleVerifyS2, unsafe.Pointer(&pc), uint64(pcSz), 1, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeSampleVerifyS2, unsafe.Pointer(&pc), uint64(pcSz), hsa.D3(1, 1, 1))
 }

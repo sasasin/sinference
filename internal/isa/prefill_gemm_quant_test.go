@@ -135,7 +135,7 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 	// A1: ConvertF32ToFP16
 	pcQ := QuantPushConst{SrcAddr: bF32.Addr, DstAddr: bF16.Addr, Rows: qRows, Cols: qCols}
 	rec.Reset()
-	_ = rec.DispatchDirectArgs(resolve("ConvertF32ToFP16"), 128, 1, 1, (qRows*qCols+511)/512, 1, 1, unsafe.Pointer(&pcQ), uint64(unsafe.Sizeof(pcQ)))
+	_ = rec.DispatchDirectArgs(resolve("ConvertF32ToFP16"), hsa.D3(128, 1, 1), hsa.D3((qRows*qCols+511)/512, 1, 1), unsafe.Pointer(&pcQ), uint64(unsafe.Sizeof(pcQ)))
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("ConvertF32ToFP16: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 	// A2: QuantizePerRowFP16ToS8
 	pcQ = QuantPushConst{SrcAddr: bF16.Addr, DstAddr: bS8.Addr, ScaleAddr: bSc.Addr, Rows: qRows, Cols: qCols}
 	rec.Reset()
-	_ = rec.DispatchDirectArgs(resolve("QuantRowF16S8"), 128, 1, 1, qRows, 1, 1, unsafe.Pointer(&pcQ), uint64(unsafe.Sizeof(pcQ)))
+	_ = rec.DispatchDirectArgs(resolve("QuantRowF16S8"), hsa.D3(128, 1, 1), hsa.D3(qRows, 1, 1), unsafe.Pointer(&pcQ), uint64(unsafe.Sizeof(pcQ)))
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("QuantRowF16S8: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 	// A3: QuantizePerBlock256S8 (F32 -> S8)
 	pcQ = QuantPushConst{SrcAddr: bF32.Addr, DstAddr: bS8.Addr, ScaleAddr: bSc.Addr, Rows: qRows, Cols: qCols}
 	rec.Reset()
-	_ = rec.DispatchDirectArgs(resolve("QuantBlk256S8"), 64, 1, 1, qCols/256, qRows, 1, unsafe.Pointer(&pcQ), uint64(unsafe.Sizeof(pcQ)))
+	_ = rec.DispatchDirectArgs(resolve("QuantBlk256S8"), hsa.D3(64, 1, 1), hsa.D3(qCols/256, qRows, 1), unsafe.Pointer(&pcQ), uint64(unsafe.Sizeof(pcQ)))
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("QuantBlk256S8: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 	// A4: QuantizePerBlock256FP16ToS8
 	pcQ = QuantPushConst{SrcAddr: bF16.Addr, DstAddr: bS8.Addr, ScaleAddr: bSc.Addr, Rows: qRows, Cols: qCols}
 	rec.Reset()
-	_ = rec.DispatchDirectArgs(resolve("QuantBlk256F16S8"), 32, 1, 1, qCols/256, qRows, 1, unsafe.Pointer(&pcQ), uint64(unsafe.Sizeof(pcQ)))
+	_ = rec.DispatchDirectArgs(resolve("QuantBlk256F16S8"), hsa.D3(32, 1, 1), hsa.D3(qCols/256, qRows, 1), unsafe.Pointer(&pcQ), uint64(unsafe.Sizeof(pcQ)))
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("QuantBlk256F16S8: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 	// A5: DequantBF16ToFP16 & DequantBF16ToInt8 & DequantBF16ToInt8Block256
 	pcQ = QuantPushConst{SrcAddr: bBF16.Addr, DstAddr: bF16.Addr, Rows: qRows, Cols: qCols}
 	rec.Reset()
-	_ = rec.DispatchDirectArgs(resolve("DequantBF16ToFP16"), 128, 1, 1, (qRows*qCols+255)/256, 1, 1, unsafe.Pointer(&pcQ), uint64(unsafe.Sizeof(pcQ)))
+	_ = rec.DispatchDirectArgs(resolve("DequantBF16ToFP16"), hsa.D3(128, 1, 1), hsa.D3((qRows*qCols+255)/256, 1, 1), unsafe.Pointer(&pcQ), uint64(unsafe.Sizeof(pcQ)))
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("DequantBF16ToFP16: %v", err)
 	}
@@ -290,7 +290,7 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 		M: gM, N: gN, K: gK, Scale: 0.75, Flags: 2,
 	}
 	rec.Reset()
-	_ = rec.DispatchDirectArgs(resolve("GemmS8_128x128_256"), 256, 1, 1, gridN, gridM, 1, unsafe.Pointer(&pcG), uint64(unsafe.Sizeof(pcG)))
+	_ = rec.DispatchDirectArgs(resolve("GemmS8_128x128_256"), hsa.D3(256, 1, 1), hsa.D3(gridN, gridM, 1), unsafe.Pointer(&pcG), uint64(unsafe.Sizeof(pcG)))
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("GemmS8_128x128_256: %v", err)
 	}
@@ -322,7 +322,7 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 		M: gM, N: gN, K: gK, GScale: 0.5, Flags: 0,
 	}
 	rec.Reset()
-	_ = rec.DispatchDirectArgs(resolve("GemmFP16_F16X_128x128"), 256, 1, 1, gridN, gridM, 1, unsafe.Pointer(&pcF16), uint64(unsafe.Sizeof(pcF16)))
+	_ = rec.DispatchDirectArgs(resolve("GemmFP16_F16X_128x128"), hsa.D3(256, 1, 1), hsa.D3(gridN, gridM, 1), unsafe.Pointer(&pcF16), uint64(unsafe.Sizeof(pcF16)))
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("GemmFP16_F16X_128x128: %v", err)
 	}
@@ -372,7 +372,7 @@ func TestPrefillGemmAndQuantKernelsOnR9700(t *testing.T) {
 		copy(hQ6.Bytes(), soaQ6)
 		pcDQ := QuantPushConst{SrcAddr: hQ6.Addr, DstAddr: hOutS8.Addr, ScaleAddr: hOutSc.Addr, Rows: dRows, Cols: dCols}
 		rec.Reset()
-		_ = rec.DispatchDirectArgs(resolve("DequantQ6S8256"), 32, 1, 1, dCols/256, dRows, 1, unsafe.Pointer(&pcDQ), uint64(unsafe.Sizeof(pcDQ)))
+		_ = rec.DispatchDirectArgs(resolve("DequantQ6S8256"), hsa.D3(32, 1, 1), hsa.D3(dCols/256, dRows, 1), unsafe.Pointer(&pcDQ), uint64(unsafe.Sizeof(pcDQ)))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatalf("DequantQ6S8256 HSA: %v", err)
 		}

@@ -152,7 +152,7 @@ func TestProbeROCm10_PersistingL2Cache(t *testing.T) {
 
 	rec.Reset()
 	ctx.RecordWriteTimestamp(rec, tsPool, 0)
-	if err := ctx.RecordDispatch(rec, kern, unsafe.Pointer(&args), uint64(unsafe.Sizeof(args)), 64, 1, 1); err != nil {
+	if err := ctx.RecordDispatch(rec, kern, unsafe.Pointer(&args), uint64(unsafe.Sizeof(args)), D3(64, 1, 1)); err != nil {
 		t.Fatalf("RecordDispatch: %v", err)
 	}
 	ctx.RecordWriteTimestamp(rec, tsPool, 1)

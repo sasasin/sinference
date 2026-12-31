@@ -14,6 +14,19 @@ const (
 	pleCacheMask      = pleCacheEntries - 1
 )
 
+type pleRowReadJob struct {
+	fileOff uint64
+	dstOff  uint32
+	rowID   uint64
+}
+
+type plePageRead struct {
+	alignedOff uint64
+	readLen    uint32
+	jobStart   uint32
+	jobEnd     uint32
+}
+
 func (p *PLEReader) ensureHotCache() {
 	if p.cacheKeys != nil || p.rowBytes == 0 || p.rowBytes > 512 {
 		return
@@ -63,16 +76,7 @@ func (p *PLEReader) ensureCompactPool() error {
 	return nil
 }
 
-// ReadRowsCompact deduplicates identical row IDs across a large Prefill chunk (e.g. 16K x 16 = 262,144 rows),
-// coalesces rows sharing the same 4 KiB NVMe page, reads unique pages in parallel across persistent O_DIRECT
-// io_uring rings, and returns the compact raw byte buffer (rowBytes/unique row: 90 B IQ4_NL, 170 B Q8_0, or
-// 320 B BF16) + uint32 lookup table mapIdx[len(rows)] for zero-CPU-dequant GPU PLEDecode.
-func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uint32, uniqCount int, err error) {
-	if len(rows) == 0 {
-		return nil, nil, 0, nil
-	}
-
-	// Open-addressing hash table for fast zero-pointer-GC row deduplication.
+func dedupRowIDs(rows []uint64) (uniqRows []uint64, mapIdx []uint32) {
 	capHT := 64
 	for capHT < len(rows)*2 {
 		capHT <<= 1
@@ -80,9 +84,8 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 	mask := uint64(capHT - 1)
 	htKeys := make([]uint64, capHT)
 	htVals := make([]uint32, capHT) // 0 = empty, else uniqIdx+1
-	uniqRows := make([]uint64, 0, len(rows)/2+16)
+	uniqRows = make([]uint64, 0, len(rows)/2+16)
 	mapIdx = make([]uint32, len(rows))
-
 	for i, r := range rows {
 		// SplitMix64-style finalizer for uniform distribution across sequential/hashed row IDs.
 		h := (r ^ (r >> 30)) * 0xbf58476d1ce4e5b9
@@ -104,93 +107,46 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 			slot = (slot + 1) & mask
 		}
 	}
+	return uniqRows, mapIdx
+}
 
-	uniqCount = len(uniqRows)
+func (p *PLEReader) collectHotCacheMissJobs(uniqRows []uint64, uniqRaw []byte) []pleRowReadJob {
 	rb := int(p.rowBytes)
-	uniqRaw = make([]byte, uniqCount*rb)
-
-	p.compactMu.Lock()
-	defer p.compactMu.Unlock()
-	p.ensureHotCache()
-
-	type rowJob struct {
-		fileOff uint64
-		rowID   uint64
-		uniqIdx uint32
-	}
-	var jobs []rowJob
-	if p.cacheKeys != nil {
-		jobs = make([]rowJob, 0, uniqCount)
+	if p.cacheKeys == nil {
+		jobs := make([]pleRowReadJob, len(uniqRows))
 		for i, r := range uniqRows {
-			slot := pleCacheSlot(r)
-			if p.cacheKeys[slot] == r+1 {
-				cOff := int(slot) * rb
-				copy(uniqRaw[i*rb:(i+1)*rb], p.cacheData[cOff:cOff+rb])
-			} else {
-				jobs = append(jobs, rowJob{
-					fileOff: p.baseOffset + r*p.rowBytes,
-					rowID:   r,
-					uniqIdx: uint32(i),
-				})
-			}
+			jobs[i] = pleRowReadJob{fileOff: p.baseOffset + r*p.rowBytes, dstOff: uint32(i * rb), rowID: r}
 		}
-		if len(jobs) == 0 {
-			return uniqRaw, mapIdx, uniqCount, nil
-		}
-	} else {
-		jobs = make([]rowJob, uniqCount)
-		for i, r := range uniqRows {
-			jobs[i] = rowJob{
-				fileOff: p.baseOffset + r*p.rowBytes,
-				rowID:   r,
-				uniqIdx: uint32(i),
-			}
-		}
+		return jobs
 	}
-
-	missCount := len(jobs)
-	// For small miss batches (<= 512 unique missed rows), use the existing ring directly with zero pool overhead.
-	if missCount <= 512 {
-		fd := int(p.file.Fd())
-		for base := 0; base < missCount; base += p.maxBatch {
-			end := min(base+p.maxBatch, missCount)
-			cnt := end - base
-			reqs := make([]ReadReq, cnt)
-			subOffs := make([]int, cnt)
-			for i := range cnt {
-				fileOff := jobs[base+i].fileOff
-				alignedOff := fileOff &^ 4095
-				subOff := int(fileOff - alignedOff)
-				readLen := 4096
-				if subOff+rb > 4096 {
-					readLen = 8192
-				}
-				slot := p.bounce[i*8192 : i*8192+readLen]
-				reqs[i] = ReadReq{FD: fd, Offset: alignedOff, Buf: slot}
-				subOffs[i] = subOff
-			}
-			if err := p.ring.ReadBatch(reqs); err != nil {
-				return nil, nil, 0, err
-			}
-			for i := range cnt {
-				jb := jobs[base+i]
-				u := int(jb.uniqIdx)
-				src := p.bounce[i*8192+subOffs[i] : i*8192+subOffs[i]+rb]
-				copy(uniqRaw[u*rb:(u+1)*rb], src)
-				if p.cacheKeys != nil {
-					cSlot := pleCacheSlot(jb.rowID)
-					cOff := int(cSlot) * rb
-					copy(p.cacheData[cOff:cOff+rb], src)
-					p.cacheKeys[cSlot] = jb.rowID + 1
-				}
-			}
+	jobs := make([]pleRowReadJob, 0, len(uniqRows))
+	for i, r := range uniqRows {
+		slot := pleCacheSlot(r)
+		if p.cacheKeys[slot] == r+1 {
+			cOff := int(slot) * rb
+			copy(uniqRaw[i*rb:(i+1)*rb], p.cacheData[cOff:cOff+rb])
+			continue
 		}
-		return uniqRaw, mapIdx, uniqCount, nil
+		jobs = append(jobs, pleRowReadJob{fileOff: p.baseOffset + r*p.rowBytes, dstOff: uint32(i * rb), rowID: r})
 	}
+	return jobs
+}
 
-	// Sort missed unique rows by file offset so multiple rows falling into the same 4 KiB page share ONE O_DIRECT I/O
-	// and NVMe receives ascending LBA order per worker.
-	slices.SortFunc(jobs, func(a, b rowJob) int {
+func (p *PLEReader) fillHotCacheFromJobs(jobs []pleRowReadJob, uniqRaw []byte) {
+	if p.cacheKeys == nil {
+		return
+	}
+	rb := int(p.rowBytes)
+	for _, jb := range jobs {
+		cSlot := pleCacheSlot(jb.rowID)
+		cOff := int(cSlot) * rb
+		copy(p.cacheData[cOff:cOff+rb], uniqRaw[jb.dstOff:int(jb.dstOff)+rb])
+		p.cacheKeys[cSlot] = jb.rowID + 1
+	}
+}
+
+func coalescePLEReads(jobs []pleRowReadJob, rowBytes uint64) []plePageRead {
+	slices.SortFunc(jobs, func(a, b pleRowReadJob) int {
 		if a.fileOff < b.fileOff {
 			return -1
 		}
@@ -199,60 +155,81 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 		}
 		return 0
 	})
-
-	// Coalesce sorted jobs into minimal 4 KiB / 8 KiB O_DIRECT page reads.
-	type pageRead struct {
-		alignedOff uint64
-		readLen    uint32
-		jobStart   uint32
-		jobEnd     uint32
-	}
-	reads := make([]pageRead, 0, missCount)
-	for i := 0; i < missCount; {
+	reads := make([]plePageRead, 0, len(jobs))
+	for i := 0; i < len(jobs); {
 		off := jobs[i].fileOff
 		aligned := off &^ 4095
-		endByte := off + p.rowBytes
 		readLen := uint64(4096)
-		if endByte > aligned+4096 {
+		if off+rowBytes > aligned+4096 {
 			readLen = 8192
 		}
 		j := i + 1
-		for j < missCount {
+		for j < len(jobs) {
 			nextOff := jobs[j].fileOff
-			if nextOff+p.rowBytes <= aligned+readLen {
+			if nextOff+rowBytes <= aligned+readLen {
 				j++
 				continue
 			}
 			// Extend 4 KiB -> 8 KiB if next row starts inside this 4 KiB page and fits within 8 KiB.
-			if readLen == 4096 && nextOff < aligned+4096 && nextOff+p.rowBytes <= aligned+8192 {
+			if readLen == 4096 && nextOff < aligned+4096 && nextOff+rowBytes <= aligned+8192 {
 				readLen = 8192
 				j++
 				continue
 			}
 			break
 		}
-		reads = append(reads, pageRead{
-			alignedOff: aligned,
-			readLen:    uint32(readLen),
-			jobStart:   uint32(i),
-			jobEnd:     uint32(j),
-		})
+		reads = append(reads, plePageRead{alignedOff: aligned, readLen: uint32(readLen), jobStart: uint32(i), jobEnd: uint32(j)})
 		i = j
 	}
+	return reads
+}
 
-	if err := p.ensureCompactPool(); err != nil {
-		return nil, nil, 0, err
+// readRowJobsSmallLocked reads <= 512 jobs using the reader's primary io_uring ring. Caller holds p.compactMu.
+func (p *PLEReader) readRowJobsSmallLocked(jobs []pleRowReadJob, dst []byte) error {
+	rb := int(p.rowBytes)
+	fd := int(p.file.Fd())
+	for base := 0; base < len(jobs); base += p.maxBatch {
+		end := min(base+p.maxBatch, len(jobs))
+		cnt := end - base
+		reqs := make([]ReadReq, cnt)
+		subOffs := make([]int, cnt)
+		for i := range cnt {
+			fileOff := jobs[base+i].fileOff
+			alignedOff := fileOff &^ 4095
+			subOff := int(fileOff - alignedOff)
+			readLen := 4096
+			if subOff+rb > 4096 {
+				readLen = 8192
+			}
+			reqs[i] = ReadReq{FD: fd, Offset: alignedOff, Buf: p.bounce[i*8192 : i*8192+readLen]}
+			subOffs[i] = subOff
+		}
+		if err := p.ring.ReadBatch(reqs); err != nil {
+			return err
+		}
+		for i := range cnt {
+			jb := jobs[base+i]
+			src := p.bounce[i*8192+subOffs[i] : i*8192+subOffs[i]+rb]
+			copy(dst[jb.dstOff:int(jb.dstOff)+rb], src)
+		}
 	}
+	return nil
+}
 
+// readRowJobsParallelLocked coalesces jobs by 4 KiB/8 KiB page and reads in parallel via compactWorkers. Caller holds p.compactMu.
+func (p *PLEReader) readRowJobsParallelLocked(jobs []pleRowReadJob, dst []byte) error {
+	reads := coalescePLEReads(jobs, p.rowBytes)
+	if err := p.ensureCompactPool(); err != nil {
+		return err
+	}
 	nReads := len(reads)
 	nWorkers := min(nReads, pleCompactWorkers)
 	fd := int(p.file.Fd())
-
-	var wg sync.WaitGroup
+	rb := int(p.rowBytes)
 	errs := make([]error, nWorkers)
 	chunkPerWorker := (nReads + nWorkers - 1) / nWorkers
-
-	for w := 0; w < nWorkers; w++ {
+	var wg sync.WaitGroup
+	for w := range nWorkers {
 		start := w * chunkPerWorker
 		if start >= nReads {
 			continue
@@ -261,47 +238,73 @@ func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uin
 		wg.Add(1)
 		go func(wid, s, e int) {
 			defer wg.Done()
-			cw := &p.compactWorkers[wid]
-			reqs := make([]ReadReq, pleCompactBatchSz)
-			for base := s; base < e; base += pleCompactBatchSz {
-				end := min(base+pleCompactBatchSz, e)
-				cnt := end - base
-				for i := range cnt {
-					pr := reads[base+i]
-					slot := cw.bounce[i*8192 : i*8192+int(pr.readLen)]
-					reqs[i] = ReadReq{FD: fd, Offset: pr.alignedOff, Buf: slot}
-				}
-				if bErr := cw.ring.ReadBatch(reqs[:cnt]); bErr != nil {
-					errs[wid] = bErr
-					return
-				}
-				for i := range cnt {
-					pr := reads[base+i]
-					slotBase := i * 8192
-					for ji := pr.jobStart; ji < pr.jobEnd; ji++ {
-						jb := jobs[ji]
-						subOff := int(jb.fileOff - pr.alignedOff)
-						u := int(jb.uniqIdx)
-						copy(uniqRaw[u*rb:(u+1)*rb], cw.bounce[slotBase+subOff:slotBase+subOff+rb])
-					}
-				}
-			}
+			errs[wid] = p.runCompactWorkerRange(&p.compactWorkers[wid], fd, rb, jobs, reads[s:e], dst)
 		}(w, start, endAll)
 	}
 	wg.Wait()
 	for _, e := range errs {
 		if e != nil {
-			return nil, nil, 0, e
+			return e
 		}
 	}
-	if p.cacheKeys != nil {
-		for _, jb := range jobs {
-			u := int(jb.uniqIdx)
-			cSlot := pleCacheSlot(jb.rowID)
-			cOff := int(cSlot) * rb
-			copy(p.cacheData[cOff:cOff+rb], uniqRaw[u*rb:(u+1)*rb])
-			p.cacheKeys[cSlot] = jb.rowID + 1
+	return nil
+}
+
+func (p *PLEReader) runCompactWorkerRange(cw *compactWorker, fd, rb int, jobs []pleRowReadJob, reads []plePageRead, dst []byte) error {
+	reqs := make([]ReadReq, pleCompactBatchSz)
+	for base := 0; base < len(reads); base += pleCompactBatchSz {
+		end := min(base+pleCompactBatchSz, len(reads))
+		cnt := end - base
+		for i := range cnt {
+			pr := reads[base+i]
+			reqs[i] = ReadReq{FD: fd, Offset: pr.alignedOff, Buf: cw.bounce[i*8192 : i*8192+int(pr.readLen)]}
+		}
+		if err := cw.ring.ReadBatch(reqs[:cnt]); err != nil {
+			return err
+		}
+		for i := range cnt {
+			pr := reads[base+i]
+			slotBase := i * 8192
+			for ji := pr.jobStart; ji < pr.jobEnd; ji++ {
+				jb := jobs[ji]
+				subOff := int(jb.fileOff - pr.alignedOff)
+				copy(dst[jb.dstOff:int(jb.dstOff)+rb], cw.bounce[slotBase+subOff:slotBase+subOff+rb])
+			}
 		}
 	}
+	return nil
+}
+
+func (p *PLEReader) readRowJobsLocked(jobs []pleRowReadJob, dst []byte) error {
+	if len(jobs) <= 512 {
+		return p.readRowJobsSmallLocked(jobs, dst)
+	}
+	return p.readRowJobsParallelLocked(jobs, dst)
+}
+
+// ReadRowsCompact deduplicates identical row IDs across a large Prefill chunk (e.g. 16K x 16 = 262,144 rows),
+// coalesces rows sharing the same 4 KiB NVMe page, reads unique pages in parallel across persistent O_DIRECT
+// io_uring rings, and returns the compact raw byte buffer (rowBytes/unique row: 90 B IQ4_NL, 170 B Q8_0, or
+// 320 B BF16) + uint32 lookup table mapIdx[len(rows)] for zero-CPU-dequant GPU PLEDecode.
+func (p *PLEReader) ReadRowsCompact(rows []uint64) (uniqRaw []byte, mapIdx []uint32, uniqCount int, err error) {
+	if len(rows) == 0 {
+		return nil, nil, 0, nil
+	}
+	uniqRows, mapIdx := dedupRowIDs(rows)
+	uniqCount = len(uniqRows)
+	uniqRaw = make([]byte, uniqCount*int(p.rowBytes))
+
+	p.compactMu.Lock()
+	defer p.compactMu.Unlock()
+	p.ensureHotCache()
+
+	jobs := p.collectHotCacheMissJobs(uniqRows, uniqRaw)
+	if len(jobs) == 0 {
+		return uniqRaw, mapIdx, uniqCount, nil
+	}
+	if err := p.readRowJobsLocked(jobs, uniqRaw); err != nil {
+		return nil, nil, 0, err
+	}
+	p.fillHotCacheFromJobs(jobs, uniqRaw)
 	return uniqRaw, mapIdx, uniqCount, nil
 }

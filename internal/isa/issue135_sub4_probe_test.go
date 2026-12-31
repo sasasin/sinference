@@ -222,12 +222,12 @@ func TestProbeIssue135Sub4(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsB[0]), 16, numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsB[0]), 16, hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&argsO[0]), 16, numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&argsO[0]), 16, hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -264,12 +264,12 @@ func TestProbeIssue135Sub4(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsB[0]), 16, numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsB[0]), 16, hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&argsO[0]), 16, numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&argsO[0]), 16, hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -301,12 +301,12 @@ func TestProbeIssue135Sub4(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsB[0]), 16, numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsB[0]), 16, hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&argsO[0]), 16, numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&argsO[0]), 16, hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}

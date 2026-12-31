@@ -101,9 +101,9 @@ func TestElasticSDMASpillRestoreRoundtrip(t *testing.T) {
 			}
 			vPtr := unsafe.Add(vram.Ptr, off)
 			if d2h {
-				err = ctx.SDMACopyAsync(e.elasticBounceBuf[slot].Ptr, false, vPtr, true, uint64(n), engMask, nil, sig)
+				err = ctx.SDMACopyAsync(e.elasticBounceBuf[slot].Ptr, vPtr, uint64(n), hsa.SDMACopyOpts{SrcIsGPU: true, EngineMask: engMask, CompSig: sig})
 			} else {
-				err = ctx.SDMACopyAsync(vPtr, true, e.elasticBounceBuf[slot].Ptr, false, uint64(n), engMask, nil, sig)
+				err = ctx.SDMACopyAsync(vPtr, e.elasticBounceBuf[slot].Ptr, uint64(n), hsa.SDMACopyOpts{DstIsGPU: true, EngineMask: engMask, CompSig: sig})
 			}
 			if err != nil {
 				sig.Destroy()

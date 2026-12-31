@@ -2554,19 +2554,19 @@ func (e *Engine) ResetSession(st *SessionState, espOn bool) {
 	if b := st.pleConvHistBuf; b != nil {
 		cnt := uint32(b.Size / 4)
 		pc := isa.ElemPushConst{AAddr: b.Addr, Count: cnt}
-		_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (cnt+255)/256, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3((cnt+255)/256, 1, 1))
 	}
 	for l := 0; l < e.Cfg.BlockCount; l++ {
 		if !e.layers[l].isQSA {
 			if b := st.gdnStateBufs[l]; b != nil {
 				cnt := uint32(b.Size / 4)
 				pc := isa.ElemPushConst{AAddr: b.Addr, Count: cnt}
-				_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (cnt+255)/256, 1, 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3((cnt+255)/256, 1, 1))
 			}
 			if b := st.gdnHistBufs[l]; b != nil {
 				cnt := uint32(b.Size / 4)
 				pc := isa.ElemPushConst{AAddr: b.Addr, Count: cnt}
-				_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), (cnt+255)/256, 1, 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3((cnt+255)/256, 1, 1))
 			}
 		}
 	}

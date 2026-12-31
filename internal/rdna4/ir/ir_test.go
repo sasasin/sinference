@@ -228,7 +228,7 @@ func TestIRCompilerExhaustiveOnR9700(t *testing.T) {
 	ka.U64Slice()[0] = in1.Addr
 	ka.U64Slice()[1] = out1.Addr
 	ka.U64Slice()[2] = out1_64.Addr
-	if _, err := q.DispatchAQLSync(kMath, 32, 1, 1, 32, 1, 1, 0, ka.Ptr, hsa.FenceSystem, hsa.FenceSystem); err != nil {
+	if _, err := q.DispatchAQLSync(kMath, hsa.D3(32, 1, 1), hsa.D3(uint32(32), uint32(1), uint32(1)), ka.Ptr, hsa.AQLDispatchOpts{Acq: hsa.FenceSystem, Rel: hsa.FenceSystem}); err != nil {
 		t.Fatalf("k_math dispatch: %v", err)
 	}
 	out1U := out1.U32Slice()
@@ -262,7 +262,7 @@ func TestIRCompilerExhaustiveOnR9700(t *testing.T) {
 	at2.U32Slice()[0] = 0
 	ka.U64Slice()[0] = out2.Addr
 	ka.U64Slice()[1] = at2.Addr
-	if _, err := q.DispatchAQLSync(kCF, 32, 1, 1, 32, 1, 1, kCF.LDSBytes, ka.Ptr, hsa.FenceSystem, hsa.FenceSystem); err != nil {
+	if _, err := q.DispatchAQLSync(kCF, hsa.D3(32, 1, 1), hsa.D3(uint32(32), uint32(1), uint32(1)), ka.Ptr, hsa.AQLDispatchOpts{LDSBytes: kCF.LDSBytes, Acq: hsa.FenceSystem, Rel: hsa.FenceSystem}); err != nil {
 		t.Fatalf("k_cf_sub dispatch: %v", err)
 	}
 	out2U := out2.U32Slice()
@@ -343,7 +343,7 @@ func TestIRCompilerExhaustiveOnR9700(t *testing.T) {
 	ka.U64Slice()[3] = bufAF16.Addr
 	ka.U64Slice()[4] = bufBF16.Addr
 	ka.U64Slice()[5] = bufCF32.Addr
-	if _, err := q.DispatchAQLSync(kWMMA, 32, 1, 1, 32, 1, 1, 0, ka.Ptr, hsa.FenceSystem, hsa.FenceSystem); err != nil {
+	if _, err := q.DispatchAQLSync(kWMMA, hsa.D3(32, 1, 1), hsa.D3(uint32(32), uint32(1), uint32(1)), ka.Ptr, hsa.AQLDispatchOpts{Acq: hsa.FenceSystem, Rel: hsa.FenceSystem}); err != nil {
 		t.Fatalf("k_wmma dispatch: %v", err)
 	}
 	gotS32 := unsafe.Slice((*int32)(bufCS32.Ptr), 256)

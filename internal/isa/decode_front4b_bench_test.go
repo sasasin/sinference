@@ -242,7 +242,7 @@ func TestFront4BDecodeMicrobench(t *testing.T) {
 		pcWarm := MatVecPushConst{WAddr: bW.Addr, XAddr: bX.Addr, YAddr: bY.Addr, Rows: hcD, Cols: modelD, Scale: 1.0}
 		rec.Reset()
 		for range 400 {
-			_ = rec.DispatchDirectArgs(kWarm, 128, 1, 1, hcD/8, 1, 1, unsafe.Pointer(&pcWarm), uint64(unsafe.Sizeof(pcWarm)))
+			_ = rec.DispatchDirectArgs(kWarm, hsa.D3(128, 1, 1), hsa.D3(hcD/8, 1, 1), unsafe.Pointer(&pcWarm), uint64(unsafe.Sizeof(pcWarm)))
 			rec.BarrierCompute(true)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
@@ -255,7 +255,7 @@ func TestFront4BDecodeMicrobench(t *testing.T) {
 		lx := wgMap[kName]
 		rec.Reset()
 		for range 10 {
-			if err := rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, 1, pc, pcSz); err != nil {
+			if err := rec.DispatchDirectArgs(k, hsa.D3(lx, 1, 1), hsa.D3(gx, gy, 1), pc, pcSz); err != nil {
 				t.Fatalf("warmup dispatch(%s): %v", label, err)
 			}
 			rec.BarrierCompute(true)
@@ -265,7 +265,7 @@ func TestFront4BDecodeMicrobench(t *testing.T) {
 		}
 		rec.Reset()
 		for range iters {
-			if err := rec.DispatchDirectArgs(k, lx, 1, 1, gx, gy, 1, pc, pcSz); err != nil {
+			if err := rec.DispatchDirectArgs(k, hsa.D3(lx, 1, 1), hsa.D3(gx, gy, 1), pc, pcSz); err != nil {
 				t.Fatalf("dispatch(%s): %v", label, err)
 			}
 			rec.BarrierCompute(true)
@@ -522,7 +522,7 @@ func TestFront4BMoEAB(t *testing.T) {
 		pcW := MatVecPushConst{WAddr: bW.Addr, XAddr: bX.Addr, YAddr: bY.Addr, Rows: 10240, Cols: modelD, Scale: 1.0}
 		rec.Reset()
 		for range 400 {
-			_ = rec.DispatchDirectArgs(kW, 128, 1, 1, 10240/8, 1, 1, unsafe.Pointer(&pcW), uint64(unsafe.Sizeof(pcW)))
+			_ = rec.DispatchDirectArgs(kW, hsa.D3(128, 1, 1), hsa.D3(10240/8, 1, 1), unsafe.Pointer(&pcW), uint64(unsafe.Sizeof(pcW)))
 			rec.BarrierCompute(true)
 		}
 		_, _ = rec.SubmitAndWait(q)
@@ -532,7 +532,7 @@ func TestFront4BMoEAB(t *testing.T) {
 		k := kMap[kName]
 		rec.Reset()
 		for range 10 {
-			_ = rec.DispatchDirectArgs(k, 128, 1, 1, gx, gy, 1, pc, pcSz)
+			_ = rec.DispatchDirectArgs(k, hsa.D3(128, 1, 1), hsa.D3(gx, gy, 1), pc, pcSz)
 			rec.BarrierCompute(true)
 		}
 		if _, err := rec.SubmitAndWait(q); err != nil {
@@ -541,7 +541,7 @@ func TestFront4BMoEAB(t *testing.T) {
 		const iters = 40
 		rec.Reset()
 		for range iters {
-			_ = rec.DispatchDirectArgs(k, 128, 1, 1, gx, gy, 1, pc, pcSz)
+			_ = rec.DispatchDirectArgs(k, hsa.D3(128, 1, 1), hsa.D3(gx, gy, 1), pc, pcSz)
 			rec.BarrierCompute(true)
 		}
 		t0 := time.Now()

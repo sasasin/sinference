@@ -915,7 +915,7 @@ func (e *Engine) cmdQuantBlk256S8(cb *hsa.PM4Recorder, ps *prefillState, srcF32B
 		gy = 32768
 		gz = uint32((rows + 32767) / 32768)
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, ps.pQuantBlk256S8, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), uint32(cols/256), gy, gz)
+	_ = e.hsaCtx.RecordDispatch(cb, ps.pQuantBlk256S8, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(uint32(cols/256), gy, gz))
 }
 
 func (e *Engine) cmdQuantBlk256F16ToS8(cb *hsa.PM4Recorder, ps *prefillState, srcF16BDA, dstS8BDA, dstScBDA uint64, rows, cols int) {
@@ -929,7 +929,7 @@ func (e *Engine) cmdQuantBlk256F16ToS8(cb *hsa.PM4Recorder, ps *prefillState, sr
 		gy = 32768
 		gz = uint32((rows + 32767) / 32768)
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, ps.pQuantBlk256F16S8, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), uint32(cols/256), gy, gz)
+	_ = e.hsaCtx.RecordDispatch(cb, ps.pQuantBlk256F16S8, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(uint32(cols/256), gy, gz))
 }
 
 func (e *Engine) cmdDequantBF16F16Safe(cb *hsa.PM4Recorder, ps *prefillState, srcBF16BDA, dstF16BDA uint64, rows, cols int) {
@@ -943,7 +943,7 @@ func (e *Engine) cmdDequantBF16F16Safe(cb *hsa.PM4Recorder, ps *prefillState, sr
 			Rows:    1,
 			Cols:    uint32(n),
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantBF16F16, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), uint32((n+255)/256), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantBF16F16, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(uint32((n+255)/256), 1, 1))
 	}
 }
 
@@ -954,22 +954,22 @@ func (e *Engine) cmdPrefillDenseFP16F16X(cb *hsa.PM4Recorder, ps *prefillState, 
 	case gguf.TypeF32:
 		totalV4 := (gt.rows * gt.cols) / 4
 		pcC := isa.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.Addr, Rows: gt.rows, Cols: gt.cols}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcC), uint64(uint32(unsafe.Sizeof(pcC))), (totalV4+127)/128, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcC), uint64(uint32(unsafe.Sizeof(pcC))), hsa.D3((totalV4+127)/128, 1, 1))
 	case gguf.TypeBF16:
 		e.cmdDequantBF16F16Safe(cb, ps, gt.bda, ws.WFP16.Addr, int(gt.rows), int(gt.cols))
 	case gguf.TypeQ8_0:
 		pcDQ := isa.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.Addr, Rows: gt.rows, Cols: gt.cols}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ8FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), gt.rows, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ8FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), hsa.D3(gt.rows, 1, 1))
 	default:
 		pcDQ := isa.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.Addr, Rows: gt.rows, Cols: gt.cols}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ6FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), gt.cols/256, gt.rows, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ6FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), hsa.D3(gt.cols/256, gt.rows, 1))
 	}
 	e.hsaCtx.RecordBarrierCompute(cb)
 	pcG := isa.PrefillGemmF16XPushConst{
 		XAddr: xF16BDA, WAddr: ws.WFP16.Addr, YAddr: yBDA, Y2Addr: y2BDA,
 		M: uint32(T), N: gt.rows, K: gt.cols, GScale: 1.0, Flags: flags,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F16XFast, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), (gt.rows+127)/128, uint32((T+127)/128), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F16XFast, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), hsa.D3((gt.rows+127)/128, uint32((T+127)/128), 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
@@ -983,9 +983,9 @@ func (e *Engine) cmdPrefillDenseFP16(cb *hsa.PM4Recorder, ps *prefillState, gt g
 		} else {
 			pcDQ := isa.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.Addr, Rows: gt.rows, Cols: gt.cols}
 			if gt.typ == gguf.TypeQ8_0 {
-				_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ8FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), gt.rows, 1, 1)
+				_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ8FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), hsa.D3(gt.rows, 1, 1))
 			} else {
-				_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ6FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), gt.cols/256, gt.rows, 1)
+				_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ6FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), hsa.D3(gt.cols/256, gt.rows, 1))
 			}
 		}
 		e.hsaCtx.RecordBarrierCompute(cb)
@@ -993,14 +993,14 @@ func (e *Engine) cmdPrefillDenseFP16(cb *hsa.PM4Recorder, ps *prefillState, gt g
 			XAddr: xF32BDA, WAddr: ws.WFP16.Addr, YAddr: yBDA,
 			M: uint32(T), N: gt.rows, K: gt.cols, Scale: 1.0, Flags: flags,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F16X, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), (gt.rows+127)/128, uint32((T+127)/128), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F16X, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), hsa.D3((gt.rows+127)/128, uint32((T+127)/128), 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 	case gguf.TypeF32:
 		pcG := isa.PrefillGemmPushConst{
 			XAddr: xF32BDA, WAddr: gt.bda, YAddr: yBDA,
 			M: uint32(T), N: gt.rows, K: gt.cols, Scale: 1.0, Flags: flags,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F32W, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), (gt.rows+127)/128, uint32((T+127)/128), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F32W, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), hsa.D3((gt.rows+127)/128, uint32((T+127)/128), 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 	}
 }
@@ -1026,9 +1026,9 @@ func (e *Engine) cmdPrefillDenseS8(cb *hsa.PM4Recorder, ps *prefillState, gt gpu
 			Cols:      gt.cols,
 		}
 		if gt.typ == gguf.TypeQ8_0 {
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ8S8256, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), gt.cols/256, gt.rows, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ8S8256, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), hsa.D3(gt.cols/256, gt.rows, 1))
 		} else {
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ6S8256, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), gt.cols/256, gt.rows, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ6S8256, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), hsa.D3(gt.cols/256, gt.rows, 1))
 		}
 		e.hsaCtx.RecordBarrierCompute(cb)
 
@@ -1044,7 +1044,7 @@ func (e *Engine) cmdPrefillDenseS8(cb *hsa.PM4Recorder, ps *prefillState, gt gpu
 			Scale:      1.0,
 			Flags:      flags,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmS8256, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), (gt.rows+127)/128, uint32((T+127)/128), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmS8256, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), hsa.D3((gt.rows+127)/128, uint32((T+127)/128), 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 
 	case gguf.TypeBF16:
@@ -1065,7 +1065,7 @@ func (e *Engine) cmdPrefillDenseS8(cb *hsa.PM4Recorder, ps *prefillState, gt gpu
 			Scale: 1.0,
 			Flags: flags,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F16X, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), (gt.rows+127)/128, uint32((T+127)/128), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F16X, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), hsa.D3((gt.rows+127)/128, uint32((T+127)/128), 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 
 	case gguf.TypeF32:
@@ -1079,7 +1079,7 @@ func (e *Engine) cmdPrefillDenseS8(cb *hsa.PM4Recorder, ps *prefillState, gt gpu
 			Scale: 1.0,
 			Flags: flags,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F32W, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), (gt.rows+127)/128, uint32((T+127)/128), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F32W, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), hsa.D3((gt.rows+127)/128, uint32((T+127)/128), 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 	}
 }
@@ -1171,7 +1171,7 @@ func (e *Engine) cmdPrefillHCRead(cb *hsa.PM4Recorder, ps *prefillState, T int, 
 			T:             uint32(T),
 			Flags:         flags,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pHCWriteNormQ16, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), uint32(T), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pHCWriteNormQ16, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), hsa.D3(uint32(T), 1, 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 		if f32ToQ16 {
 			e.cmdCopyBytes(cb, rq16Addr, ws.RQ16BDA, uint64(T)*uint64(cfg.HCD)*2)
@@ -1190,9 +1190,9 @@ func (e *Engine) cmdPrefillHCRead(cb *hsa.PM4Recorder, ps *prefillState, T int, 
 		} else {
 			pcDQ := isa.QuantPushConst{SrcAddr: gt.bda, DstAddr: dstBDA, Rows: gt.rows, Cols: gt.cols}
 			if gt.typ == gguf.TypeQ8_0 {
-				_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ8FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), gt.rows, 1, 1)
+				_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ8FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), hsa.D3(gt.rows, 1, 1))
 			} else {
-				_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ6FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), gt.cols/256, gt.rows, 1)
+				_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ6FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), hsa.D3(gt.cols/256, gt.rows, 1))
 			}
 		}
 	}
@@ -1208,9 +1208,9 @@ func (e *Engine) cmdPrefillHCRead(cb *hsa.PM4Recorder, ps *prefillState, T int, 
 			M: uint32(T), N: down.rows + inj.rows, K: down.cols, GScale: 1.0, Flags: 8,
 		}
 		if T <= 1280 && ps.pHCDownInjSmall != nil {
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInjSmall, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), uint32((T+15)/16), (pcG.N+15)/16, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInjSmall, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), hsa.D3(uint32((T+15)/16), (pcG.N+15)/16, 1))
 		} else {
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), uint32((T+63)/64), 1, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), hsa.D3(uint32((T+63)/64), 1, 1))
 		}
 		e.hsaCtx.RecordBarrierCompute(cb)
 	} else {
@@ -1221,9 +1221,9 @@ func (e *Engine) cmdPrefillHCRead(cb *hsa.PM4Recorder, ps *prefillState, T int, 
 			M: uint32(T), N: down.rows, K: down.cols, GScale: 1.0, Flags: 0,
 		}
 		if T <= 1280 && ps.pHCDownInjSmall != nil {
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInjSmall, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), uint32((T+15)/16), (pcG.N+15)/16, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInjSmall, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), hsa.D3(uint32((T+15)/16), (pcG.N+15)/16, 1))
 		} else {
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), uint32((T+63)/64), 1, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCDownInj, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), hsa.D3(uint32((T+63)/64), 1, 1))
 		}
 		e.hsaCtx.RecordBarrierCompute(cb)
 	}
@@ -1237,7 +1237,7 @@ func (e *Engine) cmdPrefillHCRead(cb *hsa.PM4Recorder, ps *prefillState, T int, 
 		LoAddr: ws.Lo.Addr, WUpAddr: ws.WFP16.Addr, XNF16Addr: ws.Buf10K.Addr,
 		XOutAddr: ws.X.Addr, XS8Addr: xS8BDA, XScaleAddr: xScBDA, T: uint32(T),
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, ps.pHCUpMixQ256, unsafe.Pointer(&pcUpMix), uint64(uint32(unsafe.Sizeof(pcUpMix))), uint32(cfg.D/256), uint32((T+127)/128), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, ps.pHCUpMixQ256, unsafe.Pointer(&pcUpMix), uint64(uint32(unsafe.Sizeof(pcUpMix))), hsa.D3(uint32(cfg.D/256), uint32((T+127)/128), 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
@@ -1252,7 +1252,7 @@ func (e *Engine) cmdCopyBytesMaxWGs(cb *hsa.PM4Recorder, srcBDA, dstBDA uint64, 
 	}
 	wgs := min((nVec4+255)/256, maxWGs)
 	pc := isa.CopyVec4PushConst{SrcAddr: srcBDA, DstAddr: dstBDA, Count: nVec4, Stride: wgs * 256}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), wgs, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeCopyVec4, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(wgs, 1, 1))
 }
 
 type pleCompactRes struct {
@@ -1778,12 +1778,12 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 		pcEmb := isa.PrefillBroadcastEmbIQ4XSPushConst{
 			RawAddr: ws.HostR.Addr, LutAddr: e.lutIQ4BDA, DstAddr: ws.RFull.Addr, T: uint32(T), D: uint32(cfg.D),
 		}
-		_ = e.hsaCtx.RecordDispatch(embCB, ps.pBroadcastEmbIQ4XS, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), uint32(cfg.D/256), uint32(T), 1)
+		_ = e.hsaCtx.RecordDispatch(embCB, ps.pBroadcastEmbIQ4XS, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), hsa.D3(uint32(cfg.D/256), uint32(T), 1))
 	} else {
 		pcEmb := isa.PrefillBroadcastEmbPushConst{
 			SrcAddr: ws.HostR.Addr, DstAddr: ws.RFull.Addr, T: uint32(T), D: uint32(cfg.D),
 		}
-		_ = e.hsaCtx.RecordDispatch(embCB, ps.pBroadcastEmb, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), uint32((cfg.D/4+127)/128), uint32(T), 1)
+		_ = e.hsaCtx.RecordDispatch(embCB, ps.pBroadcastEmb, unsafe.Pointer(&pcEmb), uint64(uint32(unsafe.Sizeof(pcEmb))), hsa.D3(uint32((cfg.D/4+127)/128), uint32(T), 1))
 	}
 	if e.GPUProf != nil {
 		e.GPUProf.EndCB(embCB)
@@ -2054,7 +2054,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				RFullAddr: ws.RFull.Addr, PrevOutAddr: ws.PrevOut.Addr, PrevInjAddr: ws.PrevInj.Addr,
 				T: uint32(T), Flags: 1, // HasPrev=1, DoNorm=0, F32
 			}
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFlush), uint64(uint32(unsafe.Sizeof(pcFlush))), uint32(T), 1, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFlush), uint64(uint32(unsafe.Sizeof(pcFlush))), hsa.D3(uint32(T), 1, 1))
 			// Decode compact PLE sets (IQ4_NL / Q8_0 / BF16) via Flags=1 [T*2] SetMap -> ws.X [T, 2560] directly on GPU!
 			pcDec := isa.PLEDecodePushConst{
 				UniqRawAddr: ws.HostR.Addr,
@@ -2073,7 +2073,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			case gguf.TypeBF16:
 				plePipe = ps.pPLEDecodeBF16
 			}
-			_ = e.hsaCtx.RecordDispatch(cb, plePipe, unsafe.Pointer(&pcDec), uint64(uint32(unsafe.Sizeof(pcDec))), uint32(T), 1, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, plePipe, unsafe.Pointer(&pcDec), uint64(uint32(unsafe.Sizeof(pcDec))), hsa.D3(uint32(T), 1, 1))
 			e.hsaCtx.RecordBarrierCompute(cb)
 
 			// Project PLE decoded embedding ws.X [T, 2560] F32 -> pleKey [T, 10240] & pleValue [T, 2560].
@@ -2082,7 +2082,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			if gl.pleKey.typ == gguf.TypeBF16 && gl.pleValue.typ == gguf.TypeBF16 {
 				totalV4 := uint32(T * cfg.D / 4)
 				pcC := isa.QuantPushConst{SrcAddr: ws.X.Addr, DstAddr: ws.XFP16.Addr, Rows: uint32(T), Cols: uint32(cfg.D)}
-				_ = e.hsaCtx.RecordDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcC), uint64(uint32(unsafe.Sizeof(pcC))), (totalV4+127)/128, 1, 1)
+				_ = e.hsaCtx.RecordDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcC), uint64(uint32(unsafe.Sizeof(pcC))), hsa.D3((totalV4+127)/128, 1, 1))
 				e.hsaCtx.RecordBarrierCompute(cb)
 				e.cmdPrefillDenseFP16F16X(cb, ps, gl.pleKey, ws.XFP16.Addr, ws.Buf12K.Addr, 0, T, 0)
 				e.cmdPrefillDenseFP16F16X(cb, ps, gl.pleValue, ws.XFP16.Addr, ws.PrevOut.Addr, 0, T, 0)
@@ -2108,11 +2108,11 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				PendingAddr:  ws.Buf10K.Addr,
 				BatchT:       uint32(T),
 			}
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pPLEPrep, unsafe.Pointer(&pcPLE), uint64(uint32(unsafe.Sizeof(pcPLE))), 4, uint32(T), 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pPLEPrep, unsafe.Pointer(&pcPLE), uint64(uint32(unsafe.Sizeof(pcPLE))), hsa.D3(4, uint32(T), 1))
 			e.hsaCtx.RecordBarrierCompute(cb)
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pPLEConvAdd, unsafe.Pointer(&pcPLE), uint64(uint32(unsafe.Sizeof(pcPLE))), uint32(cfg.HCD/128), uint32(T), 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pPLEConvAdd, unsafe.Pointer(&pcPLE), uint64(uint32(unsafe.Sizeof(pcPLE))), hsa.D3(uint32(cfg.HCD/128), uint32(T), 1))
 			e.hsaCtx.RecordBarrierCompute(cb)
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipePLECommit, unsafe.Pointer(&pcPLE), uint64(uint32(unsafe.Sizeof(pcPLE))), uint32(cfg.HCD/128), 1, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipePLECommit, unsafe.Pointer(&pcPLE), uint64(uint32(unsafe.Sizeof(pcPLE))), hsa.D3(uint32(cfg.HCD/128), 1, 1))
 			e.hsaCtx.RecordBarrierCompute(cb)
 		}
 		if gl.hasPLE && gl.isQSA {
@@ -2186,7 +2186,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					XAddr: ws.X.Addr, WAddr: ws.WFP16.Addr, YAddr: ws.Alpha.Addr, Y2Addr: ws.Beta.Addr,
 					M: uint32(T), N: 96, K: gl.ssmAlpha.cols, GScale: 1.0, Flags: 32,
 				}
-				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGemmFP16F16XFast, unsafe.Pointer(&pcAB), uint64(uint32(unsafe.Sizeof(pcAB))), 1, uint32((T+127)/128), 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGemmFP16F16XFast, unsafe.Pointer(&pcAB), uint64(uint32(unsafe.Sizeof(pcAB))), hsa.D3(1, uint32((T+127)/128), 1))
 				e.hsaCtx.RecordBarrierCompute(e.cbA)
 			} else {
 				e.cmdPrefillDenseFP16F16X(e.cbA, ps, gl.ssmAlpha, ws.X.Addr, ws.Alpha.Addr, 0, T, 0)
@@ -2225,18 +2225,18 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 			}
 			switch {
 			case fuseConvV:
-				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvF16, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), 32, uint32((T+63)/64), 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvF16, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), hsa.D3(32, uint32((T+63)/64), 1))
 
 			case convPad == 3 && ps.pGDNConvF16 != nil:
-				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvF16, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), uint32((T+63)/64), 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvF16, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), hsa.D3(uint32(cfg.HCD/128), uint32((T+63)/64), 1))
 
 			default:
-				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConv, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), uint32((T+15)/16), 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConv, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), hsa.D3(uint32(cfg.HCD/128), uint32((T+15)/16), 1))
 
 			}
 			e.hsaCtx.RecordBarrierCompute(e.cbA)
 			if !fuseConvV {
-				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvHist, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), 1, 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvHist, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), hsa.D3(uint32(cfg.HCD/128), 1, 1))
 				e.hsaCtx.RecordBarrierCompute(e.cbA)
 			}
 
@@ -2261,18 +2261,18 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				pcChkPrep.StateAddr = ws.Buf12K.Addr
 				pcChkPrep.StateHistAddr = st.gdnHistBufs[l].Addr
 				pcChkPrep.ZOutAddr = gl.ssmConv1D
-				_ = e.hsaCtx.RecordDispatch(e.cbA, pPrep, unsafe.Pointer(&pcChkPrep), uint64(uint32(unsafe.Sizeof(pcChkPrep))), uint32(cfg.SSMTimeRank), uint32(nChunks), 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, pPrep, unsafe.Pointer(&pcChkPrep), uint64(uint32(unsafe.Sizeof(pcChkPrep))), hsa.D3(uint32(cfg.SSMTimeRank), uint32(nChunks), 1))
 				e.hsaCtx.RecordBarrierCompute(e.cbA)
-				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvHist, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), uint32(cfg.HCD/128), 1, 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNConvHist, unsafe.Pointer(&pcConv), uint64(uint32(unsafe.Sizeof(pcConv))), hsa.D3(uint32(cfg.HCD/128), 1, 1))
 				e.hsaCtx.RecordBarrierCompute(e.cbA)
 			} else {
-				_ = e.hsaCtx.RecordDispatch(e.cbA, pPrep, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), uint32(cfg.SSMTimeRank), uint32(nChunks), 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, pPrep, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), hsa.D3(uint32(cfg.SSMTimeRank), uint32(nChunks), 1))
 				e.hsaCtx.RecordBarrierCompute(e.cbA)
 			}
 			if pState == ps.pGDNChunkStateF16 {
-				_ = e.hsaCtx.RecordDispatch(e.cbA, pState, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), 4, uint32(cfg.SSMTimeRank), 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, pState, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), hsa.D3(4, uint32(cfg.SSMTimeRank), 1))
 			} else {
-				_ = e.hsaCtx.RecordDispatch(e.cbA, pState, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), uint32(cfg.SSMTimeRank), 4, 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, pState, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), hsa.D3(uint32(cfg.SSMTimeRank), 4, 1))
 			}
 			e.hsaCtx.RecordBarrierCompute(e.cbA)
 			useFusedGDNS8 := e.optInFast && chkPad == 3 && (gl.ssmOut.typ == gguf.TypeQ8_0 || gl.ssmOut.typ == gguf.TypeQ6_K)
@@ -2282,9 +2282,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				pcChkS8 := pcChk
 				pcChkS8.WAddr = outS8BDA
 				pcChkS8.BetaAddr = outScBDA
-				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNChunkOutS8, unsafe.Pointer(&pcChkS8), uint64(uint32(unsafe.Sizeof(pcChkS8))), uint32(cfg.SSMTimeRank/2), uint32(nChunks), 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pGDNChunkOutS8, unsafe.Pointer(&pcChkS8), uint64(uint32(unsafe.Sizeof(pcChkS8))), hsa.D3(uint32(cfg.SSMTimeRank/2), uint32(nChunks), 1))
 			} else {
-				_ = e.hsaCtx.RecordDispatch(e.cbA, pOut, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), uint32(cfg.SSMTimeRank), uint32(nChunks), 1)
+				_ = e.hsaCtx.RecordDispatch(e.cbA, pOut, unsafe.Pointer(&pcChk), uint64(uint32(unsafe.Sizeof(pcChk))), hsa.D3(uint32(cfg.SSMTimeRank), uint32(nChunks), 1))
 			}
 			e.hsaCtx.RecordBarrierCompute(e.cbA)
 
@@ -2543,9 +2543,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					Pos3DAddr:       chunkPos3DAddr,
 				}
 				if e.kvQuant == KVQuantINT8 {
-					_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
+					_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), hsa.D3(uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1))
 				} else {
-					_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeQSANormQuant, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1)
+					_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeQSANormQuant, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), hsa.D3(uint32((cfg.NHead+cfg.NHeadKV+7)/8), uint32(T), 1))
 				}
 				e.hsaCtx.RecordBarrierCompute(e.cbA)
 				// Direct Zero-Copy GPU Write-Through: gather newly written KV pages straight into SysRAM GTT backing store!
@@ -2554,7 +2554,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				pcGath = e.kvDirectTransferPC(st, l, e.kvSlotMapBuf.Addr, 0, pStart, nWriteP)
 				deferPCIeUplink = gpuIdxAligned && !shortCtx
 				if !deferPCIeUplink {
-					_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint64(uint32(unsafe.Sizeof(pcGath))), uint32(nWriteP), 1, 1)
+					_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint64(uint32(unsafe.Sizeof(pcGath))), hsa.D3(uint32(nWriteP), 1, 1))
 				}
 				if pStart+nWriteP > ks.touchedPages {
 					ks.touchedPages = pStart + nWriteP
@@ -2576,7 +2576,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr, RoPEMScale: e.ropeMScale,
 						Pos3DAddr: chunkPos3DAddr,
 					}
-					_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAIdxPoolK, unsafe.Pointer(&pcPK), uint64(uint32(unsafe.Sizeof(pcPK))), uint32(newB), 1, 1)
+					_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAIdxPoolK, unsafe.Pointer(&pcPK), uint64(uint32(unsafe.Sizeof(pcPK))), hsa.D3(uint32(newB), 1, 1))
 				}
 				// Copy ONLY token 0 (for idxDead, 512B) and trailing (T%4) unpooled rows (<=1.5KB) to HostIdxK for Decode continuity!
 				if basePos == 0 && T > 0 {
@@ -2598,7 +2598,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						RoPEInvFreqAddr: e.ropeInvFreqBuf.Addr, RoPEMScale: e.ropeMScale,
 						Pos3DAddr: chunkPos3DAddr,
 					}
-					_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAIdxNormQ, unsafe.Pointer(&pcNQ), uint64(uint32(unsafe.Sizeof(pcNQ))), 1, uint32(T), 1)
+					_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAIdxNormQ, unsafe.Pointer(&pcNQ), uint64(uint32(unsafe.Sizeof(pcNQ))), hsa.D3(1, uint32(T), 1))
 					e.hsaCtx.RecordBarrierCompute(e.cbA)
 					if newB > 0 && !deferPCIeUplink {
 						// Mirror ONLY the newly computed blocks back to HOST_CACHED QSAPooledK for async host indexer sync!
@@ -2617,7 +2617,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 								DstAddr: st.idxPoolS8Buf[l].Addr + uint64(firstB)*36*4,
 								Count:   uint32(newB),
 							}
-							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAQuantPoolK, unsafe.Pointer(&pcQKNew), uint64(uint32(unsafe.Sizeof(pcQKNew))), uint32(newB), 1, 1)
+							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAQuantPoolK, unsafe.Pointer(&pcQKNew), uint64(uint32(unsafe.Sizeof(pcQKNew))), hsa.D3(uint32(newB), 1, 1))
 							e.hsaCtx.RecordBarrierCompute(e.cbA)
 						}
 						if st.idxPoolS8VRAM[l] {
@@ -2634,7 +2634,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							pcQKPre := isa.QSAIdxPoolPushConst{
 								SrcAddr: ws.QSAPooledK.Addr, DstAddr: ws.QSAPooledKS8.Addr, Count: uint32(firstB),
 							}
-							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAQuantPoolK, unsafe.Pointer(&pcQKPre), uint64(uint32(unsafe.Sizeof(pcQKPre))), uint32(firstB), 1, 1)
+							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAQuantPoolK, unsafe.Pointer(&pcQKPre), uint64(uint32(unsafe.Sizeof(pcQKPre))), hsa.D3(uint32(firstB), 1, 1))
 						}
 						if newB > 0 {
 							pcQKNew := isa.QSAIdxPoolPushConst{
@@ -2642,7 +2642,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 								DstAddr: ws.QSAPooledKS8.Addr + uint64(firstB)*36*4,
 								Count:   uint32(newB),
 							}
-							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAQuantPoolK, unsafe.Pointer(&pcQKNew), uint64(uint32(unsafe.Sizeof(pcQKNew))), uint32(newB), 1, 1)
+							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAQuantPoolK, unsafe.Pointer(&pcQKNew), uint64(uint32(unsafe.Sizeof(pcQKNew))), hsa.D3(uint32(newB), 1, 1))
 						}
 						if totalB > 0 {
 							e.hsaCtx.RecordBarrierCompute(e.cbA)
@@ -2688,14 +2688,14 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						usedBitsBDA = e.kvSelUsedBits.Addr
 						nUsedW := max(uint32((totalB+32)/32), 1)
 						pcZ := isa.ElemPushConst{AAddr: usedBitsBDA, Count: nUsedW}
-						_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZ), uint64(uint32(unsafe.Sizeof(pcZ))), (nUsedW+255)/256, 1, 1)
+						_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZ), uint64(uint32(unsafe.Sizeof(pcZ))), hsa.D3((nUsedW+255)/256, 1, 1))
 						pcZI := isa.ElemPushConst{AAddr: e.kvSelIndirect.Addr, Count: 8}
-						_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZI), uint64(uint32(unsafe.Sizeof(pcZI))), 1, 1, 1)
+						_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZI), uint64(uint32(unsafe.Sizeof(pcZI))), hsa.D3(1, 1, 1))
 						if minRefsKV > 0 {
 							// Reuse unused 1 MiB kvSelLogPages2 as per-page reference counter (0 extra VRAM!)
 							refCntBDA = e.kvSelLogPages2.Addr
 							pcZR := isa.ElemPushConst{AAddr: refCntBDA, Count: uint32(totalB + 1)}
-							_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZR), uint64(uint32(unsafe.Sizeof(pcZR))), (uint32(totalB+1)+255)/256, 1, 1)
+							_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZR), uint64(uint32(unsafe.Sizeof(pcZR))), hsa.D3((uint32(totalB+1)+255)/256, 1, 1))
 						}
 						e.hsaCtx.RecordBarrierCompute(e.cbA)
 					}
@@ -2724,7 +2724,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 								NCoarseQ:   uint32(totalCoarseQ),
 								SubQ:       uint32(qsaCoarseSubQ),
 							}
-							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAIdxPoolCoarseQ, unsafe.Pointer(&pcPool), uint64(uint32(unsafe.Sizeof(pcPool))), uint32(totalCoarseQ), 1, 1)
+							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAIdxPoolCoarseQ, unsafe.Pointer(&pcPool), uint64(uint32(unsafe.Sizeof(pcPool))), hsa.D3(uint32(totalCoarseQ), 1, 1))
 							e.hsaCtx.RecordBarrierCompute(e.cbA)
 
 							pcCSc := isa.QSACoarseScorerPushConst{
@@ -2740,7 +2740,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 								RecentBlocks:     512,
 								SubQ:             uint32(qsaCoarseSubQ),
 							}
-							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSACoarseScorer, unsafe.Pointer(&pcCSc), uint64(uint32(unsafe.Sizeof(pcCSc))), uint32(nSG), uint32((totalTiles+tilesPerCoarseWG-1)/tilesPerCoarseWG), 1)
+							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSACoarseScorer, unsafe.Pointer(&pcCSc), uint64(uint32(unsafe.Sizeof(pcCSc))), hsa.D3(uint32(nSG), uint32((totalTiles+tilesPerCoarseWG-1)/tilesPerCoarseWG), 1))
 							e.hsaCtx.RecordBarrierCompute(e.cbA)
 
 							pcTopC := isa.QSACoarseTopCPushConst{
@@ -2753,7 +2753,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 								NBlocks:          uint32(totalB),
 								CandCount:        uint32(qsaCoarseCandCount),
 							}
-							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSACoarseTopC, unsafe.Pointer(&pcTopC), uint64(uint32(unsafe.Sizeof(pcTopC))), uint32(totalTiles), 1, 1)
+							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSACoarseTopC, unsafe.Pointer(&pcTopC), uint64(uint32(unsafe.Sizeof(pcTopC))), hsa.D3(uint32(totalTiles), 1, 1))
 							e.hsaCtx.RecordBarrierCompute(e.cbA)
 						}
 					}
@@ -2791,9 +2791,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 										CandCount:         uint32(qsaCoarseCandCount),
 										TileBase:          uint32(tOff / 64),
 									}
-									_ = e.hsaCtx.RecordDispatch(cb, ps.pQSAScorerS8IndV4, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), uint32(candSG), uint32((bt+63)/64), 1)
+									_ = e.hsaCtx.RecordDispatch(cb, ps.pQSAScorerS8IndV4, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32(candSG), uint32((bt+63)/64), 1))
 									e.hsaCtx.RecordBarrierCompute(cb)
-									_ = e.hsaCtx.RecordDispatch(cb, ps.pQSATopKV3, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), uint32(bt), 1, 1)
+									_ = e.hsaCtx.RecordDispatch(cb, ps.pQSATopKV3, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32(bt), 1, 1))
 									e.hsaCtx.RecordBarrierCompute(cb)
 								}
 								return
@@ -2819,7 +2819,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 									NCoarseQ:   uint32(segCoarseQ),
 									SubQ:       uint32(qsaCoarseSubQ),
 								}
-								_ = e.hsaCtx.RecordDispatch(cb, ps.pQSAIdxPoolCoarseQ, unsafe.Pointer(&pcPool), uint64(uint32(unsafe.Sizeof(pcPool))), uint32(segCoarseQ), 1, 1)
+								_ = e.hsaCtx.RecordDispatch(cb, ps.pQSAIdxPoolCoarseQ, unsafe.Pointer(&pcPool), uint64(uint32(unsafe.Sizeof(pcPool))), hsa.D3(uint32(segCoarseQ), 1, 1))
 								e.hsaCtx.RecordBarrierCompute(cb)
 
 								pcCSc := isa.QSACoarseScorerPushConst{
@@ -2835,7 +2835,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 									RecentBlocks:     512,
 									SubQ:             uint32(qsaCoarseSubQ),
 								}
-								_ = e.hsaCtx.RecordDispatch(cb, ps.pQSACoarseScorer, unsafe.Pointer(&pcCSc), uint64(uint32(unsafe.Sizeof(pcCSc))), uint32(nSG), uint32((segTiles+tilesPerCoarseWG-1)/tilesPerCoarseWG), 1)
+								_ = e.hsaCtx.RecordDispatch(cb, ps.pQSACoarseScorer, unsafe.Pointer(&pcCSc), uint64(uint32(unsafe.Sizeof(pcCSc))), hsa.D3(uint32(nSG), uint32((segTiles+tilesPerCoarseWG-1)/tilesPerCoarseWG), 1))
 								e.hsaCtx.RecordBarrierCompute(cb)
 
 								pcTopC := isa.QSACoarseTopCPushConst{
@@ -2848,7 +2848,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 									NBlocks:          uint32(totalB),
 									CandCount:        uint32(qsaCoarseCandCount),
 								}
-								_ = e.hsaCtx.RecordDispatch(cb, ps.pQSACoarseTopC, unsafe.Pointer(&pcTopC), uint64(uint32(unsafe.Sizeof(pcTopC))), uint32(segTiles), 1, 1)
+								_ = e.hsaCtx.RecordDispatch(cb, ps.pQSACoarseTopC, unsafe.Pointer(&pcTopC), uint64(uint32(unsafe.Sizeof(pcTopC))), hsa.D3(uint32(segTiles), 1, 1))
 								e.hsaCtx.RecordBarrierCompute(cb)
 
 								for tOff := segStart; tOff < segEnd; tOff += qsaCoarseFineBatchT {
@@ -2880,9 +2880,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 										CandCount:         uint32(qsaCoarseCandCount),
 										TileBase:          uint32((tOff - segStart) / 64),
 									}
-									_ = e.hsaCtx.RecordDispatch(cb, ps.pQSAScorerS8IndV4, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), uint32(candSG), uint32((bt+63)/64), 1)
+									_ = e.hsaCtx.RecordDispatch(cb, ps.pQSAScorerS8IndV4, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32(candSG), uint32((bt+63)/64), 1))
 									e.hsaCtx.RecordBarrierCompute(cb)
-									_ = e.hsaCtx.RecordDispatch(cb, ps.pQSATopKV3, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), uint32(bt), 1, 1)
+									_ = e.hsaCtx.RecordDispatch(cb, ps.pQSATopKV3, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32(bt), 1, 1))
 									e.hsaCtx.RecordBarrierCompute(cb)
 								}
 							}
@@ -2916,10 +2916,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 								SuperGroupMaxAddr: sgAddr,
 							}
 							if basePos+tOff+bt > cfg.IdxTopK+cfg.CompressRatio-1 && totalB > 0 {
-								_ = e.hsaCtx.RecordDispatch(cb, ps.pQSAScorerS8V4, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), uint32(nSG), uint32((bt+63)/64), 1)
+								_ = e.hsaCtx.RecordDispatch(cb, ps.pQSAScorerS8V4, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32(nSG), uint32((bt+63)/64), 1))
 								e.hsaCtx.RecordBarrierCompute(cb)
 							}
-							_ = e.hsaCtx.RecordDispatch(cb, ps.pQSATopKV3, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), uint32(bt), 1, 1)
+							_ = e.hsaCtx.RecordDispatch(cb, ps.pQSATopKV3, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32(bt), 1, 1))
 							e.hsaCtx.RecordBarrierCompute(cb)
 						}
 					}
@@ -2960,9 +2960,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 								Flags:             tailFlags,
 								SuperGroupMaxAddr: ws.QSAGroupMax.Addr + gmFP16Tail,
 							}
-							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAScorerS8V4, unsafe.Pointer(&pcTail), uint64(uint32(unsafe.Sizeof(pcTail))), uint32(nSG), uint32((tailT+63)/64), 1)
+							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAScorerS8V4, unsafe.Pointer(&pcTail), uint64(uint32(unsafe.Sizeof(pcTail))), hsa.D3(uint32(nSG), uint32((tailT+63)/64), 1))
 							e.hsaCtx.RecordBarrierCompute(e.cbA)
-							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopKV3, unsafe.Pointer(&pcTail), uint64(uint32(unsafe.Sizeof(pcTail))), uint32(tailT), 1, 1)
+							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopKV3, unsafe.Pointer(&pcTail), uint64(uint32(unsafe.Sizeof(pcTail))), hsa.D3(uint32(tailT), 1, 1))
 							e.hsaCtx.RecordBarrierCompute(e.cbA)
 						}
 						switch {
@@ -3011,7 +3011,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						ResidentCells: 0, SelStride: prefill.QSASelStride,
 						TopKBlocks: uint32(cfg.IdxTopK / cfg.CompressRatio),
 					}
-					_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSel), uint64(uint32(unsafe.Sizeof(pcSel))), uint32(T), 1, 1)
+					_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSel), uint64(uint32(unsafe.Sizeof(pcSel))), hsa.D3(uint32(T), 1, 1))
 					e.hsaCtx.RecordBarrierCompute(e.cbA)
 				}
 
@@ -3023,7 +3023,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 					asyncKVGather := deferPCIeUplink && e.kvQueue != 0 && e.kvCB != nil
 					if deferPCIeUplink {
 						if !asyncKVGather {
-							_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint64(uint32(unsafe.Sizeof(pcGath))), uint32(nWriteP), 1, 1)
+							_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeKVGather, unsafe.Pointer(&pcGath), uint64(uint32(unsafe.Sizeof(pcGath))), hsa.D3(uint32(nWriteP), 1, 1))
 						}
 						if newB > 0 {
 							offB := uint64(firstB) * uint64(cfg.IdxKeyDim) * 4
@@ -3062,7 +3062,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							pcGathAsync.Flags |= gathWGs << 16
 						}
 						e.hsaCtx.BeginCmd(e.kvCB)
-						_ = e.hsaCtx.RecordDispatch(e.kvCB, e.pipeKVGather, unsafe.Pointer(&pcGathAsync), uint64(uint32(unsafe.Sizeof(pcGathAsync))), gridWGs, 1, 1)
+						_ = e.hsaCtx.RecordDispatch(e.kvCB, e.pipeKVGather, unsafe.Pointer(&pcGathAsync), uint64(uint32(unsafe.Sizeof(pcGathAsync))), hsa.D3(gridWGs, 1, 1))
 						if err := e.hsaCtx.EndCmd(e.kvCB); err != nil {
 							return nil, err
 						}
@@ -3144,7 +3144,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						ResidentCells: 0, SelStride: prefill.QSASelStride,
 						TopKBlocks: uint32(cfg.IdxTopK / cfg.CompressRatio),
 					}
-					_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSel), uint64(uint32(unsafe.Sizeof(pcSel))), uint32(T), 1, 1)
+					_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSel), uint64(uint32(unsafe.Sizeof(pcSel))), hsa.D3(uint32(T), 1, 1))
 					e.hsaCtx.RecordBarrierCompute(e.cbA)
 					e.recordPrefillQSAPart2(e.cbA, ps, st, l, gl, T, selBDA, widthsBDA, useQ16FFN)
 				}
@@ -3210,9 +3210,9 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 						usedBitsBDA = e.kvSelUsedBits.Addr
 						nUsedW := max(uint32((nBlocks+32)/32), 1)
 						pcZ := isa.ElemPushConst{AAddr: usedBitsBDA, Count: nUsedW}
-						_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZ), uint64(uint32(unsafe.Sizeof(pcZ))), (nUsedW+255)/256, 1, 1)
+						_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZ), uint64(uint32(unsafe.Sizeof(pcZ))), hsa.D3((nUsedW+255)/256, 1, 1))
 						pcZI := isa.ElemPushConst{AAddr: e.kvSelIndirect.Addr, Count: 8}
-						_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZI), uint64(uint32(unsafe.Sizeof(pcZI))), 1, 1, 1)
+						_ = e.hsaCtx.RecordDispatch(e.cbA, e.pipeZeroBuf, unsafe.Pointer(&pcZI), uint64(uint32(unsafe.Sizeof(pcZI))), hsa.D3(1, 1, 1))
 						e.hsaCtx.RecordBarrierCompute(e.cbA)
 					}
 					batchT := ws.QSAScoreBatchTokens()
@@ -3234,10 +3234,10 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 							UsedBitsAddr:  usedBitsBDA,
 						}
 						if basePos+tOff+bt > cfg.IdxTopK+cfg.CompressRatio-1 && nBlocks > 0 {
-							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAScorer, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), uint32((nBlocks+63)/64), uint32((bt+127)/128), 1)
+							_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSAScorer, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32((nBlocks+63)/64), uint32((bt+127)/128), 1))
 							e.hsaCtx.RecordBarrierCompute(e.cbA)
 						}
-						_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), uint32(bt), 1, 1)
+						_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pQSATopK, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.D3(uint32(bt), 1, 1))
 						e.hsaCtx.RecordBarrierCompute(e.cbA)
 					}
 					switch {
@@ -3419,7 +3419,7 @@ func (e *Engine) prefillSingleChunk(ps *prefillState, st *SessionState, tokens [
 				NormWAddr: normWAddr, XNOutAddr: xnOutAddr,
 				ESPDirAddr: espAddr, ESPScale: espSc, T: uint32(T), Flags: fl,
 			}
-			_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFl), uint64(uint32(unsafe.Sizeof(pcFl))), uint32(T), 1, 1)
+			_ = e.hsaCtx.RecordDispatch(e.cbA, ps.pHCWriteNormQ16, unsafe.Pointer(&pcFl), uint64(uint32(unsafe.Sizeof(pcFl))), hsa.D3(uint32(T), 1, 1))
 			e.hsaCtx.RecordBarrierCompute(e.cbA)
 			lastRByteOff := uint64(T-1) * uint64(cfg.HCD) * 4
 			e.cmdCopyBytes(e.cbA, ws.RFull.Addr+lastRByteOff, e.scRHost.Addr, uint64(cfg.HCD*4))
@@ -3617,11 +3617,11 @@ func (e *Engine) recordMTPKVPrefillBody(cb *hsa.PM4Recorder, ps *prefillState, s
 			T:          uint32(subN),
 			D:          uint32(cfg.D),
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pMTPEmbNormF16, unsafe.Pointer(&pcME), uint64(uint32(unsafe.Sizeof(pcME))), uint32(subN), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pMTPEmbNormF16, unsafe.Pointer(&pcME), uint64(uint32(unsafe.Sizeof(pcME))), hsa.D3(uint32(subN), 1, 1))
 	} else {
 		totalEmbV4 := uint32((subN * cfg.D) / 4)
 		pcConvEmb := isa.QuantPushConst{SrcAddr: ws.HostR.Addr, DstAddr: ws.XFP16.Addr, Rows: uint32(subN), Cols: uint32(cfg.D)}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcConvEmb), uint64(uint32(unsafe.Sizeof(pcConvEmb))), (totalEmbV4+127)/128, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcConvEmb), uint64(uint32(unsafe.Sizeof(pcConvEmb))), hsa.D3((totalEmbV4+127)/128, 1, 1))
 	}
 
 	// 2b. Optional RMSNorm R_48[rOff..rOff+subN-1] with m.preFcNormHidGPU -> ws.Buf10K[subN, 4, D] f16
@@ -3636,7 +3636,7 @@ func (e *Engine) recordMTPKVPrefillBody(cb *hsa.PM4Recorder, ps *prefillState, s
 			T:           uint32(subN),
 			Flags:       2 | 64, // DoNorm=1, XNOutF16=1, HasPrev=0, F32 RFull
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pHCWriteNormQ16, unsafe.Pointer(&pcNormH), uint64(uint32(unsafe.Sizeof(pcNormH))), uint32(subN), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pHCWriteNormQ16, unsafe.Pointer(&pcNormH), uint64(uint32(unsafe.Sizeof(pcNormH))), hsa.D3(uint32(subN), 1, 1))
 	}
 	e.hsaCtx.RecordBarrierCompute(cb)
 
@@ -3662,7 +3662,7 @@ func (e *Engine) recordMTPKVPrefillBody(cb *hsa.PM4Recorder, ps *prefillState, s
 				gx = 32768
 				gy = uint32((rows + 32767) / 32768)
 			}
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pQuantRowF16S8, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), gx, gy, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pQuantRowF16S8, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(gx, gy, 1))
 		}
 		qRowDispatch(ws.XFP16.Addr, embS8BDA, embScBDA, subN, cfg.D)
 		qRowDispatch(ws.Buf10K.Addr, hidS8BDA, hidScBDA, hidRows, cfg.D)
@@ -3671,21 +3671,21 @@ func (e *Engine) recordMTPKVPrefillBody(cb *hsa.PM4Recorder, ps *prefillState, s
 			pDq = ps.pDequantQ8S8Row
 		}
 		pcWE := isa.QuantPushConst{SrcAddr: m.fcEmb.bda, DstAddr: wEmbS8BDA, ScaleAddr: wEmbScBDA, Rows: m.fcEmb.rows, Cols: m.fcEmb.cols}
-		_ = e.hsaCtx.RecordDispatch(cb, pDq, unsafe.Pointer(&pcWE), uint64(uint32(unsafe.Sizeof(pcWE))), m.fcEmb.rows, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, pDq, unsafe.Pointer(&pcWE), uint64(uint32(unsafe.Sizeof(pcWE))), hsa.D3(m.fcEmb.rows, 1, 1))
 		pcWH := isa.QuantPushConst{SrcAddr: m.fcHid.bda, DstAddr: wHidS8BDA, ScaleAddr: wHidScBDA, Rows: m.fcHid.rows, Cols: m.fcHid.cols}
-		_ = e.hsaCtx.RecordDispatch(cb, pDq, unsafe.Pointer(&pcWH), uint64(uint32(unsafe.Sizeof(pcWH))), m.fcHid.rows, 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, pDq, unsafe.Pointer(&pcWH), uint64(uint32(unsafe.Sizeof(pcWH))), hsa.D3(m.fcHid.rows, 1, 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 
 		pcGE := isa.PrefillGemmPushConst{
 			XAddr: embS8BDA, WAddr: wEmbS8BDA, XScaleAddr: embScBDA, WScaleAddr: wEmbScBDA, YAddr: ws.X.Addr,
 			M: uint32(subN), N: m.fcEmb.rows, K: m.fcEmb.cols, Scale: 1.0,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmS8Row, unsafe.Pointer(&pcGE), uint64(uint32(unsafe.Sizeof(pcGE))), (m.fcEmb.rows+127)/128, uint32((subN+127)/128), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmS8Row, unsafe.Pointer(&pcGE), uint64(uint32(unsafe.Sizeof(pcGE))), hsa.D3((m.fcEmb.rows+127)/128, uint32((subN+127)/128), 1))
 		pcGH := isa.PrefillGemmPushConst{
 			XAddr: hidS8BDA, WAddr: wHidS8BDA, XScaleAddr: hidScBDA, WScaleAddr: wHidScBDA, YAddr: ws.RFull.Addr,
 			M: uint32(hidRows), N: m.fcHid.rows, K: m.fcHid.cols, Scale: 1.0,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmS8Row, unsafe.Pointer(&pcGH), uint64(uint32(unsafe.Sizeof(pcGH))), (m.fcHid.rows+127)/128, uint32((hidRows+127)/128), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmS8Row, unsafe.Pointer(&pcGH), uint64(uint32(unsafe.Sizeof(pcGH))), hsa.D3((m.fcHid.rows+127)/128, uint32((hidRows+127)/128), 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 	} else {
 		e.cmdPrefillDenseFP16F16X(cb, ps, m.fcEmb, ws.XFP16.Addr, ws.X.Addr, 0, subN, 0)
@@ -3694,7 +3694,7 @@ func (e *Engine) recordMTPKVPrefillBody(cb *hsa.PM4Recorder, ps *prefillState, s
 
 	// 2d. Fuse ws.RFull[t, c, d] = ws.X[t, d] + ws.RFull[t, c, d]
 	pcFuse := isa.ElemPushConst{AAddr: ws.X.Addr, BAddr: ws.RFull.Addr, CAddr: ws.RFull.Addr, Count: uint32(cfg.D)}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), uint32((cfg.HCD+127)/128), uint32(subN), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeMTPFuseR, unsafe.Pointer(&pcFuse), uint64(uint32(unsafe.Sizeof(pcFuse))), hsa.D3(uint32((cfg.HCD+127)/128), uint32(subN), 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	// 2e. MTP Attention HC Read: collapses ws.RFull[0..subN-1] -> ws.X[subN, D] FP16 (ready for FP16 CoopMatrix!)
@@ -3724,7 +3724,7 @@ func (e *Engine) recordMTPKVPrefillBody(cb *hsa.PM4Recorder, ps *prefillState, s
 		RoPEMScale:      e.ropeMScale,
 		KVFlags:         2, // skipQ=1: MTPKV only populates K & V (skips 24 unused Q heads = -1.6 GB!)
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), 1, uint32(subN), 1)
+	_ = e.hsaCtx.RecordDispatch(cb, ps.pPrefillQSANorm, unsafe.Pointer(&pcQNorm), uint64(uint32(unsafe.Sizeof(pcQNorm))), hsa.D3(1, uint32(subN), 1))
 
 	// 2g. Project ONLY the K slice (rows [IdxHeads*kd .. IdxHeads*kd+kd-1]) of m.idxQKProj -> ws.HostIdxK!
 	if m.idxQKProj.bda != 0 {
@@ -3733,15 +3733,15 @@ func (e *Engine) recordMTPKVPrefillBody(cb *hsa.PM4Recorder, ps *prefillState, s
 		case gguf.TypeF32:
 			totV4 := (gt.rows * gt.cols) / 4
 			pcC := isa.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.Addr, Rows: gt.rows, Cols: gt.cols}
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcC), uint64(uint32(unsafe.Sizeof(pcC))), (totV4+127)/128, 1, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pConvF16, unsafe.Pointer(&pcC), uint64(uint32(unsafe.Sizeof(pcC))), hsa.D3((totV4+127)/128, 1, 1))
 		case gguf.TypeBF16:
 			e.cmdDequantBF16F16Safe(cb, ps, gt.bda, ws.WFP16.Addr, int(gt.rows), int(gt.cols))
 		case gguf.TypeQ8_0:
 			pcDQ := isa.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.Addr, Rows: gt.rows, Cols: gt.cols}
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ8FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), gt.rows, 1, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ8FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), hsa.D3(gt.rows, 1, 1))
 		default:
 			pcDQ := isa.QuantPushConst{SrcAddr: gt.bda, DstAddr: ws.WFP16.Addr, Rows: gt.rows, Cols: gt.cols}
-			_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ6FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), gt.cols/256, gt.rows, 1)
+			_ = e.hsaCtx.RecordDispatch(cb, ps.pDequantQ6FP16, unsafe.Pointer(&pcDQ), uint64(uint32(unsafe.Sizeof(pcDQ))), hsa.D3(gt.cols/256, gt.rows, 1))
 		}
 		e.hsaCtx.RecordBarrierCompute(cb)
 		wIdxKBDA := ws.WFP16.Addr + uint64(cfg.IdxHeads*cfg.IdxKeyDim)*uint64(gt.cols)*2
@@ -3749,7 +3749,7 @@ func (e *Engine) recordMTPKVPrefillBody(cb *hsa.PM4Recorder, ps *prefillState, s
 			XAddr: ws.X.Addr, WAddr: wIdxKBDA, YAddr: idxKBDA,
 			M: uint32(subN), N: uint32(cfg.IdxKeyDim), K: gt.cols, GScale: 1.0, Flags: 0,
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F16XFast, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), (uint32(cfg.IdxKeyDim)+127)/128, uint32((subN+127)/128), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pGemmFP16F16XFast, unsafe.Pointer(&pcG), uint64(uint32(unsafe.Sizeof(pcG))), hsa.D3((uint32(cfg.IdxKeyDim)+127)/128, uint32((subN+127)/128), 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
 		e.cmdCopyBytes(cb, idxKBDA, ws.HostIdxK.Addr, uint64(subN*cfg.IdxKeyDim*4))
 	}
@@ -3848,7 +3848,7 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 			pcAttn.SysVCacheAddr = e.kvPfStage2VBDA
 			pcAttn.SysKScaleAddr = e.kvPfStage2KScBDA
 			pcAttn.SysVScaleAddr = e.kvPfStage2VScBDA
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealAttnV5Rot, unsafe.Pointer(&pcAttn), uint64(uint32(unsafe.Sizeof(pcAttn))), uint32(cfg.NHeadKV), uint32(subT), 1)
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealAttnV5Rot, unsafe.Pointer(&pcAttn), uint64(uint32(unsafe.Sizeof(pcAttn))), hsa.D3(uint32(cfg.NHeadKV), uint32(subT), 1))
 
 		case e.sealUseINT8Rot() && e.kvPfStageLayer == l && (e.sealPfStageMode == 1 || e.sealPfStageMode == 2) && e.pipeSealAttnF16Rot != nil:
 			// Lossless fast path (0K..350K): 100% of referenced pages staged as exact rotated FP16 in ws.Buf10K -> pure QSAPrefillAttnF16Rot!
@@ -3867,7 +3867,7 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 				PageToStageAddr:   p2StageAddr,
 				SelStrideAndFlags: isa.PackSealV5StrideFlags(prefill.QSASelStride, padFlag, false),
 			}
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealAttnF16Rot, unsafe.Pointer(&pcF16), uint64(uint32(unsafe.Sizeof(pcF16))), uint32(cfg.NHeadKV), uint32(subT), 1)
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealAttnF16Rot, unsafe.Pointer(&pcF16), uint64(uint32(unsafe.Sizeof(pcF16))), hsa.D3(uint32(cfg.NHeadKV), uint32(subT), 1))
 
 		case e.pipeSealAttnV5 != nil:
 			sl := st.sealLayers[l]
@@ -3904,7 +3904,7 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 				SelStrideAndFlags: strideFlagsV5,
 				SealedEnd:         uint32(sl.sealedEnd),
 			}
-			_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealAttnV5, unsafe.Pointer(&pcV5), uint64(uint32(unsafe.Sizeof(pcV5))), uint32(cfg.NHeadKV), uint32(subT), 1)
+			_ = e.hsaCtx.RecordDispatch(cb, e.pipeSealAttnV5, unsafe.Pointer(&pcV5), uint64(uint32(unsafe.Sizeof(pcV5))), hsa.D3(uint32(cfg.NHeadKV), uint32(subT), 1))
 
 		default:
 			qAddr := ws.Buf12K.Addr + uint64(tOff)*uint64(cfg.NHead*2*cfg.HeadDim)*4
@@ -3915,13 +3915,13 @@ func (e *Engine) recordPrefillQSAAttnOnly(cb *hsa.PM4Recorder, ps *prefillState,
 		}
 
 	case useExactFP32Attn:
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint64(uint32(unsafe.Sizeof(pcAttn))), uint32(cfg.NHead), uint32(subT), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnBatch, unsafe.Pointer(&pcAttn), uint64(uint32(unsafe.Sizeof(pcAttn))), hsa.D3(uint32(cfg.NHead), uint32(subT), 1))
 
 	case e.kvQuant == KVQuantINT8:
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pQSAAttn, unsafe.Pointer(&pcAttn), uint64(uint32(unsafe.Sizeof(pcAttn))), uint32(cfg.NHeadKV), uint32(subT), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pQSAAttn, unsafe.Pointer(&pcAttn), uint64(uint32(unsafe.Sizeof(pcAttn))), hsa.D3(uint32(cfg.NHeadKV), uint32(subT), 1))
 
 	default:
-		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnQuant, unsafe.Pointer(&pcAttn), uint64(uint32(unsafe.Sizeof(pcAttn))), uint32(cfg.NHead), uint32(subT), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, e.pipeQSAAttnQuant, unsafe.Pointer(&pcAttn), uint64(uint32(unsafe.Sizeof(pcAttn))), hsa.D3(uint32(cfg.NHead), uint32(subT), 1))
 
 	}
 	e.hsaCtx.RecordBarrierCompute(cb)
@@ -3988,7 +3988,7 @@ func (e *Engine) recordPrefillFFNPrepRouter(cb *hsa.PM4Recorder, ps *prefillStat
 		SrcAddr: ws.X.Addr, Src2Addr: gl.ffnGateInpShexpGPU.bda, DstAddr: ws.ShDot.Addr,
 		Count: uint32(T), Cols: uint32(cfg.D),
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, ps.pDotRowF32, unsafe.Pointer(&pcDot), uint64(uint32(unsafe.Sizeof(pcDot))), uint32(T), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, ps.pDotRowF32, unsafe.Pointer(&pcDot), uint64(uint32(unsafe.Sizeof(pcDot))), hsa.D3(uint32(T), 1, 1))
 	e.cmdPrefillDenseFP16F16X(cb, ps, gl.ffnGateInp, ws.X.Addr, ws.Buf10K.Addr, 0, T, 0)
 
 	// GPU Top-10 + Softmax over Router logits in ws.Buf10K -> compact [T, 10] EID + Wt in HOST_CACHED ws.Router!
@@ -3998,7 +3998,7 @@ func (e *Engine) recordPrefillFFNPrepRouter(cb *hsa.PM4Recorder, ps *prefillStat
 		OutWtAddr:  ws.Router.Addr + align64(uint64(T)*10*4),
 		T:          uint32(T),
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, ps.pRouterTop10, unsafe.Pointer(&pcTop10), uint64(uint32(unsafe.Sizeof(pcTop10))), uint32(T), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, ps.pRouterTop10, unsafe.Pointer(&pcTop10), uint64(uint32(unsafe.Sizeof(pcTop10))), hsa.D3(uint32(T), 1, 1))
 }
 
 func (e *Engine) recordPrefillFFNPrepShExp(cb *hsa.PM4Recorder, ps *prefillState, gl *gpuLayer, T int, outF16 bool) {
@@ -4024,7 +4024,7 @@ func (e *Engine) recordPrefillFFNPrepShExp(cb *hsa.PM4Recorder, ps *prefillState
 			CAddr: shF16BDA + uint64(off)*2,
 			Count: uint32(n),
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pSwiGLUF16, unsafe.Pointer(&pcSw), uint64(uint32(unsafe.Sizeof(pcSw))), uint32((n/4+127)/128), 1, 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pSwiGLUF16, unsafe.Pointer(&pcSw), uint64(uint32(unsafe.Sizeof(pcSw))), hsa.D3(uint32((n/4+127)/128), 1, 1))
 	}
 	e.hsaCtx.RecordBarrierCompute(cb)
 
@@ -4811,7 +4811,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 						N: uint32(cfg.ExpertFFNDim), K: uint32(cfg.D),
 						TotalMTiles: uint32(g.nGuM256Tiles),
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, pGU256, unsafe.Pointer(&pcGU256), uint64(uint32(unsafe.Sizeof(pcGU256))), uint32(cfg.ExpertFFNDim/64), uint32(g.nGuM256Tiles), 1)
+					_ = e.hsaCtx.RecordDispatch(cb, pGU256, unsafe.Pointer(&pcGU256), uint64(uint32(unsafe.Sizeof(pcGU256))), hsa.D3(uint32(cfg.ExpertFFNDim/64), uint32(g.nGuM256Tiles), 1))
 				}
 				if g.nGuM128Tiles > 0 {
 					pGU := ps.pFusedMoEGu32[g.gType]
@@ -4826,7 +4826,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 						N: uint32(cfg.ExpertFFNDim), K: uint32(cfg.D),
 						TotalMTiles: uint32(g.nGuM128Tiles),
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, pGU, unsafe.Pointer(&pcGU), uint64(uint32(unsafe.Sizeof(pcGU))), uint32(cfg.ExpertFFNDim/64), uint32(g.nGuM128Tiles), 1)
+					_ = e.hsaCtx.RecordDispatch(cb, pGU, unsafe.Pointer(&pcGU), uint64(uint32(unsafe.Sizeof(pcGU))), hsa.D3(uint32(cfg.ExpertFFNDim/64), uint32(g.nGuM128Tiles), 1))
 				}
 				if g.nGuTailTiles > 0 {
 					pGUT := ps.pFusedMoEGu32Tail[g.gType]
@@ -4841,7 +4841,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 						N: uint32(cfg.ExpertFFNDim), K: uint32(cfg.D),
 						TotalMTiles: uint32(g.nGuTailTiles),
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, pGUT, unsafe.Pointer(&pcGUT), uint64(uint32(unsafe.Sizeof(pcGUT))), uint32(cfg.ExpertFFNDim/128), uint32(g.nGuTailTiles), 1)
+					_ = e.hsaCtx.RecordDispatch(cb, pGUT, unsafe.Pointer(&pcGUT), uint64(uint32(unsafe.Sizeof(pcGUT))), hsa.D3(uint32(cfg.ExpertFFNDim/128), uint32(g.nGuTailTiles), 1))
 				}
 				e.hsaCtx.RecordBarrierCompute(cb)
 
@@ -4853,7 +4853,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 						N: uint32(cfg.D), K: uint32(cfg.ExpertFFNDim),
 						TotalMTiles: uint32(g.nTiles),
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, ps.pFusedMoEDn[g.dType], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), uint32(cfg.D/128), uint32(g.nTiles), 1)
+					_ = e.hsaCtx.RecordDispatch(cb, ps.pFusedMoEDn[g.dType], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), hsa.D3(uint32(cfg.D/128), uint32(g.nTiles), 1))
 				}
 				if g.nTailTiles > 0 {
 					pcDnT := isa.GroupedFusedMoEV2PushConst{
@@ -4863,7 +4863,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 						N: uint32(cfg.D), K: uint32(cfg.ExpertFFNDim),
 						TotalMTiles: uint32(g.nTailTiles),
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, ps.pFusedMoEDnTail[g.dType], unsafe.Pointer(&pcDnT), uint64(uint32(unsafe.Sizeof(pcDnT))), uint32(cfg.D)/isa.MoEDownTailNTile(g.dType), uint32(g.nTailTiles), 1)
+					_ = e.hsaCtx.RecordDispatch(cb, ps.pFusedMoEDnTail[g.dType], unsafe.Pointer(&pcDnT), uint64(uint32(unsafe.Sizeof(pcDnT))), hsa.D3(uint32(cfg.D)/isa.MoEDownTailNTile(g.dType), uint32(g.nTailTiles), 1))
 				}
 				e.hsaCtx.RecordBarrierCompute(cb)
 			} else {
@@ -4910,7 +4910,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 						UCount:        uint32(r.uCount),
 						Flags:         flHC,
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, ps.pWaveReduceHC, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), uint32(r.uCount), 1, 1)
+					_ = e.hsaCtx.RecordDispatch(cb, ps.pWaveReduceHC, unsafe.Pointer(&pcHC), uint64(uint32(unsafe.Sizeof(pcHC))), hsa.D3(uint32(r.uCount), 1, 1))
 					e.hsaCtx.RecordBarrierCompute(cb)
 					hcFusedDone = true
 				} else {
@@ -4933,7 +4933,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 						Cols:        uint32(cfg.D),
 						Flags:       fl,
 					}
-					_ = e.hsaCtx.RecordDispatch(cb, ps.pWaveReduce, unsafe.Pointer(&pcRed), uint64(uint32(unsafe.Sizeof(pcRed))), uint32((cfg.D+1279)/1280), uint32(r.uCount), 1)
+					_ = e.hsaCtx.RecordDispatch(cb, ps.pWaveReduce, unsafe.Pointer(&pcRed), uint64(uint32(unsafe.Sizeof(pcRed))), hsa.D3(uint32((cfg.D+1279)/1280), uint32(r.uCount), 1))
 					e.hsaCtx.RecordBarrierCompute(cb)
 				}
 				redTokBase += r.uCount
@@ -4964,7 +4964,7 @@ func (e *Engine) runPrefillMoELayer(ps *prefillState, l int, T int, compressDmQ1
 			F32Addr: ws.PrevOut.Addr, Q16Addr: ws.DmQ16.Addr, ScaleAddr: ws.DmQ16Scale.Addr,
 			Rows: uint32(T), Cols: uint32(cfg.D),
 		}
-		_ = e.hsaCtx.RecordDispatch(cb, ps.pCompressQ16, unsafe.Pointer(&pcQ16), uint64(uint32(unsafe.Sizeof(pcQ16))), uint32(cfg.D/32), uint32(T), 1)
+		_ = e.hsaCtx.RecordDispatch(cb, ps.pCompressQ16, unsafe.Pointer(&pcQ16), uint64(uint32(unsafe.Sizeof(pcQ16))), hsa.D3(uint32(cfg.D/32), uint32(T), 1))
 	}
 
 	// 4. Execute CB 1 (MoE_VRAM + Pre-Streamed Batch 0 = ~16 ms continuous GPU work, NO WaveReduce!)

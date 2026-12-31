@@ -914,7 +914,7 @@ func (e *Engine) stageMissPagesToVRAM(st *SessionState, l int, logPages []int32,
 	}
 	pc := e.kvDirectTransferPC(st, l, e.kvSlotMapBuf.Addr, e.kvLogMapBuf.Addr, 0, cnt)
 	e.hsaCtx.BeginCmd(e.kvCB)
-	_ = e.hsaCtx.RecordDispatch(e.kvCB, e.pipeKVScatter, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), uint32(cnt), 1, 1)
+	_ = e.hsaCtx.RecordDispatch(e.kvCB, e.pipeKVScatter, unsafe.Pointer(&pc), uint64(uint32(unsafe.Sizeof(pc))), hsa.D3(uint32(cnt), 1, 1))
 	if err := e.hsaCtx.EndCmd(e.kvCB); err != nil {
 		return err
 	}
@@ -961,7 +961,7 @@ func (e *Engine) cmdScatterCompactedKVPassLinear(cb *hsa.PM4Recorder, st *Sessio
 		LogPageMapAddr: logPagesBuf.Addr,
 		Flags:          flags,
 	}
-	_ = e.hsaCtx.RecordDispatchIndirect(cb, e.pipeKVScatter, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), indBuf, 0, uint32(pStart), 1, 1)
+	_ = e.hsaCtx.RecordDispatchIndirect(cb, e.pipeKVScatter, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.IndirectTarget{Buf: indBuf, Off: 0}, hsa.D3(uint32(pStart), 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
@@ -1000,7 +1000,7 @@ func (e *Engine) cmdScatterCompactedKVPass(cb *hsa.PM4Recorder, st *SessionState
 		LogPageMapAddr: logPagesBuf.Addr,
 		Flags:          flags,
 	}
-	_ = e.hsaCtx.RecordDispatchIndirect(cb, e.pipeKVScatter, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), indBuf, 0, uint32(pStart), 1, 1)
+	_ = e.hsaCtx.RecordDispatchIndirect(cb, e.pipeKVScatter, unsafe.Pointer(&pcSc), uint64(uint32(unsafe.Sizeof(pcSc))), hsa.IndirectTarget{Buf: indBuf, Off: 0}, hsa.D3(uint32(pStart), 1, 1))
 	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
@@ -1039,7 +1039,7 @@ func (e *Engine) cmdSelectiveStageEvictedKVRef(cb *hsa.PM4Recorder, st *SessionS
 		RefCntAddr:      refCntBDA,
 		NumWGs:          numWGs,
 	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcCmp), uint64(uint32(unsafe.Sizeof(pcCmp))), numWGs, 1, 1)
+	_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcCmp), uint64(uint32(unsafe.Sizeof(pcCmp))), hsa.D3(numWGs, 1, 1))
 	e.hsaCtx.RecordBarrierIndirect(cb)
 	if e.kvQuant == KVQuantINT8 && e.kvSelPageToStage != nil {
 		e.cmdScatterCompactedKVPassLinear(cb, st, l, pStart, e.kvPfStageKBDA, e.kvPfStageVBDA, e.kvPfStageKScBDA, e.kvPfStageVScBDA, e.kvSelLogPages, e.kvSelIndirect, 0, true)

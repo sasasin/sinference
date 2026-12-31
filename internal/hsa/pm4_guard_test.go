@@ -16,34 +16,34 @@ func TestPM4DispatchArgGuards(t *testing.T) {
 	var buf [64]byte
 
 	// Nil kernel
-	if _, err := rec.DispatchDirectArgsPtr(nil, 128, 1, 1, 1, 1, 1, unsafe.Pointer(&buf[0]), 24); err == nil {
+	if _, err := rec.DispatchDirectArgsPtr(nil, D3(128, 1, 1), D3(1, 1, 1), unsafe.Pointer(&buf[0]), 24); err == nil {
 		t.Fatalf("expected error for nil kernel")
 	}
 	// Invalid workgroup dims (0 and > 1024)
-	if _, err := rec.DispatchDirectArgsPtr(k, 0, 1, 1, 1, 1, 1, unsafe.Pointer(&buf[0]), 24); err == nil {
+	if _, err := rec.DispatchDirectArgsPtr(k, D3(0, 1, 1), D3(1, 1, 1), unsafe.Pointer(&buf[0]), 24); err == nil {
 		t.Fatalf("expected error for wgX=0")
 	}
-	if _, err := rec.DispatchDirectArgsPtr(k, 128, 16, 1, 1, 1, 1, unsafe.Pointer(&buf[0]), 24); err == nil {
+	if _, err := rec.DispatchDirectArgsPtr(k, D3(128, 16, 1), D3(1, 1, 1), unsafe.Pointer(&buf[0]), 24); err == nil {
 		t.Fatalf("expected error for wgX*wgY > 1024")
 	}
 	// Mismatched LocalX
-	if _, err := rec.DispatchDirectArgsPtr(k, 64, 1, 1, 1, 1, 1, unsafe.Pointer(&buf[0]), 24); err == nil {
+	if _, err := rec.DispatchDirectArgsPtr(k, D3(64, 1, 1), D3(1, 1, 1), unsafe.Pointer(&buf[0]), 24); err == nil {
 		t.Fatalf("expected error for mismatched wgX=64 vs LocalX=128")
 	}
 	// Nil argsPtr with non-zero argsSize
-	if _, err := rec.DispatchDirectArgsPtr(k, 128, 1, 1, 1, 1, 1, nil, 24); err == nil {
+	if _, err := rec.DispatchDirectArgsPtr(k, D3(128, 1, 1), D3(1, 1, 1), nil, 24); err == nil {
 		t.Fatalf("expected error for nil argsPtr")
 	}
 	// Oversized argsSize > KernargSize
-	if _, err := rec.DispatchDirectArgsPtr(k, 128, 1, 1, 1, 1, 1, unsafe.Pointer(&buf[0]), 40); err == nil {
+	if _, err := rec.DispatchDirectArgsPtr(k, D3(128, 1, 1), D3(1, 1, 1), unsafe.Pointer(&buf[0]), 40); err == nil {
 		t.Fatalf("expected error for argsSize=40 > KernargSize=32")
 	}
 	// Undersized argsSize < MinKernargSize
-	if _, err := rec.DispatchDirectArgsPtr(k, 128, 1, 1, 1, 1, 1, unsafe.Pointer(&buf[0]), 16); err == nil {
+	if _, err := rec.DispatchDirectArgsPtr(k, D3(128, 1, 1), D3(1, 1, 1), unsafe.Pointer(&buf[0]), 16); err == nil {
 		t.Fatalf("expected error for argsSize=16 < MinKernargSize=24")
 	}
 	// Indirect zero address
-	if err := rec.DispatchIndirectArgs(k, 128, 1, 1, 0, unsafe.Pointer(&buf[0]), 24); err == nil {
+	if err := rec.DispatchIndirectArgs(k, D3(128, 1, 1), 0, unsafe.Pointer(&buf[0]), 24); err == nil {
 		t.Fatalf("expected error for indirectBufAddr=0")
 	}
 }
@@ -63,7 +63,7 @@ func TestPM4ResourceLimitsAndDispatchInterleave(t *testing.T) {
 		seMask:            [4]uint32{0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF},
 		dispatchInitiator: computeDispatchInitiatorW32,
 	}
-	rec.DispatchDirect(k, 256, 1, 1, 8, 4, 1, 0x20000)
+	rec.DispatchDirect(k, D3(256, 1, 1), D3(8, 4, 1), 0x20000)
 	// First SH reg write is shComputeResourceLimits = 0
 	if rec.dw[1] != shComputeResourceLimits || rec.dw[2] != 0 {
 		t.Fatalf("default resourceLimits mismatch: off=0x%x val=0x%x", rec.dw[1], rec.dw[2])
@@ -97,7 +97,7 @@ func TestPM4ResourceLimitsAndDispatchInterleave(t *testing.T) {
 	ilv := MakeDispatchInterleave2D(2, 2)
 	rec2.SetResourceLimits(lim)
 	rec2.SetDispatchInterleave(ilv, true, true)
-	rec2.DispatchDirect(k, 256, 1, 1, 8, 4, 1, 0x20000)
+	rec2.DispatchDirect(k, D3(256, 1, 1), D3(8, 4, 1), 0x20000)
 
 	if rec2.dw[1] != shComputeResourceLimits || rec2.dw[2] != lim {
 		t.Fatalf("configured resourceLimits mismatch: off=0x%x val=0x%x want 0x%x", rec2.dw[1], rec2.dw[2], lim)
@@ -121,7 +121,7 @@ func TestPM4ResourceLimitsAndDispatchInterleave(t *testing.T) {
 	startLen := len(rec2.dw)
 	rec2.SetResourceLimits(0)
 	rec2.ResetDispatchInterleave()
-	rec2.DispatchDirect(k, 256, 1, 1, 8, 4, 1, 0x20000)
+	rec2.DispatchDirect(k, D3(256, 1, 1), D3(8, 4, 1), 0x20000)
 	tail := rec2.dw[startLen:]
 	if tail[0] != pm4Pkt3Compute(pkt3SetSHReg, 2) || tail[1] != shComputeResourceLimits || tail[2] != 0 {
 		t.Fatalf("mid-stream reset resourceLimits mismatch: %x", tail[:3])
@@ -152,12 +152,12 @@ func TestPM4DirectUserSGPR(t *testing.T) {
 	args := [8]uint32{0x11111111, 0x22222222, 0x33333333, 0x44444444, 0x55555555, 0x66666666, 0x77777777, 0x88888888}
 
 	// DispatchDirectArgsPtr must reject DirectUserSGPR kernels.
-	if _, err := rec.DispatchDirectArgsPtr(k, 256, 1, 1, 4, 1, 1, unsafe.Pointer(&args[0]), 32); err == nil {
+	if _, err := rec.DispatchDirectArgsPtr(k, D3(256, 1, 1), D3(4, 1, 1), unsafe.Pointer(&args[0]), 32); err == nil {
 		t.Fatalf("expected error from DispatchDirectArgsPtr on DirectUserSGPR kernel")
 	}
 
 	// DispatchDirectArgs must emit SET_SH_REG(shComputeUserData0, args[0..7]) with nil Arena!
-	if err := rec.DispatchDirectArgs(k, 256, 1, 1, 4, 1, 1, unsafe.Pointer(&args[0]), 32); err != nil {
+	if err := rec.DispatchDirectArgs(k, D3(256, 1, 1), D3(4, 1, 1), unsafe.Pointer(&args[0]), 32); err != nil {
 		t.Fatalf("DispatchDirectArgs direct8: %v", err)
 	}
 	wantPkt := pm4Pkt3Compute(pkt3SetSHReg, 9) // offset + 8 dwords
@@ -183,7 +183,7 @@ func TestPM4DirectUserSGPR(t *testing.T) {
 	k16.KernargSize = 64
 	startLen := len(rec.dw)
 	shortArgs := [3]uint32{0xAAAAAAAA, 0xBBBBBBBB, 0xCCCCCCCC}
-	if err := rec.DispatchDirectArgs(&k16, 256, 1, 1, 2, 1, 1, unsafe.Pointer(&shortArgs[0]), 12); err != nil {
+	if err := rec.DispatchDirectArgs(&k16, D3(256, 1, 1), D3(2, 1, 1), unsafe.Pointer(&shortArgs[0]), 12); err != nil {
 		t.Fatalf("DispatchDirectArgs direct16 short: %v", err)
 	}
 	tail := rec.dw[startLen:]

@@ -260,14 +260,14 @@ func TestProbeGPUCtrl_PM4Primitives(t *testing.T) {
 			hostU32[17] = 0
 			rec.Reset()
 			aCond := writeArgs{Dst: condVRAM.Addr, Val: condVal}
-			if err := rec.DispatchDirectArgs(kWrite, 32, 1, 1, 1, 1, 1, unsafe.Pointer(&aCond), 16); err != nil {
+			if err := rec.DispatchDirectArgs(kWrite, D3(32, 1, 1), D3(1, 1, 1), unsafe.Pointer(&aCond), 16); err != nil {
 				t.Fatalf("Dispatch cond write: %v", err)
 			}
 			rec.BarrierCompute(flushL2)
 			pIdx := rec.CondExecBegin(condVRAM.Addr)
 			rec.WriteData32(outAddr, 0x12345678)
 			aOut := writeArgs{Dst: outAddr + 4, Val: 0x87654321}
-			if err := rec.DispatchDirectArgs(kWrite, 32, 1, 1, 1, 1, 1, unsafe.Pointer(&aOut), 16); err != nil {
+			if err := rec.DispatchDirectArgs(kWrite, D3(32, 1, 1), D3(1, 1, 1), unsafe.Pointer(&aOut), 16); err != nil {
 				t.Fatalf("Dispatch inner write: %v", err)
 			}
 			rec.CondExecEnd(pIdx)
@@ -302,7 +302,7 @@ func TestProbeGPUCtrl_PM4Primitives(t *testing.T) {
 	for range 5 {
 		rec.Reset()
 		aZero := writeArgs{Dst: condVRAM.Addr, Val: 0}
-		_ = rec.DispatchDirectArgs(kWrite, 32, 1, 1, 1, 1, 1, unsafe.Pointer(&aZero), 16)
+		_ = rec.DispatchDirectArgs(kWrite, D3(32, 1, 1), D3(1, 1, 1), unsafe.Pointer(&aZero), 16)
 		rec.WriteData32(indBuf.Addr, 0)
 		rec.WriteData32(indBuf.Addr+4, 1)
 		rec.WriteData32(indBuf.Addr+8, 1)
@@ -310,7 +310,7 @@ func TestProbeGPUCtrl_PM4Primitives(t *testing.T) {
 		ctx.RecordWriteTimestamp(rec, tsPool, 4)
 		for range 48 {
 			pIdx := rec.CondExecBegin(condVRAM.Addr)
-			_ = rec.DispatchDirectArgs(kNoop, 32, 1, 1, 1, 1, 1, unsafe.Pointer(&dummyArgs[0]), 16)
+			_ = rec.DispatchDirectArgs(kNoop, D3(32, 1, 1), D3(1, 1, 1), unsafe.Pointer(&dummyArgs[0]), 16)
 			rec.CondExecEnd(pIdx)
 		}
 		ctx.RecordWriteTimestamp(rec, tsPool, 5)
@@ -323,7 +323,7 @@ func TestProbeGPUCtrl_PM4Primitives(t *testing.T) {
 		rec.Reset()
 		ctx.RecordWriteTimestamp(rec, tsPool, 6)
 		for range 48 {
-			_ = rec.DispatchIndirectArgs(kNoop, 32, 1, 1, indBuf.Addr, unsafe.Pointer(&dummyArgs[0]), 16)
+			_ = rec.DispatchIndirectArgs(kNoop, D3(32, 1, 1), indBuf.Addr, unsafe.Pointer(&dummyArgs[0]), 16)
 			rec.CSPartialFlush()
 		}
 		ctx.RecordWriteTimestamp(rec, tsPool, 7)
@@ -581,7 +581,7 @@ func TestProbeGPUCtrl_SelfDispatch(t *testing.T) {
 	rPtr := (*uint64)(unsafe.Add(qWork.ptr, 128))
 	w0 := atomic.LoadUint64(wPtr)
 	r0 := atomic.LoadUint64(rPtr)
-	if _, err := qWork.DispatchAQLSync(kNoop, 32, 1, 1, 32, 1, 1, 0, nil, FenceSystem, FenceSystem); err != nil {
+	if _, err := qWork.DispatchAQLSync(kNoop, D3(32, 1, 1), D3(uint32(32), uint32(1), uint32(1)), nil, AQLDispatchOpts{Acq: FenceSystem, Rel: FenceSystem}); err != nil {
 		t.Fatalf("qWork warmup DispatchAQLSync: %v", err)
 	}
 	w1 := atomic.LoadUint64(wPtr)
@@ -616,7 +616,7 @@ func TestProbeGPUCtrl_SelfDispatch(t *testing.T) {
 		Pad  uint64
 	}
 	incArgs.Addr = doneAddr
-	if err := workRec.DispatchDirectArgs(kInc, 32, 1, 1, 1, 1, 1, unsafe.Pointer(&incArgs), 16); err != nil {
+	if err := workRec.DispatchDirectArgs(kInc, D3(32, 1, 1), D3(1, 1, 1), unsafe.Pointer(&incArgs), 16); err != nil {
 		t.Fatalf("workRec DispatchDirectArgs: %v", err)
 	}
 	workRec.BarrierCompute(true)
@@ -692,7 +692,7 @@ func TestProbeGPUCtrl_SelfDispatch(t *testing.T) {
 	defer ctrlSig.Destroy()
 
 	t0 := time.Now()
-	if err := qCtrl.DispatchAQLAsync(kCtrl, 32, 1, 1, 32, 1, 1, 0, kernarg.Ptr, true, FenceSystem, FenceSystem, ctrlSig); err != nil {
+	if err := qCtrl.DispatchAQLAsync(kCtrl, D3(32, 1, 1), D3(uint32(32), uint32(1), uint32(1)), kernarg.Ptr, AQLDispatchOpts{Barrier: true, Acq: FenceSystem, Rel: FenceSystem, CompSig: ctrlSig}); err != nil {
 		close(doneCh)
 		t.Fatalf("DispatchAQLAsync kCtrl: %v", err)
 	}
@@ -787,7 +787,7 @@ func TestProbeGPUCtrl_SelfDispatch(t *testing.T) {
 	}
 	defer bwRec.Free()
 	ctx.RecordWriteTimestamp(bwRec, tsPool, 0)
-	if err := bwRec.DispatchDirectArgs(kBW, 256, 1, 1, bwBytes/32768, 1, 1, unsafe.Pointer(&bwArgs[0]), 16); err != nil {
+	if err := bwRec.DispatchDirectArgs(kBW, D3(256, 1, 1), D3(bwBytes/32768, 1, 1), unsafe.Pointer(&bwArgs[0]), 16); err != nil {
 		t.Fatal(err)
 	}
 	ctx.RecordWriteTimestamp(bwRec, tsPool, 1)
@@ -824,7 +824,7 @@ func TestProbeGPUCtrl_SelfDispatch(t *testing.T) {
 			t.Fatalf("CreateSignal pollSig: %v", err)
 		}
 		defer pollSig.Destroy()
-		if err := qCtrl.DispatchAQLAsync(kp, 32, 1, 1, 32, 1, 1, 0, kernarg.Ptr, true, FenceSystem, FenceSystem, pollSig); err != nil {
+		if err := qCtrl.DispatchAQLAsync(kp, D3(32, 1, 1), D3(uint32(32), uint32(1), uint32(1)), kernarg.Ptr, AQLDispatchOpts{Barrier: true, Acq: FenceSystem, Rel: FenceSystem, CompSig: pollSig}); err != nil {
 			t.Fatalf("DispatchAQLAsync %s: %v", label, err)
 		}
 		time.Sleep(500 * time.Microsecond)

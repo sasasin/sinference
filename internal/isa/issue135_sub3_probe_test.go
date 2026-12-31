@@ -217,7 +217,7 @@ func runSub3AB(t *testing.T, ctx *hsa.Context, q *hsa.Queue, rec *hsa.PM4Recorde
 			}
 			rec.Reset()
 			ctx.RecordWriteTimestamp(rec, tsPool, 0)
-			_ = ctx.RecordDispatch(rec, k, args, argsSize, gx, 1, 1)
+			_ = ctx.RecordDispatch(rec, k, args, argsSize, hsa.D3(gx, 1, 1))
 			rec.CSPartialFlush()
 			ctx.RecordWriteTimestamp(rec, tsPool, 1)
 			if _, err := rec.SubmitAndWait(q); err != nil {
@@ -312,12 +312,12 @@ func TestProbeIssue135Sub3_DeallocVGPRs(t *testing.T) {
 				bS[i], oS[i] = -1, -2
 			}
 			rec.Reset()
-			_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsBase[0]), 16, numWG, 1, 1)
+			_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsBase[0]), 16, hsa.D3(numWG, 1, 1))
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatalf("kB: %v", err)
 			}
 			rec.Reset()
-			_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&argsOpt[0]), 16, numWG, 1, 1)
+			_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&argsOpt[0]), 16, hsa.D3(numWG, 1, 1))
 			if _, err := rec.SubmitAndWait(q); err != nil {
 				t.Fatalf("kO: %v", err)
 			}
@@ -403,12 +403,12 @@ func TestProbeIssue135Sub3_DelayAlu(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsRef[0]), 16, numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsRef[0]), 16, hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&args[0]), 16, numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&args[0]), 16, hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
@@ -483,12 +483,12 @@ func TestProbeIssue135Sub3_FusedWaitCnt(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsB[0]), 16, numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kB, unsafe.Pointer(&argsB[0]), 16, hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}
 		rec.Reset()
-		_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&argsO[0]), 16, numWG, 1, 1)
+		_ = ctx.RecordDispatch(rec, kO, unsafe.Pointer(&argsO[0]), 16, hsa.D3(numWG, 1, 1))
 		if _, err := rec.SubmitAndWait(q); err != nil {
 			t.Fatal(err)
 		}

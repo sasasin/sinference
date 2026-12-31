@@ -263,17 +263,17 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 				dstPtr := unsafe.Add(dstBase, uint64(i)*ring.SlotBytes())
 				srcPtr := srcPtrFn(i)
 				if !split3 {
-					if err := ctx.SDMACopyAsync(dstPtr, true, srcPtr, srcIsGPU, expSpan, 0x1, nil, sig0); err != nil {
+					if err := ctx.SDMACopyAsync(dstPtr, srcPtr, expSpan, hsa.SDMACopyOpts{DstIsGPU: true, SrcIsGPU: srcIsGPU, EngineMask: 0x1, CompSig: sig0}); err != nil {
 						return err
 					}
 				} else {
-					if err := ctx.SDMACopyAsync(dstPtr, true, srcPtr, srcIsGPU, gSz, 0x1, nil, sig0); err != nil {
+					if err := ctx.SDMACopyAsync(dstPtr, srcPtr, gSz, hsa.SDMACopyOpts{DstIsGPU: true, SrcIsGPU: srcIsGPU, EngineMask: 0x1, CompSig: sig0}); err != nil {
 						return err
 					}
-					if err := ctx.SDMACopyAsync(unsafe.Add(dstPtr, aG), true, unsafe.Add(srcPtr, aG), srcIsGPU, uSz, 0x1, nil, sig0); err != nil {
+					if err := ctx.SDMACopyAsync(unsafe.Add(dstPtr, aG), unsafe.Add(srcPtr, aG), uSz, hsa.SDMACopyOpts{DstIsGPU: true, SrcIsGPU: srcIsGPU, EngineMask: 0x1, CompSig: sig0}); err != nil {
 						return err
 					}
-					if err := ctx.SDMACopyAsync(unsafe.Add(dstPtr, aG+aU), true, unsafe.Add(srcPtr, aG+aU), srcIsGPU, dSz, 0x1, nil, sig0); err != nil {
+					if err := ctx.SDMACopyAsync(unsafe.Add(dstPtr, aG+aU), unsafe.Add(srcPtr, aG+aU), dSz, hsa.SDMACopyOpts{DstIsGPU: true, SrcIsGPU: srcIsGPU, EngineMask: 0x1, CompSig: sig0}); err != nil {
 						return err
 					}
 				}
@@ -293,17 +293,17 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 				sig = sig1
 			}
 			if !split3 {
-				if err := ctx.SDMACopyAsync(dstPtr, true, srcPtr, srcIsGPU, expSpan, engMask, nil, sig); err != nil {
+				if err := ctx.SDMACopyAsync(dstPtr, srcPtr, expSpan, hsa.SDMACopyOpts{DstIsGPU: true, SrcIsGPU: srcIsGPU, EngineMask: engMask, CompSig: sig}); err != nil {
 					return err
 				}
 			} else {
-				if err := ctx.SDMACopyAsync(dstPtr, true, srcPtr, srcIsGPU, gSz, engMask, nil, sig); err != nil {
+				if err := ctx.SDMACopyAsync(dstPtr, srcPtr, gSz, hsa.SDMACopyOpts{DstIsGPU: true, SrcIsGPU: srcIsGPU, EngineMask: engMask, CompSig: sig}); err != nil {
 					return err
 				}
-				if err := ctx.SDMACopyAsync(unsafe.Add(dstPtr, aG), true, unsafe.Add(srcPtr, aG), srcIsGPU, uSz, engMask, nil, sig); err != nil {
+				if err := ctx.SDMACopyAsync(unsafe.Add(dstPtr, aG), unsafe.Add(srcPtr, aG), uSz, hsa.SDMACopyOpts{DstIsGPU: true, SrcIsGPU: srcIsGPU, EngineMask: engMask, CompSig: sig}); err != nil {
 					return err
 				}
-				if err := ctx.SDMACopyAsync(unsafe.Add(dstPtr, aG+aU), true, unsafe.Add(srcPtr, aG+aU), srcIsGPU, dSz, engMask, nil, sig); err != nil {
+				if err := ctx.SDMACopyAsync(unsafe.Add(dstPtr, aG+aU), unsafe.Add(srcPtr, aG+aU), dSz, hsa.SDMACopyOpts{DstIsGPU: true, SrcIsGPU: srcIsGPU, EngineMask: engMask, CompSig: sig}); err != nil {
 					return err
 				}
 			}
@@ -380,7 +380,7 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 					engMask = 0x2
 					sig = bSig1[h]
 				}
-				if err := ctx.SDMACopyAsync(dstPtr, true, srcPtr, false, expSpan, engMask, nil, sig); err != nil {
+				if err := ctx.SDMACopyAsync(dstPtr, srcPtr, expSpan, hsa.SDMACopyOpts{DstIsGPU: true, EngineMask: engMask, CompSig: sig}); err != nil {
 					return err
 				}
 			}

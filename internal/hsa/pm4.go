@@ -479,11 +479,11 @@ func (r *PM4Recorder) curDispatchInitiator() uint32 {
 	return r.dispatchInitiator
 }
 
-// DispatchDirect records a compute dispatch with explicit workgroup counts (gridWGX/Y/Z).
+// DispatchDirect records a compute dispatch with explicit workgroup counts (grid).
 // Note: unlike HSA AQL, PM4 DISPATCH_DIRECT takes WORKGROUP counts directly.
-func (r *PM4Recorder) DispatchDirect(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ uint32, kernargVA uint64) {
-	r.bindKernel(k, wgX, wgY, wgZ, kernargVA)
-	r.emit(pm4Pkt3Compute(pkt3DispatchDirect, 4), gridWGX, gridWGY, gridWGZ, r.curDispatchInitiator())
+func (r *PM4Recorder) DispatchDirect(k *Kernel, wg, grid Dim3, kernargVA uint64) {
+	r.bindKernel(k, wg.X, wg.Y, wg.Z, kernargVA)
+	r.emit(pm4Pkt3Compute(pkt3DispatchDirect, 4), grid.X, grid.Y, grid.Z, r.curDispatchInitiator())
 }
 
 func validateDispatchArgs(k *Kernel, wgX, wgY, wgZ uint32, argsPtr unsafe.Pointer, argsSize uint64) error {
@@ -510,8 +510,8 @@ func validateDispatchArgs(k *Kernel, wgX, wgY, wgZ uint32, argsPtr unsafe.Pointe
 
 // DispatchDirectArgsPtr copies argsSize bytes into the KernargArena, records a direct dispatch,
 // and returns the host pointer to the written kernarg slot (enabling zero-overhead in-place patching).
-func (r *PM4Recorder) DispatchDirectArgsPtr(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ uint32, argsPtr unsafe.Pointer, argsSize uint64) (unsafe.Pointer, error) {
-	if err := validateDispatchArgs(k, wgX, wgY, wgZ, argsPtr, argsSize); err != nil {
+func (r *PM4Recorder) DispatchDirectArgsPtr(k *Kernel, wg, grid Dim3, argsPtr unsafe.Pointer, argsSize uint64) (unsafe.Pointer, error) {
+	if err := validateDispatchArgs(k, wg.X, wg.Y, wg.Z, argsPtr, argsSize); err != nil {
 		return nil, err
 	}
 	if k.DirectUserSGPR > 0 {
@@ -521,25 +521,25 @@ func (r *PM4Recorder) DispatchDirectArgsPtr(k *Kernel, wgX, wgY, wgZ, gridWGX, g
 	if err != nil {
 		return nil, err
 	}
-	r.DispatchDirect(k, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ, va)
+	r.DispatchDirect(k, wg, grid, va)
 	return p, nil
 }
 
 // DispatchDirectArgs copies argsSize bytes from argsPtr into the recorder's KernargArena
 // (or directly into COMPUTE_USER_DATA_0..15 for DirectUserSGPR kernels) and records a direct dispatch.
-func (r *PM4Recorder) DispatchDirectArgs(k *Kernel, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ uint32, argsPtr unsafe.Pointer, argsSize uint64) error {
+func (r *PM4Recorder) DispatchDirectArgs(k *Kernel, wg, grid Dim3, argsPtr unsafe.Pointer, argsSize uint64) error {
 	if k != nil && k.DirectUserSGPR > 0 {
-		if err := validateDispatchArgs(k, wgX, wgY, wgZ, argsPtr, argsSize); err != nil {
+		if err := validateDispatchArgs(k, wg.X, wg.Y, wg.Z, argsPtr, argsSize); err != nil {
 			return err
 		}
 		if k.DirectUserSGPR > 16 {
 			return fmt.Errorf("hsa.PM4Recorder(%s): DirectUserSGPR=%d exceeds hardware limit 16", k.Name, k.DirectUserSGPR)
 		}
-		r.bindKernelDirect(k, wgX, wgY, wgZ, argsPtr, argsSize)
-		r.emit(pm4Pkt3Compute(pkt3DispatchDirect, 4), gridWGX, gridWGY, gridWGZ, r.curDispatchInitiator())
+		r.bindKernelDirect(k, wg.X, wg.Y, wg.Z, argsPtr, argsSize)
+		r.emit(pm4Pkt3Compute(pkt3DispatchDirect, 4), grid.X, grid.Y, grid.Z, r.curDispatchInitiator())
 		return nil
 	}
-	_, err := r.DispatchDirectArgsPtr(k, wgX, wgY, wgZ, gridWGX, gridWGY, gridWGZ, argsPtr, argsSize)
+	_, err := r.DispatchDirectArgsPtr(k, wg, grid, argsPtr, argsSize)
 	return err
 }
 
@@ -557,8 +557,8 @@ func (r *PM4Recorder) DispatchIndirect(k *Kernel, wgX, wgY, wgZ uint32, indirect
 }
 
 // DispatchIndirectArgs copies args into the KernargArena and records an indirect dispatch.
-func (r *PM4Recorder) DispatchIndirectArgs(k *Kernel, wgX, wgY, wgZ uint32, indirectBufAddr uint64, argsPtr unsafe.Pointer, argsSize uint64) error {
-	if err := validateDispatchArgs(k, wgX, wgY, wgZ, argsPtr, argsSize); err != nil {
+func (r *PM4Recorder) DispatchIndirectArgs(k *Kernel, wg Dim3, indirectBufAddr uint64, argsPtr unsafe.Pointer, argsSize uint64) error {
+	if err := validateDispatchArgs(k, wg.X, wg.Y, wg.Z, argsPtr, argsSize); err != nil {
 		return err
 	}
 	if indirectBufAddr == 0 {
@@ -568,7 +568,7 @@ func (r *PM4Recorder) DispatchIndirectArgs(k *Kernel, wgX, wgY, wgZ uint32, indi
 		if k.DirectUserSGPR > 16 {
 			return fmt.Errorf("hsa.PM4Recorder(%s): DirectUserSGPR=%d exceeds hardware limit 16", k.Name, k.DirectUserSGPR)
 		}
-		r.bindKernelDirect(k, wgX, wgY, wgZ, argsPtr, argsSize)
+		r.bindKernelDirect(k, wg.X, wg.Y, wg.Z, argsPtr, argsSize)
 		r.emit(
 			pm4Pkt3Compute(pkt3DispatchIndirect, 3),
 			uint32(indirectBufAddr&0xFFFFFFFF),
@@ -581,7 +581,7 @@ func (r *PM4Recorder) DispatchIndirectArgs(k *Kernel, wgX, wgY, wgZ uint32, indi
 	if err != nil {
 		return err
 	}
-	r.DispatchIndirect(k, wgX, wgY, wgZ, indirectBufAddr, va)
+	r.DispatchIndirect(k, wg.X, wg.Y, wg.Z, indirectBufAddr, va)
 	return nil
 }
 

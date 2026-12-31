@@ -112,7 +112,7 @@ func TestProbeGTTMiss_LockScaling(t *testing.T) {
 			dstBuf.U32Slice()[0] = 0
 			ka.U64Slice()[0] = lb.Addr
 			ka.U64Slice()[1] = dstBuf.Addr
-			if _, err := q.DispatchAQLSync(kRead, 32, 1, 1, 32, 1, 1, 0, ka.Ptr, hsa.FenceSystem, hsa.FenceSystem); err != nil {
+			if _, err := q.DispatchAQLSync(kRead, hsa.D3(32, 1, 1), hsa.D3(uint32(32), uint32(1), uint32(1)), ka.Ptr, hsa.AQLDispatchOpts{Acq: hsa.FenceSystem, Rel: hsa.FenceSystem}); err != nil {
 				t.Fatalf("GPU read sentinel seg %d: %v", s, err)
 			}
 			got := dstBuf.U32Slice()[0]
@@ -437,7 +437,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 						LutAddr: gU1, Lut2Addr: gU2,
 						TotalHits: numUniq, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 					}
-					_ = ctx.RecordDispatch(rec, eng.batchGateUpPipes[pk.gType], unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), numUniq, 1)
+					_ = ctx.RecordDispatch(rec, eng.batchGateUpPipes[pk.gType], unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), hsa.D3(uint32(cfg.ExpertFFNDim/4), numUniq, 1))
 					ctx.RecordBarrierCompute(rec)
 					pcDn := isa.BatchMultiExpertPushConst{
 						PlanAddr: eng.scHitPlan.Addr, RangesAddr: eng.scHitRange.Addr,
@@ -445,7 +445,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 						LutAddr: dL1, Lut2Addr: dL2,
 						TotalHits: 1, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 					}
-					_ = ctx.RecordDispatch(rec, eng.batchDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), 1, 1)
+					_ = ctx.RecordDispatch(rec, eng.batchDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), hsa.D3(uint32(cfg.D/16), 1, 1))
 				} else {
 					pcGU := isa.BatchMultiExpertPushConst{
 						PlanAddr: eng.scUniqPlan.Addr, RangesAddr: eng.scHitRange.Addr,
@@ -454,9 +454,9 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 						TotalHits: numUniq, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 					}
 					if pk.gType == gguf.TypeIQ2_S && cfg.ExpertFFNDim%16 == 0 && eng.pipeUniqGateUpIQ2S16R != nil {
-						_ = ctx.RecordDispatch(rec, eng.pipeUniqGateUpIQ2S16R, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/16), numUniq, 1)
+						_ = ctx.RecordDispatch(rec, eng.pipeUniqGateUpIQ2S16R, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), hsa.D3(uint32(cfg.ExpertFFNDim/16), numUniq, 1))
 					} else {
-						_ = ctx.RecordDispatch(rec, eng.uniqGateUpPipes[pk.gType], unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), numUniq, 1)
+						_ = ctx.RecordDispatch(rec, eng.uniqGateUpPipes[pk.gType], unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), hsa.D3(uint32(cfg.ExpertFFNDim/4), numUniq, 1))
 					}
 					ctx.RecordBarrierCompute(rec)
 					pcDn := isa.BatchMultiExpertPushConst{
@@ -467,13 +467,13 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 					}
 					switch {
 					case pk.dType == gguf.TypeIQ4_NL && cfg.D%64 == 0 && eng.pipeUniqDownIQ4NL64R != nil:
-						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
+						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), hsa.D3(uint32(cfg.D/64), numUniq, 1))
 
 					case pk.dType == gguf.TypeQ2_0 && cfg.D%64 == 0 && eng.pipeUniqDownQ20_64R != nil:
-						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
+						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), hsa.D3(uint32(cfg.D/64), numUniq, 1))
 
 					default:
-						_ = ctx.RecordDispatch(rec, eng.uniqDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), numUniq, 1)
+						_ = ctx.RecordDispatch(rec, eng.uniqDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), hsa.D3(uint32(cfg.D/16), numUniq, 1))
 
 					}
 					ctx.RecordBarrierCompute(rec)
@@ -482,7 +482,7 @@ func TestProbeGTTMiss_MoEComparison(t *testing.T) {
 						XAddr: eng.scExpDownTmp.Addr, OutAddr: outDev.Addr,
 						TotalHits: uint32(T), Rows: uint32(cfg.D),
 					}
-					_ = ctx.RecordDispatch(rec, eng.pipeReduceDown, unsafe.Pointer(&pcRed), uint64(unsafe.Sizeof(pcRed)), uint32(cfg.D/128), uint32(T), 1)
+					_ = ctx.RecordDispatch(rec, eng.pipeReduceDown, unsafe.Pointer(&pcRed), uint64(unsafe.Sizeof(pcRed)), hsa.D3(uint32(cfg.D/128), uint32(T), 1))
 				}
 				ctx.RecordWriteTimestamp(rec, tsPool, 1)
 			}
@@ -857,7 +857,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 						LutAddr: gU1, Lut2Addr: gU2,
 						TotalHits: numUniq, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 					}
-					_ = ctx.RecordDispatch(rec, eng.batchGateUpPipes[pk.gType], unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/4), numUniq, 1)
+					_ = ctx.RecordDispatch(rec, eng.batchGateUpPipes[pk.gType], unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), hsa.D3(uint32(cfg.ExpertFFNDim/4), numUniq, 1))
 					ctx.RecordBarrierCompute(rec)
 					pcDn := isa.BatchMultiExpertPushConst{
 						PlanAddr: eng.scHitPlan.Addr, RangesAddr: eng.scHitRange.Addr,
@@ -865,7 +865,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 						LutAddr: dL1, Lut2Addr: dL2,
 						TotalHits: 1, Rows: uint32(cfg.D), Cols: uint32(cfg.ExpertFFNDim),
 					}
-					_ = ctx.RecordDispatch(rec, eng.batchDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), 1, 1)
+					_ = ctx.RecordDispatch(rec, eng.batchDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), hsa.D3(uint32(cfg.D/16), 1, 1))
 				} else {
 					pcGU := isa.BatchMultiExpertPushConst{
 						PlanAddr: eng.scUniqPlan.Addr, RangesAddr: eng.scHitRange.Addr,
@@ -873,7 +873,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 						LutAddr: gU1, Lut2Addr: gU2,
 						TotalHits: numUniq, Rows: uint32(cfg.ExpertFFNDim), Cols: uint32(cfg.D),
 					}
-					_ = ctx.RecordDispatch(rec, eng.pipeUniqGateUpIQ2S16R, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), uint32(cfg.ExpertFFNDim/16), numUniq, 1)
+					_ = ctx.RecordDispatch(rec, eng.pipeUniqGateUpIQ2S16R, unsafe.Pointer(&pcGU), uint64(unsafe.Sizeof(pcGU)), hsa.D3(uint32(cfg.ExpertFFNDim/16), numUniq, 1))
 					ctx.RecordBarrierCompute(rec)
 					pcDn := isa.BatchMultiExpertPushConst{
 						PlanAddr: eng.scUniqPlan.Addr, RangesAddr: eng.scHitRange.Addr,
@@ -883,13 +883,13 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 					}
 					switch {
 					case pk.dType == gguf.TypeIQ4_NL && eng.pipeUniqDownIQ4NL64R != nil:
-						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
+						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownIQ4NL64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), hsa.D3(uint32(cfg.D/64), numUniq, 1))
 
 					case pk.dType == gguf.TypeQ2_0 && eng.pipeUniqDownQ20_64R != nil:
-						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/64), numUniq, 1)
+						_ = ctx.RecordDispatch(rec, eng.pipeUniqDownQ20_64R, unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), hsa.D3(uint32(cfg.D/64), numUniq, 1))
 
 					default:
-						_ = ctx.RecordDispatch(rec, eng.uniqDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), uint32(cfg.D/16), numUniq, 1)
+						_ = ctx.RecordDispatch(rec, eng.uniqDownPipes[pk.dType], unsafe.Pointer(&pcDn), uint64(unsafe.Sizeof(pcDn)), hsa.D3(uint32(cfg.D/16), numUniq, 1))
 
 					}
 					ctx.RecordBarrierCompute(rec)
@@ -898,7 +898,7 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 						XAddr: eng.scExpDownTmp.Addr, OutAddr: outDev.Addr,
 						TotalHits: uint32(T), Rows: uint32(cfg.D),
 					}
-					_ = ctx.RecordDispatch(rec, eng.pipeReduceDown, unsafe.Pointer(&pcRed), uint64(unsafe.Sizeof(pcRed)), uint32(cfg.D/128), uint32(T), 1)
+					_ = ctx.RecordDispatch(rec, eng.pipeReduceDown, unsafe.Pointer(&pcRed), uint64(unsafe.Sizeof(pcRed)), hsa.D3(uint32(cfg.D/128), uint32(T), 1))
 				}
 				ctx.RecordWriteTimestamp(rec, tsPool, 1)
 			}
@@ -953,15 +953,15 @@ func TestProbeGTTMiss_AsyncDualSDMA(t *testing.T) {
 						sg = sig1
 					}
 					if stageContig[i] {
-						if err := ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][0]), true, gttSrcPtr[i], false, stageTotal[i], em, nil, sg); err != nil {
+						if err := ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][0]), gttSrcPtr[i], stageTotal[i], hsa.SDMACopyOpts{DstIsGPU: true, EngineMask: em, CompSig: sg}); err != nil {
 							t.Fatalf("SDMACopyAsync contig: %v", err)
 						}
 					} else {
 						loc := pk.locs[i]
 						seg := eng.ramSegs[loc.SegIdx]
-						_ = ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][0]), true, seg.GTTPtrOf(loc.PtrGate), false, loc.GateSize, em, nil, sg)
-						_ = ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][1]), true, seg.GTTPtrOf(loc.PtrUp), false, loc.UpSize, em, nil, sg)
-						_ = ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][2]), true, seg.GTTPtrOf(loc.PtrDown), false, loc.DownSize, em, nil, sg)
+						_ = ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][0]), seg.GTTPtrOf(loc.PtrGate), loc.GateSize, hsa.SDMACopyOpts{DstIsGPU: true, EngineMask: em, CompSig: sg})
+						_ = ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][1]), seg.GTTPtrOf(loc.PtrUp), loc.UpSize, hsa.SDMACopyOpts{DstIsGPU: true, EngineMask: em, CompSig: sg})
+						_ = ctx.SDMACopyAsync(unsafe.Add(stageVRAM.Ptr, stageOff[i][2]), seg.GTTPtrOf(loc.PtrDown), loc.DownSize, hsa.SDMACopyOpts{DstIsGPU: true, EngineMask: em, CompSig: sg})
 					}
 				}
 				if ops0 > 0 {

@@ -417,7 +417,7 @@ func TestProbeROCm10_FP8WMMA(t *testing.T) {
 	var tinyArgs struct{ A, B, C uint64 }
 	tinyArgs.A, tinyArgs.B, tinyArgs.C = hA.Addr, hB.Addr, hC.Addr
 	rec.Reset()
-	_ = ctx.RecordDispatch(rec, kTiny, unsafe.Pointer(&tinyArgs), uint64(unsafe.Sizeof(tinyArgs)), 1, 1, 1)
+	_ = ctx.RecordDispatch(rec, kTiny, unsafe.Pointer(&tinyArgs), uint64(unsafe.Sizeof(tinyArgs)), hsa.D3(1, 1, 1))
 	if _, err := rec.SubmitAndWait(q); err != nil {
 		t.Fatalf("tiny fp8 submit: %v", err)
 	}
@@ -482,7 +482,7 @@ func TestProbeROCm10_FP8WMMA(t *testing.T) {
 		bench := func(label string, k *hsa.Kernel, args unsafe.Pointer, argSz uint64) (avgMS, bestMS, watts float64) {
 			rec.Reset()
 			ctx.RecordWriteTimestamp(rec, tsPool, 0)
-			_ = ctx.RecordDispatch(rec, k, args, argSz, gx, gy, 1)
+			_ = ctx.RecordDispatch(rec, k, args, argSz, hsa.D3(gx, gy, 1))
 			ctx.RecordWriteTimestamp(rec, tsPool, 1)
 			_, _ = rec.SubmitAndWait(q)
 			_, _ = rec.SubmitAndWait(q)
