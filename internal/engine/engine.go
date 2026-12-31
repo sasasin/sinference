@@ -3347,7 +3347,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 
 				case e.canUseGPUSampling(req.Sampling, penCount):
 					specPath = "spec_gpu"
-					e.prepareGPUSampleParam(req.Sampling, len(win), drafts, basePos+1, inThinking, hasThinkTempSplit, true, penCount, penIdx, draftDistSteps, draftDistBDA)
+					e.prepareGPUSampleParam(gpuSampleParamArgs{sp: req.Sampling, batchT: len(win), drafts: drafts, startPos: basePos + 1, inThinking: inThinking, hasThinkTempSplit: hasThinkTempSplit, isSpeculative: true, basePenCount: penCount, penIdx: penIdx, draftDistSteps: draftDistSteps, draftDistAddr: draftDistBDA})
 					if _, err := e.forwardBatchCore(st, win, true, req.ESPOn, false, false, true, false, nil); err != nil {
 						return nil, fmt.Errorf("spec verify batch gpu-sample (T=%d): %w", len(win), err)
 					}
@@ -3376,7 +3376,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 							if stepIdx >= 0 && stepIdx < draftDistSteps && e.mtp != nil && e.mtp.hDraftDist != nil {
 								qDist = &e.mtp.hDraftDist[stepIdx]
 							}
-							ok, tok := VerifyDraftTokenStochasticFullDistWithPenalties(row, winCounts, draftTok, qDist, req.Sampling, inThink, pos)
+							ok, tok := VerifyDraftTokenStochasticFullDistWithPenalties(row, StochasticVerifyArgs{Counts: winCounts, DraftTok: draftTok, QDist: qDist, Params: req.Sampling, InThinking: inThink, Pos: pos})
 							if hasPenalties {
 								winCounts[tok]++
 							}
@@ -3488,7 +3488,7 @@ func (e *Engine) Generate(req GenerateRequest) (*GenerateResult, error) {
 
 				case e.canUseGPUSampling(req.Sampling, penCount):
 					t1Path = "t1_gpu"
-					e.prepareGPUSampleParam(req.Sampling, 1, nil, uint64(st.Pos)+1, inThinking, hasThinkTempSplit, false, penCount, penIdx, 0, 0)
+					e.prepareGPUSampleParam(gpuSampleParamArgs{sp: req.Sampling, batchT: 1, startPos: uint64(st.Pos) + 1, inThinking: inThinking, hasThinkTempSplit: hasThinkTempSplit, basePenCount: penCount, penIdx: penIdx})
 					if _, err := e.forwardBatchCore(st, []int32{baseTok}, true, req.ESPOn, true, false, true, false, nil); err != nil {
 						return nil, fmt.Errorf("decode step gpu-sample: %w", err)
 					}

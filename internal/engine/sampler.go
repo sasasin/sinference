@@ -93,12 +93,22 @@ func VerifyDraftTokenStochasticWithPenalties(logits []float32, counts map[int32]
 	return VerifyDraftTokenStochastic(logits, draftTok, params, inThinking, pos)
 }
 
+// StochasticVerifyArgs groups parameters for full-distribution stochastic draft verification.
+type StochasticVerifyArgs struct {
+	Counts     map[int32]int
+	DraftTok   int32
+	QDist      *isa.DraftDistStep
+	Params     SamplingParams
+	InThinking bool
+	Pos        uint64
+}
+
 // VerifyDraftTokenStochasticFullDistWithPenalties runs full-distribution Leviathan/Chen rejection sampling
 // against draft distribution qDist (or Dirac-delta when qDist == nil || qDist.Count == 0) with active penalties.
-func VerifyDraftTokenStochasticFullDistWithPenalties(logits []float32, counts map[int32]int, draftTok int32, qDist *isa.DraftDistStep, params SamplingParams, inThinking bool, pos uint64) (bool, int32) {
-	restore := applyPenaltiesTemporarily(logits, counts, params)
+func VerifyDraftTokenStochasticFullDistWithPenalties(logits []float32, a StochasticVerifyArgs) (bool, int32) {
+	restore := applyPenaltiesTemporarily(logits, a.Counts, a.Params)
 	defer restore()
-	return VerifyDraftTokenStochasticFullDist(logits, draftTok, qDist, params, inThinking, pos)
+	return VerifyDraftTokenStochasticFullDist(logits, a.DraftTok, a.QDist, a.Params, a.InThinking, a.Pos)
 }
 
 // splitMix64 returns a deterministic uniform float64 in [0, 1) for (seed, pos).
@@ -115,6 +125,129 @@ type sampleCand struct {
 	v  float32
 }
 
+func sortSampleCandsDesc(cands []sampleCand) {
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].v != cands[j].v {
+			return cands[i].v > cands[j].v
+		}
+		return cands[i].id < cands[j].id
+	})
+}
+
+func worstCandIndex(cands []sampleCand) int {
+	minIdx := 0
+	for j := 1; j < len(cands); j++ {
+		if cands[j].v < cands[minIdx].v || (cands[j].v == cands[minIdx].v && cands[j].id > cands[minIdx].id) {
+			minIdx = j
+		}
+	}
+	return minIdx
+}
+
+func selectTopKLinear(logits []float32, topK int) []sampleCand {
+	cands := make([]sampleCand, 0, topK)
+	minIdx := 0
+	for i, v := range logits {
+		if len(cands) < topK {
+			cands = append(cands, sampleCand{id: int32(i), v: v})
+			if len(cands) == topK {
+				minIdx = worstCandIndex(cands)
+			}
+			continue
+		}
+		if v > cands[minIdx].v || (v == cands[minIdx].v && int32(i) < cands[minIdx].id) {
+			cands[minIdx] = sampleCand{id: int32(i), v: v}
+			minIdx = worstCandIndex(cands)
+		}
+	}
+	return cands
+}
+
+func sampleCandLessMin(a, b sampleCand) bool {
+	if a.v != b.v {
+		return a.v < b.v
+	}
+	return a.id > b.id
+}
+
+func sampleCandSiftDown(cands []sampleCand, i int) {
+	topK := len(cands)
+	for {
+		l := 2*i + 1
+		if l >= topK {
+			return
+		}
+		best := l
+		if r := l + 1; r < topK && sampleCandLessMin(cands[r], cands[l]) {
+			best = r
+		}
+		if !sampleCandLessMin(cands[best], cands[i]) {
+			return
+		}
+		cands[i], cands[best] = cands[best], cands[i]
+		i = best
+	}
+}
+
+func selectTopKHeap(logits []float32, topK int) []sampleCand {
+	cands := make([]sampleCand, topK)
+	for i := range topK {
+		cands[i] = sampleCand{id: int32(i), v: logits[i]}
+	}
+	for i := topK/2 - 1; i >= 0; i-- {
+		sampleCandSiftDown(cands, i)
+	}
+	for i := topK; i < len(logits); i++ {
+		c := sampleCand{id: int32(i), v: logits[i]}
+		if sampleCandLessMin(cands[0], c) {
+			cands[0] = c
+			sampleCandSiftDown(cands, 0)
+		}
+	}
+	return cands
+}
+
+func filteredFullVocabDistribution(logits []float32, temp, topP float64) ([]sampleCand, []float64) {
+	n := len(logits)
+	maxV32 := logits[0]
+	for i := 1; i < n; i++ {
+		maxV32 = max(maxV32, logits[i])
+	}
+	invT := 1.0 / temp
+	maxV := float64(maxV32)
+	var sumAll float64
+	for i := range n {
+		sumAll += math.Exp((float64(logits[i]) - maxV) * invT)
+	}
+	thresh := maxV + temp*math.Log(1e-12*sumAll)
+	cands := make([]sampleCand, 0, 1024)
+	for i, v := range logits {
+		if float64(v) >= thresh {
+			cands = append(cands, sampleCand{id: int32(i), v: v})
+		}
+	}
+	if len(cands) == 0 {
+		cands = make([]sampleCand, n)
+		for i, v := range logits {
+			cands[i] = sampleCand{id: int32(i), v: v}
+		}
+	}
+	sortSampleCandsDesc(cands)
+	probs := make([]float64, len(cands))
+	var keptSum float64
+	for i, c := range cands {
+		p := math.Exp((float64(c.v)-maxV)*invT) / sumAll
+		probs[i] = p
+		keptSum += p
+	}
+	if keptSum > 0 {
+		for i := range probs {
+			probs[i] /= keptSum
+		}
+	}
+	return applyTopP(cands, probs, topP)
+}
+
 // filteredDistribution computes the exact normalized (temp, top_k, top_p) target probability distribution
 // over logits. When params.TopK <= 0 (or >= len(logits)), considers the FULL vocabulary without artificial truncation!
 func filteredDistribution(logits []float32, temp float64, topK int, topP float64) ([]sampleCand, []float64) {
@@ -122,130 +255,16 @@ func filteredDistribution(logits []float32, temp float64, topK int, topP float64
 	if n == 0 {
 		return nil, nil
 	}
-	var cands []sampleCand
-	if topK > 0 && topK < n {
-		if topK <= 64 {
-			// Fast linear top-K scan (zero heap overhead for common K=20..64)
-			cands = make([]sampleCand, 0, topK)
-			minIdx := 0
-			for i, v := range logits {
-				if len(cands) < topK {
-					cands = append(cands, sampleCand{id: int32(i), v: v})
-					if len(cands) == topK {
-						minIdx = 0
-						for j := 1; j < topK; j++ {
-							if cands[j].v < cands[minIdx].v || (cands[j].v == cands[minIdx].v && cands[j].id > cands[minIdx].id) {
-								minIdx = j
-							}
-						}
-					}
-				} else if v > cands[minIdx].v || (v == cands[minIdx].v && int32(i) < cands[minIdx].id) {
-					cands[minIdx] = sampleCand{id: int32(i), v: v}
-					minIdx = 0
-					for j := 1; j < topK; j++ {
-						if cands[j].v < cands[minIdx].v || (cands[j].v == cands[minIdx].v && cands[j].id > cands[minIdx].id) {
-							minIdx = j
-						}
-					}
-				}
-			}
-		} else {
-			// Min-heap of size topK: O(V log K) for larger TopK
-			cands = make([]sampleCand, topK)
-			lessMin := func(a, b sampleCand) bool {
-				if a.v != b.v {
-					return a.v < b.v
-				}
-				return a.id > b.id
-			}
-			siftDown := func(i int) {
-				for {
-					l := 2*i + 1
-					if l >= topK {
-						break
-					}
-					best := l
-					if r := l + 1; r < topK && lessMin(cands[r], cands[l]) {
-						best = r
-					}
-					if !lessMin(cands[best], cands[i]) {
-						break
-					}
-					cands[i], cands[best] = cands[best], cands[i]
-					i = best
-				}
-			}
-			for i := range topK {
-				cands[i] = sampleCand{id: int32(i), v: logits[i]}
-			}
-			for i := topK/2 - 1; i >= 0; i-- {
-				siftDown(i)
-			}
-			for i := topK; i < n; i++ {
-				c := sampleCand{id: int32(i), v: logits[i]}
-				if lessMin(cands[0], c) {
-					cands[0] = c
-					siftDown(0)
-				}
-			}
-		}
-		sort.Slice(cands, func(i, j int) bool {
-			if cands[i].v != cands[j].v {
-				return cands[i].v > cands[j].v
-			}
-			return cands[i].id < cands[j].id
-		})
-	} else {
-		// TopK <= 0 (disabled) or TopK >= vocabSize: full vocabulary!
-		// Fast path: prune logits with exp((v - maxV)/temp) < 1e-12 (exact to float64 precision) unless topP needs all.
-		maxV32 := logits[0]
-		for i := 1; i < n; i++ {
-			if logits[i] > maxV32 {
-				maxV32 = logits[i]
-			}
-		}
-		// Compute full-vocab denominator in float64 for exact probabilities
-		invT := 1.0 / temp
-		maxV := float64(maxV32)
-		var sumAll float64
-		for i := range n {
-			sumAll += math.Exp((float64(logits[i]) - maxV) * invT)
-		}
-		// Keep all entries whose probability >= 1e-12 (or all if small vocab)
-		thresh := maxV + temp*math.Log(1e-12*sumAll)
-		cands = make([]sampleCand, 0, 1024)
-		for i, v := range logits {
-			if float64(v) >= thresh {
-				cands = append(cands, sampleCand{id: int32(i), v: v})
-			}
-		}
-		if len(cands) == 0 {
-			cands = make([]sampleCand, n)
-			for i, v := range logits {
-				cands[i] = sampleCand{id: int32(i), v: v}
-			}
-		}
-		sort.Slice(cands, func(i, j int) bool {
-			if cands[i].v != cands[j].v {
-				return cands[i].v > cands[j].v
-			}
-			return cands[i].id < cands[j].id
-		})
-		probs := make([]float64, len(cands))
-		var keptSum float64
-		for i, c := range cands {
-			p := math.Exp((float64(c.v)-maxV)*invT) / sumAll
-			probs[i] = p
-			keptSum += p
-		}
-		if keptSum > 0 {
-			for i := range probs {
-				probs[i] /= keptSum
-			}
-		}
-		return applyTopP(cands, probs, topP)
+	if topK <= 0 || topK >= n {
+		return filteredFullVocabDistribution(logits, temp, topP)
 	}
-
+	var cands []sampleCand
+	if topK <= 64 {
+		cands = selectTopKLinear(logits, topK)
+	} else {
+		cands = selectTopKHeap(logits, topK)
+	}
+	sortSampleCandsDesc(cands)
 	maxV := float64(cands[0].v)
 	invT := 1.0 / temp
 	probs := make([]float64, len(cands))

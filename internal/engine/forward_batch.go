@@ -1270,7 +1270,7 @@ func (e *Engine) forwardBatchCore(
 				e.hsaCtx.RecordBarrierCompute(qsaCB)
 
 				if e.kvQuant.IsSealKV() {
-					if errSeal := e.cmdSealKVPrepAndSeal(qsaCB, st, l, gl, basePos, T, e.scQFull.Addr, e.scKCur.Addr, e.scVCur.Addr, batchPos3DAddr, true); errSeal != nil {
+					if errSeal := e.cmdSealKVPrepAndSeal(qsaCB, sealPrepArgs{st: st, layer: l, gl: gl, basePos: basePos, T: T, qFullAddr: e.scQFull.Addr, kInAddr: e.scKCur.Addr, vInAddr: e.scVCur.Addr, pos3DAddr: batchPos3DAddr, isDecode: true}); errSeal != nil {
 						return nil, errSeal
 					}
 				} else {
@@ -1306,7 +1306,7 @@ func (e *Engine) forwardBatchCore(
 						if e.GPUProf != nil {
 							e.GPUProf.SetScope("Decode/QSA_GPUIdx", l)
 						}
-						e.cmdGPUDecodeIdx(qsaCB, st, l, T, e.scIdxKRaw.Addr, 0, basePos, batchPos3DAddr)
+						e.cmdGPUDecodeIdx(qsaCB, gpuDecodeIdxArgs{st: st, layer: l, T: T, idxKCurBDA: e.scIdxKRaw.Addr, basePos: basePos, pos3DAddr: batchPos3DAddr})
 						selBDA = e.scSel.Addr
 					}
 					if e.GPUProf != nil {
@@ -1325,7 +1325,7 @@ func (e *Engine) forwardBatchCore(
 						SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 					}
 					if e.kvQuant.IsSealKV() {
-						e.cmdSealKVAttention(qsaCB, st, l, e.scQFull.Addr, selBDA, e.scWidths.Addr, e.scQSAOut.Addr, QSASelStride, uint32(T), 0)
+						e.cmdSealKVAttention(qsaCB, sealAttnArgs{st: st, layer: l, qFullAddr: e.scQFull.Addr, selAddr: selBDA, widthsAddr: e.scWidths.Addr, outAddr: e.scQSAOut.Addr, selStride: QSASelStride, T: uint32(T)})
 					} else {
 						e.cmdQSAAttentionDecode(qsaCB, &pcAttn, T)
 					}
@@ -1728,7 +1728,7 @@ func (e *Engine) forwardBatchCore(
 								SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 							}
 							if e.kvQuant.IsSealKV() {
-								e.cmdSealKVAttention(e.cbA, st, l, pcA.QFullAddr, pcA.SelAddr, pcA.WidthsAddr, pcA.OutAddr, QSASelStride, 1, 0)
+								e.cmdSealKVAttention(e.cbA, sealAttnArgs{st: st, layer: l, qFullAddr: pcA.QFullAddr, selAddr: pcA.SelAddr, widthsAddr: pcA.WidthsAddr, outAddr: pcA.OutAddr, selStride: QSASelStride, T: 1})
 							} else {
 								e.cmdQSAAttentionDecode(e.cbA, &pcA, 1)
 							}
@@ -1761,7 +1761,7 @@ func (e *Engine) forwardBatchCore(
 							SysKCacheAddr:  sysK, SysVCacheAddr: sysV, SysKScaleAddr: sysKSc, SysVScaleAddr: sysVSc,
 						}
 						if e.kvQuant.IsSealKV() {
-							e.cmdSealKVAttention(e.cbA, st, l, e.scQFull.Addr, e.scSel.Addr, e.scWidths.Addr, e.scQSAOut.Addr, QSASelStride, uint32(T), 0)
+							e.cmdSealKVAttention(e.cbA, sealAttnArgs{st: st, layer: l, qFullAddr: e.scQFull.Addr, selAddr: e.scSel.Addr, widthsAddr: e.scWidths.Addr, outAddr: e.scQSAOut.Addr, selStride: QSASelStride, T: uint32(T)})
 						} else {
 							e.cmdQSAAttentionDecode(e.cbA, &pcAttn, T)
 						}
