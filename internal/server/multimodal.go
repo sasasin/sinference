@@ -54,78 +54,96 @@ func extractMultimodalParts(raw any, vis *vision.Encoder) ([]PromptSegment, []en
 		}
 		return []PromptSegment{{Text: v, ParseSpecial: false}}, nil, nil
 	case []any:
-		var pb promptSegmentBuilder
-		var imgs []encodedImage
-		for _, item := range v {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			typ, _ := m["type"].(string)
-			switch typ {
-			case "image_url", "input_image":
-				var urlStr string
-				if iu, ok := m["image_url"].(map[string]any); ok {
-					urlStr, _ = iu["url"].(string)
-				} else if s, ok := m["image_url"].(string); ok {
-					urlStr = s
-				}
-				if urlStr == "" {
-					return nil, nil, fmt.Errorf("image_url block missing url")
-				}
-				if !strings.HasPrefix(urlStr, "data:") {
-					return nil, nil, fmt.Errorf("only data: base64 image URLs are supported (got %q)", urlStr[:min(len(urlStr), 32)])
-				}
-				if vis == nil {
-					return nil, nil, fmt.Errorf("vision encoder is not loaded (start with --mmproj or POST /v1/vision/load)")
-				}
-				imgBytes, err := decodeBase64Image(urlStr)
-				if err != nil {
-					return nil, nil, fmt.Errorf("decode image_url base64: %w", err)
-				}
-				embeds, mw, mh, err := vis.EncodeImageBytes(imgBytes)
-				if err != nil {
-					return nil, nil, fmt.Errorf("encode image: %w", err)
-				}
-				imgs = append(imgs, encodedImage{GridW: mw, GridH: mh, Embeds: embeds})
-				pb.addSpecial("<|vision_start|>")
-				pb.addSpecial(strings.Repeat("<|image_pad|>", len(embeds)))
-				pb.addSpecial("<|vision_end|>")
-			case "image":
-				src, _ := m["source"].(map[string]any)
-				if src == nil {
-					return nil, nil, fmt.Errorf("anthropic image block missing source")
-				}
-				srcType, _ := src["type"].(string)
-				if srcType != "base64" {
-					return nil, nil, fmt.Errorf("only base64 anthropic image source is supported (got %q)", srcType)
-				}
-				dataStr, _ := src["data"].(string)
-				if vis == nil {
-					return nil, nil, fmt.Errorf("vision encoder is not loaded (start with --mmproj or POST /v1/vision/load)")
-				}
-				imgBytes, err := decodeBase64Image(dataStr)
-				if err != nil {
-					return nil, nil, fmt.Errorf("decode anthropic image base64: %w", err)
-				}
-				embeds, mw, mh, err := vis.EncodeImageBytes(imgBytes)
-				if err != nil {
-					return nil, nil, fmt.Errorf("encode image: %w", err)
-				}
-				imgs = append(imgs, encodedImage{GridW: mw, GridH: mh, Embeds: embeds})
-				pb.addSpecial("<|vision_start|>")
-				pb.addSpecial(strings.Repeat("<|image_pad|>", len(embeds)))
-				pb.addSpecial("<|vision_end|>")
-			default:
-				if t, ok := m["text"].(string); ok {
-					pb.addText(t)
-				}
-			}
-		}
-		return pb.segs, imgs, nil
+		return extractMultimodalSlice(v, vis)
 	default:
 		return nil, nil, nil
 	}
+}
+
+func extractMultimodalSlice(items []any, vis *vision.Encoder) ([]PromptSegment, []encodedImage, error) {
+	var pb promptSegmentBuilder
+	var imgs []encodedImage
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		typ, _ := m["type"].(string)
+		switch typ {
+		case "image_url", "input_image":
+			urlStr, err := parseImageURLBlock(m)
+			if err != nil {
+				return nil, nil, err
+			}
+			im, err := encodeAndAppendImage(urlStr, vis, &pb, "image_url")
+			if err != nil {
+				return nil, nil, err
+			}
+			imgs = append(imgs, im)
+		case "image":
+			dataStr, err := parseAnthropicImageBlock(m)
+			if err != nil {
+				return nil, nil, err
+			}
+			im, err := encodeAndAppendImage(dataStr, vis, &pb, "anthropic image")
+			if err != nil {
+				return nil, nil, err
+			}
+			imgs = append(imgs, im)
+		default:
+			if t, ok := m["text"].(string); ok {
+				pb.addText(t)
+			}
+		}
+	}
+	return pb.segs, imgs, nil
+}
+
+func parseImageURLBlock(m map[string]any) (string, error) {
+	var urlStr string
+	if iu, ok := m["image_url"].(map[string]any); ok {
+		urlStr, _ = iu["url"].(string)
+	} else if s, ok := m["image_url"].(string); ok {
+		urlStr = s
+	}
+	if urlStr == "" {
+		return "", fmt.Errorf("image_url block missing url")
+	}
+	if !strings.HasPrefix(urlStr, "data:") {
+		return "", fmt.Errorf("only data: base64 image URLs are supported (got %q)", urlStr[:min(len(urlStr), 32)])
+	}
+	return urlStr, nil
+}
+
+func parseAnthropicImageBlock(m map[string]any) (string, error) {
+	src, _ := m["source"].(map[string]any)
+	if src == nil {
+		return "", fmt.Errorf("anthropic image block missing source")
+	}
+	srcType, _ := src["type"].(string)
+	if srcType != "base64" {
+		return "", fmt.Errorf("only base64 anthropic image source is supported (got %q)", srcType)
+	}
+	dataStr, _ := src["data"].(string)
+	return dataStr, nil
+}
+
+func encodeAndAppendImage(raw string, vis *vision.Encoder, pb *promptSegmentBuilder, label string) (encodedImage, error) {
+	if vis == nil {
+		return encodedImage{}, fmt.Errorf("vision encoder is not loaded (start with --mmproj or POST /v1/vision/load)")
+	}
+	imgBytes, err := decodeBase64Image(raw)
+	if err != nil {
+		return encodedImage{}, fmt.Errorf("decode %s base64: %w", label, err)
+	}
+	embeds, mw, mh, err := vis.EncodeImageBytes(imgBytes)
+	if err != nil {
+		return encodedImage{}, fmt.Errorf("encode image: %w", err)
+	}
+	pb.addSpecial("<|vision_start|>")
+	pb.addSpecial(strings.Repeat("<|image_pad|>", len(embeds)))
+	pb.addSpecial("<|vision_end|>")
+	return encodedImage{GridW: mw, GridH: mh, Embeds: embeds}, nil
 }
 
 // attachImageSpans scans tokenized promptIDs for contiguous <|image_pad|> runs and pairs them 1:1 with encodedImages.

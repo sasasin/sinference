@@ -53,7 +53,6 @@ var fileLineBaselines = map[string]int{
 	"internal/isa/prefill_qsa_topk_raw.go":            1612,
 	"internal/isa/prefill_qsa_v5_raw.go":              1672,
 	"internal/isa/sealkv_helpers_raw.go":              1087,
-	"internal/server/server.go":                       1678,
 }
 
 // funcQualityBaselines records existing production functions exceeding any target limit.
@@ -275,19 +274,4 @@ var funcQualityBaselines = map[string]funcBaseline{
 	"internal/isa/sealkv_helpers_raw.go::BuildSealStageToINT8RotRawSpec":                           {Lines: 656, Cyclo: 23, Cognit: 52, Depth: 4, Params: 2},
 	"internal/isa/sealkv_prep_raw.go::BuildQSANormRoPEKVSealPrepRawSpec":                           {Lines: 469, Cyclo: 32, Cognit: 50, Depth: 4, Params: 0},
 	"internal/isa/sealkv_viterbi_mw_raw.go::buildSealKVViterbiMWRawSpec":                           {Lines: 772, Cyclo: 44, Cognit: 119, Depth: 6, Params: 2},
-	"internal/server/gate.go::(*admissionGate).Acquire":                                            {Lines: 82, Cyclo: 18, Cognit: 26, Depth: 4, Params: 1},
-	"internal/server/multimodal.go::extractMultimodalParts":                                        {Lines: 81, Cyclo: 21, Cognit: 60, Depth: 4, Params: 2},
-	"internal/server/parser.go::(*PromptSegmentCache).Encode":                                      {Lines: 80, Cyclo: 25, Cognit: 39, Depth: 4, Params: 2},
-	"internal/server/parser.go::RenderChatMLSegmentsWithOptions":                                   {Lines: 184, Cyclo: 40, Cognit: 96, Depth: 6, Params: 4},
-	"internal/server/parser.go::parseToolCallBlock":                                                {Lines: 73, Cyclo: 13, Cognit: 26, Depth: 3, Params: 2},
-	"internal/server/server.go::(*Server).handleAnthropicMessages":                                 {Lines: 324, Cyclo: 64, Cognit: 121, Depth: 5, Params: 2},
-	"internal/server/server.go::(*Server).handleChatCompletions":                                   {Lines: 247, Cyclo: 45, Cognit: 68, Depth: 3, Params: 2},
-	"internal/server/server.go::(*Server).handleResponses":                                         {Lines: 294, Cyclo: 53, Cognit: 96, Depth: 5, Params: 2},
-	"internal/server/server.go::(*Server).logRequestCompletion":                                    {Lines: 48, Cyclo: 14, Cognit: 15, Depth: 2, Params: 7},
-	"internal/server/stream_parser.go::(*StreamParser).Feed":                                       {Lines: 202, Cyclo: 41, Cognit: 113, Depth: 6, Params: 1},
-	"internal/server/stream_parser.go::(*StreamParser).FeedToken":                                  {Lines: 97, Cyclo: 25, Cognit: 41, Depth: 4, Params: 2},
-	"internal/server/stream_parser.go::(*StreamParser).Flush":                                      {Lines: 56, Cyclo: 14, Cognit: 30, Depth: 4, Params: 0},
-	"internal/server/stream_parser.go::(*StreamParser).feedPlainTokenText":                         {Lines: 43, Cyclo: 13, Cognit: 24, Depth: 5, Params: 1},
-	"internal/server/telemetry.go::(*PassiveTelemetry).Observe":                                    {Lines: 85, Cyclo: 22, Cognit: 37, Depth: 3, Params: 1},
-	"internal/server/telemetry.go::readOSMemSnapshot":                                              {Lines: 18, Cyclo: 7, Cognit: 16, Depth: 5, Params: 0},
 }
