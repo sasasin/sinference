@@ -75,74 +75,89 @@ func LoadFromGGUF(f *gguf.File) (*Tokenizer, error) {
 	}
 	tok.initByteTables()
 
+	tok.populateVocabAndSpecials(tokens, tokenTypes)
+	tok.populateMerges(mergesRaw)
+	return tok, nil
+}
+
+func (t *Tokenizer) populateVocabAndSpecials(tokens []string, tokenTypes []int32) {
 	var rawBuf []byte
 	for i, s := range tokens {
 		id := int32(i)
-		tok.vocab[s] = id
+		t.vocab[s] = id
 		if len(s) > 0 {
-			rawBuf = rawBuf[:0]
-			allMapped := true
-			for _, r := range s {
-				if b, ok := tok.runeToByte[r]; ok {
-					rawBuf = append(rawBuf, b)
-				} else {
-					allMapped = false
-					break
-				}
-			}
-			if allMapped {
-				tok.rawVocab[string(rawBuf)] = id
+			rawBuf = t.decodeRawTokenBytes(rawBuf, s)
+			if rawBuf != nil {
+				t.rawVocab[string(rawBuf)] = id
 			}
 		}
 		if i < len(tokenTypes) && (tokenTypes[i] == 3 || tokenTypes[i] == 4) && len(s) > 0 {
-			tok.specials = append(tok.specials, specialEntry{text: s, id: id})
-			if len(s) > tok.specialMax {
-				tok.specialMax = len(s)
+			t.specials = append(t.specials, specialEntry{text: s, id: id})
+			if len(s) > t.specialMax {
+				t.specialMax = len(s)
 			}
 		}
 	}
 	// Longest special token first for greedy match
-	sort.Slice(tok.specials, func(i, j int) bool {
-		if len(tok.specials[i].text) != len(tok.specials[j].text) {
-			return len(tok.specials[i].text) > len(tok.specials[j].text)
+	sort.Slice(t.specials, func(i, j int) bool {
+		if len(t.specials[i].text) != len(t.specials[j].text) {
+			return len(t.specials[i].text) > len(t.specials[j].text)
 		}
-		return tok.specials[i].id < tok.specials[j].id
+		return t.specials[i].id < t.specials[j].id
 	})
+}
 
+func (t *Tokenizer) decodeRawTokenBytes(buf []byte, s string) []byte {
+	buf = buf[:0]
+	for _, r := range s {
+		b, ok := t.runeToByte[r]
+		if !ok {
+			return nil
+		}
+		buf = append(buf, b)
+	}
+	return buf
+}
+
+func (t *Tokenizer) populateMerges(mergesRaw []string) {
 	fastOK := true
 	for b := range 256 {
-		if id, ok := tok.vocab[string(tok.byteToRune[b])]; ok {
-			tok.byteTokenID[b] = id
+		if id, ok := t.vocab[string(t.byteToRune[b])]; ok {
+			t.byteTokenID[b] = id
 		} else {
-			tok.byteTokenID[b] = -1
+			t.byteTokenID[b] = -1
 			fastOK = false
 		}
 	}
-
 	for rank, m := range mergesRaw {
-		tok.merges[m] = rank
-		if fastOK {
-			sp := strings.IndexByte(m, ' ')
-			if sp <= 0 || sp+1 >= len(m) {
-				fastOK = false
-				continue
-			}
-			a, b := m[:sp], m[sp+1:]
-			idA, okA := tok.vocab[a]
-			idB, okB := tok.vocab[b]
-			idM, okM := tok.vocab[a+b]
-			if !okA || !okB || !okM {
-				fastOK = false
-				continue
-			}
-			key := uint64(uint32(idA))<<32 | uint64(uint32(idB))
-			if prev, exists := tok.mergePairs[key]; !exists || rank < prev.rank {
-				tok.mergePairs[key] = mergeEntry{rank: rank, mergedID: idM}
-			}
+		t.merges[m] = rank
+		if !fastOK {
+			continue
+		}
+		if !t.registerFastMerge(rank, m) {
+			fastOK = false
 		}
 	}
-	tok.fastBPEOK = fastOK
-	return tok, nil
+	t.fastBPEOK = fastOK
+}
+
+func (t *Tokenizer) registerFastMerge(rank int, m string) bool {
+	sp := strings.IndexByte(m, ' ')
+	if sp <= 0 || sp+1 >= len(m) {
+		return false
+	}
+	a, b := m[:sp], m[sp+1:]
+	idA, okA := t.vocab[a]
+	idB, okB := t.vocab[b]
+	idM, okM := t.vocab[a+b]
+	if !okA || !okB || !okM {
+		return false
+	}
+	key := uint64(uint32(idA))<<32 | uint64(uint32(idB))
+	if prev, exists := t.mergePairs[key]; !exists || rank < prev.rank {
+		t.mergePairs[key] = mergeEntry{rank: rank, mergedID: idM}
+	}
+	return true
 }
 
 func (t *Tokenizer) VocabSize() int {
@@ -204,31 +219,33 @@ func (t *Tokenizer) Encode(text string, parseSpecial bool) []int32 {
 	pos := 0
 	lastNormal := 0
 	for pos < len(text) {
-		matched := false
 		// Fast filter: all Qwen special tokens start with '<'
 		if text[pos] == '<' {
-			rem := text[pos:]
-			for _, sp := range t.specials {
-				if strings.HasPrefix(rem, sp.text) {
-					if pos > lastNormal {
-						t.encodeNormal(text[lastNormal:pos], &out)
-					}
-					out = append(out, sp.id)
-					pos += len(sp.text)
-					lastNormal = pos
-					matched = true
-					break
+			if sp, ok := t.matchSpecialPrefix(text[pos:]); ok {
+				if pos > lastNormal {
+					t.encodeNormal(text[lastNormal:pos], &out)
 				}
+				out = append(out, sp.id)
+				pos += len(sp.text)
+				lastNormal = pos
+				continue
 			}
 		}
-		if !matched {
-			pos++
-		}
+		pos++
 	}
 	if lastNormal < len(text) {
 		t.encodeNormal(text[lastNormal:], &out)
 	}
 	return out
+}
+
+func (t *Tokenizer) matchSpecialPrefix(rem string) (specialEntry, bool) {
+	for _, sp := range t.specials {
+		if strings.HasPrefix(rem, sp.text) {
+			return sp, true
+		}
+	}
+	return specialEntry{}, false
 }
 
 func (t *Tokenizer) encodeNormal(text string, out *[]int32) {
@@ -239,71 +256,80 @@ func (t *Tokenizer) encodeNormal(text string, out *[]int32) {
 }
 
 func (t *Tokenizer) bpeEncodePiece(piece string, out *[]int32) {
-	n := len(piece)
-	if n == 0 {
+	if len(piece) == 0 {
 		return
 	}
 	if t.fastBPEOK {
-		if n == 1 {
-			*out = append(*out, t.byteTokenID[piece[0]])
-			return
-		}
-		if id, ok := t.rawVocab[piece]; ok {
-			*out = append(*out, id)
-			return
-		}
-		var stackBuf [64]int32
-		var ids []int32
-		if n <= len(stackBuf) {
-			ids = stackBuf[:n]
-		} else {
-			ids = make([]int32, n)
-		}
-		for i := range n {
-			ids[i] = t.byteTokenID[piece[i]]
-		}
-		for len(ids) > 1 {
-			bestRank := int(^uint(0) >> 1)
-			bestIdx := -1
-			var bestMerged int32
-			for i := 0; i < len(ids)-1; i++ {
-				key := uint64(uint32(ids[i]))<<32 | uint64(uint32(ids[i+1]))
-				if me, ok := t.mergePairs[key]; ok && me.rank < bestRank {
-					bestRank = me.rank
-					bestIdx = i
-					bestMerged = me.mergedID
-				}
-			}
-			if bestIdx < 0 {
-				break
-			}
-			a, b := ids[bestIdx], ids[bestIdx+1]
-			dst := ids[:0]
-			for i := 0; i < len(ids); {
-				if i+1 < len(ids) && ids[i] == a && ids[i+1] == b {
-					dst = append(dst, bestMerged)
-					i += 2
-				} else {
-					dst = append(dst, ids[i])
-					i++
-				}
-			}
-			ids = dst
-		}
-		*out = append(*out, ids...)
+		t.bpeEncodePieceFast(piece, out)
 		return
 	}
 	t.bpeEncodePieceSlow(piece, out)
 }
 
+func (t *Tokenizer) bpeEncodePieceFast(piece string, out *[]int32) {
+	n := len(piece)
+	if n == 1 {
+		*out = append(*out, t.byteTokenID[piece[0]])
+		return
+	}
+	if id, ok := t.rawVocab[piece]; ok {
+		*out = append(*out, id)
+		return
+	}
+	var stackBuf [64]int32
+	var ids []int32
+	if n > len(stackBuf) {
+		ids = make([]int32, n)
+	} else {
+		ids = stackBuf[:n]
+	}
+	for i := range n {
+		ids[i] = t.byteTokenID[piece[i]]
+	}
+	for len(ids) > 1 {
+		bestIdx, bestMerged := t.findBestFastMerge(ids)
+		if bestIdx < 0 {
+			break
+		}
+		ids = mergeTokenPair(ids, ids[bestIdx], ids[bestIdx+1], bestMerged)
+	}
+	*out = append(*out, ids...)
+}
+
+func (t *Tokenizer) findBestFastMerge(ids []int32) (int, int32) {
+	bestRank := int(^uint(0) >> 1)
+	bestIdx := -1
+	var bestMerged int32
+	for i := 0; i < len(ids)-1; i++ {
+		key := uint64(uint32(ids[i]))<<32 | uint64(uint32(ids[i+1]))
+		if me, ok := t.mergePairs[key]; ok && me.rank < bestRank {
+			bestRank = me.rank
+			bestIdx = i
+			bestMerged = me.mergedID
+		}
+	}
+	return bestIdx, bestMerged
+}
+
+func mergeTokenPair(ids []int32, a, b, merged int32) []int32 {
+	dst := ids[:0]
+	for i := 0; i < len(ids); {
+		if i+1 < len(ids) && ids[i] == a && ids[i+1] == b {
+			dst = append(dst, merged)
+			i += 2
+		} else {
+			dst = append(dst, ids[i])
+			i++
+		}
+	}
+	return dst
+}
+
 func (t *Tokenizer) bpeEncodePieceSlow(piece string, out *[]int32) {
-	// Convert UTF-8 bytes to GPT-2 unicode symbols
 	syms := make([]string, len(piece))
 	for i := 0; i < len(piece); i++ {
 		syms[i] = string(t.byteToRune[piece[i]])
 	}
-
-	// Fast path: whole piece already in vocab
 	if len(syms) > 1 {
 		var sb strings.Builder
 		sb.Grow(len(piece) * 2)
@@ -315,45 +341,52 @@ func (t *Tokenizer) bpeEncodePieceSlow(piece string, out *[]int32) {
 			return
 		}
 	}
-
 	for len(syms) > 1 {
-		bestRank := int(^uint(0) >> 1)
-		bestIdx := -1
-		for i := 0; i < len(syms)-1; i++ {
-			pair := syms[i] + " " + syms[i+1]
-			if rank, ok := t.merges[pair]; ok && rank < bestRank {
-				bestRank = rank
-				bestIdx = i
-			}
-		}
+		bestIdx := t.findBestSlowMerge(syms)
 		if bestIdx < 0 {
 			break
 		}
-		merged := syms[bestIdx] + syms[bestIdx+1]
-		// Merge all non-overlapping occurrences of (syms[bestIdx], syms[bestIdx+1])
-		a, b := syms[bestIdx], syms[bestIdx+1]
-		dst := syms[:0]
-		for i := 0; i < len(syms); {
-			if i+1 < len(syms) && syms[i] == a && syms[i+1] == b {
-				dst = append(dst, merged)
-				i += 2
-			} else {
-				dst = append(dst, syms[i])
-				i++
-			}
-		}
-		syms = dst
+		syms = mergeStringPair(syms, syms[bestIdx], syms[bestIdx+1])
 	}
+	t.emitSlowSyms(syms, out)
+}
 
+func (t *Tokenizer) findBestSlowMerge(syms []string) int {
+	bestRank := int(^uint(0) >> 1)
+	bestIdx := -1
+	for i := 0; i < len(syms)-1; i++ {
+		if rank, ok := t.merges[syms[i]+" "+syms[i+1]]; ok && rank < bestRank {
+			bestRank = rank
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
+func mergeStringPair(syms []string, a, b string) []string {
+	merged := a + b
+	dst := syms[:0]
+	for i := 0; i < len(syms); {
+		if i+1 < len(syms) && syms[i] == a && syms[i+1] == b {
+			dst = append(dst, merged)
+			i += 2
+		} else {
+			dst = append(dst, syms[i])
+			i++
+		}
+	}
+	return dst
+}
+
+func (t *Tokenizer) emitSlowSyms(syms []string, out *[]int32) {
 	for _, s := range syms {
 		if id, ok := t.vocab[s]; ok {
 			*out = append(*out, id)
-		} else {
-			// Fallback byte-by-byte
-			for _, r := range s {
-				if id, ok := t.vocab[string(r)]; ok {
-					*out = append(*out, id)
-				}
+			continue
+		}
+		for _, r := range s {
+			if id, ok := t.vocab[string(r)]; ok {
+				*out = append(*out, id)
 			}
 		}
 	}
@@ -427,129 +460,128 @@ func FormatChatPrompt(system string, user string, enableThinking bool) string {
 func pretokenizeQwen35(s string) []string {
 	var pieces []string
 	i := 0
-	n := len(s)
-	for i < n {
-		// 1. Contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
-		if s[i] == '\'' && i+1 < n {
-			c1 := s[i+1] | 0x20
-			if c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd' {
-				pieces = append(pieces, s[i:i+2])
-				i += 2
-				continue
-			}
-			if i+2 < n {
-				c2 := s[i+2] | 0x20
-				if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l') {
-					pieces = append(pieces, s[i:i+3])
-					i += 3
-					continue
-				}
-			}
-		}
-
-		r, w := utf8.DecodeRuneInString(s[i:])
-
-		// 2. [^\r\n\p{L}\p{N}]?\p{L}+
-		if unicode.IsLetter(r) {
-			j := i + w
-			for j < n {
-				r2, w2 := utf8.DecodeRuneInString(s[j:])
-				if !unicode.IsLetter(r2) {
-					break
-				}
-				j += w2
-			}
-			pieces = append(pieces, s[i:j])
-			i = j
-			continue
-		}
-		if r != '\r' && r != '\n' && !unicode.IsNumber(r) && i+w < n {
-			rNext, wNext := utf8.DecodeRuneInString(s[i+w:])
-			if unicode.IsLetter(rNext) {
-				j := i + w + wNext
-				for j < n {
-					r2, w2 := utf8.DecodeRuneInString(s[j:])
-					if !unicode.IsLetter(r2) {
-						break
-					}
-					j += w2
-				}
-				pieces = append(pieces, s[i:j])
-				i = j
-				continue
-			}
-		}
-
-		// 3. Single digit: \p{N}
-		if unicode.IsNumber(r) {
-			pieces = append(pieces, s[i:i+w])
-			i += w
-			continue
-		}
-
-		// 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
-		if (!unicode.IsSpace(r) && !unicode.IsLetter(r) && !unicode.IsNumber(r)) ||
-			(r == ' ' && i+w < n && func() bool {
-				rn, _ := utf8.DecodeRuneInString(s[i+w:])
-				return !unicode.IsSpace(rn) && !unicode.IsLetter(rn) && !unicode.IsNumber(rn)
-			}()) {
-			j := i + w
-			if r == ' ' {
-				_, wn := utf8.DecodeRuneInString(s[j:])
-				j += wn
-			}
-			for j < n {
-				r2, w2 := utf8.DecodeRuneInString(s[j:])
-				if unicode.IsSpace(r2) || unicode.IsLetter(r2) || unicode.IsNumber(r2) {
-					break
-				}
-				j += w2
-			}
-			for j < n && (s[j] == '\r' || s[j] == '\n') {
-				j++
-			}
-			pieces = append(pieces, s[i:j])
-			i = j
-			continue
-		}
-
-		// 5/6/7. Whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+
-		if unicode.IsSpace(r) {
-			j := i
-			lastNL := -1
-			for j < n {
-				r2, w2 := utf8.DecodeRuneInString(s[j:])
-				if !unicode.IsSpace(r2) {
-					break
-				}
-				if r2 == '\r' || r2 == '\n' {
-					lastNL = j + w2
-				}
-				j += w2
-			}
-			if lastNL > i {
-				// \s*[\r\n]+
-				pieces = append(pieces, s[i:lastNL])
-				i = lastNL
-				continue
-			}
-			// No newlines in s[i:j]. If followed by non-space and len > 1 char, \s+(?!\S) stops before last space rune
-			if j < n {
-				_, lastW := utf8.DecodeLastRuneInString(s[i:j])
-				if j-lastW > i {
-					pieces = append(pieces, s[i:j-lastW])
-					i = j - lastW
-					continue
-				}
-			}
-			pieces = append(pieces, s[i:j])
-			i = j
-			continue
-		}
-
-		// Fallback single rune
-		pieces = append(pieces, s[i:i+w])
-		i += w
+	for i < len(s) {
+		n := nextPretokenLen(s[i:])
+		pieces = append(pieces, s[i:i+n])
+		i += n
 	}
 	return pieces
+}
+
+func nextPretokenLen(s string) int {
+	if n := matchContraction(s); n > 0 {
+		return n
+	}
+	r, w := utf8.DecodeRuneInString(s)
+	if n := matchLetterRun(s, r, w); n > 0 {
+		return n
+	}
+	if unicode.IsNumber(r) {
+		return w
+	}
+	if n := matchPunctRun(s, r, w); n > 0 {
+		return n
+	}
+	if unicode.IsSpace(r) {
+		return matchWhitespaceRun(s)
+	}
+	return w
+}
+
+func matchContraction(s string) int {
+	if s[0] != '\'' || len(s) < 2 {
+		return 0
+	}
+	c1 := s[1] | 0x20
+	if c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd' {
+		return 2
+	}
+	if len(s) >= 3 {
+		c2 := s[2] | 0x20
+		if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l') {
+			return 3
+		}
+	}
+	return 0
+}
+
+func scanLettersFrom(s string, start int) int {
+	j := start
+	for j < len(s) {
+		r2, w2 := utf8.DecodeRuneInString(s[j:])
+		if !unicode.IsLetter(r2) {
+			break
+		}
+		j += w2
+	}
+	return j
+}
+
+func matchLetterRun(s string, r rune, w int) int {
+	if unicode.IsLetter(r) {
+		return scanLettersFrom(s, w)
+	}
+	if r == '\r' || r == '\n' || unicode.IsNumber(r) || w >= len(s) {
+		return 0
+	}
+	rNext, wNext := utf8.DecodeRuneInString(s[w:])
+	if !unicode.IsLetter(rNext) {
+		return 0
+	}
+	return scanLettersFrom(s, w+wNext)
+}
+
+func isPunctRune(r rune) bool {
+	return !unicode.IsSpace(r) && !unicode.IsLetter(r) && !unicode.IsNumber(r)
+}
+
+func matchPunctRun(s string, r rune, w int) int {
+	j := w
+	switch {
+	case isPunctRune(r):
+	case r == ' ' && w < len(s):
+		rn, wn := utf8.DecodeRuneInString(s[w:])
+		if !isPunctRune(rn) {
+			return 0
+		}
+		j = w + wn
+	default:
+		return 0
+	}
+	for j < len(s) {
+		r2, w2 := utf8.DecodeRuneInString(s[j:])
+		if !isPunctRune(r2) {
+			break
+		}
+		j += w2
+	}
+	for j < len(s) && (s[j] == '\r' || s[j] == '\n') {
+		j++
+	}
+	return j
+}
+
+func matchWhitespaceRun(s string) int {
+	j := 0
+	lastNL := -1
+	for j < len(s) {
+		r2, w2 := utf8.DecodeRuneInString(s[j:])
+		if !unicode.IsSpace(r2) {
+			break
+		}
+		if r2 == '\r' || r2 == '\n' {
+			lastNL = j + w2
+		}
+		j += w2
+	}
+	if lastNL > 0 {
+		return lastNL
+	}
+	if j < len(s) {
+		_, lastW := utf8.DecodeLastRuneInString(s[:j])
+		if j-lastW > 0 {
+			return j - lastW
+		}
+	}
+	return j
 }

@@ -82,7 +82,7 @@ func TestPhase15SamplerTopKZeroAndStochasticRejection(t *testing.T) {
 	lg[1*v2+7] = 20.0
 	lg[2*v2+9] = 20.0
 	res := speculative.VerifyWindowStochastic(
-		lg, v2, []int32{5, 7}, 100, false, false,
+		lg, speculative.VerifyWindowConfig{VocabSize: v2, Drafts: []int32{5, 7}, BasePos: 100},
 		func(row []float32, d int32, inT bool, pos uint64) (bool, int32) {
 			return VerifyDraftTokenStochastic(row, d, SamplingParams{Temperature: 0.5, TopK: 0, TopP: 1.0, Seed: 7}, inT, pos)
 		},

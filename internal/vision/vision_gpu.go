@@ -6,6 +6,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/rdna4"
@@ -53,87 +54,64 @@ type gpuState struct {
 	hOut       []float32
 }
 
-func (e *Encoder) initGPU(vramBuf *hsa.Buffer) error {
-	ctx := e.hsaCtx
-	gs := &gpuState{
-		baseBDA: vramBuf.Addr,
-		blocks:  make([]vitBlockGPU, e.Cfg.BlockCount),
-	}
+type bdaSlot struct {
+	dst  *uint64
+	name string
+}
 
-	bdaOf := func(name string) (uint64, error) {
-		ti := e.mmFile.TensorMap[name]
+func (gs *gpuState) bindBDAs(mmFile *gguf.File, slots []bdaSlot) error {
+	for _, s := range slots {
+		ti := mmFile.TensorMap[s.name]
 		if ti == nil {
-			return 0, fmt.Errorf("missing GPU vision tensor %s", name)
+			return fmt.Errorf("missing GPU vision tensor %s", s.name)
 		}
-		return gs.baseBDA + ti.Offset, nil
+		*s.dst = gs.baseBDA + ti.Offset
 	}
+	return nil
+}
 
-	var err error
-	if gs.postLnW, err = bdaOf("v.post_ln.weight"); err != nil {
+func (gs *gpuState) bindTensorBDAs(mmFile *gguf.File, blockCount int) error {
+	core := []bdaSlot{
+		{&gs.postLnW, "v.post_ln.weight"},
+		{&gs.postLnB, "v.post_ln.bias"},
+		{&gs.mm0W, "mm.0.weight"},
+		{&gs.mm0B, "mm.0.bias"},
+		{&gs.mm2W, "mm.2.weight"},
+		{&gs.mm2B, "mm.2.bias"},
+	}
+	if err := gs.bindBDAs(mmFile, core); err != nil {
 		return err
 	}
-	if gs.postLnB, err = bdaOf("v.post_ln.bias"); err != nil {
-		return err
-	}
-	if gs.mm0W, err = bdaOf("mm.0.weight"); err != nil {
-		return err
-	}
-	if gs.mm0B, err = bdaOf("mm.0.bias"); err != nil {
-		return err
-	}
-	if gs.mm2W, err = bdaOf("mm.2.weight"); err != nil {
-		return err
-	}
-	if gs.mm2B, err = bdaOf("mm.2.bias"); err != nil {
-		return err
-	}
-	for l := 0; l < e.Cfg.BlockCount; l++ {
+	for l := range blockCount {
 		p := fmt.Sprintf("v.blk.%d.", l)
 		b := &gs.blocks[l]
-		if b.ln1W, err = bdaOf(p + "ln1.weight"); err != nil {
-			return err
+		slots := []bdaSlot{
+			{&b.ln1W, p + "ln1.weight"},
+			{&b.ln1B, p + "ln1.bias"},
+			{&b.ln2W, p + "ln2.weight"},
+			{&b.ln2B, p + "ln2.bias"},
+			{&b.qkvW, p + "attn_qkv.weight"},
+			{&b.qkvB, p + "attn_qkv.bias"},
+			{&b.outW, p + "attn_out.weight"},
+			{&b.outB, p + "attn_out.bias"},
+			{&b.ffnUpW, p + "ffn_up.weight"},
+			{&b.ffnUpB, p + "ffn_up.bias"},
+			{&b.ffnDownW, p + "ffn_down.weight"},
+			{&b.ffnDownB, p + "ffn_down.bias"},
 		}
-		if b.ln1B, err = bdaOf(p + "ln1.bias"); err != nil {
-			return err
-		}
-		if b.ln2W, err = bdaOf(p + "ln2.weight"); err != nil {
-			return err
-		}
-		if b.ln2B, err = bdaOf(p + "ln2.bias"); err != nil {
-			return err
-		}
-		if b.qkvW, err = bdaOf(p + "attn_qkv.weight"); err != nil {
-			return err
-		}
-		if b.qkvB, err = bdaOf(p + "attn_qkv.bias"); err != nil {
-			return err
-		}
-		if b.outW, err = bdaOf(p + "attn_out.weight"); err != nil {
-			return err
-		}
-		if b.outB, err = bdaOf(p + "attn_out.bias"); err != nil {
-			return err
-		}
-		if b.ffnUpW, err = bdaOf(p + "ffn_up.weight"); err != nil {
-			return err
-		}
-		if b.ffnUpB, err = bdaOf(p + "ffn_up.bias"); err != nil {
-			return err
-		}
-		if b.ffnDownW, err = bdaOf(p + "ffn_down.weight"); err != nil {
-			return err
-		}
-		if b.ffnDownB, err = bdaOf(p + "ffn_down.bias"); err != nil {
+		if err := gs.bindBDAs(mmFile, slots); err != nil {
 			return err
 		}
 	}
+	return nil
+}
 
+func (gs *gpuState) buildKernels(ctx *hsa.Context) error {
+	var err error
 	if gs.queue, err = ctx.CreateQueue(1024, false); err != nil {
-		gs.destroy()
 		return fmt.Errorf("vision queue: %w", err)
 	}
 	if gs.rec, err = ctx.NewPM4Recorder(512*1024, 256*1024); err != nil {
-		gs.destroy()
 		return fmt.Errorf("vision PM4Recorder: %w", err)
 	}
 	elf := rdna4.BuildMultiHSACO([]rdna4.KernelSpec{
@@ -144,28 +122,40 @@ func (e *Encoder) initGPU(vramBuf *hsa.Buffer) error {
 		isa.ViTSpatialMergeSpec(),
 	})
 	if gs.exe, err = ctx.LoadExecutable(elf); err != nil {
-		gs.destroy()
 		return fmt.Errorf("vision LoadExecutable: %w", err)
 	}
-	if gs.kLN, err = gs.exe.ResolveKernel("vit_layer_norm"); err != nil {
-		gs.destroy()
-		return fmt.Errorf("vision kLN: %w", err)
+	kernels := []struct {
+		dst  **hsa.Kernel
+		name string
+		tag  string
+	}{
+		{&gs.kLN, "vit_layer_norm", "vision kLN"},
+		{&gs.kGemm, "vit_bf16_gemm", "vision kGemm"},
+		{&gs.kRoPE, "vit_2d_rope", "vision kRoPE"},
+		{&gs.kAttn, "vit_attention", "vision kAttn"},
+		{&gs.kMerge, "vit_spatial_merge", "vision kMerge"},
 	}
-	if gs.kGemm, err = gs.exe.ResolveKernel("vit_bf16_gemm"); err != nil {
-		gs.destroy()
-		return fmt.Errorf("vision kGemm: %w", err)
+	for _, k := range kernels {
+		kk, err := gs.exe.ResolveKernel(k.name)
+		if err != nil {
+			return fmt.Errorf("%s: %w", k.tag, err)
+		}
+		*k.dst = kk
 	}
-	if gs.kRoPE, err = gs.exe.ResolveKernel("vit_2d_rope"); err != nil {
-		gs.destroy()
-		return fmt.Errorf("vision kRoPE: %w", err)
+	return nil
+}
+
+func (e *Encoder) initGPU(vramBuf *hsa.Buffer) error {
+	gs := &gpuState{
+		baseBDA: vramBuf.Addr,
+		blocks:  make([]vitBlockGPU, e.Cfg.BlockCount),
 	}
-	if gs.kAttn, err = gs.exe.ResolveKernel("vit_attention"); err != nil {
-		gs.destroy()
-		return fmt.Errorf("vision kAttn: %w", err)
+	if err := gs.bindTensorBDAs(e.mmFile, e.Cfg.BlockCount); err != nil {
+		return err
 	}
-	if gs.kMerge, err = gs.exe.ResolveKernel("vit_spatial_merge"); err != nil {
+	if err := gs.buildKernels(e.hsaCtx); err != nil {
 		gs.destroy()
-		return fmt.Errorf("vision kMerge: %w", err)
+		return err
 	}
 	e.gpu = gs
 	return nil
@@ -281,6 +271,92 @@ func (gs *gpuState) ensureWorkspace(ctx *hsa.Context, cfg *Config, nPatches int)
 	return nil
 }
 
+type vitBlockDims struct {
+	nPatches  int
+	gridW     int
+	hiddenDim int
+	thetaLog  float32
+	attnScale float32
+}
+
+func (gs *gpuState) dispatchGemm(pc isa.ViTBF16GemmPushConst) error {
+	return gs.rec.DispatchDirectArgs(
+		gs.kGemm, 256, 1, 1,
+		(pc.N+63)/64, (pc.M+63)/64, 1,
+		unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)),
+	)
+}
+
+func (gs *gpuState) dispatchLN(srcBDA, dstBDA, wBDA, bBDA uint64, pc isa.ViTLayerNormPushConst) error {
+	pc.SrcAddr, pc.DstAddr, pc.WAddr, pc.BAddr = srcBDA, dstBDA, wBDA, bBDA
+	return gs.rec.DispatchDirectArgs(
+		gs.kLN, 256, 1, 1,
+		pc.N, 1, 1,
+		unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)),
+	)
+}
+
+func (gs *gpuState) recordViTBlock(cfg *Config, blk *vitBlockGPU, d vitBlockDims) error {
+	rec := gs.rec
+	D := uint32(d.hiddenDim)
+	N := uint32(d.nPatches)
+	lnBase := isa.ViTLayerNormPushConst{N: N, D: D, Eps: float32(cfg.LayerNormEps)}
+
+	if err := gs.dispatchLN(gs.bufHS.Addr, gs.bufNorm.Addr, blk.ln1W, blk.ln1B, lnBase); err != nil {
+		return err
+	}
+	rec.BarrierCompute(false)
+	if err := gs.dispatchGemm(isa.ViTBF16GemmPushConst{
+		XAddr: gs.bufNorm.Addr, WAddr: blk.qkvW, BAddr: blk.qkvB, YAddr: gs.bufQKV.Addr,
+		M: N, N: 3 * D, K: D, Flags: 1,
+	}); err != nil {
+		return err
+	}
+	rec.BarrierCompute(false)
+	pcRoPE := isa.ViT2DRoPEPushConst{
+		QKVAddr: gs.bufQKV.Addr, N: N, GridW: uint32(d.gridW),
+		D: D, HeadDim: uint32(cfg.HeadDim), ThetaLog: d.thetaLog,
+	}
+	if err := rec.DispatchDirectArgs(gs.kRoPE, 64, 1, 1, N, uint32(cfg.NumHeads), 1, unsafe.Pointer(&pcRoPE), uint64(unsafe.Sizeof(pcRoPE))); err != nil {
+		return err
+	}
+	rec.BarrierCompute(false)
+	pcAttn := isa.ViTAttentionPushConst{
+		QKVAddr: gs.bufQKV.Addr, OutAddr: gs.bufAttn.Addr,
+		N: N, D: D, HeadDim: uint32(cfg.HeadDim), Scale: d.attnScale,
+	}
+	if err := rec.DispatchDirectArgs(gs.kAttn, 32, 1, 1, N, uint32(cfg.NumHeads), 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn))); err != nil {
+		return err
+	}
+	rec.BarrierCompute(false)
+	if err := gs.dispatchGemm(isa.ViTBF16GemmPushConst{
+		XAddr: gs.bufAttn.Addr, WAddr: blk.outW, BAddr: blk.outB, ResAddr: gs.bufHS.Addr, YAddr: gs.bufHS.Addr,
+		M: N, N: D, K: D, Flags: 1 | 4,
+	}); err != nil {
+		return err
+	}
+	rec.BarrierCompute(false)
+	if err := gs.dispatchLN(gs.bufHS.Addr, gs.bufNorm.Addr, blk.ln2W, blk.ln2B, lnBase); err != nil {
+		return err
+	}
+	rec.BarrierCompute(false)
+	if err := gs.dispatchGemm(isa.ViTBF16GemmPushConst{
+		XAddr: gs.bufNorm.Addr, WAddr: blk.ffnUpW, BAddr: blk.ffnUpB, YAddr: gs.bufFFN.Addr,
+		M: N, N: uint32(cfg.FFNDim), K: D, Flags: 1 | 2,
+	}); err != nil {
+		return err
+	}
+	rec.BarrierCompute(false)
+	if err := gs.dispatchGemm(isa.ViTBF16GemmPushConst{
+		XAddr: gs.bufFFN.Addr, WAddr: blk.ffnDownW, BAddr: blk.ffnDownB, ResAddr: gs.bufHS.Addr, YAddr: gs.bufHS.Addr,
+		M: N, N: D, K: uint32(cfg.FFNDim), Flags: 1 | 4,
+	}); err != nil {
+		return err
+	}
+	rec.BarrierCompute(false)
+	return nil
+}
+
 // encodeImageGPU runs the entire 27-layer ViT + 2D Vision RoPE + 2x2 qwen3vl_merger on RDNA4 GPU in a single PM4_IB.
 func (e *Encoder) encodeImageGPU(rgbCHW []float32, w, h int) ([][]float32, error) {
 	cfg := &e.Cfg
@@ -288,13 +364,10 @@ func (e *Encoder) encodeImageGPU(rgbCHW []float32, w, h int) ([][]float32, error
 	gs.wsMu.Lock()
 	defer gs.wsMu.Unlock()
 
-	p := cfg.PatchSize
-	sm := cfg.SpatialMergeSize
-	gridW := w / p
-	gridH := h / p
+	p, sm := cfg.PatchSize, cfg.SpatialMergeSize
+	gridW, gridH := w/p, h/p
 	nPatches := gridW * gridH
-	mergedW := gridW / sm
-	mergedH := gridH / sm
+	mergedW, mergedH := gridW/sm, gridH/sm
 	mergedN := mergedW * mergedH
 	D := cfg.HiddenDim
 
@@ -308,74 +381,20 @@ func (e *Encoder) encodeImageGPU(rgbCHW []float32, w, h int) ([][]float32, error
 	// 2. Record all 27 ViT layers + Post-LN + 2x2 Spatial Merger + mm.0/mm.2 MLP in ONE PM4_IB!
 	rec := gs.rec
 	rec.Reset()
-
-	dispatchGemm := func(xBDA, wBDA, bBDA, resBDA, yBDA uint64, M, N, K int, flags uint32) error {
-		pc := isa.ViTBF16GemmPushConst{
-			XAddr: xBDA, WAddr: wBDA, BAddr: bBDA, ResAddr: resBDA, YAddr: yBDA,
-			M: uint32(M), N: uint32(N), K: uint32(K), Flags: flags,
-		}
-		return rec.DispatchDirectArgs(gs.kGemm, 256, 1, 1, uint32((N+63)/64), uint32((M+63)/64), 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
+	dims := vitBlockDims{
+		nPatches:  nPatches,
+		gridW:     gridW,
+		hiddenDim: D,
+		thetaLog:  float32(-2.0 * math.Log(10000.0) / float64(cfg.HeadDim/2)),
+		attnScale: float32(1.0 / math.Sqrt(float64(cfg.HeadDim))),
 	}
-	dispatchLN := func(srcBDA, dstBDA, wBDA, bBDA uint64) error {
-		pc := isa.ViTLayerNormPushConst{
-			SrcAddr: srcBDA, DstAddr: dstBDA, WAddr: wBDA, BAddr: bBDA,
-			N: uint32(nPatches), D: uint32(D), Eps: float32(cfg.LayerNormEps),
+	for l := range cfg.BlockCount {
+		if err := gs.recordViTBlock(cfg, &gs.blocks[l], dims); err != nil {
+			return nil, err
 		}
-		return rec.DispatchDirectArgs(gs.kLN, 256, 1, 1, uint32(nPatches), 1, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))
 	}
-
-	thetaLog := float32(-2.0 * math.Log(10000.0) / float64(cfg.HeadDim/2))
-	attnScale := float32(1.0 / math.Sqrt(float64(cfg.HeadDim)))
-
-	for l := 0; l < cfg.BlockCount; l++ {
-		blk := &gs.blocks[l]
-		if err := dispatchLN(gs.bufHS.Addr, gs.bufNorm.Addr, blk.ln1W, blk.ln1B); err != nil {
-			return nil, err
-		}
-		rec.BarrierCompute(false)
-		if err := dispatchGemm(gs.bufNorm.Addr, blk.qkvW, blk.qkvB, 0, gs.bufQKV.Addr, nPatches, 3*D, D, 1); err != nil {
-			return nil, err
-		}
-		rec.BarrierCompute(false)
-
-		pcRoPE := isa.ViT2DRoPEPushConst{
-			QKVAddr: gs.bufQKV.Addr, N: uint32(nPatches), GridW: uint32(gridW),
-			D: uint32(D), HeadDim: uint32(cfg.HeadDim), ThetaLog: thetaLog,
-		}
-		if err := rec.DispatchDirectArgs(gs.kRoPE, 64, 1, 1, uint32(nPatches), uint32(cfg.NumHeads), 1, unsafe.Pointer(&pcRoPE), uint64(unsafe.Sizeof(pcRoPE))); err != nil {
-			return nil, err
-		}
-		rec.BarrierCompute(false)
-
-		pcAttn := isa.ViTAttentionPushConst{
-			QKVAddr: gs.bufQKV.Addr, OutAddr: gs.bufAttn.Addr,
-			N: uint32(nPatches), D: uint32(D), HeadDim: uint32(cfg.HeadDim), Scale: attnScale,
-		}
-		if err := rec.DispatchDirectArgs(gs.kAttn, 32, 1, 1, uint32(nPatches), uint32(cfg.NumHeads), 1, unsafe.Pointer(&pcAttn), uint64(unsafe.Sizeof(pcAttn))); err != nil {
-			return nil, err
-		}
-		rec.BarrierCompute(false)
-
-		if err := dispatchGemm(gs.bufAttn.Addr, blk.outW, blk.outB, gs.bufHS.Addr, gs.bufHS.Addr, nPatches, D, D, 1|4); err != nil {
-			return nil, err
-		}
-		rec.BarrierCompute(false)
-
-		if err := dispatchLN(gs.bufHS.Addr, gs.bufNorm.Addr, blk.ln2W, blk.ln2B); err != nil {
-			return nil, err
-		}
-		rec.BarrierCompute(false)
-		if err := dispatchGemm(gs.bufNorm.Addr, blk.ffnUpW, blk.ffnUpB, 0, gs.bufFFN.Addr, nPatches, cfg.FFNDim, D, 1|2); err != nil {
-			return nil, err
-		}
-		rec.BarrierCompute(false)
-		if err := dispatchGemm(gs.bufFFN.Addr, blk.ffnDownW, blk.ffnDownB, gs.bufHS.Addr, gs.bufHS.Addr, nPatches, D, cfg.FFNDim, 1|4); err != nil {
-			return nil, err
-		}
-		rec.BarrierCompute(false)
-	}
-
-	if err := dispatchLN(gs.bufHS.Addr, gs.bufNorm.Addr, gs.postLnW, gs.postLnB); err != nil {
+	lnBase := isa.ViTLayerNormPushConst{N: uint32(nPatches), D: uint32(D), Eps: float32(cfg.LayerNormEps)}
+	if err := gs.dispatchLN(gs.bufHS.Addr, gs.bufNorm.Addr, gs.postLnW, gs.postLnB, lnBase); err != nil {
 		return nil, err
 	}
 	rec.BarrierCompute(false)
@@ -390,12 +409,18 @@ func (e *Encoder) encodeImageGPU(rgbCHW []float32, w, h int) ([][]float32, error
 	}
 	rec.BarrierCompute(false)
 
-	mergeDim := D * sm * sm
-	if err := dispatchGemm(gs.bufMergeIn.Addr, gs.mm0W, gs.mm0B, 0, gs.bufMergeMd.Addr, mergedN, mergeDim, mergeDim, 1|2); err != nil {
+	mergeDim := uint32(D * sm * sm)
+	if err := gs.dispatchGemm(isa.ViTBF16GemmPushConst{
+		XAddr: gs.bufMergeIn.Addr, WAddr: gs.mm0W, BAddr: gs.mm0B, YAddr: gs.bufMergeMd.Addr,
+		M: uint32(mergedN), N: mergeDim, K: mergeDim, Flags: 1 | 2,
+	}); err != nil {
 		return nil, err
 	}
 	rec.BarrierCompute(false)
-	if err := dispatchGemm(gs.bufMergeMd.Addr, gs.mm2W, gs.mm2B, 0, gs.bufOut.Addr, mergedN, cfg.ProjDim, mergeDim, 1); err != nil {
+	if err := gs.dispatchGemm(isa.ViTBF16GemmPushConst{
+		XAddr: gs.bufMergeMd.Addr, WAddr: gs.mm2W, BAddr: gs.mm2B, YAddr: gs.bufOut.Addr,
+		M: uint32(mergedN), N: uint32(cfg.ProjDim), K: mergeDim, Flags: 1,
+	}); err != nil {
 		return nil, err
 	}
 

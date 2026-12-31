@@ -70,34 +70,41 @@ func PlanChunks(totalTokens int, maxChunk int) []ChunkSpan {
 	// Align all non-final chunk boundaries to a multiple of 4 (QSA Block Indexer CompressRatio=4)
 	// so every chunk in multi-chunk 128K/146K+18K prefill stays on the zero-sync GPU Indexer path!
 	if maxChunk >= 4 {
-		maxBlocks := maxChunk / 4
-		totalBlocks := totalTokens / 4
-		remTok := totalTokens % 4
-		if totalBlocks <= nChunks*maxBlocks {
-			baseB := totalBlocks / nChunks
-			remB := totalBlocks % nChunks
-			spans := make([]ChunkSpan, nChunks)
-			off := 0
-			for i := range nChunks {
-				b := baseB
-				if i < remB {
-					b++
-				}
-				sz := b * 4
-				if i == nChunks-1 {
-					sz += remTok
-				}
-				if sz > maxChunk {
-					sz = maxChunk
-				}
-				spans[i] = ChunkSpan{Start: off, End: off + sz}
-				off += sz
-			}
-			if off == totalTokens {
-				return spans
-			}
+		if spans, ok := planAlignedBlockChunks(totalTokens, maxChunk, nChunks); ok {
+			return spans
 		}
 	}
+	return planUniformChunks(totalTokens, nChunks)
+}
+
+func planAlignedBlockChunks(totalTokens, maxChunk, nChunks int) ([]ChunkSpan, bool) {
+	maxBlocks := maxChunk / 4
+	totalBlocks := totalTokens / 4
+	remTok := totalTokens % 4
+	if totalBlocks > nChunks*maxBlocks {
+		return nil, false
+	}
+	baseB := totalBlocks / nChunks
+	remB := totalBlocks % nChunks
+	spans := make([]ChunkSpan, nChunks)
+	off := 0
+	for i := range nChunks {
+		b := baseB
+		if i < remB {
+			b++
+		}
+		sz := b * 4
+		if i == nChunks-1 {
+			sz += remTok
+		}
+		sz = min(sz, maxChunk)
+		spans[i] = ChunkSpan{Start: off, End: off + sz}
+		off += sz
+	}
+	return spans, off == totalTokens
+}
+
+func planUniformChunks(totalTokens, nChunks int) []ChunkSpan {
 	base := totalTokens / nChunks
 	rem := totalTokens % nChunks
 	spans := make([]ChunkSpan, nChunks)
@@ -182,53 +189,48 @@ func NewReBARExpertRingSized(hsaCtx *hsa.Context, numSlots int, slotBytes uint64
 		numSlots: numSlots,
 		slotSize: slotBytes,
 	}
-	if eng0 := hsaCtx.DefaultSDMAEngine(); eng0 != 0 {
-		rem := hsaCtx.Info.SDMAEngineMask &^ eng0
-		eng1 := uint32(0)
-		if rem != 0 {
-			eng1 = rem & -rem
-		}
-		var sigs [2][2]*hsa.Signal
-		ok := true
-		for h := 0; h < 2 && ok; h++ {
-			for e := 0; e < 2 && ok; e++ {
-				s, errSig := hsaCtx.CreateSignal(0)
-				if errSig != nil {
-					ok = false
-					break
-				}
-				sigs[h][e] = s
+	r.sdmaEng0, r.sdmaEng1, r.sdmaSigs = initSDMAEngines(hsaCtx)
+	return r, nil
+}
+
+func initSDMAEngines(hsaCtx *hsa.Context) (eng0, eng1 uint32, sigs [2][2]*hsa.Signal) {
+	eng0 = hsaCtx.DefaultSDMAEngine()
+	if eng0 == 0 {
+		return 0, 0, sigs
+	}
+	rem := hsaCtx.Info.SDMAEngineMask &^ eng0
+	if rem != 0 {
+		eng1 = rem & -rem
+	}
+	for h := range 2 {
+		for e := range 2 {
+			s, err := hsaCtx.CreateSignal(0)
+			if err != nil {
+				destroySignalGrid(&sigs)
+				return 0, 0, [2][2]*hsa.Signal{}
 			}
+			sigs[h][e] = s
 		}
-		if ok {
-			r.sdmaEng0 = eng0
-			r.sdmaEng1 = eng1
-			r.sdmaSigs = sigs
-		} else {
-			for h := range 2 {
-				for e := range 2 {
-					if sigs[h][e] != nil {
-						sigs[h][e].Destroy()
-					}
-				}
+	}
+	return eng0, eng1, sigs
+}
+
+func destroySignalGrid(sigs *[2][2]*hsa.Signal) {
+	for h := range 2 {
+		for e := range 2 {
+			if sigs[h][e] != nil {
+				sigs[h][e].Destroy()
+				sigs[h][e] = nil
 			}
 		}
 	}
-	return r, nil
 }
 
 func (r *ReBARExpertRing) Close() {
 	if r == nil {
 		return
 	}
-	for h := range 2 {
-		for e := range 2 {
-			if r.sdmaSigs[h][e] != nil {
-				r.sdmaSigs[h][e].Destroy()
-				r.sdmaSigs[h][e] = nil
-			}
-		}
-	}
+	destroySignalGrid(&r.sdmaSigs)
 	if r.buf != nil {
 		r.buf.Free()
 		r.buf = nil
@@ -264,6 +266,21 @@ func (r *ReBARExpertRing) PredictBatchSlots(sources []ExpertSource, slotStart in
 	return out
 }
 
+func copyExpertToSlot(dstBase unsafe.Pointer, src ExpertSource) (aG, aU uint64) {
+	aG = align64(src.GateSize)
+	aU = align64(src.UpSize)
+	if src.GateSize > 0 && src.GatePtr != nil {
+		copy(unsafe.Slice((*byte)(dstBase), src.GateSize), unsafe.Slice((*byte)(src.GatePtr), src.GateSize))
+	}
+	if src.UpSize > 0 && src.UpPtr != nil {
+		copy(unsafe.Slice((*byte)(unsafe.Add(dstBase, aG)), src.UpSize), unsafe.Slice((*byte)(src.UpPtr), src.UpSize))
+	}
+	if src.DownSize > 0 && src.DownPtr != nil {
+		copy(unsafe.Slice((*byte)(unsafe.Add(dstBase, aG+aU)), src.DownSize), unsafe.Slice((*byte)(src.DownPtr), src.DownSize))
+	}
+	return aG, aU
+}
+
 // StreamBatchParallel copies len(sources) experts into ring slots [slotStart .. slotStart+len-1] (mod numSlots)
 // in parallel across nWorkers CPU threads (21.8 GB/s write-combining burst, 0 GPU CU usage!).
 // Returns the GPU BDA descriptors for each copied expert.
@@ -275,15 +292,13 @@ func (r *ReBARExpertRing) StreamBatchParallel(sources []ExpertSource, slotStart 
 	if nWorkers <= 0 {
 		nWorkers = 12
 	}
-	if nWorkers > n {
-		nWorkers = n
-	}
+	nWorkers = min(nWorkers, n)
 	out := make([]RingSlotInfo, n)
 	var next atomic.Int64
 
 	var wg sync.WaitGroup
 	wg.Add(nWorkers)
-	for w := 0; w < nWorkers; w++ {
+	for range nWorkers {
 		go func() {
 			defer wg.Done()
 			for {
@@ -294,20 +309,7 @@ func (r *ReBARExpertRing) StreamBatchParallel(sources []ExpertSource, slotStart 
 				src := sources[i]
 				slot := (slotStart + i) % r.numSlots
 				slotOff := uint64(slot) * r.slotSize
-
-				aG := align64(src.GateSize)
-				aU := align64(src.UpSize)
-				dstBase := unsafe.Add(r.basePtr, slotOff)
-
-				if src.GateSize > 0 && src.GatePtr != nil {
-					copy(unsafe.Slice((*byte)(dstBase), src.GateSize), unsafe.Slice((*byte)(src.GatePtr), src.GateSize))
-				}
-				if src.UpSize > 0 && src.UpPtr != nil {
-					copy(unsafe.Slice((*byte)(unsafe.Add(dstBase, aG)), src.UpSize), unsafe.Slice((*byte)(src.UpPtr), src.UpSize))
-				}
-				if src.DownSize > 0 && src.DownPtr != nil {
-					copy(unsafe.Slice((*byte)(unsafe.Add(dstBase, aG+aU)), src.DownSize), unsafe.Slice((*byte)(src.DownPtr), src.DownSize))
-				}
+				aG, aU := copyExpertToSlot(unsafe.Add(r.basePtr, slotOff), src)
 				out[i] = RingSlotInfo{
 					ExpertID: src.ExpertID,
 					BDAGate:  r.baseBDA + slotOff,
@@ -321,81 +323,53 @@ func (r *ReBARExpertRing) StreamBatchParallel(sources []ExpertSource, slotStart 
 	return out
 }
 
-// StreamBatchSDMA streams len(sources) experts into ring slots [slotStart .. slotStart+len-1] (mod numSlots)
-// using dual hardware SDMA engines (0x1 & 0x2, byte-balanced, 1 contiguous copy per aligned locked expert)
-// for GTT-locked RAMSegments, while transparently falling back to parallel CPU threads for any unlocked /
-// Shard-2-mmap experts in the same batch. Returns (slots, usedSDMA).
-func (r *ReBARExpertRing) StreamBatchSDMA(sources []ExpertSource, slotStart int, nWorkers int) ([]RingSlotInfo, bool) {
-	n := len(sources)
-	if n == 0 {
-		return nil, false
-	}
-	if r.sdmaEng0 == 0 || os.Getenv("SINFERENCE_PREFILL_SDMA") == "0" {
-		return r.StreamBatchParallel(sources, slotStart, nWorkers), false
-	}
-	type sdmaJob struct {
-		idx        int
-		engMask    uint32
-		contiguous bool
-		totalBytes uint64
-	}
-	var sdmaJobs []sdmaJob
-	var cpuIdx []int
-	var bytes0, bytes1 uint64
-	var ops0, ops1 int64
-	hasDual := r.sdmaEng1 != 0
+type sdmaBatchJob struct {
+	idx        int
+	engMask    uint32
+	contiguous bool
+	totalBytes uint64
+}
 
+func partitionSDMABatch(sources []ExpertSource, eng0, eng1 uint32) (jobs []sdmaBatchJob, cpuIdx []int, ops0, ops1 int64) {
+	var bytes0, bytes1 uint64
+	hasDual := eng1 != 0
 	for i, src := range sources {
-		if src.GTTGatePtr != nil && src.GTTUpPtr != nil && src.GTTDownPtr != nil {
-			aG := align64(src.GateSize)
-			aU := align64(src.UpSize)
-			contig := uintptr(src.GTTUpPtr) == uintptr(src.GTTGatePtr)+uintptr(aG) &&
-				uintptr(src.GTTDownPtr) == uintptr(src.GTTGatePtr)+uintptr(aG+aU)
-			sz := aG + aU + src.DownSize
-			ops := int64(3)
-			if contig {
-				ops = 1
-			}
-			eng := r.sdmaEng0
-			if hasDual && bytes1 < bytes0 {
-				eng = r.sdmaEng1
-				bytes1 += sz
-				ops1 += ops
-			} else {
-				bytes0 += sz
-				ops0 += ops
-			}
-			sdmaJobs = append(sdmaJobs, sdmaJob{
-				idx:        i,
-				engMask:    eng,
-				contiguous: contig,
-				totalBytes: sz,
-			})
-		} else {
+		if src.GTTGatePtr == nil || src.GTTUpPtr == nil || src.GTTDownPtr == nil {
 			cpuIdx = append(cpuIdx, i)
+			continue
+		}
+		aG := align64(src.GateSize)
+		aU := align64(src.UpSize)
+		contig := uintptr(src.GTTUpPtr) == uintptr(src.GTTGatePtr)+uintptr(aG) &&
+			uintptr(src.GTTDownPtr) == uintptr(src.GTTGatePtr)+uintptr(aG+aU)
+		sz := aG + aU + src.DownSize
+		ops := int64(3)
+		if contig {
+			ops = 1
+		}
+		eng := eng0
+		if hasDual && bytes1 < bytes0 {
+			eng = eng1
+			bytes1 += sz
+			ops1 += ops
+		} else {
+			bytes0 += sz
+			ops0 += ops
+		}
+		jobs = append(jobs, sdmaBatchJob{idx: i, engMask: eng, contiguous: contig, totalBytes: sz})
+	}
+	return jobs, cpuIdx, ops0, ops1
+}
+
+func (r *ReBARExpertRing) issueSDMABatchJobs(sources []ExpertSource, jobs []sdmaBatchJob, slotStart int, sig0, sig1 *hsa.Signal) (issued0, issued1 int64, err error) {
+	bump := func(eng uint32) {
+		if eng == r.sdmaEng0 {
+			issued0++
+		} else {
+			issued1++
 		}
 	}
-	if len(sdmaJobs) == 0 {
-		return r.StreamBatchParallel(sources, slotStart, nWorkers), false
-	}
-
-	out := r.PredictBatchSlots(sources, slotStart)
-	ringHalf := 0
-	if r.numSlots >= 2 && (slotStart%r.numSlots) >= r.numSlots/2 {
-		ringHalf = 1
-	}
-	sig0 := r.sdmaSigs[ringHalf][0]
-	sig1 := r.sdmaSigs[ringHalf][1]
-	if ops0 > 0 {
-		sig0.StoreRelease(ops0)
-	}
-	if ops1 > 0 {
-		sig1.StoreRelease(ops1)
-	}
-
-	var issued0, issued1 int64
-	var launchErr error
-	for _, job := range sdmaJobs {
+	for _, job := range jobs {
 		src := sources[job.idx]
 		slot := (slotStart + job.idx) % r.numSlots
 		dstBase := unsafe.Add(r.basePtr, uint64(slot)*r.slotSize)
@@ -405,86 +379,92 @@ func (r *ReBARExpertRing) StreamBatchSDMA(sources []ExpertSource, slotStart int,
 		}
 		if job.contiguous {
 			if err := r.hsaCtx.SDMACopyAsync(dstBase, true, src.GTTGatePtr, false, job.totalBytes, job.engMask, nil, sig); err != nil {
-				launchErr = err
-				break
+				return issued0, issued1, err
 			}
-			if job.engMask == r.sdmaEng0 {
-				issued0++
-			} else {
-				issued1++
-			}
-		} else {
-			aG := align64(src.GateSize)
-			aU := align64(src.UpSize)
-			if err := r.hsaCtx.SDMACopyAsync(dstBase, true, src.GTTGatePtr, false, src.GateSize, job.engMask, nil, sig); err != nil {
-				launchErr = err
-				break
-			}
-			if job.engMask == r.sdmaEng0 {
-				issued0++
-			} else {
-				issued1++
-			}
-			if err := r.hsaCtx.SDMACopyAsync(unsafe.Add(dstBase, aG), true, src.GTTUpPtr, false, src.UpSize, job.engMask, nil, sig); err != nil {
-				launchErr = err
-				break
-			}
-			if job.engMask == r.sdmaEng0 {
-				issued0++
-			} else {
-				issued1++
-			}
-			if err := r.hsaCtx.SDMACopyAsync(unsafe.Add(dstBase, aG+aU), true, src.GTTDownPtr, false, src.DownSize, job.engMask, nil, sig); err != nil {
-				launchErr = err
-				break
-			}
-			if job.engMask == r.sdmaEng0 {
-				issued0++
-			} else {
-				issued1++
-			}
+			bump(job.engMask)
+			continue
 		}
+		aG := align64(src.GateSize)
+		aU := align64(src.UpSize)
+		parts := [3]struct {
+			dst  unsafe.Pointer
+			src  unsafe.Pointer
+			size uint64
+		}{
+			{dstBase, src.GTTGatePtr, src.GateSize},
+			{unsafe.Add(dstBase, aG), src.GTTUpPtr, src.UpSize},
+			{unsafe.Add(dstBase, aG+aU), src.GTTDownPtr, src.DownSize},
+		}
+		for _, p := range parts {
+			if err := r.hsaCtx.SDMACopyAsync(p.dst, true, p.src, false, p.size, job.engMask, nil, sig); err != nil {
+				return issued0, issued1, err
+			}
+			bump(job.engMask)
+		}
+	}
+	return issued0, issued1, nil
+}
+
+func (r *ReBARExpertRing) copyCPUFallbackSlots(sources []ExpertSource, cpuIdx []int, slotStart, nWorkers int) {
+	if len(cpuIdx) == 0 {
+		return
+	}
+	if nWorkers <= 0 {
+		nWorkers = 12
+	}
+	nw := min(nWorkers, len(cpuIdx))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(nw)
+	for range nw {
+		go func() {
+			defer wg.Done()
+			for {
+				k := int(next.Add(1) - 1)
+				if k >= len(cpuIdx) {
+					return
+				}
+				src := sources[cpuIdx[k]]
+				slot := (slotStart + cpuIdx[k]) % r.numSlots
+				copyExpertToSlot(unsafe.Add(r.basePtr, uint64(slot)*r.slotSize), src)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// StreamBatchSDMA streams len(sources) experts into ring slots [slotStart .. slotStart+len-1] (mod numSlots)
+// using dual hardware SDMA engines (0x1 & 0x2, byte-balanced, 1 contiguous copy per aligned locked expert)
+// for GTT-locked RAMSegments, while transparently falling back to parallel CPU threads for any unlocked /
+// Shard-2-mmap experts in the same batch. Returns (slots, usedSDMA).
+func (r *ReBARExpertRing) StreamBatchSDMA(sources []ExpertSource, slotStart int, nWorkers int) ([]RingSlotInfo, bool) {
+	if len(sources) == 0 {
+		return nil, false
+	}
+	if r.sdmaEng0 == 0 || os.Getenv("SINFERENCE_PREFILL_SDMA") == "0" {
+		return r.StreamBatchParallel(sources, slotStart, nWorkers), false
+	}
+	sdmaJobs, cpuIdx, ops0, ops1 := partitionSDMABatch(sources, r.sdmaEng0, r.sdmaEng1)
+	if len(sdmaJobs) == 0 {
+		return r.StreamBatchParallel(sources, slotStart, nWorkers), false
 	}
 
-	// Copy any unlocked / Shard-2-mmap experts in parallel while SDMA runs!
-	if len(cpuIdx) > 0 {
-		nw := nWorkers
-		if nw <= 0 {
-			nw = 12
-		}
-		if nw > len(cpuIdx) {
-			nw = len(cpuIdx)
-		}
-		var next atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(nw)
-		for w := 0; w < nw; w++ {
-			go func() {
-				defer wg.Done()
-				for {
-					k := int(next.Add(1) - 1)
-					if k >= len(cpuIdx) {
-						return
-					}
-					src := sources[cpuIdx[k]]
-					slot := (slotStart + cpuIdx[k]) % r.numSlots
-					dstBase := unsafe.Add(r.basePtr, uint64(slot)*r.slotSize)
-					aG := align64(src.GateSize)
-					aU := align64(src.UpSize)
-					if src.GateSize > 0 && src.GatePtr != nil {
-						copy(unsafe.Slice((*byte)(dstBase), src.GateSize), unsafe.Slice((*byte)(src.GatePtr), src.GateSize))
-					}
-					if src.UpSize > 0 && src.UpPtr != nil {
-						copy(unsafe.Slice((*byte)(unsafe.Add(dstBase, aG)), src.UpSize), unsafe.Slice((*byte)(src.UpPtr), src.UpSize))
-					}
-					if src.DownSize > 0 && src.DownPtr != nil {
-						copy(unsafe.Slice((*byte)(unsafe.Add(dstBase, aG+aU)), src.DownSize), unsafe.Slice((*byte)(src.DownPtr), src.DownSize))
-					}
-				}
-			}()
-		}
-		wg.Wait()
+	out := r.PredictBatchSlots(sources, slotStart)
+	ringHalf := 0
+	if r.numSlots >= 2 && (slotStart%r.numSlots) >= r.numSlots/2 {
+		ringHalf = 1
 	}
+	sig0, sig1 := r.sdmaSigs[ringHalf][0], r.sdmaSigs[ringHalf][1]
+	if ops0 > 0 {
+		sig0.StoreRelease(ops0)
+	}
+	if ops1 > 0 {
+		sig1.StoreRelease(ops1)
+	}
+
+	issued0, issued1, launchErr := r.issueSDMABatchJobs(sources, sdmaJobs, slotStart, sig0, sig1)
+	// Copy any unlocked / Shard-2-mmap experts in parallel while SDMA runs!
+	r.copyCPUFallbackSlots(sources, cpuIdx, slotStart, nWorkers)
 
 	waitTimeout := r.hsaCtx.TimeoutTicks(hsa.DefaultTimeoutSeconds)
 	if launchErr != nil {
@@ -508,486 +488,4 @@ func (r *ReBARExpertRing) StreamBatchSDMA(sources []ExpertSource, slotStart int,
 		}
 	}
 	return out, true
-}
-
-// Workspace manages the dedicated VRAM `own_region` for chunked Prefill (Section 5.3 #2),
-// sizing all intermediate tensors for up to maxT tokens cleanly in pure GDDR6 VRAM with buffer aliasing.
-type Workspace struct {
-	hsaCtx   *hsa.Context
-	maxT     int
-	bufs     []*hsa.Buffer
-	hostBufs []*hsa.Buffer
-
-	// Core activation buffers in pure GDDR6 VRAM:
-	// RFull [maxT, 4, 2560] f32 is used for exact layers 0 & 40..47, and ALIASSES RQ16 + RQ16Scale
-	// (21,760 B/tok <= 40,960 B/tok) in-place during layers 1..39 -> saves 425 MiB at 20K!
-	RFull        *hsa.Buffer // [maxT, 4, 2560] f32 (also hosts RQ16 + RQ16Scale for layers 1..39!)
-	RQ16BDA      uint64      // aliased to RFull.Addr
-	RQ16ScaleBDA uint64      // aliased to RFull.Addr + align64(maxT * 10240 * 2)
-	X            *hsa.Buffer // [maxT, 2560] f32 (mixed_h, also PLE decoded emb)
-	XFP16        *hsa.Buffer // [maxT, 2560] fp16 (XCACHE 10-bit lossless FP16, reused across K=2560 Dense)
-
-	// HC intermediates
-	Lo      *hsa.Buffer // [maxT, 320] f32
-	PrevOut *hsa.Buffer // [maxT, 2560] f32
-	PrevInj *hsa.Buffer // [maxT, 4] f32
-
-	// MoE Q16 combined output Dm (layers 1..39)
-	DmQ16      *hsa.Buffer // [maxT, 2560] s16
-	DmQ16Scale *hsa.Buffer // [maxT, 80] f32
-
-	// Aliased large chunk activation buffers (mutually exclusive lifetimes across HC / PLE / GDN / QSA / Fused MoE!):
-	Buf12K *hsa.Buffer
-	Buf10K *hsa.Buffer
-	Buf6K  *hsa.Buffer
-	Alpha  *hsa.Buffer // [maxT, 48] f32
-	Beta   *hsa.Buffer // [maxT, 48] f32
-	ShDot  *hsa.Buffer // [maxT] f32
-
-	// Fixed-size shared Dense FP16 scratch (60 MiB)
-	WFP16 *hsa.Buffer // 12288 * 2560 * 2 B (60 MiB)
-
-	// Compact ReBAR descriptors for Grouped Fused MoE (~180 KB total)
-	MoEJobsBuf    *hsa.Buffer
-	HMoEJobsBytes []byte
-	MoETilesBuf   *hsa.Buffer
-	HMoETilesU32  []uint32
-
-	// Host-accessible staging buffers (HostFine SysRAM for CPU read/write, ReBAR write-only for bucket/reduce indices)
-	HostR         *hsa.Buffer // [maxT, 10240] f32
-	HHostR        []float32
-	HHostRBytes   []byte
-	Router        *hsa.Buffer // [maxT, 512] f32
-	HRouter       []float32
-	HostIdxK      *hsa.Buffer // [maxT, 128] f32
-	HHostIdxK     []float32
-	HostIdxQ      *hsa.Buffer // [maxT, 512] f32
-	HHostIdxQ     []float32
-	MoEBucketIdx  *hsa.Buffer // [maxT * 10] u32
-	HMoEBucketI   []uint32
-	MoEBucketWt   *hsa.Buffer // [maxT * 10] f32
-	HMoEBucketW   []float32
-	MoERedTokOff  *hsa.Buffer // [maxT * 10 * 2] u32
-	HMoERedTokOff []uint32
-	MoERedRow     *hsa.Buffer // [maxT * 10] u32
-	HMoERedRow    []uint32
-	MoERedWt      *hsa.Buffer // [maxT * 10] f32
-	HMoERedWt     []float32
-	Pos3D         *hsa.Buffer // [maxT * 3] u32
-	HPos3D        []uint32
-
-	// On-demand long-context QSA Block Indexer GPU buffers (grown lazily when nKV > 2051)
-	qsaCapBlocks  int
-	qsaVRAMBytes  uint64      // GDDR6 VRAM bytes currently held by QSA score buffers (included in TotalVRAMBytes!)
-	QSAPooledK    *hsa.Buffer // [qsaCapBlocks, 128] f32 (HostFine staging for host<->GPU prefix sync)
-	HQSAPooledK   []float32
-	QSAPooledKDev *hsa.Buffer // [qsaCapBlocks, 128] f32 (PURE GDDR6)
-	QSAPooledKS8  *hsa.Buffer // [qsaCapBlocks, 36 u32] packed S8+scale (144 B/block, PURE GDDR6)
-	QSAScores     *hsa.Buffer // [QSAScoreBatch, qsaCapBlocks] f32 (PURE GDDR6)
-	QSAGroupMax   *hsa.Buffer // [QSAScoreBatch, ceil(qsaCapBlocks/8)] f32 (PURE GDDR6)
-
-	TotalVRAMBytes uint64
-}
-
-// EstimateWorkspaceBytes returns the pure DEVICE_LOCAL VRAM bytes required by NewWorkspace(maxT).
-func EstimateWorkspaceBytes(maxT int) uint64 {
-	return EstimateWorkspaceBytesExtra(maxT, 0)
-}
-
-// EstimateWorkspaceBytesExtra returns the pure DEVICE_LOCAL VRAM bytes required by NewWorkspaceWithExtraBuf10K.
-func EstimateWorkspaceBytesExtra(maxT int, extraBuf10K uint64) uint64 {
-	if maxT < 64 {
-		maxT = 64
-	}
-	T := uint64(maxT)
-	perTok := uint64(
-		10240*4 + // RFull (aliases RQ16 + RQ16Scale for layers 1..39!)
-			2560*4 + 2560*2 + // X + XFP16 (XCACHE)
-			320*4 + 2560*4 + 4*4 + // Lo, PrevOut, PrevInj
-			2560*2 + 80*4 + // DmQ16
-			12800*4 + 10240*4 + 6144*4 + // Buf12K (exact 10*T FP16 rows for 1-flush MoE!), Buf10K, Buf6K (aliased for HC/GDN/QSA/FusedMoE!)
-			48*4 + 48*4 + 4 + // Alpha, Beta, ShDot
-			10*4*6, // ReBAR MoEBucketIdx/Wt + MoERedTokOff/Row/Wt
-	)
-	fixed := uint64(
-		12288*2560*2 + // WFP16 (60 MiB)
-			MoEGroupMaxJobs*48 + MoEGroupMaxTiles*8, // Grouped Fused MoE descriptors (~180 KB)
-	)
-	return T*perTok + fixed + align64(extraBuf10K)
-}
-
-// NewWorkspace allocates the dedicated `own_region` Prefill workspace for up to maxT tokens.
-func NewWorkspace(hsaCtx *hsa.Context, maxT int) (*Workspace, error) {
-	return NewWorkspaceWithExtraBuf10K(hsaCtx, maxT, 0)
-}
-
-// NewWorkspaceWithExtraBuf10K allocates the Prefill workspace with optional extra bytes appended to Buf10K.
-func NewWorkspaceWithExtraBuf10K(hsaCtx *hsa.Context, maxT int, extraBuf10K uint64) (*Workspace, error) {
-	if maxT < 64 {
-		maxT = 64
-	}
-	w := &Workspace{hsaCtx: hsaCtx, maxT: maxT}
-
-	allocDev := func(bytes uint64) (*hsa.Buffer, error) {
-		bytes = align64(bytes)
-		b, err := hsaCtx.AllocVRAM(bytes)
-		if err != nil {
-			return nil, err
-		}
-		w.bufs = append(w.bufs, b)
-		w.TotalVRAMBytes += bytes
-		return b, nil
-	}
-	allocHostF32 := func(nF32 int) (*hsa.Buffer, []float32, unsafe.Pointer, error) {
-		bytes := align64(uint64(nF32) * 4)
-		b, err := hsaCtx.AllocHostFine(bytes)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		w.hostBufs = append(w.hostBufs, b)
-		return b, unsafe.Slice((*float32)(b.Ptr), nF32), b.Ptr, nil
-	}
-	allocReBAR := func(bytes uint64) (*hsa.Buffer, unsafe.Pointer, error) {
-		bytes = align64(bytes)
-		if b, err := hsaCtx.AllocVRAM(bytes); err == nil {
-			if err := b.AllowCPUAccess(); err == nil {
-				w.bufs = append(w.bufs, b)
-				w.TotalVRAMBytes += bytes
-				return b, b.Ptr, nil
-			}
-			b.Free()
-		}
-		b, err := hsaCtx.AllocHostFine(bytes)
-		if err != nil {
-			return nil, nil, err
-		}
-		w.hostBufs = append(w.hostBufs, b)
-		return b, b.Ptr, nil
-	}
-
-	var err error
-	T := uint64(maxT)
-	if w.RFull, err = allocDev(T * 10240 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	w.RQ16BDA = w.RFull.Addr
-	w.RQ16ScaleBDA = w.RFull.Addr + align64(T*10240*2)
-	if w.X, err = allocDev(T * 2560 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.XFP16, err = allocDev(T * 2560 * 2); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.Lo, err = allocDev(T * 320 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.PrevOut, err = allocDev(T * 2560 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.PrevInj, err = allocDev(T * 4 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.DmQ16, err = allocDev(T * 2560 * 2); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.DmQ16Scale, err = allocDev(T * 80 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.Buf12K, err = allocDev(T * 12800 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.Buf10K, err = allocDev(T*10240*4 + align64(extraBuf10K)); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.Buf6K, err = allocDev(T * 6144 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.Alpha, err = allocDev(T * 48 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.Beta, err = allocDev(T * 48 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.ShDot, err = allocDev(T * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-
-	// Fixed-size Dense FP16 scratch (60 MiB) + compact Grouped Fused FP8 MoE ReBAR descriptors (~180 KB)
-	if w.WFP16, err = allocDev(12288 * 2560 * 2); err != nil {
-		w.Close()
-		return nil, err
-	}
-	var pJobs, pTiles unsafe.Pointer
-	if w.MoEJobsBuf, pJobs, err = allocReBAR(MoEGroupMaxJobs * 48); err != nil {
-		w.Close()
-		return nil, err
-	}
-	w.HMoEJobsBytes = unsafe.Slice((*byte)(pJobs), MoEGroupMaxJobs*48)
-	if w.MoETilesBuf, pTiles, err = allocReBAR(MoEGroupMaxTiles * 8); err != nil {
-		w.Close()
-		return nil, err
-	}
-	w.HMoETilesU32 = unsafe.Slice((*uint32)(pTiles), MoEGroupMaxTiles*2)
-
-	// Host-cached staging buffers (SysRAM)
-	var pR unsafe.Pointer
-	if w.HostR, w.HHostR, pR, err = allocHostF32(maxT * 10240); err != nil {
-		w.Close()
-		return nil, err
-	}
-	w.HHostRBytes = unsafe.Slice((*byte)(pR), maxT*10240*4)
-	if w.Router, w.HRouter, _, err = allocHostF32(maxT * 512); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.HostIdxK, w.HHostIdxK, _, err = allocHostF32(maxT * 128); err != nil {
-		w.Close()
-		return nil, err
-	}
-	if w.HostIdxQ, w.HHostIdxQ, _, err = allocHostF32(maxT * 512); err != nil {
-		w.Close()
-		return nil, err
-	}
-
-	var pBI, pBW, pRTO, pRR, pRW unsafe.Pointer
-	if w.MoEBucketIdx, pBI, err = allocReBAR(T * 10 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	w.HMoEBucketI = unsafe.Slice((*uint32)(pBI), maxT*10)
-	if w.MoEBucketWt, pBW, err = allocReBAR(T * 10 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	w.HMoEBucketW = unsafe.Slice((*float32)(pBW), maxT*10)
-	if w.MoERedTokOff, pRTO, err = allocReBAR(T * 10 * 2 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	w.HMoERedTokOff = unsafe.Slice((*uint32)(pRTO), maxT*10*2)
-	if w.MoERedRow, pRR, err = allocReBAR(T * 10 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	w.HMoERedRow = unsafe.Slice((*uint32)(pRR), maxT*10)
-	if w.MoERedWt, pRW, err = allocReBAR(T * 10 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	w.HMoERedWt = unsafe.Slice((*float32)(pRW), maxT*10)
-	var pP3 unsafe.Pointer
-	if w.Pos3D, pP3, err = allocReBAR(T * 3 * 4); err != nil {
-		w.Close()
-		return nil, err
-	}
-	w.HPos3D = unsafe.Slice((*uint32)(pP3), maxT*3)
-
-	return w, nil
-}
-
-// EstimateQSAScoreBytes returns the DEVICE_LOCAL VRAM bytes and HOST_CACHED SysRAM bytes required
-func qsaScoreBufSizes(capB int) (scoreBatch int, scBytes, gmBytes uint64) {
-	nGrp := (capB + 7) / 8
-	if capB <= 65536 {
-		scoreBatch = QSAScoreBatchFast
-		scBytes = align64(uint64(scoreBatch) * uint64(capB) * 2)
-		gmBytes = align64(uint64(scoreBatch) * uint64(nGrp) * 4)
-		// Coarse-to-Fine V5 (active at totalB > 24576) needs >= 76 MiB QSAScores (3072 tok x 12288 cand FP16 = 75.5 MiB)
-		// and >= 32 MiB QSAGroupMax (CandBlocks 14.1 MiB + CoarseQ 2 MiB + Fine GM/SG 10.6 MiB).
-		if capB > 24576 {
-			if scBytes < (76 << 20) {
-				scBytes = 76 << 20
-			}
-			if gmBytes < (32 << 20) {
-				gmBytes = 32 << 20
-			}
-		}
-		return
-	}
-	// >256K (512K..1M): Coarse-to-Fine V5 time-shares QSAScores between Coarse (<=288 tiles x capB FP16)
-	// and Fine (2048 tok x 16384 cand FP16 = 64 MiB), saving 144 MiB VRAM at 1M while keeping fallback exact
-	// scoring safe at scoreBatch=256 (256 x 262144 x 2 = 128 MiB <= 144 MiB, GM = 32 MiB)!
-	scoreBatch = 256
-	scBytes = align64(uint64(288) * uint64(capB) * 2)
-	if minFine := uint64(76 << 20); scBytes < minFine {
-		scBytes = minFine
-	}
-	gmBytes = 32 << 20
-	if needGM := align64(uint64(scoreBatch) * uint64(nGrp) * 4); gmBytes < needGM {
-		gmBytes = needGM
-	}
-	return
-}
-
-func qsaPooledKDevBytes(capB int) uint64 {
-	// gpuIdxAligned writes only newB <= maxT/4 (~4,608 blocks = 2.3 MiB) relative to offset 0;
-	// cap QSAPooledKDev at 8192 blocks (4 MiB) for >64K ctx -> saves 124 MiB VRAM at 1M!
-	devB := capB
-	if devB > 16384 {
-		devB = 8192
-	}
-	return align64(uint64(devB * 128 * 4))
-}
-
-// EstimateQSAScoreBytes returns the (vramBytes, sysBytes) that will be allocated
-// by EnsureQSAScoreBuffers(needBlocks).
-func EstimateQSAScoreBytes(needBlocks int) (vramBytes, sysBytes uint64) {
-	capB := 2048
-	for capB < needBlocks {
-		capB *= 2
-	}
-	pkBytes := align64(uint64(capB * 128 * 4))
-	pkDevBytes := qsaPooledKDevBytes(capB)
-	pkS8Bytes := align64(uint64(capB * 36 * 4))
-	_, scBytes, gmBytes := qsaScoreBufSizes(capB)
-	return pkDevBytes + pkS8Bytes + scBytes + gmBytes, pkBytes
-}
-
-// EnsureQSAScoreBuffers lazily allocates/grows the long-context QSA Block Indexer GPU buffers for >= needBlocks blocks.
-// Accounts all DEVICE_LOCAL QSA score buffers into w.TotalVRAMBytes so own_region has zero off-book VRAM.
-func (w *Workspace) EnsureQSAScoreBuffers(needBlocks int) error {
-	if needBlocks <= w.qsaCapBlocks && w.QSAPooledK != nil {
-		return nil
-	}
-	capB := 2048
-	for capB < needBlocks {
-		capB *= 2
-	}
-	if w.TotalVRAMBytes >= w.qsaVRAMBytes {
-		w.TotalVRAMBytes -= w.qsaVRAMBytes
-	} else {
-		w.TotalVRAMBytes = 0
-	}
-	w.qsaVRAMBytes = 0
-	if w.QSAPooledK != nil {
-		w.QSAPooledK.Free()
-		w.QSAPooledK = nil
-	}
-	if w.QSAPooledKDev != nil {
-		w.QSAPooledKDev.Free()
-		w.QSAPooledKDev = nil
-	}
-	if w.QSAPooledKS8 != nil {
-		w.QSAPooledKS8.Free()
-		w.QSAPooledKS8 = nil
-	}
-	if w.QSAScores != nil {
-		w.QSAScores.Free()
-		w.QSAScores = nil
-	}
-	if w.QSAGroupMax != nil {
-		w.QSAGroupMax.Free()
-		w.QSAGroupMax = nil
-	}
-	w.qsaCapBlocks = 0
-
-	pkBytes := align64(uint64(capB * 128 * 4))
-	pk, err := w.hsaCtx.AllocHostFine(pkBytes)
-	if err != nil {
-		return err
-	}
-	pkDevBytes := qsaPooledKDevBytes(capB)
-	pkDev, err := w.hsaCtx.AllocVRAM(pkDevBytes)
-	if err != nil {
-		pk.Free()
-		return err
-	}
-	pkS8Bytes := align64(uint64(capB * 36 * 4))
-	pkS8, err := w.hsaCtx.AllocVRAM(pkS8Bytes)
-	if err != nil {
-		pk.Free()
-		pkDev.Free()
-		return err
-	}
-	_, scBytes, gmBytes := qsaScoreBufSizes(capB)
-	sc, err := w.hsaCtx.AllocVRAM(scBytes)
-	if err != nil {
-		pk.Free()
-		pkDev.Free()
-		pkS8.Free()
-		return err
-	}
-	gm, err := w.hsaCtx.AllocVRAM(gmBytes)
-	if err != nil {
-		pk.Free()
-		pkDev.Free()
-		pkS8.Free()
-		sc.Free()
-		return err
-	}
-	w.QSAPooledK = pk
-	w.HQSAPooledK = unsafe.Slice((*float32)(pk.Ptr), capB*128)
-	w.QSAPooledKDev = pkDev
-	w.QSAPooledKS8 = pkS8
-	w.QSAScores = sc
-	w.QSAGroupMax = gm
-	w.qsaCapBlocks = capB
-	w.qsaVRAMBytes = pkDevBytes + pkS8Bytes + scBytes + gmBytes
-	w.TotalVRAMBytes += w.qsaVRAMBytes
-	return nil
-}
-
-// QSACapBlocks returns the current block capacity of QSA score buffers (0 if unallocated).
-func (w *Workspace) QSACapBlocks() int { return w.qsaCapBlocks }
-
-// QSAVRAMBytes returns the currently allocated GDDR6 VRAM bytes for QSA score buffers.
-func (w *Workspace) QSAVRAMBytes() uint64 { return w.qsaVRAMBytes }
-
-// QSAScoreBatchTokens returns the active token batch size allocated in QSAScores/QSAGroupMax.
-func (w *Workspace) QSAScoreBatchTokens() int {
-	sb, _, _ := qsaScoreBufSizes(w.qsaCapBlocks)
-	return sb
-}
-
-func (w *Workspace) MaxTokens() int { return w.maxT }
-
-func (w *Workspace) Close() {
-	if w == nil {
-		return
-	}
-	if w.QSAPooledK != nil {
-		w.QSAPooledK.Free()
-		w.QSAPooledK = nil
-	}
-	if w.QSAPooledKDev != nil {
-		w.QSAPooledKDev.Free()
-		w.QSAPooledKDev = nil
-	}
-	if w.QSAPooledKS8 != nil {
-		w.QSAPooledKS8.Free()
-		w.QSAPooledKS8 = nil
-	}
-	if w.QSAScores != nil {
-		w.QSAScores.Free()
-		w.QSAScores = nil
-	}
-	if w.QSAGroupMax != nil {
-		w.QSAGroupMax.Free()
-		w.QSAGroupMax = nil
-	}
-	for _, b := range w.bufs {
-		b.Free()
-	}
-	for _, b := range w.hostBufs {
-		b.Free()
-	}
-	w.bufs = nil
-	w.hostBufs = nil
-	w.qsaCapBlocks = 0
-	w.qsaVRAMBytes = 0
-	w.TotalVRAMBytes = 0
 }

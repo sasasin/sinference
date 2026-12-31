@@ -228,7 +228,7 @@ const (
 // ValidateKernelSpec statically checks a KernelSpec against gfx1201 hardware limits
 // (MaxWGSize, VGPR/SGPR bounds, per-SIMD physical VGPR budget in CU vs WGP mode,
 // LDS capacity, KernargSize alignment, and kernel descriptor bitfield bounds).
-func ValidateKernelSpec(raw KernelSpec) error {
+func validateSpecHeader(raw KernelSpec) error {
 	if raw.Name == "" {
 		return fmt.Errorf("rdna4.ValidateKernelSpec: empty kernel name")
 	}
@@ -270,14 +270,15 @@ func ValidateKernelSpec(raw KernelSpec) error {
 			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): SGPRCount=%d smaller than DirectUserSGPR=%d", raw.Name, sgpr, raw.DirectUserSGPR)
 		}
 	}
+	return nil
+}
 
-	spec := normalizeSpec(raw)
+func validateSpecResources(spec KernelSpec) error {
 	if spec.VGPRCount > MaxVGPRPerLane {
 		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): normalized VGPRCount=%d exceeds gfx1201 limit %d", spec.Name, spec.VGPRCount, MaxVGPRPerLane)
 	}
 	waves := (spec.MaxWGSize + 31) / 32
 	if spec.WGPModeZero {
-		// CU mode: 2 SIMDs per CU -> ceil(waves/2) waves per SIMD must fit within 1,536 VGPRs.
 		vgprPerSIMD := ((waves + 1) / 2) * spec.VGPRCount
 		if vgprPerSIMD > MaxVGPRPerSIMD {
 			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): CU mode (WGPModeZero=true) requires %d VGPR/SIMD (waves=%d, vgpr=%d) > %d (deadlocks gfx1201 scheduler; use WGP mode)",
@@ -287,7 +288,6 @@ func ValidateKernelSpec(raw KernelSpec) error {
 			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): CU mode LDSBytes=%d exceeds limit %d", spec.Name, spec.LDSBytes, MaxLDSBytesCU)
 		}
 	} else {
-		// WGP mode: 4 SIMDs per WGP -> ceil(waves/4) waves per SIMD must fit within 1,536 VGPRs.
 		vgprPerSIMD := ((waves + 3) / 4) * spec.VGPRCount
 		if vgprPerSIMD > MaxVGPRPerSIMD {
 			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): WGP mode requires %d VGPR/SIMD (waves=%d, vgpr=%d) > %d",
@@ -297,8 +297,17 @@ func ValidateKernelSpec(raw KernelSpec) error {
 			return fmt.Errorf("rdna4.ValidateKernelSpec(%s): WGP mode LDSBytes=%d exceeds limit %d", spec.Name, spec.LDSBytes, MaxLDSBytesWGP)
 		}
 	}
+	return nil
+}
 
-	// Verify kernel descriptor bitfield consistency (granVGPR fits in 6 bits [5:0], reserved bits clear).
+func ValidateKernelSpec(raw KernelSpec) error {
+	if err := validateSpecHeader(raw); err != nil {
+		return err
+	}
+	spec := normalizeSpec(raw)
+	if err := validateSpecResources(spec); err != nil {
+		return err
+	}
 	granVGPR := ((spec.VGPRCount + 7) / 8) - 1
 	if granVGPR > 0x3F {
 		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): granVGPR=%d overflows 6-bit RSRC1 field", spec.Name, granVGPR)
@@ -307,7 +316,6 @@ func ValidateKernelSpec(raw KernelSpec) error {
 	if binary.LittleEndian.Uint32(kd[4:8]) != 0 {
 		return fmt.Errorf("rdna4.ValidateKernelSpec(%s): unexpected non-zero private_segment_fixed_size", spec.Name)
 	}
-	// Reserved KD bytes [12:16], [24:44], [60:64] must be zero per AMDHSA v6 ABI.
 	for _, rng := range [][2]int{{12, 16}, {24, 44}, {60, 64}} {
 		for idx := rng[0]; idx < rng[1]; idx++ {
 			if kd[idx] != 0 {
@@ -365,214 +373,273 @@ func BuildMultiHSACO(rawSpecs []KernelSpec) []byte {
 	return buildMultiHSACOValidated(rawSpecs)
 }
 
-func buildMultiHSACOValidated(rawSpecs []KernelSpec) []byte {
+type hsacoLayout struct {
+	specs        []KernelSpec
+	note         []byte
+	dynstr       []byte
+	nameOffs     []uint32
+	kdNameOffs   []uint32
+	codeRelOffs  []uint64
+	shstr        []byte
+	shstrOffsets []uint32
+
+	numSyms   int
+	dynsymOff uint64
+	dynsymSz  uint64
+	hashOff   uint64
+	hashSz    uint64
+	dynstrOff uint64
+	rodataOff uint64
+	rodataSz  uint64
+	segREnd   uint64
+	textOff   uint64
+	textVAddr uint64
+	textSz    uint64
+	dynOff    uint64
+	dynVAddr  uint64
+	dynSz     uint64
+	shstrOff  uint64
+	shdrOff   uint64
+	shdrNum   uint16
+	totalSize uint64
+}
+
+const (
+	hsacoEhdrSize = 64
+	hsacoPhdrOff  = 64
+	hsacoPhdrSize = 56
+	hsacoNoteOff  = 0x200
+)
+
+func alignUpU64(v, a uint64) uint64 { return (v + a - 1) &^ (a - 1) }
+
+func computeHSACOLayout(rawSpecs []KernelSpec) hsacoLayout {
 	specs := make([]KernelSpec, len(rawSpecs))
 	for i, s := range rawSpecs {
 		specs[i] = normalizeSpec(s)
 	}
-
-	const (
-		ehdrSize = 64
-		phdrOff  = 64
-		phdrSize = 56
-		noteOff  = 0x200
-	)
-	alignUp := func(v, a uint64) uint64 { return (v + a - 1) &^ (a - 1) }
-
-	note := buildAMDHSAKernelNote(specs)
-
-	// .dynsym has 1 NULL entry + 2 entries per kernel (FUNC + .kd OBJECT)
-	numSyms := 1 + 2*len(specs)
-	dynsymOff := alignUp(noteOff+uint64(len(note)), 8)
-	dynsymSz := uint64(numSyms * 24)
-
-	// Minimal SysV hash table: nbucket=1, nchain=numSyms, linear chain 1->2->...->(numSyms-1)->0
-	hashOff := alignUp(dynsymOff+dynsymSz, 4)
-	hashSz := uint64((2 + 1 + numSyms) * 4)
-
-	dynstrOff := hashOff + hashSz
-	var dynstr []byte
-	dynstr = append(dynstr, 0)
-	nameOffs := make([]uint32, len(specs))
-	kdNameOffs := make([]uint32, len(specs))
-	for i, sp := range specs {
-		nameOffs[i] = uint32(len(dynstr))
-		dynstr = append(dynstr, sp.Name...)
-		dynstr = append(dynstr, 0)
-		kdNameOffs[i] = uint32(len(dynstr))
-		dynstr = append(dynstr, sp.Name...)
-		dynstr = append(dynstr, ".kd"...)
-		dynstr = append(dynstr, 0)
+	l := hsacoLayout{
+		specs:      specs,
+		note:       buildAMDHSAKernelNote(specs),
+		numSyms:    1 + 2*len(specs),
+		nameOffs:   make([]uint32, len(specs)),
+		kdNameOffs: make([]uint32, len(specs)),
 	}
+	l.dynsymOff = alignUpU64(hsacoNoteOff+uint64(len(l.note)), 8)
+	l.dynsymSz = uint64(l.numSyms * 24)
+	l.hashOff = alignUpU64(l.dynsymOff+l.dynsymSz, 4)
+	l.hashSz = uint64((2 + 1 + l.numSyms) * 4)
+	l.dynstrOff = l.hashOff + l.hashSz
 
-	rodataOff := alignUp(dynstrOff+uint64(len(dynstr)), 64)
-	rodataSz := uint64(len(specs) * 64)
-	segREnd := rodataOff + rodataSz
+	l.dynstr = append(l.dynstr, 0)
+	for i, sp := range specs {
+		l.nameOffs[i] = uint32(len(l.dynstr))
+		l.dynstr = append(l.dynstr, sp.Name...)
+		l.dynstr = append(l.dynstr, 0)
+		l.kdNameOffs[i] = uint32(len(l.dynstr))
+		l.dynstr = append(l.dynstr, sp.Name...)
+		l.dynstr = append(l.dynstr, ".kd"...)
+		l.dynstr = append(l.dynstr, 0)
+	}
+	l.rodataOff = alignUpU64(l.dynstrOff+uint64(len(l.dynstr)), 64)
+	l.rodataSz = uint64(len(specs) * 64)
+	l.segREnd = l.rodataOff + l.rodataSz
+	l.textOff = alignUpU64(l.segREnd, 0x1000)
+	l.textVAddr = l.textOff
 
-	textOff := alignUp(segREnd, 0x1000)
-	textVAddr := textOff
-
-	// Place each kernel's .text aligned to 256 bytes (hardware entry alignment)
-	codeRelOffs := make([]uint64, len(specs))
+	l.codeRelOffs = make([]uint64, len(specs))
 	var curText uint64
 	for i, sp := range specs {
-		curText = alignUp(curText, 256)
-		codeRelOffs[i] = curText
+		curText = alignUpU64(curText, 256)
+		l.codeRelOffs[i] = curText
 		curText += uint64(len(sp.Code) * 4)
 	}
-	textSz := curText
-
-	dynOff := alignUp(textOff+textSz, 0x1000)
-	dynVAddr := dynOff
-	dynSz := uint64(6 * 16)
+	l.textSz = curText
+	l.dynOff = alignUpU64(l.textOff+l.textSz, 0x1000)
+	l.dynVAddr = l.dynOff
+	l.dynSz = uint64(6 * 16)
 
 	shstrNames := []string{"", ".note", ".dynsym", ".hash", ".dynstr", ".rodata", ".text", ".dynamic", ".symtab", ".shstrtab"}
-	var shstr []byte
-	shstrOffsets := make([]uint32, len(shstrNames))
+	l.shstrOffsets = make([]uint32, len(shstrNames))
 	for i, s := range shstrNames {
-		shstrOffsets[i] = uint32(len(shstr))
-		shstr = append(shstr, s...)
-		shstr = append(shstr, 0)
+		l.shstrOffsets[i] = uint32(len(l.shstr))
+		l.shstr = append(l.shstr, s...)
+		l.shstr = append(l.shstr, 0)
 	}
+	l.shstrOff = alignUpU64(l.dynOff+l.dynSz, 8)
+	l.shdrOff = alignUpU64(l.shstrOff+uint64(len(l.shstr)), 8)
+	l.shdrNum = uint16(len(shstrNames))
+	l.totalSize = l.shdrOff + uint64(l.shdrNum)*64
+	return l
+}
 
-	shstrOff := alignUp(dynOff+dynSz, 8)
-	shdrOff := alignUp(shstrOff+uint64(len(shstr)), 8)
-	shdrNum := uint16(len(shstrNames))
-	totalSize := shdrOff + uint64(shdrNum)*64
+type hsacoPhdr struct {
+	pType, pFlags uint32
+	off, vaddr    uint64
+	size, align   uint64
+}
 
-	buf := make([]byte, totalSize)
-
-	// 1. ELF64 Header
+func writeHSACOEhdrAndPhdrs(buf []byte, l hsacoLayout) {
 	copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
-	buf[4] = 2                                         // ELFCLASS64
-	buf[5] = 1                                         // ELFDATA2LSB
-	buf[6] = 1                                         // EV_CURRENT
-	buf[7] = 64                                        // ELFOSABI_AMDGPU_HSA
-	buf[8] = 4                                         // ELFABIVERSION_AMDGPU_HSA_V6
-	binary.LittleEndian.PutUint16(buf[16:18], 3)       // ET_DYN
-	binary.LittleEndian.PutUint16(buf[18:20], 224)     // EM_AMDGPU
-	binary.LittleEndian.PutUint32(buf[20:24], 1)       // EV_CURRENT
-	binary.LittleEndian.PutUint64(buf[32:40], phdrOff) // e_phoff
-	binary.LittleEndian.PutUint64(buf[40:48], shdrOff) // e_shoff
-	binary.LittleEndian.PutUint32(buf[48:52], 0x4e)    // EF_AMDGPU_MACH_AMDGCN_GFX1201
-	binary.LittleEndian.PutUint16(buf[52:54], ehdrSize)
-	binary.LittleEndian.PutUint16(buf[54:56], phdrSize)
-	binary.LittleEndian.PutUint16(buf[56:58], 6) // e_phnum
+	buf[4], buf[5], buf[6], buf[7], buf[8] = 2, 1, 1, 64, 4
+	binary.LittleEndian.PutUint16(buf[16:18], 3)   // ET_DYN
+	binary.LittleEndian.PutUint16(buf[18:20], 224) // EM_AMDGPU
+	binary.LittleEndian.PutUint32(buf[20:24], 1)   // EV_CURRENT
+	binary.LittleEndian.PutUint64(buf[32:40], hsacoPhdrOff)
+	binary.LittleEndian.PutUint64(buf[40:48], l.shdrOff)
+	binary.LittleEndian.PutUint32(buf[48:52], 0x4e) // EF_AMDGPU_MACH_AMDGCN_GFX1201
+	binary.LittleEndian.PutUint16(buf[52:54], hsacoEhdrSize)
+	binary.LittleEndian.PutUint16(buf[54:56], hsacoPhdrSize)
+	binary.LittleEndian.PutUint16(buf[56:58], 6)
 	binary.LittleEndian.PutUint16(buf[58:60], 64)
-	binary.LittleEndian.PutUint16(buf[60:62], shdrNum)
-	binary.LittleEndian.PutUint16(buf[62:64], shdrNum-1)
+	binary.LittleEndian.PutUint16(buf[60:62], l.shdrNum)
+	binary.LittleEndian.PutUint16(buf[62:64], l.shdrNum-1)
 
-	// 2. Program Headers
-	putPhdr := func(idx int, pType, pFlags uint32, off, vaddr, filesz, memsz, align uint64) {
-		p := buf[phdrOff+idx*phdrSize:]
-		binary.LittleEndian.PutUint32(p[0:4], pType)
-		binary.LittleEndian.PutUint32(p[4:8], pFlags)
-		binary.LittleEndian.PutUint64(p[8:16], off)
-		binary.LittleEndian.PutUint64(p[16:24], vaddr)
-		binary.LittleEndian.PutUint64(p[24:32], vaddr)
-		binary.LittleEndian.PutUint64(p[32:40], filesz)
-		binary.LittleEndian.PutUint64(p[40:48], memsz)
-		binary.LittleEndian.PutUint64(p[48:56], align)
+	phdrs := [6]hsacoPhdr{
+		{6, 4, hsacoPhdrOff, hsacoPhdrOff, 6 * hsacoPhdrSize, 8},
+		{1, 4, 0, 0, l.segREnd, 0x1000},
+		{1, 5, l.textOff, l.textVAddr, l.textSz, 0x1000},
+		{1, 6, l.dynOff, l.dynVAddr, l.dynSz, 0x1000},
+		{2, 6, l.dynOff, l.dynVAddr, l.dynSz, 8},
+		{4, 4, hsacoNoteOff, hsacoNoteOff, uint64(len(l.note)), 4},
 	}
-	putPhdr(0, 6 /*PT_PHDR*/, 4 /*R*/, phdrOff, phdrOff, 6*phdrSize, 6*phdrSize, 8)
-	putPhdr(1, 1 /*PT_LOAD*/, 4 /*R*/, 0, 0, segREnd, segREnd, 0x1000)
-	putPhdr(2, 1 /*PT_LOAD*/, 5 /*RX*/, textOff, textVAddr, textSz, textSz, 0x1000)
-	putPhdr(3, 1 /*PT_LOAD*/, 6 /*RW*/, dynOff, dynVAddr, dynSz, dynSz, 0x1000)
-	putPhdr(4, 2 /*PT_DYNAMIC*/, 6 /*RW*/, dynOff, dynVAddr, dynSz, dynSz, 8)
-	putPhdr(5, 4 /*PT_NOTE*/, 4 /*R*/, noteOff, noteOff, uint64(len(note)), uint64(len(note)), 4)
+	for idx, ph := range phdrs {
+		p := buf[hsacoPhdrOff+idx*hsacoPhdrSize:]
+		binary.LittleEndian.PutUint32(p[0:4], ph.pType)
+		binary.LittleEndian.PutUint32(p[4:8], ph.pFlags)
+		binary.LittleEndian.PutUint64(p[8:16], ph.off)
+		binary.LittleEndian.PutUint64(p[16:24], ph.vaddr)
+		binary.LittleEndian.PutUint64(p[24:32], ph.vaddr)
+		binary.LittleEndian.PutUint64(p[32:40], ph.size)
+		binary.LittleEndian.PutUint64(p[40:48], ph.size)
+		binary.LittleEndian.PutUint64(p[48:56], ph.align)
+	}
+}
 
-	// 3. .note
-	copy(buf[noteOff:], note)
-
-	// 4. .dynsym
+func writeHSACOSections(buf []byte, l hsacoLayout) {
+	copy(buf[hsacoNoteOff:], l.note)
 	putSym := func(idx int, name uint32, info, other byte, shndx uint16, val, sz uint64) {
-		s := buf[dynsymOff+uint64(idx*24):]
+		s := buf[l.dynsymOff+uint64(idx*24):]
 		binary.LittleEndian.PutUint32(s[0:4], name)
-		s[4] = info
-		s[5] = other
+		s[4], s[5] = info, other
 		binary.LittleEndian.PutUint16(s[6:8], shndx)
 		binary.LittleEndian.PutUint64(s[8:16], val)
 		binary.LittleEndian.PutUint64(s[16:24], sz)
 	}
-	for i, sp := range specs {
-		funcIdx := 1 + 2*i
-		kdIdx := 2 + 2*i
-		codeAddr := textVAddr + codeRelOffs[i]
-		kdAddr := rodataOff + uint64(i*64)
-		putSym(funcIdx, nameOffs[i], (1<<4)|2 /*STB_GLOBAL|STT_FUNC*/, 3 /*STV_PROTECTED*/, 6 /*.text*/, codeAddr, uint64(len(sp.Code)*4))
-		putSym(kdIdx, kdNameOffs[i], (1<<4)|1 /*STB_GLOBAL|STT_OBJECT*/, 0 /*STV_DEFAULT*/, 5 /*.rodata*/, kdAddr, 64)
-	}
-
-	// 5. .hash (1 bucket, linear chain over all symbols 1..numSyms-1)
-	binary.LittleEndian.PutUint32(buf[hashOff+0:], 1)
-	binary.LittleEndian.PutUint32(buf[hashOff+4:], uint32(numSyms))
-	binary.LittleEndian.PutUint32(buf[hashOff+8:], 1) // bucket[0] = 1
-	// chain[0] = 0
-	for s := 1; s < numSyms-1; s++ {
-		binary.LittleEndian.PutUint32(buf[hashOff+uint64(12+s*4):], uint32(s+1))
-	}
-	// chain[numSyms-1] = 0 (already zeroed)
-
-	// 6. .dynstr
-	copy(buf[dynstrOff:], dynstr)
-
-	// 7. .rodata (64-byte Kernel Descriptors) & 8. .text
-	for i, sp := range specs {
-		kdAddr := rodataOff + uint64(i*64)
-		codeAddr := textVAddr + codeRelOffs[i]
+	for i, sp := range l.specs {
+		codeAddr := l.textVAddr + l.codeRelOffs[i]
+		kdAddr := l.rodataOff + uint64(i*64)
+		putSym(1+2*i, l.nameOffs[i], (1<<4)|2, 3, 6, codeAddr, uint64(len(sp.Code)*4))
+		putSym(2+2*i, l.kdNameOffs[i], (1<<4)|1, 0, 5, kdAddr, 64)
 		kd := buildKernelDescriptor(sp, int64(codeAddr)-int64(kdAddr))
 		copy(buf[kdAddr:], kd[:])
-		dst := buf[textOff+codeRelOffs[i]:]
+		dst := buf[l.textOff+l.codeRelOffs[i]:]
 		for j, w := range sp.Code {
 			binary.LittleEndian.PutUint32(dst[j*4:], w)
 		}
 	}
-
-	// 9. .dynamic
-	putDyn := func(idx int, tag, val uint64) {
-		d := buf[dynOff+uint64(idx*16):]
-		binary.LittleEndian.PutUint64(d[0:8], tag)
-		binary.LittleEndian.PutUint64(d[8:16], val)
+	binary.LittleEndian.PutUint32(buf[l.hashOff+0:], 1)
+	binary.LittleEndian.PutUint32(buf[l.hashOff+4:], uint32(l.numSyms))
+	binary.LittleEndian.PutUint32(buf[l.hashOff+8:], 1)
+	for s := 1; s < l.numSyms-1; s++ {
+		binary.LittleEndian.PutUint32(buf[l.hashOff+uint64(12+s*4):], uint32(s+1))
 	}
-	putDyn(0, 4 /*DT_HASH*/, hashOff)
-	putDyn(1, 5 /*DT_STRTAB*/, dynstrOff)
-	putDyn(2, 6 /*DT_SYMTAB*/, dynsymOff)
-	putDyn(3, 10 /*DT_STRSZ*/, uint64(len(dynstr)))
-	putDyn(4, 11 /*DT_SYMENT*/, 24)
-	putDyn(5, 0 /*DT_NULL*/, 0)
-
-	// 10. .shstrtab
-	copy(buf[shstrOff:], shstr)
-
-	// 11. Section Headers
-	putShdr := func(idx int, name uint32, shType uint32, flags, addr, off, sz uint64, link, info uint32, align, entsz uint64) {
-		sh := buf[shdrOff+uint64(idx*64):]
-		binary.LittleEndian.PutUint32(sh[0:4], name)
-		binary.LittleEndian.PutUint32(sh[4:8], shType)
-		binary.LittleEndian.PutUint64(sh[8:16], flags)
-		binary.LittleEndian.PutUint64(sh[16:24], addr)
-		binary.LittleEndian.PutUint64(sh[24:32], off)
-		binary.LittleEndian.PutUint64(sh[32:40], sz)
-		binary.LittleEndian.PutUint32(sh[40:44], link)
-		binary.LittleEndian.PutUint32(sh[44:48], info)
-		binary.LittleEndian.PutUint64(sh[48:56], align)
-		binary.LittleEndian.PutUint64(sh[56:64], entsz)
+	copy(buf[l.dynstrOff:], l.dynstr)
+	dynEntries := [6][2]uint64{
+		{4, l.hashOff}, {5, l.dynstrOff}, {6, l.dynsymOff},
+		{10, uint64(len(l.dynstr))}, {11, 24}, {0, 0},
 	}
-	putShdr(1, shstrOffsets[1], 7 /*SHT_NOTE*/, 2 /*A*/, noteOff, noteOff, uint64(len(note)), 0, 0, 4, 0)
-	putShdr(2, shstrOffsets[2], 11 /*SHT_DYNSYM*/, 2 /*A*/, dynsymOff, dynsymOff, dynsymSz, 4 /*.dynstr*/, 1, 8, 24)
-	putShdr(3, shstrOffsets[3], 5 /*SHT_HASH*/, 2 /*A*/, hashOff, hashOff, hashSz, 2 /*.dynsym*/, 0, 4, 4)
-	putShdr(4, shstrOffsets[4], 3 /*SHT_STRTAB*/, 2 /*A*/, dynstrOff, dynstrOff, uint64(len(dynstr)), 0, 0, 1, 0)
-	putShdr(5, shstrOffsets[5], 1 /*SHT_PROGBITS*/, 2 /*A*/, rodataOff, rodataOff, rodataSz, 0, 0, 64, 0)
-	putShdr(6, shstrOffsets[6], 1 /*SHT_PROGBITS*/, 6 /*AX*/, textVAddr, textOff, textSz, 0, 0, 256, 0)
-	putShdr(7, shstrOffsets[7], 6 /*SHT_DYNAMIC*/, 3 /*WA*/, dynVAddr, dynOff, dynSz, 4 /*.dynstr*/, 0, 8, 16)
-	putShdr(8, shstrOffsets[8], 2 /*SHT_SYMTAB*/, 0, 0, dynsymOff, dynsymSz, 4 /*.dynstr*/, 1, 8, 24)
-	putShdr(9, shstrOffsets[9], 3 /*SHT_STRTAB*/, 0, 0, shstrOff, uint64(len(shstr)), 0, 0, 1, 0)
+	for idx, de := range dynEntries {
+		d := buf[l.dynOff+uint64(idx*16):]
+		binary.LittleEndian.PutUint64(d[0:8], de[0])
+		binary.LittleEndian.PutUint64(d[8:16], de[1])
+	}
+	copy(buf[l.shstrOff:], l.shstr)
+}
 
+type hsacoShdr struct {
+	idx         int
+	shType      uint32
+	flags       uint64
+	addr, off   uint64
+	sz          uint64
+	link, info  uint32
+	align, entS uint64
+}
+
+func writeHSACOShdrs(buf []byte, l hsacoLayout) {
+	shdrs := [9]hsacoShdr{
+		{1, 7, 2, hsacoNoteOff, hsacoNoteOff, uint64(len(l.note)), 0, 0, 4, 0},
+		{2, 11, 2, l.dynsymOff, l.dynsymOff, l.dynsymSz, 4, 1, 8, 24},
+		{3, 5, 2, l.hashOff, l.hashOff, l.hashSz, 2, 0, 4, 4},
+		{4, 3, 2, l.dynstrOff, l.dynstrOff, uint64(len(l.dynstr)), 0, 0, 1, 0},
+		{5, 1, 2, l.rodataOff, l.rodataOff, l.rodataSz, 0, 0, 64, 0},
+		{6, 1, 6, l.textVAddr, l.textOff, l.textSz, 0, 0, 256, 0},
+		{7, 6, 3, l.dynVAddr, l.dynOff, l.dynSz, 4, 0, 8, 16},
+		{8, 2, 0, 0, l.dynsymOff, l.dynsymSz, 4, 1, 8, 24},
+		{9, 3, 0, 0, l.shstrOff, uint64(len(l.shstr)), 0, 0, 1, 0},
+	}
+	for _, s := range shdrs {
+		sh := buf[l.shdrOff+uint64(s.idx*64):]
+		binary.LittleEndian.PutUint32(sh[0:4], l.shstrOffsets[s.idx])
+		binary.LittleEndian.PutUint32(sh[4:8], s.shType)
+		binary.LittleEndian.PutUint64(sh[8:16], s.flags)
+		binary.LittleEndian.PutUint64(sh[16:24], s.addr)
+		binary.LittleEndian.PutUint64(sh[24:32], s.off)
+		binary.LittleEndian.PutUint64(sh[32:40], s.sz)
+		binary.LittleEndian.PutUint32(sh[40:44], s.link)
+		binary.LittleEndian.PutUint32(sh[44:48], s.info)
+		binary.LittleEndian.PutUint64(sh[48:56], s.align)
+		binary.LittleEndian.PutUint64(sh[56:64], s.entS)
+	}
+}
+
+func buildMultiHSACOValidated(rawSpecs []KernelSpec) []byte {
+	l := computeHSACOLayout(rawSpecs)
+	buf := make([]byte, l.totalSize)
+	writeHSACOEhdrAndPhdrs(buf, l)
+	writeHSACOSections(buf, l)
+	writeHSACOShdrs(buf, l)
 	return buf
 }
 
 // InspectKD parses the ELF64 .dynsym/.dynstr/.rodata of a BuildHSACO/BuildMultiHSACO
 // binary and returns the KernelDescriptorInfo for symName (e.g. "my_kernel.kd").
+func findDynSymSections(elf []byte, shoff, shentsize, shnum uint64) (dynsymOff, dynsymSz, dynstrOff, dynstrSz uint64, err error) {
+	for i := range shnum {
+		sh := elf[shoff+i*shentsize:]
+		if binary.LittleEndian.Uint32(sh[4:8]) != 11 /*SHT_DYNSYM*/ {
+			continue
+		}
+		dynsymOff = binary.LittleEndian.Uint64(sh[24:32])
+		dynsymSz = binary.LittleEndian.Uint64(sh[32:40])
+		link := uint64(binary.LittleEndian.Uint32(sh[40:44]))
+		if link < shnum {
+			lsh := elf[shoff+link*shentsize:]
+			dynstrOff = binary.LittleEndian.Uint64(lsh[24:32])
+			dynstrSz = binary.LittleEndian.Uint64(lsh[32:40])
+		}
+		break
+	}
+	if dynsymSz == 0 || dynstrSz == 0 {
+		return 0, 0, 0, 0, fmt.Errorf("rdna4.InspectKD: missing .dynsym/.dynstr")
+	}
+	return dynsymOff, dynsymSz, dynstrOff, dynstrSz, nil
+}
+
+func readELFCStr(strtab []byte, off uint32) string {
+	if uint64(off) >= uint64(len(strtab)) {
+		return ""
+	}
+	s := strtab[off:]
+	for i, b := range s {
+		if b == 0 {
+			return string(s[:i])
+		}
+	}
+	return string(s)
+}
+
 func InspectKD(elf []byte, symName string) (KernelDescriptorInfo, error) {
 	if len(elf) < 64 || string(elf[0:4]) != "\x7fELF" {
 		return KernelDescriptorInfo{}, fmt.Errorf("rdna4.InspectKD: invalid ELF header")
@@ -583,60 +650,26 @@ func InspectKD(elf []byte, symName string) (KernelDescriptorInfo, error) {
 	if shoff+shentsize*shnum > uint64(len(elf)) {
 		return KernelDescriptorInfo{}, fmt.Errorf("rdna4.InspectKD: truncated section headers")
 	}
-
-	var dynsymOff, dynsymSz, dynstrOff, dynstrSz uint64
-	for i := range shnum {
-		sh := elf[shoff+i*shentsize:]
-		shType := binary.LittleEndian.Uint32(sh[4:8])
-		off := binary.LittleEndian.Uint64(sh[24:32])
-		sz := binary.LittleEndian.Uint64(sh[32:40])
-		if shType == 11 /*SHT_DYNSYM*/ {
-			dynsymOff, dynsymSz = off, sz
-			link := uint64(binary.LittleEndian.Uint32(sh[40:44]))
-			if link < shnum {
-				lsh := elf[shoff+link*shentsize:]
-				dynstrOff = binary.LittleEndian.Uint64(lsh[24:32])
-				dynstrSz = binary.LittleEndian.Uint64(lsh[32:40])
-			}
-			break
-		}
+	dynsymOff, dynsymSz, dynstrOff, dynstrSz, err := findDynSymSections(elf, shoff, shentsize, shnum)
+	if err != nil {
+		return KernelDescriptorInfo{}, err
 	}
-	if dynsymSz == 0 || dynstrSz == 0 {
-		return KernelDescriptorInfo{}, fmt.Errorf("rdna4.InspectKD: missing .dynsym/.dynstr")
-	}
-
-	readCStr := func(off uint32) string {
-		if uint64(off) >= dynstrSz {
-			return ""
-		}
-		s := elf[dynstrOff+uint64(off) : dynstrOff+dynstrSz]
-		for i, b := range s {
-			if b == 0 {
-				return string(s[:i])
-			}
-		}
-		return string(s)
-	}
-
+	strtab := elf[dynstrOff : dynstrOff+dynstrSz]
 	funcName := symName
 	if len(funcName) > 3 && funcName[len(funcName)-3:] == ".kd" {
 		funcName = funcName[:len(funcName)-3]
 	}
-
 	var kdOff uint64
 	var codeSz uint32
 	foundKD := false
 	for p := dynsymOff; p+24 <= dynsymOff+dynsymSz; p += 24 {
-		nameOff := binary.LittleEndian.Uint32(elf[p : p+4])
-		name := readCStr(nameOff)
-		val := binary.LittleEndian.Uint64(elf[p+8 : p+16])
-		sz := binary.LittleEndian.Uint64(elf[p+16 : p+24])
+		name := readELFCStr(strtab, binary.LittleEndian.Uint32(elf[p:p+4]))
 		switch name {
 		case symName:
-			kdOff = val
+			kdOff = binary.LittleEndian.Uint64(elf[p+8 : p+16])
 			foundKD = true
 		case funcName:
-			codeSz = uint32(sz)
+			codeSz = uint32(binary.LittleEndian.Uint64(elf[p+16 : p+24]))
 		}
 	}
 	if !foundKD || kdOff+64 > uint64(len(elf)) {

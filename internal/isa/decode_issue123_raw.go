@@ -23,7 +23,7 @@ func emitGlobalBarrier(a *rdna4.Asm, tag string, sBarLo, sNumWGs, sSubID, sTmp0,
 	// nextGen = initGen + 1
 	a.VAddNcU32(vInitGen, rdna4.SImm(1), vInitGen)
 	// old = atomicAdd(bar[0], 1) (ScopeDEV, returning)
-	a.GlobalAtomicAddU32(vT2, vT0, vT1, sBarLo, 0, true, rdna4.ScopeDEV)
+	a.GlobalAtomicAddU32(vT2, vT0, vT1, sBarLo, rdna4.AtomicOpts{Off: 0, Ret: true, Scope: rdna4.ScopeDEV})
 	a.SWaitLoadCnt(0)
 
 	// lastIdx = numWGs - 1
@@ -33,9 +33,9 @@ func emitGlobalBarrier(a *rdna4.Asm, tag string, sBarLo, sNumWGs, sSubID, sTmp0,
 
 	// Last arriving WG: reset bar[0]=0 and publish bar[1]=nextGen (ScopeDEV)
 	a.VMovB32(vT1, rdna4.SImm(0))
-	a.GlobalAtomicSwapB32(vT2, vT0, vT1, sBarLo, 0, false, rdna4.ScopeDEV)
+	a.GlobalAtomicSwapB32(vT2, vT0, vT1, sBarLo, rdna4.AtomicOpts{Off: 0, Ret: false, Scope: rdna4.ScopeDEV})
 	a.SWaitStoreCnt(0)
-	a.GlobalAtomicSwapB32(vT2, vT0, vInitGen, sBarLo, 4, false, rdna4.ScopeDEV)
+	a.GlobalAtomicSwapB32(vT2, vT0, vInitGen, sBarLo, rdna4.AtomicOpts{Off: 4, Ret: false, Scope: rdna4.ScopeDEV})
 	a.SWaitStoreCnt(0)
 	a.SBranch(tag + "_done")
 

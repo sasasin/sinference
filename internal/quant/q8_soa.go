@@ -40,7 +40,6 @@ func QuantizeBF16ToQ8_0SoA(rawBF16 []byte, rows, cols int) ([]byte, error) {
 	}
 	nb := cols / 32
 	rowBytes := nb * 34
-	scaleBytes := nb * 2
 	out := make([]byte, rows*rowBytes)
 
 	workers := 8
@@ -55,50 +54,47 @@ func QuantizeBF16ToQ8_0SoA(rawBF16 []byte, rows, cols int) ([]byte, error) {
 			break
 		}
 		e := min(s+chunk, rows)
-		wg.Add(1)
-		go func(start, end int) {
-			defer wg.Done()
-			var vals [32]float32
-			for r := start; r < end; r++ {
-				srcRow := rawBF16[r*cols*2 : (r+1)*cols*2]
-				dstRow := out[r*rowBytes : (r+1)*rowBytes]
-				dstScales := dstRow[0:scaleBytes]
-				dstQs := dstRow[scaleBytes:]
-				for b := range nb {
-					var maxAbs float32
-					bOff := b * 64
-					for j := range 32 {
-						u := binary.LittleEndian.Uint16(srcRow[bOff+j*2 : bOff+j*2+2])
-						v := math.Float32frombits(uint32(u) << 16)
-						vals[j] = v
-						if a := float32(math.Abs(float64(v))); a > maxAbs {
-							maxAbs = a
-						}
-					}
-					d := maxAbs / 127.0
-					d16 := f32ToFP16(d)
-					binary.LittleEndian.PutUint16(dstScales[b*2:b*2+2], d16)
-					dReal := FP16ToF32(d16)
-					var invD float32
-					if dReal > 0 {
-						invD = 1.0 / dReal
-					}
-					qOff := b * 32
-					for j := range 32 {
-						q := int(math.Round(float64(vals[j] * invD)))
-						if q > 127 {
-							q = 127
-						} else if q < -127 {
-							q = -127
-						}
-						dstQs[qOff+j] = byte(int8(q))
-					}
-				}
-			}
-		}(s, e)
+		wg.Go(func() {
+			quantizeBF16ToQ8_0SoARows(rawBF16, out, s, e, cols)
+		})
 	}
 	wg.Wait()
 	return out, nil
+}
+
+func quantizeBF16ToQ8_0SoARows(rawBF16, out []byte, start, end, cols int) {
+	nb := cols / 32
+	scaleBytes := nb * 2
+	rowBytes := nb * 34
+	var vals [32]float32
+	for r := start; r < end; r++ {
+		srcRow := rawBF16[r*cols*2 : (r+1)*cols*2]
+		dstRow := out[r*rowBytes : (r+1)*rowBytes]
+		dstScales, dstQs := dstRow[0:scaleBytes], dstRow[scaleBytes:]
+		for b := range nb {
+			quantizeBF16BlockToQ8_0SoA(srcRow[b*64:b*64+64], dstScales[b*2:b*2+2], dstQs[b*32:b*32+32], &vals)
+		}
+	}
+}
+
+func quantizeBF16BlockToQ8_0SoA(src, dstScale, dstQ []byte, vals *[32]float32) {
+	var maxAbs float32
+	for j := range 32 {
+		u := binary.LittleEndian.Uint16(src[j*2 : j*2+2])
+		v := math.Float32frombits(uint32(u) << 16)
+		vals[j] = v
+		maxAbs = max(maxAbs, float32(math.Abs(float64(v))))
+	}
+	d16 := f32ToFP16(maxAbs / 127.0)
+	binary.LittleEndian.PutUint16(dstScale, d16)
+	var invD float32
+	if dReal := FP16ToF32(d16); dReal > 0 {
+		invD = 1.0 / dReal
+	}
+	for j := range 32 {
+		q := max(-127, min(127, int(math.Round(float64(vals[j]*invD)))))
+		dstQ[j] = byte(int8(q))
+	}
 }
 
 // RepackQ8_0ToSoA converts a Q8_0 weight matrix [rows, cols] in-place into row-SoA layout (0 extra bytes, 0-ULP bit-identical):
@@ -143,7 +139,6 @@ func QuantizeRowsToQ4_0SoA(srcType gguf.TensorType, raw []byte, srcRowBytes uint
 	}
 	nRows := len(rowIDs)
 	nb := cols / 32
-	scaleBytes := nb * 2
 	rowBytes := nb * 18
 	out := make([]byte, nRows*rowBytes)
 
@@ -161,66 +156,61 @@ func QuantizeRowsToQ4_0SoA(srcType gguf.TensorType, raw []byte, srcRowBytes uint
 			break
 		}
 		e := min(s+chunk, nRows)
-		wg.Add(1)
-		go func(start, end int) {
-			defer wg.Done()
-			vals := make([]float32, cols)
-			for i := start; i < end; i++ {
-				srcOff := uint64(rowIDs[i]) * srcRowBytes
-				if err := DequantizeRow(srcType, raw[srcOff:srcOff+srcRowBytes], vals); err != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
-					return
+		wg.Go(func() {
+			err := quantizeRowsToQ4_0SoAChunk(srcType, raw, srcRowBytes, rowIDs[s:e], out[s*rowBytes:e*rowBytes], cols)
+			if err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
 				}
-				dstRow := out[i*rowBytes : (i+1)*rowBytes]
-				dstScales := dstRow[0:scaleBytes]
-				dstQs := dstRow[scaleBytes:]
-				for b := range nb {
-					bv := vals[b*32 : (b+1)*32]
-					var maxAbs float32
-					for j := range 32 {
-						v := bv[j]
-						if v < 0 {
-							v = -v
-						}
-						if v > maxAbs {
-							maxAbs = v
-						}
-					}
-					d := maxAbs / 7.0
-					d16 := f32ToFP16(d)
-					binary.LittleEndian.PutUint16(dstScales[b*2:b*2+2], d16)
-					dReal := FP16ToF32(d16)
-					var invD float32
-					if dReal > 0 {
-						invD = 1.0 / dReal
-					}
-					qOff := b * 16
-					for j := range 16 {
-						q0 := int(math.Round(float64(bv[j*2]*invD))) + 8
-						if q0 < 0 {
-							q0 = 0
-						} else if q0 > 15 {
-							q0 = 15
-						}
-						q1 := int(math.Round(float64(bv[j*2+1]*invD))) + 8
-						if q1 < 0 {
-							q1 = 0
-						} else if q1 > 15 {
-							q1 = 15
-						}
-						dstQs[qOff+j] = byte(q0 | (q1 << 4))
-					}
-				}
+				errMu.Unlock()
 			}
-		}(s, e)
+		})
 	}
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
 	}
 	return out, nil
+}
+
+func quantizeRowsToQ4_0SoAChunk(srcType gguf.TensorType, raw []byte, srcRowBytes uint64, rowIDs []int32, out []byte, cols int) error {
+	nb := cols / 32
+	scaleBytes := nb * 2
+	rowBytes := nb * 18
+	vals := make([]float32, cols)
+	for i, rid := range rowIDs {
+		srcOff := uint64(rid) * srcRowBytes
+		if err := DequantizeRow(srcType, raw[srcOff:srcOff+srcRowBytes], vals); err != nil {
+			return err
+		}
+		dstRow := out[i*rowBytes : (i+1)*rowBytes]
+		dstScales, dstQs := dstRow[0:scaleBytes], dstRow[scaleBytes:]
+		for b := range nb {
+			quantizeF32BlockToQ4_0SoA(vals[b*32:(b+1)*32], dstScales[b*2:b*2+2], dstQs[b*16:b*16+16])
+		}
+	}
+	return nil
+}
+
+func quantizeF32BlockToQ4_0SoA(bv []float32, dstScale, dstQ []byte) {
+	var maxAbs float32
+	for j := range 32 {
+		v := bv[j]
+		if v < 0 {
+			v = -v
+		}
+		maxAbs = max(maxAbs, v)
+	}
+	d16 := f32ToFP16(maxAbs / 7.0)
+	binary.LittleEndian.PutUint16(dstScale, d16)
+	var invD float32
+	if dReal := FP16ToF32(d16); dReal > 0 {
+		invD = 1.0 / dReal
+	}
+	for j := range 16 {
+		q0 := max(0, min(15, int(math.Round(float64(bv[j*2]*invD)))+8))
+		q1 := max(0, min(15, int(math.Round(float64(bv[j*2+1]*invD)))+8))
+		dstQ[j] = byte(q0 | (q1 << 4))
+	}
 }

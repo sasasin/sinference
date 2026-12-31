@@ -98,14 +98,34 @@ func isISAMethodName(name string) bool {
 	return true
 }
 
-func extractAsmMethods(asmFile string) ([]string, error) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, asmFile, nil, 0)
+func listGoFilesOrSingle(pathOrDir string) ([]string, error) {
+	info, err := os.Stat(pathOrDir)
 	if err != nil {
-		return nil, fmt.Errorf("parse %s: %w", asmFile, err)
+		return nil, fmt.Errorf("stat %s: %w", pathOrDir, err)
 	}
-	seen := make(map[string]bool)
-	var methods []string
+	if !info.IsDir() {
+		return []string{pathOrDir}, nil
+	}
+	entries, err := os.ReadDir(pathOrDir)
+	if err != nil {
+		return nil, fmt.Errorf("readdir %s: %w", pathOrDir, err)
+	}
+	var files []string
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+			continue
+		}
+		files = append(files, filepath.Join(pathOrDir, ent.Name()))
+	}
+	return files, nil
+}
+
+func collectAsmMethodsFromFile(fset *token.FileSet, filePath string, seen map[string]bool) ([]string, error) {
+	f, err := parser.ParseFile(fset, filePath, nil, 0)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", filePath, err)
+	}
+	var out []string
 	for _, decl := range f.Decls {
 		fd, ok := decl.(*ast.FuncDecl)
 		if !ok || fd.Recv == nil || len(fd.Recv.List) == 0 {
@@ -115,16 +135,32 @@ func extractAsmMethods(asmFile string) ([]string, error) {
 		if !ok {
 			continue
 		}
-		id, ok := se.X.(*ast.Ident)
-		if !ok || id.Name != "Asm" {
+		if id, ok := se.X.(*ast.Ident); !ok || id.Name != "Asm" {
 			continue
 		}
 		name := fd.Name.Name
-		if !isISAMethodName(name) || seen[name] {
-			continue
+		if isISAMethodName(name) && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
 		}
-		seen[name] = true
-		methods = append(methods, name)
+	}
+	return out, nil
+}
+
+func extractAsmMethods(pathOrDir string) ([]string, error) {
+	files, err := listGoFilesOrSingle(pathOrDir)
+	if err != nil {
+		return nil, err
+	}
+	fset := token.NewFileSet()
+	seen := make(map[string]bool)
+	var methods []string
+	for _, filePath := range files {
+		found, err := collectAsmMethodsFromFile(fset, filePath, seen)
+		if err != nil {
+			return nil, err
+		}
+		methods = append(methods, found...)
 	}
 	sort.Strings(methods)
 	return methods, nil
@@ -758,7 +794,7 @@ func scanProdEnvVars(repoRoot string) ([]ProdEnvUsage, int, error) {
 }
 
 func scanUnused(repoRoot string) (UnusedReport, error) {
-	asmPath := filepath.Join(repoRoot, "internal", "rdna4", "asm.go")
+	asmPath := filepath.Join(repoRoot, "internal", "rdna4")
 	methods, err := extractAsmMethods(asmPath)
 	if err != nil {
 		return UnusedReport{}, err
