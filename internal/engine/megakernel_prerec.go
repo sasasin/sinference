@@ -73,8 +73,8 @@ func (e *Engine) recordChain47PLE(cb *hsa.PM4Recorder, sess *SessionState, bt in
 		D: uint32(cfg.D), HasPrev: 5, DoNorm: 0, CPUMissAddr: e.scCPUMiss.Addr, MoEHdrAddr: e.mega.moeHdrBuf.Addr,
 	}
 	_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcFlush), uint64(uint32(unsafe.Sizeof(pcFlush))), hsa.D3(4, uint32(bt), 1))
-	e.cmdMatVecBatch(cb, pl.pleKey, e.scPLEEmb.Addr, e.scPLEKey.Addr, bt, 1.0, 0)
-	e.cmdMatVecBatch(cb, pl.pleValue, e.scPLEEmb.Addr, e.scPLEVal.Addr, bt, 1.0, 0)
+	e.cmdMatVecBatch(cb, pl.pleKey, e.scPLEEmb.Addr, e.scPLEKey.Addr, bt)
+	e.cmdMatVecBatch(cb, pl.pleValue, e.scPLEEmb.Addr, e.scPLEVal.Addr, bt)
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	pcPLE := isa.PLEBatchPushConst{
@@ -137,13 +137,13 @@ func (e *Engine) recordChain47QSALayer(cb *hsa.PM4Recorder, sess *SessionState, 
 	ks := sess.kvLayers[l]
 	e.cmdFusedHCRead(cb, fusedHCReadArgs{T: bt, normBDA: gl.hcAttnNorm, down: gl.hcAttnDown, up: gl.hcAttnUp, inj: gl.hcAttnInject, withInj: true, hasPrev: 5, espLayer: l - 1})
 	idxKDst := e.scIdxKRaw.Addr + uint64(qIdx)*uint64(MaxBatchT*cfg.IdxKeyDim*4)
-	e.cmdMatVecBatch(cb, gl.attnQ, e.scX.Addr, e.scQFull.Addr, bt, 1.0, 0)
-	e.cmdMatVecBatch(cb, gl.attnK, e.scX.Addr, e.scKCur.Addr, bt, 1.0, 0)
-	e.cmdMatVecBatch(cb, gl.attnV, e.scX.Addr, e.scVCur.Addr, bt, 1.0, 0)
+	e.cmdMatVecBatch(cb, gl.attnQ, e.scX.Addr, e.scQFull.Addr, bt)
+	e.cmdMatVecBatch(cb, gl.attnK, e.scX.Addr, e.scKCur.Addr, bt)
+	e.cmdMatVecBatch(cb, gl.attnV, e.scX.Addr, e.scVCur.Addr, bt)
 	if longCtxGPU {
-		e.cmdMatVecBatch(cb, gl.idxQProj, e.scX.Addr, e.scDecIdxQDev.Addr, bt, 1.0, 0)
+		e.cmdMatVecBatch(cb, gl.idxQProj, e.scX.Addr, e.scDecIdxQDev.Addr, bt)
 	}
-	e.cmdMatVecBatch(cb, gl.idxKProj, e.scX.Addr, idxKDst, bt, 1.0, 0)
+	e.cmdMatVecBatch(cb, gl.idxKProj, e.scX.Addr, idxKDst, bt)
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if e.kvQuant.IsSealKV() {
@@ -195,7 +195,7 @@ func (e *Engine) recordChain47QSALayer(cb *hsa.PM4Recorder, sess *SessionState, 
 		e.cmdQSAAttentionDecode(cb, &pcAttn, bt)
 		e.hsaCtx.RecordBarrierCompute(cb)
 	}
-	e.cmdMatVecBatch(cb, gl.attnOutput, e.scQSAOut.Addr, e.scPrevOut.Addr, bt, 1.0, 0)
+	e.cmdMatVecBatch(cb, gl.attnOutput, e.scQSAOut.Addr, e.scPrevOut.Addr, bt)
 	e.hsaCtx.RecordBarrierCompute(cb)
 	e.cmdFusedFFNPrep(cb, l, bt)
 	e.hsaCtx.RecordBarrierCompute(cb)
@@ -208,7 +208,7 @@ func (e *Engine) recordLMHeadOutput(cb *hsa.PM4Recorder, bt, mode int) {
 	}
 	switch {
 	case mode == 0 && e.scLogitsDev != nil && e.pipeArgmaxTop1S1 != nil && e.pipeArgmaxTop1S2 != nil:
-		e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogitsDev.Addr, bt, 1.0, 0)
+		e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogitsDev.Addr, bt)
 		e.hsaCtx.RecordBarrierCompute(cb)
 		vBytes := uint64(cfg.VocabSize) * 4
 		for t := range bt {
@@ -231,7 +231,7 @@ func (e *Engine) recordLMHeadOutput(cb *hsa.PM4Recorder, bt, mode int) {
 	case mode == 2 && e.scLogitsDev != nil && e.pipeSamplePenalty != nil && e.pipeSampleTopKS1 != nil && e.pipeSampleVerifyS2 != nil:
 		e.cmdGPUSampleVerify(cb, bt)
 	default:
-		e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogits.Addr, bt, 1.0, 0)
+		e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogits.Addr, bt)
 	}
 }
 
@@ -359,8 +359,8 @@ func (e *Engine) recordPreRecPLE(sess *SessionState, bt int, commit bool) error 
 			ESPFlagAddr: e.scESPFlag.Addr, D: uint32(cfg.D), HasPrev: hp, DoNorm: 0, CPUMissAddr: e.scCPUMiss.Addr,
 		}
 		_ = e.hsaCtx.RecordDispatch(cb, e.pipeHCNormBatch, unsafe.Pointer(&pcFlush), uint64(uint32(unsafe.Sizeof(pcFlush))), hsa.D3(4, uint32(bt), 1))
-		e.cmdMatVecBatch(cb, pl.pleKey, e.scPLEEmb.Addr, e.scPLEKey.Addr, bt, 1.0, 0)
-		e.cmdMatVecBatch(cb, pl.pleValue, e.scPLEEmb.Addr, e.scPLEVal.Addr, bt, 1.0, 0)
+		e.cmdMatVecBatch(cb, pl.pleKey, e.scPLEEmb.Addr, e.scPLEKey.Addr, bt)
+		e.cmdMatVecBatch(cb, pl.pleValue, e.scPLEEmb.Addr, e.scPLEVal.Addr, bt)
 		e.hsaCtx.RecordBarrierCompute(cb)
 		pcPLE := isa.PLEBatchPushConst{
 			RAddr: e.scR.Addr, KeyAddr: e.scPLEKey.Addr, ValAddr: e.scPLEVal.Addr,
@@ -398,10 +398,10 @@ func (e *Engine) recordPreRecQSALayer(sess *SessionState, l, bt, wm int) error {
 	e.hsaCtx.RecordBarrierCompute(cb)
 	e.cmdFusedHCRead(cb, fusedHCReadArgs{T: bt, normBDA: gl.hcAttnNorm, down: gl.hcAttnDown, up: gl.hcAttnUp, inj: gl.hcAttnInject, withInj: true, hasPrev: 1, addCPUMiss: wm == 1, espLayer: l - 1})
 	idxKDst := e.scIdxKRaw.Addr + uint64(qIdx)*uint64(MaxBatchT*cfg.IdxKeyDim*4)
-	e.cmdMatVecBatch(cb, gl.attnQ, e.scX.Addr, e.scQFull.Addr, bt, 1.0, 0)
-	e.cmdMatVecBatch(cb, gl.attnK, e.scX.Addr, e.scKCur.Addr, bt, 1.0, 0)
-	e.cmdMatVecBatch(cb, gl.attnV, e.scX.Addr, e.scVCur.Addr, bt, 1.0, 0)
-	e.cmdMatVecBatch(cb, gl.idxKProj, e.scX.Addr, idxKDst, bt, 1.0, 0)
+	e.cmdMatVecBatch(cb, gl.attnQ, e.scX.Addr, e.scQFull.Addr, bt)
+	e.cmdMatVecBatch(cb, gl.attnK, e.scX.Addr, e.scKCur.Addr, bt)
+	e.cmdMatVecBatch(cb, gl.attnV, e.scX.Addr, e.scVCur.Addr, bt)
+	e.cmdMatVecBatch(cb, gl.idxKProj, e.scX.Addr, idxKDst, bt)
 	e.hsaCtx.RecordBarrierCompute(cb)
 	pcQNorm := isa.QSANormRoPEKVBatchPushConst{
 		QFullAddr: e.scQFull.Addr, KInAddr: e.scKCur.Addr, VInAddr: e.scVCur.Addr,
@@ -427,7 +427,7 @@ func (e *Engine) recordPreRecQSALayer(sess *SessionState, l, bt, wm int) error {
 	}
 	e.cmdQSAAttentionDecode(cb, &pcAttn, bt)
 	e.hsaCtx.RecordBarrierCompute(cb)
-	e.cmdMatVecBatch(cb, gl.attnOutput, e.scQSAOut.Addr, e.scPrevOut.Addr, bt, 1.0, 0)
+	e.cmdMatVecBatch(cb, gl.attnOutput, e.scQSAOut.Addr, e.scPrevOut.Addr, bt)
 	e.hsaCtx.RecordBarrierCompute(cb)
 	e.cmdFusedFFNPrep(cb, l, bt)
 	e.hsaCtx.RecordBarrierCompute(cb)

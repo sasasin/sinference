@@ -50,7 +50,7 @@ func (e *Engine) recordFusedHCDown(cb *hsa.PM4Recorder, a fusedHCReadArgs, hp ui
 		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeHCWriteNormDown, unsafe.Pointer(&pcF), uint64(uint32(unsafe.Sizeof(pcF))), hsa.D3(64, 1, 1))
 		if fallbackInj {
 			e.hsaCtx.RecordBarrierCompute(cb)
-			e.cmdMatVecBatch(cb, a.inj, e.scXN.Addr, e.scPrevInj.Addr, a.T, 1.0, 0)
+			e.cmdMatVecBatch(cb, a.inj, e.scXN.Addr, e.scPrevInj.Addr, a.T)
 		}
 		e.hsaCtx.RecordBarrierCompute(cb)
 		return
@@ -74,7 +74,7 @@ func (e *Engine) recordFusedHCDown(cb *hsa.PM4Recorder, a fusedHCReadArgs, hp ui
 		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeHCDownSiLU[bt-1], unsafe.Pointer(&pcDn), uint64(uint32(unsafe.Sizeof(pcDn))), hsa.D3(uint32(cfg.HCLR), 1, 1))
 	}
 	if a.withInj {
-		e.cmdMatVecBatch(cb, a.inj, e.scXN.Addr, e.scPrevInj.Addr, a.T, 1.0, 0)
+		e.cmdMatVecBatch(cb, a.inj, e.scXN.Addr, e.scPrevInj.Addr, a.T)
 	}
 	e.hsaCtx.RecordBarrierCompute(cb)
 }
@@ -223,10 +223,10 @@ func (e *Engine) cmdMegaGDNPartAEx(cb *hsa.PM4Recorder, a megaGDNPartAArgs) {
 		updHist, commitMode = 0, 0
 		workStateBDA = e.scGDNWork.Addr
 	}
-	e.cmdMatVecBatch(cb, gl.attnQKV, e.scX.Addr, qkvDst, a.T, 1.0, 0)
-	e.cmdMatVecBatch(cb, gl.attnGate, e.scX.Addr, e.scZ.Addr, a.T, 1.0, 0)
-	e.cmdMatVecBatch(cb, gl.ssmAlpha, e.scX.Addr, e.scAlpha.Addr, a.T, 1.0, 0)
-	e.cmdMatVecBatch(cb, gl.ssmBeta, e.scX.Addr, e.scBeta.Addr, a.T, 1.0, 0)
+	e.cmdMatVecBatch(cb, gl.attnQKV, e.scX.Addr, qkvDst, a.T)
+	e.cmdMatVecBatch(cb, gl.attnGate, e.scX.Addr, e.scZ.Addr, a.T)
+	e.cmdMatVecBatch(cb, gl.ssmAlpha, e.scX.Addr, e.scAlpha.Addr, a.T)
+	e.cmdMatVecBatch(cb, gl.ssmBeta, e.scX.Addr, e.scBeta.Addr, a.T)
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	if ms.pipeGDNConvRec != nil {
@@ -239,7 +239,7 @@ func (e *Engine) cmdMegaGDNPartAEx(cb *hsa.PM4Recorder, a megaGDNPartAArgs) {
 		}
 		_ = e.hsaCtx.RecordDispatch(cb, ms.pipeGDNConvRec, unsafe.Pointer(&pcRec), uint64(uint32(unsafe.Sizeof(pcRec))), hsa.D3(uint32(cfg.SSMTimeRank), 1, 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
-		e.cmdMatVecBatch(cb, gl.ssmOut, e.scGDNOut.Addr, e.scPrevOut.Addr, a.T, 1.0, 0)
+		e.cmdMatVecBatch(cb, gl.ssmOut, e.scGDNOut.Addr, e.scPrevOut.Addr, a.T)
 		if a.commit {
 			pcConvCom := isa.GDNConvBatchPushConst{
 				QKVInAddr: qkvDst, HistAddr: a.st.gdnHistBufs[a.layer].Addr,
@@ -263,7 +263,7 @@ func (e *Engine) cmdMegaGDNPartAEx(cb *hsa.PM4Recorder, a megaGDNPartAArgs) {
 		}
 		_ = e.hsaCtx.RecordDispatch(cb, e.pipeGDNRecBatch, unsafe.Pointer(&pcRec), uint64(uint32(unsafe.Sizeof(pcRec))), hsa.D3(uint32(cfg.SSMTimeRank), 1, 1))
 		e.hsaCtx.RecordBarrierCompute(cb)
-		e.cmdMatVecBatch(cb, gl.ssmOut, e.scGDNOut.Addr, e.scPrevOut.Addr, a.T, 1.0, 0)
+		e.cmdMatVecBatch(cb, gl.ssmOut, e.scGDNOut.Addr, e.scPrevOut.Addr, a.T)
 		e.hsaCtx.RecordBarrierCompute(cb)
 	}
 	e.cmdFusedFFNPrep(cb, a.layer, a.T)
@@ -298,7 +298,7 @@ func (e *Engine) cmdGPURouterAndIndirectMoEEx(cb *hsa.PM4Recorder, l int, T int,
 	_ = e.hsaCtx.RecordDispatch(cb, rtrPipe, unsafe.Pointer(&pcRtr), uint64(uint32(unsafe.Sizeof(pcRtr))), hsa.D3(1, 1, 1))
 	e.hsaCtx.RecordBarrierIndirect(cb)
 
-	e.cmdMatVecBatch(cb, gl.ffnDownShexp, e.scShHid.Addr, e.scPrevOut.Addr, T, 1.0, 0)
+	e.cmdMatVecBatch(cb, gl.ffnDownShexp, e.scShHid.Addr, e.scPrevOut.Addr, T)
 	gU1, gU2 := e.lutForUniqGateUp(layerGateType)
 	dL1, dL2 := e.lutFor(layerDownType)
 	maxSlots := uint32(T * 10)

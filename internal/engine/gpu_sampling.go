@@ -149,7 +149,7 @@ func (e *Engine) readGPUSampleResult() speculative.VerifyResult {
 // cmdGPUSampleVerify records pure-VRAM LMHead + SamplePenalty + SampleTopKStage1 + SampleVerifyStage2
 // using constant grids and live GPUSampleParam BDA so pre-recorded CBs require zero re-recording.
 func (e *Engine) cmdGPUSampleVerify(cb *hsa.PM4Recorder, bt int) {
-	e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogitsDev.Addr, bt, 1.0, 0)
+	e.cmdMatVecBatch(cb, e.outputWeight, e.scX.Addr, e.scLogitsDev.Addr, bt)
 	e.hsaCtx.RecordBarrierCompute(cb)
 
 	pc := isa.GPUSamplePushConst{

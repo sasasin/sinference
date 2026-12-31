@@ -21,7 +21,6 @@ type funcBaseline struct {
 // fileLineBaselines records existing production files exceeding MaxFileLines.
 // Entries may not grow and must be removed once the file is brought within MaxFileLines.
 var fileLineBaselines = map[string]int{
-	"internal/engine/forward_batch.go":                2444,
 	"internal/engine/prefill_chunk.go":                5248,
 	"internal/isa/decode_fused_raw.go":                1169,
 	"internal/isa/decode_gdn_hc_raw.go":               1500,
@@ -51,10 +50,6 @@ var fileLineBaselines = map[string]int{
 // funcQualityBaselines records existing production functions exceeding any target limit.
 // Key format: "<slash-relative-path>::<FuncName>" or "<slash-relative-path>::(<Recv>).<Method>".
 var funcQualityBaselines = map[string]funcBaseline{
-	"internal/engine/forward_batch.go::(*Engine).CommitBatch":                                      {Lines: 105, Cyclo: 19, Cognit: 32, Depth: 3, Params: 2},
-	"internal/engine/forward_batch.go::(*Engine).cmdMatVecBatch":                                   {Lines: 125, Cyclo: 44, Cognit: 64, Depth: 4, Params: 7},
-	"internal/engine/forward_batch.go::(*Engine).forwardBatchCore":                                 {Lines: 1890, Cyclo: 488, Cognit: 1732, Depth: 9, Params: 9},
-	"internal/engine/forward_batch.go::(*Engine).recordHCReadBatch":                                {Lines: 39, Cyclo: 7, Cognit: 4, Depth: 1, Params: 10},
 	"internal/engine/prefill_chunk.go::(*Engine).PrefillChunk":                                     {Lines: 268, Cyclo: 100, Cognit: 171, Depth: 5, Params: 4},
 	"internal/engine/prefill_chunk.go::(*Engine).closePrefill":                                     {Lines: 70, Cyclo: 23, Cognit: 49, Depth: 3, Params: 0},
 	"internal/engine/prefill_chunk.go::(*Engine).cmdPrefillDenseFP16":                              {Lines: 30, Cyclo: 5, Cognit: 8, Depth: 3, Params: 7},
