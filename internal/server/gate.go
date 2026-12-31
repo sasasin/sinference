@@ -82,20 +82,8 @@ func (g *admissionGate) Acquire(ctx context.Context) (func(), error) {
 	if ctx != nil {
 		ctxDone = ctx.Done()
 	}
-	var timer *time.Timer
-	var timeoutCh <-chan time.Time
-	if g.queueTimeout > 0 {
-		timer = time.NewTimer(g.queueTimeout)
-		timeoutCh = timer.C
-		defer func() {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-		}()
-	}
+	timeoutCh, stopTimer := g.startQueueTimer()
+	defer stopTimer()
 
 	select {
 	case <-w.granted:
@@ -107,35 +95,41 @@ func (g *admissionGate) Acquire(ctx context.Context) (func(), error) {
 			}
 		}
 		return rel, nil
-
 	case <-ctxDone:
-		g.mu.Lock()
-		if w.done {
-			// Baton was already passed to w before we locked; forward it immediately.
-			g.releaseLocked()
-			g.mu.Unlock()
-			return nil, ctx.Err()
-		}
-		w.done = true
-		g.removeWaiterLocked(w)
-		g.mu.Unlock()
+		g.cancelWaiter(w)
 		return nil, ctx.Err()
-
 	case <-timeoutCh:
-		g.mu.Lock()
-		if w.done {
-			// Baton arrived right as timeout fired; forward it so the slot is never leaked.
-			g.releaseLocked()
-			g.mu.Unlock()
-			g.timedOut.Add(1)
-			return nil, errQueueTimeout
-		}
-		w.done = true
-		g.removeWaiterLocked(w)
-		g.mu.Unlock()
+		g.cancelWaiter(w)
 		g.timedOut.Add(1)
 		return nil, errQueueTimeout
 	}
+}
+
+func (g *admissionGate) startQueueTimer() (<-chan time.Time, func()) {
+	if g.queueTimeout <= 0 {
+		return nil, func() {}
+	}
+	timer := time.NewTimer(g.queueTimeout)
+	return timer.C, func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+}
+
+func (g *admissionGate) cancelWaiter(w *gateWaiter) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if w.done {
+		// Baton was already passed to w before we locked; forward it immediately.
+		g.releaseLocked()
+		return
+	}
+	w.done = true
+	g.removeWaiterLocked(w)
 }
 
 func (g *admissionGate) makeRelease() func() {

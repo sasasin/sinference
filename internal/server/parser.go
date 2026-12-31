@@ -142,55 +142,8 @@ func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
 	block = strings.TrimSpace(block)
 	// Format 1: Qwen3.8 XML: <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
 	if strings.HasPrefix(block, "<function=") {
-		after := block[len("<function="):]
-		before, after0, ok := strings.Cut(after, ">")
-		if !ok {
-			return ToolCall{}, false
-		}
-		name := strings.TrimSpace(before)
-		if !isValidToolName(name) {
-			return ToolCall{}, false
-		}
-		body := after0
-		if fEnd := strings.Index(body, "</function>"); fEnd >= 0 {
-			body = body[:fEnd]
-		}
-		args := make(map[string]any)
-		for {
-			pStart := strings.Index(body, "<parameter=")
-			if pStart < 0 {
-				break
-			}
-			pa := body[pStart+len("<parameter="):]
-			before0, after0, ok0 := strings.Cut(pa, ">")
-			if !ok0 {
-				break
-			}
-			pName := strings.TrimSpace(before0)
-			pRest := after0
-			before, after, ok := strings.Cut(pRest, "</parameter>")
-			if !ok {
-				break
-			}
-			pValRaw := strings.Trim(before, "\r\n")
-			// Try parsing JSON primitive/object/array; fall back to raw string
-			var parsed any
-			if err := json.Unmarshal([]byte(pValRaw), &parsed); err == nil {
-				args[pName] = parsed
-			} else {
-				args[pName] = pValRaw
-			}
-			body = after
-		}
-		b, _ := json.Marshal(args)
-		return ToolCall{
-			ID:        fmt.Sprintf("call_%d", idx+1),
-			Name:      name,
-			Arguments: args,
-			ArgsJSON:  string(b),
-		}, true
+		return parseXMLToolCallBlock(block, idx)
 	}
-
 	// Format 2: JSON fallback {"name": ..., "arguments": {...}}
 	var j struct {
 		Name      string         `json:"name"`
@@ -210,6 +163,56 @@ func parseToolCallBlock(block string, idx int) (ToolCall, bool) {
 		}, true
 	}
 	return ToolCall{}, false
+}
+
+func parseXMLToolCallBlock(block string, idx int) (ToolCall, bool) {
+	after := block[len("<function="):]
+	before, body, ok := strings.Cut(after, ">")
+	if !ok {
+		return ToolCall{}, false
+	}
+	name := strings.TrimSpace(before)
+	if !isValidToolName(name) {
+		return ToolCall{}, false
+	}
+	if fEnd := strings.Index(body, "</function>"); fEnd >= 0 {
+		body = body[:fEnd]
+	}
+	args := parseXMLToolParams(body)
+	b, _ := json.Marshal(args)
+	return ToolCall{
+		ID:        fmt.Sprintf("call_%d", idx+1),
+		Name:      name,
+		Arguments: args,
+		ArgsJSON:  string(b),
+	}, true
+}
+
+func parseXMLToolParams(body string) map[string]any {
+	args := make(map[string]any)
+	for {
+		pStart := strings.Index(body, "<parameter=")
+		if pStart < 0 {
+			break
+		}
+		pNameRaw, pRest, ok0 := strings.Cut(body[pStart+len("<parameter="):], ">")
+		if !ok0 {
+			break
+		}
+		pValStr, after, ok := strings.Cut(pRest, "</parameter>")
+		if !ok {
+			break
+		}
+		pValRaw := strings.Trim(pValStr, "\r\n")
+		var parsed any
+		if err := json.Unmarshal([]byte(pValRaw), &parsed); err == nil {
+			args[strings.TrimSpace(pNameRaw)] = parsed
+		} else {
+			args[strings.TrimSpace(pNameRaw)] = pValRaw
+		}
+		body = after
+	}
+	return args
 }
 
 // PromptSegment is a piece of a rendered ChatML prompt with explicit special-token parsing mode.
@@ -344,27 +347,19 @@ func hashPromptSegment(seg PromptSegment) uint64 {
 	return h
 }
 
-// Encode tokenizes segs bit-identically to EncodePromptSegments, reusing cached token slices
-// for any segment whose (Text, ParseSpecial) matches the previous request.
-func (c *PromptSegmentCache) Encode(tok *tokenizer.Tokenizer, segs []PromptSegment) []int32 {
-	if c == nil || tok == nil {
-		return EncodePromptSegments(tok, segs)
-	}
+func (c *PromptSegmentCache) snapshotFor(tok *tokenizer.Tokenizer) ([]cachedPromptSegment, map[uint64][]cachedPromptSegment) {
 	c.mu.Lock()
-	var prev []cachedPromptSegment
-	var byHash map[uint64][]cachedPromptSegment
+	defer c.mu.Unlock()
 	if c.tok == tok {
-		prev = c.prev
-		byHash = c.byHash
-	} else {
-		c.tok = tok
-		c.prev = nil
-		c.byHash = nil
+		return c.prev, c.byHash
 	}
-	c.mu.Unlock()
+	c.tok = tok
+	c.prev = nil
+	c.byHash = nil
+	return nil, nil
+}
 
-	nextSegs := make([]cachedPromptSegment, 0, len(segs))
-	nextMap := make(map[uint64][]cachedPromptSegment, len(segs))
+func estimateSegmentTokensCap(prev []cachedPromptSegment, segs []PromptSegment) int {
 	estCap := 0
 	for i, seg := range segs {
 		if seg.Text == "" {
@@ -376,45 +371,55 @@ func (c *PromptSegmentCache) Encode(tok *tokenizer.Tokenizer, segs []PromptSegme
 			estCap += len(seg.Text)/3 + 4
 		}
 	}
-	out := make([]int32, 0, estCap)
+	return estCap
+}
+
+func lookupCachedSegment(prev []cachedPromptSegment, byHash map[uint64][]cachedPromptSegment, idx int, seg PromptSegment, h uint64) ([]int32, bool) {
+	if idx < len(prev) && prev[idx].parseSpecial == seg.ParseSpecial && prev[idx].text == seg.Text {
+		return prev[idx].ids, true
+	}
+	for _, cand := range byHash[h] {
+		if cand.parseSpecial == seg.ParseSpecial && cand.text == seg.Text {
+			return cand.ids, true
+		}
+	}
+	return nil, false
+}
+
+func appendUniqueCachedSegment(m map[uint64][]cachedPromptSegment, h uint64, entry cachedPromptSegment) {
+	for _, ex := range m[h] {
+		if ex.parseSpecial == entry.parseSpecial && ex.text == entry.text {
+			return
+		}
+	}
+	m[h] = append(m[h], entry)
+}
+
+// Encode tokenizes segs bit-identically to EncodePromptSegments, reusing cached token slices
+// for any segment whose (Text, ParseSpecial) matches the previous request.
+func (c *PromptSegmentCache) Encode(tok *tokenizer.Tokenizer, segs []PromptSegment) []int32 {
+	if c == nil || tok == nil {
+		return EncodePromptSegments(tok, segs)
+	}
+	prev, byHash := c.snapshotFor(tok)
+	nextSegs := make([]cachedPromptSegment, 0, len(segs))
+	nextMap := make(map[uint64][]cachedPromptSegment, len(segs))
+	out := make([]int32, 0, estimateSegmentTokensCap(prev, segs))
 
 	idx := 0
 	for _, seg := range segs {
 		if seg.Text == "" {
 			continue
 		}
-		var ids []int32
-		hit := false
-		if idx < len(prev) && prev[idx].parseSpecial == seg.ParseSpecial && prev[idx].text == seg.Text {
-			ids = prev[idx].ids
-			hit = true
-		}
 		h := hashPromptSegment(seg)
-		if !hit && byHash != nil {
-			for _, cand := range byHash[h] {
-				if cand.parseSpecial == seg.ParseSpecial && cand.text == seg.Text {
-					ids = cand.ids
-					hit = true
-					break
-				}
-			}
-		}
+		ids, hit := lookupCachedSegment(prev, byHash, idx, seg, h)
 		if !hit {
 			ids = tok.Encode(seg.Text, seg.ParseSpecial)
 		}
 		out = append(out, ids...)
 		entry := cachedPromptSegment{text: seg.Text, parseSpecial: seg.ParseSpecial, ids: ids}
 		nextSegs = append(nextSegs, entry)
-		dup := false
-		for _, ex := range nextMap[h] {
-			if ex.parseSpecial == seg.ParseSpecial && ex.text == seg.Text {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			nextMap[h] = append(nextMap[h], entry)
-		}
+		appendUniqueCachedSegment(nextMap, h, entry)
 		idx++
 	}
 
@@ -443,46 +448,43 @@ func RenderChatMLWithOptions(msgs []ChatMessage, tools []any, enableThinking boo
 	return joinPromptSegments(RenderChatMLSegmentsWithOptions(msgs, tools, enableThinking, opts))
 }
 
-// RenderChatMLSegmentsWithOptions implements Shard 1 chat_template.jinja:
-//   - Merges leading system/developer messages
-//   - Optional reasoning_effort system guidance when enableThinking==true
-//   - Tool definitions + <IMPORTANT> XML tool-calling instructions
-//   - Historical assistant <think>\n...\n</think>\n\n preservation + historical XML tool_calls
-//   - Consecutive role=="tool" messages merged into a single <|im_start|>user\n<tool_response>... turn
-//   - Only template control tokens (and multimodal vision tokens in Parts) have ParseSpecial=true
-func RenderChatMLSegmentsWithOptions(msgs []ChatMessage, tools []any, enableThinking bool, opts ChatTemplateOptions) []PromptSegment {
+func splitSystemMessages(msgs []ChatMessage) (mergedSys string, nonSys []ChatMessage) {
 	var sysParts []string
-	var nonSys []ChatMessage
 	for _, m := range msgs {
-		if m.Role == "system" || m.Role == "developer" {
-			content := m.Content
-			if content == "" && len(m.Parts) > 0 {
-				content = joinPromptSegments(m.Parts)
-			}
-			if t := strings.TrimSpace(content); t != "" {
-				sysParts = append(sysParts, t)
-			}
-		} else {
+		if m.Role != "system" && m.Role != "developer" {
 			nonSys = append(nonSys, m)
+			continue
+		}
+		content := m.Content
+		if content == "" && len(m.Parts) > 0 {
+			content = joinPromptSegments(m.Parts)
+		}
+		if t := strings.TrimSpace(content); t != "" {
+			sysParts = append(sysParts, t)
 		}
 	}
-	mergedSys := strings.Join(sysParts, "\n")
+	return strings.Join(sysParts, "\n"), nonSys
+}
 
-	var reasoningInstr string
-	if enableThinking && opts.ReasoningEffort != "" {
-		eff := strings.ToLower(strings.TrimSpace(opts.ReasoningEffort))
-		if eff == "high" {
-			eff = "xhigh"
-		}
-		switch eff {
-		case "xhigh":
-			reasoningInstr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
-		case "low":
-			reasoningInstr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
-		}
+func reasoningEffortInstruction(enableThinking bool, opts ChatTemplateOptions) string {
+	if !enableThinking || opts.ReasoningEffort == "" {
+		return ""
 	}
+	eff := strings.ToLower(strings.TrimSpace(opts.ReasoningEffort))
+	if eff == "high" {
+		eff = "xhigh"
+	}
+	switch eff {
+	case "xhigh":
+		return "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+	case "low":
+		return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+	default:
+		return ""
+	}
+}
 
-	var b promptSegmentBuilder
+func renderSystemHeader(b *promptSegmentBuilder, tools []any, mergedSys, reasoningInstr string) {
 	if len(tools) > 0 {
 		b.addSpecial("<|im_start|>")
 		b.addText("system\n")
@@ -510,115 +512,143 @@ func RenderChatMLSegmentsWithOptions(msgs []ChatMessage, tools []any, enableThin
 		}
 		b.addSpecial("<|im_end|>")
 		b.addText("\n")
-	} else if mergedSys != "" || reasoningInstr != "" {
-		b.addSpecial("<|im_start|>")
-		b.addText("system\n")
-		if reasoningInstr != "" {
-			b.addText(reasoningInstr)
-			if mergedSys != "" {
-				b.addText("\n\n")
-			}
+		return
+	}
+	if mergedSys == "" && reasoningInstr == "" {
+		return
+	}
+	b.addSpecial("<|im_start|>")
+	b.addText("system\n")
+	if reasoningInstr != "" {
+		b.addText(reasoningInstr)
+		if mergedSys != "" {
+			b.addText("\n\n")
 		}
-		b.addText(mergedSys)
+	}
+	b.addText(mergedSys)
+	b.addSpecial("<|im_end|>")
+	b.addText("\n")
+}
+
+// Match Shard 1 chat_template.jinja lines 159-170: merge consecutive tool responses into ONE user turn!
+func renderToolTurn(b *promptSegmentBuilder, nonSys []ChatMessage, i int) {
+	if i == 0 || nonSys[i-1].Role != "tool" {
+		b.addSpecial("<|im_start|>")
+		b.addText("user")
+	}
+	m := nonSys[i]
+	b.addText("\n")
+	b.addSpecial("<tool_response>")
+	b.addText("\n")
+	if len(m.Parts) > 0 {
+		b.addParts(trimPromptSegments(m.Parts))
+	} else {
+		b.addText(strings.TrimSpace(m.Content))
+	}
+	b.addText("\n")
+	b.addSpecial("</tool_response>")
+	if i == len(nonSys)-1 || nonSys[i+1].Role != "tool" {
 		b.addSpecial("<|im_end|>")
 		b.addText("\n")
 	}
+}
 
-	for i := 0; i < len(nonSys); i++ {
-		m := nonSys[i]
-		role := m.Role
-		if role == "tool" {
-			// Match Shard 1 chat_template.jinja lines 159-170: merge consecutive tool responses into ONE user turn!
-			if i == 0 || nonSys[i-1].Role != "tool" {
-				b.addSpecial("<|im_start|>")
-				b.addText("user")
-			}
+func renderXMLToolCalls(b *promptSegmentBuilder, calls []ToolCall, hasContent bool) {
+	for ti, tc := range calls {
+		if ti == 0 && hasContent {
+			b.addText("\n\n")
+		} else if ti > 0 {
 			b.addText("\n")
-			b.addSpecial("<tool_response>")
+		}
+		b.addSpecial("<tool_call>")
+		b.addText("\n<function=")
+		b.addText(tc.Name)
+		b.addText(">\n")
+		renderXMLToolArgs(b, tc.Arguments)
+		b.addText("</function>\n")
+		b.addSpecial("</tool_call>")
+	}
+}
+
+func renderXMLToolArgs(b *promptSegmentBuilder, args map[string]any) {
+	if len(args) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(args))
+	for k := range args {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		b.addText("<parameter=")
+		b.addText(k)
+		b.addText(">\n")
+		if s, ok := args[k].(string); ok {
+			b.addText(s)
+		} else {
+			ab, _ := json.Marshal(args[k])
+			b.addText(string(ab))
+		}
+		b.addText("\n</parameter>\n")
+	}
+}
+
+// Match Shard 1 chat_template.jinja line 120: preserve <think>\n...\n</think>\n\n so multi-turn prefix cache matches!
+func renderAssistantTurn(b *promptSegmentBuilder, m ChatMessage) {
+	b.addSpecial("<|im_start|>")
+	b.addText("assistant\n")
+	b.addSpecial("<think>")
+	b.addText("\n")
+	if rc := strings.TrimSpace(m.ReasoningContent); rc != "" {
+		b.addText(rc)
+	}
+	b.addText("\n")
+	b.addSpecial("</think>")
+	b.addText("\n\n")
+	contentTrim := strings.TrimSpace(m.Content)
+	if contentTrim == "" && len(m.Parts) > 0 {
+		trimmedParts := trimPromptSegments(m.Parts)
+		contentTrim = strings.TrimSpace(joinPromptSegments(trimmedParts))
+		b.addParts(trimmedParts)
+	} else {
+		b.addText(contentTrim)
+	}
+	renderXMLToolCalls(b, m.ToolCalls, contentTrim != "")
+	b.addSpecial("<|im_end|>")
+	b.addText("\n")
+}
+
+// RenderChatMLSegmentsWithOptions implements Shard 1 chat_template.jinja:
+//   - Merges leading system/developer messages
+//   - Optional reasoning_effort system guidance when enableThinking==true
+//   - Tool definitions + <IMPORTANT> XML tool-calling instructions
+//   - Historical assistant <think>\n...\n</think>\n\n preservation + historical XML tool_calls
+//   - Consecutive role=="tool" messages merged into a single <|im_start|>user\n<tool_response>... turn
+//   - Only template control tokens (and multimodal vision tokens in Parts) have ParseSpecial=true
+func RenderChatMLSegmentsWithOptions(msgs []ChatMessage, tools []any, enableThinking bool, opts ChatTemplateOptions) []PromptSegment {
+	mergedSys, nonSys := splitSystemMessages(msgs)
+	reasoningInstr := reasoningEffortInstruction(enableThinking, opts)
+	var b promptSegmentBuilder
+	renderSystemHeader(&b, tools, mergedSys, reasoningInstr)
+
+	for i, m := range nonSys {
+		switch m.Role {
+		case "tool":
+			renderToolTurn(&b, nonSys, i)
+		case "assistant":
+			renderAssistantTurn(&b, m)
+		default:
+			b.addSpecial("<|im_start|>")
+			b.addText(m.Role)
 			b.addText("\n")
 			if len(m.Parts) > 0 {
-				b.addParts(trimPromptSegments(m.Parts))
+				b.addParts(m.Parts)
 			} else {
-				b.addText(strings.TrimSpace(m.Content))
-			}
-			b.addText("\n")
-			b.addSpecial("</tool_response>")
-			if i == len(nonSys)-1 || nonSys[i+1].Role != "tool" {
-				b.addSpecial("<|im_end|>")
-				b.addText("\n")
-			}
-			continue
-		}
-		if role == "assistant" {
-			// Match Shard 1 chat_template.jinja line 120: preserve <think>\n...\n</think>\n\n so multi-turn prefix cache matches!
-			b.addSpecial("<|im_start|>")
-			b.addText("assistant\n")
-			b.addSpecial("<think>")
-			b.addText("\n")
-			if rc := strings.TrimSpace(m.ReasoningContent); rc != "" {
-				b.addText(rc)
-			}
-			b.addText("\n")
-			b.addSpecial("</think>")
-			b.addText("\n\n")
-			contentTrim := strings.TrimSpace(m.Content)
-			if contentTrim == "" && len(m.Parts) > 0 {
-				trimmedParts := trimPromptSegments(m.Parts)
-				contentTrim = strings.TrimSpace(joinPromptSegments(trimmedParts))
-				b.addParts(trimmedParts)
-			} else {
-				b.addText(contentTrim)
-			}
-			// Match Shard 1 lines 124-157: serialize historical tool_calls as Qwen3.8 XML
-			for ti, tc := range m.ToolCalls {
-				if ti == 0 {
-					if contentTrim != "" {
-						b.addText("\n\n")
-					}
-				} else {
-					b.addText("\n")
-				}
-				b.addSpecial("<tool_call>")
-				b.addText("\n<function=")
-				b.addText(tc.Name)
-				b.addText(">\n")
-				if len(tc.Arguments) > 0 {
-					keys := make([]string, 0, len(tc.Arguments))
-					for k := range tc.Arguments {
-						keys = append(keys, k)
-					}
-					sort.Strings(keys)
-					for _, k := range keys {
-						v := tc.Arguments[k]
-						b.addText("<parameter=")
-						b.addText(k)
-						b.addText(">\n")
-						if s, ok := v.(string); ok {
-							b.addText(s)
-						} else {
-							ab, _ := json.Marshal(v)
-							b.addText(string(ab))
-						}
-						b.addText("\n</parameter>\n")
-					}
-				}
-				b.addText("</function>\n")
-				b.addSpecial("</tool_call>")
+				b.addText(m.Content)
 			}
 			b.addSpecial("<|im_end|>")
 			b.addText("\n")
-			continue
 		}
-		b.addSpecial("<|im_start|>")
-		b.addText(role)
-		b.addText("\n")
-		if len(m.Parts) > 0 {
-			b.addParts(m.Parts)
-		} else {
-			b.addText(m.Content)
-		}
-		b.addSpecial("<|im_end|>")
-		b.addText("\n")
 	}
 
 	b.addSpecial("<|im_start|>")
