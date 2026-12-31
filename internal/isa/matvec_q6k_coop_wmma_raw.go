@@ -266,7 +266,7 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 		a.SAddCoCiU32(sCurXHi, sCurXHi, rdna4.SImm(0))
 
 		// 2. Decode Q6_K directly from vQL/vQH/vScRaw/vD (pre-swizzled 1-VGPR scales!) & store packed FP16 to smemW
-		scR := uint32(vScRaw + h)
+		scR := vScRaw + h
 		a.VBfeI32(vSc+0, rdna4.VReg(scR), rdna4.SImm(0), rdna4.SImm(8))
 		a.VBfeI32(vSc+1, rdna4.VReg(scR), rdna4.SImm(8), rdna4.SImm(8))
 		a.VBfeI32(vSc+2, rdna4.VReg(scR), rdna4.SImm(16), rdna4.SImm(8))
@@ -277,9 +277,9 @@ func BuildMatVecQ6KCoopWMMARawSpec(name string, rowsPerWG uint32) rdna4.KernelSp
 		a.VDualMulF32(vSc+0, rdna4.VReg(vD), vSc+0, vSc+1, rdna4.VReg(vD), vSc+1)
 		a.VDualMulF32(vSc+2, rdna4.VReg(vD), vSc+2, vSc+3, rdna4.VReg(vD), vSc+3)
 
-		ql0R := uint32(vQL + h*2 + 0)
-		ql32R := uint32(vQL + h*2 + 1)
-		qhR := uint32(vQH + h)
+		ql0R := vQL + h*2 + 0
+		ql32R := vQL + h*2 + 1
+		qhR := vQH + h
 		for quad := range uint32(4) {
 			qlReg := ql0R
 			if quad&1 == 1 {

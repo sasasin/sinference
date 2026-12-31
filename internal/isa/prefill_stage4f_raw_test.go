@@ -130,7 +130,8 @@ func TestPrefillStage4FRawVsIR(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if tc.flags&4 != 0 {
+			switch {
+			case tc.flags&4 != 0:
 				uIR := unsafe.Slice((*uint16)(bYIR.Ptr), tc.M*tc.N)
 				uRaw := unsafe.Slice((*uint16)(bYRaw.Ptr), tc.M*tc.N)
 				var maxD float64
@@ -144,7 +145,8 @@ func TestPrefillStage4FRawVsIR(t *testing.T) {
 					t.Errorf("%s: F16 maxDiff=%g > 1e-3", tc.name, maxD)
 				}
 				t.Logf("GemmFP16[%s]: F16 maxDiff=%g", tc.name, maxD)
-			} else if tc.flags&32 != 0 {
+
+			case tc.flags&32 != 0:
 				var maxD float64
 				for i := uint32(0); i < tc.M*48; i++ {
 					if d := math.Abs(float64(yIR[i] - yRaw[i])); d > maxD {
@@ -158,7 +160,8 @@ func TestPrefillStage4FRawVsIR(t *testing.T) {
 					t.Errorf("%s: Split48 maxDiff=%g > 1e-5", tc.name, maxD)
 				}
 				t.Logf("GemmFP16[%s]: Split48 maxDiff=%g", tc.name, maxD)
-			} else {
+
+			default:
 				var maxD float64
 				for i := uint32(0); i < tc.M*tc.N; i++ {
 					if d := math.Abs(float64(yIR[i] - yRaw[i])); d > maxD {
@@ -169,6 +172,7 @@ func TestPrefillStage4FRawVsIR(t *testing.T) {
 					t.Errorf("%s: F32 maxDiff=%g > 1e-4", tc.name, maxD)
 				}
 				t.Logf("GemmFP16[%s]: F32 maxDiff=%g", tc.name, maxD)
+
 			}
 		}
 	})

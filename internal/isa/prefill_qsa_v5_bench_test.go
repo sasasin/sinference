@@ -530,7 +530,7 @@ func TestBenchQSAPrefillAttnV5(t *testing.T) {
 		}
 		const iters = 5
 		var sumMs float64
-		var minMs float64 = 1e9
+		minMs := 1e9
 		for range iters {
 			rec.Reset()
 			_ = rec.DispatchDirectArgs(k, 256, 1, 1, 2, T, 1, unsafe.Pointer(&pc), uint64(unsafe.Sizeof(pc)))

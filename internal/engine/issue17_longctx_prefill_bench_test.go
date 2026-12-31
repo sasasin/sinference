@@ -60,7 +60,7 @@ func TestIssue17LongCtxPrefillProfileBench(t *testing.T) {
 	}
 	var sb strings.Builder
 	for i := range 600 {
-		sb.WriteString(fmt.Sprintf("[Doc %04d] ", i))
+		fmt.Fprintf(&sb, "[Doc %04d] ", i)
 		sb.WriteString(paragraphs[i%len(paragraphs)])
 	}
 	baseToks := eng.Tokenizer.Encode(sb.String(), true)

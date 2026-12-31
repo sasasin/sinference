@@ -107,12 +107,16 @@ func cmdGate(args []string) (int, error) {
 		return 2, fmt.Errorf("cannot combine --fast, --env-check, and --full")
 	}
 	tier := "standard"
-	if *fast {
+	switch {
+	case *fast:
 		tier = "fast"
-	} else if *envCheck {
+
+	case *envCheck:
 		tier = "env-check"
-	} else if *full {
+
+	case *full:
 		tier = "full"
+
 	}
 	steps, err := buildGatePlan(GateOptions{
 		Tier: tier,
@@ -179,7 +183,9 @@ func cmdAll(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	steps := append(gateSteps, benchSteps...)
+	steps := make([]Step, 0, len(gateSteps)+len(benchSteps))
+	steps = append(steps, gateSteps...)
+	steps = append(steps, benchSteps...)
 	mode := "all-clean"
 	if *prof {
 		mode = "all-prof"

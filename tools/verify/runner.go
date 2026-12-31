@@ -97,7 +97,7 @@ func releaseLock(f *os.File) {
 
 func collectEnvMeta(repoRoot string) (commit, branch string, dirty bool, powerCap, powerDef, rocmVer string) {
 	gitOut := func(args ...string) string {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(context.Background(), "git", args...)
 		cmd.Dir = repoRoot
 		b, err := cmd.Output()
 		if err != nil {

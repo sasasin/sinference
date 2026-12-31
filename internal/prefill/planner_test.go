@@ -330,12 +330,16 @@ func TestReBARExpertRingDualSDMAR9700(t *testing.T) {
 		if bSig0[h], err = ctx.CreateSignal(0); err != nil {
 			t.Fatal(err)
 		}
-		defer bSig0[h].Destroy()
 		if bSig1[h], err = ctx.CreateSignal(0); err != nil {
 			t.Fatal(err)
 		}
-		defer bSig1[h].Destroy()
 	}
+	defer func() {
+		for h := range 2 {
+			bSig0[h].Destroy()
+			bSig1[h].Destroy()
+		}
+	}()
 
 	runBounce := func(halfSlots int) error {
 		halfBytes := uint64(halfSlots) * expSpan

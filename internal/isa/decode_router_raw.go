@@ -301,22 +301,28 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 	maxT := batchT
 	localX := uint32(128)
 	numWaves := uint32(4)
-	if batchT <= 0 {
+	switch {
+	case batchT <= 0:
 		maxT = 16
 		localX = 256
 		numWaves = 8
-	} else if batchT == 5 {
+
+	case batchT == 5:
 		localX = 160
 		numWaves = 5
-	} else if batchT == 6 {
+
+	case batchT == 6:
 		localX = 192
 		numWaves = 6
-	} else if batchT == 7 {
+
+	case batchT == 7:
 		localX = 224
 		numWaves = 7
-	} else if batchT == 8 {
+
+	case batchT == 8:
 		localX = 256
 		numWaves = 8
+
 	}
 	maxSlots := uint32(maxT * 10)
 	dedupWaves := (maxSlots + 31) / 32
@@ -677,9 +683,7 @@ func BuildGPURouterPlanRawSpec(batchT int) rdna4.KernelSpec {
 	a.DSStoreB32(vOff, vT0, ldsShSc)
 	a.SMovB32(rdna4.RegExecLo, sSaveExec)
 
-	if batchT >= 1 && batchT <= 8 {
-		// One token per wave for batchT <= 8
-	} else {
+	if batchT < 1 || batchT > 8 {
 		a.SAddCoU32(sLoop0, sLoop0, rdna4.SImm(numWaves))
 		a.SCmpLtU32(sLoop0, sDynT)
 		a.SCBranchSCC1("step1_tok_loop")

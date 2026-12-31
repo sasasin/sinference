@@ -60,20 +60,20 @@ func TestIssue39LongCtxCoarseFineQualityAndKL(t *testing.T) {
 		ct := cities[rng.Intn(len(cities))]
 		switch i % 5 {
 		case 0:
-			sb.WriteString(fmt.Sprintf("Report #%05d (%s lab, %s): Researchers %s %d samples of %s telemetry, observing variance %.4f and throughput %.1f units/sec across node-%03d.\n",
-				i, tp, ct, vb, 100+rng.Intn(9900), topics[rng.Intn(len(topics))], rng.Float64()*5.0, 500+rng.Float64()*8000, rng.Intn(512)))
+			fmt.Fprintf(&sb, "Report #%05d (%s lab, %s): Researchers %s %d samples of %s telemetry, observing variance %.4f and throughput %.1f units/sec across node-%03d.\n",
+				i, tp, ct, vb, 100+rng.Intn(9900), topics[rng.Intn(len(topics))], rng.Float64()*5.0, 500+rng.Float64()*8000, rng.Intn(512))
 		case 1:
-			sb.WriteString(fmt.Sprintf("記録 %05d [%s]: 研究チームは %s の領域において %d 件の計測値を%s、誤差率 %.3f%% とレイテンシ %.2f ms を確認した（拠点: %s）。\n",
-				i, jpTopics[rng.Intn(len(jpTopics))], jpTopics[rng.Intn(len(jpTopics))], 50+rng.Intn(5000), jpActions[rng.Intn(len(jpActions))], rng.Float64()*2.0, 1.0+rng.Float64()*40.0, ct))
+			fmt.Fprintf(&sb, "記録 %05d [%s]: 研究チームは %s の領域において %d 件の計測値を%s、誤差率 %.3f%% とレイテンシ %.2f ms を確認した（拠点: %s）。\n",
+				i, jpTopics[rng.Intn(len(jpTopics))], jpTopics[rng.Intn(len(jpTopics))], 50+rng.Intn(5000), jpActions[rng.Intn(len(jpActions))], rng.Float64()*2.0, 1.0+rng.Float64()*40.0, ct)
 		case 2:
-			sb.WriteString(fmt.Sprintf("func process_%s_%d(buf []float32, stride int) float64 { acc := %.4f; for k := %d; k < len(buf); k += stride { acc += float64(buf[k]) * %.5f }; return acc }\n",
-				tp, i, rng.Float64(), rng.Intn(16), rng.Float64()))
+			fmt.Fprintf(&sb, "func process_%s_%d(buf []float32, stride int) float64 { acc := %.4f; for k := %d; k < len(buf); k += stride { acc += float64(buf[k]) * %.5f }; return acc }\n",
+				tp, i, rng.Float64(), rng.Intn(16), rng.Float64())
 		case 3:
-			sb.WriteString(fmt.Sprintf(`{"id":%d,"domain":"%s","city":"%s","score":%.5f,"latency_us":%d,"ok":%v,"hash":"%08x"}`+"\n",
-				i, tp, ct, rng.Float64()*100, 100+rng.Intn(50000), rng.Intn(10) > 0, rng.Uint32()))
+			fmt.Fprintf(&sb, `{"id":%d,"domain":"%s","city":"%s","score":%.5f,"latency_us":%d,"ok":%v,"hash":"%08x"}`+"\n",
+				i, tp, ct, rng.Float64()*100, 100+rng.Intn(50000), rng.Intn(10) > 0, rng.Uint32())
 		case 4:
-			sb.WriteString(fmt.Sprintf("Memo %05d: During the %s review in %s, team lead #%d %s the %s schedule; budget delta was %+d credits with confidence %.2f.\n",
-				i, tp, ct, rng.Intn(99), vb, topics[rng.Intn(len(topics))], rng.Intn(20000)-10000, 0.5+rng.Float64()*0.5))
+			fmt.Fprintf(&sb, "Memo %05d: During the %s review in %s, team lead #%d %s the %s schedule; budget delta was %+d credits with confidence %.2f.\n",
+				i, tp, ct, rng.Intn(99), vb, topics[rng.Intn(len(topics))], rng.Intn(20000)-10000, 0.5+rng.Float64()*0.5)
 		}
 	}
 	sb.WriteString("\nQuestion: What is the exact deep-space beacon authorization code stored in Deck 12? Reply with ONLY the code.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n")

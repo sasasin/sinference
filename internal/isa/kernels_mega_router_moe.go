@@ -87,22 +87,28 @@ func GPURouterPlanIRSpec(batchT int) rdna4.KernelSpec {
 	maxT := batchT
 	localX := uint32(128)
 	numWaves := uint32(4)
-	if batchT <= 0 {
+	switch {
+	case batchT <= 0:
 		maxT = 16
 		localX = 256
 		numWaves = 8
-	} else if batchT == 5 {
+
+	case batchT == 5:
 		localX = 160
 		numWaves = 5
-	} else if batchT == 6 {
+
+	case batchT == 6:
 		localX = 192
 		numWaves = 6
-	} else if batchT == 7 {
+
+	case batchT == 7:
 		localX = 224
 		numWaves = 7
-	} else if batchT == 8 {
+
+	case batchT == 8:
 		localX = 256
 		numWaves = 8
+
 	}
 	maxSlots := uint32(maxT * 10)
 	logWaves := min(uint32(maxT), numWaves)

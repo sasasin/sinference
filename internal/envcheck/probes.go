@@ -97,7 +97,7 @@ func ProbeMadviseEffects() ProbeResult {
 		res.Duration = time.Since(t0)
 		return res
 	}
-	var dropKB int64 = int64(rssBefore) - int64(rssAfter)
+	dropKB := int64(rssBefore) - int64(rssAfter)
 
 	// Measure MADV_HUGEPAGE allocation side effect (informational on fragmented/never hosts).
 	hugeNote := "thp=unknown"

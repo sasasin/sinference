@@ -779,10 +779,8 @@ func (e *Engine) ensureKVPrefillStage(needPages int) bool {
 		if capP <= e.kvPfStageCapP && e.kvPfStageK != nil {
 			return true
 		}
-	} else {
-		if freeVRAM+oldBytes < uint64(capP)*pageBytes+minHeadroom {
-			return false
-		}
+	} else if freeVRAM+oldBytes < uint64(capP)*pageBytes+minHeadroom {
+		return false
 	}
 	_ = e.waitKVPrefetch()
 	e.freeKVPrefillStage()
@@ -931,108 +929,6 @@ func (e *Engine) stageMissPagesToVRAM(st *SessionState, l int, logPages []int32,
 		return nil
 	}
 	return e.hsaCtx.WaitTimeline(e.kvSem, sig, math.MaxUint64)
-}
-
-// prefetchNextQSALayerAsync schedules Queue 2 async DMA of upcoming QSA layer's SysRAM GTT prefix [0..pStart-1]
-// into the shared single-layer DEVICE_LOCAL GDDR6 staging buffer while Queue 0 executes the 3 preceding GDN layers!
-// (~5.3 ms DMA at 146K hidden completely inside ~140 ms of GDN compute -> 0.00 ms stall, 640 GB/s GDDR6 Attention, Spec §5.3 #3!)
-func (e *Engine) prefetchNextQSALayerAsync(st *SessionState, qsaLayer int, basePos, T int) {
-	if qsaLayer < 0 || qsaLayer >= e.Cfg.BlockCount || !e.layers[qsaLayer].isQSA {
-		return
-	}
-	if basePos+T <= st.residentCells {
-		e.kvPfStageLayer = -1
-		e.kvPfStageReadyP = 0
-		return
-	}
-	pStart := basePos / 4
-	ks := st.kvLayers[qsaLayer]
-	if ks == nil || ks.sysSegCount == 0 || pStart <= 0 || pStart > ks.touchedPages {
-		e.kvPfStageLayer = -1
-		e.kvPfStageReadyP = 0
-		return
-	}
-	// Stage all prefix pages [0..pStart-1] into shared single-layer GDDR6 buffer asynchronously on Queue 2!
-	if !e.ensureKVPrefillStage(pStart) {
-		e.kvPfStageLayer = -1
-		e.kvPfStageReadyP = 0
-		return
-	}
-	if err := e.waitKVPrefetch(); err != nil {
-		return
-	}
-	lay := ks.layout
-	e.hsaCtx.BeginCmd(e.kvCB)
-	// Throttle Queue 2 async DMA with NT CopyVec4 so it finishes well within the 3-GDN-layer window (~135 ms)
-	// with zero L2$ pollution for Queue 0 GDN/MoE: 4 WGs up to 256K (~6% of CUs), 8 WGs above 256K (~12.5% of CUs)
-	// so 512K..1M (~520..1040 MiB) stays 100% overlapped!
-	copyWGs := uint32(4)
-	if pStart > 65536 {
-		copyWGs = 8
-	}
-	for s := 0; s*isa.KVSysSegPages < pStart && s < ks.sysSegCount; s++ {
-		seg := &ks.sysSegs[s]
-		segOffP := uint64(s * isa.KVSysSegPages)
-		cntP := min(uint64(pStart)-segOffP, isa.KVSysSegPages)
-		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaK, e.kvPfStageK.Addr+segOffP*lay.kBytes, cntP*lay.kBytes, copyWGs)
-		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaV, e.kvPfStageV.Addr+segOffP*lay.vBytes, cntP*lay.vBytes, copyWGs)
-		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaKSc, e.kvPfStageKSc.Addr+segOffP*lay.kScBytes, cntP*lay.kScBytes, copyWGs)
-		e.cmdCopyBytesMaxWGs(e.kvCB, seg.bdaVSc, e.kvPfStageVSc.Addr+segOffP*lay.vScBytes, cntP*lay.vScBytes, copyWGs)
-	}
-	if err := e.hsaCtx.EndCmd(e.kvCB); err != nil {
-		return
-	}
-	e.kvSemSeq++
-	sig := e.kvSemSeq
-	if err := e.hsaCtx.SubmitTimeline(e.kvQueue, e.kvCB, nil, 0, e.kvSem, sig); err != nil {
-		return
-	}
-	e.kvPrefetchSig = sig
-	e.kvPrefetchLayer = qsaLayer
-	e.kvPfStageLayer = qsaLayer
-	e.kvPfStageReadyP = pStart
-}
-
-// cmdCompactEvictedKVPass compacts the UsedBits bitmask [0..pStart-1] (minus optional SkipBits)
-// into unique evicted logical pages (pageToSlot[p] == 0xFFFFFFFF), assigns compact GDDR6 stage slots
-// when compact INT8 staging is active, and writes VkDispatchIndirectCommand {min(U, maxWGs), 1, 1} + U at [3].
-func (e *Engine) cmdCompactEvictedKVPass(cb *hsa.PM4Recorder, st *SessionState, l, pStart int, usedBitsBDA, skipBitsBDA, baseSlotPtr uint64, logPagesBuf, indBuf *hsa.Buffer, maxWGs uint32, recordProf bool) {
-	e.cmdCompactEvictedKVPassRef(cb, st, l, pStart, usedBitsBDA, skipBitsBDA, baseSlotPtr, logPagesBuf, indBuf, maxWGs, 0, 0, recordProf)
-}
-
-func (e *Engine) cmdCompactEvictedKVPassRef(cb *hsa.PM4Recorder, st *SessionState, l, pStart int, usedBitsBDA, skipBitsBDA, baseSlotPtr uint64, logPagesBuf, indBuf *hsa.Buffer, maxWGs, minRefs uint32, refCntBDA uint64, recordProf bool) {
-	ks := st.kvLayers[l]
-	if recordProf && e.GPUProf != nil {
-		e.GPUProf.SetScope("Prefill/QSA_KVStage", l)
-	}
-	var p2StageBDA uint64
-	var stageCap uint32
-	if e.kvQuant == KVQuantINT8 && e.kvSelPageToStage != nil {
-		p2StageBDA = e.kvSelPageToStage.Addr
-		stageCap = uint32(e.kvPfStageActiveCapP)
-	}
-	nWords := (pStart + 31) / 32
-	numWGs := max(uint32((nWords+255)/256), 1)
-	if numWGs > 32 {
-		numWGs = 32
-	}
-	pcCmp := isa.KVCompactEvictedPushConst{
-		UsedBitsAddr:    usedBitsBDA,
-		PageToSlotAddr:  ks.pageToSlotBuf.Addr,
-		OutLogPages:     logPagesBuf.Addr,
-		IndirectCmd:     indBuf.Addr,
-		PStart:          uint32(pStart),
-		MaxWGs:          maxWGs,
-		SkipBitsAddr:    skipBitsBDA,
-		PageToStageAddr: p2StageBDA,
-		BaseSlotPtr:     baseSlotPtr,
-		StageCapP:       stageCap,
-		MinRefs:         minRefs,
-		RefCntAddr:      refCntBDA,
-		NumWGs:          numWGs,
-	}
-	_ = e.hsaCtx.RecordDispatch(cb, e.pipeKVCompactEvicted, unsafe.Pointer(&pcCmp), uint64(uint32(unsafe.Sizeof(pcCmp))), numWGs, 1, 1)
-	e.hsaCtx.RecordBarrierIndirect(cb)
 }
 
 // cmdScatterCompactedKVPassLinear scatters compacted evicted pages directly to linear slots [0..U-1] in target stage

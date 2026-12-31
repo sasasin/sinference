@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os/exec"
 	"strings"
 )
@@ -61,7 +62,7 @@ func parseLLVMMCOutput(inst, stdout, stderr string, runErr error) CheckISAResult
 func checkISAInstructions(llvmMC string, lines []string) ([]CheckISAResult, error) {
 	results := make([]CheckISAResult, 0, len(lines))
 	for _, inst := range lines {
-		cmd := exec.Command(llvmMC, "-arch=amdgcn", "-mcpu=gfx1201", "-show-encoding")
+		cmd := exec.CommandContext(context.Background(), llvmMC, "-arch=amdgcn", "-mcpu=gfx1201", "-show-encoding")
 		cmd.Stdin = strings.NewReader(inst + "\n")
 		var outBuf, errBuf bytes.Buffer
 		cmd.Stdout = &outBuf

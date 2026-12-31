@@ -163,7 +163,7 @@ func TestPhase18ESPAddModeSingleLayerAndMultiVector(t *testing.T) {
 			topDec = i
 		}
 	}
-	var maxL float64 = -1e30
+	var maxL = -1e30
 	for _, v := range lgDec {
 		if float64(v) > maxL {
 			maxL = float64(v)

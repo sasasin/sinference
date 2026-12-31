@@ -28,7 +28,7 @@ func (c *Context) SetIndirectGate(buf *Buffer, alloc func(gx, gy, gz uint32) uin
 // Queue returns (creating lazily) the hardware AQL queue for logical index qIdx (0..7).
 func (c *Context) Queue(qIdx uint32) (*Queue, error) {
 	if qIdx >= uint32(len(c.queues)) {
-		qIdx = qIdx % uint32(len(c.queues))
+		qIdx %= uint32(len(c.queues))
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

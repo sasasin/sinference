@@ -328,7 +328,8 @@ func groupedFusedMoEGateUpS8V2Spec(gType gguf.TensorType, quantBlk int, mTile in
 				kb.StoreShared(smemXSc, lid, sc)
 			})
 			var iq2sBlkAddr, iq2sIsOdd, iq2sQh0, iq2sQh1, iq2sSc0, iq2sSc1, m256BOff16, m256Qh16, m256Sc16 ir.Val
-			if gType == gguf.TypeIQ2_S && !isM256 {
+			switch {
+			case gType == gguf.TypeIQ2_S && !isM256:
 				pairU32 := kb.IMul(kb.Shr(b256, kb.C1), c41)
 				iq2sIsOdd = kb.INe(kb.BitAnd(b256, kb.C1), kb.C0)
 				uOffBase := kb.IAdd(pairU32, kb.Select(iq2sIsOdd, c20, kb.C0))
@@ -351,7 +352,8 @@ func groupedFusedMoEGateUpS8V2Spec(gType gguf.TensorType, quantBlk int, mTile in
 				iq2sQh1 = kb.Select(isScW, m1, m1Oth)
 				iq2sSc0 = kb.Select(isScW, m0Oth, m0)
 				iq2sSc1 = kb.Select(isScW, m1Oth, m1)
-			} else if gType == gguf.TypeIQ2_XXS && !isM256 {
+
+			case gType == gguf.TypeIQ2_XXS && !isM256:
 				pairU32 := kb.IMul(kb.Shr(b256, kb.C1), c33)
 				iq2sIsOdd = kb.INe(kb.BitAnd(b256, kb.C1), kb.C0)
 				uOffBase := kb.IAdd(pairU32, kb.Select(iq2sIsOdd, c16, kb.C0))
@@ -362,7 +364,8 @@ func groupedFusedMoEGateUpS8V2Spec(gType gguf.TensorType, quantBlk int, mTile in
 					dVal := kb.FMul(kb.UnpackFP16Low(dRaw), cfFourThirds)
 					kb.StoreShared(smemD, wRowMerged, kb.Select(wRowOk, dVal, kb.CF0))
 				})
-			} else {
+
+			default:
 				if gType == gguf.TypeIQ2_S && isM256 {
 					m256BOff16 = kb.IMul(b256, c41)
 					m256Qh16 = kb.LoadU16(wRowBase, kb.IAdd(m256BOff16, kb.IAdd(c33, wSub4)))
@@ -380,6 +383,7 @@ func groupedFusedMoEGateUpS8V2Spec(gType gguf.TensorType, quantBlk int, mTile in
 					}
 					kb.StoreShared(smemD, wRowMerged, kb.Select(wRowOk, dVal, kb.CF0))
 				})
+
 			}
 			for i := range 8 {
 				kb.StoreLocal(vCS32[i], kb.WMMAZero(ir.TMatC_S32))
@@ -827,12 +831,16 @@ func GroupedFusedMoEDownS8V2Spec(dType gguf.TensorType) rdna4.KernelSpec {
 		wRowSafe := kb.Select(wRowOk, wRowGlob, kb.C0)
 
 		var rowBytes ir.Val
-		if isIQ4 {
+		switch {
+		case isIQ4:
 			rowBytes = kb.IMul(kb.Shr(K, kb.C5), kb.U32(18))
-		} else if isQ2 {
+
+		case isQ2:
 			rowBytes = kb.IMul(kb.Shr(K, kb.C6), kb.U32(18))
-		} else {
+
+		default:
 			rowBytes = kb.IMul(kb.Shr(K, kb.C5), kb.U32(22))
+
 		}
 		wRowBase := kb.IAddU64(bdaDown, kb.IMulU64(kb.U32ToU64(wRowSafe), kb.U32ToU64(rowBytes)))
 

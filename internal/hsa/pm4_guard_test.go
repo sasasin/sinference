@@ -182,8 +182,7 @@ func TestPM4DirectUserSGPR(t *testing.T) {
 	k16.DirectUserSGPR = 16
 	k16.KernargSize = 64
 	startLen := len(rec.dw)
-	var shortArgs [3]uint32
-	shortArgs = [3]uint32{0xAAAAAAAA, 0xBBBBBBBB, 0xCCCCCCCC}
+	shortArgs := [3]uint32{0xAAAAAAAA, 0xBBBBBBBB, 0xCCCCCCCC}
 	if err := rec.DispatchDirectArgs(&k16, 256, 1, 1, 2, 1, 1, unsafe.Pointer(&shortArgs[0]), 12); err != nil {
 		t.Fatalf("DispatchDirectArgs direct16 short: %v", err)
 	}
@@ -221,10 +220,10 @@ func TestPM4RecorderCopyData64(t *testing.T) {
 	if rec.dw[1] != wantCtrl {
 		t.Errorf("ctrl = 0x%08x, want 0x%08x", rec.dw[1], wantCtrl)
 	}
-	if rec.dw[2] != uint32(src&0xFFFFFFFF) || rec.dw[3] != uint32(src>>32) {
+	if uint64(rec.dw[2]) != src&0xFFFFFFFF || uint64(rec.dw[3]) != src>>32 {
 		t.Errorf("src = 0x%08x%08x, want 0x%016x", rec.dw[3], rec.dw[2], src)
 	}
-	if rec.dw[4] != uint32(dst&0xFFFFFFFF) || rec.dw[5] != uint32(dst>>32) {
+	if uint64(rec.dw[4]) != dst&0xFFFFFFFF || uint64(rec.dw[5]) != dst>>32 {
 		t.Errorf("dst = 0x%08x%08x, want 0x%016x", rec.dw[5], rec.dw[4], dst)
 	}
 }

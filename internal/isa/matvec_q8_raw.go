@@ -107,7 +107,8 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 	vX0 := b + 28
 	var vW0, vW1, vXBufA, vXBufB, vX1, vLane, vQsOff, vScOff, vXOff, vXGlobOff, vXStoreOff, vDot0a, vDot0b, vDot1a, vDot1b, vgprCount uint32
 	var ldsBytes uint32
-	if useSmemX {
+	switch {
+	case useSmemX:
 		vW0 = b + 20    // 52..59
 		vW1 = b + 28    // 60..67
 		vXBufA = b + 36 // 68..75
@@ -125,7 +126,8 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 		vDot1a = b + 61                    // 93 (odd,  bank 1)
 		vgprCount = ((b + 62 + 7) / 8) * 8 // 94 -> 96 VGPRs = W/SM=16!
 		ldsBytes = 8 * 1024                // 8 KB smemX -> 8 WGs/CU = MAX occupancy!
-	} else if maxT == 1 {
+
+	case maxT == 1:
 		vLane = b + 44
 		vQsOff = b + 45
 		vScOff = b + 46
@@ -135,13 +137,15 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 		vDot1b = b + 50                    // 52 (even, bank 0)
 		vDot1a = b + 51                    // 53 (odd,  bank 1)
 		vgprCount = ((b + 52 + 7) / 8) * 8 // 54 -> 56 VGPRs
-	} else {
+
+	default:
 		vX1 = b + 44
 		vLane = b + 60
 		vQsOff = b + 61
 		vScOff = b + 62
 		vXOff = b + 63
 		vgprCount = ((b + 64 + 7) / 8) * 8
+
 	}
 
 	a := rdna4.NewAsm()
@@ -543,7 +547,7 @@ func buildMatVecQ8SoARawCoreTH(name string, rowsPerWave, maxT int, dynamicT bool
 			}
 			for dt := range uint32(4) {
 				t := tBase + dt
-				if !(chunk == 0 && dt == 0) {
+				if chunk != 0 || dt != 0 {
 					a.SCmpLeU32(sBatchT, rdna4.SImm(t))
 					a.SCBranchSCC1(fmt.Sprintf("q8_hi_ld_%d", chunk))
 					a.SAddCoU32(sTokXLo, sTokXLo, sColsBytes)

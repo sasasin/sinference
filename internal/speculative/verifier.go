@@ -33,9 +33,10 @@ func VerifyWindowStochastic(
 		emitted = append(emitted, targetTok)
 
 		prevThinking := curThinking
-		if targetTok == tokenizer.TokenThinkStart {
+		switch targetTok {
+		case tokenizer.TokenThinkStart:
 			curThinking = true
-		} else if targetTok == tokenizer.TokenThinkEnd {
+		case tokenizer.TokenThinkEnd:
 			curThinking = false
 		}
 
@@ -71,9 +72,10 @@ func VerifyWindowStochastic(
 	bonusRow := logits[K*vocabSize : (K+1)*vocabSize]
 	bonusTok := sampleBonus(bonusRow, curThinking, basePos+1+uint64(K))
 	emitted = append(emitted, bonusTok)
-	if bonusTok == tokenizer.TokenThinkStart {
+	switch bonusTok {
+	case tokenizer.TokenThinkStart:
 		curThinking = true
-	} else if bonusTok == tokenizer.TokenThinkEnd {
+	case tokenizer.TokenThinkEnd:
 		curThinking = false
 	}
 	return VerifyResult{
@@ -126,9 +128,10 @@ func VerifyWindow(
 		emitted = append(emitted, targetTok)
 
 		prevThinking := curThinking
-		if targetTok == tokenizer.TokenThinkStart {
+		switch targetTok {
+		case tokenizer.TokenThinkStart:
 			curThinking = true
-		} else if targetTok == tokenizer.TokenThinkEnd {
+		case tokenizer.TokenThinkEnd:
 			curThinking = false
 		}
 
@@ -170,9 +173,10 @@ func VerifyWindow(
 	bonusRow := logits[K*vocabSize : (K+1)*vocabSize]
 	bonusTok := sample(bonusRow, curThinking, basePos+1+uint64(K))
 	emitted = append(emitted, bonusTok)
-	if bonusTok == tokenizer.TokenThinkStart {
+	switch bonusTok {
+	case tokenizer.TokenThinkStart:
 		curThinking = true
-	} else if bonusTok == tokenizer.TokenThinkEnd {
+	case tokenizer.TokenThinkEnd:
 		curThinking = false
 	}
 	return VerifyResult{
@@ -193,9 +197,10 @@ func VerifyWindowTopIDs(topIDs []int32, drafts []int32, inThinking bool) VerifyR
 	for i := range K {
 		targetTok := topIDs[i]
 		emitted = append(emitted, targetTok)
-		if targetTok == tokenizer.TokenThinkStart {
+		switch targetTok {
+		case tokenizer.TokenThinkStart:
 			curThinking = true
-		} else if targetTok == tokenizer.TokenThinkEnd {
+		case tokenizer.TokenThinkEnd:
 			curThinking = false
 		}
 		if targetTok != drafts[i] {
@@ -210,9 +215,10 @@ func VerifyWindowTopIDs(topIDs []int32, drafts []int32, inThinking bool) VerifyR
 	}
 	bonusTok := topIDs[K]
 	emitted = append(emitted, bonusTok)
-	if bonusTok == tokenizer.TokenThinkStart {
+	switch bonusTok {
+	case tokenizer.TokenThinkStart:
 		curThinking = true
-	} else if bonusTok == tokenizer.TokenThinkEnd {
+	case tokenizer.TokenThinkEnd:
 		curThinking = false
 	}
 	return VerifyResult{

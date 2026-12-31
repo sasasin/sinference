@@ -19,7 +19,7 @@ func TestWriterRoundTrip(t *testing.T) {
 	for i := range bf16Data {
 		bf16Data[i] = byte((i*13 + 5) & 0xFF)
 	}
-	q2Data := make([]byte, (64/64)*18*4)
+	q2Data := make([]byte, 18*4)
 	for i := range q2Data {
 		q2Data[i] = byte((i*17 + 1) & 0xFF)
 	}

@@ -278,15 +278,16 @@ func TestFront1CDiffAndBenchOnR9700(t *testing.T) {
 						BDADown: 0x300000000 + uint64(e)*0x4000,
 					}
 				case "mixed":
-					if e%5 == 0 {
+					switch e % 5 {
+					case 0:
 						tab[e] = ExpertTableEntry{} // CPU-only miss
-					} else if e%5 == 1 {
+					case 1:
 						tab[e] = ExpertTableEntry{
 							BDAGate: (0x400000000 + uint64(e)*0x4000) | 1, // GTT-pinned
 							BDAUp:   0x500000000 + uint64(e)*0x4000,
 							BDADown: 0x600000000 + uint64(e)*0x4000,
 						}
-					} else {
+					default:
 						tab[e] = ExpertTableEntry{
 							BDAGate: 0x100000000 + uint64(e)*0x4000,
 							BDAUp:   0x200000000 + uint64(e)*0x4000,

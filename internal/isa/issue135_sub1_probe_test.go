@@ -490,8 +490,14 @@ func TestProbeIssue135Sub1_TemporalHints(t *testing.T) {
 			t.Fatalf("LoadSpec GemmS8 TH(%s,%s): %v", thName(p[0]), thName(p[1]), err)
 		}
 		gemmKerns[i] = k
-		defer k.Destroy()
 	}
+	defer func() {
+		for _, k := range gemmKerns {
+			if k != nil {
+				k.Destroy()
+			}
+		}
+	}()
 
 	for _, s := range []struct {
 		label   string

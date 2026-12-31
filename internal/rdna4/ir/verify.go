@@ -83,7 +83,6 @@ func (v *verifier) anyNonUniform(args []Val) bool {
 }
 
 func isInt32Type(t Type) bool { return t == TU32 || t == TS32 || t == TU16 }
-func isIntLike(t Type) bool   { return t == TU32 || t == TS32 || t == TU16 || t == TU64 }
 func isFloat32(t Type) bool   { return t == TF32 }
 func isFloat64(t Type) bool   { return t == TF64 }
 

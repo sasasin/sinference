@@ -1,6 +1,7 @@
 package envcheck
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -123,7 +124,7 @@ func detectGCCVersion() string {
 		if _, err := exec.LookPath(cc); err != nil {
 			continue
 		}
-		out, err := exec.Command(cc, "--version").Output()
+		out, err := exec.CommandContext(context.Background(), cc, "--version").Output()
 		if err != nil {
 			continue
 		}

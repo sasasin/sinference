@@ -863,20 +863,6 @@ func LoadMTP(eng *Engine, uploader *StagingUploader, mtpPath, draftVocabPath str
 	return m, nil
 }
 
-func (m *MTPDrafter) allocIndirectSlot(gx, gy, gz uint32) uint64 {
-	for i, g := range m.indirectGrids {
-		if g[0] == gx && g[1] == gy && g[2] == gz {
-			return 16 + uint64(i)*12
-		}
-	}
-	idx := len(m.indirectGrids)
-	if idx >= 64 {
-		panic(fmt.Sprintf("MTP indirect grid table overflow: %d slots", idx))
-	}
-	m.indirectGrids = append(m.indirectGrids, [3]uint32{gx, gy, gz})
-	return 16 + uint64(idx)*12
-}
-
 func (m *MTPDrafter) stochReady() bool {
 	return m != nil && m.scTopKPart != nil && m.scMTPSampParam != nil && m.scDraftDist != nil &&
 		m.eng != nil && m.eng.pipeSampleTopKS1 != nil && m.eng.pipeMTPSampleS2Gate != nil
@@ -2049,10 +2035,6 @@ func (m *MTPDrafter) cmdMTPGPUIdx(cb *hsa.PM4Recorder, pos int, liveBasePosBDA u
 	e.hsaCtx.RecordBarrierCompute(cb)
 }
 
-func (m *MTPDrafter) recordStepCBGatedLong(cb *hsa.PM4Recorder, basePos uint32, basePosPtr uint64, embInBDA, hidInBDA uint64, runHidNorm bool, top1Off uint64, gated bool, stepIdx uint32, isLast bool) {
-	m.recordStepCBGatedLongEx(cb, basePos, basePosPtr, embInBDA, hidInBDA, runHidNorm, top1Off, gated, stepIdx, isLast, false)
-}
-
 func (m *MTPDrafter) recordStepCBGatedLongEx(cb *hsa.PM4Recorder, basePos uint32, basePosPtr uint64, embInBDA, hidInBDA uint64, runHidNorm bool, top1Off uint64, gated bool, stepIdx uint32, isLast bool, stochastic bool) {
 	e := m.eng
 	cfg := &e.Cfg
@@ -2098,18 +2080,6 @@ func (m *MTPDrafter) recordStepCBGatedLongEx(cb *hsa.PM4Recorder, basePos uint32
 	e.hsaCtx.RecordBarrierCompute(cb)
 	m.cmdMTPGPUIdx(cb, 0, basePosPtr)
 	m.recordStepPostQNormCBGatedEx(cb, e.scQFull.Addr, e.scSel.Addr, top1Off, gated, stepIdx, isLast, stochastic)
-}
-
-func (m *MTPDrafter) recordStepPostQNormCB(cb *hsa.PM4Recorder, selBDA uint64, top1Off uint64) {
-	m.recordStepPostQNormCBEx(cb, m.eng.scQFull.Addr, selBDA, top1Off)
-}
-
-func (m *MTPDrafter) recordStepPostQNormCBEx(cb *hsa.PM4Recorder, qFullBDA, selBDA uint64, top1Off uint64) {
-	m.recordStepPostQNormCBGated(cb, qFullBDA, selBDA, top1Off, false, 0, true)
-}
-
-func (m *MTPDrafter) recordStepPostQNormCBGated(cb *hsa.PM4Recorder, qFullBDA, selBDA uint64, top1Off uint64, gated bool, stepIdx uint32, isLast bool) {
-	m.recordStepPostQNormCBGatedEx(cb, qFullBDA, selBDA, top1Off, gated, stepIdx, isLast, false)
 }
 
 func (m *MTPDrafter) recordStepPostQNormCBGatedEx(cb *hsa.PM4Recorder, qFullBDA, selBDA uint64, top1Off uint64, gated bool, stepIdx uint32, isLast bool, stochastic bool) {

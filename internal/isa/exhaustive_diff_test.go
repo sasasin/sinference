@@ -851,9 +851,6 @@ func TestExhaustiveDifferentialAllActiveKernels(t *testing.T) {
 			}
 			checkGemmOut("GemmFP16_F16X_128x128", baseOutF16, flags, initVal, 1e-2, 5e-3)
 		}
-
-		// Hand-assembled raw ISA GEMM (F32 & F16 output) on aligned 64x64
-		const rM, rN = 64, 64
 	})
 
 	// -------------------------------------------------------------------------

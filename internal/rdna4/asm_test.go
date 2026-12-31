@@ -33,7 +33,7 @@ func disassembleHSACO(t *testing.T, elf []byte) string {
 	if err := os.WriteFile(tmp, elf, 0o600); err != nil {
 		t.Fatalf("write temp hsaco: %v", err)
 	}
-	out, err := exec.Command(objdump, "-d", "--mcpu=gfx1201", tmp).CombinedOutput()
+	out, err := exec.CommandContext(t.Context(), objdump, "-d", "--mcpu=gfx1201", tmp).CombinedOutput()
 	if err != nil {
 		t.Fatalf("llvm-objdump failed: %v\n%s", err, string(out))
 	}

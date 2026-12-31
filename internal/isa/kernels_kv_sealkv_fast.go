@@ -743,14 +743,18 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 							decodeOne4 := func(k uint32) ir.Val {
 								bitOff := k * 4
 								var win ir.Val
-								if bitOff == 0 {
+								switch {
+								case bitOff == 0:
 									win = kb.BitAnd(wCur, c1023)
-								} else if bitOff <= 22 {
+
+								case bitOff <= 22:
 									win = kb.BitAnd(kb.Shr(wCur, kb.U32(bitOff)), c1023)
-								} else {
+
+								default:
 									lo := kb.Shr(wCur, kb.U32(bitOff))
 									hi := kb.Shl(wNxt, kb.U32(32-bitOff))
 									win = kb.BitAnd(kb.BitOr(lo, hi), c1023)
+
 								}
 								cbVal := kb.LoadShared(smemCB, win)
 								var muNib ir.Val
@@ -786,14 +790,18 @@ func QSAPrefillAttnSealKV_V5Spec(kBits, vBits int) rdna4.KernelSpec {
 									k := halfW*8 + kInByte
 									bitOff := k * 2
 									var win ir.Val
-									if bitOff == 0 {
+									switch {
+									case bitOff == 0:
 										win = kb.BitAnd(wCur, c1023)
-									} else if bitOff <= 22 {
+
+									case bitOff <= 22:
 										win = kb.BitAnd(kb.Shr(wCur, kb.U32(bitOff)), c1023)
-									} else {
+
+									default:
 										lo := kb.Shr(wCur, kb.U32(bitOff))
 										hi := kb.Shl(wNxt, kb.U32(32-bitOff))
 										win = kb.BitAnd(kb.BitOr(lo, hi), c1023)
+
 									}
 									cbVal := kb.LoadShared(smemCB, win)
 									muBitOff := kInByte * 4
@@ -1176,14 +1184,18 @@ func SealStageToFP16RotSpec(kBits, vBits int) rdna4.KernelSpec {
 						dec4 := func(k uint32) ir.Val {
 							bitOff := k * 4
 							var win ir.Val
-							if bitOff == 0 {
+							switch {
+							case bitOff == 0:
 								win = kb.BitAnd(wCur, c1023)
-							} else if bitOff <= 22 {
+
+							case bitOff <= 22:
 								win = kb.BitAnd(kb.Shr(wCur, kb.U32(bitOff)), c1023)
-							} else {
+
+							default:
 								lo := kb.Shr(wCur, kb.U32(bitOff))
 								hi := kb.Shl(wNxt, kb.U32(32-bitOff))
 								win = kb.BitAnd(kb.BitOr(lo, hi), c1023)
+
 							}
 							cbVal := kb.LoadShared(smemCB, win)
 							var muNib ir.Val
@@ -1799,14 +1811,18 @@ func sealStageToINT8RotIRSpec(kBits, vBits int) rdna4.KernelSpec {
 					for k := range uint32(8) {
 						bitOff := k * 4
 						var win ir.Val
-						if bitOff == 0 {
+						switch {
+						case bitOff == 0:
 							win = kb.BitAnd(wCur, c1023)
-						} else if bitOff <= 22 {
+
+						case bitOff <= 22:
 							win = kb.BitAnd(kb.Shr(wCur, kb.U32(bitOff)), c1023)
-						} else {
+
+						default:
 							lo := kb.Shr(wCur, kb.U32(bitOff))
 							hi := kb.Shl(wNxt, kb.U32(32-bitOff))
 							win = kb.BitAnd(kb.BitOr(lo, hi), c1023)
+
 						}
 						cbVal := kb.LoadShared(smemCB, win)
 						var muNib ir.Val
@@ -2090,14 +2106,18 @@ func QSAAttentionSealKVGQASplitKVStage1IRSpec(kBits, vBits int) rdna4.KernelSpec
 								dec4 := func(k uint32) ir.Val {
 									bitOff := k * 4
 									var win ir.Val
-									if bitOff == 0 {
+									switch {
+									case bitOff == 0:
 										win = kb.BitAnd(wCur, c1023)
-									} else if bitOff <= 22 {
+
+									case bitOff <= 22:
 										win = kb.BitAnd(kb.Shr(wCur, kb.U32(bitOff)), c1023)
-									} else {
+
+									default:
 										lo := kb.Shr(wCur, kb.U32(bitOff))
 										hi := kb.Shl(wNxt, kb.U32(32-bitOff))
 										win = kb.BitAnd(kb.BitOr(lo, hi), c1023)
+
 									}
 									cbVal := kb.LoadShared(smemCB, win)
 									var muNib ir.Val

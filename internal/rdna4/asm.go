@@ -1054,7 +1054,7 @@ func (a *Asm) VOPD(opX, vdstX, srcX0, vsrcX1, opY, vdstY, srcY0, vsrcY1 uint32) 
 	if (vdstX & 1) == (vdstY & 1) {
 		panic(fmt.Sprintf("VOPD: dst registers must have opposite parity (vdstX=v%d, vdstY=v%d)", vdstX, vdstY))
 	}
-	if srcX0 >= 256 && srcY0 >= 256 && !(opX == VOPDOpMovB32 && opY == VOPDOpMovB32) {
+	if srcX0 >= 256 && srcY0 >= 256 && (opX != VOPDOpMovB32 || opY != VOPDOpMovB32) {
 		vX0 := srcX0 - 256
 		vY0 := srcY0 - 256
 		if vX0 != vY0 && (vX0&3) == (vY0&3) {

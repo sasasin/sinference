@@ -656,16 +656,18 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 	kb := NewKB(fmt.Sprintf("MoE_UniqDownV2_%d", downType), localX, moeV2ArgTypes, moeV2ArgOffs)
 
 	var waveWords uint32 = 184
-	if downType == gguf.TypeQ5_0 {
+	switch downType {
+	case gguf.TypeQ5_0:
 		waveWords = 224
-	} else if downType == gguf.TypeQ8_0 {
+	case gguf.TypeQ8_0:
 		waveWords = 344
 	}
 	smemW := kb.DeclareSharedU32(4 * waveWords)
 	var smemLut ir.SharedArray
-	if downType == gguf.TypeIQ4_NL {
+	switch downType {
+	case gguf.TypeIQ4_NL:
 		smemLut = kb.DeclareSharedF32(16)
-	} else if downType == gguf.TypeQ2_0 {
+	case gguf.TypeQ2_0:
 		smemLut = kb.DeclareSharedU32(16)
 	}
 
@@ -689,13 +691,14 @@ func BatchUniqueExpertDownV2Spec(downType gguf.TensorType) rdna4.KernelSpec {
 	numUnique := kb.LoadLocal(vUniq)
 
 	kb.If(kb.ULt(uIdx, numUnique), func() {
-		if downType == gguf.TypeIQ4_NL {
+		switch downType {
+		case gguf.TypeIQ4_NL:
 			lutAddr := kb.ArgU64(4)
 			kb.If(kb.ULt(lid, kb.C16), func() {
 				kb.StoreShared(smemLut, lid, kb.LoadS8AsF32(lutAddr, lid))
 			})
 			kb.WorkgroupBarrier()
-		} else if downType == gguf.TypeQ2_0 {
+		case gguf.TypeQ2_0:
 			kb.If(kb.ULt(lid, kb.C16), func() {
 				cBC00 := kb.U32(0xBC00)
 				c3C00 := kb.U32(0x3C00)
@@ -1131,9 +1134,10 @@ func BatchMultiExpertDownAccumV2Spec(downType gguf.TensorType) rdna4.KernelSpec 
 	kb := NewKB(fmt.Sprintf("MoE_MultiDownAccumV2_%d", downType), localX, moeV2ArgTypes, moeV2ArgOffs)
 
 	var waveWords uint32 = 184
-	if downType == gguf.TypeQ5_0 {
+	switch downType {
+	case gguf.TypeQ5_0:
 		waveWords = 224
-	} else if downType == gguf.TypeQ8_0 {
+	case gguf.TypeQ8_0:
 		waveWords = 344
 	}
 	smemW := kb.DeclareSharedU32(4 * waveWords)

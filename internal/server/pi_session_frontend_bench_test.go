@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -436,5 +435,4 @@ func TestPiSessionFrontendBench(t *testing.T) {
 		}
 		t.Logf("Wrote tokenized scenario (%d turns, %.2f MiB) -> %s", len(exported), float64(len(data))/(1024*1024), outPath)
 	}
-	_ = fmt.Sprintf("")
 }

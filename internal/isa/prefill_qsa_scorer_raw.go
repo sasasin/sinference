@@ -27,10 +27,11 @@ const (
 func BuildQSAScorerS8RawSpec(mode int) rdna4.KernelSpec {
 	name := "qsa_coarse_scorer_s8"
 	kernargSize := uint32(64)
-	if mode == QSAScorerModeFine {
+	switch mode {
+	case QSAScorerModeFine:
 		name = "qsa_block_scorer_s8_coop_v4"
 		kernargSize = 128
-	} else if mode == QSAScorerModeIndirect {
+	case QSAScorerModeIndirect:
 		name = "qsa_block_scorer_s8_indirect_v4"
 		kernargSize = 128
 	}

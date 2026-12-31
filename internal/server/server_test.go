@@ -67,7 +67,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	defer ts.Close()
 
 	// 1. /health
-	resp, err := http.Get(ts.URL + "/health")
+	resp, err := testHTTPGet(t, ts.URL+"/health")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("/health failed: %v %v", resp, err)
 	}
@@ -75,7 +75,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 
 	// 2. OpenAI /v1/chat/completions (non-streaming)
 	body := `{"model":"Qwen3.8-Flash-Next-UD-IQ2_XS","messages":[{"role":"user","content":"What is the capital of Japan? Answer in one short sentence."}],"temperature":0,"max_tokens":16}`
-	resp, err = http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	resp, err = testHTTPPost(t, ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 
 	// 3. Anthropic /v1/messages
 	anthBody := `{"model":"Qwen3.8-Flash-Next-UD-IQ2_XS","messages":[{"role":"user","content":"日本の首都はどこですか？一文で答えてください。"}],"temperature":0,"max_tokens":16}`
-	resp, err = http.Post(ts.URL+"/v1/messages", "application/json", strings.NewReader(anthBody))
+	resp, err = testHTTPPost(t, ts.URL+"/v1/messages", "application/json", strings.NewReader(anthBody))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 
 	// 4. OpenAI /v1/responses
 	respBody := `{"model":"Qwen3.8-Flash-Next-UD-IQ2_XS","input":"2+2=","temperature":0,"max_output_tokens":8}`
-	resp, err = http.Post(ts.URL+"/v1/responses", "application/json", bytes.NewBufferString(respBody))
+	resp, err = testHTTPPost(t, ts.URL+"/v1/responses", "application/json", bytes.NewBufferString(respBody))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,14 +121,14 @@ func TestHTTPServerMultiProtocolE2E(t *testing.T) {
 	}
 
 	// 5. /metrics (Prometheus)
-	resp, err = http.Get(ts.URL + "/metrics")
+	resp, err = testHTTPGet(t, ts.URL+"/metrics")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("/metrics failed")
 	}
 	resp.Body.Close()
 
 	// 6. GET /v1/elastic
-	resp, err = http.Get(ts.URL + "/v1/elastic")
+	resp, err = testHTTPGet(t, ts.URL+"/v1/elastic")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("/v1/elastic failed: %v %v", resp, err)
 	}
@@ -158,7 +158,7 @@ func TestElasticEndpointsSafeWhenUnloaded(t *testing.T) {
 	defer ts.Close()
 
 	// GET /v1/elastic when unloaded must return 200 with loaded:false and configured thresholds
-	resp, err := http.Get(ts.URL + "/v1/elastic")
+	resp, err := testHTTPGet(t, ts.URL+"/v1/elastic")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("GET /v1/elastic failed: %v %v", resp, err)
 	}
@@ -172,7 +172,7 @@ func TestElasticEndpointsSafeWhenUnloaded(t *testing.T) {
 	}
 
 	// POST /v1/vram {"reserve_mib": 3072} -> effective_vram_keep_mib = max(1280, 3072) = 3072
-	resp, err = http.Post(ts.URL+"/v1/vram", "application/json", strings.NewReader(`{"reserve_mib": 3072}`))
+	resp, err = testHTTPPost(t, ts.URL+"/v1/vram", "application/json", strings.NewReader(`{"reserve_mib": 3072}`))
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("POST /v1/vram failed: %v %v", resp, err)
 	}
@@ -184,7 +184,7 @@ func TestElasticEndpointsSafeWhenUnloaded(t *testing.T) {
 	}
 
 	// Clearing manual reserve -> effective_vram_keep_mib returns to 1280
-	resp, err = http.Post(ts.URL+"/v1/vram", "application/json", strings.NewReader(`{"reserve_mib": 0}`))
+	resp, err = testHTTPPost(t, ts.URL+"/v1/vram", "application/json", strings.NewReader(`{"reserve_mib": 0}`))
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("POST /v1/vram clear failed: %v %v", resp, err)
 	}
@@ -196,7 +196,7 @@ func TestElasticEndpointsSafeWhenUnloaded(t *testing.T) {
 	}
 
 	// Negative reserve_mib rejected with 400
-	resp, err = http.Post(ts.URL+"/v1/vram", "application/json", strings.NewReader(`{"reserve_mib": -1}`))
+	resp, err = testHTTPPost(t, ts.URL+"/v1/vram", "application/json", strings.NewReader(`{"reserve_mib": -1}`))
 	if err != nil || resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for negative reserve_mib, got %v %v", resp, err)
 	}
@@ -266,7 +266,7 @@ func TestOpenAIChatSSEDefersFirstChunkUntilPrefillComplete(t *testing.T) {
 
 	reqBody := `{"model":"Qwen3.8-Flash-Next-UD-IQ2_XS","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`
 	start := time.Now()
-	resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+	resp, err := testHTTPPost(t, ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
 	if err != nil {
 		t.Fatalf("post failed: %v", err)
 	}
@@ -367,7 +367,7 @@ func TestOpenAIChatSSEEmptyAndThinkingRolePlacement(t *testing.T) {
 			},
 		})
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`))
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -418,7 +418,7 @@ func TestOpenAIChatSSEEmptyAndThinkingRolePlacement(t *testing.T) {
 			},
 		})
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"stream":true}`))
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -476,7 +476,7 @@ func TestOpenAIUsageCachedTokensNonStreamingAndResponses(t *testing.T) {
 
 	// 1. /v1/chat/completions (non-streaming)
 	recChat := httptest.NewRecorder()
-	srv.ServeHTTP(recChat, httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+	srv.ServeHTTP(recChat, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false}`)))
 	if recChat.Code != http.StatusOK {
 		t.Fatalf("chat status=%d body=%s", recChat.Code, recChat.Body.String())
@@ -492,7 +492,7 @@ func TestOpenAIUsageCachedTokensNonStreamingAndResponses(t *testing.T) {
 
 	// 2. /v1/responses (non-streaming)
 	recResp := httptest.NewRecorder()
-	srv.ServeHTTP(recResp, httptest.NewRequest(http.MethodPost, "/v1/responses",
+	srv.ServeHTTP(recResp, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses",
 		strings.NewReader(`{"model":"m","input":"hi","stream":false}`)))
 	if recResp.Code != http.StatusOK {
 		t.Fatalf("responses status=%d body=%s", recResp.Code, recResp.Body.String())
@@ -508,7 +508,7 @@ func TestOpenAIUsageCachedTokensNonStreamingAndResponses(t *testing.T) {
 
 	// 3. /v1/responses (streaming)
 	recStream := httptest.NewRecorder()
-	srv.ServeHTTP(recStream, httptest.NewRequest(http.MethodPost, "/v1/responses",
+	srv.ServeHTTP(recStream, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses",
 		strings.NewReader(`{"model":"m","input":"hi","stream":true}`)))
 	if recStream.Code != http.StatusOK {
 		t.Fatalf("responses stream status=%d body=%s", recStream.Code, recStream.Body.String())

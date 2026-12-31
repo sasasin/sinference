@@ -384,12 +384,10 @@ func TestRepeatedContextInitClose(t *testing.T) {
 		if i == 0 {
 			baseName = ctx.Info.GPUName
 			baseVRAM = ctx.Info.VRAMBytes
-		} else {
-			if ctx.Info.GPUName != baseName || ctx.Info.VRAMBytes != baseVRAM {
-				ctx.Close()
-				t.Fatalf("iter %d: GPU info mismatch: got (%q, %d), want (%q, %d)",
-					i, ctx.Info.GPUName, ctx.Info.VRAMBytes, baseName, baseVRAM)
-			}
+		} else if ctx.Info.GPUName != baseName || ctx.Info.VRAMBytes != baseVRAM {
+			ctx.Close()
+			t.Fatalf("iter %d: GPU info mismatch: got (%q, %d), want (%q, %d)",
+				i, ctx.Info.GPUName, ctx.Info.VRAMBytes, baseName, baseVRAM)
 		}
 
 		vram, err := ctx.AllocVRAM(4096)

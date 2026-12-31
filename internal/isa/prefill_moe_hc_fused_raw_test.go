@@ -271,7 +271,7 @@ func TestMoEWaveReduceHCWriteNormDiffAndBenchR9700(t *testing.T) {
 		copy(bPrevTmp.Bytes(), bPrevF32.Bytes())
 
 		var wrFlags, hcFlags, fusFlags uint32
-		var dstAddr uint64 = bPrevTmp.Addr
+		var dstAddr = bPrevTmp.Addr
 		hcFlags = 1 | 2 | 64
 		fusFlags = 2 | 64
 		if tc.shExpF16 {

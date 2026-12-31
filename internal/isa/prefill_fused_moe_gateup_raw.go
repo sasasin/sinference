@@ -380,22 +380,26 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 	a.SCSelectB32(sWGateBaseHi, sWUpBaseHi, sWGateBaseHi)
 	// Now sWGateBaseLo:sWGateBaseHi is THIS WAVE's exact Gate-or-Up weight matrix tile base!!
 
-	if isM256 {
+	switch {
+	case isM256:
 		a.VLshrrevB32(vT0, rdna4.SImm(2), vLid) // wRowMerged (0..127)
 		a.VAndB32(vT1, rdna4.SImm(3), vLid)     // wSub4 (0..3)
 		a.VLshlrevB32(vT2, rdna4.SImm(4), vT1)  // wSub4 * 16 B
 		a.VMadU32U24Lit(vSmWrW, rdna4.VReg(vT0), smStrideB, rdna4.VReg(vT2))
 		a.VAndB32(vT2, rdna4.SImm(63), vT0) // wRowLoc (0..63)
-	} else if !isTail {
+
+	case !isTail:
 		a.VLshrrevB32(vT0, rdna4.SImm(1), vLid) // wRowMerged (0..127)
 		a.VAndB32(vT1, rdna4.SImm(1), vLid)     // wHalf (0..1)
 		a.VLshlrevB32(vT2, rdna4.SImm(5), vT1)  // wHalf * 32 B
 		a.VMadU32U24Lit(vSmWrW, rdna4.VReg(vT0), smStrideB, rdna4.VReg(vT2))
 		a.VAndB32(vT2, rdna4.SImm(63), vT0) // wRowLoc (0..63)
-	} else {
+
+	default:
 		a.VMovB32(vT0, rdna4.VReg(vLid)) // wRowMerged (0..255)
 		a.VMulLoU32Lit(vSmWrW, rdna4.VReg(vT0), smStrideB)
 		a.VAndB32Lit(vT2, 127, vT0) // wRowLoc (0..127)
+
 	}
 	a.VAddNcU32(vT3, sTileNBase, vT2) // wRowGlob
 	a.VCmpGtU32(sN, vT3)
@@ -661,10 +665,12 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		}
 
 		if isIQ2S {
-			if isM256 {
-				// M256 IQ2_S: ALL 64B of qs+sg + 16B of qh+sc were already loaded ONCE per b256 via 64-bit GlobalLoadB64!
-				// ZERO W global loads inside subIdx=0..3!
-			} else if !isTail {
+			// M256 IQ2_S: ALL 64B of qs+sg + 16B of qh+sc were already loaded ONCE per b256 via 64-bit GlobalLoadB64.
+			switch {
+			case isM256:
+				// Nothing to load in subIdx=0..3.
+				break
+			case !isTail:
 				a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
 				a.SMulI32Lit(sTmp0, sTmp0, 164)
 				a.SLshlB32(sTmp1, sSubArg, rdna4.SImm(3))
@@ -685,7 +691,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 				a.GlobalLoadB32(vPrefW+0, vT1, sPtrLo, 84)
 				a.GlobalLoadB32(vPrefW+1, vT1, sPtrLo, 116)
 				a.Label(tag + "_m128_ld")
-			} else {
+			default:
 				a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
 				a.SMulI32Lit(sTmp0, sTmp0, 164)
 				a.SLshlB32(sTmp1, sSubArg, rdna4.SImm(3))
@@ -706,10 +712,12 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 				a.Label(tag + "_tail_ld")
 			}
 		} else {
-			if isM256 {
-				// M256 IQ2_XXS: ALL 64B of qs+aux + 2B d were already loaded ONCE per b256 via 64-bit GlobalLoadB64!
-				// ZERO W global loads inside subIdx=0..3!
-			} else if !isTail {
+			// M256 IQ2_XXS: ALL 64B of qs+aux + 2B d were already loaded ONCE per b256 via 64-bit GlobalLoadB64.
+			switch {
+			case isM256:
+				// Nothing to load in subIdx=0..3.
+				break
+			case !isTail:
 				a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
 				a.SMulI32Lit(sTmp0, sTmp0, 132)
 				a.SLshlB32(sTmp1, sSubArg, rdna4.SImm(4))
@@ -728,7 +736,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 				a.Label(tag + "_m128x_odd")
 				a.GlobalLoadB64(vPrefW+0, vT1, sPtrLo, 68)
 				a.Label(tag + "_m128x_ld")
-			} else {
+			default:
 				a.SLshrB32(sTmp0, sB256, rdna4.SImm(1))
 				a.SMulI32Lit(sTmp0, sTmp0, 132)
 				a.SLshlB32(sTmp1, sSubArg, rdna4.SImm(4))
@@ -906,7 +914,8 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 		}
 
 		if isIQ2S {
-			if isM256 {
+			switch {
+			case isM256:
 				a.VAndB32(vT0, rdna4.SImm(3), vLid) // wSub4
 				a.VAndB32Lit(vT2, 0x1C, vLid)       // (lane & 31) & ~3
 				a.VOrB32(vT2, sSubArg, vT2)
@@ -944,7 +953,8 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 				}
 				// 128-bit DSStoreB128 (80-B stride = 16-B aligned!)
 				a.DSStoreB128(vSmWrW, vANxt, ldsB)
-			} else if !isTail {
+
+			case !isTail:
 				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
 				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
 				a.SCBranchSCC0(tag + "_m128_c_odd")
@@ -1009,7 +1019,8 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 					)
 					a.DSStoreB128(vSmWrW, vA, ldsB+uint16(pair*16))
 				}
-			} else {
+
+			default:
 				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
 				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
 				a.SCBranchSCC0(tag + "_tail_c_odd")
@@ -1080,9 +1091,11 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 						a.DSStoreB64(vSmWrW, vA+2, ldsB+uint16(h*32+pair*16+8))
 					}
 				}
+
 			}
 		} else {
-			if isM256 {
+			switch {
+			case isM256:
 				a.VAndB32(vT2, rdna4.SImm(1), vLid) // wQuad
 				a.VLshlAddU32(vPrefW+1, rdna4.VReg(vPrefW+2), rdna4.SImm(16), rdna4.VReg(vPrefW+1))
 				a.VLshrrevB32(vPrefW+3, rdna4.SImm(28), vPrefW+1)
@@ -1106,7 +1119,8 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 					emitSWAR4(vANxt+grp*2+1, vA+grp*2+1, vPrefW+3, vT1)
 				}
 				a.DSStoreB128(vSmWrW, vANxt, ldsB)
-			} else if !isTail {
+
+			case !isTail:
 				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
 				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
 				a.SCBranchSCC0(tag + "_m128x_c_odd")
@@ -1136,7 +1150,8 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 					}
 					a.DSStoreB128(vSmWrW, vA, ldsB+uint16(pair*16))
 				}
-			} else {
+
+			default:
 				a.SAndB32(sTmp1, sB256, rdna4.SImm(1))
 				a.SCmpEqU32(sTmp1, rdna4.SImm(0))
 				a.SCBranchSCC0(tag + "_tailx_c_odd")
@@ -1168,6 +1183,7 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 						a.DSStoreB64(vSmWrW, vA, ldsB+uint16(h*32+grp*8))
 					}
 				}
+
 			}
 		}
 	}
@@ -1338,18 +1354,22 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 			a.SMulI32Lit(sTmp0, sB256, 66)
 			a.SAddCoU32(sPtrLo, sWGateBaseLo, sTmp0)
 			a.SAddCoCiU32(sPtrHi, sWGateBaseHi, rdna4.SImm(0))
-			if isM256 {
+			switch {
+			case isM256:
 				a.SMovB32Lit(sTmp0, 0x11111111)
 				a.SAndSaveExecB32(sSaveExec, sTmp0)
 				a.GlobalLoadU16(vB0+1, vWOff, sPtrLo, 0)
 				a.SMovB32(rdna4.RegExecLo, sSaveExec)
-			} else if !isTail {
+
+			case !isTail:
 				a.SMovB32Lit(sTmp0, 0x55555555)
 				a.SAndSaveExecB32(sSaveExec, sTmp0)
 				a.GlobalLoadU16(vB0+1, vWOff, sPtrLo, 0)
 				a.SMovB32(rdna4.RegExecLo, sSaveExec)
-			} else {
+
+			default:
 				a.GlobalLoadU16(vB0+1, vWOff, sPtrLo, 0)
+
 			}
 		}
 
@@ -1387,7 +1407,8 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 			a.VAlignBitB32(vMeta3, rdna4.VReg(vB1+4), rdna4.VReg(vB1+3), rdna4.SImm(16))
 			a.Label("iq2s_meta_done")
 		}
-		if isM256 {
+		switch {
+		case isM256:
 			a.SMovB32Lit(sTmp0, 0x11111111)
 			a.SAndSaveExecB32(sSaveExec, sTmp0)
 			a.VCvtF32F16E64(vB0+1, rdna4.VReg(vB0+1), false)
@@ -1397,7 +1418,8 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 			a.VLshlrevB32(vT3, rdna4.SImm(2), vT3)
 			a.DSStoreB32(vT3, vB0+1, ldsD)
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
-		} else if !isTail {
+
+		case !isTail:
 			a.SMovB32Lit(sTmp0, 0x55555555)
 			a.SAndSaveExecB32(sSaveExec, sTmp0)
 			a.VCvtF32F16E64(vB0+1, rdna4.VReg(vB0+1), false)
@@ -1407,12 +1429,14 @@ func BuildGroupedFusedMoEGateUpRawSpec(gType gguf.TensorType, quantBlk, mTile in
 			a.VLshlrevB32(vT3, rdna4.SImm(2), vT3)
 			a.DSStoreB32(vT3, vB0+1, ldsD)
 			a.SMovB32(rdna4.RegExecLo, sSaveExec)
-		} else {
+
+		default:
 			a.VCvtF32F16E64(vB0+1, rdna4.VReg(vB0+1), false)
 			a.VMulF32(vB0+1, sFourThirds, vB0+1)
 			a.VAndB32(vB0+1, rdna4.VReg(vWRowMask), vB0+1)
 			a.VLshlrevB32(vT3, rdna4.SImm(2), vLid)
 			a.DSStoreB32(vT3, vB0+1, ldsD)
+
 		}
 
 		// Commit subIdx = 0 X & W into smemA & smemB

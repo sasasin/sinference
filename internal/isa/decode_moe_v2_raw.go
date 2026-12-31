@@ -437,10 +437,6 @@ func buildMoEGateUpV2IQ2SRawCore(uniqueMode bool, rowGroups uint32) rdna4.Kernel
 	// 4. LDS-Grid IQ2_S Block Loop (b = 0 .. sNb-1) — ZERO global LUT gathers!
 	//    Exact FP32 FMA (matches T=1 bit-for-bit for Gate A) + ping-pong X[0..3] prefetching!
 	// =========================================================================
-	const (
-		vWG = 70 // 70..77 (unpacked F32 Gate weights reused across all tokens t=0..3!)
-		vWU = 78 // 78..85 (unpacked F32 Up weights reused across all tokens t=0..3!)
-	)
 	emitDotTok := func(t uint32, vXSrc uint32) {
 		if uniqueMode {
 			a.VMovB32(vT4, rdna4.SImm(0))

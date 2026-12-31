@@ -247,7 +247,7 @@ func TestIssue18LongCtxDecodeProfileBench(t *testing.T) {
 	}
 	var corpSB strings.Builder
 	for i := range 650 {
-		corpSB.WriteString(fmt.Sprintf("[Log %04d] ", i))
+		fmt.Fprintf(&corpSB, "[Log %04d] ", i)
 		corpSB.WriteString(paragraphs[i%len(paragraphs)])
 	}
 	corpusToks := eng.Tokenizer.Encode(corpSB.String(), true)

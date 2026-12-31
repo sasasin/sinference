@@ -127,11 +127,11 @@ func buildNeedleHaystackPrompt(needleCode string, targetChars int) string {
 	sb.WriteString("<|im_start|>user\n")
 	sb.WriteString("Read the following long archival document carefully. You will be asked a specific question at the very end.\n\n")
 	sb.WriteString("Section 0 (Archival Header): ")
-	sb.WriteString(fmt.Sprintf("IMPORTANT ARCHIVAL RECORD: The secret verification code for Project Antigravity is %s. Remember this exact verification code.\n\n", needleCode))
+	fmt.Fprintf(&sb, "IMPORTANT ARCHIVAL RECORD: The secret verification code for Project Antigravity is %s. Remember this exact verification code.\n\n", needleCode)
 
 	sec := 1
 	for sb.Len() < targetChars {
-		sb.WriteString(fmt.Sprintf("Section %d (Log #%05d): ", sec, sec*17+3))
+		fmt.Fprintf(&sb, "Section %d (Log #%05d): ", sec, sec*17+3)
 		for j := range 4 {
 			sb.WriteString(topics[(sec+j)%len(topics)])
 			sb.WriteByte(' ')

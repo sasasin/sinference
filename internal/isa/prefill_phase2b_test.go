@@ -744,9 +744,10 @@ func TestPhase2BPrefillCompileAndVerify(t *testing.T) {
 				tmap[ti*2+1] = uint32(ti * tc.mTile)
 			}
 			var l1, l2 uint64
-			if tc.gType == gguf.TypeIQ2_S {
+			switch tc.gType {
+			case gguf.TypeIQ2_S:
 				l1 = bLutS.Addr
-			} else if tc.gType == gguf.TypeIQ2_XXS {
+			case gguf.TypeIQ2_XXS:
 				l1, l2 = bLutXXS.Addr, bLutSigns.Addr
 			}
 			pc := GroupedFusedMoEV2PushConst{
