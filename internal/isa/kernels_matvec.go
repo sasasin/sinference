@@ -41,255 +41,20 @@ func MatVecSpec(typ gguf.TensorType) rdna4.KernelSpec {
 	rows := kb.ArgU32(5)
 
 	kb.If(kb.ULt(row, rows), func() {
-		wAddr := kb.ArgU64(0)
-		xAddr := kb.ArgU64(1)
+		mv := matVecArgs{
+			wAddr:    kb.ArgU64(0),
+			xAddr:    kb.ArgU64(1),
+			lutAddr:  kb.ArgU64(3),
+			lut2Addr: kb.ArgU64(4),
+			row64:    kb.U32ToU64(row),
+			cols:     kb.ArgU32(6),
+			lane:     lane,
+		}
 		yAddr := kb.ArgU64(2)
-		lutAddr := kb.ArgU64(3)
-		lut2Addr := kb.ArgU64(4)
-		cols := kb.ArgU32(6)
 		scale := kb.ArgF32(7)
 		accum := kb.ArgU32(8)
 
-		row64 := kb.U32ToU64(row)
-		var partial ir.Val
-
-		switch typ {
-		case gguf.TypeF32:
-			rowBytes := kb.IMulU64(kb.U32ToU64(cols), kb.U64(4))
-			wRow := kb.IAddU64(wAddr, kb.IMulU64(row64, rowBytes))
-			partial = kb.ForU32Accum(lane, cols, kb.C32, kb.CF0, func(i, acc ir.Val) ir.Val {
-				return kb.FMA(kb.LoadF32(wRow, i), kb.LoadF32(xAddr, i), acc)
-			})
-
-		case gguf.TypeBF16:
-			rowBytes := kb.IMulU64(kb.U32ToU64(cols), kb.U64(2))
-			wRow := kb.IAddU64(wAddr, kb.IMulU64(row64, rowBytes))
-			partial = kb.ForU32Accum(lane, cols, kb.C32, kb.CF0, func(i, acc ir.Val) ir.Val {
-				wv := kb.UnpackBF16Low(kb.LoadU16(wRow, i))
-				return kb.FMA(wv, kb.LoadF32(xAddr, i), acc)
-			})
-
-		case gguf.TypeQ8_0:
-			c34 := kb.U32(34)
-			nb := kb.Shr(cols, kb.C5)
-			rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(34))
-			wRow := kb.IAddU64(wAddr, kb.IMulU64(row64, rowBytes))
-			partial = kb.ForU32Accum(lane, nb, kb.C32, kb.CF0, func(b, acc ir.Val) ir.Val {
-				bOff := kb.IMul(b, c34)
-				d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
-				qsOff := kb.IAdd(bOff, kb.C2)
-				xBase := kb.Shl(b, kb.C5)
-				bs := kb.ForU32Accum(kb.C0, kb.C32, kb.C1, kb.CF0, func(j, s ir.Val) ir.Val {
-					qv := kb.LoadS8AsF32(wRow, kb.IAdd(qsOff, j))
-					xv := kb.LoadF32(xAddr, kb.IAdd(xBase, j))
-					return kb.FMA(qv, xv, s)
-				})
-				return kb.FMA(d, bs, acc)
-			})
-
-		case gguf.TypeQ5_0:
-			c22 := kb.U32(22)
-			c0F := kb.U32(0x0F)
-			cf16 := kb.F32(16.0)
-			nb := kb.Shr(cols, kb.C5)
-			rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(22))
-			wRow := kb.IAddU64(wAddr, kb.IMulU64(row64, rowBytes))
-			partial = kb.ForU32Accum(lane, nb, kb.C32, kb.CF0, func(b, acc ir.Val) ir.Val {
-				bOff := kb.IMul(b, c22)
-				d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
-				qh := kb.LoadUnalignedU32(wRow, kb.IAdd(bOff, kb.C2))
-				qsOff := kb.IAdd(bOff, kb.C6)
-				xBase := kb.Shl(b, kb.C5)
-				bs := kb.ForU32Accum(kb.C0, kb.C16, kb.C1, kb.CF0, func(j, s ir.Val) ir.Val {
-					qb := kb.LoadU8(wRow, kb.IAdd(qsOff, j))
-					xh0 := kb.Shl(kb.BitAnd(kb.Shr(qh, j), kb.C1), kb.C4)
-					xh1 := kb.Shl(kb.BitAnd(kb.Shr(qh, kb.IAdd(j, kb.C16)), kb.C1), kb.C4)
-					q0 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.BitAnd(qb, c0F), xh0)), cf16)
-					q1 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.Shr(qb, kb.C4), xh1)), cf16)
-					s = kb.FMA(q0, kb.LoadF32(xAddr, kb.IAdd(xBase, j)), s)
-					s = kb.FMA(q1, kb.LoadF32(xAddr, kb.IAdd(xBase, kb.IAdd(j, kb.C16))), s)
-					return s
-				})
-				return kb.FMA(d, bs, acc)
-			})
-
-		case gguf.TypeIQ4_NL:
-			c18 := kb.U32(18)
-			c0F := kb.U32(0x0F)
-			nb := kb.Shr(cols, kb.C5)
-			rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(18))
-			wRow := kb.IAddU64(wAddr, kb.IMulU64(row64, rowBytes))
-			partial = kb.ForU32Accum(lane, nb, kb.C32, kb.CF0, func(b, acc ir.Val) ir.Val {
-				bOff := kb.IMul(b, c18)
-				d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
-				qsOff := kb.IAdd(bOff, kb.C2)
-				xBase := kb.Shl(b, kb.C5)
-				bs := kb.ForU32Accum(kb.C0, kb.C16, kb.C1, kb.CF0, func(j, s ir.Val) ir.Val {
-					qb := kb.LoadU8(wRow, kb.IAdd(qsOff, j))
-					v0 := kb.LoadS8AsF32(lutAddr, kb.BitAnd(qb, c0F))
-					v1 := kb.LoadS8AsF32(lutAddr, kb.Shr(qb, kb.C4))
-					s = kb.FMA(v0, kb.LoadF32(xAddr, kb.IAdd(xBase, j)), s)
-					s = kb.FMA(v1, kb.LoadF32(xAddr, kb.IAdd(xBase, kb.IAdd(j, kb.C16))), s)
-					return s
-				})
-				return kb.FMA(d, bs, acc)
-			})
-
-		case gguf.TypeQ2_0:
-			c18 := kb.U32(18)
-			nb := kb.Shr(cols, kb.C6)
-			rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(18))
-			wRow := kb.IAddU64(wAddr, kb.IMulU64(row64, rowBytes))
-			partial = kb.ForU32Accum(lane, nb, kb.C32, kb.CF0, func(b, acc ir.Val) ir.Val {
-				bOff := kb.IMul(b, c18)
-				d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
-				qsOff := kb.IAdd(bOff, kb.C2)
-				xBase := kb.Shl(b, kb.C6)
-				bs := kb.ForU32Accum(kb.C0, kb.C16, kb.C1, kb.CF0, func(j, s ir.Val) ir.Val {
-					qb := kb.LoadU8(wRow, kb.IAdd(qsOff, j))
-					xj := kb.IAdd(xBase, kb.Shl(j, kb.C2))
-					q0 := kb.FSub(kb.U32ToF32(kb.BitAnd(qb, kb.C3)), kb.CF1)
-					q1 := kb.FSub(kb.U32ToF32(kb.BitAnd(kb.Shr(qb, kb.C2), kb.C3)), kb.CF1)
-					q2 := kb.FSub(kb.U32ToF32(kb.BitAnd(kb.Shr(qb, kb.C4), kb.C3)), kb.CF1)
-					q3 := kb.FSub(kb.U32ToF32(kb.BitAnd(kb.Shr(qb, kb.C6), kb.C3)), kb.CF1)
-					s = kb.FMA(q0, kb.LoadF32(xAddr, xj), s)
-					s = kb.FMA(q1, kb.LoadF32(xAddr, kb.IAdd(xj, kb.C1)), s)
-					s = kb.FMA(q2, kb.LoadF32(xAddr, kb.IAdd(xj, kb.C2)), s)
-					s = kb.FMA(q3, kb.LoadF32(xAddr, kb.IAdd(xj, kb.C3)), s)
-					return s
-				})
-				return kb.FMA(d, bs, acc)
-			})
-
-		case gguf.TypeQ6_K:
-			c96 := kb.U32(96)
-			c64 := kb.U32(64)
-			c0F := kb.U32(0x0F)
-			cf32 := kb.F32(32.0)
-			nb := kb.Shr(cols, kb.C8)
-			nb64 := kb.U32ToU64(nb)
-			rowPtr := kb.IAddU64(wAddr, kb.IMulU64(kb.IMulU64(row64, nb64), kb.U64(210)))
-			qhPlane := kb.IAddU64(rowPtr, kb.ShlU64(nb64, kb.C7))
-			scPlane := kb.IAddU64(rowPtr, kb.IMulU64(nb64, kb.U64(192)))
-			dPlane := kb.IAddU64(rowPtr, kb.IMulU64(nb64, kb.U64(208)))
-			is := kb.Shr(lane, kb.C4)
-			qlLane := kb.BitOr(kb.Shl(kb.BitAnd(lane, kb.U32(28)), kb.C2), kb.BitAnd(lane, kb.C3))
-			qhLane := kb.BitOr(kb.Shl(kb.BitAnd(lane, kb.U32(28)), kb.C1), kb.BitAnd(lane, kb.C3))
-			partial = kb.ForU32Accum(kb.C0, nb, kb.C1, kb.CF0, func(b, acc ir.Val) ir.Val {
-				b64 := kb.U32ToU64(b)
-				qlBase := kb.IAddU64(rowPtr, kb.ShlU64(b64, kb.C7))
-				qhBase := kb.IAddU64(qhPlane, kb.ShlU64(b64, kb.C6))
-				scBase := kb.IAddU64(scPlane, kb.ShlU64(b64, kb.C4))
-				dBase := kb.IAddU64(dPlane, kb.ShlU64(b64, kb.C1))
-				d := kb.UnpackFP16Low(kb.LoadUnalignedU16(dBase, kb.C0))
-				xBlk := kb.Shl(b, kb.C8)
-				blkSum := kb.CF0
-				for half := range uint32(2) {
-					qlOff := kb.IAdd(kb.U32(half*8), qlLane)
-					qhOff := kb.IAdd(kb.U32(half*4), qhLane)
-					scOff := kb.IAdd(kb.U32(half*8), kb.Shl(is, kb.C2))
-					xH := kb.IAdd(xBlk, kb.U32(half*128))
-
-					ql0 := kb.LoadU8(qlBase, qlOff)
-					ql32 := kb.LoadU8(qlBase, kb.IAdd(qlOff, kb.C4))
-					qhB := kb.LoadU8(qhBase, qhOff)
-
-					q1 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.BitAnd(ql0, c0F), kb.Shl(kb.BitAnd(qhB, kb.C3), kb.C4))), cf32)
-					q2 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.BitAnd(ql32, c0F), kb.Shl(kb.BitAnd(kb.Shr(qhB, kb.C2), kb.C3), kb.C4))), cf32)
-					q3 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.Shr(ql0, kb.C4), kb.Shl(kb.BitAnd(kb.Shr(qhB, kb.C4), kb.C3), kb.C4))), cf32)
-					q4 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.Shr(ql32, kb.C4), kb.Shl(kb.BitAnd(kb.Shr(qhB, kb.C6), kb.C3), kb.C4))), cf32)
-
-					sc0 := kb.LoadS8AsF32(scBase, scOff)
-					sc1 := kb.LoadS8AsF32(scBase, kb.IAdd(scOff, kb.C1))
-					sc2 := kb.LoadS8AsF32(scBase, kb.IAdd(scOff, kb.C2))
-					sc3 := kb.LoadS8AsF32(scBase, kb.IAdd(scOff, kb.C3))
-
-					blkSum = kb.FMA(kb.FMul(sc0, q1), kb.LoadF32(xAddr, kb.IAdd(xH, lane)), blkSum)
-					blkSum = kb.FMA(kb.FMul(sc1, q2), kb.LoadF32(xAddr, kb.IAdd(xH, kb.IAdd(lane, kb.C32))), blkSum)
-					blkSum = kb.FMA(kb.FMul(sc2, q3), kb.LoadF32(xAddr, kb.IAdd(xH, kb.IAdd(lane, c64))), blkSum)
-					blkSum = kb.FMA(kb.FMul(sc3, q4), kb.LoadF32(xAddr, kb.IAdd(xH, kb.IAdd(lane, c96))), blkSum)
-				}
-				return kb.FMA(d, blkSum, acc)
-			})
-
-		case gguf.TypeIQ2_XXS:
-			c66 := kb.U32(66)
-			c28 := kb.U32(28)
-			c127 := kb.U32(127)
-			cFF := kb.U32(0xFF)
-			nb := kb.Shr(cols, kb.C8)
-			rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(66))
-			wRow := kb.IAddU64(wAddr, kb.IMulU64(row64, rowBytes))
-			ib32 := kb.Shr(lane, kb.C2)
-			l := kb.BitAnd(lane, kb.C3)
-			l7 := kb.IMul(l, kb.C7)
-			subOffConst := kb.IAdd(kb.C2, kb.Shl(ib32, kb.C3))
-			xLaneOff := kb.Shl(lane, kb.C3)
-			partial = kb.ForU32Accum(kb.C0, nb, kb.C1, kb.CF0, func(b, acc ir.Val) ir.Val {
-				bOff := kb.IMul(b, c66)
-				d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
-				subOff := kb.IAdd(bOff, subOffConst)
-				gIdx := kb.LoadU8(wRow, kb.IAdd(subOff, l))
-				aux1 := kb.LoadUnalignedU32(wRow, kb.IAdd(subOff, kb.C4))
-				db := kb.FMul(kb.FMul(d, kb.FAdd(kb.CFHalf, kb.U32ToF32(kb.Shr(aux1, c28)))), kb.CFQuarter)
-				grid64 := kb.LoadU64(lutAddr, gIdx)
-				sgnIdx := kb.BitAnd(kb.Shr(aux1, l7), c127)
-				sgn := kb.LoadU8(lut2Addr, sgnIdx)
-				xBase := kb.IAdd(kb.Shl(b, kb.C8), xLaneOff)
-				s8 := kb.CF0
-				for j := range uint32(8) {
-					magU32 := kb.BitAnd(kb.U64ToU32(kb.ShrU64(grid64, kb.U64(uint64(j*8)))), cFF)
-					magF := kb.U32ToF32(magU32)
-					bit := kb.INe(kb.BitAnd(sgn, kb.U32(1<<j)), kb.C0)
-					signedMag := kb.Select(bit, kb.FNeg(magF), magF)
-					s8 = kb.FMA(signedMag, kb.LoadF32(xAddr, kb.IAdd(xBase, kb.U32(j))), s8)
-				}
-				return kb.FMA(db, s8, acc)
-			})
-
-		case gguf.TypeIQ2_S:
-			c82 := kb.U32(82)
-			c34 := kb.U32(34)
-			c66 := kb.U32(66)
-			c74 := kb.U32(74)
-			c0F := kb.U32(0x0F)
-			c300 := kb.U32(0x300)
-			cFF := kb.U32(0xFF)
-			nb := kb.Shr(cols, kb.C8)
-			rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(82))
-			wRow := kb.IAddU64(wAddr, kb.IMulU64(row64, rowBytes))
-			ib32 := kb.Shr(lane, kb.C2)
-			l := kb.BitAnd(lane, kb.C3)
-			qhShift := kb.ISub(kb.C8, kb.Shl(l, kb.C1))
-			isHiHalf := kb.INe(kb.BitAnd(l, kb.C2), kb.C0)
-			xLaneOff := kb.Shl(lane, kb.C3)
-			partial = kb.ForU32Accum(kb.C0, nb, kb.C1, kb.CF0, func(b, acc ir.Val) ir.Val {
-				bOff := kb.IMul(b, c82)
-				d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
-				qsB := kb.LoadU8(wRow, kb.IAdd(bOff, kb.IAdd(kb.C2, lane)))
-				sgn := kb.LoadU8(wRow, kb.IAdd(bOff, kb.IAdd(c34, lane)))
-				qhB := kb.LoadU8(wRow, kb.IAdd(bOff, kb.IAdd(c66, ib32)))
-				scB := kb.LoadU8(wRow, kb.IAdd(bOff, kb.IAdd(c74, ib32)))
-				scNib := kb.Select(isHiHalf, kb.Shr(scB, kb.C4), kb.BitAnd(scB, c0F))
-				dl := kb.FMul(kb.FMul(d, kb.FAdd(kb.CFHalf, kb.U32ToF32(scNib))), kb.CFQuarter)
-				gIdx := kb.BitOr(qsB, kb.BitAnd(kb.Shl(qhB, qhShift), c300))
-				grid64 := kb.LoadU64(lutAddr, gIdx)
-				xBase := kb.IAdd(kb.Shl(b, kb.C8), xLaneOff)
-				s8 := kb.CF0
-				for j := range uint32(8) {
-					magU32 := kb.BitAnd(kb.U64ToU32(kb.ShrU64(grid64, kb.U64(uint64(j*8)))), cFF)
-					magF := kb.U32ToF32(magU32)
-					bit := kb.INe(kb.BitAnd(sgn, kb.U32(1<<j)), kb.C0)
-					signedMag := kb.Select(bit, kb.FNeg(magF), magF)
-					s8 = kb.FMA(signedMag, kb.LoadF32(xAddr, kb.IAdd(xBase, kb.U32(j))), s8)
-				}
-				return kb.FMA(dl, s8, acc)
-			})
-
-		default:
-			panic(fmt.Sprintf("isa.MatVecSpec: unsupported TensorType %d", typ))
-		}
-
+		partial := emitMatVecPartial(kb, typ, mv)
 		sum := kb.SubgroupFAdd(partial)
 		kb.If(kb.IEq(lane, kb.C0), func() {
 			scaled := kb.FMul(sum, scale)
@@ -302,6 +67,265 @@ func MatVecSpec(typ gguf.TensorType) rdna4.KernelSpec {
 	})
 
 	return kb.Build()
+}
+
+type matVecArgs struct {
+	wAddr, xAddr, lutAddr, lut2Addr ir.Val
+	row64, cols, lane               ir.Val
+}
+
+func emitMatVecPartial(kb *KB, typ gguf.TensorType, mv matVecArgs) ir.Val {
+	switch typ {
+	case gguf.TypeF32:
+		rowBytes := kb.IMulU64(kb.U32ToU64(mv.cols), kb.U64(4))
+		wRow := kb.IAddU64(mv.wAddr, kb.IMulU64(mv.row64, rowBytes))
+		return kb.ForU32Accum(mv.lane, mv.cols, kb.C32, kb.CF0, func(i, acc ir.Val) ir.Val {
+			return kb.FMA(kb.LoadF32(wRow, i), kb.LoadF32(mv.xAddr, i), acc)
+		})
+	case gguf.TypeBF16:
+		rowBytes := kb.IMulU64(kb.U32ToU64(mv.cols), kb.U64(2))
+		wRow := kb.IAddU64(mv.wAddr, kb.IMulU64(mv.row64, rowBytes))
+		return kb.ForU32Accum(mv.lane, mv.cols, kb.C32, kb.CF0, func(i, acc ir.Val) ir.Val {
+			wv := kb.UnpackBF16Low(kb.LoadU16(wRow, i))
+			return kb.FMA(wv, kb.LoadF32(mv.xAddr, i), acc)
+		})
+	case gguf.TypeQ8_0:
+		return emitMatVecQ8_0(kb, mv)
+	case gguf.TypeQ5_0:
+		return emitMatVecQ5_0(kb, mv)
+	case gguf.TypeIQ4_NL:
+		return emitMatVecIQ4NL(kb, mv)
+	case gguf.TypeQ2_0:
+		return emitMatVecQ2_0(kb, mv)
+	case gguf.TypeQ6_K:
+		return emitMatVecQ6K(kb, mv)
+	case gguf.TypeIQ2_XXS:
+		return emitMatVecIQ2XXS(kb, mv)
+	case gguf.TypeIQ2_S:
+		return emitMatVecIQ2S(kb, mv)
+	default:
+		panic(fmt.Sprintf("isa.MatVecSpec: unsupported TensorType %d", typ))
+	}
+}
+
+func emitMatVecQ8_0(kb *KB, mv matVecArgs) ir.Val {
+	c34 := kb.U32(34)
+	nb := kb.Shr(mv.cols, kb.C5)
+	rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(34))
+	wRow := kb.IAddU64(mv.wAddr, kb.IMulU64(mv.row64, rowBytes))
+	return kb.ForU32Accum(mv.lane, nb, kb.C32, kb.CF0, func(b, acc ir.Val) ir.Val {
+		bOff := kb.IMul(b, c34)
+		d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
+		qsOff := kb.IAdd(bOff, kb.C2)
+		xBase := kb.Shl(b, kb.C5)
+		bs := kb.ForU32Accum(kb.C0, kb.C32, kb.C1, kb.CF0, func(j, s ir.Val) ir.Val {
+			qv := kb.LoadS8AsF32(wRow, kb.IAdd(qsOff, j))
+			xv := kb.LoadF32(mv.xAddr, kb.IAdd(xBase, j))
+			return kb.FMA(qv, xv, s)
+		})
+		return kb.FMA(d, bs, acc)
+	})
+}
+
+func emitMatVecQ5_0(kb *KB, mv matVecArgs) ir.Val {
+	c22 := kb.U32(22)
+	c0F := kb.U32(0x0F)
+	cf16 := kb.F32(16.0)
+	nb := kb.Shr(mv.cols, kb.C5)
+	rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(22))
+	wRow := kb.IAddU64(mv.wAddr, kb.IMulU64(mv.row64, rowBytes))
+	return kb.ForU32Accum(mv.lane, nb, kb.C32, kb.CF0, func(b, acc ir.Val) ir.Val {
+		bOff := kb.IMul(b, c22)
+		d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
+		qh := kb.LoadUnalignedU32(wRow, kb.IAdd(bOff, kb.C2))
+		qsOff := kb.IAdd(bOff, kb.C6)
+		xBase := kb.Shl(b, kb.C5)
+		bs := kb.ForU32Accum(kb.C0, kb.C16, kb.C1, kb.CF0, func(j, s ir.Val) ir.Val {
+			qb := kb.LoadU8(wRow, kb.IAdd(qsOff, j))
+			xh0 := kb.Shl(kb.BitAnd(kb.Shr(qh, j), kb.C1), kb.C4)
+			xh1 := kb.Shl(kb.BitAnd(kb.Shr(qh, kb.IAdd(j, kb.C16)), kb.C1), kb.C4)
+			q0 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.BitAnd(qb, c0F), xh0)), cf16)
+			q1 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.Shr(qb, kb.C4), xh1)), cf16)
+			s = kb.FMA(q0, kb.LoadF32(mv.xAddr, kb.IAdd(xBase, j)), s)
+			s = kb.FMA(q1, kb.LoadF32(mv.xAddr, kb.IAdd(xBase, kb.IAdd(j, kb.C16))), s)
+			return s
+		})
+		return kb.FMA(d, bs, acc)
+	})
+}
+
+func emitMatVecIQ4NL(kb *KB, mv matVecArgs) ir.Val {
+	c18 := kb.U32(18)
+	c0F := kb.U32(0x0F)
+	nb := kb.Shr(mv.cols, kb.C5)
+	rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(18))
+	wRow := kb.IAddU64(mv.wAddr, kb.IMulU64(mv.row64, rowBytes))
+	return kb.ForU32Accum(mv.lane, nb, kb.C32, kb.CF0, func(b, acc ir.Val) ir.Val {
+		bOff := kb.IMul(b, c18)
+		d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
+		qsOff := kb.IAdd(bOff, kb.C2)
+		xBase := kb.Shl(b, kb.C5)
+		bs := kb.ForU32Accum(kb.C0, kb.C16, kb.C1, kb.CF0, func(j, s ir.Val) ir.Val {
+			qb := kb.LoadU8(wRow, kb.IAdd(qsOff, j))
+			v0 := kb.LoadS8AsF32(mv.lutAddr, kb.BitAnd(qb, c0F))
+			v1 := kb.LoadS8AsF32(mv.lutAddr, kb.Shr(qb, kb.C4))
+			s = kb.FMA(v0, kb.LoadF32(mv.xAddr, kb.IAdd(xBase, j)), s)
+			s = kb.FMA(v1, kb.LoadF32(mv.xAddr, kb.IAdd(xBase, kb.IAdd(j, kb.C16))), s)
+			return s
+		})
+		return kb.FMA(d, bs, acc)
+	})
+}
+
+func emitMatVecQ2_0(kb *KB, mv matVecArgs) ir.Val {
+	c18 := kb.U32(18)
+	nb := kb.Shr(mv.cols, kb.C6)
+	rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(18))
+	wRow := kb.IAddU64(mv.wAddr, kb.IMulU64(mv.row64, rowBytes))
+	return kb.ForU32Accum(mv.lane, nb, kb.C32, kb.CF0, func(b, acc ir.Val) ir.Val {
+		bOff := kb.IMul(b, c18)
+		d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
+		qsOff := kb.IAdd(bOff, kb.C2)
+		xBase := kb.Shl(b, kb.C6)
+		bs := kb.ForU32Accum(kb.C0, kb.C16, kb.C1, kb.CF0, func(j, s ir.Val) ir.Val {
+			qb := kb.LoadU8(wRow, kb.IAdd(qsOff, j))
+			xj := kb.IAdd(xBase, kb.Shl(j, kb.C2))
+			q0 := kb.FSub(kb.U32ToF32(kb.BitAnd(qb, kb.C3)), kb.CF1)
+			q1 := kb.FSub(kb.U32ToF32(kb.BitAnd(kb.Shr(qb, kb.C2), kb.C3)), kb.CF1)
+			q2 := kb.FSub(kb.U32ToF32(kb.BitAnd(kb.Shr(qb, kb.C4), kb.C3)), kb.CF1)
+			q3 := kb.FSub(kb.U32ToF32(kb.BitAnd(kb.Shr(qb, kb.C6), kb.C3)), kb.CF1)
+			s = kb.FMA(q0, kb.LoadF32(mv.xAddr, xj), s)
+			s = kb.FMA(q1, kb.LoadF32(mv.xAddr, kb.IAdd(xj, kb.C1)), s)
+			s = kb.FMA(q2, kb.LoadF32(mv.xAddr, kb.IAdd(xj, kb.C2)), s)
+			s = kb.FMA(q3, kb.LoadF32(mv.xAddr, kb.IAdd(xj, kb.C3)), s)
+			return s
+		})
+		return kb.FMA(d, bs, acc)
+	})
+}
+
+func emitMatVecQ6K(kb *KB, mv matVecArgs) ir.Val {
+	c96 := kb.U32(96)
+	c64 := kb.U32(64)
+	c0F := kb.U32(0x0F)
+	cf32 := kb.F32(32.0)
+	nb := kb.Shr(mv.cols, kb.C8)
+	nb64 := kb.U32ToU64(nb)
+	rowPtr := kb.IAddU64(mv.wAddr, kb.IMulU64(kb.IMulU64(mv.row64, nb64), kb.U64(210)))
+	qhPlane := kb.IAddU64(rowPtr, kb.ShlU64(nb64, kb.C7))
+	scPlane := kb.IAddU64(rowPtr, kb.IMulU64(nb64, kb.U64(192)))
+	dPlane := kb.IAddU64(rowPtr, kb.IMulU64(nb64, kb.U64(208)))
+	is := kb.Shr(mv.lane, kb.C4)
+	qlLane := kb.BitOr(kb.Shl(kb.BitAnd(mv.lane, kb.U32(28)), kb.C2), kb.BitAnd(mv.lane, kb.C3))
+	qhLane := kb.BitOr(kb.Shl(kb.BitAnd(mv.lane, kb.U32(28)), kb.C1), kb.BitAnd(mv.lane, kb.C3))
+	return kb.ForU32Accum(kb.C0, nb, kb.C1, kb.CF0, func(b, acc ir.Val) ir.Val {
+		b64 := kb.U32ToU64(b)
+		qlBase := kb.IAddU64(rowPtr, kb.ShlU64(b64, kb.C7))
+		qhBase := kb.IAddU64(qhPlane, kb.ShlU64(b64, kb.C6))
+		scBase := kb.IAddU64(scPlane, kb.ShlU64(b64, kb.C4))
+		dBase := kb.IAddU64(dPlane, kb.ShlU64(b64, kb.C1))
+		d := kb.UnpackFP16Low(kb.LoadUnalignedU16(dBase, kb.C0))
+		xBlk := kb.Shl(b, kb.C8)
+		blkSum := kb.CF0
+		for half := range uint32(2) {
+			qlOff := kb.IAdd(kb.U32(half*8), qlLane)
+			qhOff := kb.IAdd(kb.U32(half*4), qhLane)
+			scOff := kb.IAdd(kb.U32(half*8), kb.Shl(is, kb.C2))
+			xH := kb.IAdd(xBlk, kb.U32(half*128))
+			ql0 := kb.LoadU8(qlBase, qlOff)
+			ql32 := kb.LoadU8(qlBase, kb.IAdd(qlOff, kb.C4))
+			qhB := kb.LoadU8(qhBase, qhOff)
+			q1 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.BitAnd(ql0, c0F), kb.Shl(kb.BitAnd(qhB, kb.C3), kb.C4))), cf32)
+			q2 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.BitAnd(ql32, c0F), kb.Shl(kb.BitAnd(kb.Shr(qhB, kb.C2), kb.C3), kb.C4))), cf32)
+			q3 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.Shr(ql0, kb.C4), kb.Shl(kb.BitAnd(kb.Shr(qhB, kb.C4), kb.C3), kb.C4))), cf32)
+			q4 := kb.FSub(kb.U32ToF32(kb.BitOr(kb.Shr(ql32, kb.C4), kb.Shl(kb.BitAnd(kb.Shr(qhB, kb.C6), kb.C3), kb.C4))), cf32)
+			sc0 := kb.LoadS8AsF32(scBase, scOff)
+			sc1 := kb.LoadS8AsF32(scBase, kb.IAdd(scOff, kb.C1))
+			sc2 := kb.LoadS8AsF32(scBase, kb.IAdd(scOff, kb.C2))
+			sc3 := kb.LoadS8AsF32(scBase, kb.IAdd(scOff, kb.C3))
+			blkSum = kb.FMA(kb.FMul(sc0, q1), kb.LoadF32(mv.xAddr, kb.IAdd(xH, mv.lane)), blkSum)
+			blkSum = kb.FMA(kb.FMul(sc1, q2), kb.LoadF32(mv.xAddr, kb.IAdd(xH, kb.IAdd(mv.lane, kb.C32))), blkSum)
+			blkSum = kb.FMA(kb.FMul(sc2, q3), kb.LoadF32(mv.xAddr, kb.IAdd(xH, kb.IAdd(mv.lane, c64))), blkSum)
+			blkSum = kb.FMA(kb.FMul(sc3, q4), kb.LoadF32(mv.xAddr, kb.IAdd(xH, kb.IAdd(mv.lane, c96))), blkSum)
+		}
+		return kb.FMA(d, blkSum, acc)
+	})
+}
+
+func emitMatVecIQ2XXS(kb *KB, mv matVecArgs) ir.Val {
+	c66 := kb.U32(66)
+	c28 := kb.U32(28)
+	c127 := kb.U32(127)
+	cFF := kb.U32(0xFF)
+	nb := kb.Shr(mv.cols, kb.C8)
+	rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(66))
+	wRow := kb.IAddU64(mv.wAddr, kb.IMulU64(mv.row64, rowBytes))
+	ib32 := kb.Shr(mv.lane, kb.C2)
+	l := kb.BitAnd(mv.lane, kb.C3)
+	l7 := kb.IMul(l, kb.C7)
+	subOffConst := kb.IAdd(kb.C2, kb.Shl(ib32, kb.C3))
+	xLaneOff := kb.Shl(mv.lane, kb.C3)
+	return kb.ForU32Accum(kb.C0, nb, kb.C1, kb.CF0, func(b, acc ir.Val) ir.Val {
+		bOff := kb.IMul(b, c66)
+		d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
+		subOff := kb.IAdd(bOff, subOffConst)
+		gIdx := kb.LoadU8(wRow, kb.IAdd(subOff, l))
+		aux1 := kb.LoadUnalignedU32(wRow, kb.IAdd(subOff, kb.C4))
+		db := kb.FMul(kb.FMul(d, kb.FAdd(kb.CFHalf, kb.U32ToF32(kb.Shr(aux1, c28)))), kb.CFQuarter)
+		grid64 := kb.LoadU64(mv.lutAddr, gIdx)
+		sgnIdx := kb.BitAnd(kb.Shr(aux1, l7), c127)
+		sgn := kb.LoadU8(mv.lut2Addr, sgnIdx)
+		xBase := kb.IAdd(kb.Shl(b, kb.C8), xLaneOff)
+		s8 := kb.CF0
+		for j := range uint32(8) {
+			magU32 := kb.BitAnd(kb.U64ToU32(kb.ShrU64(grid64, kb.U64(uint64(j*8)))), cFF)
+			magF := kb.U32ToF32(magU32)
+			bit := kb.INe(kb.BitAnd(sgn, kb.U32(1<<j)), kb.C0)
+			signedMag := kb.Select(bit, kb.FNeg(magF), magF)
+			s8 = kb.FMA(signedMag, kb.LoadF32(mv.xAddr, kb.IAdd(xBase, kb.U32(j))), s8)
+		}
+		return kb.FMA(db, s8, acc)
+	})
+}
+
+func emitMatVecIQ2S(kb *KB, mv matVecArgs) ir.Val {
+	c82 := kb.U32(82)
+	c34 := kb.U32(34)
+	c66 := kb.U32(66)
+	c74 := kb.U32(74)
+	c0F := kb.U32(0x0F)
+	c300 := kb.U32(0x300)
+	cFF := kb.U32(0xFF)
+	nb := kb.Shr(mv.cols, kb.C8)
+	rowBytes := kb.IMulU64(kb.U32ToU64(nb), kb.U64(82))
+	wRow := kb.IAddU64(mv.wAddr, kb.IMulU64(mv.row64, rowBytes))
+	ib32 := kb.Shr(mv.lane, kb.C2)
+	l := kb.BitAnd(mv.lane, kb.C3)
+	qhShift := kb.ISub(kb.C8, kb.Shl(l, kb.C1))
+	isHiHalf := kb.INe(kb.BitAnd(l, kb.C2), kb.C0)
+	xLaneOff := kb.Shl(mv.lane, kb.C3)
+	return kb.ForU32Accum(kb.C0, nb, kb.C1, kb.CF0, func(b, acc ir.Val) ir.Val {
+		bOff := kb.IMul(b, c82)
+		d := kb.UnpackFP16Low(kb.LoadUnalignedU16(wRow, bOff))
+		qsB := kb.LoadU8(wRow, kb.IAdd(bOff, kb.IAdd(kb.C2, mv.lane)))
+		sgn := kb.LoadU8(wRow, kb.IAdd(bOff, kb.IAdd(c34, mv.lane)))
+		qhB := kb.LoadU8(wRow, kb.IAdd(bOff, kb.IAdd(c66, ib32)))
+		scB := kb.LoadU8(wRow, kb.IAdd(bOff, kb.IAdd(c74, ib32)))
+		scNib := kb.Select(isHiHalf, kb.Shr(scB, kb.C4), kb.BitAnd(scB, c0F))
+		dl := kb.FMul(kb.FMul(d, kb.FAdd(kb.CFHalf, kb.U32ToF32(scNib))), kb.CFQuarter)
+		gIdx := kb.BitOr(qsB, kb.BitAnd(kb.Shl(qhB, qhShift), c300))
+		grid64 := kb.LoadU64(mv.lutAddr, gIdx)
+		xBase := kb.IAdd(kb.Shl(b, kb.C8), xLaneOff)
+		s8 := kb.CF0
+		for j := range uint32(8) {
+			magU32 := kb.BitAnd(kb.U64ToU32(kb.ShrU64(grid64, kb.U64(uint64(j*8)))), cFF)
+			magF := kb.U32ToF32(magU32)
+			bit := kb.INe(kb.BitAnd(sgn, kb.U32(1<<j)), kb.C0)
+			signedMag := kb.Select(bit, kb.FNeg(magF), magF)
+			s8 = kb.FMA(signedMag, kb.LoadF32(mv.xAddr, kb.IAdd(xBase, kb.U32(j))), s8)
+		}
+		return kb.FMA(dl, s8, acc)
+	})
 }
 
 // MatVecF32_BatchSpec computes Y[t, row] = scale * (W_f32[row] . X[t]) for batchT tokens simultaneously

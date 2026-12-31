@@ -206,45 +206,10 @@ func DecodeSharedGateUpSwiGLUSpec(batchT int) rdna4.KernelSpec {
 			b := kb.IAdd(tileBaseB, locB)
 			locIdx := kb.IAdd(kb.Shl(locB, kb.C3), wInBlk)
 			gIdx := kb.IAdd(tileBaseV4, locIdx)
-
-			rawDg := kb.LoadU16(gBase, b)
-			rawDu := kb.LoadU16(uBase, b)
-			gw := kb.LoadU32(gQs, gIdx)
-			uw := kb.LoadU32(uQs, gIdx)
-			dg := kb.UnpackFP16Low(rawDg)
-			du := kb.UnpackFP16Low(rawDu)
-			gq0 := kb.S32ToF32(kb.BitFieldSExtract(gw, kb.C0, kb.C8))
-			gq1 := kb.S32ToF32(kb.BitFieldSExtract(gw, kb.C8, kb.C8))
-			gq2 := kb.S32ToF32(kb.BitFieldSExtract(gw, kb.C16, kb.C8))
-			gq3 := kb.S32ToF32(kb.BitFieldSExtract(gw, c24, kb.C8))
-			uq0 := kb.S32ToF32(kb.BitFieldSExtract(uw, kb.C0, kb.C8))
-			uq1 := kb.S32ToF32(kb.BitFieldSExtract(uw, kb.C8, kb.C8))
-			uq2 := kb.S32ToF32(kb.BitFieldSExtract(uw, kb.C16, kb.C8))
-			uq3 := kb.S32ToF32(kb.BitFieldSExtract(uw, c24, kb.C8))
-
-			for t := 0; t < batchT; t++ {
-				sIdx := locIdx
-				if t > 0 {
-					sIdx = kb.IAdd(locIdx, kb.U32(uint32(t*64)))
-				}
-				xv := kb.LoadShared(smemV4, sIdx)
-				x0 := kb.Extract(xv, 0)
-				x1 := kb.Extract(xv, 1)
-				x2 := kb.Extract(xv, 2)
-				x3 := kb.Extract(xv, 3)
-
-				gs := kb.FMul(gq0, x0)
-				gs = kb.FMA(gq1, x1, gs)
-				gs = kb.FMA(gq2, x2, gs)
-				gs = kb.FMA(gq3, x3, gs)
-				cur[t] = kb.FMA(dg, gs, cur[t])
-
-				us := kb.FMul(uq0, x0)
-				us = kb.FMA(uq1, x1, us)
-				us = kb.FMA(uq2, x2, us)
-				us = kb.FMA(uq3, x3, us)
-				cur[batchT+t] = kb.FMA(du, us, cur[batchT+t])
-			}
+			decodeSharedGateUpStep(kb, smemV4, sguStepArgs{
+				gBase: gBase, uBase: uBase, gQs: gQs, uQs: uQs,
+				b: b, locIdx: locIdx, gIdx: gIdx, c24: c24, batchT: batchT,
+			}, cur)
 		}
 		kb.WorkgroupBarrier()
 		return cur
@@ -262,4 +227,51 @@ func DecodeSharedGateUpSwiGLUSpec(batchT int) rdna4.KernelSpec {
 		})
 	}
 	return kb.Build()
+}
+
+type sguStepArgs struct {
+	gBase, uBase, gQs, uQs ir.Val
+	b, locIdx, gIdx, c24   ir.Val
+	batchT                 int
+}
+
+func decodeSharedGateUpStep(kb *KB, smemV4 ir.SharedArray, args sguStepArgs, cur []ir.Val) {
+	rawDg := kb.LoadU16(args.gBase, args.b)
+	rawDu := kb.LoadU16(args.uBase, args.b)
+	gw := kb.LoadU32(args.gQs, args.gIdx)
+	uw := kb.LoadU32(args.uQs, args.gIdx)
+	dg := kb.UnpackFP16Low(rawDg)
+	du := kb.UnpackFP16Low(rawDu)
+	gq0 := kb.S32ToF32(kb.BitFieldSExtract(gw, kb.C0, kb.C8))
+	gq1 := kb.S32ToF32(kb.BitFieldSExtract(gw, kb.C8, kb.C8))
+	gq2 := kb.S32ToF32(kb.BitFieldSExtract(gw, kb.C16, kb.C8))
+	gq3 := kb.S32ToF32(kb.BitFieldSExtract(gw, args.c24, kb.C8))
+	uq0 := kb.S32ToF32(kb.BitFieldSExtract(uw, kb.C0, kb.C8))
+	uq1 := kb.S32ToF32(kb.BitFieldSExtract(uw, kb.C8, kb.C8))
+	uq2 := kb.S32ToF32(kb.BitFieldSExtract(uw, kb.C16, kb.C8))
+	uq3 := kb.S32ToF32(kb.BitFieldSExtract(uw, args.c24, kb.C8))
+
+	for t := 0; t < args.batchT; t++ {
+		sIdx := args.locIdx
+		if t > 0 {
+			sIdx = kb.IAdd(args.locIdx, kb.U32(uint32(t*64)))
+		}
+		xv := kb.LoadShared(smemV4, sIdx)
+		x0 := kb.Extract(xv, 0)
+		x1 := kb.Extract(xv, 1)
+		x2 := kb.Extract(xv, 2)
+		x3 := kb.Extract(xv, 3)
+
+		gs := kb.FMul(gq0, x0)
+		gs = kb.FMA(gq1, x1, gs)
+		gs = kb.FMA(gq2, x2, gs)
+		gs = kb.FMA(gq3, x3, gs)
+		cur[t] = kb.FMA(dg, gs, cur[t])
+
+		us := kb.FMul(uq0, x0)
+		us = kb.FMA(uq1, x1, us)
+		us = kb.FMA(uq2, x2, us)
+		us = kb.FMA(uq3, x3, us)
+		cur[args.batchT+t] = kb.FMA(du, us, cur[args.batchT+t])
+	}
 }
