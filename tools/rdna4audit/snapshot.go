@@ -96,6 +96,10 @@ func renderROCmDiffMD(r ROCmDiffReport, top int) string {
 	} else {
 		fmt.Fprintln(&b, "- PM4: `nvd.h` が見つからないためスキップ")
 	}
+	if r.HSARuntime != nil {
+		fmt.Fprintf(&b, "- HSA ランタイム二重 `munmap` 監査 (`%s`): `%s` (%s)\n",
+			r.HSARuntime.LibraryPath, r.HSARuntime.Status, r.HSARuntime.Detail)
+	}
 	fmt.Fprintln(&b)
 
 	limit := top
@@ -264,6 +268,10 @@ func diffSnapshots(base, target Snapshot) string {
 			base.Boundary.TotalDefined, base.Boundary.TotalUsed, base.Boundary.TotalDefPct, base.Boundary.VerifiedStatus,
 			target.Boundary.TotalDefined, target.Boundary.TotalUsed, target.Boundary.TotalDefPct, target.Boundary.VerifiedStatus)
 	}
+	if base.ROCm.HSARuntime != nil || target.ROCm.HSARuntime != nil {
+		fmt.Fprintf(&b, "- HSA ランタイム二重 `munmap` 監査: `%s` → `%s`\n",
+			hsaRuntimeStatus(base.ROCm.HSARuntime), hsaRuntimeStatus(target.ROCm.HSARuntime))
+	}
 	envDiffs := envcheck.DiffFingerprints(base.Env, target.Env)
 	fmt.Fprintf(&b, "- 環境フィンガープリント差分: `%s`\n", envcheck.FormatDiffs(envDiffs))
 	fmt.Fprintln(&b)
@@ -273,6 +281,13 @@ func diffSnapshots(base, target Snapshot) string {
 	writeDiffSection(&b, "未ロード HSA API 差分", "追加", "解消/削除", base.ROCm.HSAUnusedSymbols, target.ROCm.HSAUnusedSymbols)
 	writeDiffSection(&b, "未使用 PM4 パケット差分", "追加", "解消/削除", pm4PacketKeys(base.ROCm.PM4UnusedPackets), pm4PacketKeys(target.ROCm.PM4UnusedPackets))
 	return b.String()
+}
+
+func hsaRuntimeStatus(a *HSARuntimeAudit) string {
+	if a == nil {
+		return "none"
+	}
+	return a.Status
 }
 
 func zeroProdMethods(s Snapshot) []string {

@@ -89,6 +89,7 @@ go run ./tools/rdna4audit check-isa "global_load_tr_b128 v[4:7], v1, s[4:5]" "ds
 | Prefill 2D Interleave / `WAVES_PER_SH` / `TH_LOAD_NT` | R9700 実測で既存設定を上回らず | `internal/isa`: `TestProbeIssue135Sub1_*` |
 | 短命 Decode カーネルの `s_delay_alu` | 長い依存鎖では `-25%〜-32%` 効くが、`decode_hc_down_silu` 適用時は `JSON Edit T=1` が悪化 | `internal/isa`: `TestProbeIssue135Sub3_DelayAlu` |
 | `VPkFmaF16` による直列 FP32 積和置換 | マイクロベンチで短縮なし（`39.00 -> 39.36 us`）・FP32 精度低下 | `internal/isa`: `TestProbeIssue135Sub4` |
+| `hsakmt` ホストプール解放（`cpu_fine_pool` / `cpu_kernarg_pool`） | `__fmm_release_locked` と `mmap_aperture_release` が同一領域へ連続 2 回の `munmap`（間に `mbind` `EFAULT`）を発行し、別スレッドの新規 `mmap` を壊す。`internal/hsa/host_pool.go` の再利用キャッシュ・`CmdPool` 共有スラブ・`kvLayerStore.Reset` 基本セグメント保持で回避中 | `go run ./tools/rdna4audit rocm-diff` / `internal/hsa`: `TestProbeROCm10_HostPoolFreeDoubleMunmap` |
 
 ### C. 実装済み・待機中プリミティブ（今後のカーネル設計向け）
 

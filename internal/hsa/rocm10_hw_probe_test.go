@@ -1,8 +1,11 @@
 package hsa
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -310,4 +313,90 @@ func TestProbeROCm10_AISFileRead(t *testing.T) {
 			}
 		}
 	}
+}
+
+var (
+	reProbeMunmap = regexp.MustCompile(`munmap\((0x[0-9a-f]+),\s*(\d+)\)\s*=\s*0`)
+	reProbeMbind  = regexp.MustCompile(`mbind\((0x[0-9a-f]+),\s*(\d+),\s*MPOL_DEFAULT,.*\)\s*=\s*-1\s+EFAULT`)
+)
+
+func countDoubleMunmapTriplets(trace string, targetSize string) int {
+	lines := strings.Split(trace, "\n")
+	count := 0
+	for i := 0; i+2 < len(lines); i++ {
+		m1 := reProbeMunmap.FindStringSubmatch(lines[i])
+		if len(m1) < 3 || m1[2] != targetSize {
+			continue
+		}
+		m2 := reProbeMbind.FindStringSubmatch(lines[i+1])
+		m3 := reProbeMunmap.FindStringSubmatch(lines[i+2])
+		if len(m2) >= 3 && len(m3) >= 3 && m2[1] == m1[1] && m2[2] == m1[2] && m3[1] == m1[1] && m3[2] == m1[2] {
+			count++
+		}
+	}
+	return count
+}
+
+// TestProbeROCm10_HostPoolFreeDoubleMunmapHelper is invoked under strace by
+// TestProbeROCm10_HostPoolFreeDoubleMunmap to bypass globalHostPool and trigger raw hsakmt frees.
+func TestProbeROCm10_HostPoolFreeDoubleMunmapHelper(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 double munmap probe helper in -short")
+	}
+	if os.Getenv("SINFERENCE_TEST_DOUBLE_MUNMAP_HELPER") != "1" {
+		t.Skip("helper invoked only by TestProbeROCm10_HostPoolFreeDoubleMunmap")
+	}
+	ctx, err := NewContext()
+	if err != nil {
+		t.Skipf("HSA unavailable: %v", err)
+	}
+	defer ctx.Close()
+
+	const sz uint64 = 32768
+	hf, err := ctx.allocHostFineUncached(sz)
+	if err != nil {
+		t.Fatalf("allocHostFineUncached: %v", err)
+	}
+	if err := hf.FreeErr(); err != nil {
+		t.Fatalf("HostFine FreeErr: %v", err)
+	}
+	ka, err := ctx.allocKernargUncached(sz)
+	if err != nil {
+		t.Fatalf("allocKernargUncached: %v", err)
+	}
+	if err := ka.FreeErr(); err != nil {
+		t.Fatalf("Kernarg FreeErr: %v", err)
+	}
+}
+
+// TestProbeROCm10_HostPoolFreeDoubleMunmap checks whether libhsa-runtime64.so.1 still emits
+// munmap -> mbind(-1 EFAULT) -> munmap when freeing cpu_fine_pool / cpu_kernarg_pool buffers.
+func TestProbeROCm10_HostPoolFreeDoubleMunmap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping R9700 double munmap probe in -short")
+	}
+	stracePath, err := exec.LookPath("strace")
+	if err != nil {
+		t.Logf("[Probe ROCm10 DoubleMunmap] strace not available: %v", err)
+		return
+	}
+	tracePath := filepath.Join(t.TempDir(), "strace.log")
+	cmd := exec.CommandContext(context.Background(), stracePath,
+		"-f", "-e", "trace=munmap,mbind", "-o", tracePath,
+		os.Args[0], "-test.v", "-test.count=1", "-test.run", "^TestProbeROCm10_HostPoolFreeDoubleMunmapHelper$")
+	cmd.Env = append(os.Environ(), "SINFERENCE_TEST_DOUBLE_MUNMAP_HELPER=1")
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("strace helper failed: %v\n%s", runErr, string(out))
+	}
+	traceBytes, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatalf("read strace log: %v", err)
+	}
+	triplets := countDoubleMunmapTriplets(string(traceBytes), "32768")
+	status := "FIXED"
+	if triplets > 0 {
+		status = "AFFECTED"
+	}
+	t.Logf("[Probe ROCm10 DoubleMunmap] STATUS=%s triplets_32k=%d (want 0 once hsakmt is fixed)", status, triplets)
 }
