@@ -314,9 +314,9 @@ func TestScanBoundaryEnvMatchAndStale(t *testing.T) {
 	}
 	meta := map[string]any{
 		"mode": "gate-env-check",
-		"steps": []map[string]string{
+		"steps": []map[string]any{
 			{"id": "vet", "status": "PASS"},
-			{"id": "unit", "status": "PASS"},
+			{"id": "unit", "status": "PASS", "args": []string{"test", "-short", "-count=1", "./..."}},
 			{"id": "abi-check", "status": "PASS"},
 			{"id": "doctor", "status": "PASS"},
 			{"id": "gate-phase7", "status": "PASS"},
@@ -358,13 +358,23 @@ func TestScanBoundaryEnvMatchAndStale(t *testing.T) {
 		t.Fatalf("expected MATCH, got %q", repMatch.VerifiedStatus)
 	}
 	foundDoctor := false
+	foundKernarg := false
 	for _, c := range repMatch.Categories {
 		if c.Name == "OS / BIOS / sysfs / io" && strings.Contains(c.Verified, "PASS (doctor via gate-env-check)") {
 			foundDoctor = true
 		}
+		if c.Name == "GPU Kernarg structs" && strings.Contains(c.Verified, "PASS (unit/layout via gate-env-check)") {
+			foundKernarg = true
+		}
+		if c.Name == "PM4 packets / SH regs" && c.DefPct != 100.0 {
+			t.Errorf("expected PM4 coverage 100.0%%, got %.1f%% (gaps=%v)", c.DefPct, c.Gaps)
+		}
 	}
 	if !foundDoctor {
 		t.Fatalf("expected OS/BIOS category verified via doctor, got %+v", repMatch.Categories)
+	}
+	if !foundKernarg {
+		t.Fatalf("expected GPU Kernarg structs verified via unit/layout, got %+v", repMatch.Categories)
 	}
 
 	// Changed kernel + ReBAR -> STALE with diffs
