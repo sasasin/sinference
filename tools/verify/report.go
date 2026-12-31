@@ -19,6 +19,15 @@ type Metric struct {
 	HigherIsBetter bool
 }
 
+// FatalSignalHit records a runtime fatal error or OS crash signal found in a step log.
+type FatalSignalHit struct {
+	StepID  string
+	Reason  string
+	Signal  string
+	Frame   string
+	Summary string
+}
+
 // HealthSummary aggregates pass/fail and runtime safety indicators across a run.
 type HealthSummary struct {
 	PassSteps       int
@@ -27,6 +36,8 @@ type HealthSummary struct {
 	CoherenceFail   int
 	WorkerErrorsMax int
 	OverflowCount   int
+	FatalCount      int
+	FatalSignals    []FatalSignalHit
 	HasMinFreeVRAM  bool
 	MinFreeVRAMMiB  int
 }
@@ -85,6 +96,8 @@ var (
 	reAIPerfMetric  = regexp.MustCompile(`│\s*(Output Token Throughput Per User|E2E Output Token Throughput \(tokens/sec/user\)|Inter Token Latency \(ms\)|Time to First Token \(ms\))\s*│\s*([0-9,]+\.[0-9]+)`)
 	reWorkerErrors  = regexp.MustCompile(`worker_errors=(\d+)`)
 	reFreeVRAM      = regexp.MustCompile(`(?:freeVRAM|vramFree|vFree)=(\d+)MiB`)
+	reFatalError    = regexp.MustCompile(`^fatal error:\s*(.+)$`)
+	reSignalCrash   = regexp.MustCompile(`^\[signal\s+(SIG[A-Z0-9]+):[^\]]*\]`)
 	reGPUProfTitle  = regexp.MustCompile(`=== GPU Profile:\s*(.+?)\s*===`)
 	reGPUProfStats  = regexp.MustCompile(`Wall=([0-9.]+)\s+ms\s+\|\s+GPU_DispatchSum=([0-9.]+)\s+ms\s+\|.*GPU/Wall=([0-9.]+)%\s+\|\s+CBs=(\d+)\s+\|\s+Barriers=(\d+)\s+\|\s+Overflow=(true|false)`)
 	reGPUKernelRow  = regexp.MustCompile(`^(\S+)\s+(\d+)\s+([0-9.]+)\s+([0-9.]+%)\s+([0-9.]+)\s+[0-9.]+\s+[0-9.]+\s+(\d+)$`)
@@ -116,10 +129,19 @@ func ParseRun(runDir string) (*ParsedRun, error) {
 		}
 		text := string(raw)
 		pr.scanHealth(text)
+		fatalHits := extractFatalSignals(sm.ID, text)
+		if len(fatalHits) > 0 {
+			pr.Health.FatalCount += len(fatalHits)
+			pr.Health.FatalSignals = append(pr.Health.FatalSignals, fatalHits...)
+		}
 		if sm.Kind == "gate" {
+			detail := extractGateDetail(text)
+			if len(fatalHits) > 0 {
+				detail = mergeGateDetailFatal(detail, fatalHits[0].Summary)
+			}
 			pr.Gates = append(pr.Gates, GateHighlight{
 				StepMeta: sm,
-				Detail:   extractGateDetail(text),
+				Detail:   detail,
 			})
 		} else {
 			pr.parseBenchLog(sm, text)
@@ -160,6 +182,108 @@ func (pr *ParsedRun) scanHealth(text string) {
 			}
 		}
 	}
+}
+
+func mergeGateDetailFatal(detail, fatalSummary string) string {
+	if detail == "" || detail == "-" {
+		return fatalSummary
+	}
+	return detail + " ; " + fatalSummary
+}
+
+func isRuntimeNoiseFrame(line string) bool {
+	return strings.HasPrefix(line, "runtime.throw(") ||
+		strings.HasPrefix(line, "runtime.sigpanic(") ||
+		strings.HasPrefix(line, "internal/runtime/atomic.") ||
+		strings.HasPrefix(line, "runtime.(*atomicMSpanPointer).")
+}
+
+func stripFrameArgs(line string) string {
+	if !strings.HasSuffix(line, ")") {
+		return line
+	}
+	depth := 0
+	for i := len(line) - 1; i >= 0; i-- {
+		switch line[i] {
+		case ')':
+			depth++
+		case '(':
+			depth--
+			if depth == 0 {
+				return line[:i]
+			}
+		}
+	}
+	return line
+}
+
+func findCrashTopFrame(lines []string, startIdx int) string {
+	limit := min(startIdx+25, len(lines))
+	inGoroutine := false
+	for i := startIdx; i < limit; i++ {
+		trim := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trim, "goroutine ") {
+			inGoroutine = true
+			continue
+		}
+		if !inGoroutine || trim == "" || strings.HasPrefix(trim, "/") || strings.HasPrefix(trim, "created by ") {
+			continue
+		}
+		if isRuntimeNoiseFrame(trim) {
+			continue
+		}
+		return stripFrameArgs(trim)
+	}
+	return ""
+}
+
+func formatFatalSummary(hit FatalSignalHit) string {
+	var parts []string
+	if hit.Reason != "" {
+		parts = append(parts, "fatal error: "+hit.Reason)
+	}
+	if hit.Signal != "" {
+		parts = append(parts, hit.Signal)
+	}
+	if hit.Frame != "" {
+		parts = append(parts, hit.Frame)
+	}
+	if len(parts) == 0 {
+		return "runtime crash"
+	}
+	return strings.Join(parts, " / ")
+}
+
+func extractFatalSignals(stepID, text string) []FatalSignalHit {
+	lines := strings.Split(text, "\n")
+	var hits []FatalSignalHit
+	for i := 0; i < len(lines); i++ {
+		trim := strings.TrimSpace(lines[i])
+		if m := reFatalError.FindStringSubmatch(trim); m != nil {
+			hit := FatalSignalHit{StepID: stepID, Reason: strings.TrimSpace(m[1])}
+			if i+1 < len(lines) {
+				nextTrim := strings.TrimSpace(lines[i+1])
+				if sm := reSignalCrash.FindStringSubmatch(nextTrim); sm != nil {
+					hit.Signal = nextTrim
+					i++
+				}
+			}
+			hit.Frame = findCrashTopFrame(lines, i+1)
+			hit.Summary = formatFatalSummary(hit)
+			hits = append(hits, hit)
+			continue
+		}
+		if sm := reSignalCrash.FindStringSubmatch(trim); sm != nil {
+			hit := FatalSignalHit{
+				StepID: stepID,
+				Signal: trim,
+				Frame:  findCrashTopFrame(lines, i+1),
+			}
+			hit.Summary = formatFatalSummary(hit)
+			hits = append(hits, hit)
+		}
+	}
+	return hits
 }
 
 func extractGateDetail(text string) string {
@@ -412,8 +536,34 @@ func writeSummaryHealth(b *strings.Builder, h HealthSummary) {
 	}
 	fmt.Fprintf(b, "| Max `worker_errors` | `%d` |\n", h.WorkerErrorsMax)
 	fmt.Fprintf(b, "| GPUProfiler `Overflow=true` | `%d` |\n", h.OverflowCount)
+	fmt.Fprintf(b, "| Runtime fatal / signals | `%d` |\n", h.FatalCount)
 	if h.HasMinFreeVRAM {
 		fmt.Fprintf(b, "| Min observed `freeVRAM` | `%d MiB` |\n", h.MinFreeVRAMMiB)
+	}
+	fmt.Fprintf(b, "\n")
+	writeSummaryFatalSignals(b, h.FatalSignals)
+}
+
+func writeSummaryFatalSignals(b *strings.Builder, hits []FatalSignalHit) {
+	if len(hits) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "## Runtime Crashes\n\n")
+	fmt.Fprintf(b, "| Step | Signal / Fatal | Top Frame |\n|---|---|---|\n")
+	for _, hit := range hits {
+		label := hit.Reason
+		if hit.Signal != "" {
+			if label != "" {
+				label += " " + hit.Signal
+			} else {
+				label = hit.Signal
+			}
+		}
+		frame := hit.Frame
+		if frame == "" {
+			frame = "-"
+		}
+		fmt.Fprintf(b, "| `%s` | `%s` | `%s` |\n", hit.StepID, label, frame)
 	}
 	fmt.Fprintf(b, "\n")
 }
