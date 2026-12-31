@@ -21,12 +21,6 @@ type funcBaseline struct {
 // fileLineBaselines records existing production files exceeding MaxFileLines.
 // Entries may not grow and must be removed once the file is brought within MaxFileLines.
 var fileLineBaselines = map[string]int{
-	"internal/isa/decode_fused_raw.go":                1169,
-	"internal/isa/decode_gdn_hc_raw.go":               1500,
-	"internal/isa/decode_issue123_raw.go":             1301,
-	"internal/isa/decode_moe_v2_front4b_raw.go":       1377,
-	"internal/isa/decode_moe_v2_raw.go":               2593,
-	"internal/isa/decode_router_raw.go":               1680,
 	"internal/isa/kernels_decode_moe_v2.go":           1523,
 	"internal/isa/kernels_decode_qsa_idx.go":          1068,
 	"internal/isa/kernels_gpu_sampling.go":            1174,
@@ -49,30 +43,6 @@ var fileLineBaselines = map[string]int{
 // funcQualityBaselines records existing production functions exceeding any target limit.
 // Key format: "<slash-relative-path>::<FuncName>" or "<slash-relative-path>::(<Recv>).<Method>".
 var funcQualityBaselines = map[string]funcBaseline{
-	"internal/isa/decode_fused_dyn_raw.go::BuildDecodeHCUpMixWMMADynRawSpec":                       {Lines: 431, Cyclo: 19, Cognit: 32, Depth: 4, Params: 1},
-	"internal/isa/decode_fused_dyn_raw.go::BuildDecodeRouterShDotDynRawSpec":                       {Lines: 343, Cyclo: 23, Cognit: 38, Depth: 3, Params: 0},
-	"internal/isa/decode_fused_raw.go::BuildDecodeHCDownSiLURawSpec":                               {Lines: 417, Cyclo: 38, Cognit: 82, Depth: 4, Params: 1},
-	"internal/isa/decode_fused_raw.go::BuildDecodeHCUpMixRawSpec":                                  {Lines: 344, Cyclo: 31, Cognit: 61, Depth: 4, Params: 2},
-	"internal/isa/decode_fused_raw.go::BuildDecodeRouterShDotRawSpec":                              {Lines: 235, Cyclo: 27, Cognit: 50, Depth: 4, Params: 1},
-	"internal/isa/decode_fused_raw.go::buildDecodeRouterShDotT1FastRawSpec":                        {Lines: 146, Cyclo: 8, Cognit: 12, Depth: 2, Params: 0},
-	"internal/isa/decode_gdn_hc_raw.go::BuildGDNConvRecurrenceBatchRawSpec":                        {Lines: 585, Cyclo: 16, Cognit: 24, Depth: 2, Params: 0},
-	"internal/isa/decode_gdn_hc_raw.go::BuildGDNRecurrenceBatchRawSpec":                            {Lines: 495, Cyclo: 16, Cognit: 24, Depth: 2, Params: 0},
-	"internal/isa/decode_gdn_hc_raw.go::BuildHCWriteNormBatchRawSpec":                              {Lines: 386, Cyclo: 12, Cognit: 14, Depth: 2, Params: 0},
-	"internal/isa/decode_issue123_raw.go::BuildDecodeHCWriteNormDownSiLUDynRawSpec":                {Lines: 938, Cyclo: 44, Cognit: 87, Depth: 4, Params: 1},
-	"internal/isa/decode_issue123_raw.go::BuildDecodeSharedGateUpSwiGLUDynRawSpec":                 {Lines: 293, Cyclo: 16, Cognit: 27, Depth: 3, Params: 0},
-	"internal/isa/decode_issue123_raw.go::emitGlobalBarrier":                                       {Lines: 44, Cyclo: 1, Cognit: 0, Depth: 0, Params: 10},
-	"internal/isa/decode_moe_q5_raw.go::BuildMoEUniqDownV2Q50RawSpec":                              {Lines: 358, Cyclo: 14, Cognit: 29, Depth: 3, Params: 0},
-	"internal/isa/decode_moe_v2_front4b_raw.go::BuildMoEUniqDownV2IQ4NLFastRawSpec":                {Lines: 379, Cyclo: 11, Cognit: 11, Depth: 2, Params: 1},
-	"internal/isa/decode_moe_v2_front4b_raw.go::BuildMoEUniqDownV2Q20FastRawSpec":                  {Lines: 426, Cyclo: 19, Cognit: 27, Depth: 3, Params: 2},
-	"internal/isa/decode_moe_v2_front4b_raw.go::BuildMoEUniqGateUpV2IQ2SVDotRawSpec":               {Lines: 543, Cyclo: 17, Cognit: 20, Depth: 2, Params: 1},
-	"internal/isa/decode_moe_v2_raw.go::BuildMoEGateUpV2IQ2XXSRawSpec":                             {Lines: 431, Cyclo: 17, Cognit: 19, Depth: 2, Params: 1},
-	"internal/isa/decode_moe_v2_raw.go::BuildMoEMultiDownV2IQ4NLRawSpec":                           {Lines: 379, Cyclo: 8, Cognit: 12, Depth: 2, Params: 0},
-	"internal/isa/decode_moe_v2_raw.go::BuildMoEMultiDownV2Q20RawSpec":                             {Lines: 337, Cyclo: 4, Cognit: 3, Depth: 1, Params: 0},
-	"internal/isa/decode_moe_v2_raw.go::BuildMoEUniqDownV2IQ4NLRawSpec":                            {Lines: 381, Cyclo: 12, Cognit: 21, Depth: 3, Params: 0},
-	"internal/isa/decode_moe_v2_raw.go::BuildMoEUniqDownV2Q20RawSpec":                              {Lines: 327, Cyclo: 10, Cognit: 11, Depth: 2, Params: 0},
-	"internal/isa/decode_moe_v2_raw.go::buildMoEGateUpV2IQ2SRawCore":                               {Lines: 668, Cyclo: 32, Cognit: 43, Depth: 3, Params: 2},
-	"internal/isa/decode_router_raw.go::BuildGPURouterPlanRawSpec":                                 {Lines: 1381, Cyclo: 32, Cognit: 48, Depth: 3, Params: 1},
-	"internal/isa/decode_router_raw.go::BuildMTPRouterTop10RawSpec":                                {Lines: 265, Cyclo: 11, Cognit: 16, Depth: 3, Params: 0},
 	"internal/isa/gemm_s8_256_raw.go::buildGemmS8ProdSpecTH":                                       {Lines: 926, Cyclo: 48, Cognit: 115, Depth: 5, Params: 3},
 	"internal/isa/gpupost.go::RunGPUPOST":                                                          {Lines: 126, Cyclo: 16, Cognit: 16, Depth: 2, Params: 2},
 	"internal/isa/gpupost.go::postCheckCanaryKernels":                                              {Lines: 239, Cyclo: 39, Cognit: 49, Depth: 3, Params: 7},
