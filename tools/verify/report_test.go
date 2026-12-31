@@ -185,6 +185,89 @@ func TestParseRunAndHealth(t *testing.T) {
 	if !strings.Contains(md, "Prefill_GemmS8_128x128_256") || !strings.Contains(md, "Gate B Summary") {
 		t.Fatalf("summary.md missing expected content:\n%s", md)
 	}
+	if pr.Health.FatalCount != 0 || !strings.Contains(md, "| Runtime fatal / signals | `0` |") {
+		t.Fatalf("expected 0 fatal signals in healthy run: health=%+v\n%s", pr.Health, md)
+	}
+}
+
+func TestParseRunFatalSignals(t *testing.T) {
+	dir := t.TempDir()
+	meta := RunMeta{
+		Mode:   "gate-standard",
+		Commit: "deadbeef",
+		Steps: []StepMeta{
+			{ID: "gate-phase6", Kind: "gate", Tier: "standard", LogFile: "01_p6.log", Status: "FAIL", DurationSec: 32.5},
+			{ID: "gate-phase7", Kind: "gate", Tier: "standard", LogFile: "02_p7.log", Status: "FAIL", DurationSec: 33.1},
+			{ID: "gate-ok", Kind: "gate", Tier: "standard", LogFile: "03_ok.log", Status: "PASS", DurationSec: 1.0},
+		},
+	}
+	if err := writeMeta(dir, meta); err != nil {
+		t.Fatal(err)
+	}
+	writeLog := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLog("01_p6.log", `=== RUN   TestPhase6ElasticVRAMSpillCompactionAndRAMGrow
+fatal error: unexpected signal during runtime execution
+[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x44b664]
+
+goroutine 7 gp=0x55b07e2e3c0 m=25 mp=0x55b2d900008 [running]:
+runtime.throw({0xbf9a8a?, 0x0?})
+	/usr/local/go/src/runtime/panic.go:1245 +0x48
+runtime.sigpanic()
+	/usr/local/go/src/runtime/signal_unix.go:915 +0x3d6
+runtime.(*spanSet).pop(0xa000?)
+	/usr/local/go/src/runtime/mspanset.go:211 +0xa4
+`)
+	writeLog("02_p7.log", `    phase7_test.go:178: Gate A (esp=false): T=4 kl=0.00002831 maxDiff=0.085657 top1=248046/248046
+fatal error: unexpected signal during runtime execution
+[signal SIGSEGV: segmentation violation code=0x1 addr=0x792e933d0400 pc=0x44b679]
+
+goroutine 3 gp=0x457843732c0 m=7 mp=0x45784443808 [running]:
+runtime.throw({0xbf9a8a?, 0x0?})
+	/usr/local/go/src/runtime/panic.go:1245 +0x48
+runtime.sigpanic()
+	/usr/local/go/src/runtime/signal_unix.go:915 +0x3d6
+internal/runtime/atomic.(*UnsafePointer).Load(...)
+	/usr/local/go/src/internal/runtime/atomic/types.go:466
+runtime.(*atomicMSpanPointer).Load(...)
+	/usr/local/go/src/runtime/mspanset.go:420
+runtime.(*spanSet).pop(0x0?)
+	/usr/local/go/src/runtime/mspanset.go:216 +0xb9
+`)
+	writeLog("03_ok.log", "--- PASS: TestOK (1.00s)\n")
+
+	pr, err := ParseRun(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pr.Health.FatalCount != 2 || len(pr.Health.FatalSignals) != 2 {
+		t.Fatalf("expected 2 fatal signals, got %+v", pr.Health)
+	}
+	for _, h := range pr.Health.FatalSignals {
+		if h.Frame != "runtime.(*spanSet).pop" {
+			t.Errorf("step %s: got frame %q, want runtime.(*spanSet).pop", h.StepID, h.Frame)
+		}
+		if !strings.Contains(h.Signal, "SIGSEGV") {
+			t.Errorf("step %s: missing SIGSEGV in %q", h.StepID, h.Signal)
+		}
+	}
+	md := RenderSummary(pr)
+	for _, want := range []string{
+		"| Runtime fatal / signals | `2` |",
+		"## Runtime Crashes",
+		"| `gate-phase6` |",
+		"| `gate-phase7` |",
+		"runtime.(*spanSet).pop",
+		"Gate A (esp=false)",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("summary missing %q:\n%s", want, md)
+		}
+	}
 }
 
 func TestRenderDiff(t *testing.T) {
