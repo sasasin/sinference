@@ -18,7 +18,8 @@
 - `internal/hsa`: `libhsa-runtime64.so.1` 動的ローダ、AQL / `PM4_IB` / SDMA
 - `internal/engine`, `internal/prefill`, `internal/elastic`, `internal/speculative`: 推論本体、3 階層メモリ（VRAM / SysRAM / SSD）、SealKV、MTP+Suffix
 - `internal/server`, `internal/lifecycle`: OpenAI 互換 HTTP サーバ・ライフサイクル管理
-- `internal/testutil`: テスト用モデルパス解決・ベンチマーク統一環境変数（[`bench_config.go`](internal/testutil/bench_config.go)）
+- `internal/modelpath`: `-model-dir` / `SINFERENCE_MODELS_DIR` / Hugging Face キャッシュ自動探索・変換済み MTP 既定配置
+- `internal/testutil`: テスト用モデルパス解決（`internal/modelpath` 経由）・ベンチマーク統一環境変数（[`bench_config.go`](internal/testutil/bench_config.go)）
 - `tools/verify`: 汎用検証工場（品質ゲート・ベンチマーク実行・ログ集計・差分比較・`.env` 自動読込・`short_guard_test.go` / `hygiene_test.go` 衛生ゲート）
 - `tools/rdna4audit`: RDNA 4 (`gfx1201`) 固有監査ツール（3 層デッドコード検知・ROCm バイナリ差分・ABI 突合・外界接点カバレッジ、GPU 不要）
 - `docs/verification-guide.md`: 検証ポリシー・所要時間内訳・分析手順・ティア追加基準

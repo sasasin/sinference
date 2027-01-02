@@ -26,6 +26,7 @@
 | `SINFERENCE_KV_QUANT` | `int8` | KV キャッシュ量子化モード（`int8` / `sealkv42` 等）。`Startup` や `Phase8` も含め全スイートで参照 |
 | `SINFERENCE_GPUPROF` | `0`（OFF） | `1`（または `true`/`yes`/`on`）のとき 10 ns `GPUProfiler` 計測を実行 |
 | `SINFERENCE_BENCH_DEPTHS` | スイート既定 | カンマ区切りのコンテキスト深度フィルタ（例: `4096,983040`）。`issue17` / `issue18` / `issue63` 共通 |
+| `HF_HOME` / `SINFERENCE_MODELS_DIR` | HF 既定キャッシュ | モデル探索基点。Hugging Face 既定キャッシュ外にモデルを配置する場合は `SINFERENCE_MODELS_DIR`（`go test` 時は各パッケージ直下で実行されるため絶対パス、例: `"$PWD/models"`）を環境変数または `.env` で指定 |
 
 ### 品質ゲートの 3 ティア
 

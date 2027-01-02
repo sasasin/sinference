@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/binary"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -103,6 +104,11 @@ func SaveExpertProfile(path string, entries []ExpertProfileEntry, numLayers, num
 		off := 24 + i*4
 		binary.LittleEndian.PutUint16(buf[off:off+2], ent.Layer)
 		binary.LittleEndian.PutUint16(buf[off+2:off+4], ent.Expert)
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, buf, 0o644); err != nil {

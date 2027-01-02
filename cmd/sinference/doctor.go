@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/sasasin/sinference/internal/envcheck"
 	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/modelpath"
 )
 
 type doctorOutput struct {
@@ -21,6 +23,7 @@ type doctorOutput struct {
 	Probes         []envcheck.ProbeResult     `json:"probes"`
 	ReBAR          *hsa.ReBARProbeResult      `json:"rebar_probe,omitempty"`
 	GPUPost        *isa.GPUPOSTReport         `json:"gpu_post,omitempty"`
+	Models         modelpath.Inventory        `json:"models"`
 	OK             bool                       `json:"ok"`
 }
 
@@ -29,6 +32,7 @@ func runDoctor(args []string, errOut io.Writer) int {
 	fs.SetOutput(errOut)
 	asJSON := fs.Bool("json", false, "output JSON report")
 	strict := fs.Bool("strict", false, "exit non-zero on warnings/degraded states as well as errors")
+	modelDir := fs.String("model-dir", "", "model search directory (default: SINFERENCE_MODELS_DIR or Hugging Face cache)")
 	odirectDir := fs.String("odirect-dir", ".", "directory for temporary O_DIRECT mincore probe file")
 	fs.Usage = func() {
 		_, _ = fmt.Fprintf(errOut, "Usage: sinference doctor [flags]\n\n")
@@ -87,6 +91,7 @@ func runDoctor(args []string, errOut io.Writer) int {
 		ok = false
 	}
 
+	modelsInv := modelpath.Inspect(*modelDir)
 	out := doctorOutput{
 		Env:            rep,
 		Fingerprint:    fp,
@@ -95,6 +100,7 @@ func runDoctor(args []string, errOut io.Writer) int {
 		Probes:         probes,
 		ReBAR:          rebarPtr,
 		GPUPost:        &postRep,
+		Models:         modelsInv,
 		OK:             ok,
 	}
 
@@ -139,9 +145,52 @@ func printDoctorSummary(out doctorOutput, verStamp envcheck.VerifiedEnvStamp) {
 			fmt.Println(line)
 		}
 	}
+	printDoctorModels(out.Models)
 	if out.OK {
 		fmt.Println("DOCTOR PASS")
 	} else {
 		fmt.Println("DOCTOR FAIL")
+	}
+}
+
+func printDoctorModelLine(label, path string) {
+	if path == "" {
+		fmt.Printf("[models] %-12s missing\n", label)
+		return
+	}
+	fmt.Printf("[models] %-12s %s\n", label, path)
+}
+
+func printDoctorModels(inv modelpath.Inventory) {
+	if inv.ModelDir != "" {
+		fmt.Printf("[models] %-12s %s\n", "model_dir", inv.ModelDir)
+	} else {
+		fmt.Printf("[models] %-12s auto (HF cache: %s)\n", "model_dir", strings.Join(modelpath.HFCacheHubDirs(), ", "))
+	}
+	printDoctorModelLine("shard1", inv.Shard1)
+	printDoctorModelLine("shard2", inv.Shard2)
+	printDoctorModelLine("mmproj", inv.MMProj)
+	if inv.PLE != "" {
+		fmt.Printf("[models] %-12s %s (selected=%s)\n", "ple", inv.PLE, inv.PLEQuant)
+	} else {
+		printDoctorModelLine("ple", "")
+	}
+	for _, v := range inv.PLEVariants {
+		fmt.Printf("[models]   ple[%s]  %s\n", v.Name, v.Path)
+	}
+	printDoctorModelLine("mtp_bf16", inv.MTPBF16)
+	switch {
+	case inv.MTP != "":
+		fmt.Printf("[models] %-12s %s (selected=%s)\n", "mtp", inv.MTP, inv.MTPType)
+	case inv.MTPAutoConvertReady:
+		fmt.Printf("[models] %-12s auto-convert on first serve (default=%s)\n", "mtp", modelpath.DefaultMTPType)
+	default:
+		printDoctorModelLine("mtp", "")
+	}
+	for _, v := range inv.MTPVariants {
+		fmt.Printf("[models]   mtp[%s]  %s\n", v.Name, v.Path)
+	}
+	if len(inv.MissingDownloads) > 0 {
+		fmt.Printf("[models] hint: %s\n", modelpath.DownloadHint(inv.MissingDownloads))
 	}
 }

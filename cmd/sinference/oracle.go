@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sasasin/sinference/internal/modelpath"
 	"github.com/sasasin/sinference/internal/oracle"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
@@ -16,14 +17,15 @@ func runOracle(args []string, errOut io.Writer) int {
 	fs := flag.NewFlagSet("sinference oracle", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(errOut, "Usage: sinference oracle -shard1 <s1.gguf> -shard2 <s2.gguf> -ple <ple.gguf> [flags]\n\n")
+		_, _ = fmt.Fprintf(errOut, "Usage: sinference oracle [-model-dir <dir>] [-shard1 <s1.gguf>] [-shard2 <s2.gguf>] [-ple <ple.gguf|iq4_nl|q8_0|bf16>] [flags]\n\n")
 		_, _ = fmt.Fprintf(errOut, "Runs the CPU FP32/FP64 reference forward oracle.\n\n")
 		fs.PrintDefaults()
 	}
 
-	shard1 := fs.String("shard1", "", "path to GGUF shard 1 (required)")
-	shard2 := fs.String("shard2", "", "path to GGUF shard 2 (required)")
-	ple := fs.String("ple", "", "path to PLE (n-gram table) GGUF: IQ4_NL, Q8_0, or BF16 (required)")
+	modelDir := fs.String("model-dir", "", "model search directory (default: SINFERENCE_MODELS_DIR or Hugging Face cache)")
+	shard1 := fs.String("shard1", "", "path to GGUF shard 1 (default: auto-discover)")
+	shard2 := fs.String("shard2", "", "path to GGUF shard 2 (default: auto-discover)")
+	ple := fs.String("ple", "", "path or quant (iq4_nl|q8_0|bf16) for PLE GGUF (default: auto-discover)")
 	espPath := fs.String("esp", "", "optional path to ESP control vector GGUF (empty to disable)")
 	prompt := fs.String("prompt", "What is the capital of Japan? Answer in one short sentence.", "user prompt")
 	maxTok := fs.Int("max-tokens", 24, "maximum tokens to generate")
@@ -36,19 +38,20 @@ func runOracle(args []string, errOut io.Writer) int {
 		return 2
 	}
 
-	for _, r := range []struct{ flag, path string }{
-		{"-shard1", *shard1},
-		{"-shard2", *shard2},
-		{"-ple", *ple},
-	} {
-		if strings.TrimSpace(r.path) == "" {
-			_, _ = fmt.Fprintf(errOut, "model file error: %s is required\n", r.flag)
-			return 2
-		}
-		if err := checkRegularFile(r.flag, r.path); err != nil {
-			_, _ = fmt.Fprintf(errOut, "model file error: %v\n", err)
-			return 2
-		}
+	s1Path, err := modelpath.ResolveShard1(*modelDir, *shard1)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "model file error: %v\n", err)
+		return 2
+	}
+	s2Path, err := modelpath.ResolveShard2(*modelDir, *shard2)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "model file error: %v\n", err)
+		return 2
+	}
+	plePath, _, err := modelpath.ResolvePLE(*modelDir, *ple)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "model file error: %v\n", err)
+		return 2
 	}
 	useESP := strings.TrimSpace(*espPath) != ""
 	if useESP {
@@ -60,9 +63,9 @@ func runOracle(args []string, errOut io.Writer) int {
 
 	tLoad := time.Now()
 	paths := oracle.LoadPaths{
-		Shard1: *shard1,
-		Shard2: *shard2,
-		PLE:    *ple,
+		Shard1: s1Path,
+		Shard2: s2Path,
+		PLE:    plePath,
 		ESP:    *espPath,
 	}
 	m, err := oracle.LoadModel(paths)

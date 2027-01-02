@@ -18,10 +18,7 @@ func TestPrefillStartup0To128KBench(t *testing.T) {
 	if _, err := os.Stat(testShard1); err != nil {
 		t.Skipf("model not present: %v", err)
 	}
-	plePath := "./models/engram/Qwen3.8-Flash-Next-engram-BF16.gguf_file"
-	if _, err := os.Stat(plePath); err != nil {
-		plePath = "../../models/engram/Qwen3.8-Flash-Next-engram-BF16.gguf_file"
-	}
+	plePath := testutil.PLEForQuant("BF16")
 	if _, err := os.Stat(plePath); err != nil {
 		plePath = testPLE
 	}

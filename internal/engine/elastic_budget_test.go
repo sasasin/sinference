@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/sasasin/sinference/internal/prefill"
@@ -41,4 +43,32 @@ func TestEstimateQSAScoreBytes(t *testing.T) {
 	}
 	t.Logf("QSA score estimates: 32K=(VRAM %d MiB, Sys %d MiB), 256K=(VRAM %d MiB, Sys %d MiB), 1M=(VRAM %d MiB, Sys %d MiB)",
 		v32k>>20, s32k>>20, v256k>>20, s256k>>20, v1m>>20, s1m>>20)
+}
+
+func TestSaveExpertProfileCreatesParentDir(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "dir", "expert-profile.bin")
+	entries := []ExpertProfileEntry{
+		{Layer: 1, Expert: 1},
+		{Layer: 0, Expert: 1},
+		{Layer: 1, Expert: 0},
+		{Layer: 0, Expert: 0},
+	}
+	if err := SaveExpertProfile(path, entries, 2, 2); err != nil {
+		t.Fatalf("SaveExpertProfile: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected profile file at %s: %v", path, err)
+	}
+	loaded, err := LoadExpertProfile(path, 2, 2)
+	if err != nil {
+		t.Fatalf("LoadExpertProfile: %v", err)
+	}
+	if len(loaded) != len(entries) {
+		t.Fatalf("len mismatch: got %d want %d", len(loaded), len(entries))
+	}
+	for i := range entries {
+		if loaded[i] != entries[i] {
+			t.Fatalf("entry[%d] mismatch: got %+v want %+v", i, loaded[i], entries[i])
+		}
+	}
 }

@@ -27,13 +27,13 @@ type Options struct {
 	Logf       func(format string, args ...any)
 }
 
-// ParseExpertType parses a CLI expert quantization type name ("q2_0", "iq4_nl", "q8_0").
+// ParseExpertType parses a CLI expert quantization type name ("iq4_nl", "q2_0", "q8_0").
 func ParseExpertType(s string) (gguf.TensorType, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "q2_0":
-		return gguf.TypeQ2_0, nil
-	case "iq4_nl":
+	case "", "iq4_nl":
 		return gguf.TypeIQ4_NL, nil
+	case "q2_0":
+		return gguf.TypeQ2_0, nil
 	case "q8_0":
 		return gguf.TypeQ8_0, nil
 	default:
