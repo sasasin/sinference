@@ -3,80 +3,136 @@ package testutil
 import (
 	"os"
 	"path/filepath"
-	"runtime"
+	"strings"
+
+	"github.com/sasasin/sinference/internal/modelpath"
 )
 
-// ModelsDir returns the repository's ./models directory (overridable via SINFERENCE_MODELS_DIR).
-// Using runtime.Caller ensures paths resolve reliably from any package subdirectory during `go test ./...`.
-func ModelsDir() string {
-	if p := os.Getenv("SINFERENCE_MODELS_DIR"); p != "" {
-		return p
+func fileExists(path string) bool {
+	if path == "" {
+		return false
 	}
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		return "models"
-	}
-	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
-	return filepath.Join(repoRoot, "models")
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
 }
 
-// ModelPath joins rel under ModelsDir().
+// ModelsDir returns SINFERENCE_MODELS_DIR when explicitly set, or empty string otherwise.
+// No implicit ./models fallback is performed.
+func ModelsDir() string {
+	return modelpath.EffectiveModelDir("")
+}
+
+// ModelPath resolves rel under ModelsDir() if set, or from the Hugging Face cache otherwise.
 func ModelPath(rel string) string {
-	return filepath.Join(ModelsDir(), rel)
+	if dir := ModelsDir(); dir != "" {
+		return filepath.Join(dir, filepath.FromSlash(rel))
+	}
+	p, err := modelpath.ResolveRepoFile("", rel)
+	if err != nil {
+		return ""
+	}
+	return p
 }
 
 func Shard1() string {
-	return ModelPath(filepath.Join("UD-IQ2_XS", "Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"))
+	p, err := modelpath.ResolveShard1("", "")
+	if err != nil {
+		return ""
+	}
+	return p
 }
 
 func Shard2() string {
-	return ModelPath(filepath.Join("UD-IQ2_XS", "Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf"))
+	p, err := modelpath.ResolveShard2("", "")
+	if err != nil {
+		return ""
+	}
+	return p
 }
 
-// PLE returns SINFERENCE_TEST_PLE if set, otherwise ./models/engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file
-// if present, falling back to the legacy ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf.
+// PLE returns SINFERENCE_TEST_PLE if set, otherwise resolves the highest-priority PLE
+// (IQ4_NL > Q8_0 > BF16) from SINFERENCE_MODELS_DIR or the Hugging Face cache.
 func PLE() string {
-	if p := os.Getenv("SINFERENCE_TEST_PLE"); p != "" {
+	if p := strings.TrimSpace(os.Getenv("SINFERENCE_TEST_PLE")); p != "" {
 		return p
 	}
-	engramIQ4 := PLEForQuant("IQ4_NL")
-	if _, err := os.Stat(engramIQ4); err == nil {
-		return engramIQ4
+	p, _, err := modelpath.ResolvePLE("", "")
+	if err != nil {
+		return ""
 	}
-	return ModelPath(filepath.Join("UD-IQ2_XS", "Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf"))
+	return p
 }
 
-// PLEForQuant returns the path to ./models/engram/Qwen3.8-Flash-Next-engram-<quant>.gguf_file
+// PLEForQuant returns the resolved path to engram/Qwen3.8-Flash-Next-engram-<quant>.gguf_file
 // where quant is one of "IQ4_NL", "Q8_0", or "BF16".
 func PLEForQuant(quant string) string {
-	return ModelPath(filepath.Join("engram", "Qwen3.8-Flash-Next-engram-"+quant+".gguf_file"))
+	p, _, err := modelpath.ResolvePLE("", quant)
+	if err != nil {
+		return ""
+	}
+	return p
 }
 
 func MMProj() string {
-	return ModelPath("mmproj-BF16.gguf")
+	p, err := modelpath.ResolveMMProj("", "")
+	if err != nil {
+		return ""
+	}
+	return p
 }
 
-// MTP returns SINFERENCE_TEST_MTP if set, otherwise ./models/mtp-iq4_nl.gguf if present,
-// falling back to ./models/mtp-q2_0.gguf.
+// MTP returns SINFERENCE_TEST_MTP if set, otherwise resolves a converted quantized MTP
+// (iq4_nl > q2_0 > q8_0) from SINFERENCE_MODELS_DIR or $XDG_CACHE_HOME/sinference/mtp.
 func MTP() string {
-	if p := os.Getenv("SINFERENCE_TEST_MTP"); p != "" {
+	if p := strings.TrimSpace(os.Getenv("SINFERENCE_TEST_MTP")); p != "" {
 		return p
 	}
-	iq4 := ModelPath("mtp-iq4_nl.gguf")
-	if _, err := os.Stat(iq4); err == nil {
-		return iq4
+	p, _, needConv, err := modelpath.ResolveMTP("", "")
+	if err != nil || needConv {
+		return ""
 	}
-	return ModelPath("mtp-q2_0.gguf")
+	return p
+}
+
+func resolveOptionalDataFile(name string) string {
+	if dir := ModelsDir(); dir != "" {
+		cand := filepath.Join(dir, name)
+		if fileExists(cand) {
+			return cand
+		}
+	}
+	if dataDir := modelpath.DataDir(); dataDir != "" {
+		cand := filepath.Join(dataDir, name)
+		if fileExists(cand) {
+			return cand
+		}
+	}
+	return ""
 }
 
 func DraftVocab() string {
-	return ModelPath("draft_vocab_ja_en_code.bin")
+	return resolveOptionalDataFile("draft_vocab_ja_en_code.bin")
 }
 
 func Profile() string {
-	return ModelPath("expert-profile.bin")
+	return resolveOptionalDataFile("expert-profile.bin")
 }
 
 func ESP() string {
-	return ModelPath("Qwen3.8-Flash-Next-experimental-speed-projection.gguf")
+	if dir := ModelsDir(); dir != "" {
+		cand := filepath.Join(dir, modelpath.RelESP)
+		if fileExists(cand) {
+			return cand
+		}
+	}
+	if p, err := modelpath.ResolveRepoFile("", modelpath.RelESP); err == nil {
+		return p
+	}
+	if dataDir := modelpath.DataDir(); dataDir != "" {
+		cand := filepath.Join(dataDir, modelpath.RelESP)
+		if fileExists(cand) {
+			return cand
+		}
+	}
+	return ""
 }

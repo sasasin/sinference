@@ -37,12 +37,14 @@ var bannedLegacyTerms = []string{
 // allowedProdEnvVars enumerates every os.Getenv("<KEY>") allowed in non-test Go code.
 var allowedProdEnvVars = map[string]string{
 	// OS / ROCm / cache standards
-	"XDG_CACHE_HOME":                "GGUF metadata cache root directory",
+	"XDG_CACHE_HOME":                "GGUF metadata cache and converted MTP root directory",
+	"XDG_DATA_HOME":                 "User data directory for optional sinference profiles/files",
+	"HF_HOME":                       "Hugging Face cache base directory",
 	"ROCM_PATH":                     "ROCm installation path override for envcheck fingerprint",
 	"SINFERENCE_DISABLE_META_CACHE": "Disable persistent GGUF metadata cache",
 
-	// Test/benchmark unified configuration (internal/testutil)
-	"SINFERENCE_MODELS_DIR":   "Override test model root directory",
+	// Model discovery / test & benchmark unified configuration
+	"SINFERENCE_MODELS_DIR":   "Override model root directory (CLI and tests)",
 	"SINFERENCE_TEST_PLE":     "Override test PLE GGUF path",
 	"SINFERENCE_TEST_MTP":     "Override test MTP GGUF path",
 	"SINFERENCE_KV_QUANT":     "Unified benchmark KV quantization selector",

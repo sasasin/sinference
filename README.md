@@ -39,26 +39,24 @@ go install ./cmd/sinference
 
 単一バイナリ `sinference`（`serve` / `mtpconvert` / `oracle` / `hsaprobe` / `doctor` サブコマンド同梱）がインストールされます（リモートから直接入れる場合は `go install github.com/sasasin/sinference/cmd/sinference@latest`、インストールせず実行する場合は `sinference ...` を `go run ./cmd/sinference ...` に読み替えてください）。
 
-以降の例では、モデルファイルをすべて `./models` ディレクトリに配置するものとして記述します（`/models/` は `.gitignore` 対象です）。なお `sinference serve` や `sinference mtpconvert` 自体は任意のパスにあるモデルファイルをコマンドラインフラグで指定できます。
-
 ## モデルファイルの準備
 
-### 1. 本体モデル（UD-IQ2_XS シャード 1〜2）および Vision Projector のダウンロード
-
-[unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) から、`UD-IQ2_XS` のシャード 1・2 と Vision 用 `mmproj-BF16.gguf` を `./models` へダウンロードします（合計 約 45 GiB）。
+[unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) からモデル一式を `uvx hf download` で取得します（標準構成で約 78 GiB）。
 
 ```bash
 uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
   UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
   UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
   mmproj-BF16.gguf \
-  --local-dir ./models
+  engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file \
+  MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf
 ```
 
-### 2. PLE（n-gram / Engram テーブル）のダウンロード
+`sinference` は Hugging Face の既定キャッシュ（`$HF_HOME/hub` または `~/.cache/huggingface/hub`）を自動探索します。任意のディレクトリに配置する場合は `-model-dir` または環境変数 `SINFERENCE_MODELS_DIR` で指定してください（個別ファイルは `-shard1` / `-shard2` / `-ple` / `-mmproj` / `-mtp` で上書きできます）。
 
-[unsloth/Qwen3.8-Flash-Next-GGUF/engram](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/engram) から、`-ple` に指定する Per-Layer Embedding（Engram）テーブルを 1 つ選んで `./models` へダウンロードします。
-`sinference` は指定された GGUF ヘッダから量子化形式を自動判別し、NVMe SSD から直接 `O_DIRECT` で読み込むため、どの形式を選んでも VRAM 消費は増えません。
+### PLE（n-gram / Engram テーブル）形式の選択（任意）
+
+[unsloth/Qwen3.8-Flash-Next-GGUF/engram](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/engram) から別の量子化形式を取得した場合も、`-ple` 未指定時は `IQ4_NL` → `Q8_0` → `BF16` の順で自動選択されます。`sinference` は GGUF ヘッダから形式を自動判別し、NVMe SSD から直接 `O_DIRECT` で読み込むため、どの形式を選んでも VRAM 消費は増えません。
 
 | 形式 | ファイル名 | サイズ（目安） | 1 行（160 要素） | 特徴・選び方 |
 |---|---|---:|---:|---|
@@ -68,54 +66,25 @@ uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
 
 > **Note:** 5-bit 系（`Q5_0` / `Q5_1`）は非対応です。未対応形式のファイルを `-ple` に渡した場合は起動時にエラーで終了します。
 
-```bash
-# 例: IQ4_NL 版を取得する場合（Q8_0 / BF16 を使う場合はファイル名を読み替え）
-uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
-  engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file \
-  --local-dir ./models
-```
+複数形式を取得済みの場合は `-ple q8_0` / `-ple bf16` / `-ple iq4_nl` のように量子化名で切り替えられます。
 
-### 3. MTP ドラフトモデルのダウンロードと変換（投機デコード用・推奨）
+### MTP ドラフトモデルの量子化形式変更（任意）
 
-[unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) から BF16 版 MTP モデル（`MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf`、約 5.2 GB）を取得し、`sinference mtpconvert` で `sinference` 互換の量子化 MTP GGUF へ変換します。
+初回 `sinference serve` 起動時に、Hugging Face キャッシュの `MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf` を推奨の `iq4_nl` 形式へ自動変換し、`$XDG_CACHE_HOME/sinference/mtp/`（既定 `~/.cache/sinference/mtp/`）へキャッシュします（2 回目以降はそのまま再利用します）。
+
+`q2_0` や `q8_0` など別の形式へ事前変換・切り替えしたい場合のみ `sinference mtpconvert` を実行してください（既定 `-expert-type` は `iq4_nl`、`-in` / `-out` は省略可能です）。
 
 ```bash
-# 1. Unsloth shared-BF16 MTP GGUF を ./models へダウンロード
-uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
-  MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf \
-  --local-dir ./models
-
-# 2. sinference 互換フォーマットへ変換（推奨: iq4_nl）
-sinference mtpconvert \
-  -in ./models/MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf \
-  -out ./models/mtp-iq4_nl.gguf \
-  -expert-type iq4_nl
+# 例: q2_0 形式を事前変換して指定起動する
+sinference mtpconvert -expert-type q2_0
+sinference serve -mtp q2_0
 ```
-
-`-expert-type` は用途に応じて選択できます（`sinference mtpconvert` は `-in` / `-out` に任意のパスを指定可能）。
 
 | `-expert-type` | 生成サイズ | 特徴・推奨用途 |
 |---|---:|---|
 | `q2_0` | 約 848 MiB | 最小 VRAM（本体 MoE の VRAM 確保や JSON 編集重視向け） |
-| `iq4_nl`（推奨） | 約 1.49 GiB | 採択率と本体 VRAM 消費のバランスが最良（通常会話・コード生成向け） |
+| `iq4_nl`（既定・推奨） | 約 1.49 GiB | 採択率と本体 VRAM 消費のバランスが最良（通常会話・コード生成向け） |
 | `q8_0` | 約 2.66 GiB | 採択率上限確認・高品質ドラフト向け（VRAM 消費大） |
-
-### `./models` ディレクトリ構成例
-
-上記コマンド実行後、`./models` 配下は以下の構成になります。
-
-```text
-models/
-├── UD-IQ2_XS/
-│   ├── Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf
-│   └── Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf
-├── engram/
-│   └── Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file  # または Q8_0 / BF16
-├── MTP/
-│   └── mtp-Qwen3.8-Flash-Next-shared-BF16.gguf
-├── mmproj-BF16.gguf
-└── mtp-iq4_nl.gguf
-```
 
 ## sinference を起動/停止する
 
@@ -124,16 +93,11 @@ models/
 sinference help
 sinference serve -help
 
+# 環境・モデル検出の確認
+sinference doctor
+
 # 推論サーバー起動（OpenAI / Anthropic 互換 API）
-sinference serve \
-  -listen 127.0.0.1:8080 \
-  -elastic-vram-keep-mib 1280 \
-  -elastic-sysram-keep-mib 4096 \
-  -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
-  -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
-  -ple ./models/engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file \
-  -mmproj ./models/mmproj-BF16.gguf \
-  -mtp ./models/mtp-iq4_nl.gguf
+sinference serve
 ```
 
 ctrl+c で停止します。
@@ -143,9 +107,16 @@ ctrl+c で停止します。
 通常運用で意識するメモリ関連フラグは **`-elastic-vram-keep-mib`（既定 `1280` MiB）** と **`-elastic-sysram-keep-mib`（既定 `4096` MiB）** の 2 つだけです（必要に応じて長文上限の `-max-ctx` を指定）。
 `sinference` は指定された OS/他アプリ向けの空き枠を守りつつ、内側の利用可能予算内で「計算作業領域・KV キャッシュ ＞ ホットなエキスパートキャッシュ ＞ コールドなエキスパートキャッシュ ＞ Prefix チェックポイント ＞ PLE ホットキャッシュ」の優先順位で自動調停します。
 
-PLE（Engram）のホットキャッシュは、空き SysRAM と追い出し圧に応じて 128 MiB 独立スラブ単位で自動伸縮し（既定上限：`IQ4_NL` / `Q8_0` は 4 GiB、`BF16` は 6 GiB）、SysRAM 逼迫時は MoE 補完セグメントより先に最優先で解放されます。上限変更や無効化は `-ple-cache-max-mib`（`-1`＝自動、`0`＝無効）、再起動後もホットな 2-gram / 3-gram を引き継ぎたい場合はオプトインで `-ple-cache-file <path>` を指定できます（Phase 2 完了後の完全バックグラウンドでシーケンシャル先読み）。
+PLE（Engram）のホットキャッシュは、空き SysRAM と追い出し圧に応じて 128 MiB 独立スラブ単位で自動伸縮し（既定上限：`IQ4_NL` / `Q8_0` は 4 GiB、`BF16` は 6 GiB）、SysRAM 逼迫時は MoE 補完セグメントより先に最優先で解放されます。上限変更や無効化は `-ple-cache-max-mib`（`-1`＝自動、`0`＝無効）、再起動後もホットな 2-gram / 3-gram を引き継ぎたい場合はオプトインで `-ple-cache-file ~/.local/share/sinference/ple-cache.bin` を指定できます（Phase 2 完了後の完全バックグラウンドでシーケンシャル先読み）。
 
 `-max-vram-segs`（既定 `0`）、`-kv-resident`（既定 `32768`）、`-kv-quant`（既定 `int8`）、`-copy-ram-experts`（既定 `true`）は固定既定値を持つ上級者向けの手動上書きオプションです（詳細は `sinference serve -h` を参照）。
+
+### 環境変数
+
+- `HF_HOME`: Hugging Face キャッシュ基点ディレクトリ（`$HF_HOME/hub` を探索）
+- `SINFERENCE_MODELS_DIR`: モデル探索ディレクトリ（`-model-dir` 指定時はフラグが優先）
+- `XDG_CACHE_HOME`: GGUF メタデータキャッシュおよび自動変換済み MTP（`sinference/mtp/`）の保存基点
+- `XDG_DATA_HOME`: `expert-profile.bin` / `draft_vocab_ja_en_code.bin` / `ple-cache.bin` 等の任意ファイルの保存基点（既定 `~/.local/share`）
 
 ## 接続設定例
 
@@ -233,19 +204,10 @@ Pi coding agent から接続するなら、たとえばこのように。
 
 #### 生成方法（`-adapt-profile-save`）
 
-`-adapt-profile-save` に出力先パスを指定してサーバーを起動し、普段使うプロンプト（日本語・英語・コードなど）で数回推論を実行します。AdaptiveCache が実際の Expert 発火頻度を学習し、64 デコード窓ごとおよびサーバー終了時に `./models/expert-profile.bin` へ自動保存します。
+`-adapt-profile-save` に出力先パスを指定してサーバーを起動し、普段使うプロンプト（日本語・英語・コードなど）で数回推論を実行します。AdaptiveCache が実際の Expert 発火頻度を学習し、64 デコード窓ごとおよびサーバー終了時に `~/.local/share/sinference/expert-profile.bin` へ自動保存します（親ディレクトリは自動作成されます）。
 
 ```bash
-sinference serve \
-  -listen 127.0.0.1:8080 \
-  -elastic-vram-keep-mib 1280 \
-  -elastic-sysram-keep-mib 4096 \
-  -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
-  -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
-  -ple ./models/engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file \
-  -mmproj ./models/mmproj-BF16.gguf \
-  -mtp ./models/mtp-iq4_nl.gguf \
-  -adapt-profile-save ./models/expert-profile.bin
+sinference serve -adapt-profile-save ~/.local/share/sinference/expert-profile.bin
 ```
 
 #### `-profile` への指定例
@@ -254,16 +216,8 @@ sinference serve \
 
 ```bash
 sinference serve \
-  -listen 127.0.0.1:8080 \
-  -elastic-vram-keep-mib 1280 \
-  -elastic-sysram-keep-mib 4096 \
-  -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
-  -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
-  -ple ./models/engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file \
-  -mmproj ./models/mmproj-BF16.gguf \
-  -mtp ./models/mtp-iq4_nl.gguf \
-  -profile ./models/expert-profile.bin \
-  -adapt-profile-save ./models/expert-profile.bin
+  -profile ~/.local/share/sinference/expert-profile.bin \
+  -adapt-profile-save ~/.local/share/sinference/expert-profile.bin
 ```
 
 ### 2. 絞り込みドラフト語彙（`draft-vocab`）の生成と利用
@@ -273,7 +227,7 @@ MTP の Draft Head（`output.weight`）はデフォルトでは全 248,320 語�
 
 #### 生成例
 
-以下は、Shard 1 の `tokenizer.ggml.tokens` から高頻度トークン・ASCII（英語／コード）・日本語（ひらがな／カタカナ／JIS 漢字／全角記号）・特殊トークン（約 59,000 語）を抽出して `./models/draft_vocab_ja_en_code.bin` を生成する一例です（Python 3 標準ライブラリのみ）。
+以下は、Shard 1 の `tokenizer.ggml.tokens` から高頻度トークン・ASCII（英語／コード）・日本語（ひらがな／カタカナ／JIS 漢字／全角記号）・特殊トークン（約 59,000 語）を抽出して `~/.local/share/sinference/draft_vocab_ja_en_code.bin` を生成する一例です（Python 3 標準ライブラリのみ）。Shard 1 は Hugging Face キャッシュから自動検出します（別ディレクトリに置く場合は引数でパスを渡せます）。
 `sinference` が要求するのは「ヘッダなしの `uint32` little-endian トークン ID 配列」のみのため、対象言語や語彙数の選定基準は用途に合わせて自由に変更できます。
 
 <details>
@@ -281,10 +235,20 @@ MTP の Draft Head（`output.weight`）はデフォルトでは全 248,320 語�
 
 ```bash
 python3 - <<'EOF'
-import struct
+import glob, os, struct, sys
 
-shard1 = "./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"
-out_path = "./models/draft_vocab_ja_en_code.bin"
+rel = "UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf"
+if len(sys.argv) > 1:
+    shard1 = sys.argv[1]
+else:
+    hub = os.path.join(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "hub")
+    matches = sorted(glob.glob(os.path.join(hub, "models--unsloth--Qwen3.8-Flash-Next-GGUF", "snapshots", "*", rel)))
+    if not matches:
+        raise SystemExit("shard1 not found in HF cache; pass path as argument")
+    shard1 = matches[-1]
+
+out_path = os.path.expanduser("~/.local/share/sinference/draft_vocab_ja_en_code.bin")
+os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
 with open(shard1, "rb") as f:
     magic, _, _, kvc = struct.unpack("<IIQQ", f.read(24))
@@ -347,20 +311,13 @@ EOF
 </details>
 
 
-#### `-draft-vocab` への指定例
+#### `-draft-vocab` / `-ple-cache-file` への指定例
 
 ```bash
 sinference serve \
-  -listen 127.0.0.1:8080 \
-  -elastic-vram-keep-mib 1280 \
-  -elastic-sysram-keep-mib 4096 \
-  -shard1 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
-  -shard2 ./models/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf \
-  -ple ./models/engram/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file \
-  -mmproj ./models/mmproj-BF16.gguf \
-  -mtp ./models/mtp-iq4_nl.gguf \
-  -profile ./models/expert-profile.bin \
-  -draft-vocab ./models/draft_vocab_ja_en_code.bin
+  -profile ~/.local/share/sinference/expert-profile.bin \
+  -draft-vocab ~/.local/share/sinference/draft_vocab_ja_en_code.bin \
+  -ple-cache-file ~/.local/share/sinference/ple-cache.bin
 ```
 
 ## 品質ゲート・ベンチマーク

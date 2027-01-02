@@ -13,7 +13,7 @@ func TestFastBPEBitExactAgainstSlow(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping model-dependent test in -short mode")
 	}
-	shard1 := testutil.ModelPath("UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf")
+	shard1 := testutil.Shard1()
 	if _, err := os.Stat(shard1); err != nil {
 		t.Skipf("local shard1 not present: %v", err)
 	}

@@ -2,17 +2,149 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
+	"flag"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/sasasin/sinference/internal/diag"
-	"github.com/sasasin/sinference/internal/engine"
+	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/modelpath"
+	"github.com/sasasin/sinference/internal/quant"
 )
 
+func isolateModelEnv(t *testing.T) (tmp, hfHub, xdgCache string) {
+	t.Helper()
+	tmp = t.TempDir()
+	hfHome := filepath.Join(tmp, "hf")
+	hfHub = filepath.Join(hfHome, "hub")
+	xdgCache = filepath.Join(tmp, "cache")
+	t.Setenv("HOME", tmp)
+	t.Setenv("HF_HOME", hfHome)
+	t.Setenv("XDG_CACHE_HOME", xdgCache)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
+	t.Setenv("SINFERENCE_MODELS_DIR", "")
+	return tmp, hfHub, xdgCache
+}
+
+func touchFile(t *testing.T, path string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte("ok"), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+func writeSyntheticBF16MTP(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		dim   = 64
+		hcDim = 128
+		rank  = 32
+		ffDim = 64
+		nExp  = 4
+	)
+	type srcTensor struct {
+		name string
+		dims []uint64
+		typ  gguf.TensorType
+		data []byte
+	}
+	var srcs []srcTensor
+	addF32 := func(name string, dims []uint64, val float32) {
+		n := uint64(1)
+		for _, d := range dims {
+			n *= d
+		}
+		b := make([]byte, n*4)
+		for i := range int(n) {
+			binary.LittleEndian.PutUint32(b[i*4:], math.Float32bits(val))
+		}
+		srcs = append(srcs, srcTensor{name: "blk.48." + name, dims: dims, typ: gguf.TypeF32, data: b})
+	}
+	addBF16 := func(name string, dims []uint64, val float32) {
+		n := uint64(1)
+		for _, d := range dims {
+			n *= d
+		}
+		b := make([]byte, n*2)
+		bits := quant.F32ToBF16(val)
+		for i := range int(n) {
+			binary.LittleEndian.PutUint16(b[i*2:], bits)
+		}
+		srcs = append(srcs, srcTensor{name: "blk.48." + name, dims: dims, typ: gguf.TypeBF16, data: b})
+	}
+
+	addF32("nextn.enorm.weight", []uint64{dim}, 1.0)
+	addF32("nextn.hnorm.weight", []uint64{hcDim}, 1.0)
+	addF32("nextn.hc_head_norm.weight", []uint64{hcDim}, 1.0)
+	addF32("hc_attn_norm.weight", []uint64{hcDim}, 1.0)
+	addF32("hc_ffn_norm.weight", []uint64{hcDim}, 1.0)
+	addF32("attn_q_norm.weight", []uint64{32}, 1.0)
+	addF32("attn_k_norm.weight", []uint64{32}, 1.0)
+	addF32("indexer.q_norm.weight", []uint64{16}, 1.0)
+	addF32("indexer.k_norm.weight", []uint64{16}, 1.0)
+	addBF16("nextn.eh_proj.weight", []uint64{2 * dim, dim}, 0.25)
+	addBF16("indexer.q_proj.weight", []uint64{dim, 16}, 0.25)
+	addBF16("indexer.k_proj.weight", []uint64{dim, 8}, 0.25)
+	addF32("ffn_gate_inp.weight", []uint64{dim, nExp}, 0.125)
+	addF32("ffn_gate_inp_shexp.weight", []uint64{dim, 1}, 0.125)
+	addBF16("nextn.hc_head_down.weight", []uint64{hcDim, rank}, 0.25)
+	addBF16("nextn.hc_head_up.weight", []uint64{rank, hcDim}, 0.25)
+	addBF16("hc_attn_inject.weight", []uint64{hcDim, 4}, 0.25)
+	addBF16("hc_attn_down.weight", []uint64{hcDim, rank}, 0.25)
+	addBF16("hc_attn_up.weight", []uint64{rank, hcDim}, 0.25)
+	addBF16("hc_ffn_inject.weight", []uint64{hcDim, 4}, 0.25)
+	addBF16("hc_ffn_down.weight", []uint64{hcDim, rank}, 0.25)
+	addBF16("hc_ffn_up.weight", []uint64{rank, hcDim}, 0.25)
+	addBF16("attn_q.weight", []uint64{dim, dim * 2}, 0.125)
+	addBF16("attn_k.weight", []uint64{dim, dim / 2}, 0.125)
+	addBF16("attn_v.weight", []uint64{dim, dim / 2}, 0.125)
+	addBF16("attn_output.weight", []uint64{dim, dim}, 0.125)
+	addBF16("ffn_gate_shexp.weight", []uint64{dim, ffDim}, 0.125)
+	addBF16("ffn_up_shexp.weight", []uint64{dim, ffDim}, 0.125)
+	addBF16("ffn_down_shexp.weight", []uint64{ffDim, dim}, 0.125)
+	addBF16("ffn_gate_exps.weight", []uint64{dim, ffDim, nExp}, 0.125)
+	addBF16("ffn_up_exps.weight", []uint64{dim, ffDim, nExp}, 0.125)
+	addBF16("ffn_down_exps.weight", []uint64{ffDim, dim, nExp}, 0.125)
+
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := make([]gguf.WriteTensorSpec, len(srcs))
+	for i, s := range srcs {
+		specs[i] = gguf.WriteTensorSpec{Name: s.name, Dims: s.dims, Type: s.typ}
+	}
+	gw, err := gguf.NewWriter(f, 32, []gguf.KVEntry{
+		{Key: "general.architecture", Type: gguf.ValString, Value: "qwen4exp"},
+	}, specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range srcs {
+		if err := gw.WriteTensor(s.name, s.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gw.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestValidateMemoryFlags(t *testing.T) {
-	// Valid defaults & manual overrides
 	if err := validateMemoryFlags(30, 0, 32768, 262144, "int8"); err != nil {
 		t.Fatalf("valid defaults rejected: %v", err)
 	}
@@ -22,7 +154,6 @@ func TestValidateMemoryFlags(t *testing.T) {
 	if err := validateMemoryFlags(15, 0, 32768, 262144, "q4_0"); err != nil {
 		t.Fatalf("valid q4_0 rejected: %v", err)
 	}
-	// Invalid values
 	if err := validateMemoryFlags(-1, 0, 32768, 262144, "int8"); err == nil {
 		t.Fatalf("expected error for negative pressure-unload-s")
 	}
@@ -55,73 +186,119 @@ func TestValidateServerFlags(t *testing.T) {
 	}
 }
 
-func TestValidateModelFiles(t *testing.T) {
+func TestValidateOptionalFiles(t *testing.T) {
 	dir := t.TempDir()
-	touch := func(name string) string {
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, []byte("ok"), 0o644); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-		return p
+	if err := validateOptionalFiles(optionalFileArgs{}); err != nil {
+		t.Fatalf("empty optional args rejected: %v", err)
 	}
-	base := func() modelFileArgs {
-		return modelFileArgs{
-			Shard1: touch("s1.gguf"),
-			Shard2: touch("s2.gguf"),
-			PLE:    touch("ple.gguf"),
-			MTP:    touch("mtp.gguf"),
-			MMProj: touch("mmproj.gguf"),
+	esp := touchFile(t, filepath.Join(dir, "esp.gguf"))
+	vocab := touchFile(t, filepath.Join(dir, "vocab.bin"))
+	prof := touchFile(t, filepath.Join(dir, "profile.bin"))
+	if err := validateOptionalFiles(optionalFileArgs{ESP: esp, DraftVocab: vocab, Profile: prof}); err != nil {
+		t.Fatalf("valid optional args rejected: %v", err)
+	}
+	if err := validateOptionalFiles(optionalFileArgs{ESP: filepath.Join(dir, "nope.gguf")}); err == nil || !strings.Contains(err.Error(), "-esp") {
+		t.Fatalf("expected -esp error, got %v", err)
+	}
+	if err := validateOptionalFiles(optionalFileArgs{DraftVocab: filepath.Join(dir, "nope.bin")}); err == nil || !strings.Contains(err.Error(), "-draft-vocab") {
+		t.Fatalf("expected -draft-vocab error, got %v", err)
+	}
+	if err := validateOptionalFiles(optionalFileArgs{Profile: filepath.Join(dir, "nope.bin")}); err == nil || !strings.Contains(err.Error(), "-profile") {
+		t.Fatalf("expected -profile error, got %v", err)
+	}
+}
+
+func TestResolveServeModelsAndAutoConvertMTP(t *testing.T) {
+	_, hfHub, xdgCache := isolateModelEnv(t)
+	repoBase := filepath.Join(hfHub, modelpath.RepoCacheDir)
+	touchFile(t, filepath.Join(repoBase, "refs", "main"))
+	if err := os.WriteFile(filepath.Join(repoBase, "refs", "main"), []byte("rev1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap := filepath.Join(repoBase, "snapshots", "rev1")
+	s1 := touchFile(t, filepath.Join(snap, filepath.FromSlash(modelpath.RelShard1)))
+	s2 := touchFile(t, filepath.Join(snap, filepath.FromSlash(modelpath.RelShard2)))
+	mm := touchFile(t, filepath.Join(snap, filepath.FromSlash(modelpath.RelMMProj)))
+	relIQ4, _ := modelpath.RelPLE("IQ4_NL")
+	relQ8, _ := modelpath.RelPLE("Q8_0")
+	pleIQ4 := touchFile(t, filepath.Join(snap, filepath.FromSlash(relIQ4)))
+	pleQ8 := touchFile(t, filepath.Join(snap, filepath.FromSlash(relQ8)))
+	bf16 := filepath.Join(snap, filepath.FromSlash(modelpath.RelMTPBF16))
+	writeSyntheticBF16MTP(t, bf16)
+
+	parseServe := func(args ...string) *serveFlags {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		f := registerServeFlags(fs)
+		if err := fs.Parse(args); err != nil {
+			t.Fatalf("parse %v: %v", args, err)
 		}
+		return f
 	}
 
-	// 1. Valid with only required files (ESP, DraftVocab, Profile omitted)
-	if err := validateModelFiles(base()); err != nil {
-		t.Fatalf("required-only args rejected: %v", err)
+	// Default auto-discovery selects IQ4_NL PLE and marks MTP for auto-convert.
+	rm, err := resolveServeModels(parseServe())
+	if err != nil {
+		t.Fatalf("resolveServeModels(default): %v", err)
+	}
+	if rm.Shard1 != s1 || rm.Shard2 != s2 || rm.MMProj != mm || rm.PLE != pleIQ4 || rm.PLEQuant != "IQ4_NL" {
+		t.Fatalf("unexpected resolved paths: %+v", rm)
+	}
+	if !rm.PendingMTPConv || rm.MTPBF16 != bf16 || rm.MTPType != "iq4_nl" {
+		t.Fatalf("expected pending iq4_nl auto-convert, got %+v", rm)
 	}
 
-	// 2. Valid with all optional files present
-	full := base()
-	full.ESP = touch("esp.gguf")
-	full.DraftVocab = touch("vocab.bin")
-	full.Profile = touch("profile.bin")
-	full.ControlVectors = []engine.ControlVectorSpec{{Path: touch("cv.gguf"), Scale: 0.5}}
-	if err := validateModelFiles(full); err != nil {
-		t.Fatalf("full args rejected: %v", err)
+	// -ple q8_0 shorthand switches to Q8_0; -disable-speculative skips MTP auto-convert.
+	rm, err = resolveServeModels(parseServe("-ple", "q8_0", "-disable-speculative"))
+	if err != nil {
+		t.Fatalf("resolveServeModels(q8_0+no-spec): %v", err)
+	}
+	if rm.PLE != pleQ8 || rm.PLEQuant != "Q8_0" || rm.PendingMTPConv || rm.MTP != "" {
+		t.Fatalf("unexpected q8_0/no-spec result: %+v", rm)
 	}
 
-	// 3. Missing required flags must fail
-	missingCases := []struct {
-		name  string
-		mut   func(*modelFileArgs)
-		match string
-	}{
-		{"empty shard1", func(a *modelFileArgs) { a.Shard1 = "" }, "-shard1"},
-		{"empty shard2", func(a *modelFileArgs) { a.Shard2 = "" }, "-shard2"},
-		{"empty ple", func(a *modelFileArgs) { a.PLE = "" }, "-ple"},
-		{"empty mtp", func(a *modelFileArgs) { a.MTP = "" }, "-mtp"},
-		{"empty mmproj", func(a *modelFileArgs) { a.MMProj = "" }, "-mmproj"},
-		{"missing shard1", func(a *modelFileArgs) { a.Shard1 = filepath.Join(dir, "nope.gguf") }, "-shard1"},
-		{"missing mtp", func(a *modelFileArgs) { a.MTP = filepath.Join(dir, "nope.gguf") }, "-mtp"},
-		{"missing mmproj", func(a *modelFileArgs) { a.MMProj = filepath.Join(dir, "nope.gguf") }, "-mmproj"},
-		{"dir as shard2", func(a *modelFileArgs) { a.Shard2 = dir }, "-shard2"},
-		{"missing esp", func(a *modelFileArgs) { a.ESP = filepath.Join(dir, "nope.gguf") }, "-esp"},
-		{"missing draft-vocab", func(a *modelFileArgs) { a.DraftVocab = filepath.Join(dir, "nope.bin") }, "-draft-vocab"},
-		{"missing profile", func(a *modelFileArgs) { a.Profile = filepath.Join(dir, "nope.bin") }, "-profile"},
-		{"missing cvec", func(a *modelFileArgs) {
-			a.ControlVectors = []engine.ControlVectorSpec{{Path: filepath.Join(dir, "nope.gguf"), Scale: 1.0}}
-		}, "-control-vector-scaled"},
+	// ensureConvertedMTP converts synthetic BF16 MTP into XDG cache and subsequent resolve reuses it.
+	var logBuf bytes.Buffer
+	outPath, err := ensureConvertedMTP(bf16, "iq4_nl", &logBuf)
+	if err != nil {
+		t.Fatalf("ensureConvertedMTP: %v", err)
 	}
-	for _, tc := range missingCases {
-		a := base()
-		tc.mut(&a)
-		err := validateModelFiles(a)
-		if err == nil || !strings.Contains(err.Error(), tc.match) {
-			t.Errorf("%s: expected error containing %q, got %v", tc.name, tc.match, err)
-		}
+	wantOut := filepath.Join(xdgCache, "sinference", "mtp", "mtp-iq4_nl.gguf")
+	if outPath != wantOut {
+		t.Fatalf("outPath = %q, want %q", outPath, wantOut)
+	}
+	rm, err = resolveServeModels(parseServe())
+	if err != nil {
+		t.Fatalf("resolveServeModels(after convert): %v", err)
+	}
+	if rm.PendingMTPConv || rm.MTP != wantOut || rm.MTPType != "iq4_nl" {
+		t.Fatalf("expected cached MTP reuse, got %+v", rm)
+	}
+}
+
+func TestMTPConvertAutoPaths(t *testing.T) {
+	_, hfHub, xdgCache := isolateModelEnv(t)
+	repoBase := filepath.Join(hfHub, modelpath.RepoCacheDir)
+	if err := os.MkdirAll(filepath.Join(repoBase, "refs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoBase, "refs", "main"), []byte("r1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bf16 := filepath.Join(repoBase, "snapshots", "r1", filepath.FromSlash(modelpath.RelMTPBF16))
+	writeSyntheticBF16MTP(t, bf16)
+
+	var buf bytes.Buffer
+	if code := run([]string{"mtpconvert"}, &buf); code != 0 {
+		t.Fatalf("mtpconvert auto exit=%d, out=%q", code, buf.String())
+	}
+	wantOut := filepath.Join(xdgCache, "sinference", "mtp", "mtp-iq4_nl.gguf")
+	if _, err := os.Stat(wantOut); err != nil {
+		t.Fatalf("expected auto-converted file at %s: %v", wantOut, err)
 	}
 }
 
 func TestSubcommandDispatch(t *testing.T) {
+	isolateModelEnv(t)
 	cases := []struct {
 		name     string
 		args     []string
@@ -131,28 +308,29 @@ func TestSubcommandDispatch(t *testing.T) {
 		{"no args", nil, 2, "Usage: sinference <command>"},
 		{"top help flag", []string{"-h"}, 0, "serve"},
 		{"help cmd", []string{"help"}, 0, "mtpconvert"},
-		{"help serve", []string{"help", "serve"}, 0, "Memory budget flags"},
+		{"help serve", []string{"help", "serve"}, 0, "-model-dir"},
 		{"help serve max-queue", []string{"help", "serve"}, 0, "-max-queue"},
 		{"help serve queue-timeout", []string{"help", "serve"}, 0, "-queue-timeout"},
 		{"help serve diag", []string{"help", "serve"}, 0, "-diag"},
 		{"serve invalid diag", []string{"serve", "-diag", "bogus"}, 2, `unknown -diag category "bogus"`},
 		{"serve mixed off and req diag", []string{"serve", "-diag", "off,req"}, 2, "cannot combine off/none"},
-		{"serve valid diag all reaches file validation", []string{"serve", "-diag", "all"}, 2, "-shard1 is required"},
-		{"serve valid diag subset reaches file validation", []string{"serve", "-diag", "req,elastic"}, 2, "-shard1 is required"},
-		{"serve repeatable diag reaches file validation", []string{"serve", "-diag", "req", "-diag", "lifecycle"}, 2, "-shard1 is required"},
+		{"serve valid diag all reaches model discovery", []string{"serve", "-diag", "all"}, 2, "uvx hf download"},
+		{"serve valid diag subset reaches model discovery", []string{"serve", "-diag", "req,elastic"}, 2, "uvx hf download"},
+		{"serve repeatable diag reaches model discovery", []string{"serve", "-diag", "req", "-diag", "lifecycle"}, 2, "uvx hf download"},
 		{"serve negative max-queue", []string{"serve", "-max-queue", "-1"}, 2, "-max-queue must be >= 0"},
 		{"serve negative queue-timeout", []string{"serve", "-queue-timeout", "-5"}, 2, "-queue-timeout must be >= 0"},
 		{"serve removed vram-keep-mib", []string{"serve", "-vram-keep-mib", "2048"}, 2, "flag provided but not defined: -vram-keep-mib"},
 		{"serve removed shard3", []string{"serve", "-shard3", "foo.gguf"}, 2, "flag provided but not defined: -shard3"},
 		{"oracle removed shard3", []string{"oracle", "-shard3", "foo.gguf"}, 2, "flag provided but not defined: -shard3"},
-		{"help mtpconvert", []string{"help", "mtpconvert"}, 0, "Usage: sinference mtpconvert"},
-		{"help oracle", []string{"help", "oracle"}, 0, "Usage: sinference oracle"},
+		{"help mtpconvert", []string{"help", "mtpconvert"}, 0, "-model-dir"},
+		{"help mtpconvert default iq4_nl", []string{"help", "mtpconvert"}, 0, "default \"iq4_nl\""},
+		{"help oracle", []string{"help", "oracle"}, 0, "-model-dir"},
 		{"help hsaprobe", []string{"help", "hsaprobe"}, 0, "Usage: sinference hsaprobe"},
 		{"unknown cmd", []string{"bogus"}, 2, `unknown command "bogus"`},
-		{"serve missing required", []string{"serve"}, 2, "-shard1 is required"},
+		{"serve missing models", []string{"serve"}, 2, "uvx hf download"},
 		{"serve bool space arg", []string{"serve", "-lazy-load", "true", "-idle-unload", "600"}, 2, "unexpected positional arguments"},
-		{"mtpconvert missing required", []string{"mtpconvert"}, 2, "Usage: sinference mtpconvert"},
-		{"oracle missing required", []string{"oracle"}, 2, "-shard1 is required"},
+		{"mtpconvert missing bf16", []string{"mtpconvert"}, 2, "uvx hf download"},
+		{"oracle missing models", []string{"oracle"}, 2, "uvx hf download"},
 	}
 	for _, tc := range cases {
 		var buf bytes.Buffer

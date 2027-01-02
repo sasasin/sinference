@@ -22,11 +22,14 @@ import (
 	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/lifecycle"
+	"github.com/sasasin/sinference/internal/modelpath"
+	"github.com/sasasin/sinference/internal/mtpconvert"
 	"github.com/sasasin/sinference/internal/server"
 )
 
 type serveFlags struct {
 	addr                  *string
+	modelDir              *string
 	shard1                *string
 	shard2                *string
 	ple                   *string
@@ -71,16 +74,17 @@ type serveFlags struct {
 func registerServeFlags(fs *flag.FlagSet) *serveFlags {
 	f := &serveFlags{
 		addr:                  fs.String("listen", "127.0.0.1:8080", "HTTP listen address"),
-		shard1:                fs.String("shard1", "", "path to GGUF shard 1 (required)"),
-		shard2:                fs.String("shard2", "", "path to GGUF shard 2 (required)"),
-		ple:                   fs.String("ple", "", "path to PLE (n-gram table) GGUF: IQ4_NL, Q8_0, or BF16 (required)"),
+		modelDir:              fs.String("model-dir", "", "model search directory (default: SINFERENCE_MODELS_DIR or Hugging Face cache)"),
+		shard1:                fs.String("shard1", "", "path to GGUF shard 1 (default: auto-discover)"),
+		shard2:                fs.String("shard2", "", "path to GGUF shard 2 (default: auto-discover)"),
+		ple:                   fs.String("ple", "", "path or quant (iq4_nl|q8_0|bf16) for PLE GGUF (default: auto-discover)"),
 		profile:               fs.String("profile", "", "optional path to expert-profile.bin (STRP format)"),
 		esp:                   fs.String("esp", "", "optional path to ESP controlvector GGUF (empty to disable)"),
 		cvecRange:             fs.String("control-vector-layer-range", "4:44", "control vector layer range <first:last> (inclusive)"),
 		cvecDir:               fs.String("cvec-dir", "per-layer", "control vector direction mode: per-layer or single:L"),
 		cvecMode:              fs.String("cvec-mode", "project", "control vector application mode: project or add"),
-		mmproj:                fs.String("mmproj", "", "path to Vision mmproj GGUF (required)"),
-		mtp:                   fs.String("mtp", "", "path to MTP drafter GGUF (required)"),
+		mmproj:                fs.String("mmproj", "", "path to Vision mmproj GGUF (default: auto-discover)"),
+		mtp:                   fs.String("mtp", "", "path or type (iq4_nl|q2_0|q8_0) for MTP drafter GGUF (default: auto-discover/convert)"),
 		mtpSpec:               fs.Int("mtp-spec", 0, "optional MTP speculative draft depth (0 = default 4)"),
 		mtpCum:                fs.Float64("mtp-cum", 0.0, "optional MTP cumulative probability cutoff (0 = default 0.10)"),
 		draftVocab:            fs.String("draft-vocab", "", "optional path to narrowed draft vocab binary"),
@@ -114,37 +118,150 @@ func registerServeFlags(fs *flag.FlagSet) *serveFlags {
 	return f
 }
 
-func validateServeFlags(f *serveFlags) (int, int, error) {
-	if err := validateMemoryFlags(*f.elasticPressureUnload, *f.maxVRAMSegs, *f.kvCells, *f.maxCtx, *f.kvQuant); err != nil {
-		return 0, 0, fmt.Errorf("flag error: %w", err)
+type resolvedServeModels struct {
+	Shard1         string
+	Shard2         string
+	PLE            string
+	PLEQuant       string
+	MMProj         string
+	MTP            string
+	MTPType        string
+	MTPBF16        string
+	PendingMTPConv bool
+}
+
+func resolveServeMTP(f *serveFlags, rm *resolvedServeModels) (missingRel string, err error) {
+	if *f.disableSpec && strings.TrimSpace(*f.mtp) == "" {
+		return "", nil
 	}
-	if *f.pleCacheMaxMiB < -1 {
-		return 0, 0, fmt.Errorf("flag error: -ple-cache-max-mib must be >= -1 (got %d)", *f.pleCacheMaxMiB)
+	p, mt, needConv, mErr := modelpath.ResolveMTP(*f.modelDir, *f.mtp)
+	if mErr != nil {
+		return "", mErr
 	}
-	if err := validateServerFlags(*f.maxQueue, *f.queueTimeout); err != nil {
-		return 0, 0, fmt.Errorf("flag error: %w", err)
+	rm.MTPType = mt
+	if !needConv {
+		rm.MTP = p
+		return "", nil
 	}
-	if err := validateModelFiles(modelFileArgs{
-		Shard1:         *f.shard1,
-		Shard2:         *f.shard2,
-		PLE:            *f.ple,
-		MTP:            *f.mtp,
-		MMProj:         *f.mmproj,
+	bf16Path, bErr := modelpath.ResolveMTPBF16(*f.modelDir, "")
+	if bErr != nil {
+		if modelpath.EffectiveModelDir(*f.modelDir) == "" {
+			return modelpath.RelMTPBF16, bErr
+		}
+		return "", fmt.Errorf("-mtp: quantized MTP (%s) not found and BF16 source missing: %w", mt, bErr)
+	}
+	rm.MTPBF16 = bf16Path
+	rm.PendingMTPConv = true
+	return "", nil
+}
+
+func resolveServeModels(f *serveFlags) (resolvedServeModels, error) {
+	var rm resolvedServeModels
+	var errs []string
+	var missingRel []string
+	useHFCache := modelpath.EffectiveModelDir(*f.modelDir) == ""
+
+	resolveCore := func(explicit, rel string, fn func(string, string) (string, error), dst *string) {
+		p, err := fn(*f.modelDir, explicit)
+		if err != nil {
+			errs = append(errs, err.Error())
+			if useHFCache && strings.TrimSpace(explicit) == "" {
+				missingRel = append(missingRel, rel)
+			}
+			return
+		}
+		*dst = p
+	}
+	resolveCore(*f.shard1, modelpath.RelShard1, modelpath.ResolveShard1, &rm.Shard1)
+	resolveCore(*f.shard2, modelpath.RelShard2, modelpath.ResolveShard2, &rm.Shard2)
+	resolveCore(*f.mmproj, modelpath.RelMMProj, modelpath.ResolveMMProj, &rm.MMProj)
+
+	plePath, pleQuant, pleErr := modelpath.ResolvePLE(*f.modelDir, *f.ple)
+	if pleErr != nil {
+		errs = append(errs, pleErr.Error())
+		if useHFCache && strings.TrimSpace(*f.ple) == "" {
+			defaultRel, _ := modelpath.RelPLE("IQ4_NL")
+			missingRel = append(missingRel, defaultRel)
+		}
+	} else {
+		rm.PLE = plePath
+		rm.PLEQuant = pleQuant
+	}
+
+	if miss, mtpErr := resolveServeMTP(f, &rm); mtpErr != nil {
+		errs = append(errs, mtpErr.Error())
+		if miss != "" {
+			missingRel = append(missingRel, miss)
+		}
+	}
+
+	if err := validateOptionalFiles(optionalFileArgs{
 		ESP:            *f.esp,
 		ControlVectors: []engine.ControlVectorSpec(f.cvecScaled),
 		DraftVocab:     *f.draftVocab,
 		Profile:        *f.profile,
 	}); err != nil {
-		return 0, 0, fmt.Errorf("model file error: %w", err)
+		errs = append(errs, err.Error())
+	}
+
+	if len(errs) == 0 {
+		return rm, nil
+	}
+	if len(missingRel) > 0 {
+		return rm, fmt.Errorf("%s\n\nDownload missing files with:\n  %s", strings.Join(errs, "\n"), modelpath.DownloadHint(missingRel))
+	}
+	return rm, errors.New(strings.Join(errs, "\n"))
+}
+
+func ensureConvertedMTP(bf16Path, expertType string, errOut io.Writer) (string, error) {
+	outPath, err := modelpath.DefaultMTPOutputPath(expertType, expertType)
+	if err != nil {
+		return "", err
+	}
+	t, err := mtpconvert.ParseExpertType(expertType)
+	if err != nil {
+		return "", err
+	}
+	log.Printf("[mtp] quantized MTP (%s) not cached; converting %s -> %s ...", expertType, bf16Path, outPath)
+	stats, err := mtpconvert.Convert(mtpconvert.Options{
+		InputPath:  bf16Path,
+		OutputPath: outPath,
+		GateUpType: t,
+		DownType:   t,
+		Logf: func(format string, args ...any) {
+			_, _ = fmt.Fprintf(errOut, "[mtpconvert] "+format+"\n", args...)
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("auto-convert MTP failed: %w", err)
+	}
+	log.Printf("[mtp] converted %s (%.1f MiB) in %.2fs", outPath, float64(stats.OutputBytes)/(1024*1024), stats.Elapsed.Seconds())
+	return outPath, nil
+}
+
+func validateServeFlags(f *serveFlags) (resolvedServeModels, int, int, error) {
+	var zero resolvedServeModels
+	if err := validateMemoryFlags(*f.elasticPressureUnload, *f.maxVRAMSegs, *f.kvCells, *f.maxCtx, *f.kvQuant); err != nil {
+		return zero, 0, 0, fmt.Errorf("flag error: %w", err)
+	}
+	if *f.pleCacheMaxMiB < -1 {
+		return zero, 0, 0, fmt.Errorf("flag error: -ple-cache-max-mib must be >= -1 (got %d)", *f.pleCacheMaxMiB)
+	}
+	if err := validateServerFlags(*f.maxQueue, *f.queueTimeout); err != nil {
+		return zero, 0, 0, fmt.Errorf("flag error: %w", err)
 	}
 	cvecFirst, cvecLast, err := parseLayerRange(*f.cvecRange)
 	if err != nil {
-		return 0, 0, fmt.Errorf("flag error: %w", err)
+		return zero, 0, 0, fmt.Errorf("flag error: %w", err)
 	}
 	if _, err := cpuexec.ParseAuxCPUs(*f.auxCPUs, *f.cpuWorkers); err != nil {
-		return 0, 0, fmt.Errorf("flag error: %w", err)
+		return zero, 0, 0, fmt.Errorf("flag error: %w", err)
 	}
-	return cvecFirst, cvecLast, nil
+	resolved, err := resolveServeModels(f)
+	if err != nil {
+		return zero, 0, 0, fmt.Errorf("model file error: %w", err)
+	}
+	return resolved, cvecFirst, cvecLast, nil
 }
 
 func probeStartupHSA(f *serveFlags, envOpts *envcheck.InspectOptions, errOut io.Writer) (postFailed bool, err error) {
@@ -203,7 +320,7 @@ func runStartupEnvCheck(f *serveFlags, errOut io.Writer) error {
 	return nil
 }
 
-func buildLifecycleConfig(f *serveFlags, cvecFirst, cvecLast int) lifecycle.Config {
+func buildLifecycleConfig(f *serveFlags, rm resolvedServeModels, cvecFirst, cvecLast int) lifecycle.Config {
 	effKeepVRAM := *f.elasticVRAMKeep
 	if effKeepVRAM == 0 {
 		// When elastic VRAM arbitration is explicitly disabled (-elastic-vram-keep-mib 0),
@@ -221,9 +338,9 @@ func buildLifecycleConfig(f *serveFlags, cvecFirst, cvecLast int) lifecycle.Conf
 	}
 	return lifecycle.Config{
 		EngineOpts: engine.Options{
-			Shard1Path:           *f.shard1,
-			Shard2Path:           *f.shard2,
-			PLEPath:              *f.ple,
+			Shard1Path:           rm.Shard1,
+			Shard2Path:           rm.Shard2,
+			PLEPath:              rm.PLE,
 			ProfilePath:          *f.profile,
 			ESPPath:              *f.esp,
 			ControlVectors:       []engine.ControlVectorSpec(f.cvecScaled),
@@ -231,7 +348,7 @@ func buildLifecycleConfig(f *serveFlags, cvecFirst, cvecLast int) lifecycle.Conf
 			CVecLayerLast:        cvecLast,
 			CVecDir:              *f.cvecDir,
 			CVecMode:             *f.cvecMode,
-			MTPPath:              *f.mtp,
+			MTPPath:              rm.MTP,
 			MTPSpec:              *f.mtpSpec,
 			MTPCum:               *f.mtpCum,
 			DraftVocabPath:       *f.draftVocab,
@@ -251,7 +368,7 @@ func buildLifecycleConfig(f *serveFlags, cvecFirst, cvecLast int) lifecycle.Conf
 			PLECacheMaxMiB:       max(0, *f.pleCacheMaxMiB),
 			PLECacheFile:         strings.TrimSpace(*f.pleCacheFile),
 		},
-		MMProjPath:    *f.mmproj,
+		MMProjPath:    rm.MMProj,
 		LazyLoad:      *f.lazyLoad,
 		IdleUnloadSec: *f.idleUnload,
 		Elastic: elastic.Config{
@@ -279,7 +396,7 @@ func runServe(args []string, errOut io.Writer) int {
 		return 2
 	}
 
-	cvecFirst, cvecLast, err := validateServeFlags(f)
+	resolved, cvecFirst, cvecLast, err := validateServeFlags(f)
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "%v\n", err)
 		return 2
@@ -288,9 +405,19 @@ func runServe(args []string, errOut io.Writer) int {
 	if err := runStartupEnvCheck(f, errOut); err != nil {
 		return 1
 	}
-	lcCfg := buildLifecycleConfig(f, cvecFirst, cvecLast)
+	if resolved.PendingMTPConv {
+		outPath, convErr := ensureConvertedMTP(resolved.MTPBF16, resolved.MTPType, errOut)
+		if convErr != nil {
+			_, _ = fmt.Fprintf(errOut, "%v\n", convErr)
+			return 1
+		}
+		resolved.MTP = outPath
+	}
+	log.Printf("[models] shard1=%s shard2=%s ple=%s (%s) mmproj=%s mtp=%s",
+		resolved.Shard1, resolved.Shard2, resolved.PLE, resolved.PLEQuant, resolved.MMProj, resolved.MTP)
+	lcCfg := buildLifecycleConfig(f, resolved, cvecFirst, cvecLast)
 	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, max-queue=%d, queue-timeout=%ds, diag=%s, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, max-ctx=%d, kv-resident=%d, kv-quant=%s, vision=%v, mtp=%v, spec=%v, adapt=%v)",
-		*f.addr, *f.lazyLoad, *f.idleUnload, *f.maxQueue, *f.queueTimeout, f.diagCats.mask.String(), *f.elasticVRAMKeep, *f.elasticSysRAMKeep, *f.elasticPressureUnload, *f.maxCtx, *f.kvCells, *f.kvQuant, *f.mmproj != "", *f.mtp != "", !*f.disableSpec, lcCfg.EngineOpts.Adapt.Enabled)
+		*f.addr, *f.lazyLoad, *f.idleUnload, *f.maxQueue, *f.queueTimeout, f.diagCats.mask.String(), *f.elasticVRAMKeep, *f.elasticSysRAMKeep, *f.elasticPressureUnload, *f.maxCtx, *f.kvCells, *f.kvQuant, resolved.MMProj != "", resolved.MTP != "", !*f.disableSpec, lcCfg.EngineOpts.Adapt.Enabled)
 
 	mgr, err := lifecycle.NewManager(lcCfg)
 	if err != nil {
@@ -334,7 +461,7 @@ func printServeUsage(errOut io.Writer, fs *flag.FlagSet) {
 	_, _ = fmt.Fprintf(errOut, "Usage: sinference serve [flags]\n\n")
 	_, _ = fmt.Fprintf(errOut, "Starts the 3-tier Raw HSA / RDNA4 LLM inference server (OpenAI / Anthropic compatible HTTP API).\n\n")
 	printFlagGroup(errOut, fs, "Model & server flags:", []string{
-		"listen", "shard1", "shard2", "ple", "mmproj", "mtp",
+		"listen", "model-dir", "shard1", "shard2", "ple", "mmproj", "mtp",
 		"profile", "draft-vocab", "lazy-load", "idle-unload",
 		"max-queue", "queue-timeout", "diag", "strict-env", "skip-gpu-post",
 	})
@@ -406,12 +533,7 @@ func validateServerFlags(maxQueue, queueTimeout int) error {
 	return nil
 }
 
-type modelFileArgs struct {
-	Shard1         string
-	Shard2         string
-	PLE            string
-	MTP            string
-	MMProj         string
+type optionalFileArgs struct {
 	ESP            string
 	ControlVectors []engine.ControlVectorSpec
 	DraftVocab     string
@@ -429,28 +551,8 @@ func checkRegularFile(flagName, path string) error {
 	return nil
 }
 
-// validateModelFiles enforces that core model files (shard1/2, ple, mtp, mmproj) are provided and exist,
-// and that optional files (esp, control-vector-scaled, draft-vocab, profile) exist when non-empty.
-func validateModelFiles(args modelFileArgs) error {
-	required := []struct {
-		flag string
-		path string
-	}{
-		{"-shard1", args.Shard1},
-		{"-shard2", args.Shard2},
-		{"-ple", args.PLE},
-		{"-mtp", args.MTP},
-		{"-mmproj", args.MMProj},
-	}
-	for _, r := range required {
-		if strings.TrimSpace(r.path) == "" {
-			return fmt.Errorf("%s is required", r.flag)
-		}
-		if err := checkRegularFile(r.flag, r.path); err != nil {
-			return err
-		}
-	}
-
+// validateOptionalFiles verifies that optional files exist and are regular files when non-empty.
+func validateOptionalFiles(args optionalFileArgs) error {
 	optional := []struct {
 		flag string
 		path string
