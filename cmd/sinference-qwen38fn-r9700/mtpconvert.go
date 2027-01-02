@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/sasasin/sinference-core/gguf"
-	"github.com/sasasin/sinference/internal/modelpath"
-	"github.com/sasasin/sinference/internal/mtpconvert"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/modelpath"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/mtpconvert"
 )
 
 func expertTypeCLIString(t gguf.TensorType) string {
@@ -45,7 +45,7 @@ func resolveMTPConvertTypes(expertType, gateUpFlag, downFlag string) (guType, dn
 }
 
 func runMTPConvert(args []string, errOut io.Writer) int {
-	fs := flag.NewFlagSet("sinference mtpconvert", flag.ContinueOnError)
+	fs := flag.NewFlagSet("sinference-qwen38fn-r9700 mtpconvert", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	modelDir := fs.String("model-dir", "", "model search directory (default: SINFERENCE_MODELS_DIR or Hugging Face cache)")
 	inPath := fs.String("in", "", "input BF16 MTP GGUF path (default: auto-discover from -model-dir or Hugging Face cache)")
@@ -55,7 +55,7 @@ func runMTPConvert(args []string, errOut io.Writer) int {
 	downTypeFlag := fs.String("down-type", "", "override quantization type for down_proj (iq4_nl, q2_0, q8_0)")
 	workers := fs.Int("workers", 0, "number of quantization worker goroutines (0 = all CPU cores)")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(errOut, "Usage: sinference mtpconvert [-model-dir <dir>] [-in <shared-BF16.gguf>] [-out <mtp.gguf>] [-expert-type iq4_nl|q2_0|q8_0] [-gate-up-type ...] [-down-type ...] [-workers N]\n\n")
+		_, _ = fmt.Fprintf(errOut, "Usage: sinference-qwen38fn-r9700 mtpconvert [-model-dir <dir>] [-in <shared-BF16.gguf>] [-out <mtp.gguf>] [-expert-type iq4_nl|q2_0|q8_0] [-gate-up-type ...] [-down-type ...] [-workers N]\n\n")
 		_, _ = fmt.Fprintf(errOut, "Converts Unsloth/llama.cpp Qwen3.8-Flash-Next BF16 MTP GGUF into sinference-compatible quantized MTP GGUF.\n\n")
 		fs.PrintDefaults()
 	}

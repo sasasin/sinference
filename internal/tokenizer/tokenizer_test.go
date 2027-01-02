@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/sasasin/sinference-core/gguf"
-	"github.com/sasasin/sinference/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
 )
 
 var shard1Path = testutil.Shard1()

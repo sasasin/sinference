@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`sinference` で作業するエージェント向けの前提・制約・検証手順です。詳細は `docs/` 配下に委譲しています。
+`sinference-qwen38fn-r9700` で作業するエージェント向けの前提・制約・検証手順です。詳細は `docs/` 配下に委譲しています。
 
 ## 1. プロジェクト前提と非目標
 
@@ -12,7 +12,7 @@
 
 ## 2. リポジトリの地図
 
-- `cmd/sinference`: 単一バイナリ CLI（`serve` / `mtpconvert` / `oracle` / `hsaprobe` / `doctor`）
+- `cmd/sinference-qwen38fn-r9700`: 単一バイナリ CLI（`serve` / `mtpconvert` / `oracle` / `hsaprobe` / `doctor`）
 - 共有基盤モジュール（外部 Go 依存ゼロ・第一者モジュール）:
   - [`github.com/sasasin/sinference-rdna4`](https://github.com/sasasin/sinference-rdna4): `rdna4` / `rdna4/ir`（純 Go RDNA4 アセンブラ・SSA IR・`.hsaco` 生成）、`hsa`（Raw HSA / `PM4_IB` / SDMA）、`hsacheck`（GPU 健全性・環境フィンガープリント）、`cmd/rdna4audit`（RDNA4 固有監査ツール）
   - [`github.com/sasasin/sinference-core`](https://github.com/sasasin/sinference-core): `server`（OpenAI / Anthropic HTTP サーバ）、`lifecycle`、`elastic`、`chat` / `chat/qwen`、`diag`、`speculative`、`iouring`、`osenv`、`gguf`、`hfcache`、`verify`

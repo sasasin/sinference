@@ -9,10 +9,10 @@ import (
 	"os"
 	"strings"
 
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/envcheck"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/modelpath"
 	"github.com/sasasin/sinference-rdna4/hsa"
-	"github.com/sasasin/sinference/internal/envcheck"
-	"github.com/sasasin/sinference/internal/isa"
-	"github.com/sasasin/sinference/internal/modelpath"
 )
 
 type doctorOutput struct {
@@ -28,14 +28,14 @@ type doctorOutput struct {
 }
 
 func runDoctor(args []string, errOut io.Writer) int {
-	fs := flag.NewFlagSet("sinference doctor", flag.ContinueOnError)
+	fs := flag.NewFlagSet("sinference-qwen38fn-r9700 doctor", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	asJSON := fs.Bool("json", false, "output JSON report")
 	strict := fs.Bool("strict", false, "exit non-zero on warnings/degraded states as well as errors")
 	modelDir := fs.String("model-dir", "", "model search directory (default: SINFERENCE_MODELS_DIR or Hugging Face cache)")
 	odirectDir := fs.String("odirect-dir", ".", "directory for temporary O_DIRECT mincore probe file")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(errOut, "Usage: sinference doctor [flags]\n\n")
+		_, _ = fmt.Fprintf(errOut, "Usage: sinference-qwen38fn-r9700 doctor [flags]\n\n")
 		_, _ = fmt.Fprintf(errOut, "Inspect OS, BIOS, firmware, io_uring, THP, ReBAR, and side-effect health.\n\n")
 		fs.PrintDefaults()
 	}

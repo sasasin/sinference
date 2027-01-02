@@ -11,10 +11,10 @@ import (
 
 	"github.com/sasasin/sinference-core/gguf"
 	"github.com/sasasin/sinference-core/speculative"
-	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/isa"
-	"github.com/sasasin/sinference/internal/prefill"
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/cpuexec"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/prefill"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 // GenerateRequest describes a generation call to the engine.

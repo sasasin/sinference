@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
 )
 
 // TestPrefillStartup0To128KBench measures cold-start Prefill throughput & fixed-overhead breakdown

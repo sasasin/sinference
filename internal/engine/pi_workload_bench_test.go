@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/testutil"
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 // TestPiAgentWorkloadProfile benchmarks and profiles the realistic pi-agent workflow under

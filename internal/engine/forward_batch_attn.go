@@ -5,8 +5,8 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
 	"github.com/sasasin/sinference-rdna4/hsa"
-	"github.com/sasasin/sinference/internal/isa"
 )
 
 func (s *forwardBatchState) runPLELayerStep(gl *gpuLayer, l int) error {

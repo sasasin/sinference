@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/sasasin/sinference-core/gguf"
-	"github.com/sasasin/sinference/internal/quant"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/quant"
 )
 
 // Options configures BF16 -> quantized MTP GGUF conversion.

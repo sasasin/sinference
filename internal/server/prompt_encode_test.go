@@ -10,8 +10,8 @@ import (
 	"github.com/sasasin/sinference-core/chat/qwen"
 
 	"github.com/sasasin/sinference-core/gguf"
-	"github.com/sasasin/sinference/internal/engine"
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/engine"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 func loadTestTokenizer(t *testing.T) *tokenizer.Tokenizer {

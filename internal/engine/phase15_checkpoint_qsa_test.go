@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/sasasin/sinference-core/speculative"
-	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
 )
 
 // TestPhase15SamplerTopKZeroAndStochasticRejection verifies:

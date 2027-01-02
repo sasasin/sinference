@@ -1,6 +1,6 @@
 # Go 静的コード品質ガイド
 
-`sinference` の Go コード品質基準・リンタ選定・リファクタリング時の検証手順を定めます。数値の正本は [`tools/verify/quality_limits.go`](../tools/verify/quality_limits.go) と [`.golangci.yml`](../.golangci.yml) に置きます。
+`sinference-qwen38fn-r9700` の Go コード品質基準・リンタ選定・リファクタリング時の検証手順を定めます。数値の正本は [`tools/verify/quality_limits.go`](../tools/verify/quality_limits.go) と [`.golangci.yml`](../.golangci.yml) に置きます。
 
 ---
 

@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/sasasin/sinference/internal/plecache"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/plecache"
 
 	"github.com/sasasin/sinference-core/gguf"
-	"github.com/sasasin/sinference/internal/quant"
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/quant"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 // Config holds qwen4exp model geometry loaded from Shard 1 GGUF metadata.

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
 )
 
 // TestIssue17LongCtxPrefillProfileBench profiles Prefill across 0 .. 960K (~1M) context tiers:

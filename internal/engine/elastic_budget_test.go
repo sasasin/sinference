@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/prefill"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/prefill"
 )
 
 func TestDropOldestCheckpointPriorityOrder(t *testing.T) {

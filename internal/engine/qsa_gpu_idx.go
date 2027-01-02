@@ -8,9 +8,9 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/cpuexec"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
 	"github.com/sasasin/sinference-rdna4/hsa"
-	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/isa"
 )
 
 // gpuDecodeIdxEnabled returns true when GPU-resident Decode QSA Block Indexer is active

@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This project (`sinference`) is licensed under the MIT License (see [LICENSE](LICENSE)).  
+This project (`sinference-qwen38fn-r9700`) is licensed under the MIT License (see [LICENSE](LICENSE)).  
 It incorporates lookup tables, codebooks, and format-compatible definitions derived from or conforming to the following third-party projects and open specifications.
 
 ---
@@ -168,7 +168,7 @@ The following files contain independent pure-Go and RDNA4 ISA implementations wr
 - `internal/engine/sealkv_quality_eval_test.go`
 
 ### Upstream NOTICE Excerpt
-Per Section 4(d) of the Apache License, Version 2.0, the applicable attribution from the upstream `NOTICE` file is reproduced below (third-party vLLM and NVIDIA RULER components referenced in the upstream `NOTICE` are not used in `sinference`):
+Per Section 4(d) of the Apache License, Version 2.0, the applicable attribution from the upstream `NOTICE` file is reproduced below (third-party vLLM and NVIDIA RULER components referenced in the upstream `NOTICE` are not used in `sinference-qwen38fn-r9700`):
 
 ```text
 SealKV

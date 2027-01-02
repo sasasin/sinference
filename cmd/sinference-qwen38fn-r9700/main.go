@@ -11,15 +11,15 @@ func main() {
 }
 
 func printTopUsage(w io.Writer) {
-	_, _ = fmt.Fprintf(w, "Usage: sinference <command> [flags]\n\n")
+	_, _ = fmt.Fprintf(w, "Usage: sinference-qwen38fn-r9700 <command> [flags]\n\n")
 	_, _ = fmt.Fprintf(w, "Commands:\n")
 	_, _ = fmt.Fprintf(w, "  serve        Start the 3-tier Raw HSA / RDNA4 LLM inference HTTP server (OpenAI / Anthropic API)\n")
 	_, _ = fmt.Fprintf(w, "  mtpconvert   Convert Unsloth BF16 MTP GGUF into sinference quantized MTP GGUF\n")
 	_, _ = fmt.Fprintf(w, "  oracle       Run the CPU FP32/FP64 reference forward oracle\n")
 	_, _ = fmt.Fprintf(w, "  hsaprobe     Run Raw HSA / RDNA4 GPU microprobes\n")
 	_, _ = fmt.Fprintf(w, "  doctor       Inspect OS/BIOS/FW/io_uring health and run side-effect probes\n")
-	_, _ = fmt.Fprintf(w, "  help         Show help for a subcommand (e.g. 'sinference help serve')\n")
-	_, _ = fmt.Fprintf(w, "\nRun 'sinference <command> -h' for command-specific flags.\n")
+	_, _ = fmt.Fprintf(w, "  help         Show help for a subcommand (e.g. 'sinference-qwen38fn-r9700 help serve')\n")
+	_, _ = fmt.Fprintf(w, "\nRun 'sinference-qwen38fn-r9700 <command> -h' for command-specific flags.\n")
 }
 
 func run(args []string, errOut io.Writer) int {

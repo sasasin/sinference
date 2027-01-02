@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/engine"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/engine"
 )
 
 func TestPhase17StreamParserSplitTags(t *testing.T) {

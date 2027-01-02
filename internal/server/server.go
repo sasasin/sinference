@@ -7,10 +7,10 @@ import (
 	"github.com/sasasin/sinference-core/chat/qwen"
 	"github.com/sasasin/sinference-core/elastic"
 	coresrv "github.com/sasasin/sinference-core/server"
-	"github.com/sasasin/sinference/internal/engine"
-	"github.com/sasasin/sinference/internal/lifecycle"
-	"github.com/sasasin/sinference/internal/tokenizer"
-	"github.com/sasasin/sinference/internal/vision"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/engine"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/lifecycle"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/vision"
 )
 
 const ModelID = "Qwen3.8-Flash-Next-UD-IQ2_XS"

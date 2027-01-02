@@ -1,6 +1,6 @@
 # 品質ゲート・ベンチマーク検証ガイド
 
-`sinference` の品質ゲートとベンチマークは、プロジェクト非依存の汎用検証工場 [`tools/verify`](../tools/verify/main.go) に統一されています。並列 GPU 実行の排他ロック、`.env` 自動読込（既存環境変数は非上書き）、衛生ゲート（[`hygiene_test.go`](../tools/verify/hygiene_test.go)・[`short_guard_test.go`](../tools/verify/short_guard_test.go)）、エンジン系ゲートのステップ別実行、`verifylogs/` へのログ保存、`summary.md` の自動生成・差分比較まで 1 コマンドで完結します。
+`sinference-qwen38fn-r9700` の品質ゲートとベンチマークは、プロジェクト非依存の汎用検証工場 [`tools/verify`](../tools/verify/main.go) に統一されています。並列 GPU 実行の排他ロック、`.env` 自動読込（既存環境変数は非上書き）、衛生ゲート（[`hygiene_test.go`](../tools/verify/hygiene_test.go)・[`short_guard_test.go`](../tools/verify/short_guard_test.go)）、エンジン系ゲートのステップ別実行、`verifylogs/` へのログ保存、`summary.md` の自動生成・差分比較まで 1 コマンドで完結します。
 
 ハードウェア／ROCm 固有の監査（ABI 実ヘッダ突合、ISA 照合、3 層デッドコード検知、外界接点カバレッジ）は [`github.com/sasasin/sinference-rdna4/cmd/rdna4audit`](https://github.com/sasasin/sinference-rdna4) に責務分離しています。
 
@@ -134,8 +134,8 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 - **パイプライン静的統計（VGPR / SGPR / LDS 等）**: `TestPhase8PipelineStaticStats`（[`phase8_profile_test.go`](../internal/engine/phase8_profile_test.go#L14)）。
 - **ROCm / ドライバ更新時の仕様差分・機能台帳**: `go run github.com/sasasin/sinference-rdna4/cmd/rdna4audit all --consumer-dir .` と `sinference-rdna4` リポジトリの `docs/rdna4-hardware-guide.md`。
 - **外界接点カバレッジ一覧（GPU 不要）**: `go run github.com/sasasin/sinference-rdna4/cmd/rdna4audit boundary --consumer-dir .`（`--json` 可）。7 カテゴリの定義カバレッジと直近環境フィンガープリント照合結果を確認できます。
-- **起動時自己診断**: `go run ./cmd/sinference doctor -strict`（OS/BIOS/FW/`io_uring`・副作用プローブ・7 項目 GPU POST）。
-- **環境更新後スモークゲート（約 1〜2 分）**: OS・カーネル・`linux-firmware`・ROCm・GCC・Go・BIOS 設定を更新した直後は `go run ./tools/verify gate --env-check` を実行します（`vet` → `unit` → `rdna4audit check-abi` → `sinference doctor -strict` → `gate-phase7`）。PASS すると `verifylogs/last_verified_env.json`（`.gitignore` 対象）に環境フィンガープリントが記録され、以降 `sinference serve` / `doctor` / `rdna4audit all` 実行時に 1 項目でも変化があれば差分付きで警告されます。
+- **起動時自己診断**: `go run ./cmd/sinference-qwen38fn-r9700 doctor -strict`（OS/BIOS/FW/`io_uring`・副作用プローブ・7 項目 GPU POST）。
+- **環境更新後スモークゲート（約 1〜2 分）**: OS・カーネル・`linux-firmware`・ROCm・GCC・Go・BIOS 設定を更新した直後は `go run ./tools/verify gate --env-check` を実行します（`vet` → `unit` → `rdna4audit check-abi` → `sinference-qwen38fn-r9700 doctor -strict` → `gate-phase7`）。PASS すると `verifylogs/last_verified_env.json`（`.gitignore` 対象）に環境フィンガープリントが記録され、以降 `sinference-qwen38fn-r9700 serve` / `doctor` / `rdna4audit all` 実行時に 1 項目でも変化があれば差分付きで警告されます。
 - **任意の Ubuntu `apt` フック例**（`/etc/apt/apt.conf.d/99sinference-env-notify`）:
   ```text
   DPkg::Post-Invoke { "if [ -x /usr/bin/echo ]; then echo '[sinference] パッケージ更新後は再起動後に go run ./tools/verify gate --env-check を実行してください'; fi"; };

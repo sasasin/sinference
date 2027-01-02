@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 // TestIssue22SamplingDecodeProfile measures Decode throughput, DecodeProfile breakdown, and 10ns GPUProfiler stats

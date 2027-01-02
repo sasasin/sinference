@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/testutil"
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 // extendSessionToPos extends an already-prefilled session (with >= 4096 real blocks in SysRAM GTT & idxPooled)

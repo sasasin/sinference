@@ -11,11 +11,11 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/quant"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
 	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference-rdna4/rdna4"
-	"github.com/sasasin/sinference/internal/isa"
-	"github.com/sasasin/sinference/internal/quant"
-	"github.com/sasasin/sinference/internal/testutil"
 )
 
 // encodeFP8E4M3 encodes float32 into IEEE/OCP FP8 E4M3FN (max=448.0, bias=7, no inf, 0x7F/0xFF=NaN).

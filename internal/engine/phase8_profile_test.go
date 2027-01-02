@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/testutil"
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 // TestPhase8PipelineStaticStats dumps RADV ACO compiler statistics (SGPR, VGPR, Spills, CodeSize, LDS, Waves/SIMD)

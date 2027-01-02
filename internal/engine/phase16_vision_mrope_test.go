@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/testutil"
-	"github.com/sasasin/sinference/internal/vision"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/vision"
 )
 
 var testMMProjPath = testutil.MMProj()

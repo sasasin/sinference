@@ -15,9 +15,9 @@ import (
 	"github.com/sasasin/sinference-core/chat"
 	"github.com/sasasin/sinference-core/elastic"
 	coresrv "github.com/sasasin/sinference-core/server"
-	"github.com/sasasin/sinference/internal/engine"
-	"github.com/sasasin/sinference/internal/lifecycle"
-	"github.com/sasasin/sinference/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/engine"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/lifecycle"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
 )
 
 type stubTok struct{}

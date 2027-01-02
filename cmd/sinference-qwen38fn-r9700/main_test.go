@@ -12,8 +12,8 @@ import (
 
 	"github.com/sasasin/sinference-core/diag"
 	"github.com/sasasin/sinference-core/gguf"
-	"github.com/sasasin/sinference/internal/modelpath"
-	"github.com/sasasin/sinference/internal/quant"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/modelpath"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/quant"
 )
 
 func isolateModelEnv(t *testing.T) (tmp, hfHub, xdgCache string) {
@@ -305,7 +305,7 @@ func TestSubcommandDispatch(t *testing.T) {
 		wantCode int
 		wantOut  string
 	}{
-		{"no args", nil, 2, "Usage: sinference <command>"},
+		{"no args", nil, 2, "Usage: sinference-qwen38fn-r9700 <command>"},
 		{"top help flag", []string{"-h"}, 0, "serve"},
 		{"help cmd", []string{"help"}, 0, "mtpconvert"},
 		{"help serve", []string{"help", "serve"}, 0, "-model-dir"},
@@ -325,7 +325,7 @@ func TestSubcommandDispatch(t *testing.T) {
 		{"help mtpconvert", []string{"help", "mtpconvert"}, 0, "-model-dir"},
 		{"help mtpconvert default iq4_nl", []string{"help", "mtpconvert"}, 0, "default \"iq4_nl\""},
 		{"help oracle", []string{"help", "oracle"}, 0, "-model-dir"},
-		{"help hsaprobe", []string{"help", "hsaprobe"}, 0, "Usage: sinference hsaprobe"},
+		{"help hsaprobe", []string{"help", "hsaprobe"}, 0, "Usage: sinference-qwen38fn-r9700 hsaprobe"},
 		{"unknown cmd", []string{"bogus"}, 2, `unknown command "bogus"`},
 		{"serve missing models", []string{"serve"}, 2, "uvx hf download"},
 		{"serve bool space arg", []string{"serve", "-lazy-load", "true", "-idle-unload", "600"}, 2, "unexpected positional arguments"},
