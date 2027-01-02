@@ -3,11 +3,11 @@ package engine
 import (
 	"fmt"
 
-	"github.com/sasasin/sinference/internal/gguf"
-	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-rdna4/hsa"
+	"github.com/sasasin/sinference-rdna4/rdna4"
 	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/prefill"
-	"github.com/sasasin/sinference/internal/rdna4"
 )
 
 // PrefillProfile accumulates per-stage wall milliseconds when attached to Engine.ProfilePrefill.

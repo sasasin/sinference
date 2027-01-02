@@ -14,11 +14,11 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/gguf"
-	"github.com/sasasin/sinference/internal/hsa"
-	"github.com/sasasin/sinference/internal/iouring"
 	"github.com/sasasin/sinference/internal/oracle"
+	"github.com/sasasin/sinference/internal/plecache"
 	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
@@ -59,7 +59,7 @@ func openModelFiles(opts Options) (*modelFiles, error) {
 		return nil, fmt.Errorf("open ple: %w", err)
 	}
 	mf.pleInfo = mf.pleFile.TensorMap["per_layer_token_embd.weight"]
-	if mf.pleRowBytes, err = gguf.ValidatePLETensor(mf.pleInfo); err != nil {
+	if mf.pleRowBytes, err = plecache.ValidatePLETensor(mf.pleInfo); err != nil {
 		mf.close()
 		return nil, err
 	}
@@ -122,8 +122,8 @@ func startLoadPrefetch(s2 *gguf.File, mtpPath string) func() {
 	}
 }
 
-func initPLEReaderWithCache(opts Options, mf *modelFiles) (*iouring.PLEReader, uint64, error) {
-	pleReader, err := iouring.NewPLEReader(opts.PLEPath, mf.pleInfo.FileOffset, mf.pleRowBytes, 64)
+func initPLEReaderWithCache(opts Options, mf *modelFiles) (*plecache.PLEReader, uint64, error) {
+	pleReader, err := plecache.NewPLEReader(opts.PLEPath, mf.pleInfo.FileOffset, mf.pleRowBytes, 64)
 	if err != nil {
 		return nil, 0, fmt.Errorf("io_uring PLE init: %w", err)
 	}
@@ -132,7 +132,7 @@ func initPLEReaderWithCache(opts Options, mf *modelFiles) (*iouring.PLEReader, u
 		if opts.PLECacheMaxMiB > 0 {
 			pleMaxMiB = opts.PLECacheMaxMiB
 		}
-		sc, errSC := iouring.NewPLESlabCache(iouring.PLECacheConfig{RowBytes: mf.pleRowBytes, MaxMiB: pleMaxMiB})
+		sc, errSC := plecache.NewPLESlabCache(plecache.PLECacheConfig{RowBytes: mf.pleRowBytes, MaxMiB: pleMaxMiB})
 		if errSC != nil {
 			pleReader.Close()
 			return nil, 0, fmt.Errorf("PLE hot cache init: %w", errSC)
@@ -308,9 +308,9 @@ func Load(opts Options) (*Engine, error) {
 		Cfg: cfg, Tokenizer: mf.tok, hsaCtx: hsaCtx, cpuPool: pool, auxCPUs: auxCPUs,
 		pinHostCore0: len(auxCPUs) > 0, pleReader: pleReader, pleType: mf.pleInfo.Type,
 		pleRowBytes: mf.pleRowBytes, pleCacheFile: opts.PLECacheFile,
-		pleCacheMeta: iouring.PLECacheMeta{
+		pleCacheMeta: plecache.PLECacheMeta{
 			PLEType: uint32(mf.pleInfo.Type), RowBytes: mf.pleRowBytes, PLEFileSize: pleFileSize,
-			ConfigHash: iouring.ComputePLEConfigHash(cfg.PLEEOSTokenID, cfg.PLEMultipliers, cfg.PLEHeadSizes, cfg.PLEHeadOffsets),
+			ConfigHash: plecache.ComputePLEConfigHash(cfg.PLEEOSTokenID, cfg.PLEMultipliers, cfg.PLEHeadSizes, cfg.PLEHeadOffsets),
 		},
 		shard1: mf.s1, shard2: mf.s2, pleFile: mf.pleFile,
 		layers: make([]gpuLayer, cfg.BlockCount), expertLocs: make([]ExpertLoc, cfg.BlockCount*cfg.ExpertCount),

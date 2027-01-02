@@ -7,13 +7,13 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-core/speculative"
+	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/gguf"
-	"github.com/sasasin/sinference/internal/hsa"
-	"github.com/sasasin/sinference/internal/iouring"
 	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/oracle"
-	"github.com/sasasin/sinference/internal/speculative"
+	"github.com/sasasin/sinference/internal/plecache"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
@@ -335,11 +335,11 @@ type Engine struct {
 	cpuPool           *cpuexec.Pool
 	auxCPUs           []int
 	pinHostCore0      bool
-	pleReader         *iouring.PLEReader
+	pleReader         *plecache.PLEReader
 	pleType           gguf.TensorType
 	pleRowBytes       uint64
 	pleCacheFile      string
-	pleCacheMeta      iouring.PLECacheMeta
+	pleCacheMeta      plecache.PLECacheMeta
 	plePreloadCancel  atomic.Bool
 	plePreloadWG      sync.WaitGroup
 	plePreloadOnce    sync.Once

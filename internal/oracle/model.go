@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/plecache"
+
+	"github.com/sasasin/sinference-core/gguf"
 	"github.com/sasasin/sinference/internal/quant"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
@@ -461,7 +463,7 @@ func LoadModel(paths LoadPaths) (*Model, error) {
 		return nil, fmt.Errorf("open ple: %w", err)
 	}
 	pleInfo := pleFile.TensorMap["per_layer_token_embd.weight"]
-	pleRowBytes, err := gguf.ValidatePLETensor(pleInfo)
+	pleRowBytes, err := plecache.ValidatePLETensor(pleInfo)
 	if err != nil {
 		_ = s1.Close()
 		_ = s2.Close()

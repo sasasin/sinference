@@ -1,8 +1,8 @@
 package isa
 
 import (
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // QSADecodeIdxNormQPushConst is the 80-byte kernarg block for QSADecodeIdxNormQSpec.

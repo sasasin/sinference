@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4"
 )
 
 func hashKernelSpec(spec rdna4.KernelSpec) string {

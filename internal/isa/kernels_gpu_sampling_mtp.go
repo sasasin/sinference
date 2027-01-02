@@ -3,8 +3,8 @@ package isa
 import (
 	"fmt"
 
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // MTPSampleStage2GateSpec merges 64xTopK Stage-1 partials for one MTP step, samples draft d ~ q(x),

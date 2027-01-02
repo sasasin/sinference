@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sasasin/sinference-core/chat"
 )
 
 type piSessionEntry struct {
@@ -128,6 +131,77 @@ func extractPiParts(raw json.RawMessage) []piContentPart {
 //	SINFERENCE_PI_SESSION_JSONL=/path/to/session.jsonl \
 //	SINFERENCE_PI_SCENARIO_OUT=/path/to/scenario.json \
 //	go test -v -timeout 10m ./internal/server -run TestPiSessionFrontendBench
+type benchOpenAIChatRequest struct {
+	Messages []struct {
+		Role             string `json:"role"`
+		Content          any    `json:"content"`
+		ReasoningContent string `json:"reasoning_content"`
+		ToolCallID       string `json:"tool_call_id"`
+		ToolCalls        []struct {
+			ID       string `json:"id"`
+			Type     string `json:"type"`
+			Function struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"function"`
+		} `json:"tool_calls"`
+	} `json:"messages"`
+	Tools           []any  `json:"tools"`
+	EnableThinking  *bool  `json:"enable_thinking"`
+	ReasoningEffort string `json:"reasoning_effort"`
+}
+
+func benchExtractTextParts(raw any) ([]PromptSegment, error) {
+	switch v := raw.(type) {
+	case string:
+		if v == "" {
+			return nil, nil
+		}
+		return []PromptSegment{{Text: v, ParseSpecial: false}}, nil
+	case []any:
+		var pb chat.PromptSegmentBuilder
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				if t, ok := m["text"].(string); ok {
+					pb.AddText(t)
+				}
+			}
+		}
+		return pb.Segs, nil
+	default:
+		return nil, nil
+	}
+}
+
+func benchParseToolCalls(raw []struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}) []ToolCall {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]ToolCall, 0, len(raw))
+	for i, tc := range raw {
+		if tc.Function.Name == "" {
+			continue
+		}
+		args := map[string]any{}
+		if s := strings.TrimSpace(tc.Function.Arguments); s != "" {
+			_ = json.Unmarshal([]byte(s), &args)
+		}
+		id := tc.ID
+		if id == "" {
+			id = fmt.Sprintf("call_%d", i+1)
+		}
+		out = append(out, ToolCall{ID: id, Name: tc.Function.Name, Arguments: args, ArgsJSON: tc.Function.Arguments})
+	}
+	return out
+}
+
 func TestPiSessionFrontendBench(t *testing.T) {
 	sessPath := strings.TrimSpace(os.Getenv("SINFERENCE_PI_SESSION_JSONL"))
 	if sessPath == "" {
@@ -301,23 +375,23 @@ func TestPiSessionFrontendBench(t *testing.T) {
 
 	for _, ti := range turns {
 		t0 := time.Now()
-		var req openAIChatRequest
+		var req benchOpenAIChatRequest
 		if err := json.Unmarshal(ti.reqBytes, &req); err != nil {
 			t.Fatalf("turn %d json.Unmarshal: %v", ti.turn, err)
 		}
 		msgs := make([]ChatMessage, 0, len(req.Messages))
 		for _, m := range req.Messages {
-			parts, _, err := extractMultimodalParts(m.Content, nil)
+			parts, err := benchExtractTextParts(m.Content)
 			if err != nil {
-				t.Fatalf("turn %d extractMultimodalParts: %v", ti.turn, err)
+				t.Fatalf("turn %d benchExtractTextParts: %v", ti.turn, err)
 			}
 			msgs = append(msgs, ChatMessage{
 				Role:             m.Role,
-				Content:          joinPromptSegments(parts),
+				Content:          chat.JoinPromptSegments(parts),
 				Parts:            parts,
 				ReasoningContent: m.ReasoningContent,
 				ToolCallID:       m.ToolCallID,
-				ToolCalls:        parseOpenAIToolCalls(m.ToolCalls),
+				ToolCalls:        benchParseToolCalls(m.ToolCalls),
 			})
 		}
 		jsonMS := float64(time.Since(t0).Microseconds()) / 1000.0

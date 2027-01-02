@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference-core/gguf"
 	"github.com/sasasin/sinference/internal/testutil"
 )
 

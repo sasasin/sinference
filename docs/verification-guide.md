@@ -2,7 +2,7 @@
 
 `sinference` の品質ゲートとベンチマークは、プロジェクト非依存の汎用検証工場 [`tools/verify`](../tools/verify/main.go) に統一されています。並列 GPU 実行の排他ロック、`.env` 自動読込（既存環境変数は非上書き）、衛生ゲート（[`hygiene_test.go`](../tools/verify/hygiene_test.go)・[`short_guard_test.go`](../tools/verify/short_guard_test.go)）、エンジン系ゲートのステップ別実行、`verifylogs/` へのログ保存、`summary.md` の自動生成・差分比較まで 1 コマンドで完結します。
 
-ハードウェア／ROCm 固有の監査（ABI 実ヘッダ突合、ISA 照合、3 層デッドコード検知、外界接点カバレッジ）は [`tools/rdna4audit`](../tools/rdna4audit/main.go) に責務分離しています。
+ハードウェア／ROCm 固有の監査（ABI 実ヘッダ突合、ISA 照合、3 層デッドコード検知、外界接点カバレッジ）は [`github.com/sasasin/sinference-rdna4/cmd/rdna4audit`](https://github.com/sasasin/sinference-rdna4) に責務分離しています。
 
 ---
 
@@ -132,8 +132,8 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 
 - **Chrome Trace / Perfetto タイムライン出力**: `TestPiSessionProfileBench` に `SINFERENCE_PI_TRACE_OUT=/tmp/trace.json` を指定します（[`pi_session_bench_test.go`](../internal/engine/pi_session_bench_test.go#L515)）。
 - **パイプライン静的統計（VGPR / SGPR / LDS 等）**: `TestPhase8PipelineStaticStats`（[`phase8_profile_test.go`](../internal/engine/phase8_profile_test.go#L14)）。
-- **ROCm / ドライバ更新時の仕様差分・機能台帳**: `go run ./tools/rdna4audit all` と [rdna4-hardware-guide.md](rdna4-hardware-guide.md)。
-- **外界接点カバレッジ一覧（GPU 不要）**: `go run ./tools/rdna4audit boundary`（`--json` 可）。7 カテゴリの定義カバレッジと直近環境フィンガープリント照合結果を確認できます。
+- **ROCm / ドライバ更新時の仕様差分・機能台帳**: `go run github.com/sasasin/sinference-rdna4/cmd/rdna4audit all --consumer-dir .` と `sinference-rdna4` リポジトリの `docs/rdna4-hardware-guide.md`。
+- **外界接点カバレッジ一覧（GPU 不要）**: `go run github.com/sasasin/sinference-rdna4/cmd/rdna4audit boundary --consumer-dir .`（`--json` 可）。7 カテゴリの定義カバレッジと直近環境フィンガープリント照合結果を確認できます。
 - **起動時自己診断**: `go run ./cmd/sinference doctor -strict`（OS/BIOS/FW/`io_uring`・副作用プローブ・7 項目 GPU POST）。
 - **環境更新後スモークゲート（約 1〜2 分）**: OS・カーネル・`linux-firmware`・ROCm・GCC・Go・BIOS 設定を更新した直後は `go run ./tools/verify gate --env-check` を実行します（`vet` → `unit` → `rdna4audit check-abi` → `sinference doctor -strict` → `gate-phase7`）。PASS すると `verifylogs/last_verified_env.json`（`.gitignore` 対象）に環境フィンガープリントが記録され、以降 `sinference serve` / `doctor` / `rdna4audit all` 実行時に 1 項目でも変化があれば差分付きで警告されます。
 - **任意の Ubuntu `apt` フック例**（`/etc/apt/apt.conf.d/99sinference-env-notify`）:
@@ -183,14 +183,14 @@ go run ./tools/verify report --diff verifylogs/<base> verifylogs/latest
 
 高速化フェーズで死蔵カーネル・未使用パイプライン・実験用環境変数が堆積しないよう、最適化の区切りで以下を順に確認します。
 
-1. **3 層デッドコード棚卸し**: `go run ./tools/rdna4audit unused`
+1. **3 層デッドコード棚卸し**: `go run github.com/sasasin/sinference-rdna4/cmd/rdna4audit unused --consumer-dir .`
    - 層 1（`*Asm`）: 本番 0 回のうち [rdna4-hardware-guide.md](rdna4-hardware-guide.md) の待機登録済み（`parked`）以外（`unclassified`）を点検する。
    - 層 2（`internal/isa` `*Spec` / `*hsa.Kernel`）: `dead` / `test-only` の `*Spec` と未使用 `*hsa.Kernel` フィールドが `0` 件であることを確認する（差分テスト用リファレンス `diff-ref` は維持）。
    - 層 3（本番 `os.Getenv`）: 未登録の実験ノブが残っていないか確認し、勝敗確定済みのものは既定挙動を保ったまま撤去する。
 2. **衛生・ガード・構造品質・全パッケージ単体テスト**: `go run ./tools/verify gate --fast`
    - `TestShortGuardCoverage`（`testing.Short()` 漏れゼロ）、`TestHygieneGofmt`、`TestHygieneNoLocalPaths`、`TestHygieneNoLegacyTerms`、`TestHygieneDocCLISync`、`TestHygieneProdEnvVarsRegistered`、`TestQualityNoNolint`、`TestQualityNoInternalFmtPrint`、`TestQualityStructuralLimits`、`TestPushConstLayoutAllKernels` を一括検証する。
    - 構造品質基準とリンタ選定の詳細は [code-quality-guide.md](code-quality-guide.md) を参照する。
-3. **外界接点カバレッジ確認**: 環境更新後や ABI/PM4 変更時は `go run ./tools/verify gate --env-check` に続けて `go run ./tools/rdna4audit boundary` を実行し、全 7 カテゴリで定義 `100.0%`・`MATCH / PASS` を確認する。
+3. **外界接点カバレッジ確認**: 環境更新後や ABI/PM4 変更時は `go run ./tools/verify gate --env-check` に続けて `go run github.com/sasasin/sinference-rdna4/cmd/rdna4audit boundary --consumer-dir .` を実行し、全 7 カテゴリで定義 `100.0%`・`MATCH / PASS` を確認する。
 
 ---
 

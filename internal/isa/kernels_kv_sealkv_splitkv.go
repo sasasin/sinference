@@ -3,8 +3,8 @@ package isa
 import (
 	"fmt"
 
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // SealKVSplitS1PushConst (128 bytes) for QSAAttentionSealKVGQASplitKVStage1Spec.

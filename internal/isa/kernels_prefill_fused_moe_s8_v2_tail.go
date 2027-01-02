@@ -3,9 +3,9 @@ package isa
 import (
 	"fmt"
 
-	"github.com/sasasin/sinference/internal/gguf"
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // MoEDownTailNTile returns the N-tile width for GroupedFusedMoEDownS8V2TailSpec(dType).

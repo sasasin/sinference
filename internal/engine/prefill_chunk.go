@@ -9,8 +9,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/gguf"
-	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/prefill"
 	"github.com/sasasin/sinference/internal/quant"

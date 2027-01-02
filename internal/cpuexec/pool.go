@@ -11,7 +11,8 @@ import (
 	"runtime"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-core/osenv"
 	"github.com/sasasin/sinference/internal/quant"
 )
 
@@ -36,7 +37,7 @@ type Pool struct {
 // NewPool creates a physical-core-pinned worker pool (reserving physical core 0 for GPU host orchestration).
 func NewPool(numWorkers int) *Pool {
 	topo := DetectCPUTopology()
-	selected := selectWorkerCores(topo, numWorkers, runtime.NumCPU())
+	selected := osenv.SelectWorkerCores(topo, numWorkers, runtime.NumCPU())
 	numWorkers = len(selected)
 	cores := make([]C.int, numWorkers)
 	for i, cid := range selected {

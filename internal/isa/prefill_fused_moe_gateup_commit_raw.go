@@ -1,6 +1,6 @@
 package isa
 
-import "github.com/sasasin/sinference/internal/rdna4"
+import "github.com/sasasin/sinference-rdna4/rdna4"
 
 func (c *moeGateUpRawCtx) emitPrefetchSub(sSubArg uint32, tag string) {
 	a := c.a

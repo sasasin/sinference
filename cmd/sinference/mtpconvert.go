@@ -7,7 +7,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference-core/gguf"
 	"github.com/sasasin/sinference/internal/modelpath"
 	"github.com/sasasin/sinference/internal/mtpconvert"
 )

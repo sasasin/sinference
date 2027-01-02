@@ -1,8 +1,8 @@
 package isa
 
 import (
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // PLEDecodePushConst is the kernarg block for PLEDecode{IQ4NL,Q8_0,BF16}Spec (40 bytes).

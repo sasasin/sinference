@@ -9,11 +9,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-core/speculative"
 	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/prefill"
-	"github.com/sasasin/sinference/internal/speculative"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
@@ -495,7 +495,7 @@ func (r *generateRun) verifySpecWindow(win, drafts []int32, basePos uint64, dist
 			return speculative.VerifyResult{}, "", fmt.Errorf("spec verify batch (T=%d): %w", len(win), err)
 		}
 		tVer := time.Now()
-		vr := speculative.VerifyWindowTopIDs(r.topIDsBuf[:len(win)], drafts, r.inThinking)
+		vr := speculative.VerifyWindowTopIDs(r.topIDsBuf[:len(win)], drafts, r.inThinking, tokenizer.TokenThinkStart, tokenizer.TokenThinkEnd)
 		if e.ProfileDecode != nil {
 			e.ProfileDecode.VerifyMS += float64(time.Since(tVer).Microseconds()) / 1000.0
 		}
@@ -523,7 +523,7 @@ func (r *generateRun) verifySpecWindow(win, drafts []int32, basePos uint64, dist
 			maps.Copy(winCounts, r.genCounts)
 		}
 		vr := speculative.VerifyWindowStochastic(
-			winLogits, speculative.VerifyWindowConfig{VocabSize: e.Cfg.VocabSize, Drafts: drafts, BasePos: basePos, InThinking: r.inThinking, HasThinkingTempSplit: r.hasThinkTempSplit},
+			winLogits, speculative.VerifyWindowConfig{VocabSize: e.Cfg.VocabSize, Drafts: drafts, BasePos: basePos, InThinking: r.inThinking, HasThinkingTempSplit: r.hasThinkTempSplit, ThinkStartToken: tokenizer.TokenThinkStart, ThinkEndToken: tokenizer.TokenThinkEnd},
 			func(row []float32, draftTok int32, inThink bool, pos uint64) (bool, int32) {
 				var qDist *isa.DraftDistStep
 				if stepIdx := int(pos - (basePos + 1)); stepIdx >= 0 && stepIdx < distSteps && e.mtp != nil && e.mtp.hDraftDist != nil {

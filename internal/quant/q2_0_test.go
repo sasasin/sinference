@@ -6,7 +6,7 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference-core/gguf"
 )
 
 func TestF32ToFP16AndBF16(t *testing.T) {

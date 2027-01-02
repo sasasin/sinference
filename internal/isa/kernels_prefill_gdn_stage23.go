@@ -3,8 +3,8 @@ package isa
 import (
 	"math"
 
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // GDNChunkStateSpec executes Stage 2 (sequential state recurrence) of Chunkwise Parallel WY GDN.

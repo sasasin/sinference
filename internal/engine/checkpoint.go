@@ -6,7 +6,7 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference-rdna4/hsa"
 )
 
 const (

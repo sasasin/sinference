@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/hsa"
 )
 
 func writeMockFile(t *testing.T, p, content string) {

@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/diag"
-	"github.com/sasasin/sinference/internal/elastic"
+	"github.com/sasasin/sinference-core/diag"
+	"github.com/sasasin/sinference-core/elastic"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/lifecycle"
 	"github.com/sasasin/sinference/internal/testutil"

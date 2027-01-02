@@ -5,8 +5,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/hsa"
-	"github.com/sasasin/sinference/internal/rdna4"
+	"github.com/sasasin/sinference-rdna4/hsa"
+	"github.com/sasasin/sinference-rdna4/rdna4"
 )
 
 func buildGlobalLoadTrLayoutKernel(isB128 bool) rdna4.KernelSpec {

@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference-core/gguf"
 )
 
 // kvaluesIQ4NL is the 16-entry non-linear IQ4_NL / IQ4_XS codebook (no -8 offset),

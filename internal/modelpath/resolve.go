@@ -4,8 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
+
+	"github.com/sasasin/sinference-core/hfcache"
 )
 
 const (
@@ -120,36 +121,15 @@ func EffectiveModelDir(flagDir string) string {
 }
 
 // HFCacheHubDirs returns candidate Hugging Face hub cache directories in search order.
-func HFCacheHubDirs() []string {
-	var dirs []string
-	if hf := strings.TrimSpace(os.Getenv("HF_HOME")); hf != "" {
-		dirs = append(dirs, filepath.Join(hf, "hub"))
-	}
-	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
-		cand := filepath.Join(cacheDir, "huggingface", "hub")
-		if !slices.Contains(dirs, cand) {
-			dirs = append(dirs, cand)
-		}
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		cand := filepath.Join(home, ".cache", "huggingface", "hub")
-		if !slices.Contains(dirs, cand) {
-			dirs = append(dirs, cand)
-		}
-	}
-	return dirs
-}
+func HFCacheHubDirs() []string { return hfcache.HFCacheHubDirs() }
 
 // MTPCacheDir returns the default directory for converted quantized MTP GGUFs ($XDG_CACHE_HOME/sinference/mtp).
 func MTPCacheDir() (string, error) {
-	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
-		return filepath.Join(cacheDir, "sinference", "mtp"), nil
+	dir, err := hfcache.CacheDir("sinference")
+	if err != nil {
+		return "", err
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return "", fmt.Errorf("cannot determine cache directory: %w", err)
-	}
-	return filepath.Join(home, ".cache", "sinference", "mtp"), nil
+	return filepath.Join(dir, "mtp"), nil
 }
 
 // DefaultMTPOutputPath returns the default output path for a converted MTP GGUF.
@@ -162,117 +142,26 @@ func DefaultMTPOutputPath(gateUp, down string) (string, error) {
 }
 
 // DataDir returns the default directory for user-generated optional files ($XDG_DATA_HOME/sinference).
-func DataDir() string {
-	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
-		return filepath.Join(xdg, "sinference")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	return filepath.Join(home, ".local", "share", "sinference")
-}
+func DataDir() string { return hfcache.DataDir("sinference") }
 
 // DownloadHint formats a copy-pasteable `uvx hf download` command for relPaths.
-func DownloadHint(relPaths []string) string {
-	args := make([]string, 0, len(relPaths))
-	for _, p := range relPaths {
-		if t := strings.TrimSpace(p); t != "" {
-			args = append(args, t)
-		}
-	}
-	if len(args) == 0 {
-		return "uvx hf download " + RepoID
-	}
-	return "uvx hf download " + RepoID + " " + strings.Join(args, " ")
-}
+func DownloadHint(relPaths []string) string { return hfcache.DownloadHint(RepoID, relPaths) }
 
-func fileExists(path string) bool {
-	st, err := os.Stat(path)
-	return err == nil && !st.IsDir()
-}
-
-func checkRegularFile(flagName, path string) error {
-	st, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("%s: %q not accessible: %w", flagName, path, err)
-	}
-	if st.IsDir() {
-		return fmt.Errorf("%s: %q is a directory, expected a file", flagName, path)
-	}
-	return nil
-}
+func fileExists(path string) bool { return hfcache.FileExists(path) }
 
 func findInHFCache(relPath string, hubDirs []string) (string, bool) {
-	nativeRel := filepath.FromSlash(relPath)
-	for _, hub := range hubDirs {
-		base := filepath.Join(hub, RepoCacheDir)
-		if refBytes, err := os.ReadFile(filepath.Join(base, "refs", "main")); err == nil {
-			rev := strings.TrimSpace(string(refBytes))
-			if rev != "" {
-				cand := filepath.Join(base, "snapshots", rev, nativeRel)
-				if fileExists(cand) {
-					return cand, true
-				}
-			}
-		}
-		if cand, ok := newestSnapshotFile(filepath.Join(base, "snapshots"), nativeRel); ok {
-			return cand, true
-		}
-	}
-	return "", false
-}
-
-func newestSnapshotFile(snapshotsDir, nativeRel string) (string, bool) {
-	entries, err := os.ReadDir(snapshotsDir)
-	if err != nil {
-		return "", false
-	}
-	var bestPath string
-	var bestMod int64
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		cand := filepath.Join(snapshotsDir, e.Name(), nativeRel)
-		st, err := os.Stat(cand)
-		if err != nil || st.IsDir() {
-			continue
-		}
-		mt := st.ModTime().UnixNano()
-		if bestPath == "" || mt > bestMod {
-			bestPath = cand
-			bestMod = mt
-		}
-	}
-	return bestPath, bestPath != ""
+	return hfcache.FindInHFCache(RepoCacheDir, relPath, hubDirs)
 }
 
 // ResolveRepoFile locates a repository-relative file using EffectiveModelDir(modelDir),
 // falling back to the Hugging Face hub cache when no model directory is specified.
 func ResolveRepoFile(modelDir, relPath string) (string, error) {
-	if dir := EffectiveModelDir(modelDir); dir != "" {
-		cand := filepath.Join(dir, filepath.FromSlash(relPath))
-		if fileExists(cand) {
-			return cand, nil
-		}
-		return "", fmt.Errorf("model file not found: %s", cand)
-	}
-	if cand, ok := findInHFCache(relPath, HFCacheHubDirs()); ok {
-		return cand, nil
-	}
-	return "", fmt.Errorf("model file %s not found; download with: %s", relPath, DownloadHint([]string{relPath}))
+	return hfcache.ResolveRepoFile(EffectiveModelDir(modelDir), RepoID, relPath)
 }
 
 // ResolveExplicitOrRepo validates an explicit file path when provided, or calls ResolveRepoFile.
 func ResolveExplicitOrRepo(flagName, explicit, modelDir, relPath string) (string, error) {
-	if p := strings.TrimSpace(explicit); p != "" {
-		if err := checkRegularFile(flagName, p); err != nil {
-			return "", err
-		}
-		return p, nil
-	}
-	return ResolveRepoFile(modelDir, relPath)
+	return hfcache.ResolveExplicitOrRepo(flagName, explicit, EffectiveModelDir(modelDir), RepoID, relPath)
 }
 
 // ResolveShard1 resolves shard 1 GGUF path.

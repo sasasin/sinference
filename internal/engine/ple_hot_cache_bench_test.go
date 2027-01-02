@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/diag"
-	"github.com/sasasin/sinference/internal/elastic"
+	"github.com/sasasin/sinference-core/diag"
+	"github.com/sasasin/sinference-core/elastic"
 	"github.com/sasasin/sinference/internal/testutil"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )

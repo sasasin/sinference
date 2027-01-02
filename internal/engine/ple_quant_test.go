@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference/internal/plecache"
+
+	"github.com/sasasin/sinference-core/gguf"
 	"github.com/sasasin/sinference/internal/oracle"
 	"github.com/sasasin/sinference/internal/testutil"
 )
@@ -89,7 +91,7 @@ func TestPLEUnsupportedTypeRejected(t *testing.T) {
 				t.Fatalf("engine.Load unexpectedly succeeded for unsupported PLE type %s", tc.name)
 			}
 			if !strings.Contains(err.Error(), "unsupported PLE tensor type "+tc.name) ||
-				!strings.Contains(err.Error(), gguf.SupportedPLETypesDesc) {
+				!strings.Contains(err.Error(), plecache.SupportedPLETypesDesc) {
 				t.Fatalf("engine.Load error %q does not clearly report unsupported type and supported list", err)
 			}
 
@@ -102,7 +104,7 @@ func TestPLEUnsupportedTypeRejected(t *testing.T) {
 				t.Fatalf("oracle.LoadModel unexpectedly succeeded for unsupported PLE type %s", tc.name)
 			}
 			if !strings.Contains(err.Error(), "unsupported PLE tensor type "+tc.name) ||
-				!strings.Contains(err.Error(), gguf.SupportedPLETypesDesc) {
+				!strings.Contains(err.Error(), plecache.SupportedPLETypesDesc) {
 				t.Fatalf("oracle.LoadModel error %q does not clearly report unsupported type and supported list", err)
 			}
 		})

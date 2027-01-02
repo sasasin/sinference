@@ -21,12 +21,13 @@ It incorporates lookup tables, codebooks, and format-compatible definitions deri
 
 ### Format & Layout Compatibility
 The following files contain independent Go / C / RDNA4 ISA implementations conforming to the GGUF v3 format, GGML quantization block layouts (`Q4_0`, `Q5_0`, `Q8_0`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ2_XXS`, `IQ2_S`), and llama.cpp GGUF tensor/tokenizer metadata conventions:
-- `internal/gguf/gguf.go`, `internal/gguf/writer.go`
 - `internal/quant/quant.go`, `internal/quant/q8_soa.go`, `internal/quant/q2_0.go`
 - `internal/cpuexec/cpu_kernels.c`
 - `internal/isa/` (GGML quantization RDNA4 compute kernels)
 - `internal/mtpconvert/convert.go`
 - `internal/tokenizer/tokenizer.go`
+
+(Note: GGUF v3 parser/writer/cache live in [`github.com/sasasin/sinference-core`](https://github.com/sasasin/sinference-core), Linux `io_uring` UAPI definitions live in `sinference-core/iouring`, and ROCR-Runtime / AMDGPU ABI definitions live in [`github.com/sasasin/sinference-rdna4`](https://github.com/sasasin/sinference-rdna4); see each module's `THIRD_PARTY_NOTICES.md`.)
 
 ### MIT License Text (ggml / llama.cpp)
 
@@ -68,9 +69,9 @@ SOFTWARE.
 
 ### ABI Structures, Constants & Machine-Code Metadata
 The following files define minimal self-contained C ABI declarations, AMDHSA Code Object v6 ELF64 / kernel descriptor layouts, RDNA4 (`gfx1201`) machine-code encodings, or Compute MEC PM4 packet constants conforming to the public specifications above (no ROCm SDK headers or LLVM libraries are required at build time; `libhsa-runtime64.so.1` is loaded dynamically via `dlopen()` at runtime):
-- `internal/hsa/hsa_abi.h`, `internal/hsa/hsa_loader.c`: minimal HSA 1.x / `hsa_ext_amd` C ABI structs, enum values, AQL packet layouts, and dynamic loader for `libhsa-runtime64.so.1`.
-- `internal/hsa/pm4.go`: Compute MEC PM4 Type-3 packet encodings (`AMD_AQL_FORMAT_PM4IB`, `DISPATCH_DIRECT`, `DISPATCH_INDIRECT`, `ACQUIRE_MEM`, `RELEASE_MEM`) and `gfx1201` SH register offsets.
-- `internal/rdna4/`: pure-Go RDNA4 (`gfx1201`) Wave32 instruction encoder, AMDHSA Code Object v6 ELF64 (`.hsaco`) emitter, and structured SSA IR compiler (`internal/rdna4/ir/`).
+- `github.com/sasasin/sinference-rdna4`: `hsa/hsa_abi.h`, `hsa/hsa_loader.c`: minimal HSA 1.x / `hsa_ext_amd` C ABI structs, enum values, AQL packet layouts, and dynamic loader for `libhsa-runtime64.so.1`.
+- `github.com/sasasin/sinference-rdna4`: `hsa/pm4.go`: Compute MEC PM4 Type-3 packet encodings (`AMD_AQL_FORMAT_PM4IB`, `DISPATCH_DIRECT`, `DISPATCH_INDIRECT`, `ACQUIRE_MEM`, `RELEASE_MEM`) and `gfx1201` SH register offsets.
+- `github.com/sasasin/sinference-rdna4`: `rdna4/`: pure-Go RDNA4 (`gfx1201`) Wave32 instruction encoder, AMDHSA Code Object v6 ELF64 (`.hsaco`) emitter, and structured SSA IR compiler (`rdna4/ir/`).
 
 ### University of Illinois / NCSA Open Source License Text (ROCR-Runtime)
 
@@ -120,7 +121,7 @@ SOFTWARE.
   - `Copyright (C) 2019 Christoph Hellwig`
 
 ### Kernel UAPI Definitions
-- `internal/iouring/iouring.go`: minimal Linux x86_64 `io_uring` syscall numbers (`425`, `426`), ring `mmap` offset constants, opcodes/flags, and Go struct layouts for direct kernel UAPI interaction without `liburing`. User-space programs invoking Linux system calls are exempt from GPL copyleft under `Linux-syscall-note`, and `io_uring.h` is additionally dual-licensed under the MIT License.
+- `github.com/sasasin/sinference-core`: `iouring/iouring.go`: minimal Linux x86_64 `io_uring` syscall numbers (`425`, `426`), ring `mmap` offset constants, opcodes/flags, and Go struct layouts for direct kernel UAPI interaction without `liburing`. User-space programs invoking Linux system calls are exempt from GPL copyleft under `Linux-syscall-note`, and `io_uring.h` is additionally dual-licensed under the MIT License.
 
 ### MIT License Text (Linux `io_uring` UAPI Header)
 

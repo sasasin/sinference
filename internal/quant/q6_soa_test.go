@@ -5,7 +5,7 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference-core/gguf"
 )
 
 func decodeQ6KSoAReference(soa []byte, rows, cols int) []float32 {

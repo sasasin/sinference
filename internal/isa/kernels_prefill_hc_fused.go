@@ -1,8 +1,8 @@
 package isa
 
 import (
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // FusedHCUpMixQuant256PushConst is the kernarg block for FusedHCUpMixQuant256* kernels (56 bytes -> 64 aligned).

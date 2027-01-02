@@ -9,10 +9,10 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/diag"
-	"github.com/sasasin/sinference/internal/hsa"
-	"github.com/sasasin/sinference/internal/iouring"
+	"github.com/sasasin/sinference-core/diag"
+	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/plecache"
 	"github.com/sasasin/sinference/internal/prefill"
 )
 
@@ -577,7 +577,7 @@ func (e *Engine) elasticSnapshotLocked() ElasticStats {
 			spillBytes += sp.Cap
 		}
 	}
-	var pleSt iouring.PLECacheStats
+	var pleSt plecache.PLECacheStats
 	if e.pleReader != nil && e.pleReader.SlabCache() != nil {
 		pleSt = e.pleReader.SlabCache().Stats()
 	}

@@ -1,8 +1,8 @@
 package isa
 
 import (
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // QSABlockScorerS8CoopV4Spec computes 64x128 FP16 QSA Indexer Block Scores using 396-TOPS S8 WMMA,

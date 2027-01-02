@@ -5,8 +5,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/hsa"
-	"github.com/sasasin/sinference/internal/rdna4"
+	"github.com/sasasin/sinference-rdna4/hsa"
+	"github.com/sasasin/sinference-rdna4/rdna4"
 )
 
 func TestKVStreamRawBitExactAndBench(t *testing.T) {
