@@ -8,16 +8,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sasasin/sinference/internal/modelpath"
-	"github.com/sasasin/sinference/internal/oracle"
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/modelpath"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/oracle"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 func runOracle(args []string, errOut io.Writer) int {
-	fs := flag.NewFlagSet("sinference oracle", flag.ContinueOnError)
+	fs := flag.NewFlagSet("sinference-qwen38fn-r9700 oracle", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(errOut, "Usage: sinference oracle [-model-dir <dir>] [-shard1 <s1.gguf>] [-shard2 <s2.gguf>] [-ple <ple.gguf|iq4_nl|q8_0|bf16>] [flags]\n\n")
+		_, _ = fmt.Fprintf(errOut, "Usage: sinference-qwen38fn-r9700 oracle [-model-dir <dir>] [-shard1 <s1.gguf>] [-shard2 <s2.gguf>] [-ple <ple.gguf|iq4_nl|q8_0|bf16>] [flags]\n\n")
 		_, _ = fmt.Fprintf(errOut, "Runs the CPU FP32/FP64 reference forward oracle.\n\n")
 		fs.PrintDefaults()
 	}

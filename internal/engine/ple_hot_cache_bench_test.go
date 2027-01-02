@@ -10,8 +10,8 @@ import (
 
 	"github.com/sasasin/sinference-core/diag"
 	"github.com/sasasin/sinference-core/elastic"
-	"github.com/sasasin/sinference/internal/testutil"
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 // TestPLEHotCacheProfileAndArbitration validates the 128 MiB slab PLE hot cache end-to-end on real hardware:

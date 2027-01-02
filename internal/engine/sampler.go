@@ -4,8 +4,8 @@ import (
 	"math"
 	"sort"
 
-	"github.com/sasasin/sinference/internal/isa"
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 // SamplingParams controls token sampling, including phase-aware thinking_temperature and repetition/presence/frequency penalties.

@@ -9,9 +9,9 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/quant"
 	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference-rdna4/rdna4"
-	"github.com/sasasin/sinference/internal/quant"
 )
 
 // makeRandGGUFMatrix builds random valid GGUF-encoded weights (with safe finite FP16 scales)

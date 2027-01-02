@@ -38,7 +38,7 @@ type VariantEntry struct {
 	Path string `json:"path"`
 }
 
-// Inventory summarizes model artifact discovery for diagnostics (`sinference doctor`).
+// Inventory summarizes model artifact discovery for diagnostics (`sinference-qwen38fn-r9700 doctor`).
 type Inventory struct {
 	ModelDir            string         `json:"model_dir,omitempty"`
 	Shard1              string         `json:"shard1,omitempty"`

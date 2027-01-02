@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 // TestIssue24SyncModeExactMatch verifies 0-ULP logit parity and 100% token exact match across

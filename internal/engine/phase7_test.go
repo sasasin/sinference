@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 	"github.com/sasasin/sinference-rdna4/hsa"
-	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
 func logitsKL(ref, cand []float32) (kl float64, maxDiff float64, refTop1, candTop1 int) {

@@ -15,12 +15,12 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/cpuexec"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/oracle"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/plecache"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/quant"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 	"github.com/sasasin/sinference-rdna4/hsa"
-	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/oracle"
-	"github.com/sasasin/sinference/internal/plecache"
-	"github.com/sasasin/sinference/internal/quant"
-	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
 type modelFiles struct {

@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 // TestMTPQuantComparison benchmarks multiple MTP expert quantization formats (Q2_0, Mixed, IQ4_NL, Q8_0)

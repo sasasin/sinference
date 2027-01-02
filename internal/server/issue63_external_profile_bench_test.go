@@ -17,9 +17,9 @@ import (
 
 	"github.com/sasasin/sinference-core/diag"
 	"github.com/sasasin/sinference-core/elastic"
-	"github.com/sasasin/sinference/internal/engine"
-	"github.com/sasasin/sinference/internal/lifecycle"
-	"github.com/sasasin/sinference/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/engine"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/lifecycle"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
 )
 
 // TestIssue63ExternalBenchWithProfiler launches an in-process OpenAI-compatible HTTP server

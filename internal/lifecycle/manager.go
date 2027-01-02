@@ -5,8 +5,8 @@ import (
 
 	"github.com/sasasin/sinference-core/elastic"
 	corelc "github.com/sasasin/sinference-core/lifecycle"
-	"github.com/sasasin/sinference/internal/engine"
-	"github.com/sasasin/sinference/internal/vision"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/engine"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/vision"
 )
 
 type State = corelc.State

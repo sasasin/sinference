@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/tokenizer"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 )
 
 // TestIssue23MTPEarlyStopExactMatch verifies on the real Qwen3.8-Flash-Next + MTP model that:

@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
 )
 
 type pplPassage struct {

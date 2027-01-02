@@ -8,16 +8,16 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
 	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference-rdna4/rdna4"
-	"github.com/sasasin/sinference/internal/isa"
 )
 
 func runHSAProbe(args []string, errOut io.Writer) int {
-	fs := flag.NewFlagSet("sinference hsaprobe", flag.ContinueOnError)
+	fs := flag.NewFlagSet("sinference-qwen38fn-r9700 hsaprobe", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(errOut, "Usage: sinference hsaprobe [flags]\n\n")
+		_, _ = fmt.Fprintf(errOut, "Usage: sinference-qwen38fn-r9700 hsaprobe [flags]\n\n")
 		_, _ = fmt.Fprintf(errOut, "Run Raw HSA / RDNA4 (gfx1201) PM4_IB, SDMA, and VRAM budget microprobes.\n\n")
 		fs.PrintDefaults()
 	}

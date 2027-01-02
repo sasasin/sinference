@@ -13,7 +13,7 @@ import (
 
 	"github.com/sasasin/sinference-core/gguf"
 	"github.com/sasasin/sinference-core/osenv"
-	"github.com/sasasin/sinference/internal/quant"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/quant"
 )
 
 // MissExpert describes one VRAM-miss routed expert to evaluate on Tier 2 SysRAM.

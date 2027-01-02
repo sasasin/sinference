@@ -4,9 +4,9 @@ import (
 	"sort"
 	"unsafe"
 
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/cpuexec"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
 	"github.com/sasasin/sinference-rdna4/hsa"
-	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/isa"
 )
 
 func (ac *AdaptiveCache) directH2DSourceValid(e *Engine, hot *ExpertLoc, it pendingSwapItem) bool {

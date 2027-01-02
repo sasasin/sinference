@@ -252,7 +252,7 @@ func buildGatePlan(opts GateOptions) ([]Step, error) {
 				Kind:       "gate",
 				Tier:       "env-check",
 				Cmd:        "go",
-				Args:       []string{"run", "./cmd/sinference", "doctor", "-strict"},
+				Args:       []string{"run", "./cmd/sinference-qwen38fn-r9700", "doctor", "-strict"},
 				TimeoutSec: 120,
 				Note:       "OS/BIOS/FW/io_uring health, side-effect probes, and full 7-check GPU POST",
 			},

@@ -16,15 +16,15 @@ import (
 
 	"github.com/sasasin/sinference-core/diag"
 	"github.com/sasasin/sinference-core/elastic"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/cpuexec"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/engine"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/envcheck"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/lifecycle"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/modelpath"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/mtpconvert"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/server"
 	"github.com/sasasin/sinference-rdna4/hsa"
-	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/engine"
-	"github.com/sasasin/sinference/internal/envcheck"
-	"github.com/sasasin/sinference/internal/isa"
-	"github.com/sasasin/sinference/internal/lifecycle"
-	"github.com/sasasin/sinference/internal/modelpath"
-	"github.com/sasasin/sinference/internal/mtpconvert"
-	"github.com/sasasin/sinference/internal/server"
 )
 
 type serveFlags struct {
@@ -380,7 +380,7 @@ func buildLifecycleConfig(f *serveFlags, rm resolvedServeModels, cvecFirst, cvec
 }
 
 func runServe(args []string, errOut io.Writer) int {
-	fs := flag.NewFlagSet("sinference serve", flag.ContinueOnError)
+	fs := flag.NewFlagSet("sinference-qwen38fn-r9700 serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.Usage = func() { printServeUsage(errOut, fs) }
 	f := registerServeFlags(fs)
@@ -416,7 +416,7 @@ func runServe(args []string, errOut io.Writer) int {
 	log.Printf("[models] shard1=%s shard2=%s ple=%s (%s) mmproj=%s mtp=%s",
 		resolved.Shard1, resolved.Shard2, resolved.PLE, resolved.PLEQuant, resolved.MMProj, resolved.MTP)
 	lcCfg := buildLifecycleConfig(f, resolved, cvecFirst, cvecLast)
-	log.Printf("sinference starting (listen=%s, lazy=%v, idle-unload=%ds, max-queue=%d, queue-timeout=%ds, diag=%s, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, max-ctx=%d, kv-resident=%d, kv-quant=%s, vision=%v, mtp=%v, spec=%v, adapt=%v)",
+	log.Printf("sinference-qwen38fn-r9700 starting (listen=%s, lazy=%v, idle-unload=%ds, max-queue=%d, queue-timeout=%ds, diag=%s, elastic-vram=%d MiB, elastic-sysram=%d MiB, pressure-unload=%ds, max-ctx=%d, kv-resident=%d, kv-quant=%s, vision=%v, mtp=%v, spec=%v, adapt=%v)",
 		*f.addr, *f.lazyLoad, *f.idleUnload, *f.maxQueue, *f.queueTimeout, f.diagCats.mask.String(), *f.elasticVRAMKeep, *f.elasticSysRAMKeep, *f.elasticPressureUnload, *f.maxCtx, *f.kvCells, *f.kvQuant, resolved.MMProj != "", resolved.MTP != "", !*f.disableSpec, lcCfg.EngineOpts.Adapt.Enabled)
 
 	mgr, err := lifecycle.NewManager(lcCfg)
@@ -458,7 +458,7 @@ func runServe(args []string, errOut io.Writer) int {
 }
 
 func printServeUsage(errOut io.Writer, fs *flag.FlagSet) {
-	_, _ = fmt.Fprintf(errOut, "Usage: sinference serve [flags]\n\n")
+	_, _ = fmt.Fprintf(errOut, "Usage: sinference-qwen38fn-r9700 serve [flags]\n\n")
 	_, _ = fmt.Fprintf(errOut, "Starts the 3-tier Raw HSA / RDNA4 LLM inference server (OpenAI / Anthropic compatible HTTP API).\n\n")
 	printFlagGroup(errOut, fs, "Model & server flags:", []string{
 		"listen", "model-dir", "shard1", "shard2", "ple", "mmproj", "mtp",

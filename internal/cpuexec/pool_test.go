@@ -9,8 +9,8 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference-core/gguf"
-	"github.com/sasasin/sinference/internal/quant"
-	"github.com/sasasin/sinference/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/quant"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
 )
 
 func TestAVX2MissPoolMatchesQuantReference(t *testing.T) {

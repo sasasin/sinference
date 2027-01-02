@@ -9,7 +9,7 @@ import (
 
 	"github.com/sasasin/sinference-core/diag"
 	"github.com/sasasin/sinference-core/iouring"
-	"github.com/sasasin/sinference/internal/plecache"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/plecache"
 )
 
 // ShrinkRAMSegments demotes up to count coldest SysRAM segments to Tier 3 SSD via munmap.

@@ -1,4 +1,4 @@
-# sinference
+# sinference-qwen38fn-r9700
 
 `Qwen3.8-Flash-Next (UD-IQ2_XS)` と AMD Radeon AI PRO R9700 (`gfx1201`) に特化した、外部 Go 依存ゼロの Raw HSA + 純 Go RDNA4 ISA 推論エンジンです。ビルド時に ROCm SDK ヘッダも LLVM / HIP コンパイラも使わず、Go から RDNA4 のネイティブ機械語（`.hsaco`）と `PM4_IB` コマンド列を直接生成して、最大 1M 文脈を単一バイナリで高速に推論します。
 
@@ -8,7 +8,7 @@
 
 一般的な推論エンジンは多モデル・多 GPU 対応のため、Python / PyTorch や巨大なコンパイラ・抽象化層を抱えがちです。また、汎用シェーダコンパイラにレジスタ割り付けや命令スケジューリングを委ねると、物理レジスタ境界で意図しない occupancy 低下や性能劣化が起きやすくなります。さらに、数十 GB の読み込みによる起動遅延や、2K・32K・256K〜960K と文脈が伸びるにつれ KV 転送・ブロック検索・メモリ再確保で速度が急落する「長文の崖」も実運用上の壁になります。
 
-品質劣化ゼロとデスクトップ常用を守ったまま、起動時間・短文速度・1M 長文速度を、実機の物理限界近くまで引き上げることが、 sinference の目標です。
+品質劣化ゼロとデスクトップ常用を守ったまま、起動時間・短文速度・1M 長文速度を、実機の物理限界近くまで引き上げることが、 sinference-qwen38fn-r9700 の目標です。
 
 ## どのように解決を試みているか
 
@@ -32,12 +32,12 @@
 ## セットアップ
 
 ```bash
-git clone https://github.com/sasasin/sinference
-cd sinference
-go install ./cmd/sinference
+git clone https://github.com/sasasin/sinference-qwen38fn-r9700
+cd sinference-qwen38fn-r9700
+go install ./cmd/sinference-qwen38fn-r9700
 ```
 
-単一バイナリ `sinference`（`serve` / `mtpconvert` / `oracle` / `hsaprobe` / `doctor` サブコマンド同梱）がインストールされます（リモートから直接入れる場合は `go install github.com/sasasin/sinference/cmd/sinference@latest`、インストールせず実行する場合は `sinference ...` を `go run ./cmd/sinference ...` に読み替えてください）。
+単一バイナリ `sinference-qwen38fn-r9700`（`serve` / `mtpconvert` / `oracle` / `hsaprobe` / `doctor` サブコマンド同梱）がインストールされます（リモートから直接入れる場合は `go install github.com/sasasin/sinference-qwen38fn-r9700/cmd/sinference-qwen38fn-r9700@latest`、インストールせず実行する場合は `sinference-qwen38fn-r9700 ...` を `go run ./cmd/sinference-qwen38fn-r9700 ...` に読み替えてください）。
 
 ## モデルファイルの準備
 
@@ -52,11 +52,11 @@ uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
   MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf
 ```
 
-`sinference` は Hugging Face の既定キャッシュ（`$HF_HOME/hub` または `~/.cache/huggingface/hub`）を自動探索します。任意のディレクトリに配置する場合は `-model-dir` または環境変数 `SINFERENCE_MODELS_DIR` で指定してください（個別ファイルは `-shard1` / `-shard2` / `-ple` / `-mmproj` / `-mtp` で上書きできます）。
+`sinference-qwen38fn-r9700` は Hugging Face の既定キャッシュ（`$HF_HOME/hub` または `~/.cache/huggingface/hub`）を自動探索します。任意のディレクトリに配置する場合は `-model-dir` または環境変数 `SINFERENCE_MODELS_DIR` で指定してください（個別ファイルは `-shard1` / `-shard2` / `-ple` / `-mmproj` / `-mtp` で上書きできます）。
 
 ### PLE（n-gram / Engram テーブル）形式の選択（任意）
 
-[unsloth/Qwen3.8-Flash-Next-GGUF/engram](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/engram) から別の量子化形式を取得した場合も、`-ple` 未指定時は `IQ4_NL` → `Q8_0` → `BF16` の順で自動選択されます。`sinference` は GGUF ヘッダから形式を自動判別し、NVMe SSD から直接 `O_DIRECT` で読み込むため、どの形式を選んでも VRAM 消費は増えません。
+[unsloth/Qwen3.8-Flash-Next-GGUF/engram](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/engram) から別の量子化形式を取得した場合も、`-ple` 未指定時は `IQ4_NL` → `Q8_0` → `BF16` の順で自動選択されます。`sinference-qwen38fn-r9700` は GGUF ヘッダから形式を自動判別し、NVMe SSD から直接 `O_DIRECT` で読み込むため、どの形式を選んでも VRAM 消費は増えません。
 
 | 形式 | ファイル名 | サイズ（目安） | 1 行（160 要素） | 特徴・選び方 |
 |---|---|---:|---:|---|
@@ -70,14 +70,14 @@ uvx hf download unsloth/Qwen3.8-Flash-Next-GGUF \
 
 ### MTP ドラフトモデルの量子化形式変更（任意）
 
-初回 `sinference serve` 起動時に、Hugging Face キャッシュの `MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf` を推奨の `iq4_nl` 形式へ自動変換し、`$XDG_CACHE_HOME/sinference/mtp/`（既定 `~/.cache/sinference/mtp/`）へキャッシュします（2 回目以降はそのまま再利用します）。
+初回 `sinference-qwen38fn-r9700 serve` 起動時に、Hugging Face キャッシュの `MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf` を推奨の `iq4_nl` 形式へ自動変換し、`$XDG_CACHE_HOME/sinference/mtp/`（既定 `~/.cache/sinference/mtp/`）へキャッシュします（2 回目以降はそのまま再利用します）。
 
-`q2_0` や `q8_0` など別の形式へ事前変換・切り替えしたい場合のみ `sinference mtpconvert` を実行してください（既定 `-expert-type` は `iq4_nl`、`-in` / `-out` は省略可能です）。
+`q2_0` や `q8_0` など別の形式へ事前変換・切り替えしたい場合のみ `sinference-qwen38fn-r9700 mtpconvert` を実行してください（既定 `-expert-type` は `iq4_nl`、`-in` / `-out` は省略可能です）。
 
 ```bash
 # 例: q2_0 形式を事前変換して指定起動する
-sinference mtpconvert -expert-type q2_0
-sinference serve -mtp q2_0
+sinference-qwen38fn-r9700 mtpconvert -expert-type q2_0
+sinference-qwen38fn-r9700 serve -mtp q2_0
 ```
 
 | `-expert-type` | 生成サイズ | 特徴・推奨用途 |
@@ -86,18 +86,18 @@ sinference serve -mtp q2_0
 | `iq4_nl`（既定・推奨） | 約 1.49 GiB | 採択率と本体 VRAM 消費のバランスが最良（通常会話・コード生成向け） |
 | `q8_0` | 約 2.66 GiB | 採択率上限確認・高品質ドラフト向け（VRAM 消費大） |
 
-## sinference を起動/停止する
+## sinference-qwen38fn-r9700 を起動/停止する
 
 ```bash
 # 各オプションの表示
-sinference help
-sinference serve -help
+sinference-qwen38fn-r9700 help
+sinference-qwen38fn-r9700 serve -help
 
 # 環境・モデル検出の確認
-sinference doctor
+sinference-qwen38fn-r9700 doctor
 
 # 推論サーバー起動（OpenAI / Anthropic 互換 API）
-sinference serve
+sinference-qwen38fn-r9700 serve
 ```
 
 ctrl+c で停止します。
@@ -105,11 +105,11 @@ ctrl+c で停止します。
 ### メモリ管理オプション
 
 通常運用で意識するメモリ関連フラグは **`-elastic-vram-keep-mib`（既定 `1280` MiB）** と **`-elastic-sysram-keep-mib`（既定 `4096` MiB）** の 2 つだけです（必要に応じて長文上限の `-max-ctx` を指定）。
-`sinference` は指定された OS/他アプリ向けの空き枠を守りつつ、内側の利用可能予算内で「計算作業領域・KV キャッシュ ＞ ホットなエキスパートキャッシュ ＞ コールドなエキスパートキャッシュ ＞ Prefix チェックポイント ＞ PLE ホットキャッシュ」の優先順位で自動調停します。
+`sinference-qwen38fn-r9700` は指定された OS/他アプリ向けの空き枠を守りつつ、内側の利用可能予算内で「計算作業領域・KV キャッシュ ＞ ホットなエキスパートキャッシュ ＞ コールドなエキスパートキャッシュ ＞ Prefix チェックポイント ＞ PLE ホットキャッシュ」の優先順位で自動調停します。
 
 PLE（Engram）のホットキャッシュは、空き SysRAM と追い出し圧に応じて 128 MiB 独立スラブ単位で自動伸縮し（既定上限：`IQ4_NL` / `Q8_0` は 4 GiB、`BF16` は 6 GiB）、SysRAM 逼迫時は MoE 補完セグメントより先に最優先で解放されます。上限変更や無効化は `-ple-cache-max-mib`（`-1`＝自動、`0`＝無効）、再起動後もホットな 2-gram / 3-gram を引き継ぎたい場合はオプトインで `-ple-cache-file ~/.local/share/sinference/ple-cache.bin` を指定できます（Phase 2 完了後の完全バックグラウンドでシーケンシャル先読み）。
 
-`-max-vram-segs`（既定 `0`）、`-kv-resident`（既定 `32768`）、`-kv-quant`（既定 `int8`）、`-copy-ram-experts`（既定 `true`）は固定既定値を持つ上級者向けの手動上書きオプションです（詳細は `sinference serve -h` を参照）。
+`-max-vram-segs`（既定 `0`）、`-kv-resident`（既定 `32768`）、`-kv-quant`（既定 `int8`）、`-copy-ram-experts`（既定 `true`）は固定既定値を持つ上級者向けの手動上書きオプションです（詳細は `sinference-qwen38fn-r9700 serve -h` を参照）。
 
 ### 環境変数
 
@@ -199,7 +199,7 @@ Pi coding agent から接続するなら、たとえばこのように。
 
 ### 1. Expert ホットネスプロファイル（`profile`）の生成と利用
 
-`sinference` は MoE の 512 Expert × 48 層のうち、使用頻度の高い Expert を優先して Tier 1（VRAM）へ配置します。
+`sinference-qwen38fn-r9700` は MoE の 512 Expert × 48 層のうち、使用頻度の高い Expert を優先して Tier 1（VRAM）へ配置します。
 プロファイルファイル（`STRP` バイナリ形式）を事前に生成して `-profile` に指定すると、サーバー起動直後から VRAM ヒット率が高い状態で高速に Decode できます。
 
 #### 生成方法（`-adapt-profile-save`）
@@ -207,7 +207,7 @@ Pi coding agent から接続するなら、たとえばこのように。
 `-adapt-profile-save` に出力先パスを指定してサーバーを起動し、普段使うプロンプト（日本語・英語・コードなど）で数回推論を実行します。AdaptiveCache が実際の Expert 発火頻度を学習し、64 デコード窓ごとおよびサーバー終了時に `~/.local/share/sinference/expert-profile.bin` へ自動保存します（親ディレクトリは自動作成されます）。
 
 ```bash
-sinference serve -adapt-profile-save ~/.local/share/sinference/expert-profile.bin
+sinference-qwen38fn-r9700 serve -adapt-profile-save ~/.local/share/sinference/expert-profile.bin
 ```
 
 #### `-profile` への指定例
@@ -215,7 +215,7 @@ sinference serve -adapt-profile-save ~/.local/share/sinference/expert-profile.bi
 生成したプロファイルを `-profile` に指定して起動します（`-adapt-profile-save` も同時に指定しておくと、運用しながら最新の発火傾向へ継続更新されます）。
 
 ```bash
-sinference serve \
+sinference-qwen38fn-r9700 serve \
   -profile ~/.local/share/sinference/expert-profile.bin \
   -adapt-profile-save ~/.local/share/sinference/expert-profile.bin
 ```
@@ -228,7 +228,7 @@ MTP の Draft Head（`output.weight`）はデフォルトでは全 248,320 語�
 #### 生成例
 
 以下は、Shard 1 の `tokenizer.ggml.tokens` から高頻度トークン・ASCII（英語／コード）・日本語（ひらがな／カタカナ／JIS 漢字／全角記号）・特殊トークン（約 59,000 語）を抽出して `~/.local/share/sinference/draft_vocab_ja_en_code.bin` を生成する一例です（Python 3 標準ライブラリのみ）。Shard 1 は Hugging Face キャッシュから自動検出します（別ディレクトリに置く場合は引数でパスを渡せます）。
-`sinference` が要求するのは「ヘッダなしの `uint32` little-endian トークン ID 配列」のみのため、対象言語や語彙数の選定基準は用途に合わせて自由に変更できます。
+`sinference-qwen38fn-r9700` が要求するのは「ヘッダなしの `uint32` little-endian トークン ID 配列」のみのため、対象言語や語彙数の選定基準は用途に合わせて自由に変更できます。
 
 <details>
 <summary>コードサンプル</summary>
@@ -314,7 +314,7 @@ EOF
 #### `-draft-vocab` / `-ple-cache-file` への指定例
 
 ```bash
-sinference serve \
+sinference-qwen38fn-r9700 serve \
   -profile ~/.local/share/sinference/expert-profile.bin \
   -draft-vocab ~/.local/share/sinference/draft_vocab_ja_en_code.bin \
   -ple-cache-file ~/.local/share/sinference/ple-cache.bin

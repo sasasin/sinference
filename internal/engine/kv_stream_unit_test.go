@@ -3,7 +3,7 @@ package engine
 import (
 	"testing"
 
-	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
 )
 
 func TestKVLayerStoreResetRetainsBaseSegment(t *testing.T) {

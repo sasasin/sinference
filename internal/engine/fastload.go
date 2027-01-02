@@ -15,7 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference-core/iouring"
-	"github.com/sasasin/sinference/internal/cpuexec"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/cpuexec"
 )
 
 const (

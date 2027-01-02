@@ -7,9 +7,9 @@ import (
 	"time"
 
 	"github.com/sasasin/sinference-core/elastic"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/engine"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 	"github.com/sasasin/sinference-rdna4/hsa"
-	"github.com/sasasin/sinference/internal/engine"
-	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
 func TestPhase6ElasticPressureUnloadAndTransparentReload(t *testing.T) {

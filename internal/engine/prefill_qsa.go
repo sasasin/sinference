@@ -7,9 +7,9 @@ import (
 	"unsafe"
 
 	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/prefill"
 	"github.com/sasasin/sinference-rdna4/hsa"
-	"github.com/sasasin/sinference/internal/isa"
-	"github.com/sasasin/sinference/internal/prefill"
 )
 
 const (

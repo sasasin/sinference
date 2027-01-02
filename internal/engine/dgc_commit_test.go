@@ -7,9 +7,9 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/isa"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/tokenizer"
 	"github.com/sasasin/sinference-rdna4/hsa"
-	"github.com/sasasin/sinference/internal/isa"
-	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
 // TestIssue25DGCCommitExactMatch verifies 100% bit-exact token parity between

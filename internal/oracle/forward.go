@@ -5,7 +5,7 @@ import (
 	"math"
 	"sort"
 
-	"github.com/sasasin/sinference/internal/quant"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/quant"
 )
 
 // State holds all recurrent / KV / Conv / PLE / Indexer state for a sequence on the CPU Oracle.

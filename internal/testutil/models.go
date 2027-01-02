@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/sasasin/sinference/internal/modelpath"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/modelpath"
 )
 
 func fileExists(path string) bool {

@@ -225,7 +225,7 @@ func extractCLISubcommands(mainGoPath string) ([]string, error) {
 }
 
 func findDocCLIDrift(root string) ([]string, error) {
-	mainPath := filepath.Join(root, "cmd", "sinference", "main.go")
+	mainPath := filepath.Join(root, "cmd", "sinference-qwen38fn-r9700", "main.go")
 	cmds, err := extractCLISubcommands(mainPath)
 	if err != nil {
 		return nil, err
@@ -396,7 +396,7 @@ func TestHygieneScannersSynthetic(t *testing.T) {
 	}
 
 	// 3. Doc / CLI drift detector
-	cmdDir := filepath.Join(tmp, "cmd", "sinference")
+	cmdDir := filepath.Join(tmp, "cmd", "sinference-qwen38fn-r9700")
 	if err := os.MkdirAll(cmdDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

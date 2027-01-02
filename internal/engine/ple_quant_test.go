@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/plecache"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/plecache"
 
 	"github.com/sasasin/sinference-core/gguf"
-	"github.com/sasasin/sinference/internal/oracle"
-	"github.com/sasasin/sinference/internal/testutil"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/oracle"
+	"github.com/sasasin/sinference-qwen38fn-r9700/internal/testutil"
 )
 
 // writeMinimalPLEGGUF writes a valid minimal GGUF v3 file containing a single
