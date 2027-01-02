@@ -1,8 +1,8 @@
 package isa
 
 import (
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // QSADecodeTopKPushConst is the shared 96-byte kernarg block for the 3-stage Multi-WG Decode Top-K kernels.

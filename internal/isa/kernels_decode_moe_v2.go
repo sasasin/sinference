@@ -3,9 +3,9 @@ package isa
 import (
 	"fmt"
 
-	"github.com/sasasin/sinference/internal/gguf"
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // BatchHitPlanEntry is a 32-byte GPU-readable descriptor for one VRAM-hit MoE expert in a batched verify window.

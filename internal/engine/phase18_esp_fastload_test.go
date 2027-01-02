@@ -7,7 +7,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/iouring"
+	"github.com/sasasin/sinference-core/iouring"
 	"github.com/sasasin/sinference/internal/testutil"
 )
 

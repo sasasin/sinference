@@ -14,8 +14,8 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference-core/iouring"
 	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/iouring"
 )
 
 const (

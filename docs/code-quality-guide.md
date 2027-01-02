@@ -68,7 +68,7 @@
 | 地層 | 主な対象 | 分割パターン | 安全ネット |
 |---|---|---|---|
 | **制御・基盤層** | `cmd/`, `internal/engine`, `elastic`, `iouring`, `server`, `oracle`, `tools/` | 早期リターン、フェーズ別ヘルパ抽出、引数構造体化、責務別ファイル分割 | `go test -short`、Tier 1〜2 `gate`、ホットパス変更時はクリーン `bench`（`SINFERENCE_GPUPROF=0`, `275 W`） |
-| **SSA IR コンパイラ層** | `internal/rdna4/ir` | Op カテゴリ別メソッド分割（算術・メモリ・制御・WMMA 等） | `.hsaco` SHA-256 完全一致テスト + `gate --fast` |
+| **SSA IR コンパイラ層** | `sinference-rdna4/rdna4/ir` | Op カテゴリ別メソッド分割（算術・メモリ・制御・WMMA 等） | `.hsaco` SHA-256 完全一致テスト + `gate --fast` |
 | **RDNA4 カーネル記述層** | `internal/isa` | プロローグ／メインループ／エピローグのステージ別ヘルパ分割 | `.hsaco` SHA-256 完全一致テスト + `TestPushConstLayoutAllKernels` + `gate --fast` |
 
 `.hsaco` 生成ロジックは起動時のみ実行されるため、Go 側のヘルパ分割で生成バイナリの SHA-256 が一致すれば、GPU 推論速度・精度への影響がないことを CPU 側で確認できます。

@@ -6,8 +6,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sasasin/sinference-core/chat"
+	"github.com/sasasin/sinference-core/chat/qwen"
+
+	"github.com/sasasin/sinference-core/gguf"
 	"github.com/sasasin/sinference/internal/engine"
-	"github.com/sasasin/sinference/internal/gguf"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
@@ -56,7 +59,7 @@ func TestRenderChatMLSegmentsIsolatesPayloadFromSpecialMarkup(t *testing.T) {
 	segs := RenderChatMLSegmentsWithOptions(msgs, tools, true, ChatTemplateOptions{ReasoningEffort: "high"})
 
 	// Concatenation must match RenderChatMLWithOptions verbatim.
-	if got, want := joinPromptSegments(segs), RenderChatMLWithOptions(msgs, tools, true, ChatTemplateOptions{ReasoningEffort: "high"}); got != want {
+	if got, want := chat.JoinPromptSegments(segs), RenderChatMLWithOptions(msgs, tools, true, ChatTemplateOptions{ReasoningEffort: "high"}); got != want {
 		t.Fatalf("joined segments mismatch:\ngot:  %q\nwant: %q", got, want)
 	}
 
@@ -226,14 +229,14 @@ func TestEncodePromptSegmentsMultimodalIgnoresLiteralImagePadInUserText(t *testi
 			},
 		},
 	}
-	imgs := []encodedImage{
+	imgs := []chat.EncodedImage{
 		{GridW: 2, GridH: 1, Embeds: [][]float32{{1}, {2}}},
 	}
 
 	segs := RenderChatMLSegments(msgs, nil, false)
 	ids := EncodePromptSegments(tok, segs)
 
-	spans, err := attachImageSpans(ids, imgs)
+	spans, err := qwen.NewCodec(qwenSpecialTokens()).AttachImageSpans(ids, imgs)
 	if err != nil {
 		t.Fatalf("attachImageSpans failed despite isolated literal <|image_pad|>: %v", err)
 	}

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sasasin/sinference-core/speculative"
 	"github.com/sasasin/sinference/internal/isa"
-	"github.com/sasasin/sinference/internal/speculative"
 )
 
 // TestPhase15SamplerTopKZeroAndStochasticRejection verifies:

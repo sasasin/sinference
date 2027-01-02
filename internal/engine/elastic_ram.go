@@ -7,8 +7,9 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/diag"
-	"github.com/sasasin/sinference/internal/iouring"
+	"github.com/sasasin/sinference-core/diag"
+	"github.com/sasasin/sinference-core/iouring"
+	"github.com/sasasin/sinference/internal/plecache"
 )
 
 // ShrinkRAMSegments demotes up to count coldest SysRAM segments to Tier 3 SSD via munmap.
@@ -93,10 +94,10 @@ func (e *Engine) maybeGrowPLECacheOnDemand() (grown2g, grown3g int) {
 	}
 	pleHighBytes := (keepMiB + 2048) << 20
 	availBytes := ReadMemAvailableBytes()
-	if availBytes < pleHighBytes+iouring.PLESlabBytes {
+	if availBytes < pleHighBytes+plecache.PLESlabBytes {
 		return 0, 0
 	}
-	availSlabs := int((availBytes - pleHighBytes) / iouring.PLESlabBytes)
+	availSlabs := int((availBytes - pleHighBytes) / plecache.PLESlabBytes)
 	g2, g3 := sc.GrowDemandSlabs(min(availSlabs, 2))
 	if (g2 > 0 || g3 > 0) && diag.Enabled(diag.Elastic) {
 		st := sc.Stats()
@@ -107,9 +108,9 @@ func (e *Engine) maybeGrowPLECacheOnDemand() (grown2g, grown3g int) {
 }
 
 // PLECacheStats returns live 128 MiB slab PLE hot cache telemetry.
-func (e *Engine) PLECacheStats() iouring.PLECacheStats {
+func (e *Engine) PLECacheStats() plecache.PLECacheStats {
 	if e == nil || e.pleReader == nil || e.pleReader.SlabCache() == nil {
-		return iouring.PLECacheStats{}
+		return plecache.PLECacheStats{}
 	}
 	return e.pleReader.SlabCache().Stats()
 }

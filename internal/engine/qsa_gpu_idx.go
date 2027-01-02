@@ -8,8 +8,8 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/isa"
 )
 

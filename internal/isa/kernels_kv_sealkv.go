@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // SealKVPrepPushConst (104 bytes <= 128 B) for QSANormRoPEKVSealPrepSpec.

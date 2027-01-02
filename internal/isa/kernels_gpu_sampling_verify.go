@@ -3,8 +3,8 @@ package isa
 import (
 	"fmt"
 
-	"github.com/sasasin/sinference/internal/rdna4"
-	"github.com/sasasin/sinference/internal/rdna4/ir"
+	"github.com/sasasin/sinference-rdna4/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4/ir"
 )
 
 // SampleVerifyStage2Spec merges Stage-1 Top-K partials per token, runs exact Temperature/Softmax/Top-p,

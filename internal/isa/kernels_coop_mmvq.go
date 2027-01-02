@@ -1,6 +1,6 @@
 package isa
 
-import "github.com/sasasin/sinference/internal/rdna4"
+import "github.com/sasasin/sinference-rdna4/rdna4"
 
 // MatVecCoopPushConst is the 64-byte kernarg block for Wave32 batched MMVQ kernels (T=1..16).
 type MatVecCoopPushConst struct {

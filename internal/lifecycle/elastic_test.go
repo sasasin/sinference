@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/elastic"
+	"github.com/sasasin/sinference-core/elastic"
+	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference/internal/engine"
-	"github.com/sasasin/sinference/internal/hsa"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )
 
@@ -171,7 +171,7 @@ func TestPhase6ExternalVulkanPressureAutoShrinkAndGrow(t *testing.T) {
 		t.Skipf("not enough free VRAM (%d MiB) for 4 GiB external pressure test", st0.VRAMFreeMiB)
 	}
 	targetKeep := st0.VRAMFreeMiB - 1500
-	mgr.elasticCtrl.SetManualReserve(targetKeep)
+	mgr.SetManualVRAMReserve(targetKeep)
 	t.Logf("Calibrated keep=%d MiB (free=%d MiB); allocating 4 GiB external Vulkan DEVICE_LOCAL pressure...", targetKeep, st0.VRAMFreeMiB)
 
 	extCtx, err := hsa.NewContext()

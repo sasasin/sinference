@@ -8,7 +8,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference-core/gguf"
 	"github.com/sasasin/sinference/internal/quant"
 )
 

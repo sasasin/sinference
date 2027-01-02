@@ -7,7 +7,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference/internal/isa"
 	"github.com/sasasin/sinference/internal/tokenizer"
 )

@@ -12,12 +12,35 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasasin/sinference/internal/elastic"
+	"github.com/sasasin/sinference-core/chat"
+	"github.com/sasasin/sinference-core/elastic"
+	coresrv "github.com/sasasin/sinference-core/server"
 	"github.com/sasasin/sinference/internal/engine"
 	"github.com/sasasin/sinference/internal/lifecycle"
 	"github.com/sasasin/sinference/internal/testutil"
-	"github.com/sasasin/sinference/internal/vision"
 )
+
+type stubTok struct{}
+
+func (stubTok) Encode(string, bool) []int32   { return []int32{1, 2, 3} }
+func (stubTok) Decode([]int32, bool) string   { return "" }
+func (stubTok) DecodeTokenBytes(int32) []byte { return nil }
+
+type stubCoreBackend struct {
+	genFn func(req coresrv.GenerateRequest) (*coresrv.GenerateResult, error)
+}
+
+func (b *stubCoreBackend) Tokenizer() chat.Tokenizer                { return stubTok{} }
+func (b *stubCoreBackend) MaxContextLength() int                    { return 4096 }
+func (b *stubCoreBackend) MetricsSnapshot() coresrv.MetricsSnapshot { return coresrv.MetricsSnapshot{} }
+func (b *stubCoreBackend) ElasticSnapshot() elastic.Snapshot        { return elastic.Snapshot{} }
+func (b *stubCoreBackend) Generate(req coresrv.GenerateRequest) (*coresrv.GenerateResult, error) {
+	return b.genFn(req)
+}
+
+func newCoreStubServer(genFn func(req coresrv.GenerateRequest) (*coresrv.GenerateResult, error)) *Server {
+	return coresrv.New(&stubCoreBackend{genFn: genFn}, coreOpts(Options{}))
+}
 
 func TestParserThinkAndToolCall(t *testing.T) {
 	raw := "Let me check the weather.\n</think>\nI will check now.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>"
@@ -237,29 +260,20 @@ func TestOpenAIChatSSEDefersFirstChunkUntilPrefillComplete(t *testing.T) {
 	const prefillDelay = 60 * time.Millisecond
 	var prefillFinishedUnixNano atomic.Int64
 
-	srv := newStubServer(Options{}, &backendHooks{
-		acquire: func() (*engine.Engine, *vision.Encoder, func(), error) {
-			return nil, nil, func() {}, nil
-		},
-		encode: func(_ *engine.Engine, _ string) []int32 {
-			return make([]int32, 128)
-		},
-		maxCtx: func(_ *engine.Engine) int { return 4096 },
-		generate: func(_ *engine.Engine, req engine.GenerateRequest) (*engine.GenerateResult, error) {
-			time.Sleep(prefillDelay)
-			prefillFinishedUnixNano.Store(time.Now().UnixNano())
-			if req.OnToken != nil {
-				req.OnToken(1, "Hello")
-				req.OnToken(2, " world")
-			}
-			return &engine.GenerateResult{
-				PromptTokens: 128,
-				CachedPrefix: 64,
-				Tokens:       []int32{1, 2},
-				Text:         "Hello world",
-				FinishReason: "stop",
-			}, nil
-		},
+	srv := newCoreStubServer(func(req coresrv.GenerateRequest) (*coresrv.GenerateResult, error) {
+		time.Sleep(prefillDelay)
+		prefillFinishedUnixNano.Store(time.Now().UnixNano())
+		if req.OnToken != nil {
+			req.OnToken(1, "Hello")
+			req.OnToken(2, " world")
+		}
+		return &coresrv.GenerateResult{
+			PromptTokens: 128,
+			CachedPrefix: 64,
+			Tokens:       []int32{1, 2},
+			Text:         "Hello world",
+			FinishReason: "stop",
+		}, nil
 	})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
@@ -351,20 +365,13 @@ func TestOpenAIChatSSEDefersFirstChunkUntilPrefillComplete(t *testing.T) {
 
 func TestOpenAIChatSSEEmptyAndThinkingRolePlacement(t *testing.T) {
 	t.Run("empty_generation_emits_role_on_finish_chunk", func(t *testing.T) {
-		srv := newStubServer(Options{}, &backendHooks{
-			acquire: func() (*engine.Engine, *vision.Encoder, func(), error) {
-				return nil, nil, func() {}, nil
-			},
-			encode: func(_ *engine.Engine, _ string) []int32 { return []int32{1, 2, 3} },
-			maxCtx: func(_ *engine.Engine) int { return 4096 },
-			generate: func(_ *engine.Engine, _ engine.GenerateRequest) (*engine.GenerateResult, error) {
-				return &engine.GenerateResult{
-					PromptTokens: 3,
-					CachedPrefix: 0,
-					Tokens:       nil,
-					FinishReason: "stop",
-				}, nil
-			},
+		srv := newCoreStubServer(func(_ coresrv.GenerateRequest) (*coresrv.GenerateResult, error) {
+			return &coresrv.GenerateResult{
+				PromptTokens: 3,
+				CachedPrefix: 0,
+				Tokens:       nil,
+				FinishReason: "stop",
+			}, nil
 		})
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
@@ -399,27 +406,20 @@ func TestOpenAIChatSSEEmptyAndThinkingRolePlacement(t *testing.T) {
 	})
 
 	t.Run("thinking_first_chunk_carries_role", func(t *testing.T) {
-		srv := newStubServer(Options{}, &backendHooks{
-			acquire: func() (*engine.Engine, *vision.Encoder, func(), error) {
-				return nil, nil, func() {}, nil
-			},
-			encode: func(_ *engine.Engine, _ string) []int32 { return []int32{1, 2, 3} },
-			maxCtx: func(_ *engine.Engine) int { return 4096 },
-			generate: func(_ *engine.Engine, req engine.GenerateRequest) (*engine.GenerateResult, error) {
-				if req.OnToken != nil {
-					req.OnToken(1, "plan\n</think>\nanswer")
-				}
-				return &engine.GenerateResult{
-					PromptTokens: 3,
-					CachedPrefix: 2,
-					Tokens:       []int32{1},
-					FinishReason: "stop",
-				}, nil
-			},
+		srv := newCoreStubServer(func(req coresrv.GenerateRequest) (*coresrv.GenerateResult, error) {
+			if req.OnToken != nil {
+				req.OnToken(1, "plan\n</think>\nanswer")
+			}
+			return &coresrv.GenerateResult{
+				PromptTokens: 3,
+				CachedPrefix: 2,
+				Tokens:       []int32{1},
+				FinishReason: "stop",
+			}, nil
 		})
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
-			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"stream":true}`))
+			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"stop":["__never__"],"stream":true}`))
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
@@ -452,26 +452,17 @@ func TestOpenAIChatSSEEmptyAndThinkingRolePlacement(t *testing.T) {
 }
 
 func TestOpenAIUsageCachedTokensNonStreamingAndResponses(t *testing.T) {
-	srv := newStubServer(Options{}, &backendHooks{
-		acquire: func() (*engine.Engine, *vision.Encoder, func(), error) {
-			return nil, nil, func() {}, nil
-		},
-		encode: func(_ *engine.Engine, _ string) []int32 {
-			return make([]int32, 200)
-		},
-		maxCtx: func(_ *engine.Engine) int { return 4096 },
-		generate: func(_ *engine.Engine, req engine.GenerateRequest) (*engine.GenerateResult, error) {
-			if req.OnToken != nil {
-				req.OnToken(1, "ok")
-			}
-			return &engine.GenerateResult{
-				PromptTokens: 200,
-				CachedPrefix: 150,
-				Tokens:       []int32{1},
-				Text:         "ok",
-				FinishReason: "stop",
-			}, nil
-		},
+	srv := newCoreStubServer(func(req coresrv.GenerateRequest) (*coresrv.GenerateResult, error) {
+		if req.OnToken != nil {
+			req.OnToken(1, "ok")
+		}
+		return &coresrv.GenerateResult{
+			PromptTokens: 200,
+			CachedPrefix: 150,
+			Tokens:       []int32{1},
+			Text:         "ok",
+			FinishReason: "stop",
+		}, nil
 	})
 
 	// 1. /v1/chat/completions (non-streaming)

@@ -5,19 +5,6 @@ import (
 	"strings"
 )
 
-// Step defines one sequential verification command.
-type Step struct {
-	ID         string   `json:"id"`
-	Kind       string   `json:"kind"` // "gate" or "bench"
-	Tier       string   `json:"tier"` // "fast", "standard", "full", or "bench"
-	KVQuant    string   `json:"kv_quant,omitempty"`
-	Cmd        string   `json:"cmd"`
-	Args       []string `json:"args"`
-	Env        []string `json:"env,omitempty"`
-	Note       string   `json:"note,omitempty"`
-	TimeoutSec int      `json:"timeout_sec,omitempty"`
-}
-
 // BenchOptions controls benchmark plan generation.
 type BenchOptions struct {
 	Prof   bool
@@ -256,7 +243,7 @@ func buildGatePlan(opts GateOptions) ([]Step, error) {
 				Kind:       "gate",
 				Tier:       "env-check",
 				Cmd:        "go",
-				Args:       []string{"run", "./tools/rdna4audit", "check-abi"},
+				Args:       []string{"run", "github.com/sasasin/sinference-rdna4/cmd/rdna4audit", "check-abi"},
 				TimeoutSec: 120,
 				Note:       "Verify hsa_abi.h and loader struct offsets against installed ROCm headers",
 			},

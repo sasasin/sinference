@@ -6,10 +6,10 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference/internal/cpuexec"
-	"github.com/sasasin/sinference/internal/hsa"
-	"github.com/sasasin/sinference/internal/iouring"
 	"github.com/sasasin/sinference/internal/isa"
+	"github.com/sasasin/sinference/internal/plecache"
 	"github.com/sasasin/sinference/internal/quant"
 )
 
@@ -113,7 +113,7 @@ type forwardBatchState struct {
 	oldTokLen           int
 	prof                *DecodeProfile
 	t0                  time.Time
-	pleMisses           iouring.PLESetMisses
+	pleMisses           plecache.PLESetMisses
 	pleDone             chan struct{}
 	pleErr              error
 	batchPos3DAddr      uint64
@@ -442,7 +442,7 @@ func (e *Engine) dequantPLESetToEmb(is3g bool, uniqIdx int, rawSet []byte, tokMa
 	return nil
 }
 
-func (e *Engine) dequantPLEMissedSets(m *iouring.PLESetMisses, missRaw []byte) error {
+func (e *Engine) dequantPLEMissedSets(m *plecache.PLESetMisses, missRaw []byte) error {
 	sb := int(e.pleRowBytes) * 8
 	map2 := m.Map2[:m.T]
 	map3 := m.Map3[:m.T]

@@ -5,8 +5,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/hsa"
-	"github.com/sasasin/sinference/internal/rdna4"
+	"github.com/sasasin/sinference-rdna4/hsa"
+	"github.com/sasasin/sinference-rdna4/rdna4"
 )
 
 func buildDeallocProbeKernelReal(vgprs uint32, useDealloc bool, iters uint32) rdna4.KernelSpec {

@@ -6,9 +6,9 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference-rdna4/hsa"
+	"github.com/sasasin/sinference-rdna4/rdna4"
 	"github.com/sasasin/sinference/internal/quant"
-	"github.com/sasasin/sinference/internal/rdna4"
 )
 
 func TestFront1ADiffAndBenchOnR9700(t *testing.T) {

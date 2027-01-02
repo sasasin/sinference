@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference-rdna4/hsa"
 )
 
 func (e *Engine) ensureShortCtxResident(st *SessionState, l, pStart int) error {

@@ -3,7 +3,7 @@ package isa
 import (
 	"fmt"
 
-	"github.com/sasasin/sinference/internal/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4"
 )
 
 // BuildDecodeHCWriteNormDownSiLUDynRawSpec emits a single-dispatch dynamic-T (T=1..16)

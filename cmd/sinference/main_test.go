@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sasasin/sinference/internal/diag"
-	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference-core/diag"
+	"github.com/sasasin/sinference-core/gguf"
 	"github.com/sasasin/sinference/internal/modelpath"
 	"github.com/sasasin/sinference/internal/quant"
 )

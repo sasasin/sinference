@@ -8,8 +8,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sasasin/sinference/internal/gguf"
-	"github.com/sasasin/sinference/internal/hsa"
+	"github.com/sasasin/sinference-core/gguf"
+	"github.com/sasasin/sinference-rdna4/hsa"
 	"github.com/sasasin/sinference/internal/quant"
 )
 
@@ -294,6 +294,13 @@ func (e *Encoder) loadBlockWeights(gf *gguf.File) error {
 }
 
 // Close releases 100% of Vision VRAM (weights + GPU executable + scratch workspace) and closes the GGUF file.
+func (e *Encoder) LoadDurationSec() float64 {
+	if e == nil {
+		return 0
+	}
+	return e.LoadDurationS
+}
+
 func (e *Encoder) Close() {
 	if e == nil {
 		return

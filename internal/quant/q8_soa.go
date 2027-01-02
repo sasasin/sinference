@@ -6,7 +6,7 @@ import (
 	"math"
 	"sync"
 
-	"github.com/sasasin/sinference/internal/gguf"
+	"github.com/sasasin/sinference-core/gguf"
 )
 
 // f32ToFP16 converts a float32 to IEEE 754 binary16 (round-to-nearest-even).

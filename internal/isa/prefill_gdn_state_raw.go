@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/sasasin/sinference/internal/rdna4"
+	"github.com/sasasin/sinference-rdna4/rdna4"
 )
 
 // gdnEmitLoadTransposedF16Issues emits 4 DSLoadB32 instructions loading a 16x16 row-major FP16 tile
